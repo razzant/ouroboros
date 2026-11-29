@@ -37,7 +37,7 @@ export function accessEditorDom() {
         dataset: { subagentField: name }, attributes: {}, listeners: {},
         addEventListener(type, handler) { this.listeners[type] = handler; },
         setAttribute(name, value) { this.attributes[name] = value; },
-        emit(type, value, event = {}) { this.listeners[type]({ target: { value }, ...event }); },  // event: a pick's detail, a paste's inputType
+        emit(type, value) { this.listeners[type]({ target: { value } }); },
         toggle(checked) { this.listeners.change({ target: { checked } }); },
     });
     let rows = [];

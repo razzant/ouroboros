@@ -47,7 +47,7 @@ write), so concurrent terminal writers merge around it.
 from __future__ import annotations
 
 import datetime
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
@@ -319,7 +319,7 @@ def _mutate_projection(
             paired_wait = str(wait.get("quiz_id") or "") if wait.get("state") == "waiting" else ""
             discharged = sorted(
                 (key for key, block in quizzes.items()
-                 if key != paired_wait and not (quiz_needs_retention(block) or keep_allow_card(block) or block.get("computer_offer"))),
+                 if key != paired_wait and not (quiz_needs_retention(block) or keep_allow_card(block))),
                 key=lambda key: str(quizzes[key].get("asked_at") or ""),
             )
             for key in discharged[:max(0, len(quizzes) - _QUIZ_CAP)]:
@@ -331,11 +331,6 @@ def _mutate_projection(
 
     patch_document(drive_root, str(task_id), _mutate)
     return view
-
-
-class ComputerOffer(NamedTuple):
-    """A host-authored operation address; JSON tool arguments cannot construct it."""
-    fingerprint: str
 
 
 def record_asked(
@@ -353,7 +348,6 @@ def record_asked(
     presence_contact: Optional[Dict[str, Any]] = None,
     request_fingerprint: str = "",
     secret_request: Optional[Dict[str, Any]] = None,
-    _computer_offer: Optional[ComputerOffer] = None,
 ) -> Dict[str, Any]:
     """Worker-side projection write at ask time.
 
@@ -397,15 +391,13 @@ def record_asked(
         **({"presence_contact": dict(presence_contact)} if presence_contact else {}),
         **({"request_fingerprint": request_fingerprint} if request_fingerprint else {}),
         **({"secret_request": dict(secret_request)} if secret_request else {}),
-        **({"computer_offer": _computer_offer.fingerprint} if type(_computer_offer) is ComputerOffer else {}),
     }
 
     refused: Dict[str, str] = {}
 
     def _mutator(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         if prior := quizzes.get(str(quiz_id)):
-            if (request_fingerprint and prior.get("request_fingerprint") != request_fingerprint
-                    or prior.get("computer_offer") != block.get("computer_offer")):
+            if request_fingerprint and prior.get("request_fingerprint") != request_fingerprint:
                 refused["reason"] = "request_id_conflict"
             elif wait_for_answer and prior.get("wait_ended_at") and prior.get("state") == STATE_OPEN:
                 refused["reason"] = "wait_ended"

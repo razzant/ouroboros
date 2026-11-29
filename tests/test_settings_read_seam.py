@@ -399,52 +399,6 @@ def test_every_owner_endpoint_reaches_the_same_normalized_read(isolated_settings
     assert _callers(safety_settings, "_owner_update_settings") == {"_persist"}
 
 
-def test_a_catalog_posted_through_the_generic_save_persists_the_roster(monkeypatch):
-    """A roster posted through the generic Settings save must persist after the base composition:
-    the PR-era computer carry reads this save's own strict, digest-bound view (``old_settings``),
-    the same read the roster and pool judgements beside it already take — never a second loader read.
-    ``allow_empty_review_pool`` is the documented request flag (popped before the merge, never a
-    setting) so the pool judgement steps aside and the roster path itself is what is exercised."""
-    import asyncio
-    import json
-
-    from starlette.requests import Request
-
-    import ouroboros.gateway.settings as gws
-    from ouroboros.config import SETTINGS_DEFAULTS
-    from ouroboros.configured_subagents import normalize_configured_subagents
-
-    roster = json.dumps({"enabled": True, "items": [
-        {"subagent_id": "scout", "recommended_use": "a first look", "review_eligible": True,
-         "route": {"kind": "api_model", "target_id": "openai/gpt-5.5-mini"}}]})
-    saved: dict = {}
-
-    def _fake_write(payload, *, allow_elevation=False, allow_context_lowering=False,
-                    authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=()):
-        saved.clear()
-        saved.update(payload)
-        if boundary is not None:
-            boundary.commit()
-        return payload
-
-    monkeypatch.setattr(gws, "settings_read_view", lambda **_: ({**SETTINGS_DEFAULTS, **saved}, dict(saved)))
-    monkeypatch.setattr(gws, "_owner_write_settings", _fake_write)
-    monkeypatch.setattr(gws, "_unrecognised_review_models", lambda models: [])
-    monkeypatch.setattr(gws, "_apply_settings_to_env", lambda *a, **k: None)
-
-    async def _receive():
-        payload = {"OUROBOROS_SUBAGENTS": roster, "allow_empty_review_pool": True}
-        return {"type": "http.request", "body": json.dumps(payload).encode()}
-
-    request = Request({"type": "http", "method": "POST", "path": "/api/settings",
-                       "headers": [("content-type", "application/json")],
-                       "query_string": b"", "app": None}, receive=_receive)
-    response = asyncio.run(gws.api_settings_post(request))
-    assert response.status_code == 200, response.body
-    assert json.loads(response.body)["status"] == "saved"
-    assert saved["OUROBOROS_SUBAGENTS"] == normalize_configured_subagents(roster)[1]
-
-
 def test_normalize_settings_raw_is_idempotent(isolated_settings):
     """Property: a reader may apply the normalization to an already-normalized
     document — which is what the owner endpoints' locked read-modify-write does on

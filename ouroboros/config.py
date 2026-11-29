@@ -471,13 +471,12 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
         allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
-        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = ()) -> dict:
+        judge: Optional[Callable[[dict], None]] = None) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
     key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
     before any write or receipt. ``judge``, a writer's last precondition, refuses the prepared document before
-    the rooms' cognition is kept; ``unset``, the keys the writer removes afterwards, are absent where what a server
-    engine would receive is judged."""
+    the rooms' cognition is kept."""
     stored = _settings_integrity.read_settings_json_strict(SETTINGS_PATH)
     settings = _deployment_policy.prepare_write(settings, lambda: normalize_settings_raw(stored) if stored is not None else {})
     from ouroboros.review_pool_receipts import persist_write_receipts
@@ -493,9 +492,6 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
         and str(v) == str(SETTINGS_DEFAULTS.get(k, "")))}
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
-    from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
-    remote_recipients.judge_settings_write(stored if isinstance(stored, dict) else None, prepared, unset=unset, authority=(
-        allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro")))  # the checker guard's own
     _guard_safety_configuration(prepared, owner_write=allow_safety_lowering)
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro") and prepared.get("OUROBOROS_CONTEXT_MODE") == "low":
         # Cyber may author Low. Keep that explicit choice distinct from retired auto-Low.
@@ -503,12 +499,11 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in prepared:
             prepared[key] = normalize_model_role_options(key, prepared[key])[1]
-    from ouroboros import composer_cognition, remote_placement
-    remote_placement.carry_legacy_computers(prepared, stored if isinstance(stored, dict) else None)  # beside the roster
     prepared = strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
     if judge is not None:  # it refuses before the effects below: rooms' cognition, the upgrades a locked read saves
         judge(prepared)
-    composer_cognition.preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {})
+    from ouroboros.composer_cognition import preserve_project_cognition
+    preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {})
     return prepared
 
 
@@ -671,8 +666,6 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None):
     default = SETTINGS_DEFAULTS.get(key)
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]
-    if key == "OUROBOROS_SUBAGENT_COMPUTERS" and isinstance(value, dict):
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if key in _CLOSED_CHOICES:
         choice = _CLOSED_CHOICES[key](value)
         return choice if fallback is None or choice == str(value or "").strip().lower() else fallback
@@ -832,12 +825,11 @@ def load_settings(*, migrate: bool = False, strict: bool = False) -> dict:
         _release_settings_lock(fd)
 
 
-def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = False,
-                            persist_upgrades: bool = True) -> dict:
+def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = False) -> dict:
     """The same read, for a caller that ALREADY holds the (not re-entrant) settings lock: a write
-    precondition needs the effective settings as of NOW. Locked reads may persist the raw mapping plus
-    the normalized pair, never a defaults-merged document. Pass ``persist_upgrades=False`` to judge an
-    uncommitted write: read without releasing or re-acquiring the lock, but persist nothing."""
+    precondition needs the effective settings as of NOW. Only under that lock (a writer, or a
+    ``load_settings(migrate=True)`` that acquired it) are the raw compatibility upgrades persisted: the
+    raw mapping plus the normalized pair, never a defaults-merged document; a lock-free read writes nothing."""
     try:
         reader = _settings_integrity.read_settings_json_strict if strict else _settings_integrity.read_settings_json_verified
         raw = reader(SETTINGS_PATH, behind_writer=not _settings_lock_held)
@@ -848,12 +840,11 @@ def load_settings_lock_held(*, _settings_lock_held: bool = True, strict: bool = 
             raise _settings_integrity.SettingsDocumentUnknown("settings document could not be read")
         raw = None
     if isinstance(raw, dict):
-        may_persist = _settings_lock_held and persist_upgrades
-        raw = _migrate_consciousness_safety(raw, lock_held=may_persist)
+        raw = _migrate_consciousness_safety(raw, lock_held=_settings_lock_held)
         raw = normalize_and_persist_context_mode_compat(
             raw,
             settings_path=SETTINGS_PATH,
-            lock_held=may_persist,
+            lock_held=_settings_lock_held,
             guard_live_write=_guard_live_settings_write,
         )
     # An existing (even unreadable) document keeps the optional bounds it ran under.

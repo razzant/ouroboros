@@ -290,17 +290,6 @@ def engine_locator(detail: Any) -> Dict[str, Any]:
     return locator
 
 
-def recorded_engine_locator(entry) -> Optional[Dict[str, Any]]:
-    """Settlement facts plus the exact terminal observation's later, complete local fact mirror, if any."""
-    snapshot = entry.collection_attempt.get("fact_snapshot")
-    sha = entry.terminal_source.get("sha256")
-    if sha and isinstance(snapshot, dict) and snapshot.get("terminal_sha") == sha:
-        folder = snapshot.get("run_dir")
-        if isinstance(folder, str) and folder:
-            return {**(entry.engine_locator or {}), "run_dir": folder}
-    return entry.engine_locator
-
-
 # Proven-coverage ledger for staged artifacts: merged, sorted character intervals
 # actually SERVED to the reader, keyed by path, content hash and successor identity. A re-wait
 # re-stages the identical payload and must not void an honest reader's partial proof,

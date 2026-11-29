@@ -7,7 +7,7 @@ import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReason
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
 import { checkpointHasProgressRow, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
 export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
-import { compactModel, displayApiModelTarget, recordedCoordinator, routeEngine, routeIdentity } from './harness_presentation.js';
+import { compactModel, displayApiModelTarget, recordedCoordinator, routeIdentity } from './harness_presentation.js';
 import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, executorChip, normalizeTaskTerminalRecord, requestedExecutor } from './executor_card_facts.js';
 import { acceptanceIncidentClauses } from './acceptance_incident_presentation.js';
 import { fmt, tr, tx } from './i18n.js';
@@ -1005,27 +1005,24 @@ export function taskTerminalSummary(evt = {}) {
 export function modelExecutionView(fact, child = false) {
     if (!fact || typeof fact !== 'object') return null;
     const requested = compactModel(fact.requested_model || '', fact.requested_use_local);
-    const engineOf = (id, local) => (local ? '' : routeEngine(id));
-    const unplaced = (text, local) => (local ? text.replace(/^claudexor@[^:]*::/, 'claudexor::') : text);
     if (fact.source !== 'usable_solve_response') {
         return { observed: false, model: '', label: '',
-            value: requested ? `Requested ${engineOf(fact.requested_model, fact.requested_use_local) ? displayApiModelTarget(fact.requested_model) : requested} · execution not observed` : 'Execution not observed' };
+            value: requested ? `Requested ${requested} · execution not observed` : 'Execution not observed' };
     }
     const used = String(fact.used_model || '');
     const reported = String(fact.reported_model || '');
     const short = compactModel(reported || used, fact.used_local), shown = (id) => (child ? displayApiModelTarget(id) : id);
-    const requestDiffers = unplaced(routeIdentity(fact.requested_model), fact.requested_use_local) !== unplaced(routeIdentity(used), fact.used_local)
+    const requestDiffers = routeIdentity(fact.requested_model) !== routeIdentity(used)
         || (fact.requested_use_local ?? fact.used_local) !== (fact.used_local ?? fact.requested_use_local);  // an unstated lane is no switch
     // Where the short names agree with the request's, or a report under the used route's short name names another model of
     // the provider that served it, Details say the answer by the qualified id that answered (the reported one, else the
     // used route), the used route beside a different report, so no two such answers read alike; the line keeps the short name.
     const served = routeIdentity(used).split('::')[0], reportedId = routeIdentity(reported.includes('::') ? reported : `${served}::${reported}`);
     const reportCollides = reported && compactModel(reported, false) === compactModel(used, false) && reportedId !== routeIdentity(used);
-    const qualified = (requested && requestDiffers && requested === short || reportCollides) && unplaced(shown((reported || used).replace(/ \(local\)$/i, '')), fact.used_local);
+    const qualified = (requested && requestDiffers && requested === short || reportCollides) && shown((reported || used).replace(/ \(local\)$/i, ''));
     const answered = qualified ? `${qualified}${fact.used_local ? ' (local)' : ''}` : short;
-    const initial = requested && requestDiffers ? ` (initial request: ${engineOf(fact.requested_model, fact.requested_use_local) ? displayApiModelTarget(fact.requested_model)
-        : unplaced(requested === short ? routeIdentity(fact.requested_model) : requested, fact.requested_use_local)})` : '';
-    const route = (reported && reported !== used) || (engineOf(used, fact.used_local) && !qualified) ? unplaced(shown(used), fact.used_local) : '';
+    const initial = requested && requestDiffers ? ` (initial request: ${requested === short ? routeIdentity(fact.requested_model) : requested})` : '';
+    const route = reported && reported !== used ? shown(used) : '';
     return { observed: true, model: short, label: 'Last solve response',
         value: [`${answered}${initial}`, fact.provider || '', route && `route: ${route}`].filter(Boolean).join(' · ') };
 }

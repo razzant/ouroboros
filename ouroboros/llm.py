@@ -329,11 +329,9 @@ class LLMClient(
         (``deadline_utils.caller_deadline_scoped``). ``chat_conversation_id`` is
         caller-owned wire affinity, separate from cache, role and billing scope;
         no identity is inherited by other calls."""
-        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
-        check_computer_model(model, use_local, model_role)
         messages = self._normalize_system_message_placement(messages)
         with capture_attempt_ids() as attempt_ids:
             if use_local:
@@ -409,11 +407,9 @@ class LLMClient(
 
         Temperature hints, resource waiting and caller conversation identity
         follow ``chat``'s effective-route contract."""
-        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
-        check_computer_model(model, use_local, model_role)
         messages = self._normalize_system_message_placement(messages)
         no_proxy = no_proxy or transport_no_proxy()
         if use_local:

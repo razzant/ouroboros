@@ -16,15 +16,14 @@ const svg = (viewBox, body) => `<svg class="model-source-mark" viewBox="${viewBo
 const filled = ({ viewBox, path }) => svg(viewBox, `<path fill="currentColor" d="${path}"/>`);
 
 /**
- * A source's own mark facts (`{viewBox, body}`) when it has one — a subscription's program's (an engine's
- * source included, branded by that engine's own descriptor), an API key's
+ * A source's own mark facts (`{viewBox, body}`) when it has one — a subscription's program's, an API key's
  * provider's — else null, so a caller with its own neutral (Settings' home door: the cube) keeps it. A
  * subscription's `harness` is the program that presents it (harness_presentation.sourcePresentation), never its
  * opaque id.
  * @param {?{lane?: string, harness?: string, kind?: string}} source
  */
 export function ownSourceMark(source) {
-    if (source?.lane === 'subscription' || source?.lane === 'remote') {
+    if (source?.lane === 'subscription') {
         const presentation = harnessPresentation(source.harness || '');
         return presentation.generic ? null
             : { viewBox: presentation.viewBox, body: `<path fill="currentColor" d="${presentation.path}"/>` };

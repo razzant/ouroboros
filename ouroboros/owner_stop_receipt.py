@@ -123,7 +123,7 @@ def retained_run_facts(root: Any, row: Any) -> dict:
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.delegate_collection import capture_projection
     from ouroboros.delegate_continuation import terminal_continuity
-    from ouroboros.delegate_output import engine_locator, recorded_engine_locator, staged_source_path
+    from ouroboros.delegate_output import engine_locator, staged_source_path
 
     facts: dict = {"owner_task_id": row.task_id, "invocation_id": row.invocation_id,
         "route_id": row.route_id, "reason": row.terminal_reason, "superseded_by": row.superseded_by,
@@ -150,7 +150,7 @@ def retained_run_facts(root: Any, row: Any) -> dict:
             actor_tid = str(row.terminal_source.get("task_id") or row.task_id)
             detail = json.loads(read_actor_source_bytes(root, actor_tid, row.terminal_source))
             summary = custody.summary_of(detail)
-            if not recorded_engine_locator(row):  # no locator in settlement or its later collection receipt
+            if not row.engine_locator:  # SETTLED records its own; an unsettled run has only this read-back
                 facts["engine_locator"] = engine_locator(detail)
             continuity = terminal_continuity(row.run_id, summary)
             if continuity:

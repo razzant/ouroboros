@@ -21,93 +21,6 @@ class ChatModelRoute(TypedDict):
     use_local: bool
 
 
-class ComputerEntry(TypedDict):
-    """One saved computer (a remote Claudexor engine reached over SSH) as settings name it; no host contacted."""
-
-    name: str
-    label: str
-    enabled: bool  # false: "Accepts new sessions" is off; running sessions finish
-    trusted: bool  # the owner's consent, bound to the store its check proved (``remote_engines.trust_store``)
-    unconfirmed: NotRequired[List[str]]  # scopes Main and its following roles reach there now with no consent
-
-
-class RecipientConfirmation(TypedDict, total=False):
-    """The owner's answer about a server engine, beside a change (``remote_recipients``): ask for the preview
-    (``preview: true``, nothing saved) or answer one with its ``fingerprint``; ``checker`` when Safety would move;
-    ``engine`` names what already routes to that engine with no consent."""
-
-    preview: bool
-    fingerprint: str
-    checker: Literal["keep", "send"]
-    engine: str
-
-
-class RecipientRoute(TypedDict):
-    """What starts going to one recipient: the scope (``main``, ``safety``, ``light``, ``vision``,
-    ``consciousness``, ``main_chat`` or ``room`` for a chat's own model, ``work`` or ``work_safety`` for one work's calls or checks), the
-    role and model it is, and in which words."""
-
-    scope: str
-    role: str
-    model: str
-    carries: str
-    follows: NotRequired[str]  # an empty slot follows ``main`` (Safety: ``light``, then Main)
-    room: NotRequired[str]
-    room_name: NotRequired[str]
-    rooms_following: NotRequired[List[str]]  # Main's scope: the rooms that follow Main now
-
-
-class RecipientEngine(TypedDict):
-    """One recipient: a server engine as this Mac reaches it (address, home, the store and SSH principal its trust is
-    bound to) and the model source used there; another source is another recipient."""
-
-    engine: str
-    label: str
-    ssh_host: str
-    engine_home: str
-    store: str
-    principal: str
-    source: str
-    sends: List[RecipientRoute]
-
-
-class RecipientChecker(TypedDict):
-    """Where Safety's checks go when the change would move them: the checker it has now (``previous``: its model,
-    place, what it follows and ``readiness`` configured, missing or unknown) and whether each answer is open here."""
-
-    previous: Dict[str, Any]
-    keep: bool
-    send: bool
-    keep_reason: NotRequired[str]
-    send_reason: NotRequired[str]
-
-
-class RecipientsPreview(TypedDict):
-    """What newly goes to server engines with no consent (``remote_recipients``); ``needed`` when the owner must
-    answer it; ``checker`` when Safety's checks would move."""
-
-    needed: bool
-    recipients: List[RecipientEngine]
-    fingerprint: str  # "" when nothing needs an answer
-    checker: NotRequired[RecipientChecker]
-
-
-class ComputersState(TypedDict):
-    """``/api/state``'s ``computers``: where new agent sessions start (``remote_placement.state_view``)."""
-
-    this_computer: str  # this computer's own name (``remote_identity.this_computer_name``)
-    new_sessions: str  # the Settings default: "" or "local" for this computer, else a computer's name
-    agents: Dict[str, str]  # each agent's own Computer, ``{subagent_id: name}``
-    engines: List[ComputerEntry]
-    order: str  # the one sentence naming the order of the three levels
-
-
-class ComputersFields(TypedDict):
-    """``/api/state``'s placement field, inherited by ``contracts.StateResponse`` (``remote_placement``)."""
-
-    computers: Optional[ComputersState]  # where new agent sessions start; null: unread, never "this computer"
-
-
 # The owner's cited words or pressed label, kept as authored (CLIENT_CONTRACT §5).
 class CitedModelWords(TypedDict):
     """Up to 1024 Unicode characters of the verified span; clipped says whether more was retained."""
@@ -193,7 +106,6 @@ class TaskModelRequest(TypedDict):
     model: NotRequired[str]  # `set` only.
     use_local: NotRequired[bool]  # `set` only.
     processing: NotRequired[ProcessingTier]  # action ``processing`` only: the work's own tier from its next call
-    recipient_confirmation: NotRequired[RecipientConfirmation]  # ``set`` on a server engine: the owner's answer
 
 
 class TaskModelResponse(TypedDict):
@@ -202,15 +114,6 @@ class TaskModelResponse(TypedDict):
     applied: Literal["next_step", "at_start"]  # a running work switches at its next step, a queued one starts on it.
     lead: NotRequired[WorkLead]  # every model act
     processing: NotRequired[WorkProcessing]  # a tier act
-
-
-class TaskModelRecipientRefusal(TypedDict):
-    """409 before a model act is accepted: preview or consent needed for a server engine."""
-
-    error: str
-    task_id: str
-    reason_code: Literal["remote_recipient_unconfirmed", "remote_recipient_preview"]
-    recipients: RecipientsPreview
 
 
 class ChatModelChoice(TypedDict):
@@ -241,21 +144,17 @@ class MainBindingConditions(TypedDict):
     USE_LOCAL_MAIN: str
     OUROBOROS_MODEL_ACCOUNTS: str
     OUROBOROS_MODEL_PROCESSING_PREFERENCES: str
-    # JSON [model, local, pin, store, fingerprint]; a named server pin also carries its observed tier as the sixth
-    # field ("listed" or "unknown"). Auto binds no membership.
-    ultrafast: NotRequired[str]
+    ultrafast: NotRequired[str]  # confirmed JSON [model, local, pin, store, fingerprint]; Auto binds no membership
     connection: NotRequired[str]  # required where Ultrafast is written or carried on an API connection
 
 
 class OwnerChatModelRequest(ChatModelChoice):
     """``POST /api/owner/chat-model``: the model new work starts on in the named Project, or with ``scope`` in the
     Main chat (which a new room copies). It never writes Main the role: a body naming neither is an older page's
-    write of that role and is refused (400, reload). A server model can return 409 with the exact recipient to show;
-    repeat the same choice with ``recipient_confirmation`` to confirm only the named chat or room."""
+    write of that role and is refused (400, reload)."""
 
     project_id: NotRequired[str]
     scope: NotRequired[Literal["main_chat"]]  # the Main chat's own choice; never beside project_id
-    recipient_confirmation: NotRequired[RecipientConfirmation]
 
 
 class OwnerChatModelResponse(TypedDict):

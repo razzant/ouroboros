@@ -27,12 +27,11 @@ import { isDoorId, mountSettingsHome, settingsTitle } from './settings_home.js';
 import { retireMcpStatusRead } from './mcp_settings.js';
 import { extensionsPageOf, settingsPageFor } from './settings_pages.js';
 import { createSectionLevels, isVisible as visible } from './section_levels.js';
-import { HAND_WRITTEN, HOME_ROWS } from './settings_rows.js';
+import { HOME_ROWS } from './settings_rows.js';
 import { resetSecretReveals } from './settings_secrets.js';
 // The page modules: each registers its family when it is imported (settings_pages.js).
 import './settings_ui.js';
 import './settings_accounts.js';
-import './settings_computers.js';
 import './subagents_settings.js';
 import './model_roles.js';
 import './settings_local_model.js';
@@ -47,15 +46,9 @@ function readLastFirst() {
 
 const quoted = (value) => String(value).replace(/["\\]/g, '\\$&');
 
-// Moved addresses. Before Extensions, the global tool timeout lived beside the MCP timeout on Tools; Claudexor engines,
-// an engine's page (`accounts/engine/<name>`) and their rows lived under Accounts and keys.
-function settingsTarget(path, row) {
-    const target = String(path || '');
-    if (target === 'tools' && row === 'OUROBOROS_TOOL_TIMEOUT_SEC') return 'computer/advanced';
-    if (target === 'accounts' && HAND_WRITTEN.some((each) => each.id === row && each.page === 'engines')) return 'engines';
-    const engine = /^accounts\/engine(\/.*)?$/.exec(target);
-    return engine ? `engines${engine[1] || ''}` : target;
-}
+// Before Extensions, the global tool timeout lived beside the MCP timeout on Tools.
+const settingsTarget = (path, row) => path === 'tools' && row === 'OUROBOROS_TOOL_TIMEOUT_SEC'
+    ? 'computer/advanced' : String(path || '');
 
 export function initSettings(ctx = {}) {
     const { state, ws, layers = null, setBeforePageLeave, showPage, openExtensions, openDashboardTab, stateSnapshots } = ctx;

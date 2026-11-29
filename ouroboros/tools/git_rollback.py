@@ -26,17 +26,6 @@ def _git(repo_dir: pathlib.Path, *args: str) -> Tuple[int, str]:
     return result.returncode, result.stdout.strip()
 
 
-def _remote_impact(repo_dir: pathlib.Path, resolved: str) -> str:
-    """The same report every code-changing door says in Main (``remote_engines.downgrade_report``), when the target
-    does not know connected computers; "" otherwise or when it cannot be read."""
-    try:
-        from ouroboros.remote_engines import downgrade_report, target_kinds
-
-        return "".join(f"  {line}\n" for line in downgrade_report(target_kinds(repo_dir, resolved))["lines"])
-    except Exception:
-        return ""
-
-
 def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) -> str:
     """Preview the reset, or request it from the supervisor (the UI door's procedure)."""
     target = (target or "").strip()
@@ -49,7 +38,6 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
         return f"⚠️ ROLLBACK_ERROR: git rev-parse failed: {e}"
     if rc != 0:
         return f"⚠️ ROLLBACK_ERROR: Cannot resolve '{target}' — not a valid tag or SHA."
-    remote = _remote_impact(repo_dir, resolved)
     if not confirm:
         try:
             msg = _git(repo_dir, "log", "-1", "--format=%s", resolved)[1]
@@ -60,8 +48,7 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
             f"Will reset current branch to {target} ({resolved[:8]}):\n"
             f"  Target commit: {msg}\n"
             f"  Current HEAD:  {head_sha[:8]}\n\n"
-            + (f"Connected computers after this change:\n{remote}\n" if remote else "")
-            + "A rescue snapshot of any uncommitted changes will be created first; every running task is "
+            "A rescue snapshot of any uncommitted changes will be created first; every running task is "
             "interrupted and the server restarts.\n"
             "Call again with confirm=true to proceed."
         )
@@ -76,9 +63,7 @@ def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) ->
     log.info("rollback_request emitted: %s (%s)", target, resolved[:8])
     return (f"✅ Rollback to {target} ({resolved[:8]}) requested. The supervisor stops every running task "
             "(this one included), restores the checkout — or records the authority switch an older tree needs "
-            "and performs it at the restart exit — and restarts the server."
-            + (f"\nConnected computers after this change (also said in Main before the code changes):\n{remote}"
-               if remote else ""))
+            "and performs it at the restart exit — and restarts the server.")
 
 
 def get_tools() -> List[ToolEntry]:

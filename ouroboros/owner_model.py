@@ -153,48 +153,17 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
             if request_id in receipts:
                 duplicate = True
                 return None
-            from ouroboros import remote_recipients as recipients
-            raw_lead = (row.get("metadata") or {}).get("lead")
-            carrier = route_choice.lead_snapshot(raw_lead)
-            category = str(row.get("usage_category") or (row.get("metadata") or {}).get("usage_category") or "")
-            kept = False  # set or keep: the start stamp names the very recipient the new lead reaches
+            carrier = route_choice.lead_snapshot((row.get("metadata") or {}).get("lead"))
             if action in {"return", "wait", "keep"} and (not running or fact.get("basis") != "fallback"):
                 raise ModelActRefused("model_action_state")
-            if action in {"return", "wait"}:
-                verified = recipients.verify_work_recipient(raw_lead)  # raises on unreadable settings: never mints
-                primary = recorded_primary(row)
-                if refusal := recipients.work_choice_refusal(
-                        root, task_id, primary["model"], primary["use_local"], category,
-                        own=True, role=primary["role"], task=row, durable=True):
-                    raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
-                if carrier and verified:
-                    carrier = {**carrier, ("recipient" if carrier["source"] == "owner" else recipients.OWNER_RECIPIENT_KEY): verified}  # where the owner's card was kept
-            elif action == "follow":
+            if action == "follow":
                 carrier = {"source": "main"}
             elif action in {"set", "keep"}:
                 chosen = body if action == "set" else fact
                 carrier = {"source": source, "model": chosen["model"], "use_local": chosen.get("use_local", False)}
-                cited = source in route_choice.CITED_LEAD_SOURCES
-                if cited:
+                if source in route_choice.CITED_LEAD_SOURCES:
                     carrier["cited"] = body["cited"]
-                if not cited and isinstance(body.get("recipient"), dict):
-                    verified = recipients.verify_work_recipient(body["recipient"], carrier["model"], use_local=carrier["use_local"])
-                    if verified is None:
-                        raise ModelActRefused("model_action_state")
-                    carrier["recipient"] = verified  # confirmed on the card for set or keep
-                # Nothing new is confirmed here (words never confirm): the choice stands only on what this work's next send
-                # would accept for its lead (its room's or Main's consent, its own card, its start stamp).
-                elif refusal := recipients.work_choice_refusal(root, task_id, carrier["model"], carrier["use_local"],
-                                                               category, own=True, role="lead", task=row, durable=True):
-                    if cited:
-                        raise ModelActRefused("remote_recipient_unconfirmed")
-                    raise recipients.RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, refusal)
-                # What spoke for the very recipient the new lead reaches stays with it; a confirmation made now wins.
-                card, kept = recipients.kept_consents(raw_lead, (row.get("metadata") or {}).get(recipients.STARTED_KEY), carrier)
-                carrier = {**card, **carrier}
             metadata = {**(row.get("metadata") or {}), **({"lead": carrier} if carrier else {})}
-            if action == "follow" or (action in {"set", "keep"} and not kept):
-                metadata.pop(recipients.STARTED_KEY, None)
             if action == "follow":
                 metadata["model_role"] = "main"
             projected = project_lead(fact, {"metadata": metadata, "owner_model": {"request_id": request_id, "action": action}}, queued=not running)
@@ -208,8 +177,6 @@ def admit(task_id: str, body: dict, *, source: str = "owner") -> tuple[dict, dic
 
         stored = patch_document(root, task_id, mutate)
         task["metadata"] = {**(task.get("metadata") or {}), **copy.deepcopy(stored["metadata"])}
-        if "started_recipient" not in stored["metadata"]:
-            task["metadata"].pop("started_recipient", None)  # the live mirror clears what the document cleared
         task["owner_model"] = copy.deepcopy(stored["owner_model"])
         result = copy.deepcopy(stored["owner_model"]["receipts"][request_id])
         current = copy.deepcopy(task)
@@ -262,10 +229,6 @@ def preserve_carrier(existing: Mapping, fields: dict) -> dict:
     if carrier is not None and isinstance(fields.get("metadata"), dict):
         fields = {**fields, "metadata": {**fields["metadata"], "lead": copy.deepcopy(carrier)}}
     held = existing.get("metadata") or {}
-    if (existing.get("owner_model") or "started_recipient" in held) and isinstance(fields.get("metadata"), dict):
-        fields = {**fields, "metadata": {key: value for key, value in fields["metadata"].items() if key != "started_recipient"}}
-        if "started_recipient" in held:
-            fields["metadata"]["started_recipient"] = copy.deepcopy(held["started_recipient"])
     if (existing.get("owner_processing") or PROCESSING_KEY in held) and isinstance(fields.get("metadata"), dict):
         fields = {**fields, "metadata": {key: value for key, value in fields["metadata"].items() if key != PROCESSING_KEY}}
         if PROCESSING_KEY in held:  # absent after the owner's Default: an older copy cannot bring it back
@@ -282,14 +245,6 @@ def preserve_carrier(existing: Mapping, fields: dict) -> dict:
     return fields
 
 
-def primary_target(ctx: Any) -> tuple[str, bool, str]:
-    """Exact ``(model, use_local, role)`` that ``primary_action`` binds, honoring ``waiter.overrides[role]``."""
-    route = ctx.primary_route
-    waiter = getattr(ctx, "model_wait_context", None)
-    chosen = ((getattr(waiter, "overrides", None) or {}).get(route["role"]) or {})
-    return str(chosen.get("model") or route["model"]), bool(chosen.get("use_local", route["use_local"])), route["role"]
-
-
 def primary_action(ctx: Any, action: str) -> str:
     """The same symbolic return/wait for the mind's tool and the owner's card."""
     from ouroboros.lead_fact import requested_return
@@ -298,7 +253,9 @@ def primary_action(ctx: Any, action: str) -> str:
     route = ctx.primary_route
     waiter = getattr(ctx, "model_wait_context", None)
     chosen = ((getattr(waiter, "overrides", None) or {}).get(route["role"]) or {})
-    ctx.active_model_override, ctx.active_use_local_override, ctx.active_role_override = primary_target(ctx)
+    ctx.active_model_override = str(chosen.get("model") or route["model"])
+    ctx.active_use_local_override = bool(chosen.get("use_local", route["use_local"]))
+    ctx.active_role_override = route["role"]
     ctx.route_wait_on_primary = action == "wait"
     ctx.route_choice = route_choice.explicit("wait_card") if chosen else route_choice.opening_choice(ctx)
     return (f"primary route {ctx.active_model_override}{' (local)' if ctx.active_use_local_override else ''}"
@@ -315,9 +272,7 @@ def read_current(ctx: Any) -> dict:
 
 
 def waiting_wake(waiter: Any) -> str | None:
-    """A refused call's resource wait can yield to the loop; a sent call never polls this. It yields to a durable owner
-    act on this work's model, and to a move of the role the turn follows (a Settings save of Main, the Remote switch:
-    ``route_choice.following_moved``), which the next round's handover applies."""
+    """A refused call's resource wait can yield to the loop; a sent call never polls this."""
     from pathlib import Path
     from ouroboros.owner_mailbox import KIND_OWNER_MODEL, OwnerMailboxPeek, drain_owner_entries
     from ouroboros.store import StoreBusy, acquisition_budget
@@ -325,8 +280,6 @@ def waiting_wake(waiter: Any) -> str | None:
     ctx = waiter.tool_context
     if ctx is None:
         return None
-    if route_choice.following_moved(ctx):
-        return route_choice.ROUTE_MOVED_WAKE
     seen = set(getattr(ctx, "_loop_mailbox_seen_ids", ()) or ())
     root = Path(waiter.drive_root)
     applied = getattr(ctx, "_owner_model_applied_id", None)
@@ -365,28 +318,18 @@ def apply_current(ctx: Any) -> bool:
             ctx._route_facts_pending = " ".join(filter(None, [getattr(ctx, "_route_facts_pending", ""), tier_words]))
     if not request_id:
         return False
-    row_meta = row.get("metadata") or {}
-    raw_lead = row_meta.get("lead")
-    carrier = route_choice.lead_snapshot(raw_lead)
-    held = ("recipient" if carrier["source"] == "owner" else "owner_recipient"
-            if carrier["source"] in route_choice.CITED_LEAD_SOURCES else "") if carrier else ""
-    if held and isinstance(raw_lead, Mapping) and isinstance(raw_lead.get(held), Mapping):
-        carrier = {**carrier, held: copy.deepcopy(dict(raw_lead[held]))}  # the owner's card, as the document keeps it
+    carrier = route_choice.lead_snapshot((row.get("metadata") or {}).get("lead"))
     primary = recorded_primary(row)
     model, local, role = primary["model"], primary["use_local"], primary["role"]
     following = role != "lead"
     ctx.task_metadata = {**(getattr(ctx, "task_metadata", None) or {})}
     ctx.task_metadata.pop("model_role", None)
-    if slot := row_meta.get("model_role"):
+    if slot := (row.get("metadata") or {}).get("model_role"):
         ctx.task_metadata["model_role"] = slot
     if carrier:
         ctx.task_metadata["lead"] = carrier
     else:
         ctx.task_metadata.pop("lead", None)
-    if "started_recipient" in row_meta:
-        ctx.task_metadata["started_recipient"] = copy.deepcopy(row_meta["started_recipient"])
-    else:
-        ctx.task_metadata.pop("started_recipient", None)
     ctx.task_model_override = None if following else model
     ctx.task_use_local_override = None if following else local
     ctx.task_route_source = carrier["source"] if carrier and not following else None
@@ -403,9 +346,6 @@ def apply_current(ctx: Any) -> bool:
             # An older wait-card choice belongs to the primary it replaced.
             waiter.overrides.pop("lead", None)
             waiter.overrides.pop(role, None)
-            if isinstance(getattr(waiter, "recipients", None), dict):
-                waiter.recipients.pop("lead", None)
-                waiter.recipients.pop(role, None)
         ctx.route_choice = route_choice.opening_choice(ctx)
         ctx.active_model_override, ctx.active_use_local_override, ctx.active_role_override = model, local, role
         ctx.route_wait_on_primary = False
