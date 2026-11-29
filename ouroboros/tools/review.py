@@ -171,8 +171,8 @@ def _preflight_check(commit_message: str, staged_files: str,
     # active_staged excludes deletions for companion-file checks.
     staged_set = {path for _, path in file_status}
     active_staged = {path for status, path in file_status if status != "D"}
-    # Added/Copied count as new modules; renames do not.
-    new_files = {path for status, path in file_status if status in ("A", "C")}
+    # Added and copied paths are new; a rename's new path is too (every caller hands it as an added path already).
+    new_files = {path for status, path in file_status if status in ("A", "C", "R")}
     from ouroboros.commit_admission import release_metadata_diagnostics, format_release_metadata_preflight
     release_error = format_release_metadata_preflight(release_metadata_diagnostics(
         repo_dir, sorted(active_staged), source="index",
@@ -187,31 +187,50 @@ def _preflight_check(commit_message: str, staged_files: str,
     # comment-only .py diff refused for missing tests). See docstring —
     # CHECKLISTS.md items 4/12 own these duties semantically.
 
-    # New logic modules require active ARCHITECTURE.md update.
-    new_logic_files = [
-        f for f in new_files
-        if f.startswith(("ouroboros/", "supervisor/")) and f.endswith(".py")
-    ]
-    # The Architecture book is the obligation, not one file: a new module is
-    # documented in the CHAPTER that owns its subsystem, and demanding an
-    # entrypoint edit would only buy a membership-list touch that documents
-    # nothing. Any staged source of the book satisfies it.
-    from ouroboros.reference_books import BOOK_ENTRYPOINTS, book_entrypoint_for
+    # A new runtime module owes what makes it a row of the live map: its `[modules]` entry in the manifest of this
+    # same subject, and a docstring lead (`module_map` reads both). Whether the hand-kept directory (§1.1) and its
+    # owning manual say enough is the reviewer's judgment: the diff pulse says whether the change touches them, and
+    # no manual edit is demanded here, since a mandatory touch buys an edit that documents nothing (BIBLE P3:
+    # review coverage is diagnostic, never a veto). ``repo_dir``'s index is the subject, a frozen base..head
+    # review's isolated checkout included; an index that cannot be read is unavailable evidence, never a pass.
+    # A package's `__init__.py` owes its row but no docstring lead.
+    from ouroboros.code_shape_facts import runtime_module
 
-    architecture_entrypoint = BOOK_ENTRYPOINTS["architecture"]
-    documented = any(
-        book_entrypoint_for(staged) == architecture_entrypoint for staged in active_staged
-    )
-    if new_logic_files and not documented:
-        return (
-            "⚠️ PREFLIGHT_BLOCKED: New files added in ouroboros/ or supervisor/ "
-            "but no source of the Architecture book is staged.\n"
-            "  New structural additions must be documented in the Architecture book "
-            f"(`{architecture_entrypoint}` or a `docs/architecture/` chapter) "
-            "(Bible P6: authenticity / architectural mirror).\n"
-            f"  New files: {new_logic_files[:5]}\n"
-            f"  Currently staged: {', '.join(sorted(staged_set)) or '(none)'}"
-        )
+    new_logic_files = sorted(f for f in new_files if runtime_module(f))
+    if new_logic_files:
+        import ast
+
+        from ouroboros.code_intelligence_architecture import DOMAIN_MANIFEST_RELPATH, load_domain_manifest
+
+        problems, unread, bare, listed = [], [], [], None
+        try:
+            manifest_text = _git_show_staged(repo_dir, DOMAIN_MANIFEST_RELPATH)
+            listed = load_domain_manifest(pathlib.Path(repo_dir), manifest_text).modules if manifest_text is not None else {}
+        except ValueError as exc:
+            problems.append(f"`{DOMAIN_MANIFEST_RELPATH}` does not parse: {exc}")
+        except Exception as exc:
+            unread.append(f"`{DOMAIN_MANIFEST_RELPATH}`: {exc}")
+        if listed is not None and (unlisted := [f for f in new_logic_files if f not in listed]):
+            problems.append(f"no `[modules]` row in `{DOMAIN_MANIFEST_RELPATH}` for: {unlisted[:5]}")
+        for path in new_logic_files:
+            try:
+                source = None if pathlib.PurePosixPath(path).name == "__init__.py" else _git_show_staged(repo_dir, path)
+                if source is not None and not (ast.get_docstring(ast.parse(source)) or "").strip():
+                    bare.append(path)
+            except SyntaxError:
+                pass  # the syntax preflight names it
+            except Exception as exc:
+                unread.append(f"`{path}`: {exc}")
+        if bare:
+            problems.append(f"no module docstring (the map's lead for the module) in: {bare[:5]}")
+        if problems or unread:
+            rows = ("\n".join(f"  - {line}" for line in (*problems, *(f"Unavailable: {u}" for u in unread)))
+                    + f"\n  Currently staged: {', '.join(sorted(staged_set)) or '(none)'}")
+            if unread:  # each marker a literal first line: an interpolated one could be recorded as a success
+                return ("⚠️ PREFLIGHT_UNAVAILABLE: the subject's index could not be read to check that a new module "
+                        "in ouroboros/ or supervisor/ is a row of the body's live map (Bible P6):\n" + rows)
+            return ("⚠️ PREFLIGHT_BLOCKED: a new module in ouroboros/ or supervisor/ is not yet a row of the body's "
+                    "live map (Bible P6):\n" + rows)
 
     # conftest.py must not contain collectable module-level tests.
     conftest_files = [f for f in active_staged if pathlib.Path(f).name == "conftest.py"]
@@ -709,7 +728,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     owner_words, execution = owner_words_text(ctx), dict(getattr(ctx, "_preflight_execution", None) or {})
     # The same subject lines on every seat's brief: its growth, then the selected composition's attribution gap.
     from ouroboros.mutation_attribution import selection_disclosure
-    pulse = "\n\n".join(line for line in (review_subject_pulse(target_repo, layer, subject),
+    pulse = "\n\n".join(line for line in (review_subject_pulse(target_repo, layer, subject, frozen),
                                           selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
     goal_section = build_goal_section(goal, scope, commit_message, owner_words, execution_section(execution), pulse)
     scope_section = build_scope_section(scope)
@@ -737,6 +756,11 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         governance, task_evidence_compact, words_section = governance.fallback, False, full_words
     full_words = words_section
     _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
+
+    def _settle(candidate):  # the fit ladder's last word on what the inline share selected
+        nonlocal governance
+        governance = candidate
+    _assemble_prompt.governance, _assemble_prompt.settle = (lambda: governance), _settle
 
     # P3 stays one-pass. The api pack, its fit ladder and the fixed_overflow
     # gate exist ONLY for the api rows (5.2/5.7): a retrieving row reads with

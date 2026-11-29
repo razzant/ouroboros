@@ -50,7 +50,8 @@ def configuration_view(config, catalogs):
 
 
 def register(api):
-    from .driver import INITIAL_TOOLS, call_tools, run
+    from .call_setup import INITIAL_TOOLS, call_tools
+    from .driver import run
     from ouroboros.utils import atomic_write_json
 
     state_dir = Path(api.get_state_dir())

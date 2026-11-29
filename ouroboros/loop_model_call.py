@@ -22,7 +22,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import task_pacing
+from ouroboros import task_pacing, routing_wait
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _restore_context_fit_usage, _snapshot_context_fit_usage,
                                       cited_limit_refusal, main_input_anchor, measured_units, record_input_anchor,
@@ -710,7 +710,7 @@ def _shown(plan: Any, mode: str) -> Dict[str, str]:
     """A checkpoint's mode and books as every surface names them (``physical_attempt_context.shown_mode``)."""
     from ouroboros.physical_attempt_context import shown_mode
 
-    effective, books = shown_mode(str(mode), compact=bool(getattr(getattr(plan, "core", None), "compact_reference_docs", False)))
+    effective, books = shown_mode(str(mode))
     return {"effective_mode": effective, "books": books}
 
 
@@ -1082,13 +1082,25 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict):
     return PreparedModelCall(kwargs, physical, current_physical_attempt_predicate())
 
 
+def map_at_parts(view: Any) -> bool:
+    """Whether a projection carries the Body Map at its parts and addresses (its receipt, never the mode's name)."""
+    from ouroboros.memory_floor import BOOK_MAPS
+
+    return any(row.get("section_id") in BOOK_MAPS for row in (view.memory_facts or {}).get("host_sections_addressed") or ())
+
+
 def _reproject_actual_overflow_low(ctx: _RoundModelCallContext, *, books_must_save: bool = False) -> None:
-    """Size recovery lowers Max's books; a smaller physical frame may require Nano.
+    """Size recovery's books rung: the Body Map at its parts and addresses, which is all that rung has to give since
+    the books left every prompt (the tools stay). From Max that is the Low frame; a frame already below Max keeps its
+    mode and takes the same step; a smaller physical frame may require Nano. A walk that neither stepped the Map nor
+    left the request's own text smaller (the Map already stood at its parts, or this actor has no reader for its full
+    text: the Low frame then only adds its note) changes and announces nothing; one that saved without the Map's
+    step is named as memory shown coarser, never as the Map.
 
     Low keeps the refused Max view's memory level, never its unsent startup view (``select_mode``)."""
-    if ctx.active_context_mode != "max" or ctx.context_fit_plan is None:
+    if ctx.context_fit_plan is None or map_at_parts(ctx.context_fit_plan.projection(active := str(ctx.active_context_mode or "max"))):
         return
-    plan = ctx.context_fit_plan
+    plan, books_must_save = ctx.context_fit_plan, books_must_save and active == "max"  # the measured price check compares frames
     fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True)
     window = fit.measurement.capacity_total_tokens
     trials = (route_schema_trials(ctx.tools, ctx.messages, ctx.tool_schemas, "max", plan.model, plan.provider == "local")
@@ -1096,13 +1108,18 @@ def _reproject_actual_overflow_low(ctx: _RoundModelCallContext, *, books_must_sa
     rebound = plan.reproject_for_route(
         window_tokens=window or 0, known_window=window is not None,
         ratio=fit.measurement.measurement_density, output_reserve=int(plan.output_reserve_tokens),
-        tool_schemas=ctx.tool_schemas, start_mode="max", current_messages=ctx.messages, select_mode="low",
+        tool_schemas=ctx.tool_schemas, start_mode=active, current_messages=ctx.messages,
+        select_mode="low" if active == "max" else active,
         tool_frames=(lambda selected: trials(selected).price()) if trials else None,
         measured_input_tokens=fit.measurement.reprojection_input_tokens, admitted=True, books_must_save=books_must_save,
+        books_rung=True,
         unsent_start=start_unread(ctx.tools._ctx, ctx.accumulated_usage),
         reasoning_effort=str(getattr(ctx, "active_effort", "") or ""))  # the shape the round measured
-    if (mode := rebound.initial_mode) == ctx.active_context_mode:
-        return  # a non-saving map trial is not a rewrite or a contribution from the books rung
+    before, after = plan.projection(active), rebound.projection(mode := rebound.initial_mode)
+    stepped = map_at_parts(after)
+    if not stepped and (after.system_content_json == before.system_content_json
+                        or len(after.system_content_json) > len(before.system_content_json)):
+        return  # nothing stepped and nothing got smaller: not a rewrite or a contribution from the books rung
     ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = rebound
     ctx.messages[:] = rebound.reproject_transcript(ctx.messages, mode)
     if trials:
@@ -1112,7 +1129,7 @@ def _reproject_actual_overflow_low(ctx: _RoundModelCallContext, *, books_must_sa
     ctx.tools._ctx.messages = ctx.messages
     _adopt_view_facts(ctx.tools._ctx, ctx.context_fit_plan, mode)
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
-        "checkpoint_kind": "context_fit_low_retry",
+        "checkpoint_kind": "context_fit_low_retry" if stepped else "context_memory_coarsened",
         "round": ctx.round_idx,
         "route_fp": str(getattr(ctx.context_fit_plan, "route_fp", "") or ""),
         "preferred_mode": str(getattr(ctx.context_fit_plan, "preferred_mode", "") or ""),
@@ -1177,73 +1194,6 @@ def _emit_overflow_retry_skipped(ctx: _RoundModelCallContext, reason: str, *, ru
         "reason": reason,
         **({"rung": rung} if rung else {}),
     })
-
-
-ROUTING_RECEIPTS_HEADER = "[ROUTING_RECEIPTS]"
-
-
-def _append_routing_receipts(ctx: _RoundModelCallContext) -> bool:
-    """Show the model, at this boundary, the routing acts recorded for the owner message(s) it
-    answers and the recorded outcome of its own acts whose tool result was unconfirmed
-    (``ToolContext.unconfirmed_routing_acts``, read by exact ids even where no owner message
-    carries them): one append-only host row in the projection every reader shares
-    (``routing_wait.routing_act_fields``), only when it changed what the model already read.
-    """
-    tool_ctx = ctx.tools._ctx
-    meta = getattr(tool_ctx, "task_metadata", None)
-    meta = meta if isinstance(meta, dict) else {}
-    delivery = getattr(tool_ctx, "last_owner_delivery", None)
-    message = meta.get("client_message_id")
-    contract = meta.get("routing_contract") if isinstance(meta.get("routing_contract"), dict) else {}
-    room, ref = contract.get("source_chat_id"), meta.get("origin_message_ref")
-    if room is None and isinstance(ref, dict) and ref.get("client_message_id") == message:
-        room = ref.get("chat_id")
-    from ouroboros.chat_annotations import receipt_source_room, routing_source_address
-    from ouroboros.chat_references import TURN_ADDRESS
-    room = receipt_source_room(ref, message, room)
-    address = routing_source_address(ref, room, message)
-    sources = ([(room, message, address)] if message and not meta.get("origin_suppressed")
-               and (address or not meta.get(TURN_ADDRESS)) else [])
-    if isinstance(delivery, dict) and delivery.get("client_message_id") and not delivery.get("origin_suppressed"):
-        sources.append((delivery.get("chat_id"), delivery["client_message_id"], delivery.get("source_row_address", "")))
-    own = [ref for ref in getattr(tool_ctx, "unconfirmed_routing_acts", None) or [] if isinstance(ref, dict)]
-    root = (getattr(tool_ctx, "budget_drive_root", "") or meta.get("budget_drive_root") or ctx.drive_root
-            or getattr(tool_ctx, "drive_root", None))
-    if not (sources or own) or not root or str(meta.get("delegation_role") or "") == "subagent":
-        return False
-    try:
-        from ouroboros.routing_wait import append_own_routing_acts, message_routing_acts, routing_act_lines as lines
-
-        root = pathlib.Path(str(root))
-        acts = message_routing_acts(root, sources)
-        replyable = append_own_routing_acts(root, own, acts)
-        if replyable:
-            tool_ctx._confirmed_reply_works = {*getattr(tool_ctx, "_confirmed_reply_works", ()), *replyable}
-    except Exception:
-        log.debug("routing receipts unreadable at the model boundary", exc_info=True)
-        return False
-    current = lines(acts)
-    shown: Optional[List[str]] = None
-    for message in reversed(ctx.messages):
-        text = message.get("content") if isinstance(message, dict) and message.get("role") == "user" else None
-        if isinstance(text, str) and text.startswith(ROUTING_RECEIPTS_HEADER):
-            shown = [line for line in text.splitlines() if line.startswith("- ")]
-            break
-    if shown is None:  # what the turn's own metadata already showed it at start
-        startup = contract.get("message_routing_acts") or (
-            [contract["message_routing_receipt"]] if isinstance(contract.get("message_routing_receipt"), dict) else [])
-        shown = lines([act for act in startup if isinstance(act, dict)])
-    if not current or current == shown:
-        return False
-    ctx.messages.append({"role": "user", "content": "\n".join([
-        f"{ROUTING_RECEIPTS_HEADER} Routing acts recorded so far for the owner message(s) this turn answers "
-        "and late outcomes of its own unconfirmed acts, oldest first — receipts from the routing rail; "
-        "each row identifies the work and its recorded outcome.",
-        *current,
-        *(f"To confirm your handoff to {work}, use finish_task(about_work={work!r}, …)." for work in sorted(replyable)),
-        "Not listed: another turn's act under its own agent-steer id, or an act keyed only to a task id; "
-        "neither links to this message."])})
-    return True
 
 
 def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False) -> bool:
@@ -1341,7 +1291,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         ctx.tools._ctx._route_facts_pending = ""
         _loop()._append_or_merge_user_message(ctx.messages, facts)
     _fit_route_tool_ceiling(ctx)
-    _append_routing_receipts(ctx)
+    routing_wait.append_routing_receipts(ctx)
     from ouroboros.project_placement import append_placement_notice
     append_placement_notice(ctx.tools._ctx, ctx.messages)
     _project_wake_input(ctx)
@@ -1568,8 +1518,8 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
     pass still owes (all when unknown). The floor lowers memory's granularity for the rest and the slack, which
     only memory detail and ordinary host forms pay, a whole-or-outline section (``memory_floor``) only a measured
     excess: granularity changes, coverage stays (BIBLE P1). Unknown, it asks a known window's deficit, else that
-    window's slack, else memory detail alone. A measured floor tries maps if tellings miss; the second pass's
-    books rung remains for an unmeasured first pass, and memory's rest can then ask everything.
+    window's slack, else memory detail alone. A measured floor takes the Body Map's parts if tellings miss (from Max:
+    the Low frame); the second pass's books rung remains for an unmeasured first pass, and memory's rest can then ask everything.
     """
     slack = _refusal_window(ctx, fit)[2] if slack is None else slack
     if step in ("host_copies", "bodies", "unseen_bodies"):
@@ -1578,8 +1528,8 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
             return None  # the measured excess is paid; memory pays the slack
         receipt = _run_emergency_address_pass(ctx, fit, rung=step, goal_tokens=goal)
         return max(0, int(receipt.reclaimed_tokens or 0)) if receipt.status == "applied" else None
-    if step not in ("floor", "memory_rest", "books") or (step == "books" and ctx.active_context_mode != "max"):
-        return None  # outside Max the books already show as navigation
+    if step not in ("floor", "memory_rest", "books"):
+        return None
     current = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) if step == "books" else fit
     before = (current or fit).measurement.estimated_input_tokens
 
@@ -1587,9 +1537,10 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
         after = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True)
         return max(0, before - after.measurement.estimated_input_tokens) if after is not None else 0
 
-    if step == "books":
+    if step == "books":  # contributes only where the Map really stepped to its parts, in whatever frame
+        held = (ctx.context_fit_plan, ctx.active_context_mode)
         _reproject_actual_overflow_low(ctx, books_must_save=target is not None)
-        return shed_since_before() if ctx.active_context_mode != "max" else None
+        return shed_since_before() if (ctx.context_fit_plan, ctx.active_context_mode) != held else None
     # The rest of the measured excess with the slack (a slack-only ask outlines nothing), else a known window's
     # deficit with it, else its slack alone (a probe, not a measured density), else memory detail alone, or after
     # a further refusal everything memory can give.

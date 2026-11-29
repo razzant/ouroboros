@@ -215,7 +215,7 @@ def test_a_blind_engines_shared_screen_keeps_the_call_and_tells_the_voice_once(t
 
 
 def test_languages_are_validated_persisted_and_separate_for_each_binding(tmp_path):
-    from skills.live_conversation.driver import record_call_languages, recorded_call_languages
+    from skills.live_conversation.call_setup import record_call_languages, recorded_call_languages
     assert recorded_call_languages(tmp_path) == ()
     assert record_call_languages(tmp_path, ['ru-RU', 'en-us', 'ru-RU']) == ('ru-RU', 'en-US')
     assert record_call_languages(tmp_path, ['de-DE'], binding_id='binding-one') == ('de-DE',)
@@ -231,7 +231,7 @@ def test_languages_are_validated_persisted_and_separate_for_each_binding(tmp_pat
 
 def install_tools(host, state_dir):
     import json
-    from skills.live_conversation.driver import call_tools
+    from skills.live_conversation.call_setup import call_tools
     tools = {tool.name: tool for tool in call_tools(state_dir)}
     async def batch(calls):
         return Batch([{'role':'tool', 'tool_call_id':call['id'],
@@ -429,7 +429,7 @@ def test_end_call_is_silent_and_waits_until_goodbye_audio_was_played(tmp_path):
 
 @pytest.mark.parametrize('honoured', [False, True])
 def test_options_only_forward_honoured_knobs(honoured):
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.state['languages'] = ('ru-RU',)
     host.model = CatalogModel('fixture','Fixture', thinking_levels=('low','high') if honoured else (),
@@ -442,7 +442,7 @@ def test_options_only_forward_honoured_knobs(honoured):
 @pytest.mark.parametrize('levels', [('none', 'high'), ('minimal', 'low', 'medium', 'high', 'xhigh'), ('low', 'medium', 'high'), ()])
 @pytest.mark.parametrize('configured', ['', 'none', 'low', 'high', 'xhigh', 'obsolete'])
 def test_thinking_requires_a_catalog_level(levels, configured):
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.model = replace(host.model, honours=frozenset({'thinking'}) if levels else frozenset(), thinking_levels=levels)
     host.config = replace(host.config, thinking=configured)
@@ -976,7 +976,7 @@ def test_response_refusal_drains_received_accounting_and_final_captions(refused)
 def test_grok_feature_options_put_the_lowest_default_on_the_wire(configured):
     from ouroboros.contracts.realtime import RealtimeInput
     from skills.grok_realtime.plugin import CATALOG, GrokSession
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.model = CATALOG.models[0]
     host.config = replace(host.config, thinking=configured, voice='')
@@ -1216,7 +1216,7 @@ def test_host_control_watcher_ends_busy_audio_promptly_and_joins_the_driver(reas
 
 @pytest.mark.parametrize('source', ['instructions', 'tool'])
 def test_call_guidance_distinguishes_interrupting_an_answer_from_ending_the_call(tmp_path, source):
-    from skills.live_conversation.driver import call_tools, session_options
+    from skills.live_conversation.call_setup import call_tools, session_options
     if source == 'instructions':
         text = session_options(Host()).instructions
     else:
@@ -1232,7 +1232,7 @@ def test_call_guidance_distinguishes_interrupting_an_answer_from_ending_the_call
 
 
 def test_call_text_allows_initiative_and_silence_and_keeps_the_language_caveat():
-    from skills.live_conversation.driver import CALL_INSTRUCTIONS, languages_opening_sentence
+    from skills.live_conversation.call_setup import CALL_INSTRUCTIONS, languages_opening_sentence
 
     # The owner's 18.10 remarks: silence while a tool runs, and a voice unaware it could ask to see.
     text = " ".join(CALL_INSTRUCTIONS.split())  # the block is wrapped by hand
@@ -1341,7 +1341,7 @@ def test_recording_languages_after_ouroboros_spoke_asks_nothing_more(tmp_path):
 def test_a_blind_engine_is_told_so_in_its_instructions():
     """A Grok call named an invented vendor and took a screenshot it could not see (27.10)."""
     from dataclasses import replace
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.model = replace(host.model, vision=False)
     text = session_options(host).instructions
@@ -1666,7 +1666,7 @@ def test_a_newer_transcript_landing_first_never_releases_an_older_answer(monkeyp
 
 def test_a_resume_keeps_the_recognition_its_session_holds_and_a_fresh_connection_takes_the_list():
     """#4426 Gemini: a resume sends the setup its session was created with; a fresh connection takes the recorded list."""
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.model = replace(host.model, honours=frozenset({'languages'}))
     host.state.update(languages=(), recognition=())
@@ -1679,7 +1679,7 @@ def test_a_resume_keeps_the_recognition_its_session_holds_and_a_fresh_connection
 def test_language_results_say_only_what_the_session_reported():
     """The mind decides from these words: a retry promises no pin, an echo is an acceptance, several languages mean
     per-utterance detection, and no branch is unreachable."""
-    from skills.live_conversation.driver import NEXT_CONNECTION, RECONNECTING, languages_result
+    from skills.live_conversation.call_setup import NEXT_CONNECTION, RECONNECTING, languages_result
     several = ('ru-RU', 'en-US')
     retry = languages_result(several, None)
     assert 'saved' in retry and 'reconnection at the next pause applies it' in retry and 'expects' not in retry

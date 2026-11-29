@@ -168,8 +168,10 @@ def test_apply_all_model_sets_forwarded_slots(monkeypatch):
     assert "OUROBOROS_MODEL_HEAVY" not in os.environ
     for key in run_tb._ALL_MODEL_SLOT_KEYS:
         assert os.environ[key] == "google/gemini-3.5-flash"
-    # Single-model run defaults to ONE packet review seat at low effort (3 identical =
-    # monoculture, no diversity). The seat is a catalog row; the lane-era carriers are gone.
+    # Single-model run defaults to ONE packet review seat (3 identical = monoculture, no
+    # diversity) with no effort pin: Auto reviews at the top of the container's effort range,
+    # i.e. at the task's effort (owner, 27.11.2026). The seat is a catalog row; the lane-era
+    # carriers are gone.
     assert "OUROBOROS_EFFORT_REVIEW" not in os.environ
     for key in ("OUROBOROS_REVIEWER_SLOTS", "OUROBOROS_REVIEW_MODELS",
                 "OUROBOROS_SCOPE_REVIEW_MODELS", "OUROBOROS_SCOPE_REVIEW_MODEL",
@@ -177,9 +179,9 @@ def test_apply_all_model_sets_forwarded_slots(monkeypatch):
         assert key not in os.environ
     roster = json.loads(os.environ["OUROBOROS_SUBAGENTS"])
     assert [row["route"]["target_id"] for row in roster["items"]] == ["google/gemini-3.5-flash"] * 2
-    assert [(row["subagent_id"], row["delivery"], row["effort"], row["minted_from"])
+    assert [(row["subagent_id"], row["delivery"], row.get("effort", ""), row["minted_from"])
             for row in _pool(os.environ["OUROBOROS_SUBAGENTS"])] == [
-        ("benchmark-review-1", "packet", "low", "factory_default"),
+        ("benchmark-review-1", "packet", "", "factory_default"),
     ]
     assert [(row["subagent_id"], row["route"]["target_id"], row["delivery"]) for row in actor["review_pool"]] == [
         ("benchmark-review-1", "google/gemini-3.5-flash", "packet"),
@@ -219,6 +221,31 @@ def test_all_model_actor_is_durable_before_tb_external_probe(tmp_path, monkeypat
         "--run-root", str(run_root), "--submission-root", str(tmp_path / "submission"),
         "--settings-path", str(settings),
     ]) == 0
+
+
+@pytest.mark.parametrize("flag,expected", (([], ""), (["--review-effort", "auto"], ""), (["--review-effort", "low"], "low")))
+def test_all_model_reviewer_follows_the_task_effort_unless_pinned(tmp_path, monkeypatch, flag, expected):
+    """`--review-effort` used to default to a `low` pin, so the single reviewer ran below the task's
+    effort; by default the seat now carries no pin and the adapter's ceiling makes it the task's."""
+    run_root = tmp_path / "run"
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+    _poison_fixed_actor_env(monkeypatch)
+    seen = []
+
+    def external_probe(_binary):
+        manifest = json.loads((run_root / "run_manifest.json").read_text(encoding="utf-8"))
+        seen.extend(row["effort"] for row in manifest["harness"]["fixed_model_actor"]["review_pool"])
+        return "test-harbor"
+
+    monkeypatch.setattr(run_tb, "harbor_version", external_probe)
+    assert run_tb.main([
+        "--all-model", "z-ai/glm-5.3-flash", "--allow-low-k", "--allow-dirty-seed", *flag,
+        "--run-root", str(run_root), "--submission-root", str(tmp_path / "submission"),
+        "--settings-path", str(settings),
+    ]) == 0
+    assert seen == [expected]
+    assert [row.get("effort", "") for row in _pool(os.environ["OUROBOROS_SUBAGENTS"])] == [expected]
 
 
 def test_malformed_host_roster_is_a_typed_refusal_on_the_durable_manifest(tmp_path, monkeypatch):

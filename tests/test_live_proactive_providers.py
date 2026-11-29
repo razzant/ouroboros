@@ -36,7 +36,8 @@ class SilentWire(VoiceWire):
 def test_attend_silent_or_look_continues_through_driver_and_native_session(packages, tmp_path, name, engine, look):
     from dataclasses import replace
     from ouroboros.realtime_setup import loaded_provider
-    from skills.live_conversation.driver import run, call_tools
+    from skills.live_conversation.driver import run
+    from skills.live_conversation.call_setup import call_tools
     async def scenario():
         host, wires = Host(), []
         host.state['greeted'] = True
