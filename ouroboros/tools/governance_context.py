@@ -33,6 +33,12 @@ Every document that is not inlined is NAMED in the returned manifest and in the
 navigation text, never silently dropped (BIBLE P1), and the manifest is the
 disclosure record the durable review evidence carries.
 
+The budget share of tiers 2 and 3 is a first selection, not the last word: a
+packet's own size settles it once its fit ladder has chosen a rendering
+(:func:`settled_by_fit`), carrying what the share left out where the packet
+holds it and giving the share's units up, in its order, before a review is
+refused.
+
 The tiers above are the **body layer**: they govern a change to Ouroboros's own
 body. A change review of another repository runs the **core layer**
 (``layer="core"``; `review_body_fact.layer_for` decides): tier 1 is the
@@ -203,6 +209,13 @@ class GovernanceContext:
     # last step before refusing, so a packet sendable before the skip stays sendable.
     fallback: Any = None
     layer: str = BODY_LAYER
+    # The inline share is provisional: the packet's own size has the last word (``settled_by_fit``). Each list is
+    # ``[(manifest path, estimated tokens)]`` in the order the matched units were considered: those the share
+    # admitted, and those not in the packet. ``resettle`` renders this context again with some decisions
+    # overruled (``{path: True}`` carried, ``{path: False}`` left out).
+    share_admitted: list = field(default_factory=list)
+    left_out: list = field(default_factory=list)
+    resettle: Any = field(default=None, compare=False, repr=False)
 
 
 def _normalize(path: Any) -> str:
@@ -380,7 +393,7 @@ def navigation_material(layer: str, delivery: str) -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): a layer's governance navigation
     as its renderer composes it for ``delivery``, over placeholders (the subject's documents, the sources a skill
     owes). The documents it names, their headings and the guides' own text are not here."""
-    from ouroboros.context_layout import PACKET_CHAPTER_DIR, PACKET_INDEX, design_navigation
+    from ouroboros.context_layout import PACKET_ATLAS, PACKET_CHAPTER_DIR, PACKET_INDEX, design_navigation
     from ouroboros.tools.review_helpers import GOVERNANCE_OMISSION
 
     words = NAVIGATION_WORDS.get(layer, {})
@@ -392,7 +405,8 @@ def navigation_material(layer: str, delivery: str) -> list:
                             for note in _DESIGN_REVIEW_MAP.values())
             pointers.append(_INVARIANTS_UNAVAILABLE)
         return [*(text.format(required="⟨required⟩") for text in words.get(delivery, ())), *omissions,
-                *(pointers if layer == BODY_LAYER else ()), *([PACKET_INDEX, PACKET_CHAPTER_DIR.format(folder="⟨folder⟩")] if delivery == PACKET_DELIVERY else ())]
+                *(pointers if layer == BODY_LAYER else ()), *([PACKET_INDEX, PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS]
+                  if delivery == PACKET_DELIVERY else ())]
     heading, with_rules, without_rules, subject_words = words["every"]
     (tail,) = words[delivery]
     return [heading, *(rules + subject_words + tail for rules in (with_rules, without_rules)),
@@ -589,6 +603,7 @@ def governance_context(
     manifest_facts: Any = None,
     review_words: Any = None,
     resident_openings_selectable: bool = False,
+    settled: Any = None,
 ) -> GovernanceContext:
     """Tier the governance corpus for ONE reviewer of ONE change.
 
@@ -604,7 +619,8 @@ def governance_context(
     :func:`_core_layer_context` over ``subject_root``; ``skill`` (a skill payload)
     runs :func:`_skill_layer_context` over ``manifest_facts`` (``type`` and the
     manifest's ``declares``)."""
-    call = {key: value for key, value in locals().items() if key != "resident_openings_selectable"}
+    call = {key: value for key, value in locals().items() if key not in ("resident_openings_selectable", "settled")}
+    settled = dict(settled or {})
     from ouroboros.tools.review_helpers import load_checklist_section, load_governance_doc
 
     if layer not in GOVERNANCE_LAYERS:
@@ -680,15 +696,30 @@ def governance_context(
     budget = max(0, int(int(usable_window_tokens or 0) * REVIEW_GOVERNANCE_INLINE_SHARE))
     remaining = budget
 
+    admitted: list[tuple[str, int]] = []
+    left_out: list[tuple[str, int]] = []
+
     def _admit(path: str, title: str, text: str, tier: int, reason: str) -> bool:
+        """The share's decision on one matched unit, unless the packet's own size overruled it (``settled``): one
+        taken out because no rendering of the packet fit is treated as refused (its smaller form, where it has
+        one, is tried in its place), and one not in the packet is carried, uncharged, where the finished packet
+        holds it."""
         nonlocal remaining
         cost = estimate_tokens(_render(title, text))
-        if cost > remaining:
-            rows.append(_row(path, tier, "navigation", len(text),
-                             f"{reason}; inline share exhausted "
-                             f"({cost} tokens needed, {remaining} of {budget} left)"))
+        why = (f"left out for fit: this packet does not hold it ({cost} tokens) within its reviewer's input "
+               "limit beside the units carried before it" if settled.get(path) is False
+               else f"inline share exhausted ({cost} tokens needed, {remaining} of {budget} left)"
+               if cost > remaining and settled.get(path) is not True else "")
+        if why:
+            rows.append(_row(path, tier, "navigation", len(text), f"{reason}; {why}"))
+            if path not in touched:  # a touched document is the change's own evidence: its pack and diff carry it
+                left_out.append((path, cost))
             return False
-        remaining -= cost
+        if cost > remaining:
+            reason += f"; carried beyond the inline share ({cost} tokens): this packet holds it within its reviewer's input limit"
+        else:
+            remaining -= cost
+            admitted.append((path, cost))
         selected.append((title, text))
         if "#" not in path:
             inline_texts[path] = text
@@ -825,14 +856,17 @@ def governance_context(
     if DESIGN_PATH not in inline_texts:
         delivered = next((row["path"] for row in rows if row["disposition"] == "inline"
                           and row["path"] in (bible_path, principles_path)), DESIGN_PATH)
+        # A packet's seat opens no path: it names the document as its other addresses do, inside the repository
+        # (so the packet's size is no function of where the checkout lies); a retrieving seat gets the exact file.
         design_map = design_navigation(
-            None if design_missing else design_text, source=str(root / DESIGN_PATH),
+            None if design_missing else design_text, source=DESIGN_PATH if packet else str(root / DESIGN_PATH),
             disclosure=_DESIGN_REVIEW_MAP[delivered], compact=packet)
     nav_heading, nav_words = NAVIGATION_WORDS[BODY_LAYER][PACKET_DELIVERY if packet else RETRIEVING_DELIVERY]
     navigation = _join([
         nav_heading, nav_words,
         "\n".join(pointer for pointer in pointers if pointer),
         PACKET_INDEX if packet else "",
+        _left_out_line(left_out, inline_texts) if packet else "",
         design_map,
         *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet,
                            inline="\n".join(text for _title, text in tier1 + selected)) for book_id, book in ((DEVELOPMENT_BOOK_ID, dev_book),
@@ -849,5 +883,56 @@ def governance_context(
         stable_inline=stable_inline,
         selected_inline=selected_inline,
         inline_whole_documents=inline_texts,
-        fallback=governance_context(**call, resident_openings_selectable=True) if skipped_resident else None,
+        fallback=(governance_context(**call, resident_openings_selectable=True)
+                  if skipped_resident and not settled else None),
+        share_admitted=admitted, left_out=left_out,
+        resettle=lambda decisions: governance_context(
+            **call, resident_openings_selectable=resident_openings_selectable, settled={**settled, **decisions}),
     )
+
+
+PACKET_LEFT_OUT = "Matched to this change and left out of this packet for fit"
+
+
+def _left_out_line(left_out: list, inline_texts: dict) -> str:
+    """What a packet's seat is told of the matched units it was not given: it cannot open them, and the manifest
+    reaches no reviewer, so the packet names their addresses on its own wire, at its own price, and says the
+    judgment they own stays open. DESIGN's form is said by its own map; a document inlined whole holds its sections."""
+    withheld = [path for path, _cost in left_out if path.split("#", 1)[0] not in (DESIGN_PATH, *inline_texts)]
+    return (f"{PACKET_LEFT_OUT}: {'; '.join(f'`{path}`' for path in withheld)}. Their text is not in this packet and "
+            "this seat cannot open it: a judgment that one of them owns stays open, and the answer says which."
+            if withheld else "")
+
+
+def settled_by_fit(governance: Any, tokens: int, limit: int, measure: Any) -> Any:
+    """The governance a packet sends once its own size has spoken (``review_admission.fit_triad_prompt``, on the
+    rendering its ladder ended with: ``tokens`` of ``limit``; ``measure(candidate)`` is that rendering's size with
+    another selection). The inline share orders and bounds a first selection, and by itself it makes delivery
+    uneven in the window: a larger unit admitted a little higher up takes the room of a smaller one, or makes the
+    packet too large to send (#4419). The packet's physical room is the second word, in the same order. Where no
+    rendering fits, every matched unit is taken out, the ones the share had refused too, so none of those rides in
+    an admitted one's place (a packet that still does not fit is the irreducible one its refusal names). Then, there
+    and where the packet fit at once, each matched unit not in it is tried against the packet's measured size, never
+    a sum of standalone prices, and carried where the packet holds it: first the units the share itself had
+    selected, in its order, then the others in the order they were considered (a smaller form offered in a refused
+    unit's place among them); a unit the packet cannot hold is passed over for the next. Unchanged for a context with nothing to settle (another layer, a selection the share did not bound)."""
+    if getattr(governance, "resettle", None) is None:
+        return governance
+    overflowed, shares = tokens > limit, {path for path, _cost in governance.share_admitted}
+    while overflowed and governance.share_admitted:  # a smaller form the share then admits in a unit's place goes too
+        governance = governance.resettle(dict.fromkeys(
+            (path for path, _cost in (*governance.share_admitted, *governance.left_out)), False))
+        tokens = measure(governance)
+    tried: set = set()
+    while tokens <= limit:
+        for path, _cost in sorted(governance.left_out, key=lambda unit: unit[0] not in shares):  # the share's own first
+            if path in tried:
+                continue
+            tried.add(path)
+            candidate = governance.resettle({path: True})
+            if (size := measure(candidate)) <= limit:
+                governance, tokens = candidate, size
+                break  # its smaller forms left the list with it: read the list again
+        else:
+            break
+    return governance

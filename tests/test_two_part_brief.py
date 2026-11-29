@@ -216,39 +216,84 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
     return "".join(f"// {word} line {index:05d}: " + "x" * 60 + "\n" for index in range(lines)).encode()
 
 
-# (comment-touched file lines, added test file lines or 0, window, the pre-PR target's delivery), measured against the
+# The delivery witnesses below were first pinned to what the target before razzant/ouroboros#4325 delivered. The
+# resident Body Map change then added governance text every body packet inlines, deliberately: BIBLE.md +402
+# characters and the change-review checklist +903 (both approved by the owner), chapter 10's Closed roads +1,060,
+# the books' entry lines and the Reference Atlas line +242; about 650 tokens. The expectations are re-measured to
+# what the packet delivers with that text (28 Nov 2026, against the target at ca7009c149c1, whose own boundary is
+# named beside each): one line of the fixture, or one 250-token step of the window, less and the witness fails.
+# Since the packet's own room settles what the inline share selected (``governance_context.settled_by_fit``,
+# razzant/ouroboros#4419), a packet too large with that selection gives its units up in the share's order before
+# it is refused: ``SELECTED`` holds the units each such size carries, and the refusal is the irreducible packet's.
 
-
-PRE_PR_DELIVERY = [
+# (comment-touched file lines, added test file lines or 0, window, the delivery held)
+MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 302, 100_000, "diff"),     # the target's last fitting size: a larger packet fixed cost refuses it
-    (150, 320, 100_000, "refused"),  # both refuse: the control that keeps the boundary honest
-    (306, 0, 100_000, "full"),       # the target's last whole-source size at this window
+    (150, 280, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then refused)
+    (150, 281, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
+    (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
+    (150, 584, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+                                     # and the line naming the protocol as left out (its price moved this from 586
+                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back)
+    (150, 585, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (286, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
+_RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-key-invariants.md"]
+_PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
+# The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
+SELECTED = {
+    (150, 280): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 281): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 400): [*_RULES, _PROTOCOL],
+    (150, 584): _RULES,
+}
+# What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
+LEFT_OUT = {(150, 280): None, (150, 400): None, (150, 584): _PROTOCOL, (900, 0): None}
+
+
+def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
+    """Whether the packet carries, under ``address``, that unit's own source: a whole document's text, a section as
+    its file holds it, or (an excerpt of principles 1–N) that section from its heading through the last line of its
+    principle N, continuation lines included, under the excerpt's own heading. A richer delivery than the one named
+    holds the shorter one's source too."""
+    import re
+
+    path, _, title = address.partition("#")
+    if not title:
+        return (root / path).read_text(encoding="utf-8").strip() in text
+    if "(excerpt: " not in title:
+        return _source_section(root, address) in text
+    source = (root / path).read_text(encoding="utf-8")
+    head = next(line for line in source.splitlines() if line.startswith("## " + title.split(" (excerpt", 1)[0]))
+    section = _source_section(root, f"{path}#{head[3:]}")
+    if title.endswith("(excerpt: the whole section)"):
+        return section in text
+    rows, number = section.splitlines(), re.search(r"\(excerpt: principles 1–(\d+) only\)$", title)[1]
+    last = next(i for i, row in enumerate(rows) if row.startswith(f"{number}. "))
+    end = next((i for i in range(last + 1, len(rows)) if rows[i][:1].strip()), len(rows))  # the first unindented line after it
+    return "\n".join(rows[:end]).strip() in _delivered_unit(text, address)
 
 
 FIXTURE_SENTINEL = "// fixture line 00007: "  # inside the source, outside the diff's hunk
 RANK = {"refused": 0, "diff": 1, "full": 2}
 
 
-def test_a_tool_less_packet_delivers_at_least_what_the_pre_pr_target_delivered(tmp_path, monkeypatch):
-    """The expectations in ``PRE_PR_DELIVERY`` are what the pre-PR target (razzant/ouroboros, with its own
-    governance_context, context_layout and governance documents; measured 27 Nov 2026 at bcac9f84126b, ad9e98f10198
-    and a4c694fb4f21, as the boundaries move with the target's documents) delivered to a packet seat for exactly
-    these bytes ("full" = the touched file's whole source, "diff" = the diff with the snapshot omitted, "refused" = no
-    packet). The subject is frozen synthetic bytes; the books,
+def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, monkeypatch):
+    """The expectations in ``MEASURED_DELIVERY`` are what a packet seat is delivered for exactly these bytes ("full" =
+    the touched file's whole source, "diff" = the diff with the snapshot omitted, "refused" = no packet), measured
+    as the comment above the table says. The subject is frozen synthetic bytes; the books,
     their navigation, tier-1 governance, the builder and the cold sizing are the real ones, which is
     what this guards. A failure means the packet's fixed cost (navigation, tier-1 governance, the selected sections)
-    grew past what the pre-PR target spent, so a change now loses its snapshot or its review. A legitimate
-    re-measure follows only a deliberate change of that fixed cost, against the same target."""
+    grew past what was measured, so a change now loses its snapshot, a selected unit or its review. A legitimate
+    re-measure follows only a deliberate change of that fixed cost, with its cause stated by source."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.registry import ToolContext
 
     root = pathlib.Path(__file__).resolve().parents[1]
-    for index, (touched, added, window, delivered) in enumerate(PRE_PR_DELIVERY):
+    for index, (touched, added, window, delivered) in enumerate(MEASURED_DELIVERY):
         _installed, subject = _installed_and_subject(tmp_path / str(index))
         (subject / "web" / "modules").mkdir(parents=True)
         (subject / "web" / "modules" / "fixture.js").write_bytes(_fixture_js(touched))
@@ -265,16 +310,31 @@ def test_a_tool_less_packet_delivers_at_least_what_the_pre_pr_target_delivered(t
         frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
                                                        governance_root=str(root), layer="body"))
         monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: window)
-        where = f"packet fixed cost grew past the pre-PR target's: {(touched, added, window)}"
+        where = f"packet fixed cost grew past the measured delivery: {(touched, added, window)}"
         try:
             text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive",
                                         goal="Review these edits")["system"]
         except ValueError as refusal:
             assert delivered == "refused" and "REVIEW_BLOCKED" in str(refusal), where
             continue
+        # The irreducible control is refused, not merely "no better than refused": a rendering that delivers it has
+        # either passed the seat's bound or moved the boundary, and a moved boundary is re-measured one line past it.
+        assert delivered != "refused", where
         omitted = "Full post-change snapshots were omitted" in text
         got = "diff" if omitted else "full"
-        assert RANK[got] >= RANK[delivered], where  # strictly better than the target is not a failure
+        assert RANK[got] >= RANK[delivered], where  # strictly better than measured is not a failure
+        if (touched, added) in SELECTED:
+            import re
+
+            assert re.findall(r"(?m)^## (docs/[^\n]*)$", text) == SELECTED[touched, added], where
+            for address in SELECTED[touched, added]:  # the unit's own source under its heading, not the heading alone
+                assert _unit_holds_its_source(root, text, address), (where, address)
+        if (touched, added) in LEFT_OUT:
+            from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+            told = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]
+            withheld = LEFT_OUT[touched, added]
+            assert len(told) == bool(withheld) and (not withheld or f"`{withheld}`" in told[0]), (where, told)
         staged = text.split("## Staged diff\n\n", 1)[1].split("\n\n## Changed files", 1)[0].strip()
         # the delivered diff section is exactly the frozen full or -U0 rendering: headers, order and context included
         assert staged in (frozen.diff_text.strip(), frozen.render_prompt_diff(0).strip()), where
@@ -440,14 +500,65 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 
 
 # Real history replayed by a reviewer (rev-pr2j), frozen as synthetic files of the same names and sizes and the same
-# numbers of changed lines: (paths with (added, deleted, bytes before), window, the target's rung, sections it selected).
+# numbers of changed lines: (paths with (added, deleted, bytes before), window, the target's rung, the governance units
+# it selected, by the address the packet heads each with). The window is the smallest 250-token step at which this
+# packet carries both units (``MEASURED_DELIVERY``'s comment; that target: 100,000 for both).
+UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
+DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
+CI_TOPOLOGY = "docs/architecture/08-git-branching-ci-and-build.md#CI topology"
+# The change 0bd22b704587 (eleven files, ``scripts/context_gate.py`` among them), whose reviewer needs the CI trust
+# rules. The inline share alone left that section out over a band of route windows although the packet had room
+# (razzant/ouroboros#4419): 340,892-341,068 on the target at ca7009c149c1, 340,892-344,811 with this change's
+# governance text. The replayed windows are the two ends of that band; the packet's own room carries the section there.
+CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/context.py": (4, 4, 79_955),
+             "ouroboros/context_start_bound.py": (1, 2, 10_795), "ouroboros/loop_tool_execution.py": (5, 5, 83_684),
+             "ouroboros/tool_connections.py": (9, 49, 14_396), "ouroboros/tools/compact_context.py": (1, 5, 58_797),
+             "ouroboros/tools/tool_discovery.py": (12, 158, 42_584), "scripts/context_gate.py": (0, 1, 5_598),
+             "tests/test_context_start_bound.py": (1, 1, 32_393), "tests/test_nano_connections.py": (0, 383, 24_504),
+             "tests/test_tool_connections.py": (4, 6, 42_846)}
 HISTORY = [
-    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 100_000, "diff",
-     ("Navigation and shared UI contracts", "opening block 2 (excerpt: its lines naming a touched file)")),
+    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 100_250, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
+    ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 101_350, "diff",
+     (UI_CONTRACTS, DIRECTORY_ROWS)),
+    # the same change at 100,000, where no rendering holds all the share selected: its units return in its order, each
+    # against the packet's measured size, so the directory's rows (108 tokens) ride; a sum of standalone prices had
+    # left them out. The contracts (1,538, never the share's own here) do not fit beside them and are named as left out.
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
       "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 100_000, "diff",
-     ("Navigation and shared UI contracts", "opening block 2 (excerpt: its lines naming a touched file)")),
+     (DIRECTORY_ROWS,)),
+    (CI_CHANGE, 340_892, "diff", (CI_TOPOLOGY,)),
+    (CI_CHANGE, 344_811, "diff", (CI_TOPOLOGY,)),
 ]
+
+
+def _delivered_unit(text: str, address: str) -> str:
+    """What a packet carries under one governance address (``## <source>#<title>``), up to its next unit."""
+    head = f"## {address}\n\n"
+    assert text.count(head) == 1, address
+    return text.split(head, 1)[1].split("\n\n## ", 1)[0].strip()
+
+
+def _source_section(root: pathlib.Path, address: str) -> str:
+    """That section as its chapter's file holds it: its heading through the line before the next heading of its
+    level or above."""
+    import re
+
+    chapter, title = address.split("#", 1)
+    source = (root / chapter).read_text(encoding="utf-8")
+    head = re.search(rf"(?m)^(#+) {re.escape(title)}$", source)
+    following = re.search(rf"(?m)^#{{1,{len(head[1])}}} ", source[head.end():])
+    return source[head.start():head.end() + following.start() if following else len(source)].strip()
+
+
+def _directory_rows(root: pathlib.Path, touched) -> list[str]:
+    """The module directory's own lines that name a touched file as a whole token (its path or its file name)."""
+    import re
+
+    names = {name for path in touched for name in (path, path.rsplit("/", 1)[-1])}
+    listing = (root / DIRECTORY_ROWS.split("#", 1)[0]).read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in listing
+            if any(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", line) for name in names)]
 
 
 @pytest.mark.parametrize("files, window, rung, sections", HISTORY)
@@ -455,7 +566,9 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
                                                                       sections):
     """A chapter opening already carried by the packet navigation is not selected again, so the change-specific share
     goes to the sections and directory rows the pre-PR target selected for the same paths (measured 27 Nov 2026 at
-    7981018bb40e with the target's governance code and documents)."""
+    7981018bb40e with the target's governance code and documents), at the window ``HISTORY`` holds each to. Each
+    unit is read where the packet heads it and compared with its source: a section's whole text as its chapter's
+    file holds it, the directory's own rows that name a touched file, all of them and no other."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.registry import ToolContext
 
@@ -486,8 +599,21 @@ def test_replayed_history_keeps_the_target_sections_and_directory_rows(tmp_path,
     text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review")["system"]
     got = "diff" if "Full post-change snapshots were omitted" in text else "full"
     assert RANK[got] >= RANK[rung]
-    for section in sections:
-        assert f"#{section}\n" in text, section
+    for address in sections:
+        unit = _delivered_unit(text, address)
+        if address == DIRECTORY_ROWS:
+            assert [row.strip() for row in unit.splitlines()] == _directory_rows(root, files) != [], address
+        else:
+            assert unit == _source_section(root, address), address
+    if CI_TOPOLOGY in sections:  # the rules this change is reviewed by: who runs keyless, what may hold credentials
+        trust = [row for row in _delivered_unit(text, CI_TOPOLOGY).splitlines()
+                 if row.startswith(("| Context PRs", "| Read-only checks", "| Trusted skill matrix"))]
+        assert len(trust) == 3, trust
+    if window == 100_000:
+        from ouroboros.tools.governance_context import PACKET_LEFT_OUT
+
+        [told] = [line for line in text.splitlines() if line.startswith(PACKET_LEFT_OUT)]
+        assert f"`{UI_CONTRACTS}`" in told and DIRECTORY_ROWS not in told
 
 
 def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(monkeypatch):
@@ -514,10 +640,11 @@ def test_a_packet_sendable_with_the_resident_opening_selected_stays_sendable(mon
     assert "REVIEW_BLOCKED" in error
 
 
-def test_a_many_file_change_gets_every_full_body_where_the_pre_pr_target_did(tmp_path, monkeypatch):
-    """Thirteen synthetic web modules with one trailing comment each: at 262,750 the pre-PR target (7981018bb40e,
-    measured with its own governance code and documents) sends all thirteen full bodies; so must this packet, whose
-    changed-files list points at the file headings it already carries instead of repeating thirteen paths."""
+def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path, monkeypatch):
+    """Thirteen synthetic web modules with one trailing comment each: at 263,750, the smallest 250-token step where
+    this packet fits them (``MEASURED_DELIVERY``'s comment; the target before #4325 and at ca7009c149c1: 262,750),
+    it sends all thirteen full bodies, each under its own heading, its changed-files list pointing at the file
+    headings it already carries instead of repeating thirteen paths."""
     from ouroboros.tools import review as review_tool
     from ouroboros.tools.review_admission import CHANGED_FILES_ARE_HEADINGS
     from ouroboros.tools.registry import ToolContext
@@ -525,9 +652,9 @@ def test_a_many_file_change_gets_every_full_body_where_the_pre_pr_target_did(tmp
     root = pathlib.Path(__file__).resolve().parents[1]
     paths = [f"web/modules/many_{index:02d}.js" for index in range(13)]
     _installed, subject = _installed_and_subject(tmp_path)
-    for path in paths:
+    for index, path in enumerate(paths):  # each file's bytes are its own: a body under another's heading is seen
         (subject / path).parent.mkdir(parents=True, exist_ok=True)
-        (subject / path).write_text("".join(f"// many line {k:05d}: " + "x" * 60 + "\n" for k in range(300)),
+        (subject / path).write_text("".join(f"// many{index:02d} ln {k:05d}: " + "x" * 60 + "\n" for k in range(300)),
                                     encoding="utf-8")
     _git(subject, "add", "-A")
     _git(subject, "commit", "-qm", "base")
@@ -539,10 +666,15 @@ def test_a_many_file_change_gets_every_full_body_where_the_pre_pr_target_did(tmp
     ctx._review_iteration_count = 0
     frozen = freeze_subject(ctx, ReviewSubjectSpec("system_repo", str(subject), "index", surface="commit_gate",
                                                    governance_root=str(root), layer="body"))
-    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 262_750)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 263_750)
     text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "drive", goal="Review these edits")["system"]
-    assert "Full post-change snapshots were omitted" not in text
-    assert all(f"\n### {path}\n" in text for path in paths) and CHANGED_FILES_ARE_HEADINGS in text
+    assert "Full post-change snapshots were omitted" not in text and CHANGED_FILES_ARE_HEADINGS in text
+    bodies = {path: (subject / path).read_text(encoding="utf-8").rstrip("\n") for path in paths}
+    assert len(set(bodies.values())) == len(paths)
+    for path in paths:  # its own heading once, and under it its own whole bytes, up to the next file's heading
+        assert text.count(f"\n### {path}\n") == 1, path
+        under = text.split(f"\n### {path}\n", 1)[1].split("\n### ", 1)[0]
+        assert bodies[path] in under, path
 
 
 def test_the_fallback_step_buys_no_second_density_probe(monkeypatch):

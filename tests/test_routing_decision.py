@@ -972,7 +972,7 @@ def test_routing_acts_taken_during_the_turn_reach_its_next_model_boundary_as_app
     steer, a status the rail later wrote — is read from the same receipts at the next boundary
     and appended once, never rewritten, never phrased as a ban. Acts with no link to the
     message are named as not listed, not inferred."""
-    from ouroboros.loop_model_call import ROUTING_RECEIPTS_HEADER, _append_routing_receipts
+    from ouroboros.routing_wait import ROUTING_RECEIPTS_HEADER, append_routing_receipts as _append_routing_receipts
     from ouroboros.server_routing_context import _decision_turn_metadata
 
     _seed_origin(tmp_path, chat_id=1)
@@ -1018,7 +1018,7 @@ def test_routing_acts_taken_during_the_turn_reach_its_next_model_boundary_as_app
 
 @pytest.mark.parametrize("rooms", [[], [1, 7]], ids=["absent", "ambiguous"])
 def test_a_roomless_receipt_requires_one_canonical_source_at_both_model_boundaries(tmp_path, rooms):
-    from ouroboros.loop_model_call import _append_routing_receipts
+    from ouroboros.routing_wait import append_routing_receipts as _append_routing_receipts
     from ouroboros.server_routing_context import _decision_turn_metadata
 
     for room in rooms:
@@ -1061,7 +1061,7 @@ def test_the_turns_own_unconfirmed_acts_report_their_recorded_outcome_once(tmp_p
     agent-steer id, a wake's promote that writes no annotation at all) and says it once. Still
     unconfirmed says nothing new; another attempt's admission confirms nothing; another turn's
     agent-steer row stays unlisted."""
-    from ouroboros.loop_model_call import _append_routing_receipts
+    from ouroboros.routing_wait import append_routing_receipts as _append_routing_receipts
 
     own = [{"action": "steer_task", "client_message_id": "agent-steer:tok-s", "routing_token": "tok-s",
             "target": "root-s"},
@@ -1087,7 +1087,7 @@ def test_the_turns_own_unconfirmed_acts_report_their_recorded_outcome_once(tmp_p
 
 
 def test_only_this_turns_exact_positive_late_handoff_can_address_a_final(tmp_path):
-    from ouroboros.loop_model_call import _append_routing_receipts
+    from ouroboros.routing_wait import append_routing_receipts as _append_routing_receipts
 
     own = [{"action": "promote_chat_to_task", "client_message_id": "", "routing_token": "launch-own",
             "target": "launched", "about_work": "launched"},
