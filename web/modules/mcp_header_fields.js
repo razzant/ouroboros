@@ -106,18 +106,21 @@ export function headerSubmission(server) {
 /**
  * That Save landed and its entry was read back while other rows changed. A row whose value was not edited since
  * now keeps what the Save stored, under the name it was stored with: a later Save sends the mask, never the old
- * literal again, so it cannot overwrite a value changed elsewhere meanwhile. A row edited since keeps its draft.
+ * literal again, so it cannot overwrite a value changed elsewhere meanwhile. A row edited since keeps its draft
+ * value, but a header the read-back lists under its name is a saved one all the same: its Remove deletes it.
  */
 export function settleHeaderRows(server, sent, entry) {
     const state = rowsFor(server);
     const stored = isMap(entry.headers) ? entry.headers : {};
     for (const { row, edits, name, legacy } of sent.rows) {
-        if (row.edits !== edits || !state.rows.includes(row)) continue;
+        if (!state.rows.includes(row)) continue;
         const savedName = legacy ? String(entry.auth_header || 'Authorization')
             : Object.keys(stored).find((key) => folded(key) === folded(name)) ?? name;
         const raw = legacy ? entry.auth_token : stored[savedName];
         const savedValue = typeof raw === 'string' ? raw : HEADER_PLACEHOLDER;
-        Object.assign(row, { source: legacy ? 'legacy' : 'map', savedName, savedValue, value: savedValue, valueEdited: false });
+        const saved = { source: legacy ? 'legacy' : 'map', savedName, savedValue };
+        if (row.edits === edits) Object.assign(row, saved, { value: savedValue, valueEdited: false });
+        else if (typeof raw === 'string') Object.assign(row, saved);
     }
 }
 

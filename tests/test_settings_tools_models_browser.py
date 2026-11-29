@@ -510,6 +510,52 @@ def test_mcp_header_stored_by_one_save_is_kept_by_the_next(subscription_ui):
     page.close()
 
 
+def test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again(subscription_ui):
+    """A header added and saved while its value is typed again: once read back it is stored, so its button says Remove
+    (the next Save deletes it), never Discard row, whose words promise nothing saved is lost; the newer value stays."""
+    from playwright.sync_api import expect
+    from ouroboros.gateway.secret_rows import mask_mcp_servers
+
+    page, server = _page(subscription_ui, MCP_SERVERS=[{"id": "notes", "name": "Notes", "url": "https://notes.example.test/mcp", "headers": {}}])
+    pending = []
+
+    def settings(route):
+        if route.request.method == "POST" and not server.posts and not pending:
+            pending.append(route)  # the first Save waits until the value is typed again
+        elif route.request.method == "POST":
+            server.answer(route)
+        else:
+            document = server.document()
+            document["MCP_SERVERS"] = mask_mcp_servers(document["MCP_SERVERS"])
+            route.fulfill(json=document)
+
+    page.route("**/api/settings", settings)
+    editor = open_settings(page, "tools/notes")
+    page.wait_for_load_state("networkidle")
+    editor.locator("[data-mcp-more] > summary").click()
+    editor.locator("[data-mcp-header-add]").click()
+    editor.locator('[data-mcp-header-field="name"]').fill("X-Example")
+    value = editor.locator('[data-mcp-header-field="value"]')
+    value.fill("first-fixture")
+    remove = editor.locator("[data-mcp-header-remove]")
+    expect(remove).to_have_text("Discard row")
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
+        editor.locator("[data-editor-save]").click()
+    value.fill("second-fixture")
+    server.answer(pending.pop())
+    expect(editor.locator("[data-editor-result]")).to_contain_text("latest edits are unsaved")
+    expect(value).to_have_value("second-fixture")
+    assert server.values["MCP_SERVERS"][0]["headers"] == {"X-Example": "first-fixture"}
+    expect(remove).to_have_text("Remove")
+    expect(remove).to_have_attribute("aria-label", "Remove header 1")
+    # The press does what its words say: the next Save deletes the stored header.
+    remove.click()
+    editor.locator("[data-editor-save]").click()
+    expect(editor.locator("[data-editor-result]")).to_have_text("Saved")
+    assert "X-Example" not in (server.values["MCP_SERVERS"][0].get("headers") or {})
+    page.close()
+
+
 # Who asked for each catalogue read, recorded as it starts: its stack names the module that read (the home's own reads
 # start in settings_home.js), since another page may read the catalogue for itself.
 _RECORD_CATALOGUE_READERS = """() => {
