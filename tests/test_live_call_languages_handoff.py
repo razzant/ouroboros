@@ -205,22 +205,32 @@ def test_the_fake_wire_keeps_its_records_and_answers_in_the_recorded_dialects(en
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('order', ['as scheduled', 'peers between the calls'])
+@pytest.mark.parametrize('order', ['as scheduled', 'peers between the calls', 'an offer between the calls',
+                                   'mail between the calls'])
 @pytest.mark.parametrize('engine', ['openai', 'grok'])
 def test_a_second_language_call_while_the_switch_is_armed_says_the_call_reconnects_now(
         host_world, monkeypatch, engine, order):
     """One batch, two language calls; the first is written and never answered, so the call switches now. The second
     meets the pending update: it too says the call reconnects now, owes no later renewal, and its list is the one the
     fresh connection starts with (one switch, no successor prepared with the first list). The gated order holds the
-    second call until the peer loop has run whole passes with the switch armed (the hosted Windows order of 28.11)."""
+    second call until the peer loop has run whole passes with the switch armed (the hosted Windows order of 28.11),
+    alone or with a pending host fact or typed room mail arriving there: each reader of the armed switch waits too."""
     import ouroboros.live_tool_lane as lane
     async def scenario():
         async with stack(host_world, monkeypatch, engine) as run:
             short_bound(run, monkeypatch, .08)
             passes, track, dispatch = [], run.call.track_offer_wait, lane._dispatch_refusal
             monkeypatch.setattr(run.call, 'track_offer_wait', lambda: (passes.append(1), track())[1])
+            gated = []
             async def peers_first(host):
-                if order != 'as scheduled' and host.state.get('refit'):
+                if order != 'as scheduled' and host.state.get('refit') and not gated:
+                    gated.append(order)
+                    if order == 'an offer between the calls':
+                        await run.call.offer_fact('Synthetic fact offered while the switch is armed.')
+                    elif order == 'mail between the calls':
+                        row = {'role': 'user', 'content': 'Synthetic room mail while the switch is armed.'}
+                        await run.host.observe_context(row)
+                        await run.call.context_update([row], request=True)
                     seen = len(passes)
                     await run.wait(lambda: len(passes) >= seen + 3, timeout=10)  # a whole pass began and ended
                 return await dispatch(host)
@@ -239,7 +249,9 @@ def test_a_second_language_call_while_the_switch_is_armed_says_the_call_reconnec
             first, second = (run.host.executed[cid][1][0]['content'] for cid in ('lang-a', 'lang-b'))
             assert 'reconnects now' in first and 'reconnects now' in second, (first, second)
             assert 'next pause' not in second and not run.host.state.get('refit_after_answer')
-            assert len(run.provider.connections) == 2
+            assert gated == ([] if order == 'as scheduled' else [order]), 'the gate engaged'
+            assert len(run.provider.connections) == 2, [recognition_of(w) if w.sent else None
+                                                        for w in run.provider.connections]
             assert recognition_of(run.wire) == ('de' if engine == 'openai' else 'de-DE')
             assert run.host.state['recognition'] == ('de-DE',)
         assert run.result[1]['execution_status'] == 'ok', run.result

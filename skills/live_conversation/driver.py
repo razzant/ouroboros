@@ -269,6 +269,7 @@ class _Call:
         self.ever_attached = False
         self.peer_info = {}
         self.share_kinds = self.attention.kinds
+        # A language call's unanswered update armed the switch: its batch's end requests it; poll, mail, offers wait.
         self.renewing = self.resume = self.provider_closed = self.language_switch = False
         self.connection_resumed = False
         self.renewal_deadline = None
@@ -588,7 +589,8 @@ class _Call:
         fit_due = self.host.renewal_due() or self.renewing or self.host.state.get("refit")
         if fit_due or self.pending_context_rows or not self.connected.is_set():
             self.pending_context_rows.extend(rows)  # behind older mail, for the worker or the coming fit
-            if self.connected.is_set() and (not fit_due or self.request_renewal() is False):
+            if self.connected.is_set() and (
+                    not fit_due or not self.language_switch and self.request_renewal() is False):
                 self.delivery_due.set()
             return
         # Typed words go at once and only this write holds them. A failed or cancelled one returns them, the pointer still
@@ -1439,7 +1441,7 @@ class _Call:
         if not self.pending_offers or not self.connected.is_set() or not self.quiet():
             return
         if self.host.renewal_due() or self.host.state.get("refit") or self.host.state.get("refit_after_answer"):
-            if self.request_renewal() is not False:
+            if self.language_switch or self.request_renewal() is not False:
                 return
             await self.guard_serving(self.pending_offers)
         self.attention.include_images(self.pending_offers)
