@@ -1862,3 +1862,21 @@ def test_other_harnesses_keep_every_listed_model_whatever_its_account(onboarding
     assert failure is None
     assert discovery.model_ids == tuple(model for _profile_id, _state, ids in accounts for model in ids)
     assert {target for target, _pin, _mark in _preview_and_finish(onboarding, snapshot, harness)} == {expected}
+
+
+@pytest.mark.parametrize("layers, window", [(None, None), (-1, 80000), (0, 65536)])
+def test_the_wizard_saves_the_launch_numbers_with_their_markers(onboarding, layers, window):
+    """The setup wizard writes the whole document: the built-in model's GPU layers and window land with the markers
+    that make them the owner's (``settings_scales._UNCHOSEN_LAUNCH``), so a 0 or 65,536 chosen there stays a choice."""
+    import ouroboros.config as config
+
+    chosen = {key: value for key, value in (("LOCAL_MODEL_N_GPU_LAYERS", layers),
+                                            ("LOCAL_MODEL_CONTEXT_LENGTH", window)) if value is not None}
+    response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **chosen})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert (saved["_local_gpu_layers_format"], saved["_local_context_format"]) == (1, 1)
+    expected = (-1 if layers is None else layers, 80000 if window is None else window)
+    assert (saved["LOCAL_MODEL_N_GPU_LAYERS"], saved["LOCAL_MODEL_CONTEXT_LENGTH"]) == expected
+    view = config.load_settings()
+    assert (view["LOCAL_MODEL_N_GPU_LAYERS"], view["LOCAL_MODEL_CONTEXT_LENGTH"]) == expected

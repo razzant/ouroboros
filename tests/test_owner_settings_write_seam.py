@@ -2075,3 +2075,81 @@ def test_project_context_receipt_has_only_that_rooms_old_and_new(row_client):
     response = client.post("/api/owner/context-mode", json={"mode": "max", "project_id": "receipt-room"})
     assert response.status_code == 200 and response.json()["changes"] == {"OUROBOROS_CONTEXT_MODE": {"old": "low", "new": "max"}}
     assert path.read_bytes() == before
+
+
+# The built-in model's launch numbers an earlier release saved with every shipped default (``settings_scales``
+# ``_UNCHOSEN_LAUNCH``): an unmarked 0 GPU layers or 65,536 window reads as Auto or 80,000 (owner, 29.11.2026).
+_LAUNCH_NUMBERS = [("LOCAL_MODEL_N_GPU_LAYERS", 0, -1, "_local_gpu_layers_format"),
+                   ("LOCAL_MODEL_CONTEXT_LENGTH", 65536, 80000, "_local_context_format")]
+
+
+@pytest.fixture
+def launch_document(isolated_settings, monkeypatch):
+    """A document of its own and no setting from the environment."""
+    from ouroboros import config as cfg
+
+    for key in cfg.SETTINGS_DEFAULTS:
+        monkeypatch.delenv(key, raising=False)
+    cfg.initialize_runtime_mode_baseline("advanced")
+    return isolated_settings
+
+
+def _saved(settings_path: pathlib.Path) -> dict:
+    return json.loads(settings_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("key, old, new, marker", _LAUNCH_NUMBERS)
+def test_a_decision_leaves_a_launch_number_nobody_chose_unchosen(launch_document, key, old, new, marker):
+    """A Nano click on a document whose 0 GPU layers or 65,536 window only the old save-everything wrote: the read
+    takes that number as absent, so the partial write lands neither it as a choice nor its marker (the number leaves
+    the document as the read translated it), Auto or 80,000 stays in force, and the receipt names only the context
+    pair it moved."""
+    from ouroboros.gateway.owner_settings import _CONTEXT_MODE_KEYS
+
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, key: old}), encoding="utf-8")
+    before = _in_force()
+    assert before[key] == new
+    receipt = _post_context_mode(launch_document).json()["changes"]
+    saved = _saved(launch_document)
+    assert key not in saved and marker not in saved, saved
+    assert saved["TOTAL_BUDGET"] == 10 and _in_force()[key] == new
+    assert _moved(before, _in_force(), _CONTEXT_MODE_KEYS) == [] and set(receipt) <= set(_CONTEXT_MODE_KEYS), receipt
+
+
+@pytest.mark.parametrize("key, old, new, marker", _LAUNCH_NUMBERS)
+@pytest.mark.parametrize("first", ["new", "old"])
+def test_a_settings_save_marks_a_launch_number_and_the_old_number_chosen_stays_a_choice(monkeypatch, launch_document,
+                                                                                       key, old, new, marker, first):
+    """The Settings form saves the whole document: Auto / 80,000 saved explicitly lands with its marker and moves
+    nothing in force (its receipt says so by naming no move); the old number chosen then, or straight away on the
+    old document, lands with the marker too and reads as the owner's choice, its receipt naming the move from what
+    was in force."""
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, key: old}), encoding="utf-8")
+    client = TestClient(_settings_app(monkeypatch, launch_document))
+    if first == "new":
+        response = client.post("/api/settings", json={key: new})
+        assert response.status_code == 200, response.text
+        assert (_saved(launch_document)[key], _saved(launch_document)[marker]) == (new, 1)
+        assert key not in response.json()["changes"] and _in_force()[key] == new
+    response = client.post("/api/settings", json={key: old})
+    assert response.status_code == 200, response.text
+    assert (_saved(launch_document)[key], _saved(launch_document)[marker]) == (old, 1)
+    assert _in_force()[key] == old
+    move = response.json()["changes"][key]
+    assert (move["old"], move["new"]) == (new, old), move
+    _post_context_mode(launch_document)  # a later decision keeps the choice
+    assert (_saved(launch_document)[key], _saved(launch_document)[marker], _in_force()[key]) == (old, 1, old)
+
+
+@pytest.mark.parametrize("key, old, new, marker", _LAUNCH_NUMBERS)
+def test_an_environment_launch_number_stays_in_force_and_never_migrates(launch_document, monkeypatch,
+                                                                         key, old, new, marker):
+    """The operator's environment value is in force over the unmarked number an old document saved, and over no
+    document at all; a decision writes neither the number nor the marker, and nothing migrates it."""
+    monkeypatch.setenv(key, str(old))
+    assert _in_force()[key] == old  # no document yet
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, key: old}), encoding="utf-8")
+    assert _in_force()[key] == old
+    receipt = _post_context_mode(launch_document).json()["changes"]
+    saved = _saved(launch_document)
+    assert marker not in saved and key not in receipt and _in_force()[key] == old, (saved, receipt)
