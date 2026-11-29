@@ -107,16 +107,22 @@ test('Activity names a continued run by its work and a nameless one as such, by 
             { id: 'cont-census', type: 'task', task: { id: 'cont-census', root_task_id: 'cont-census', title: 'Continue: bb11cc22' } },
             // A name that merely looks like an id is an author's name and stays.
             { id: 'hex-named', type: 'task', task: { id: 'hex-named', root_task_id: 'hex-named', suggested_name: 'a3f9c2d1' } },
+            // Ordinary work an author named with the word themselves, beside the continuations: their words, as written.
+            { id: 'authored', type: 'task', task: { id: 'authored', root_task_id: 'authored', suggested_name: 'Continue: French practice' } },
+            { id: 'bare', type: 'task', task: { id: 'bare', root_task_id: 'bare', title: 'Continue:' } },
             { id: 'review-1', type: 'review', task: { id: 'review-1', root_task_id: 'review-1', suggested_name: 'Review the change' } }] } }));
     routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
         works: [{ ...projectedWork('bb11cc22', 'queued'), name: 'bb11cc22', episode: { task_id: 'cont-census', live: true } },
-            { ...projectedWork('hex-named', 'queued'), name: 'a3f9c2d1' }] }));
+            { ...projectedWork('hex-named', 'queued'), name: 'a3f9c2d1' }, { ...projectedWork('authored', 'queued'), name: 'French practice' }] }));
     await initActivity({ mount, ws }).refresh();
     const name = (id) => rowOf(mount, id).querySelector('.activity-name').textContent;
     const sub = (id) => rowOf(mount, id).querySelector('.activity-sub').textContent;
-    assert.deepEqual(['cont-named', 'cont-unnamed', 'cont-census', 'hex-named', 'review-1'].map(name),
-        ['Release notes', 'Continued task, not named yet', 'Continued task, not named yet', 'a3f9c2d1', 'Review the change']);
-    assert.doesNotMatch(section(mount, 'queue').textContent, /Continue: /, 'the mechanism\'s prefix is never a name');
+    assert.deepEqual(['cont-named', 'cont-unnamed', 'cont-census', 'hex-named', 'authored', 'bare', 'review-1'].map(name),
+        ['Release notes', 'Continued task, not named yet', 'Continued task, not named yet', 'a3f9c2d1', 'Continue: French practice',
+            'Continue:', 'Review the change']);
+    for (const id of ['cont-named', 'cont-unnamed', 'cont-census']) {
+        assert.doesNotMatch(rowOf(mount, id).textContent, /Continue:/, `${id}: the mechanism's prefix is never a continuation's name`);
+    }
     assert.match(sub('cont-named'), / · 3 d 18 h$/, 'a run of days reads in days and hours');
     assert.doesNotMatch(section(mount, 'queue').textContent, /· task\b/, 'the generic type says nothing');
     assert.match(sub('review-1'), / · review$/, 'a type that says something stays');

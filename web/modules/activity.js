@@ -99,18 +99,17 @@ function lateState(a, work) {
     return { budget_paused: 'paused', budget_pausing: 'pausing', unknown: 'status unknown' }[a.phase] || 'running';
 }
 
-/** An answered root whose late work remains (its upkeep, or a review its Pause deferred) names
- * its own work, when it answered, and that only the work after the answer waits — never a generic turn.
+/** An answered root whose late work remains (its upkeep, or a review its Pause deferred): when it answered, and
+ * that only the work after the answer waits — never a generic turn; its row names its own work (liveActivityRowHtml).
  * A confirmed `work` says that state, then its own line (who paused it, what still runs or nobody can confirm). */
-function lateWorkHtml(a, late, work = null) {
+function lateWorkSub(a, late, work = null) {
     const expired = Boolean(a.close_expired) || deadlineExpiredState(work) || a.deadline_expired === true;
     const at = new Date(String(late.answered_at || ''));
     const iso = Number.isNaN(at.getTime()) ? '' : at.toISOString();
     const when = iso ? ` <time datetime="${esc(iso)}" title="${esc(iso)}">${esc(whenLabel(iso))}</time>` : '';
     const line = work ? workLine(work) : '';
     // The state leads: a narrow row's ellipsis may cut the time, never what waits.
-    return { name: esc(runName({ suggested_name: late.title }, work) || 'Answered task'),
-        sub: `${expired ? `${esc(deadlineExpiredWord())} · ` : ''}Remaining work ${lateState(a, work)} · answer delivered${when}${line ? ` · ${esc(line)}` : ''}` };
+    return `${expired ? `${esc(deadlineExpiredWord())} · ` : ''}Remaining work ${lateState(a, work)} · answer delivered${when}${line ? ` · ${esc(line)}` : ''}`;
 }
 
 /** The name of the work a Presence turn's id belongs to ('' when no work names it): its correspondent's words never are. */
@@ -146,12 +145,13 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const spent = started > 0 ? elapsedWords(nowMs / 1000 - started) : '';
     const elapsed = spent ? ` · ${spent}` : '';
     const truth = work && (tailOnly || PARKED_PHASES.has(a.phase)) ? workRowView(work) : null;
-    const late = a.late_work && typeof a.late_work === 'object' ? lateWorkHtml(a, a.late_work, truth && work) : null;
+    const late = a.late_work && typeof a.late_work === 'object' ? lateWorkSub(a, a.late_work, truth && work) : null;
     const own = !late && slot ? ownOutcomePhase(tailOnly ? { status: work.outcome } : a) : null;
     const outcome = own && truth ? { ...own, secondary: truth.word } : own;
     const presence = a.kind === 'presence';
-    // A Presence turn or tail-only row says its work's name; another census row uses its producer's suggested_name.
-    const named = !late && runName({ suggested_name: presence || tailOnly ? work?.name : a.suggested_name }, work);
+    // A Presence turn or tail-only row says its work's name, an answered root its own, another census row its producer's
+    // suggested_name; a continuation, in every phase, as its work is named.
+    const named = runName({ suggested_name: late ? a.late_work.title : presence || tailOnly ? work?.name : a.suggested_name }, work);
     const line = presence && work ? workLine(work) : truth?.secondary || '';
     const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;
     const target = tailOnly ? work.episode.task_id : a.activity_id;
@@ -176,8 +176,8 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const trigger = close || control
         ? `<div class="ui-row-actions activity-row-actions">${close ? closeButtonHtml(target, close, nameId) : ''}${control}</div>` : '';
     return `<div class="ui-row activity-row">
-                <span class="ui-row-title activity-name"${close ? ` id="${nameId}"` : ''}${named ? ' data-i18n-authored' : ''}>${late ? late.name : esc(named || names[tailOnly ? 'managed_task' : a.kind] || 'Live turn')}</span>
-                <span class="ui-row-meta activity-sub">${late ? late.sub : `${mark}${outcome ? `${slot(outcome)}${line ? ` · ${said(line)}` : ''}`
+                <span class="ui-row-title activity-name"${close ? ` id="${nameId}"` : ''}${named ? ' data-i18n-authored' : ''}>${esc(named || (late ? 'Answered task' : names[tailOnly ? 'managed_task' : a.kind] || 'Live turn'))}</span>
+                <span class="ui-row-meta activity-sub">${late || `${mark}${outcome ? `${slot(outcome)}${line ? ` · ${said(line)}` : ''}`
                     : said([truth ? truth.word : censusWords(a), line].filter(Boolean).join(' · '))}${elapsed}`}</span>
                 ${trigger}
             </div>`;
