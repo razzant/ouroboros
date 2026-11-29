@@ -12,7 +12,6 @@ import { familyLabels } from './onboarding_agents_step.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
 import { apiProviderLabel, isLocalFilesystemSource, processingIntentLabel } from './route_editor_primitives.js';
-import { computerLabel } from './computers.js';
 import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
 
 const trim = (value) => String(value || '').trim();
@@ -37,7 +36,7 @@ const noteHtml = (attr, text) => `<div class="wizard-inline-note" ${attr}${text 
  * Summary's lead where a first state is still to come); `localSlot(slot)`: the local runtime serves the role;
  * `accessLabel(mode)`: an Access level in words; `keyWords(key)`: a built-in key's choices in words; `reads()`: what the
  * wizard has read of this draft, `{ api, subscription, local, profile, connected, sources, draft, catalog, agents:
- * { snapshot, catalogKnown, seats }, mainBinding }`; `seats` maps an agent's id to its review seat (`reviewSeat`).
+ * { snapshot, catalogKnown }, mainBinding }`.
  */
 export function createSummaryStep({ contract = {}, state, consciousness, localSlot, accessLabel, keyWords, reads }) {
     const slots = contract.modelSlots || [];
@@ -71,11 +70,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         return `${actors} · ${labels.join(', ')} connected`;
     }
 
-    // Its seat's computer and account are what the Agents editor reads for the row (`read.agents.seats`): the pin shown
-    // is the one the seat asks there, never the saved profile of another computer. A key or the local model names none.
-    const reviewer = (row, seat) => [seat?.target || row.route?.target_id || row.subagent_id,
-        ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
-        `Effort: ${row.effort || 'Auto'}`,
+    const reviewer = (row) => [row.route?.target_id || row.subagent_id,
+        row.route?.credential_profile_id ? `Account: ${row.route.credential_profile_id}` : '', `Effort: ${row.effort || 'Auto'}`,
         `Processing: ${processingIntentLabel(row.processing_preference, state.processingPreference)}`].filter(Boolean).join(' · ');
 
     function parts(read) {
@@ -111,13 +107,13 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
                     roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)).join(' → ') || 'None']),
                 ['Agents', agentsValue(read)],
-                ['Reviewers', reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id))).join('; ') || 'None — the main model reviews alone']],
+                ['Reviewers', reviewPoolRows(read.catalog).map(reviewer).join(' · ') || 'None — the main model reviews alone']],
         };
     }
 
     function assignmentNotes(read) {
         const recovery = state.recoveryPrepared ? `Automatic subscription presets were skipped. ${state.recoveryMain === read.mainBinding
-            ? 'Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them.' : 'Main changed; reviewers keep the assignments shown above.'} Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.` : '';
+            ? 'Reviewers were assigned to Main.' : 'Main changed; reviewers keep the assignments shown above. Use Main for reviewers again if you want to update them.'} Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.` : '';
         return { 'data-review-pool-warning': packetOnlyReviewPool(read.catalog) ? PACKET_ONLY_POOL_WARNING : '', 'data-recovery-note': recovery };
     }
 

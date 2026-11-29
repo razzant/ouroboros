@@ -1230,7 +1230,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
-    from ouroboros.tools.control_models import cited_switch, refuse, tactical_switch_refusal
+    from ouroboros.tools.control_models import cited_switch, refuse
 
     if scope not in {"work", "room", "new", "main"} or (project_id and scope != "room"):
         return refuse(ctx, "scope must be work, room, new or main; project_id belongs to room only.")
@@ -1250,12 +1250,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
 
     from ouroboros import route_choice
     if requested_primary:
-        from ouroboros.owner_model import primary_action, primary_target
-        t_model, t_local, t_role = primary_target(ctx)
-        if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
-            return refuse(ctx, refusal)
+        from ouroboros.owner_model import primary_action
+
         changes.append(primary_action(ctx, requested_primary))
-        ctx._switch_role = None  # a return names its own role (``active_role_override``)
     elif model:
         from ouroboros.model_slots import local_lane_label
 
@@ -1280,18 +1277,11 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
             if model in get_fallback_models() and runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1"):
                 use_local = True
 
-        if refusal := tactical_switch_refusal(ctx, model, use_local):
-            return refuse(ctx, refusal)
         ctx.active_model_override = model
         ctx.active_use_local_override = use_local
         ctx.route_wait_on_primary, ctx.active_role_override = False, None  # an explicit route ends a declared wait
         ctx._lead_return_from = None  # it also cancels the requested return's held fallback fact
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
-        # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
-        # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
-        from ouroboros.provider_models import claudexor_engine
-        judged = str(route.get("role") or "") if isinstance(route, dict) else ""
-        ctx._switch_role = judged if judged and not use_local and claudexor_engine(model) else None
         changes.append(f"model={model}{' (local)' if use_local else ''}")
 
     effort_note = ""

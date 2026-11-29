@@ -319,6 +319,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     // The row each card on the board was drawn from: a card opens and reports the row it shows, so a listing row and
     // a search row that share an id but differ in title never redirect each other's card.
     let drawnById = new Map();
+    let drawnHtml = null;  // the board's markup as render() last drew it; null once a card was written into since
     function sourcePresent(item) {
         const { rows, error, problem } = host.sourceSnapshot();
         return Array.isArray(rows) && !error && !problem ? rows.some((row) => row.id === item.source_id) : null;
@@ -529,7 +530,6 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         paintCategories();
         officialToggle.checked = state.officialOnly;
         officialToggle.setAttribute('aria-checked', state.officialOnly ? 'true' : 'false');
-        while (disposers.length) disposers.pop()?.();
         const browsing = browsedRegistry();
         const items = browsing ? visibleItems() : sortCatalogItems(visibleItems(), state.sort, state.query);  // a registry's page keeps its order
         statusEl.innerHTML = statusLine(items.length);
@@ -553,16 +553,22 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         } else if (state.catalog) {
             html += `<p class="skills-empty">${sourceRows().length ? (state.query ? 'No skill matches this search.' : 'Nothing to show with these filters.') : 'No sources connected, so there is nothing to browse. Skills made here still work.'}</p>`;
         }
-        const scroller = board.closest('.skills-scroll');
-        let held = scroller?.scrollTop || 0;
-        const restoreGeometry = keepGeometry();
-        const restoreFocus = keepFocus();
-        board.innerHTML = html;
-        restoreGeometry();
-        restoreFocus();
-        // Until the new cards are measured a frame later, a Show more that went away can shorten the board;
-        // the first layout gives the reader back the place the browser clamped, once.
-        layoutGrids(held ? () => { if (held && scroller.scrollTop < held) scroller.scrollTop = held; held = 0; } : null);
+        // Fresh data rewrites only what changed (DESIGN principle 6): the same board drawn again, as every return to
+        // Browse reads the catalog again, would only put WebKit's scroller at its top for a frame.
+        if (html !== drawnHtml) {
+            drawnHtml = html;
+            while (disposers.length) disposers.pop()?.();
+            const scroller = board.closest('.skills-scroll');
+            let held = scroller?.scrollTop || 0;
+            const restoreGeometry = keepGeometry();
+            const restoreFocus = keepFocus();
+            board.innerHTML = html;
+            restoreGeometry();
+            restoreFocus();
+            // Until the new cards are measured a frame later, a Show more that went away can shorten the board;
+            // the first layout gives the reader back the place the browser clamped, once.
+            layoutGrids(held ? () => { if (held && scroller.scrollTop < held) scroller.scrollTop = held; held = 0; } : null);
+        }
         paintMore(Boolean(browsing && items.length && state.browse?.cursor));
         repaintSheet();
     }
@@ -590,7 +596,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             const next = stateFor(item, listing);
             const row = card.querySelector('.skills-card-action-row');
             const html = `${next.status}<div class="skills-card-actions-end">${next.action || ''}</div>`;
-            if (row && row.innerHTML !== html) row.innerHTML = html;
+            if (row && row.innerHTML !== html) { row.innerHTML = html; drawnHtml = null; }  // the board is no longer as drawn
             let note = card.querySelector(':scope > .skills-card-note');
             if (next.note && !note) {
                 note = document.createElement('p');
@@ -598,6 +604,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
                 card.appendChild(note);
             }
             if (note) {
+                drawnHtml = null;
                 if (next.note) note.innerHTML = next.note;
                 else note.remove();
             }

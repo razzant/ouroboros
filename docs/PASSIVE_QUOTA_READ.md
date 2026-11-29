@@ -109,13 +109,10 @@ errors change and otherwise once a minute (the dated sample `engine_facts` reads
 
 `inspect_subagent(subagent_id, request_kind='text'|'image')` resolves the CURRENT
 TASK settings snapshot, not today's edited Settings. It returns configured
-route/model/account/access/enablement, what an ordinary start gets (`start`,
-`remote_placement.row_runs_on`) and independently dated cached observations
-apart. Disabled configuration is not unknown live health; positive quota
+route/model/account/access/enablement separately from independently dated cached
+observations. Disabled configuration is not unknown live health; positive quota
 availability is not permission, authentication, capability or execution success.
-Direct API routes without a managed engine, and a start on another computer (its
-last passive observation only; this Mac's quota never answers for it), have
-unknown availability.
+Direct API routes without a managed engine have unknown provider availability.
 The tool works without any quota skill and never selects or starts an actor.
 Resolution uses the offered catalog's reachable Main fallback, retaining disabled
 saved rows; model-named effort is reported by the same owner as dispatch.

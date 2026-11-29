@@ -28,24 +28,6 @@ from ouroboros.server_liveness import BOOT, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
 
 
-def prepare_process_scope(root: pathlib.Path) -> None:
-    """Finish the local Panic fallback before any new connection can be opened by this server."""
-    from ouroboros import process_scope
-    from ouroboros.installation_stop import installation_panic
-
-    process_scope.initialize_installation_scope(root)
-    try:
-        if installation_panic(root, strict=True):
-            from ouroboros.remote_stops import close_forwards
-
-            result = close_forwards(root)
-            if result.get("error") or any(row["unconfirmed"] or row.get("publication_cleanup")
-                                          for row in result.get("tunnels", {}).values()):
-                log.warning("Local remote-engine cleanup after Panic is not confirmed: %s", result)
-    except Exception:
-        log.warning("Local remote-engine cleanup after Panic is not confirmed", exc_info=True)
-
-
 def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> None:
     """The skills part of startup: the built-in source's work on this data root, then the starter
     installer for a new install that skips onboarding (``skill_starter.skills_startup``)."""

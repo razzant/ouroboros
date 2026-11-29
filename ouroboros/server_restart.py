@@ -385,8 +385,7 @@ def _stop_owned_work(ctx: Any) -> list:
     end_task_runs(DATA_DIR, [*returning, *(task_id for task_id in census if task_id not in stopped)],
                   gateway_factory=read_owned_gateway)  # kept work continues; its runs end
     try:  # attach only; no replay_pending: a Restart re-POSTs nothing, the next generation's sweep does
-        reconcile_orphaned_runs(DATA_DIR, running_task_ids=set(), gateway_factory=read_owned_gateway,
-                                attach_remote=False)
+        reconcile_orphaned_runs(DATA_DIR, running_task_ids=set(), gateway_factory=read_owned_gateway)
     except Exception:
         log.warning("Owner restart: delegated-run cancellation did not complete; custody retained",
                     exc_info=True)
@@ -468,23 +467,25 @@ def _stop_owned_daemon(label: str) -> None:
 def _stop_owned_daemon_for_new_pin() -> None:
     """A restart replaces an off-pin daemon, but never downgrades a newer one.
 
-    Runs in the server lifespan teardown of every requested restart (planned self-restart, managed update or
-    rollback, and the owner's manual Restart, which no longer stops the daemon itself: owner 3A). It compares the
-    pin the next generation selects — ``load_runtime_pin`` reads the checkout that already landed, not this
-    process's cached pin — with the serving engine's handshake through the attach-only ``read_owned_gateway``. An
-    unprovisioned home, an unpublished or unreadable pin and an unreachable, foreign or stopped daemon leave the
-    existing handoff untouched: the next generation attaches. A lower release pin keeps the authenticated newer
-    daemon on every door: its data root may already require that engine's serving floor. This preserves live
-    availability, not cold-start compatibility after that daemon later exits. Other version or build changes make
-    the attested stop (``_stop_owned_daemon``), so the next generation spawns the pinned engine; the delegated runs
-    that daemon served end with it, and the next generation's startup sweep and resumed parents close them as absent
-    (no invented spend).
+    Runs in the server lifespan teardown of every requested restart (planned
+    self-restart, managed update or rollback, and the owner's manual Restart,
+    which no longer stops the daemon itself: owner 3A). It compares the pin the
+    next generation selects — ``load_runtime_pin`` reads the checkout that
+    already landed, not this process's cached pin — with the serving engine's
+    handshake through the attach-only ``read_owned_gateway``. An unprovisioned
+    home, an unpublished or unreadable pin and an unreachable, foreign or stopped
+    daemon leave the existing handoff untouched: the next generation attaches. A
+    lower release pin keeps the authenticated newer daemon on every door: its
+    data root may already require that engine's serving floor. This preserves
+    live availability, not cold-start compatibility after that daemon later
+    exits. Other version or build changes make the attested stop
+    (``_stop_owned_daemon``), so the next generation spawns the pinned engine;
+    the delegated runs that daemon served end with it, and the next generation's
+    startup sweep and resumed parents close them as absent (no invented spend).
     """
     from ouroboros.claudexor_daemon import owned_daemon_provisioned, read_owned_gateway
     from ouroboros.engine_pin_policy import engine_pin_transition
 
-    from ouroboros.remote_engines import check_next_generation
-    check_next_generation()  # connected computers first, before any engine or tunnel stops, even with no local engine
     if not owned_daemon_provisioned():
         return
     try:

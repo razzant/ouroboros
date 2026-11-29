@@ -95,16 +95,10 @@ def capture_cognitive_route(ctx: Any, actor: dict, settings: dict, *, supervisor
         if actor["route"]["kind"] != "agent_session":
             raise SubagentSelectionError("supervisor_inapplicable", "Only an Agent-session child has a separate supervisor.")
         try:
-            # A named supervisor row is a new helper too: without a tier of its own it takes the work's, and its
-            # model runs where that agent runs, as its start with no request would (``remote_placement``).
-            from ouroboros.remote_placement import place_delegated
-
+            # A named supervisor row is a new helper too: without a tier of its own it takes the work's.
             selected, _ = select_subagent_snapshot(settings, subagent_id=supervisor, work_tier=work_tier(ctx, settings))
-            selected = place_delegated(ctx, selected)
         except SubagentSelectionError as exc:
             raise SubagentSelectionError(exc.code.replace("subagent", "supervisor"), exc.detail) from exc
-        except ValueError as exc:  # its placement cannot be read: refused, never run on this Mac in its place
-            raise SubagentSelectionError("supervisor_placement_unreadable", str(exc)) from exc
         return _selected_cognition(ctx, selected, settings)
     return _inherited_cognition(ctx, settings)
 
@@ -173,19 +167,14 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
         model = str(live.get("model", getattr(ctx, "active_model", "") or metadata.get("model") or ""))
         local = bool(live.get("use_local", getattr(ctx, "active_use_local", metadata.get("use_local_model", False))))
     if pin is None:
-        pin = model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model)
+        pin = model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings)
     if local or provider_for_model(model) != "claudexor":
         pin = ""
     chosen_by = "parent_switch" if isinstance(choice, dict) and not followed else "inherited"
-    # A supervisor handing its own cognition down (a second level) hands the ordinary role that cognition is judged in
-    # (``remote_recipients._agent_purpose``), never its own row's name, which names no consent. A supervisor its
-    # delegator chose keeps its row: the engine trust that row was placed on is its own, never its helpers'.
-    own, own_role = supervisor_binding(task)
-    source = str(own["source_role"]) if own and role == own_role and own.get("chosen_by") != "delegator" else role
     return validate_cognitive_route({
         "schema": 2, "model": model,
         "effort": str(getattr(ctx, "active_effort", "") or metadata.get("reasoning_effort") or ""),
-        "use_local_model": local, "source_role": source,
+        "use_local_model": local, "source_role": role,
         "credential_profile_id": str(pin or ""),
         "processing_preference": task_processing_preference(task, model_role=role),
         "chosen_by": chosen_by, "follows_role": followed if chosen_by == "inherited" else "",

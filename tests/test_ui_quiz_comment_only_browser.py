@@ -43,7 +43,7 @@ PROJECT_QUESTION = "Which evidence should the report use?"
 OPTIONS = [{"label": "Primary sources", "detail": "Use the complete original measurements."},
            {"label": "Both sources", "detail": "Include the independent replication too."}]
 OWN_ANSWER = "Neither —\nuse the archived 2019 survey."
-# The Main copy shows the recorded words for its five-second settlement, then leaves.
+# The Main copy shows the recorded words before it can retire off screen at rest.
 MAIN_COPY_ANSWERED = """([selector, answer]) => {
     const card = document.querySelector(selector);
     return card?.dataset.state === 'answered' && card.querySelector('.chat-quiz-answer')?.textContent === answer;
@@ -117,6 +117,11 @@ def _page(pw, engine, width):
                                      is_mobile=mobile, has_touch=mobile, reduced_motion="reduce")
 
 
+def _wait_until_online(page):
+    # Narrow headers can hide the status word without changing the connection state.
+    page.locator('#chat-status[data-tone="online"]').wait_for(state="attached", timeout=60000)
+
+
 def _outbound(page):
     """What the page itself sends: chat frames on its real socket, and every POST."""
     sent = {"chat": [], "posts": []}
@@ -173,7 +178,7 @@ def test_comment_only_question_renders_and_takes_a_free_text_answer(wait_clone, 
                 oracle = ArtifactOracle(root)
                 try:
                     page.goto(server.base_url, wait_until="domcontentloaded")
-                    page.locator('#chat-status').filter(has_text="Online").wait_for(timeout=60000)
+                    _wait_until_online(page)
                     composer = page.locator('#chat-input')
                     assert composer.get_attribute("enterkeyhint") == "send"
                     request = "\n".join(REQUEST)
@@ -250,6 +255,8 @@ def test_project_question_takes_own_words_on_enter_in_the_project_or_its_main_co
         wait_clone, tmp_path, engine, width, answer_in):
     from playwright.sync_api import sync_playwright
 
+    from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW, seed_reading_above_quiz
+
     root = tmp_path / "instance" / "data"
     root.mkdir(parents=True)
     files = tmp_path / "files"
@@ -274,8 +281,9 @@ def test_project_question_takes_own_words_on_enter_in_the_project_or_its_main_co
                 oracle = ArtifactOracle(root)
                 try:
                     project = _api(server.base_url, "POST", "/api/projects", {"name": "Evidence review"})["project"]
+                    seed_reading_above_quiz(root)
                     page.goto(server.base_url, wait_until="domcontentloaded")
-                    page.locator('#chat-status').filter(has_text="Online").wait_for(timeout=60000)
+                    _wait_until_online(page)
                     panel = _open_project(page, project)
                     composer = panel.locator('.chat-text-row textarea')
                     assert composer.get_attribute("enterkeyhint") == "send"
@@ -295,14 +303,19 @@ def test_project_question_takes_own_words_on_enter_in_the_project_or_its_main_co
                     main_copy = f'#chat-messages .project-question-card{key}'
                     in_main = page.locator(main_copy)
                     in_project.get_by_text(PROJECT_QUESTION, exact=True).wait_for(timeout=30000)
-                    in_main.wait_for(state="attached", timeout=30000)
-                    # The Project form and its Main copy: the same options, the same message field.
-                    for copy in (in_project, in_main):
-                        assert copy.locator('.chat-quiz-option').count() == len(OPTIONS)
-                        assert copy.locator('.chat-quiz-comment').get_attribute("enterkeyhint") == "send"
-                    if answer_in == "main":
-                        page.locator('#project-panel-close').click()
-                        panel.wait_for(state="hidden")
+                    assert in_project.locator('.chat-quiz-option').count() == len(OPTIONS)
+                    assert in_project.locator('.chat-quiz-comment').get_attribute("enterkeyhint") == "send"
+                    # On phones the open Project suspends Main. Visit the active feed to see its copy.
+                    page.locator('#project-panel-close').click()
+                    panel.wait_for(state="hidden")
+                    in_main.get_by_text(PROJECT_QUESTION, exact=True).wait_for(timeout=30000)
+                    assert in_main.locator('.chat-quiz-option').count() == len(OPTIONS)
+                    assert in_main.locator('.chat-quiz-comment').get_attribute("enterkeyhint") == "send"
+                    if answer_in == "project":
+                        main_bubble = page.locator('#chat-messages .chat-bubble.project-question').filter(
+                            has=page.locator(f'.project-question-card{key}'))
+                        main_bubble.locator('.chat-bubble-voice > .chat-quiz-project').click()
+                        panel.wait_for(state="visible")
                     card = in_project if answer_in == "project" else in_main
                     field = card.locator('.chat-quiz-comment')
                     card.scroll_into_view_if_needed()
@@ -319,10 +332,14 @@ def test_project_question_takes_own_words_on_enter_in_the_project_or_its_main_co
                     for _ in range(3):
                         page.keyboard.down("Enter")
                     page.keyboard.up("Enter")
-                    # Wherever the words were typed, the Main copy settles into them, then leaves.
-                    page.wait_for_function(MAIN_COPY_ANSWERED, arg=[main_copy, f"Owner's answer: {OWN_ANSWER}"], timeout=30000)
                     _settled_answer_card(card, OWN_ANSWER, options=len(OPTIONS))
                     card.screenshot(animations="disabled", path=str(screenshots / f"{shot}-answered.png"))
+                    if answer_in == "project":
+                        page.locator('#project-panel-close').click()
+                        panel.wait_for(state="hidden")
+                    # Wherever the words were typed, the Main copy shows them in the active feed before leaving.
+                    page.wait_for_function(MAIN_COPY_ANSWERED, arg=[main_copy, f"Owner's answer: {OWN_ANSWER}"], timeout=30000)
+                    assert in_main.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
                     in_main.wait_for(state="detached", timeout=15000)
                     decisions = [json.loads(body) for path, body in sent["posts"] if path == "/api/decisions"]
                     assert [(body["decision_id"], body["comment"], "option_index" in body) for body in decisions] == [
@@ -333,7 +350,7 @@ def test_project_question_takes_own_words_on_enter_in_the_project_or_its_main_co
                     assert result["status"] == "completed", result.get("status")
                     # After a reload the answered question stays out of Main; its Project replays the record.
                     page.reload(wait_until="domcontentloaded")
-                    page.locator('#chat-status').filter(has_text="Online").wait_for(timeout=60000)
+                    _wait_until_online(page)
                     _open_project(page, project, task["id"], wait["quiz_id"])
                     _settled_answer_card(in_project, OWN_ANSWER, options=len(OPTIONS))
                     in_project.scroll_into_view_if_needed()

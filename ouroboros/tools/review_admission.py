@@ -194,20 +194,19 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         # whose route has no fresh witness gets ONE bounded probe on a slice of
         # this very prompt; a recorded witness re-sizes the slots once, then
         # the ladder below runs unchanged on the recalibrated limit.
-        from ouroboros.remote_recipients import seated_review
         from ouroboros.tools.review_helpers import DENSITY_PROBE_SAMPLE_CHARS
+
         # EVERY overflowing slot is probed (a list, not a short-circuit): the
         # quorum cap is the quorum-th largest slot cap, so one witness alone
         # leaves the other cold slots — and the shared prompt — where they were.
         prompt_tokens = estimate_tokens(prompt)
-        outcomes = []
-        for index, m in enumerate(api_models):
-            if prompt_tokens > slot_limits[keys[index]]:
-                seat = slots[index] if slots else None  # the probe is this seat's own send, admitted by its row
-                with seated_review(seat):
-                    outcomes.append(density_probe_before_size_refusal(
-                        ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review",
-                        window_binding={**bindings[index], **({"model_role": seat.model_role} if seat else {})}))
+        outcomes = [
+            density_probe_before_size_refusal(
+                ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review",
+                window_binding=bindings[index],
+            )
+            for index, m in enumerate(api_models) if prompt_tokens > slot_limits[keys[index]]
+        ]
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
         waiter = current_model_wait()
@@ -328,7 +327,7 @@ def drop_api_rows(row_plan: dict) -> dict:
     # already carries them — by the SAME indices, so a critic the author added
     # beside the pool stays an added (uncounted) seat after the drop.
     vectors += [key for key in ("parts", "session_tasks", "session_policies", "brief_shas", "additional",
-                               "processing_preferences", "session_accesses", "engines")
+                               "processing_preferences", "session_accesses")
                 if key in row_plan]
     for key in vectors:
         rows = list(row_plan.get(key) or [])

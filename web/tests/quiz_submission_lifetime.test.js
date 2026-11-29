@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fixture, turn, WS_MSG, NodeStub } from './chat_decision_fixture.js';
+import { fixture, turn, WS_MSG, NodeStub, frameBubble } from './chat_decision_fixture.js';
 const key = `ouro_quiz_reply_v1:${JSON.stringify(['t-1', 'qz-1'])}`;
 const store = () => { const rows = new Map(); return { rows, getItem: k => rows.get(k) || null,
     setItem: (k, v) => rows.set(k, v), removeItem: k => rows.delete(k) }; };
@@ -63,20 +63,81 @@ test('a late open read begun for a cleared attempt cannot relabel a newer POST',
     } finally { fx.restore(); }
 });
 
-test('remount releases the old complete-but-unknown view: no detached POST or duplicate read', async () => {
-    const events = new EventTarget(); let reads = 0;
-    const fx = fixture({ events, isMain: true, fetchDetail: async () => { reads++; return {
-        task_id: 't-1', project_id: 'p1', owner_quiz: { 'qz-1': WS_MSG } }; } });
+const withheldPointer = { ...WS_MSG, quiz_state: 'unknown', state: 'unknown', project_id: 'p1', project_chat_id: 23 };
+const projectDetail = quiz => ({ task_id: 't-1', project_id: 'p1', owner_quiz: { 'qz-1': quiz } });
+
+test('same-form revalidation enables the retained card and controls without sending', async () => {
+    const reads = [];
+    const fx = fixture({ isMain: true, frameNode: frameBubble, fetchDetail: () => new Promise(r => reads.push(r)) });
     try {
         const host = new NodeStub();
-        const old = fx.decision.buildQuestionPointer({ ...WS_MSG, quiz_state: 'unknown', state: 'unknown', project_id: 'p1', project_chat_id: 23 }, false, true);
-        host.append(old); await turn(); await turn();
-        assert.notEqual(host.children[0], old);
-        reads = 0;
-        choose(old); assert.equal(fx.calls.length, 0, 'detached control has no active submission view');
+        const bubble = fx.decision.buildQuestionPointer(withheldPointer, false, true);
+        host.append(bubble);
+        const card = bubble.querySelector('.chat-quiz-card');
+        const field = card.querySelector('.chat-quiz-comment');
+        const option = card.querySelector('.chat-quiz-option');
+        assert.equal(card.dataset.state, 'unknown');
+        assert.equal(field.disabled, true);
+        assert.equal(option.disabled, true);
+        option.click(); await turn();
+        assert.equal(reads.length, 1);
+        assert.equal(fx.calls.length, 0);
+
+        reads[0](projectDetail(WS_MSG)); await turn();
+        assert.equal(host.children[0], bubble);
+        assert.equal(bubble.querySelector('.chat-quiz-card'), card);
+        assert.equal(card.querySelector('.chat-quiz-comment'), field);
+        assert.equal(card.querySelector('.chat-quiz-option'), option);
+        assert.equal(card.dataset.state, 'open');
+        assert.equal(field.disabled, false);
+        assert.equal(option.disabled, false);
+        assert.equal(fx.calls.length, 0, 'canonical revalidation is read-only');
+    } finally { fx.restore(); }
+});
+
+test('updated question text replaces the withheld card: no detached POST or duplicate read', async () => {
+    const events = new EventTarget(); let reads = 0;
+    const revised = { ...WS_MSG, question: 'Merge after CI passes?' };
+    const fx = fixture({ events, isMain: true, frameNode: frameBubble,
+        fetchDetail: async () => { reads++; return projectDetail(revised); } });
+    try {
+        const host = new NodeStub();
+        const bubble = fx.decision.buildQuestionPointer(withheldPointer, false, true);
+        host.append(bubble);
+        const old = bubble.querySelector('.chat-quiz-card');
+        const oldOption = old.querySelector('.chat-quiz-option');
+        await turn();
+        assert.equal(host.children[0], bubble);
+        assert.equal(old.isConnected, false);
+        assert.equal(oldOption.isConnected, false);
+        const card = bubble.querySelector('.chat-quiz-card');
+        assert.equal(card.querySelector('.chat-quiz-question').textContent, revised.question);
+        assert.equal(card.dataset.state, 'open');
+        assert.equal(reads, 1, 'only the initial authority read');
+        oldOption.click();
+        assert.equal(fx.calls.length, 0, 'detached choice cannot submit');
+
         const record = { v: 1, draft: 'old attempt', reason: '', attempt: { request_id: 'unresolved', decision_id: 'quiz:t-1:qz-1', option_index: 0 } };
-        publication(events, record, 'unknown'); publication(events, { ...record, attempt: null });
-        await turn(); assert.equal(reads, 1);
+        publication(events, record, 'unknown');
+        assert.equal(old.dataset.submission, '', 'released view does not receive local attempt updates');
+        assert.equal(card.dataset.submission, 'unknown');
+        publication(events, { ...record, attempt: null });
+        await turn();
+        assert.equal(reads, 2, 'only the current view reads on clearing the uncertain attempt');
+        assert.equal(fx.calls.length, 0, 'local recovery did not resend');
+
+        edit(card, 'Yes, after CI.'); choose(card);
+        assert.equal(fx.calls.length, 1);
+        const [{ url, init }] = fx.calls;
+        assert.equal(url, '/api/decisions');
+        assert.equal(init.method, 'POST');
+        const { request_id, ...answer } = JSON.parse(init.body);
+        assert.ok(request_id && request_id !== record.attempt.request_id);
+        assert.deepEqual(answer, { decision_id: 'quiz:t-1:qz-1', option_index: 0, comment: 'Yes, after CI.' });
+        await turn();
+        assert.equal(card.dataset.state, 'answered');
+        assert.equal(reads, 2);
+        assert.equal(fx.calls.length, 1);
     } finally { fx.restore(); }
 });
 

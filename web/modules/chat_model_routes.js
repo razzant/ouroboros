@@ -13,12 +13,8 @@ import { sourcePresentation } from './harness_presentation.js';
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 export const LOCAL_SOURCE = 'local';
 const SUBSCRIPTION = 'subscription:';
-// A subscription model on a named remote engine (`remote:<engine>:<source>`, route_editor_primitives.parseModelSource):
-// that engine's own accounts pay for it and no key of this computer does. Its sources and models come from that
-// computer's own catalog (`remoteEngines`, computers.js `readRemoteEngines`), never from this computer's.
-const REMOTE = 'remote:';
 // How a source is paid for, in the owner's words (a local model is neither).
-export const PAY_WORDS = Object.freeze({ subscription: 'subscription', remote: 'subscription', api: 'paid by key', local: 'on this computer' });
+export const PAY_WORDS = Object.freeze({ subscription: 'subscription', api: 'paid by key', local: 'on this computer' });
 
 /** The canonical room choice; anything unreadable follows Main, which is what the room then runs as. */
 export function normalizeChoice(raw) {
@@ -38,17 +34,13 @@ export const sameRoute = (a, b) => Boolean(a && b) && a.model === b.model && Boo
 /** One string per route, for a DOM attribute and a set. */
 export const routeKey = (route) => (route ? `${route.use_local ? 'local' : 'route'}|${route.model}` : '');
 
-/** The source a route is reached through: `subscription:<id>`, `remote:<engine>:<id>`, an API connection (`kind`,
- *  `kind@name`) or local. */
+/** The source a route is reached through: `subscription:<id>`, an API connection (`kind`, `kind@name`) or local. */
 export function routeSource(route) {
     if (route?.use_local) return LOCAL_SOURCE;
     return parseModelSource(route?.model).source || 'openrouter';
 }
 
-const laneOf = (source) => (source === LOCAL_SOURCE ? 'local' : source.startsWith(SUBSCRIPTION) ? 'subscription'
-    : source.startsWith(REMOTE) ? 'remote' : 'api');
-// A remote source's engine and its subscription source (`remote:vps:codex` reads `{ engine: 'vps', sub: 'codex' }`).
-const remoteParts = (source) => { const [, engine = '', sub = ''] = String(source).split(':'); return { engine, sub }; };
+const laneOf = (source) => (source === LOCAL_SOURCE ? 'local' : source.startsWith(SUBSCRIPTION) ? 'subscription' : 'api');
 const modelPart = (route) => (route.use_local ? route.model : parseModelSource(route.model).model || route.model);
 /** The model's own name without its vendor path: `z-ai/glm-5.3` reads `glm-5.3`. */
 export const shortName = (route) => { const id = route ? modelPart(route) : ''; return id.slice(id.lastIndexOf('/') + 1) || id; };
@@ -58,35 +50,6 @@ export function windowWords(tokens) {
     const n = Number(tokens) || 0;
     if (n <= 0) return '';
     return n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.max(1, Math.round(n / 1000))}K`;
-}
-
-// A window source as the owner says it: where the value comes from, and who says another value.
-const WINDOW_SOURCES = { user_setting: ['set in Settings', 'Settings say'], owner_ack: ['your confirmation', 'your confirmation says'],
-    provider_metadata: ['from the server', 'the server says'], local_health: ['the local serving window', 'the local server says'] };
-// A size refusal's window by how its number was known (the projection's `basis`, `context_window.WindowLimit.basis`).
-// `exact_local_count`: a local instance counted the request Ouroboros refused before sending, no server answered;
-// `anchored_estimate`: Ouroboros derived it from a numberless refusal, an anchored estimate of the refused request or a
-// declared total the refusal confirmed. A projection that names no basis, or one not in this table, claims none.
-const REFUSAL_BASES = { provider_stated: 'stated by the provider in a refusal',
-    exact_local_count: 'derived from an exact local count before sending',
-    anchored_estimate: 'derived from a refusal that stated no number', unrecorded: 'from an earlier refusal, basis not recorded' };
-const sourceWords = (window) => (window.source !== 'refusal' ? WINDOW_SOURCES[window.source]?.[0] || window.source
-    : Object.hasOwn(REFUSAL_BASES, window.basis) ? REFUSAL_BASES[window.basis] : 'from a refusal, basis unknown');
-const tokenWords = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
-
-/** The route's window in owner words, from the projection's typed fields (never catalogue arithmetic): the window,
- *  where it comes from (a refusal's number: stated by the provider, derived, or its basis not recorded), the usable
- *  input, a source that disagrees and an old confirmation no longer used; the observation stamps stay in the
- *  projection's record. */
-export function modelContextNote(preview) {
-    const window = preview?.window;
-    if (!window?.tokens) return 'Context limit not known for this route.';
-    const usable = Number.isFinite(window.usable) ? window.usable : window.tokens - (window.reserve || 0);
-    const other = window.contradiction;
-    const retired = Number(window.retired_ack?.window_tokens) || 0;
-    return `Window ${tokenWords(window.tokens)} tokens (${sourceWords(window)}) · ${tokenWords(usable)} usable for input`
-        + (other ? ` · ${WINDOW_SOURCES[other.source]?.[1] || `${other.source} says`} ${tokenWords(other.tokens)}` : '')
-        + (retired ? ` · old confirmation ${tokenWords(retired)} not used` : '');
 }
 
 // Newer models first (owner 30.10). No catalog states a release date, so the order reads the version a name states:
@@ -139,7 +102,7 @@ export function compareNewerFirst(a, b) {
  * `cacheTier` is the cache tier the settings name: a row's cache-write figure is said only for that tier.
  * @param {{catalog?: object, connections?: ?Array, cacheTier?: ?string}} input
  */
-export function buildModelIndex({ catalog = {}, connections = null, cacheTier = null, remoteEngines = [] } = {}) {
+export function buildModelIndex({ catalog = {}, connections = null, cacheTier = null } = {}) {
     const sources = new Map();
     const rows = new Map();
     const descriptors = Array.isArray(catalog.model_sources) ? catalog.model_sources : [];
@@ -148,48 +111,28 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
     const problems = [];
     const evidence = tierEvidence('current' in catalog ? catalog.current : catalog);
 
-    // A connected computer's own sources, by their ids there (`remote:<engine>:<id>`): its descriptor names and brands
-    // one; a source this computer happens to hold under the same id says nothing of it.
-    const remote = new Map();
-    for (const engine of Array.isArray(remoteEngines) ? remoteEngines : []) {
-        if (engine?.state !== 'connected' || !engine.name) continue;
-        for (const entry of Array.isArray(engine.sources) ? engine.sources : []) {
-            if (entry?.id) remote.set(`${REMOTE}${engine.name}:${entry.id}`, { engine, entry });
-        }
-    }
-
     function source(id, extra = {}) {
         if (!sources.has(id)) {
             const lane = laneOf(id);
-            const sub = lane === 'subscription' ? id.slice(SUBSCRIPTION.length) : lane === 'remote' ? remoteParts(id).sub : '';
-            // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation):
-            // a remote engine's by that engine's own descriptor; an API or local lane has no program to present.
-            const presented = lane === 'subscription' ? sourcePresentation(sub, descriptors)
-                : lane === 'remote' ? sourcePresentation(sub, [remote.get(id)?.entry].filter(Boolean)) : null;
+            const sub = lane === 'subscription' ? id.slice(SUBSCRIPTION.length) : '';
+            // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation);
+            // an API or local lane has no program to present.
+            const presented = lane === 'subscription' ? sourcePresentation(sub, descriptors) : null;
             const { kind, name } = connectionParts(id);
-            const branded = lane === 'subscription' || lane === 'remote';
             sources.set(id, {
                 id, lane, pay: PAY_WORDS[lane], leads: false, count: 0, problems: [],
                 label: lane === 'local' ? 'Local' : presented ? presented.label : apiProviderLabel(id, {}, connections || []),
                 // The program whose mark presents it: never the id's spelling.
                 harness: presented ? presented.harnessId : '',
                 kind: lane === 'api' ? kind : '', named: lane === 'api' && Boolean(name),
-                // The computer whose engine answers (drawn with the server glyph) and its saved name, remote only.
-                computer: lane === 'remote' ? remoteParts(id).engine : '',
-                computerLabel: lane === 'remote' ? String(remote.get(id)?.engine?.label || remoteParts(id).engine) : '',
             });
         }
         return Object.assign(sources.get(id), extra);
     }
     for (const entry of descriptors) if (entry?.id) source(`${SUBSCRIPTION}${entry.id}`, { leads: true });
-    for (const id of remote.keys()) source(id, { leads: true });
     for (const [id, { label }] of evidence.apiSources) source(id, { leads: true, ...(label ? { label } : {}) });
 
-    // Each connected computer's models: their routes are `claudexor@<engine>::<source>=<model>` as that computer lists
-    // them (`gateway/engine_connections.py`), read like a catalog row of their own source.
-    const remoteItems = [...remote.values()].flatMap(({ entry }) => (Array.isArray(entry.models) ? entry.models : [])
-        .filter((model) => model?.value).map((model) => ({ value: String(model.value), name: String(model.label || model.id || '') })));
-    for (const item of [...items, ...remoteItems]) {
+    for (const item of items) {
         // A local model's row names its artifact in `id`; its `value` is a label, never a route (gateway/models.py).
         const local = item?.use_local === true;
         const model = String((local ? item.id : item?.value) || '');
@@ -243,7 +186,6 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
             const at = descriptors.findIndex((item) => `${SUBSCRIPTION}${item?.id}` === entry.id);
             return at < 0 ? descriptors.length : at;
         }
-        if (entry.lane === 'remote') return 500 + Math.max(0, [...remote.keys()].indexOf(entry.id));  // after this computer's
         if (entry.lane === 'local') return 9999;
         const at = API_PROVIDER_ORDER.indexOf(entry.kind);
         return 1000 + (at < 0 ? 900 : at) * 2 + (entry.named ? 1 : 0);
@@ -280,17 +222,6 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
             if (!route) return null;
             const id = routeSource(route);
             const lane = laneOf(id);
-            if (lane === 'remote') {
-                const own = remote.get(id);
-                const storeId = own?.engine?.store_id || '';
-                const source = storeId ? own.entry : null;
-                const model = modelPart(route);
-                const accounts = Array.isArray(source?.account_tiers) ? source.account_tiers : [];
-                return { lane, storeId, complete: false, ceiling: tierList(source?.processingPreferences),
-                    accounts: accounts.filter((account) => account?.profile_id && account?.fingerprint)
-                        .map((account) => ({ id: account.profile_id, fingerprint: account.fingerprint,
-                            modes: new Set(tierList(account.modes?.[model]) || []), absent: false })) };
-            }
             if (lane !== 'subscription') {
                 const api = evidence.apiSources.get(id);
                 const ceiling = lane === 'local' ? evidence.local : api ? api.ceiling : evidence.rows.get(routeKey(route));
@@ -399,17 +330,13 @@ export function describeRoute(index, raw, { tier } = {}) {
     const listed = index?.row(route) || null;
     // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation),
     // read from whatever the index holds; an API source keeps its connection's own label.
-    const presented = lane === 'subscription' ? sourcePresentation(id.slice(SUBSCRIPTION.length), index?.modelSources)
-        : lane === 'remote' && !own?.label ? sourcePresentation(remoteParts(id).sub, []) : null;  // an engine's own source word
+    const presented = lane === 'subscription' ? sourcePresentation(id.slice(SUBSCRIPTION.length), index?.modelSources) : null;
     // Settings' own decision (model_roles.js keyNote): a source no enabled key holding its credential serves.
     const cannotSend = lane === 'api' && Array.isArray(index?.connections)
         && !index.connections.some((entry) => entry.id === id && entry.enabled && entry.configured);
     const base = lane === 'local' ? 'Local' : presented ? presented.label
         : own?.label || apiProviderLabel(id, {}, index?.connections || []);
-    // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
-    const remote = lane === 'remote' ? remoteParts(id) : null;
-    const sourceLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})`
-        : remote ? own?.label || base : base;
+    const sourceLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})` : base;
     const window = windowWords(listed?.window);
     // A catalog figure is Standard's: a context on another tier is told neither its price, nor the condition its
     // published entry prices it under, nor its cache write.
@@ -426,12 +353,9 @@ export function describeRoute(index, raw, { tier } = {}) {
         window, listed: Boolean(listed),
         available: listed?.available ?? null,
         // The program whose mark presents it, from the index's descriptors and the source's own mark entry.
-        // An engine's source is branded only by that engine's own descriptor (its catalog), never by this Mac's.
-        harness: lane === 'remote' ? own?.harness || '' : presented ? presented.harnessId : own?.harness || '',
+        harness: presented ? presented.harnessId : '',
         kind: lane === 'api' ? own?.kind || connectionParts(id).kind : '',
-        computer: remote?.engine || '', computerLabel: own?.computerLabel || remote?.engine || '',
-        facts: [sourceLabel, price || pay, window ? `${window} window` : '', own?.computerLabel || remote?.engine || '']
-            .filter(Boolean).join(' · '),
+        facts: [sourceLabel, price || pay, window ? `${window} window` : ''].filter(Boolean).join(' · '),
     };
 }
 

@@ -1313,8 +1313,8 @@ def emit_model_substitution(
 
 
 def note_route_caution(accumulated_usage: Dict[str, Any], caution: Any, *, withheld: bool = False, route: str = "") -> None:
-    """The chat's words about an unidentified compatible route (``llm_ollama_guard``): why a send was withheld,
-    once per task it stops; a permitted send's caution once per ``route`` it was told for, at that route's first
+    """The chat's words about a route (``llm_ollama_guard``'s unidentified server, ``credential_refusal``'s missing key):
+    why a send was withheld, once per task it stops; a permitted send's caution once per ``route`` told, at its first
     use, after an answer and after a failure alike. The words cannot tell routes apart, so the route does. They
     wait in the task's usage, through a retry or a later round, until a progress line carries them
     (``emit_route_notice``): a route counts as told only then."""
@@ -1340,9 +1340,9 @@ def take_route_facts(usage: Dict[str, Any], accumulated_usage: Dict[str, Any]) -
 
 
 def note_withheld_route(accumulated_usage: Dict[str, Any], route_caution: tuple) -> None:
-    """The last failure's own words when the host withheld the send (``llm_ollama_guard``): the turn's terminal text
-    says them instead of the provider-failure frame (``_provider_terminal_text``); a later failure replaces or clears
-    them, an answer clears them (``take_route_facts``)."""
+    """The last failure's own words when the host withheld the send (``llm_ollama_guard``, ``credential_refusal``): the
+    turn's terminal text says them instead of the provider-failure frame (``_provider_terminal_text``); a later failure
+    replaces or clears them, an answer clears them (``take_route_facts``)."""
     accumulated_usage.pop("_last_llm_route_withheld", None)
     if route_caution[1] and route_caution[0]:
         accumulated_usage["_last_llm_route_withheld"] = route_caution[0]

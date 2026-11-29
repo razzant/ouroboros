@@ -802,15 +802,12 @@ def focus_metadata(admission: Any, event: Any, task_id: str, chat_id: int, drive
         cap = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
         metadata["root_cost_ceiling_usd"] = min(cap, float(remaining)) if cap > 0 else float(remaining)
     model, layer = place_model_route(place, admission.circle)
-    from ouroboros.presence_events import PresenceTurnError
-    from ouroboros.remote_recipients import STARTED_KEY, resolve_place_model
-    routed, local, stamped, code, _reason = resolve_place_model(model, task_id=task_id)
-    if code:
-        raise PresenceTurnError(code, "model", turn_ref=task_id)
     if model:
+        from ouroboros.route_choice import following_route
+
+        # The aliases are roles: each resolves by the one rule of its slot; a model of its own runs as named.
+        routed, local = following_route(model) if model in {"main", "light"} else (model, False)
         metadata["lead"] = {"source": layer, "model": routed, "use_local": local}
-    if stamped is not None:
-        metadata[STARTED_KEY] = stamped
     return metadata
 
 
