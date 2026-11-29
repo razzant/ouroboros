@@ -234,9 +234,6 @@ def test_agent_restores_once_before_runtime_and_cold_dispatch_keeps_role_and_pin
     assert saved["model_wait"]["overrides"]["vision"]["model"] == "vision-selected"
 
 
-_LADDER_TOOLS = [{"type": "function", "function": {"name": f"tool_{i}", "description": "Read one fixture.",
-    "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "A path."}},
-                   "required": ["path"]}}} for i in range(60)]  # direct OpenAI reasoning sends a longer catalog
 _WHOLE_EDGE: dict = {}  # the searched window by its exact capture; every case proves it again in its own world
 
 
@@ -248,10 +245,14 @@ _WHOLE_EDGE: dict = {}  # the searched window by its exact capture; every case p
 ] + [("owner", "none", None), ("owner", "high", None), ("legacy", "high", None), ("fresh", "high", None)])
 def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path, monkeypatch, carrier, acting, pending):
     """A restored task fits the next ordinary send's selected effort, including a pending override.
-    Budget tails keep the old acting route until that send; memory is not folded for a different request shape."""
+    Budget tails keep the old acting route until that send; memory is not folded for a different request shape.
+    The edge is priced with the schemas the start's build is handed (the registry's, which a restore re-prices too),
+    never a fixture catalog: a restore reads its request at the admitted line, a start at the usable one (#4518)."""
     from ouroboros import budget_pause, capability_evidence as ce, context_fit as cf, loop, loop_routes, memory_view as mv
     from ouroboros import working_checkpoint as wc
+    from ouroboros.config import get_context_mode
     from ouroboros.delegate_recovery import _write_restart_transaction
+    from ouroboros.tool_policy import initial_tool_schemas
     from tests import _memory_view_synthetic as syn
 
     sol, window = "openai::gpt-6-sol", [0]
@@ -269,9 +270,14 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
     core = cf.ContextCore("Core", "BIBLE", book, "", "Identity", "Facts", '"Assignment"',
                           memory_view_json=mv.snapshot_json(snap))
     task = {"id": "t-wait", "type": "task", "chat_id": 1, "_attempt": 1, "text": "continue", "reasoning_effort": "high"}
+    env = _make_health_env(tmp_path)
+    env.branch_dev, env.budget_drive_root = "ouroboros", tmp_path
+    registry = ToolRegistry(repo_dir=env.repo_dir, drive_root=tmp_path)
+    registry._ctx.task_id = task["id"]  # bound to its task, as ``_prepare_task_context`` binds it before the start
+    catalog = initial_tool_schemas(registry, context_mode=get_context_mode())  # the schemas that start is handed
 
-    def fit(effort, resolver=route):  # the start's fit over this one capture
-        return cf.build_context_fit_plan(None, core, task, preferred_mode="max", tool_schemas=_LADDER_TOOLS,
+    def fit(effort, resolver=route, schemas=catalog):  # the start's fit over this one capture
+        return cf.build_context_fit_plan(None, core, task, preferred_mode="max", tool_schemas=schemas,
                                          reasoning_effort=effort, route_resolver=resolver)
 
     def whole(plan):
@@ -281,10 +287,13 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
         window[0] = tokens
         return whole(fit("none"))
 
-    key = json.dumps([vars(core), task, _LADDER_TOOLS, sol])  # exact fit inputs; the route and none effort are fixed
+    key = json.dumps([vars(core), task, catalog, sol])  # exact fit inputs; the route and none effort are fixed
     edge = _WHOLE_EDGE.get(key)
     if edge is None or holds(edge - 1) or not holds(edge):  # a known edge is proved again in this case's own world
-        low, high = 50_000, 400_000  # the first window holding the whole memory in the effort it resumes on
+        low, high = 50_000, 100_000  # the first window holding the whole memory in the effort it resumes on
+        while not holds(high):  # wherever the handed schemas put it
+            assert high < 1 << 40, "no window holds the whole memory"  # fail, never search forever
+            low, high = high + 1, 2 * high
         while low < high:
             middle = (low + high) // 2
             low, high = (low, middle) if holds(middle) else (middle + 1, high)
@@ -292,7 +301,7 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
     assert not holds(edge - 1) and holds(edge)  # also prove a newly searched edge in this case's own world
     window[0] = edge
     ideal, started = fit("none"), fit("high")
-    assert whole(ideal) and not whole(started)  # its start effort's longer ladder folds memory in this window
+    assert whole(ideal) and not whole(started)  # its start effort's longer (direct OpenAI) ladder folds memory here
     before = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)._ctx  # the process that moved high -> none
     before.task_id, before.task_attempt, before.task_started_at = "t-wait", 1, time.time()
     before.active_model, before.active_effort, before.active_use_local = sol, acting, False
@@ -306,7 +315,7 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
     before._cost_ceiling = task_pacing.CostCeiling(state="disabled")
     write_task_result(tmp_path, "t-wait", "running")
     wait = owner_wait.checkpoint_owner_wait(before, started.messages_for("max"), {"tool_calls": []}, {"cost": 0.0}, 3,
-                                            _LADDER_TOOLS, set())
+                                            catalog, set())
     state = json.loads(read_actor_source_bytes(tmp_path, "t-wait", wait["source_ref"]))
     if carrier == "legacy":
         state["route"].pop("active_effort_override")
@@ -333,9 +342,6 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
         task["_working_recovery"] = {"source_ref": source, "source_task_id": "t-wait", "from_attempt": 1,
                                      "source_kind": wc.SOURCE_WORKING, "boundary": boundary,
                                      "started_at": before.task_started_at}
-    env = _make_health_env(tmp_path)
-    env.branch_dev, env.budget_drive_root = "ouroboros", tmp_path
-    registry = ToolRegistry(repo_dir=env.repo_dir, drive_root=tmp_path)
     agent = object.__new__(agent_module.OuroborosAgent)
     agent.__dict__.update(env=env, tools=registry, memory=None, _event_queue=None, _current_chat_id=1,
                           _current_task_type="task", _pending_events=[], _task_started_ts=before.task_started_at,
@@ -343,7 +349,7 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
     for name in ("_emit_live_log", "_emit_typing_start", "_emit_progress", "_capture_mutation_baseline"):
         monkeypatch.setattr(agent, name, lambda *a, **kw: None)
     monkeypatch.setattr(agent, "_run_delegate_preflight", lambda _logs, _task, dispatch: (dispatch, False))
-    fitted, rebound, tails, sent, ordinary_rebinds = [], [], [], [], []
+    fitted, handed, rebound, tails, sent, ordinary_rebinds = [], [], [], [], [], []
     rebind, finish_tail = loop._rebind_context_fit_plan, loop._finish_tool_round_budget
     ordinary = loop_routes._apply_round_route_overrides
 
@@ -361,9 +367,10 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
         tails.append((call.active_effort, call.tools._ctx.active_effort_override))
         return finish_tail(call, *args, **kwargs)
 
-    def start_fit(*, ctx, reasoning_effort, route_resolver, **_kw):  # the build over this capture, its effort given
+    def start_fit(*, ctx, reasoning_effort, route_resolver, tool_schemas, **_kw):  # the build over this capture
         fitted.append(reasoning_effort)
-        ctx.context_fit_plan = fit(reasoning_effort, route_resolver)
+        handed.append(tool_schemas == catalog)  # the schemas the edge was priced with
+        ctx.context_fit_plan = fit(reasoning_effort, route_resolver, tool_schemas)
         return ctx.context_fit_plan.messages_for(ctx.context_fit_plan.initial_mode), {}
 
     def dispatch(*args, **_kw):
@@ -388,7 +395,7 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
     print("COLD_EFFORT", json.dumps({"carrier": carrier, "acting": acting, "pending": pending, "fitted": fitted,
         "rebound": rebound, "ordinary_rebinds": ordinary_rebinds, "tails": tails, "sent": effort,
         "steps": ctx.context_fit_plan.max_projection.memory_facts["floor"]["steps"]}))
-    assert (result, fitted, effort) == ("continued", [expected], expected)
+    assert (result, fitted, effort, handed) == ("continued", [expected], expected, [True])
     assert ordinary_rebinds and not any(ordinary_rebinds)  # the pending shape was already fitted on restore
     if carrier != "fresh":
         assert rebound and all(value == expected for value in rebound)
