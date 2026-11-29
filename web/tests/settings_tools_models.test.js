@@ -1322,17 +1322,36 @@ test('a saved local-model setting says it applies when the local model is restar
 test('the local model says where it computes, and a cleared GPU layers field starts with -1', () => {
     const words = (gpu, status = 'ready') => localModelStatusWords({ status, context_length: 65536, gpu }).text;
     assert.equal(words({ layers: -1, note: '' }), 'Ready · context 65536 · on the GPU');
-    assert.equal(words({ layers: 12, note: '' }), 'Ready · context 65536 · 12 layers on the GPU');
+    assert.equal(words({ layers: 12, note: '' }), 'Ready · context 65536 · started with 12 GPU layers',
+        "the owner's number is a launch parameter, not a measured placement");
     assert.equal(words({ layers: 0, note: '' }), 'Ready · context 65536 · on the processor');
     assert.equal(words({ layers: 0, note: 'this runtime reports no GPU' }),
         'Ready · context 65536 · on the processor: this runtime reports no GPU');
     assert.equal(words(undefined), 'Ready · context 65536', 'an older core reports no gpu: nothing is claimed');
-    const reason = 'the GPU start ended (code 1): ggml_metal_buffer_init: error: failed to allocate buffer';
+    const reason = 'the GPU ran out of memory or failed to load it. To skip the GPU attempt, set Layers on the GPU to 0';
     assert.equal(words({ layers: 0, note: reason }, 'loading'), `Loading · on the processor: ${reason}`,
         'an Auto start that left the GPU says why while it loads on the processor');
     assert.equal(words({ layers: -1, note: '' }, 'loading'), 'Loading');
+    assert.equal(localModelStatusWords({ status: 'error', error: 'Server process exited during startup (code 1)',
+        gpu: { layers: 0, note: reason } }).text, `Error · on the processor: ${reason} · Server process exited during startup (code 1)`,
+        'a processor start that failed too keeps the first reason beside its own');
+    const config = "the server's CONFIG_FILE sets its GPU layers and window; the window is not confirmed";
+    assert.equal(words({ layers: null, note: config }), `Ready · context 65536 · ${config}`,
+        'a config file sets the layers: nothing is said about the GPU or the processor');
     assert.deepEqual(['', ' ', 'many', '-1', '0', '12'].map(launchGpuLayers), [-1, -1, -1, -1, 0, 12]);
     assert.match(rowById('LOCAL_MODEL_N_GPU_LAYERS').meta, /-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor/);
+});
+
+test('Stop ends a local model that is still loading, as well as a ready one', async (t) => {
+    const page = await open(t, 'models/local', { values: { LOCAL_MODEL_SOURCE: 'org/model-GGUF', LOCAL_MODEL_FILENAME: 'm.gguf',
+        LOCAL_MODEL_PORT: 8766, LOCAL_MODEL_N_GPU_LAYERS: -1, LOCAL_MODEL_CONTEXT_LENGTH: 80000, LOCAL_MODEL_CHAT_FORMAT: '' } });
+    const stop = page.container.querySelector('#btn-local-stop');
+    for (const [status, offered] of [['loading', true], ['ready', true], ['error', false], ['downloading', false], ['offline', false]]) {
+        page.routes.set('/api/local-model/status', async () => response({ status, gpu: { layers: -1, note: '' } }));
+        page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/local' } });
+        await settle(30);
+        assert.equal(stop.disabled, !offered, status);
+    }
 });
 
 test('an empty Safety Supervisor shows what the runtime gives it along Safety → Light → Main: the model, the account, the tier', async (t) => {

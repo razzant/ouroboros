@@ -788,9 +788,12 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
         _apply_settings_save_side_effects,
         _start_supervisor_if_needed_for_request,
     )
+    from ouroboros.settings_scales import LAUNCH_NUMBER_KEYS
 
     to_save = {**current, "OUROBOROS_RUNTIME_MODE": pending_mode}
-    authored = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
+    # The built-in model's launch numbers are the owner's when setup configures that model; else they stay as saved.
+    authored = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE",
+                *(LAUNCH_NUMBER_KEYS if current.get("LOCAL_MODEL_SOURCE") else ()))
     # Under the seam-wide document lock: the fingerprint precondition protects
     # THIS write from a stale merge, but not a generic save whose (locked)
     # read happened before this write — without the lock that save would land

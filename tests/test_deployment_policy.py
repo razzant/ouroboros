@@ -637,7 +637,8 @@ def test_boot_autostart_starts_exactly_the_bound_local_server(install, monkeypat
     starts: list = []
     manager = SimpleNamespace(is_running=False, check_runtime=lambda: True,
                               download_model=lambda source, filename: f"/models/{filename}",
-                              start_server=lambda path, **kw: starts.append((path, kw)))
+                              start_server=lambda path, **kw: starts.append((path, kw)),
+                              begin_launch=lambda: True, end_launch=lambda: None)
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
     auto_start_local_model(config.load_settings())
     (path, started), = starts
@@ -755,7 +756,8 @@ def test_only_the_bound_local_server_starts_for_a_local_checker(install, monkeyp
     manager = SimpleNamespace(is_running=False, check_runtime=lambda: effects.append("probe") or True,
                               download_model=lambda source, _filename: effects.append(("download", source)) or source,
                               start_server=lambda path, **kw: effects.append(("start", path, kw["port"], kw["chat_format"])),
-                              stop_server=lambda: effects.append("stop"))
+                              stop_server=lambda: effects.append("stop"),
+                              begin_launch=lambda: True, end_launch=lambda: None)
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
     app = Starlette(routes=[Route("/api/local-model/start", api_local_model_start, methods=["POST"]),
                             Route("/api/local-model/stop", api_local_model_stop, methods=["POST"])])

@@ -2077,10 +2077,10 @@ def test_project_context_receipt_has_only_that_rooms_old_and_new(row_client):
     assert path.read_bytes() == before
 
 
-# The built-in model's launch numbers an earlier release saved with every shipped default (``settings_scales``
-# ``_UNCHOSEN_LAUNCH``): an unmarked 0 GPU layers or 65,536 window reads as Auto or 80,000 (owner, 29.11.2026).
-_LAUNCH_NUMBERS = [("LOCAL_MODEL_N_GPU_LAYERS", 0, -1, "_local_gpu_layers_format"),
-                   ("LOCAL_MODEL_CONTEXT_LENGTH", 65536, 80000, "_local_context_format")]
+# The built-in model's GPU layers an earlier release saved with every shipped default (``settings_scales``
+# ``_UNCHOSEN_LAUNCH``): an unmarked 0 reads as Auto (-1) inside the document (owner, 29.11.2026). A saved window
+# stays as saved: only a document without one opens at 80,000 (owner, 29.11.2026, «Только новое умолчание»).
+_GPU, _GPU_MARK, _WINDOW = "LOCAL_MODEL_N_GPU_LAYERS", "_local_gpu_layers_format", "LOCAL_MODEL_CONTEXT_LENGTH"
 
 
 @pytest.fixture
@@ -2098,58 +2098,125 @@ def _saved(settings_path: pathlib.Path) -> dict:
     return json.loads(settings_path.read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("key, old, new, marker", _LAUNCH_NUMBERS)
-def test_a_decision_leaves_a_launch_number_nobody_chose_unchosen(launch_document, key, old, new, marker):
-    """A Nano click on a document whose 0 GPU layers or 65,536 window only the old save-everything wrote: the read
-    takes that number as absent, so the partial write lands neither it as a choice nor its marker (the number leaves
-    the document as the read translated it), Auto or 80,000 stays in force, and the receipt names only the context
-    pair it moved."""
+@pytest.mark.parametrize("old", [0, "00", " 0 "])
+def test_a_decision_leaves_a_gpu_number_nobody_chose_as_saved(launch_document, old):
+    """A Nano click on a document whose 0 GPU layers only the old save-everything wrote, whatever its spelling: the read
+    takes it as Auto, the partial write keeps it unmarked as it was saved (the next read translates it again), Auto
+    stays in force, and the receipt names only the context pair it moved."""
     from ouroboros.gateway.owner_settings import _CONTEXT_MODE_KEYS
 
-    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, key: old}), encoding="utf-8")
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, _GPU: old}), encoding="utf-8")
     before = _in_force()
-    assert before[key] == new
+    assert before[_GPU] == -1
     receipt = _post_context_mode(launch_document).json()["changes"]
     saved = _saved(launch_document)
-    assert key not in saved and marker not in saved, saved
-    assert saved["TOTAL_BUDGET"] == 10 and _in_force()[key] == new
+    assert saved[_GPU] == old and _GPU_MARK not in saved, saved
+    assert saved["TOTAL_BUDGET"] == 10 and _in_force()[_GPU] == -1
     assert _moved(before, _in_force(), _CONTEXT_MODE_KEYS) == [] and set(receipt) <= set(_CONTEXT_MODE_KEYS), receipt
 
 
-@pytest.mark.parametrize("key, old, new, marker", _LAUNCH_NUMBERS)
+@pytest.mark.parametrize("spelled", [0, "0", "00", " 0 "])
+def test_a_spelled_gpu_number_reads_and_binds_the_same_once_normalized(monkeypatch, launch_document, spelled):
+    """Astra r4 advisory 1: one read of a document's 0, "00" or " 0 " is the read of it normalized again, so the field's
+    version token a page took is the one its save is checked against, and that save lands."""
+    from ouroboros.config import normalize_settings_raw
+    from ouroboros.gateway.owner_settings import setting_tokens
+
+    raw = {"TOTAL_BUDGET": 10, _GPU: spelled}
+    once = normalize_settings_raw(raw)
+    assert once[_GPU] == -1 and normalize_settings_raw(once) == once
+    token = setting_tokens(once, (_GPU,))
+    assert setting_tokens(raw, (_GPU,)) == token
+    launch_document.write_text(json.dumps(raw), encoding="utf-8")
+    client = TestClient(_settings_app(monkeypatch, launch_document))
+    response = client.post("/api/settings", json={_GPU: 4, "if_unchanged": token})
+    assert response.status_code == 200, response.text
+    assert (_saved(launch_document)[_GPU], _saved(launch_document)[_GPU_MARK], _in_force()[_GPU]) == (4, 1, 4)
+
+
 @pytest.mark.parametrize("first", ["new", "old"])
-def test_a_settings_save_marks_a_launch_number_and_the_old_number_chosen_stays_a_choice(monkeypatch, launch_document,
-                                                                                       key, old, new, marker, first):
-    """The Settings form saves the whole document: Auto / 80,000 saved explicitly lands with its marker and moves
-    nothing in force (its receipt says so by naming no move); the old number chosen then, or straight away on the
-    old document, lands with the marker too and reads as the owner's choice, its receipt naming the move from what
-    was in force."""
-    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, key: old}), encoding="utf-8")
+def test_a_settings_row_marks_the_gpu_number_and_the_old_number_chosen_stays_a_choice(monkeypatch, launch_document,
+                                                                                     first):
+    """The built-in model page saves its row: Auto saved explicitly lands with its marker and moves nothing in force
+    (its receipt names no move); 0 chosen then, or straight away on the old document, lands with the marker too and
+    reads as the owner's choice, its receipt naming the move from what was in force."""
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, _GPU: 0}), encoding="utf-8")
     client = TestClient(_settings_app(monkeypatch, launch_document))
     if first == "new":
-        response = client.post("/api/settings", json={key: new})
+        response = client.post("/api/settings", json={_GPU: -1})
         assert response.status_code == 200, response.text
-        assert (_saved(launch_document)[key], _saved(launch_document)[marker]) == (new, 1)
-        assert key not in response.json()["changes"] and _in_force()[key] == new
-    response = client.post("/api/settings", json={key: old})
+        assert (_saved(launch_document)[_GPU], _saved(launch_document)[_GPU_MARK]) == (-1, 1)
+        assert _GPU not in response.json()["changes"] and _in_force()[_GPU] == -1
+    response = client.post("/api/settings", json={_GPU: 0})
     assert response.status_code == 200, response.text
-    assert (_saved(launch_document)[key], _saved(launch_document)[marker]) == (old, 1)
-    assert _in_force()[key] == old
-    move = response.json()["changes"][key]
-    assert (move["old"], move["new"]) == (new, old), move
+    assert (_saved(launch_document)[_GPU], _saved(launch_document)[_GPU_MARK]) == (0, 1)
+    assert _in_force()[_GPU] == 0
+    move = response.json()["changes"][_GPU]
+    assert (move["old"], move["new"]) == (-1, 0), move
     _post_context_mode(launch_document)  # a later decision keeps the choice
-    assert (_saved(launch_document)[key], _saved(launch_document)[marker], _in_force()[key]) == (old, 1, old)
+    assert (_saved(launch_document)[_GPU], _saved(launch_document)[_GPU_MARK], _in_force()[_GPU]) == (0, 1, 0)
 
 
-@pytest.mark.parametrize("key, old, new, marker", _LAUNCH_NUMBERS)
-def test_an_environment_launch_number_stays_in_force_and_never_migrates(launch_document, monkeypatch,
-                                                                         key, old, new, marker):
-    """The operator's environment value is in force over the unmarked number an old document saved, and over no
-    document at all; a decision writes neither the number nor the marker, and nothing migrates it."""
-    monkeypatch.setenv(key, str(old))
-    assert _in_force()[key] == old  # no document yet
-    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, key: old}), encoding="utf-8")
-    assert _in_force()[key] == old
+@pytest.mark.parametrize("chosen", [0, -1])
+def test_a_partial_write_that_chooses_the_gpu_number_lands_it_with_its_marker(launch_document, chosen):
+    """One marker rule for the whole and the partial writer (Carbon r4 advisory 1): a field write that names the GPU
+    layers lands them as the owner's choice with the marker, the old 0 included and Auto as well, so the next read
+    keeps it; the same write of another key keeps an unmarked old 0 as it was saved."""
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, _GPU: 0}), encoding="utf-8")
+    _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 20}))
+    assert (_saved(launch_document)[_GPU], _GPU_MARK in _saved(launch_document)) == (0, False)
+    _owner_update_settings(fields_on_saved_document({_GPU: chosen}))
+    saved = _saved(launch_document)
+    assert (saved[_GPU], saved[_GPU_MARK], saved["TOTAL_BUDGET"], _in_force()[_GPU]) == (chosen, 1, 20, chosen)
+
+
+@pytest.mark.parametrize("document", [{}, {_GPU: 0, _WINDOW: 16384}], ids=["no-numbers", "old-numbers"])
+def test_a_settings_save_of_another_value_keeps_the_launch_numbers_as_saved(monkeypatch, launch_document, document):
+    """Saving only the budget writes the whole document, and it pins nothing of the launch numbers (Astra r4 C1): a
+    number in force from the environment stays the environment's, so a changed environment is what the next start
+    reads, and an unmarked old 0 and a saved window keep their form. The budget save's receipt names only the budget."""
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, **document}), encoding="utf-8")
+    monkeypatch.setenv(_GPU, "12")
+    monkeypatch.setenv(_WINDOW, "49152")
+    response = TestClient(_settings_app(monkeypatch, launch_document)).post("/api/settings", json={"TOTAL_BUDGET": 20})
+    assert response.status_code == 200, response.text
+    assert set(response.json()["changes"]) == {"TOTAL_BUDGET"}, response.json()["changes"]
+    saved = _saved(launch_document)
+    assert {key: saved.get(key) for key in (_GPU, _GPU_MARK, _WINDOW)} == {
+        _GPU: document.get(_GPU), _GPU_MARK: None, _WINDOW: document.get(_WINDOW)}, saved
+    monkeypatch.setenv(_GPU, "4")
+    monkeypatch.setenv(_WINDOW, "32000")
+    in_force = _in_force()
+    assert (in_force[_GPU], in_force[_WINDOW]) == ((4, 32000) if not document else (-1, 16384))
+
+
+@pytest.mark.parametrize("window", [16384, 65536])
+def test_a_saved_window_stays_as_saved_after_a_read_a_decision_and_a_save(monkeypatch, launch_document, window):
+    """Only a document without a window opens at 80,000: a saved 16,384 or 65,536 is what the read, a partial write and
+    a whole-document save keep (owner, 29.11.2026), with no marker of its own."""
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, _WINDOW: window}), encoding="utf-8")
+    assert _in_force()[_WINDOW] == window
+    _post_context_mode(launch_document)
+    assert _saved(launch_document)[_WINDOW] == window and _in_force()[_WINDOW] == window
+    response = TestClient(_settings_app(monkeypatch, launch_document)).post("/api/settings", json={"TOTAL_BUDGET": 20})
+    assert response.status_code == 200, response.text
+    assert _saved(launch_document)[_WINDOW] == window and _in_force()[_WINDOW] == window
+    assert not [key for key in _saved(launch_document) if key.startswith("_local_context")]
+
+
+def test_an_environment_gpu_number_counts_only_where_the_document_has_none(launch_document, monkeypatch):
+    """The operator's environment value is in force over no document and over a document without the key; a decision
+    writes neither the number nor the marker. A document's unmarked 0 outranks it and reads Auto (``config``'s order:
+    a saved value first), so an environment that mirrors the old 0 cannot bring it back."""
+    monkeypatch.setenv(_GPU, "12")
+    assert _in_force()[_GPU] == 12  # no document yet
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10}), encoding="utf-8")
+    assert _in_force()[_GPU] == 12
     receipt = _post_context_mode(launch_document).json()["changes"]
     saved = _saved(launch_document)
-    assert marker not in saved and key not in receipt and _in_force()[key] == old, (saved, receipt)
+    assert _GPU not in saved and _GPU_MARK not in saved and _GPU not in receipt and _in_force()[_GPU] == 12
+    monkeypatch.setenv(_GPU, "0")
+    launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, _GPU: 0}), encoding="utf-8")
+    assert _in_force()[_GPU] == -1

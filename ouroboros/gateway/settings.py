@@ -234,7 +234,7 @@ def _build_restart_state(settings: Dict[str, Any]) -> dict:
 
 
 from ouroboros.settings_scales import (
-    RESTART_REQUIRED_SETTINGS as _RESTART_REQUIRED_KEYS, setting_effect,
+    LAUNCH_NUMBER_KEYS, RESTART_REQUIRED_SETTINGS as _RESTART_REQUIRED_KEYS, setting_effect,
 )
 
 
@@ -1347,7 +1347,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         authored_keys = tuple(key for key in ("OUROBOROS_SAFETY_MODE",) if key in all_changed)
         # Presence in the request is the explicit choice, even when its value
         # equals the environment/default. An unrelated merged save is not.
-        authored_keys += tuple(key for key in body if key in SAVED_CHOICE_SETTINGS)
+        authored_keys += tuple(key for key in body if key in SAVED_CHOICE_SETTINGS or key in LAUNCH_NUMBER_KEYS)
         if runtime_mode_at_least(current_runtime_mode, "cyber_pro") and "OUROBOROS_CONTEXT_MODE" in body:
             authored_keys += tuple(_CONTEXT_MODE_KEYS)
         changes = _owner_write_settings(settings_to_save, authored_keys=authored_keys, boundary=boundary,

@@ -397,7 +397,7 @@ def defaults_for_settings_document(document_present: bool) -> dict:
     merged value, an owner's partial write saves it where its absence would turn finite
     (``gateway.owner_authorship``), and the context-mode compatibility pass only rewrites an
     existing document. Every view carries the format markers, so the first save of a fresh
-    install keeps a cap or launch number it sets."""
+    install keeps a cap or GPU layer number it sets."""
     defaults = {**SETTINGS_DEFAULTS, **{marker: 1 for _key, _saved, marker in (*_UNCHOSEN_SAVED, *_UNCHOSEN_LAUNCH)}}
     if document_present:
         defaults.update(OPTIONAL_BOUND_LEGACY)
@@ -434,31 +434,67 @@ MODEL_CAP_FORMAT_KEY = "_model_cap_format"  # disk format, never an environment 
 # An optional number whose earlier shipped value every document carries: (key, that value, the marker that ends it).
 _UNCHOSEN_SAVED = ((OWNER_CAP_KEY, OWNER_CAP_LEGACY, OWNER_CAP_FORMAT_KEY), (MODEL_CAP_KEY, MODEL_CAP_LEGACY, MODEL_CAP_FORMAT_KEY),
                    (SUBAGENT_CAP_KEY, SUBAGENT_CAP_LEGACY, SUBAGENT_CAP_FORMAT_KEY))
-# The built-in model's launch numbers have the same history: a 0 on the GPU (the processor) or a 65,536 window saved
-# without its marker reads once as absent, so Auto (-1) and 80,000 apply (owner, 29.11.2026), or the environment's.
+# The built-in model's GPU layers have the same history: a value they shipped with (``LOCAL_GPU_LEGACY``) saved
+# without the marker that makes it the owner's reads once as today's Auto (-1) inside the document (owner,
+# 29.11.2026), so the document still outranks an environment that mirrors the old value. A saved window stays: only
+# a document without one opens at the 80,000 default (owner, 29.11.2026).
+LOCAL_GPU_KEY = "LOCAL_MODEL_N_GPU_LAYERS"
+LOCAL_GPU_LEGACY = (0,)  # every shipped default before Auto: the processor
 LOCAL_GPU_FORMAT_KEY = "_local_gpu_layers_format"  # disk format, never an environment setting or owner knob
-LOCAL_CONTEXT_FORMAT_KEY = "_local_context_format"  # disk format, never an environment setting or owner knob
-_UNCHOSEN_LAUNCH = (("LOCAL_MODEL_N_GPU_LAYERS", 0, LOCAL_GPU_FORMAT_KEY),
-                    ("LOCAL_MODEL_CONTEXT_LENGTH", 65536, LOCAL_CONTEXT_FORMAT_KEY))
+_UNCHOSEN_LAUNCH = ((LOCAL_GPU_KEY, LOCAL_GPU_LEGACY, LOCAL_GPU_FORMAT_KEY),)
+LAUNCH_NUMBER_KEYS = (LOCAL_GPU_KEY, "LOCAL_MODEL_CONTEXT_LENGTH")  # the built-in model's launch numbers
 
 
 def unchosen_saved_document(raw: Any) -> Any:
     """The read seam's migration of a document from before an optional number (no format marker): the value the
     shipped default saved for it (the owner cap's 10, the model limit's 3, the per-root subagent number's 6) reads as
-    blank, and a launch number of ``_UNCHOSEN_LAUNCH`` as absent. A read stays a read; every
-    view carries the markers (``defaults_for_settings_document``), so the next whole-document save ends the migration,
-    and a partial save writes the blank the migration read."""
+    blank, and a GPU layer number of ``_UNCHOSEN_LAUNCH`` as today's default, whatever its spelling. A read stays a
+    read; every view carries the markers (``defaults_for_settings_document``), so the next whole-document save ends
+    the migration, and a partial save writes the blank the migration read."""
     if not isinstance(raw, Mapping):
         return raw
-    blank, absent = _unmarked_saved(raw, _UNCHOSEN_SAVED), _unmarked_saved(raw, _UNCHOSEN_LAUNCH)
-    if not blank and not absent:
+    blank = _unmarked_saved(raw, _UNCHOSEN_SAVED)
+    today = {key: SETTINGS_DEFAULTS[key] for key, legacy, marker in _UNCHOSEN_LAUNCH
+             if raw.get(marker) != 1 and saved_number(raw.get(key)) in legacy}
+    if not blank and not today:
         return raw
-    return {**{key: value for key, value in raw.items() if key not in absent}, **dict.fromkeys(blank, "")}
+    return {**raw, **dict.fromkeys(blank, ""), **today}
 
 
 def _unmarked_saved(raw: Mapping, table: tuple) -> set:
     """The keys of ``table`` whose document still holds the earlier shipped value without the marker that ends it."""
     return {key for key, saved, marker in table if raw.get(marker) != 1 and raw.get(key) in (saved, str(saved))}
+
+
+def saved_number(value: Any) -> Optional[int]:
+    """A whole number as a settings document may spell it (``0``, ``"00"``, ``" 0 "``, ``0.0``), else ``None``."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    try:
+        return int(value.strip() if isinstance(value, str) else value) if type(value) in (int, str) else None
+    except ValueError:
+        return None
+
+
+def launch_numbers_as_authored(written: Mapping, raw: Any, decided: Any) -> dict:
+    """What one owner write lands for the built-in model's launch numbers (``LAUNCH_NUMBER_KEYS``), whole or partial.
+    A number the write decides (it moves what was in force, or its writer names it: a Settings row, setup that
+    configures the model) is the owner's choice and lands with its marker, so a 0 chosen again stays 0. Any other
+    keeps the document's own form, marker included: absent stays absent and an unmarked old 0 stays unmarked, so a
+    value in force only from the environment or a default never becomes one."""
+    landed, raw = dict(written), raw if isinstance(raw, Mapping) else {}
+    markers = {key: marker for key, _legacy, marker in _UNCHOSEN_LAUNCH}
+    for key in LAUNCH_NUMBER_KEYS:
+        names = (key, markers[key]) if key in markers else (key,)
+        if key in decided and key in landed:
+            landed.update(dict.fromkeys(names[1:], 1))
+            continue
+        for name in names:
+            if name in raw:
+                landed[name] = raw[name]
+            else:
+                landed.pop(name, None)
+    return landed
 
 
 def model_cap_value(raw: Any) -> Optional[int]:

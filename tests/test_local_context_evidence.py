@@ -352,6 +352,7 @@ def no_reverse_dns(*args):
 socket.getfqdn = no_reverse_dns
 
 PORT, N_CTX = (int(sys.argv[sys.argv.index(flag) + 1]) for flag in ("--port", "--n_ctx"))
+MODEL = sys.argv[sys.argv.index("--model") + 1]  # /v1/models names it, as llama-cpp-python does
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -364,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):  # /v1/models reports training metadata only.
-        self.reply({"data": [{"id": "local-fixture", "meta": {"n_ctx_train": 131072}}]})
+        self.reply({"data": [{"id": MODEL, "meta": {"n_ctx_train": 131072}}]})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))

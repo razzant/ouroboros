@@ -1864,19 +1864,26 @@ def test_other_harnesses_keep_every_listed_model_whatever_its_account(onboarding
     assert {target for target, _pin, _mark in _preview_and_finish(onboarding, snapshot, harness)} == {expected}
 
 
-@pytest.mark.parametrize("layers, window", [(None, None), (-1, 80000), (0, 65536)])
-def test_the_wizard_saves_the_launch_numbers_with_their_markers(onboarding, layers, window):
-    """The setup wizard writes the whole document: the built-in model's GPU layers and window land with the markers
-    that make them the owner's (``settings_scales._UNCHOSEN_LAUNCH``), so a 0 or 65,536 chosen there stays a choice."""
+@pytest.mark.parametrize("local, layers, window", [(False, None, None), (True, None, None), (True, 0, 65536)])
+def test_the_wizard_marks_the_gpu_number_only_when_it_sets_up_the_local_model(onboarding, local, layers, window):
+    """The setup wizard writes the whole document. When it sets up a local model, that model's GPU layers land with the
+    marker that makes them the owner's (``settings_scales._UNCHOSEN_LAUNCH``), so a 0 chosen there stays 0, and its
+    window as given (a window has no marker); without a local model the numbers its form carries are no choice and
+    stay out of the document (Astra r4 C1)."""
     import ouroboros.config as config
 
     chosen = {key: value for key, value in (("LOCAL_MODEL_N_GPU_LAYERS", layers),
                                             ("LOCAL_MODEL_CONTEXT_LENGTH", window)) if value is not None}
+    if local:
+        chosen.update(LOCAL_MODEL_SOURCE="/models/owner.gguf", LOCAL_ROUTING_MODE="cloud")
     response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **chosen})
     assert response.status_code == 200, response.text
     saved = onboarding.saved()
-    assert (saved["_local_gpu_layers_format"], saved["_local_context_format"]) == (1, 1)
     expected = (-1 if layers is None else layers, 80000 if window is None else window)
-    assert (saved["LOCAL_MODEL_N_GPU_LAYERS"], saved["LOCAL_MODEL_CONTEXT_LENGTH"]) == expected
+    launch = {key: saved.get(key) for key in ("LOCAL_MODEL_N_GPU_LAYERS", "_local_gpu_layers_format",
+                                              "LOCAL_MODEL_CONTEXT_LENGTH")}
+    assert launch == ({"LOCAL_MODEL_N_GPU_LAYERS": expected[0], "_local_gpu_layers_format": 1,
+                       "LOCAL_MODEL_CONTEXT_LENGTH": expected[1]} if local else dict.fromkeys(launch)), saved
+    assert not [key for key in saved if key.startswith("_local_context")]
     view = config.load_settings()
     assert (view["LOCAL_MODEL_N_GPU_LAYERS"], view["LOCAL_MODEL_CONTEXT_LENGTH"]) == expected

@@ -77,13 +77,13 @@ def with_last_position_logits(environ: Mapping[str, str]) -> dict:
     A model setting the command line omits comes from the environment, its name in any letter case.
     ``local_model.start_server`` passes no ``--logits_all``, ``--draft_model`` or ``--config_file``, so this
     environment alone decides: an operator's ``LOGITS_ALL`` stays in force (``true`` restores logprobs at that memory
-    cost), and a ``DRAFT_MODEL`` (decoded with every position's logits, the array still sized by ``logits_all``) or
-    ``CONFIG_FILE`` (read by its exact name; it owns every model setting) keeps the vendor default. ``main`` adds
-    nothing, so a direct vendor command line keeps its own choices. Recheck on a vendor upgrade: a renamed setting
-    would bring the array back unnoticed.
+    cost), and a ``DRAFT_MODEL`` (decoded with every position's logits, the array still sized by ``logits_all``) or a
+    non-empty ``CONFIG_FILE`` (read by its exact name; it owns every model setting, and the vendor reads an empty one
+    as none) keeps the vendor default. ``main`` adds nothing, so a direct vendor command line keeps its own choices.
+    Recheck on a vendor upgrade: a renamed setting would bring the array back unnoticed.
     """
     named = {str(key).lower() for key in environ}
-    if named & {"logits_all", "draft_model"} or "CONFIG_FILE" in environ:
+    if named & {"logits_all", "draft_model"} or environ.get("CONFIG_FILE"):
         return dict(environ)
     return {**environ, "LOGITS_ALL": "false"}
 

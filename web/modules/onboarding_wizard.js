@@ -57,7 +57,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         const LOCAL_FIELDS = [
             ['local-source', 'localSource', 'Model Source', 'unsloth/Qwen3.5-9B-GGUF or /absolute/path/model.gguf', 'Use either a HuggingFace repo ID or a local absolute GGUF path.', 'field field-full'],
             ['local-filename', 'localFilename', 'GGUF Filename', 'Qwen3.5-9B-Q4_K_M.gguf', 'Required only for HuggingFace repo IDs. Leave empty when the source is a direct filesystem path.', 'field field-full'],
-            ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1024'],
+            ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1'],
             ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '-1: every layer on the GPU when the runtime finds one. 0: the processor only.', 'field', 'number', '', '1'],
             ['local-chat-format', 'localChatFormat', 'Chat Format', 'Leave empty for auto-detect', '', 'field field-full'],
         ];
@@ -521,7 +521,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             statusEl.textContent = state.localStatusText || 'Status: Offline';
             statusEl.dataset.tone = state.localStatusTone || 'muted';
         }
-        if (stopButton) stopButton.disabled = !state.localRuntimeReady;
+        if (stopButton) stopButton.disabled = !state.localRuntimeRunning;  // loading or ready: Stop ends either
         if (testButton) testButton.disabled = !state.localRuntimeReady;
         if (resultEl) {
             resultEl.hidden = !state.localTestResult;
@@ -543,14 +543,19 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             const isReady = data.status === 'ready';
             let text = 'Status: ' + ((data.status || 'offline').charAt(0).toUpperCase() + (data.status || 'offline').slice(1));
             if (data.status === 'ready' && data.context_length) text += ` (ctx: ${data.context_length})`;
+            const gpu = data.gpu || {};  // why an Auto start runs on the processor, or who sets its GPU layers
+            if (gpu.note && ['ready', 'loading', 'error'].includes(data.status)) {
+                text += gpu.layers == null ? ` · ${gpu.note}` : ` · on the processor: ${gpu.note}`;
+            }
             if (data.status === 'downloading' && data.download_progress) text += ` ${Math.round(data.download_progress * 100)}%`;
             if (data.error) text += ` - ${data.error}`;
             state.localRuntimeReady = isReady;
+            state.localRuntimeRunning = isReady || data.status === 'loading';
             state.localStatusText = text;
             state.localStatusTone = isReady ? 'ok' : (data.status === 'error' ? 'error' : 'muted');
             renderLocalStatus();
         } catch (error) {
-            state.localRuntimeReady = false;
+            state.localRuntimeReady = state.localRuntimeRunning = false;
             state.localStatusText = `Status: Error - ${error.message}`;
             state.localStatusTone = 'error';
             renderLocalStatus();

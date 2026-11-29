@@ -64,6 +64,7 @@ from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_do
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
 )
+from ouroboros.settings_scales import launch_numbers_as_authored
 from ouroboros.utils import append_jsonl, utc_now_iso, write_text_atomic
 
 log = logging.getLogger(__name__)
@@ -908,14 +909,15 @@ def _owner_update_settings(
         if proposed is None:
             return {}
         saved = saved_document(raw, document)
-        to_write = dict(proposed)
+        to_write, decided = dict(proposed), {*changed_keys(proposed, view), *authored_keys}  # a whole document's own
         if not whole_document:
-            decided = {*authored_keys, *(transform.changes if exact else changed_keys(proposed, view))}
+            decided = {*authored_keys, *(transform.changes if exact else decided)}
             if not present and not decided and not unset and commit_if_current is None:
                 return {}  # it changes nothing in force: no document is created for it
             to_write = landed_document({**view, **proposed} if exact else proposed, view=view, saved=saved,
                                        decided=decided, environ=environ)
             authored_keys = tuple(to_write)  # the prologue keeps what the rule landed (a pinned default included)
+        to_write = launch_numbers_as_authored(to_write, raw if present else {}, decided)  # only a decided one
         from ouroboros.gateway.owner_effort import check_main_ultrafast, keep_chat_ultrafast
 
         # Main's Ultrafast binding judges the document as it would land (prepared, ``unset`` removed) before the
