@@ -417,21 +417,25 @@ COMPLETE_BRIEF_SOURCE = "review-complete-brief"  # the stored name of a seat's w
 def paged_brief_page(landing: str) -> Optional[Dict[str, Any]]:
     """The complete brief a paged landing (``paged_review_text`` over the whole brief) promises, as the
     content-addressed artifact handle both transports stored it under (a delegated seat read a project copy of the
-    same bytes); ``None`` for a brief that was delivered whole."""
+    same bytes); ``None`` for a brief that was delivered whole, ValueError for a landing whose page is no stored brief."""
     import re
 
     from ouroboros.artifacts import actor_source_reference
 
-    found = re.match(r"The complete review brief is not inlined because of the initial delivery size\. Nothing was "
-                     r"truncated: (\d+) characters, sha256 `([0-9a-f]{64})`\.\n(?:Read project-relative file `[^`]*`"
-                     r"|Read with read_file\(root=\"artifact_store\", path=\"([^\"]+)\"\))", landing)
-    if found is None:
+    head = re.match(r"The complete review brief is not inlined because of the initial delivery size\. Nothing was "
+                    r"truncated: (\d+) characters, sha256 `([0-9a-f]{64})`\.\n", landing)
+    if head is None:
         return None
-    path = found.group(3) or actor_source_reference(category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE,
-                                                    data=b"", extension="txt", measured={"sha256": found.group(2),
-                                                                                         "size": 0})["path"]
-    return {"kind": "task_source", "root": "artifact_store", "path": path, "sha256": found.group(2),
-            "chars": int(found.group(1))}
+    reader = landing[head.end():]
+    native = re.match(r'Read with read_file\(root="artifact_store", path="(source_handles/context_checkpoints/[\w.-]+)"\)',
+                      reader)
+    if native is None and not reader.startswith("Read project-relative file `"):
+        raise ValueError("a paged landing that names no stored brief")  # never taken for a brief delivered whole
+    path = native.group(1) if native else actor_source_reference(
+        category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE, data=b"", extension="txt",
+        measured={"sha256": head.group(2), "size": 0})["path"]
+    return {"kind": "task_source", "root": "artifact_store", "path": path, "sha256": head.group(2),
+            "chars": int(head.group(1))}
 
 
 # The managed subject keeps its authority wording on both deliveries: a reviewer

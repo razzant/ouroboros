@@ -1212,6 +1212,11 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     gone = rejoin()
     assert gone["status"] == "source_unavailable" and not gone.get("paid_briefs")
     assert [g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")] == ["ran"]
+    from ouroboros.tools.review_brief_coupling import paged_brief_page
+    assert paged_brief_page("A BRIEF DELIVERED WHOLE") is None
+    with pytest.raises(ValueError):  # a landing whose page is no stored brief is never read, nor taken for whole
+        paged_brief_page(paged_review_text(whole, {**view, "path": "../../outside.txt"}, label="review brief",
+                                           delegated=False))
 
 
 @pytest.mark.parametrize("retrieves", [False, True], ids=["packet", "retrieving"])
