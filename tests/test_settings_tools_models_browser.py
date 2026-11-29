@@ -572,6 +572,16 @@ def test_mcp_header_rows_keep_their_columns_whatever_their_action_says(subscript
         return [Math.round(box.left), Math.round(box.width)];
     }))""")
     assert fields[0] == fields[1], fields
+    # A narrow pane stacks each row's fields inside the card, the shared columns included.
+    page.set_viewport_size({"width": 320, "height": 640})
+    narrow = rows.evaluate_all("""rows => rows.map((row) => {
+        const card = row.closest('.settings-card, .settings-page-body').getBoundingClientRect();
+        const [name, value, action] = ['[data-mcp-header-field="name"]', '[data-mcp-header-field="value"]', '[data-mcp-header-remove]']
+            .map((selector) => row.querySelector(selector).getBoundingClientRect());
+        return { stacked: value.top >= name.bottom && action.top >= value.bottom,
+                 inside: [name, value, action].every((box) => box.left >= card.left - 0.5 && box.right <= card.right + 0.5) };
+    })""")
+    assert narrow == [{"stacked": True, "inside": True}] * 2, narrow
     page.close()
 
 
