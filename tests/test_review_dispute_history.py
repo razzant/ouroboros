@@ -1241,9 +1241,10 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     facts = _facts([_raw("ran", "m"), _raw("deadline", "n", status="error", operation_state="not_dispatched"),
                     _raw("paused", "p", status="error", operation_state="pending_dispatch",
                          usage={"owner_pause_preparing": True}),  # paused before its first launch: no reviewer sent
-                    _raw("running", "r", status="error", operation_state="in_flight")],  # sent, its answer pending
+                    _raw("running", "r", status="error", operation_state="in_flight"),  # sent, its answer pending
+                    _raw("older", "o", status="error", operation_state="pending_dispatch")],  # an older row: unknown
                    task_id="paged", rows=[_plan("ran", "m", brief_sha="sha-paged"), _plan("deadline", "n"),
-                                          _plan("paused", "p"), _plan("running", "r")])
+                                          _plan("paused", "p"), _plan("running", "r"), _plan("older", "o")])
     facts["structured"]["brief_texts"] = {**facts["structured"]["brief_texts"], "sha-paged": landing}
     rid = ledger.write_record(tmp_path, ledger.build_wave_record(facts, surface="change", drive_root=tmp_path))["record_id"]
     ledger.revise_record(tmp_path, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(repo)}, "brief": {
@@ -1255,7 +1256,9 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
                                                _current_review_record_id=rid, _review_reconcile_only=True), None, "")
 
     paid = rejoin()
-    assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran", "running"] and paid["status"] == "complete", paid
+    assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran", "running"], paid
+    assert [g["source"].get("seat_id") for g in paid["gaps"]] == ["older"]  # unknown: neither paid nor unsent (RA5F F4)
+    paid = {**paid, "status": "complete", "gaps": []}  # the checks below concern the paid seats
     brief = paid["paid_briefs"][0]
     assert brief["complete_brief"]["sha256"] == page["sha256"] != hashlib.sha256(landing.encode("utf-8")).hexdigest()
     assert brief["complete_brief"]["path"] == page["path"] and brief["complete_brief"]["size"] == len(whole.encode())
@@ -1264,11 +1267,20 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     kept.parent.mkdir(parents=True, exist_ok=True)
     (task_artifact_dir_path(tmp_path, "paged") / page["path"]).replace(kept)
     moved = rejoin()
-    assert moved["status"] == "complete" and moved["paid_briefs"][0]["complete_brief"]["sha256"] == page["sha256"]
+    assert moved["paid_briefs"][0]["complete_brief"]["sha256"] == page["sha256"]
+    assert [g["source"].get("seat_id") for g in moved["gaps"]] == ["older"]
     kept.unlink()  # gone everywhere now; the landing stays byte-exact
     gone = rejoin()
     assert gone["status"] == "source_unavailable" and [b["seat_id"] for b in gone.get("paid_briefs") or []] == ["running"]
-    assert [g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")] == ["ran"]
+    assert sorted(g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")) == ["older", "ran"]
+    unsent = ledger.write_record(tmp_path, ledger.build_wave_record(_facts(  # the whole panel paused before launch
+        [_raw("paused", "p", status="error", operation_state="pending_dispatch", usage={"owner_pause_preparing": True})],
+        task_id="paged", rows=[_plan("paused", "p")]), surface="change", drive_root=tmp_path))["record_id"]
+    ledger.revise_record(tmp_path, unsent, lambda r: {**r, "brief": {**r["brief"], "dispute_input": {
+        "previous_records": [], "presented_records": [], "gaps": []}}})
+    none = prepare_history(SimpleNamespace(task_id="paged", drive_root=tmp_path, repo_dir=repo,
+                                           _current_review_record_id=unsent, _review_reconcile_only=True), None, "")
+    assert none["status"] == "complete" and none["paid_briefs"] == [] and not none["gaps"]  # no lost-source diagnosis
     from ouroboros.tools.review_brief_coupling import paged_brief_page
     assert paged_brief_page("A BRIEF DELIVERED WHOLE") is None
     with pytest.raises(ValueError):  # a landing whose page is no stored brief is never read, nor taken for whole

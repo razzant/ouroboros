@@ -422,11 +422,17 @@ def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, 
     from ouroboros.review_ledger import VERDICT_NOT_DISPATCHED, read_source, row_verdict
     from ouroboros.tools.review_brief_coupling import paged_brief_page
 
-    briefs, owner = [], str(record.get("task_id") or task)
-    for row in record.get("rows") or []:
+    briefs, owner, unsent = [], str(record.get("task_id") or task), 0
+    rows = [row for row in record.get("rows") or [] if isinstance(row, dict)]
+    for row in rows:
         if row.get("status") == "skipped" or row_verdict(row) == VERDICT_NOT_DISPATCHED or (row.get(
                 "owner_pause_preparing") and row.get("operation_state") == "pending_dispatch"):
-            continue  # the ledger's physical fact (an error-shaped row, a Pause before launch): never sent, no paid seat
+            unsent += 1  # the ledger's physical fact (an error-shaped row, a Pause before launch): never sent, no paid seat
+            continue
+        if row.get("operation_state") == "pending_dispatch":  # an older row, or a released wait: its send is unproven
+            gaps.append(_gap("whether this seat was sent is not established: it is counted neither paid nor unsent",
+                             record_id=rid, seat_id=row.get("seat_id")))
+            continue
         prompt = next((s for s in row.get("source_refs") or [] if isinstance(s, dict) and s.get("role") == "prompt"), None)
         try:  # a retained brief is the paid wave's only once its exact bytes open, and a paged one's whole brief too
             if prompt is None or prompt.get("status") != "retained":
@@ -446,7 +452,7 @@ def _paid_view(drive: Any, rid: str, inputs: dict, supplied: Any, *, root: Any, 
         except (OSError, KeyError, TypeError, ValueError) as exc:
             gaps.append(_gap(f"the brief this paid seat was given cannot be read ({exc})", record_id=rid,
                              seat_id=row.get("seat_id")))
-    if briefs:
+    if briefs or (rows and unsent == len(rows)):  # some seat was given a brief, or none was sent at all (Astra RA5F F4)
         return {"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete", "rounds": [],
                 "decision_rows": [], "gaps": gaps, "record_heads": [], "paid_briefs": briefs}
     gaps.append(_gap("this paid wave's briefs are not retained: its earlier rounds are read again as recorded now",
