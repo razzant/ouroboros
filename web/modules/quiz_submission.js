@@ -103,9 +103,12 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
             const { card, record } = view;
             const attempt = record.attempt;
             const held = Boolean(attempt) && !terminal(card.dataset.state);
+            const sending = held && view.phase === 'sending';
             card.dataset.submission = held ? view.phase : '';
             paintHead(card);  // the head's mark follows the answer in flight
-            card.setAttribute('aria-busy', held && ['sending', 'checking'].includes(view.phase) ? 'true' : 'false');
+            // Scope busy to the form: the live announcement must remain readable while that form waits.
+            card.querySelector('.chat-quiz-comment-box')?.setAttribute('aria-busy',
+                sending || (held && view.phase === 'checking') ? 'true' : 'false');
             const field = card.querySelector('.chat-quiz-comment');
             const reason = card.querySelector('.chat-quiz-close-reason');
             if (field) {
@@ -125,10 +128,11 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 { const chosen = held && attempt.option_index === index;
                     if (button.classList.contains('pending-choice') !== chosen) button.classList.toggle('pending-choice', chosen); });
             const status = card.querySelector('.chat-quiz-status-text');
-            if (held && status) status.textContent = view.phase === 'sending'
+            if (held && status) status.textContent = sending
                 ? tr('quiz.sending', 'Sending…') : tr('quiz.unconfirmed', 'Not confirmed');
-            view.line.textContent = held ? (view.phase === 'sending'
-                ? tr('quiz.sending_note', 'Your choice is being sent. Waiting for confirmation.')
+            const announcement = sending ? tr('quiz.sending_note', 'Your choice is being sent. Waiting for confirmation.') : '';
+            if (view.announcement.textContent !== announcement) view.announcement.textContent = announcement;
+            view.line.textContent = held ? (sending ? ''
                 : view.phase === 'checking' ? tr('quiz.checking_note', 'Checking the recorded question…')
                     : view.note || tr('quiz.unconfirmed_note', 'Confirmation unavailable. Your original answer is kept; nothing is resent automatically.')) : view.note || '';
             view.warning.textContent = view.storageFailed && !terminal(card.dataset.state)
@@ -241,6 +245,8 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
     function attach(card, quiz) {
         if (views.has(card)) return;
         const view = { card, quiz, ...load(quiz), phase: 'unknown', observation: 0, note: '', waits: new Set(), controllers: new Set() };
+        const announcement = document.createElement('span');
+        announcement.className = 'chat-quiz-sending-announcement'; announcement.setAttribute('role', 'status');
         const feedback = document.createElement('div'); feedback.className = 'chat-quiz-feedback';
         const line = document.createElement('div'); line.className = 'chat-quiz-submission-note'; line.setAttribute('role', 'status');
         const warning = document.createElement('div'); warning.className = 'chat-quiz-storage-note';
@@ -251,8 +257,9 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         // Forget deletes only the local copy: a quiet control at the row's start, the two server actions at its end.
         const forget = document.createElement('button'); forget.type = 'button'; forget.className = 'chat-quiz-forget btn btn-sm btn-ghost';
         forget.textContent = tr('quiz.forget_unconfirmed', 'Forget unconfirmed local answer');
-        Object.assign(view, { feedback, line, warning, check, retry, forget });
+        Object.assign(view, { announcement, feedback, line, warning, check, retry, forget });
         views.set(card, view); feedback.append(line, warning, forget, check, retry);
+        (card.querySelector('.chat-quiz-head') || card).append(announcement);
         // The notes and recovery speak of the answer, so they follow it rather than the card's foot.
         const box = card.querySelector('.chat-quiz-comment-box');
         if (box) box.after(feedback); else card.append(feedback);
