@@ -31,13 +31,13 @@ not renew. GoAway asks for server-side resumption.
 Session resumption is enabled; handle updates reach the feature, and transport
 loss is marked resumable only while a valid handle exists; otherwise the shared
 feature can continue through a fresh fitted session. Provider refusals remain terminal.
-A close 1007 after setupComplete and before any model output, turn boundary
-(turnComplete, generationComplete) or usage on that session (the owner's recognised
-words and voice activity are not output; a native resume carries what was generated;
-every write after setupComplete, a prepared successor's catch-up included, is judged
-alike) is the engine refusing the input it accepted at setup: the call ends
-typed `input_refused`, with no retry and no window learned (1007 is Google's generic
-invalid-argument code). A replacement using
+A close 1007 read after setupComplete and before any model output, turn boundary
+(turnComplete, generationComplete) or usage (recognised owner words and voice
+activity are not output; a native resume carries what was generated) is the engine
+refusing the input it accepted at setup: the call ends typed `input_refused`, with no
+retry and no window learned (1007 is Google's generic invalid-argument code). A write
+meeting the close (setup image, prepared catch-up, serving write) raises the ordinary
+close. A replacement using
 that handle restores in-process caption, tool, held-context and usage state.
 Completed response ids, timestamped transcripts and function-call ids prevent
 identified replays from being counted twice; identical words without native
@@ -80,10 +80,10 @@ whole prompts of memory-shaped text), so a first start is admitted by the ordina
 estimate at 1.0 against the declared window. A post-setup refusal was measured once: one
 generic 1007 near an estimated 142,000 provider tokens, with no usage receipt; it ends as
 the typed `input_refused` and teaches nothing, so the same room can meet the same
-refusal, and only an answered call of comparable size with a usable text witness
-teaches the route. A start whose real size passes the eviction trigger may
-lose turns of its first exchange: a usable first receipt asks for a fresh fit and
-the handoff waits for a quiet boundary, by when early turns may already be gone. If
+refusal; a receipt with usable text counts of comparable size teaches the route. A
+start whose real size passes the eviction trigger may lose turns of its first
+exchange: a usable first receipt asks for a fresh fit once held input passes 108,000
+(window less reserve), and the handoff waits for a quiet boundary. If
 the room cannot shed to the window at the learned density, that fit is refused, the
 call stays on its first connection, and a later call whose view still does not fit at
 a usable, comparable density is refused before connecting, with the measured need.
