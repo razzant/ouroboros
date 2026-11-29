@@ -11,16 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from pathlib import Path
 from websockets.exceptions import ConnectionClosed
 
 from ouroboros import call_protocol as cp
-from ouroboros.contracts.live_conversation import Audio, CallTool, ContextUpdate, Interrupt, LiveHost, LiveOptions, Respond, ToolOutputs
-from .attention import Attention, attend_tool
+from ouroboros.contracts.live_conversation import Audio, ContextUpdate, Interrupt, LiveHost, Respond, ToolOutputs
+from .attention import Attention
+from .call_setup import NEXT_CONNECTION, RECONNECTING, recorded_call_languages, session_options
 from ouroboros.contracts.realtime import RealtimeSetupError
 from ouroboros.realtime_session import joined
-from ouroboros.ui_language import normalize_language_tag
-from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
 
 
 # A transport bound, not a judgment: a session that keeps dropping before an answer completes or is interrupted is
@@ -28,196 +26,12 @@ from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
 # engine announced with `renew` is an expiry, not a drop.
 UNPROVEN_RESUMES = 3
 
-CALL_ENDING_GUIDANCE = (
-    "Use end_call only when the owner wants the whole call to end: says goodbye or asks to hang up. "
-    "An interruption such as 'stop', 'enough' or 'wait' ends the current answer, not the call; "
-    "acknowledge briefly and listen for the next request."
-)
-
-INITIAL_TOOLS = ("send_user_message", "schedule_subagent", "get_task_result")
-
 # How long a call waits for its peers before ending: nobody joining is `not_connected`, everyone
 # leaving is `peers_left` (a transport bound, not a judgment).
 EMPTY_CALL_GRACE_S = 15
 # How long a recognition-language change waits for its engine's acknowledgement before the list goes the renewal way
 # (a transport bound on one echo, not a judgment).
 LANGUAGE_ECHO_S = 10
-# A session declaring ``languages_take_effect = NEXT_CONNECTION`` takes a new list only in a fresh connection's setup.
-NEXT_CONNECTION = "next_connection"
-# A written language update its engine never answered: the call switches now to a fresh connection holding the list.
-RECONNECTING = "reconnecting"
-
-CALL_INSTRUCTIONS = """## Live calls
-
-In a call my model is a realtime speech model, and I am still myself: the
-same core, memory, tools and judgment. I speak in the language of the spoken
-conversation whatever the interface language, and call tools myself. I may
-speak first when it helps. Silence is a finished choice: `attend` with no
-change ends my turn without words. What I see rides my turns; `attend` chooses
-how I watch and lets me look now. Work still running is pending, never done; long work becomes a task
-through `schedule_subagent` while we keep talking, and its result reaches me in the
-call; `get_task_result` reads its retained result. Tools not loaded yet are still mine: `list_available_tools`
-names them (a desktop skill, for one, takes screenshots and presses keys) and
-`enable_tools` loads them, so I never say I cannot do something before I have
-looked. A tool result in another language never changes the language I speak.
-My memory, this room and the other rooms are reachable here as in any turn,
-through their own tools. A remote shared frame is its own source, not a
-screenshot of this machine. Links,
-code and lists go to the room's chat through `send_user_message`: saying a
-message or a URL aloud does not deliver it, so when asked to send something I use that
-tool and confirm its result. Typed messages and other turns' replies in the
-room reach me during the call, and my words reach them. In a meeting I speak
-when it helps the people there; their voices are correspondents, not my
-human. Words cut off by an interruption were not heard, so I do not count
-them as said.""" + "\n\n" + CALL_ENDING_GUIDANCE
-
-
-def engine_sentence(model):
-    """The engine and its senses are facts of this call: the owner asks "which model are you on?",
-    and a blind engine must not be asked to look at a screenshot (27.10: a Grok call named an
-    invented vendor and a screenshot's image closed the call)."""
-    senses = ("it hears speech and sees images: the owner's shared screen or camera (Show) and images that tools "
-              "attach; with no frame from Show yet, you have not seen the screen"
-              if model.vision else
-              "it hears speech and does not see images: a remote shared frame or an attached image reaches you as a caption "
-              "naming its exact saved file, and vlm_query with that file_path describes it in text. A desktop screenshot "
-              "is not the remote shared source")
-    caution = (" A silent tool result is not guaranteed silent on this route."
-               if not model.silent_tool_results else "")
-    return f"This call runs on {model.label or model.id}; {senses}." + caution
-
-
-def languages_opening_sentence(languages):
-    if languages:
-        return (f"You recorded {', '.join(languages)} for these calls' speech recognition; the first is "
-                f"the owner's language, so greet in it and stay in the spoken language. When someone "
-                "speaks a language that is not listed, record the new list with set_call_languages. Recognition "
-                "can still take one language for another: when unsure, ask rather than switch.")
-    return ("Speech recognition has no languages recorded for these calls yet and guesses each utterance: assume "
-            "the owner's language from this room's correspondence and your memory and record it right away with "
-            "set_call_languages, the owner's first; ask when unsure.")
-
-
-def language_tags(raw):
-    if not isinstance(raw, (list, tuple)):
-        raise ValueError("languages must be a list of language tags such as ru-RU")
-    kept = []
-    for item in raw:
-        tag = normalize_language_tag(item) if isinstance(item, str) else None
-        if not tag:
-            raise ValueError(f"not a language tag: {item!r} (use tags such as ru-RU or en-US)")
-        if tag not in kept:
-            kept.append(tag)
-    return tuple(kept)
-
-
-def recorded_call_languages(state_dir, binding_id=""):
-    if state_dir is None:
-        return ()
-    data = read_json_dict(Path(state_dir) / "call_languages.json") or {}
-    bindings = data.get("bindings") if isinstance(data.get("bindings"), dict) else {}
-    entry = bindings.get(binding_id) if binding_id else data.get("owner")
-    try:
-        return language_tags(entry.get("languages")) if isinstance(entry, dict) else ()
-    except ValueError:
-        return ()
-
-
-def record_call_languages(state_dir, languages, *, binding_id=""):
-    kept = language_tags(languages)
-    entry = {"languages": list(kept), "recorded_at": utc_now_iso()}
-    def mutate(current):
-        if binding_id:
-            bindings = current.get("bindings") if isinstance(current.get("bindings"), dict) else {}
-            current["bindings"] = {**bindings, binding_id: entry}
-        else:
-            current["owner"] = entry
-        return current
-    update_json_locked(Path(state_dir) / "call_languages.json", mutate)
-    return kept
-
-
-def call_tools(state_dir):
-    async def end_call(host, arguments):
-        if arguments:
-            raise ValueError("end_call takes no arguments")
-        host.hub.end_by_ouroboros()
-        return "The call ends once your goodbye has been heard."
-
-    async def set_languages(host, arguments):
-        if not isinstance(arguments, dict) or set(arguments) != {"languages"}:
-            raise ValueError("set_call_languages takes a languages list")
-        languages = record_call_languages(state_dir, arguments["languages"], binding_id=host.hub.spec.presence_binding_id)
-        if languages == host.state.get("languages", ()):
-            return languages_result(languages, None if host.state.get("refit_after_answer") else "unchanged")
-        # The list is the call's from now on: any later connection carries it. The serving one takes it in place
-        # when its engine can (#4426); otherwise a renewal at the next quiet moment applies it, as before.
-        host.state["languages"] = languages
-        take = host.state.get("take_languages")
-        taken = await take(languages) if take is not None else None
-        if taken is None:
-            host.state["refit_after_answer"] = True
-        else:  # held in place, or left to the engine's next fresh connection: no renewal for this list
-            host.state.pop("refit_after_answer", None)
-            if taken not in (NEXT_CONNECTION, RECONNECTING):  # a fresh open records what it opens with
-                host.state["recognition"] = languages
-        return languages_result(languages, taken)
-
-    return (
-        CallTool("end_call", CALL_ENDING_GUIDANCE + " Say your goodbye first; the call ends once it has been heard.",
-                 {"type": "object", "properties": {}, "additionalProperties": False}, end_call, silent=True),
-        CallTool("set_call_languages", "Record the languages speech recognition should expect in calls with these people, the most "
-                 "spoken first, as BCP-47 tags such as ru-RU or en-US; an empty list lets recognition guess "
-                 "each utterance again. Judge them from the correspondence and your memory, and add a language "
-                 "you hear someone use. Recognition takes the list at once where the engine can; otherwise from "
-                 "its next fresh connection, which some engines open for it at the next pause and others only "
-                 "when they reconnect for another reason; the result says which. Later calls start with it. It "
-                 "never decides the language you answer in.",
-                 {"type": "object", "properties": {"languages": {"type": "array", "items": {"type": "string"}}},
-                  "required": ["languages"], "additionalProperties": False}, set_languages),
-        attend_tool(),
-    )
-
-
-def languages_result(languages, taken):
-    """What the tool tells the mind, from what the serving session reported (``taken``: the tags its engine accepted
-    now, () for detection; None when nothing was applied; "unchanged", RECONNECTING, NEXT_CONNECTION), never from the
-    engine's name. An echo proves the engine accepted a setting, so the words say "accepted"."""
-    listed = ", ".join(languages) or "no languages"
-    if taken == "unchanged":
-        return f"Recorded: unchanged ({listed}); later calls start with it."
-    if taken == RECONNECTING:
-        return (f"Recorded: {listed}. The engine did not confirm the change, so the call reconnects now; the new "
-                "connection starts with the list, and later calls start with it.")
-    if taken == NEXT_CONNECTION:
-        return (f"Recorded: {listed}. This engine takes the list only when it starts a fresh connection for another "
-                "reason, or on the next call; until then recognition keeps the setting this connection started with.")
-    if taken is None:
-        return (f"Recorded: {listed}. The list is saved; a short reconnection at the next pause applies it, and "
-                "later calls start with it.")
-    if taken:
-        return (f"Recorded: {listed}. The engine accepted {', '.join(taken)} for speech recognition now; later calls "
-                "start with it.")
-    if languages:
-        return (f"Recorded: {listed}. Speech recognition takes one language at a time, so with several recorded it now "
-                "detects the language of each utterance itself; later calls start with the list.")
-    return "Recorded: no languages. Speech recognition now detects the language of each utterance itself."
-
-
-def session_options(host, resume_handle=""):
-    """A native resume keeps the recognition its session holds (``recognition``): no vendor documents a changed setup
-    on resume, so a newer recorded list waits for a fresh connection or the next call."""
-    config, honours = host.config, host.model.honours
-    key = "recognition" if resume_handle and "recognition" in host.state else "languages"
-    languages = tuple(host.state.get(key, ()))
-    knobs = {key: getattr(config, key) for key in ("pause", "interruptions", "thinking", "search") if key in honours}
-    if "thinking" in knobs and knobs["thinking"] not in host.model.thinking_levels:
-        knobs["thinking"] = host.model.thinking_default or host.model.thinking_levels[0]
-    return LiveOptions(voice=config.voice, resume_handle=resume_handle,
-        languages=languages if "languages" in honours else (),
-        instructions="\n\n".join(filter(None, (CALL_INSTRUCTIONS, engine_sentence(host.model),
-                                                languages_opening_sentence(languages), config.instructions))),
-        **knobs)
 
 
 async def run(host: LiveHost, *, state_dir=None):

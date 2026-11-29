@@ -189,7 +189,7 @@ def test_refitted_look_does_not_send_its_pixels_twice(tmp_path):
 
 
 def test_route_lines_disclose_actual_silence_support():
-    from skills.live_conversation.driver import engine_sentence
+    from skills.live_conversation.call_setup import engine_sentence
     from skills.gemini_live.plugin import CATALOG as gemini
     from skills.grok_realtime.plugin import CATALOG as grok
     assert 'not guaranteed silent' not in engine_sentence(gemini.models[0])
