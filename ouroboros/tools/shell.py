@@ -75,7 +75,6 @@ from ouroboros.tools.shell_effects import (  # noqa: F401
     _get_changed_files,
     _get_diff_stat,
     _record_scratch_fingerprints,
-    _repository_state,
     _resolve_git_root,
     _resolve_scratch_abs,
     _scratch_safety_reason,
@@ -383,12 +382,6 @@ def _run_shell(
     before_outputs, baseline_problem = _declared_output_baseline(ctx, outputs, pathlib.Path(work_dir), cwd_root=cwd_root,
                                                                  changed_paths=set(before_changed or []), binding=binding,
                                                                  output_context=output_context)
-    # Only outputs that all exist already can be registered as found; then this call must leave the state of its own
-    # and the configured repository as it found it (``captured_as_found``).
-    configured = getattr(ctx, "repo_dir", None)
-    found_roots = ({repo_root, _resolve_git_root(pathlib.Path(configured)) if configured else None} - {None}
-                   if before_outputs and all(value[0] for value in before_outputs.values()) else set())
-    repositories_before = {root: _repository_state(root) for root in found_roots}
 
     # Scratch is confined/new/untracked, patch-excluded, and never an artifact.
     scratch_abs = _resolve_scratch_abs(scratch, work_dir)
@@ -475,9 +468,8 @@ def _run_shell(
             output_context=output_context,
             facts=registration,
         )
-        if registration and (after_changed != before_changed or any(
-                state is None or _repository_state(root) != state for root, state in repositories_before.items())):
-            registration.clear()  # it changed what it did not register, or git could not say: not a registration only
+        if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
+            registration.clear()
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact

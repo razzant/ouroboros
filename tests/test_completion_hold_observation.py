@@ -870,6 +870,7 @@ def test_a_registration_of_bytes_found_unchanged_after_a_check_changes_nothing()
     assert unexamined(write, check, register(False)) is True, "the command changed what it registered"
     assert unexamined(write, register(True)) is True, "no check before it: the registration counts as a change"
     assert unexamined(write, red, register(True)) is True, "after a failed check it counts as before"
+    assert unexamined(write, check, red, register(True)) is True, "a failed check since the pass ends it"
     assert unexamined(write, check, dict(write), register(True)) is True, "the write after the check is unexamined"
     assert unexamined(write, check, scratch, register(True)) is True, "registering makes the scratch bytes the result"
     assert unexamined(write, check, command, register(True)) is True, "a command since the check may have written them"

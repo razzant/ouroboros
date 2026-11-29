@@ -64,36 +64,6 @@ def _status_snapshot(repo_dir: pathlib.Path | None) -> list[str]:
     return sorted(_get_changed_files(repo_dir))
 
 
-def _repository_state(repo_dir: pathlib.Path | None) -> tuple | None:
-    """What a command that registers outputs it found must leave as it found it (``captured_as_found``, the finish
-    door, owner 29.11 Q10 = A): the commit, what ``git status`` lists with its codes, and each listed path's size and
-    mtime. A stat, not a digest; git lists an untracked directory as one entry and leaves ignored paths out, so writes
-    there stay unseen. ``None``: git could not say, which proves nothing."""
-    if repo_dir is None:
-        return ()
-    try:
-        runs = [work_domain.run(["git", *args], cwd=str(repo_dir), capture_output=True, text=True, timeout=5,
-                                env=host_git_env()) for args in (("rev-parse", "-q", "--verify", "HEAD"),
-                                                                 ("status", "--porcelain", "-z"))]
-    except Exception:  # noqa: BLE001 — unknown proves nothing
-        return None
-    if runs[1].returncode != 0:
-        return None
-    fields, listed = runs[1].stdout.split("\0"), []
-    while fields:
-        entry = fields.pop(0)
-        if len(entry) < 4:
-            continue
-        if entry[0] in "RC" and fields:
-            fields.pop(0)  # the source path of a rename or copy
-        try:
-            status = (repo_dir / entry[3:]).lstat()
-            listed.append((entry, status.st_size, status.st_mtime_ns))
-        except OSError:
-            listed.append((entry, -1, -1))
-    return runs[0].stdout.strip(), tuple(listed)
-
-
 def _shallow_listing(work_dir: pathlib.Path, cap: int = 5000) -> dict:
     """Bounded immediate-children {name: (mtime_ns, size)} snapshot of a cwd. One
     directory level, capped — NOT a recursive filesystem monitor (R5). Used to

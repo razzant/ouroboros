@@ -555,9 +555,11 @@ def _record_skipped_members(ctx: ToolContext, output: str, members: List[str]) -
 
 
 def _kept_by_the_host(ctx: ToolContext, source: pathlib.Path) -> bool:
-    """Whether ``source`` lies in this task's artifact store, where the host keeps what it retained; unknown is kept."""
+    """Whether ``source`` lies in this task's artifact store (compared as output admission compares it, case aliases
+    included), where the host keeps what it retained and a write is a change of its own; unknown counts as kept."""
     try:
-        return path_is_relative_to(source, resource_root_path(ctx, "artifact_store"))
+        store = resource_root_path(ctx, "artifact_store")
+        return path_is_relative_to(source, store) or _path_is_relative_to_casefold(source, store)
     except Exception:  # noqa: BLE001 — a store that cannot be resolved proves nothing
         return True
 
@@ -582,8 +584,8 @@ def _register_process_outputs(
     Optional ``reports`` receives one capture observation per declaration, with only admitted records.
     Optional ``facts`` receives ``captured_as_found`` when the call registered records, no output failed, and every
     record holds the bytes of a file this command found and left unchanged, its stored copy's digest included. A
-    directory's stat baseline proves no bytes, and a file the host kept in this task's artifact store (a download, a
-    saved result) holds bytes the host retained, not bytes the work had: neither is ever found."""
+    directory's stat baseline proves no bytes, and a file already in this task's artifact store (where the host keeps
+    downloads and saved results) is never found."""
 
     if not outputs:
         return "", False, False
