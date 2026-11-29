@@ -759,19 +759,8 @@ class ConversationHost:
         return self._history_tokens
 
     def renewal_due(self):
-        facts = self.model.facts
-        window, reserve = facts.conversation_window_tokens, facts.working_reserve_tokens or 0
-        # Session/response boundaries resolve stores. Audio polling only reads
-        # that snapshot; a different catalog cannot borrow its resolved window.
-        if self._renewal_window is not None and self._renewal_facts == facts:
-            window, reserve = self._renewal_window.total_equivalent, self._renewal_window.reserve
-        if not window or not self._selected_raw_estimate and not self._held_input:
-            return False
-        density = (getattr(self._physical_context, "measurement_density", 1.0)
-                   if facts.basis == "provider" else 1.0)
-        held = self._held_input or math.ceil(self._selected_raw_estimate * density)
-        pending = math.ceil(max(0, self._history_estimate() - self._history_at_receipt) * density)
-        return held + pending + self._growth + reserve >= window
+        from ouroboros.live_context_view import renewal_due
+        return renewal_due(self)
 
     def context_view_pending(self):
         from ouroboros.live_context_view import pending_context_view

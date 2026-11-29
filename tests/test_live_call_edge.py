@@ -9,8 +9,6 @@ input. What is owed must reach the serving connection; only the engine's own ref
 import asyncio
 import json
 
-import pytest
-
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_stack import stack
 from tests._live_world import host_world as host_world
@@ -50,7 +48,6 @@ def times_written(wire, text):
     return sum(text in json.dumps(event, ensure_ascii=False) for event in wire.sent)
 
 
-@pytest.mark.xfail(strict=True, reason='EP3: the host ends the call on its own estimate (repaired in this branch)')
 def test_a_call_served_past_its_window_delivers_everything_owed_on_one_connection(host_world, monkeypatch):
     """Admitted cold, a receipt above the declared window, then a native tool result, a room row, the owner's typed
     words and an offer: the call stays up on its one connection, each reaches the wire once, no refit is refused."""
@@ -83,7 +80,6 @@ def test_a_call_served_past_its_window_delivers_everything_owed_on_one_connectio
     asyncio.run(scenario())
 
 
-@pytest.mark.xfail(strict=True, reason='EP3: the host ends the call on its own estimate (repaired in this branch)')
 def test_the_engine_rejecting_a_required_write_past_the_window_ends_typed_with_its_reason(host_world, monkeypatch):
     """The negative: the serving engine itself refuses the owed write, so the call ends with the engine's reason,
     never the host's capacity sentence."""
@@ -106,3 +102,42 @@ def test_the_engine_rejecting_a_required_write_past_the_window_ends_typed_with_i
         assert run.result[1]['reason_code'] == 'provider_error', run.result
         assert refused_fits(run) == []
     asyncio.run(scenario())
+
+
+def planning_host(facts, *, record=None, held=0, growth=0, serving=True):
+    from types import SimpleNamespace
+    return SimpleNamespace(model=SimpleNamespace(facts=facts), state={'serving_policy': True} if serving else {},
+        _renewal_window=record, _renewal_facts=facts if record is not None else None, _held_input=held,
+        _selected_raw_estimate=held, _physical_context=SimpleNamespace(measurement_density=1.0), _growth=growth,
+        _history_estimate=lambda: 0, _history_at_receipt=0)
+
+
+def test_a_provider_route_serves_its_window_and_asks_a_fresh_fit_one_past_it():
+    """Admission keeps window minus reserve; a serving connection is due only past the window itself, the public
+    frame (an external feature) stays as it was, and an acceptance that superseded the declaration plans at that
+    acceptance plus the working reserve, never a refusal plus it."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.contracts.realtime import RouteFacts
+    from ouroboros.live_context_view import renewal_due
+    facts = RouteFacts(conversation_window_tokens=290_666, working_reserve_tokens=10_000, basis='provider')
+    due = lambda held, **kw: renewal_due(planning_host(facts, held=held - 70, growth=70, **kw))
+    assert (due(280_666), due(290_666), due(290_667)) == (False, False, True)
+    assert (due(280_665, serving=False), due(280_666, serving=False)) == (False, True)
+    declared = WindowRecord('route', total=WindowLimit(290_666, 'total', 'catalog'), reserve=12_485)
+    assert (due(290_666, record=declared), due(290_667, record=declared)) == (False, True)
+    accepted = WindowRecord('route', input=WindowLimit(296_494, 'input', 'accepted'), reserve=65_536)
+    assert (due(306_494, record=accepted), due(306_495, record=accepted)) == (False, True)
+    assert due(296_494 + 65_536 - 1, record=accepted, serving=False), 'the public frame is unchanged'
+    refused = WindowRecord('route', input=WindowLimit(296_494, 'input', 'refusal'), reserve=65_536)
+    assert (due(296_494, record=refused), due(296_495, record=refused)) == (False, True)
+
+
+def test_the_estimator_route_keeps_its_admission_line():
+    """Grok's held input counts no audio: its serving line stays the window less its working reserve, 70,000."""
+    from ouroboros.contracts.realtime import RouteFacts
+    from ouroboros.live_context_view import renewal_due
+    facts = RouteFacts(conversation_window_tokens=80_000, working_reserve_tokens=10_000, basis='estimator')
+    due = lambda held: renewal_due(planning_host(facts, held=held - 70, growth=70))
+    assert (due(70_000), due(70_001)) == (False, True)
+    unknown = RouteFacts(conversation_window_tokens=None, working_reserve_tokens=10_000, basis='provider')
+    assert not renewal_due(planning_host(unknown, held=10**9)), 'an unknown window keeps its behaviour'

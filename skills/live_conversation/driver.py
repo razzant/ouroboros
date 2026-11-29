@@ -36,6 +36,7 @@ LANGUAGE_ECHO_S = 10
 
 async def run(host: LiveHost, *, state_dir=None):
     host.state["languages"] = recorded_call_languages(state_dir, host.hub.spec.presence_binding_id)
+    host.state["serving_policy"] = True  # this call plans its serving connection against the window itself
     await _Call(host).run()
 
 

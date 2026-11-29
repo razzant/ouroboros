@@ -83,6 +83,43 @@ async def drain_exposure(host):
         await joined(job)
 
 
+def serving_frame(host):
+    """The window a connection is compared against, and the reserve kept inside it: (window, reserve).
+
+    By default the conservative public frame: the resolved window with its whole reserve held back. A feature that
+    opts into serving at its host boundary (``state["serving_policy"]``, the bundled call) plans a serving connection
+    against the window itself on provider-token routes: the declared total, or once an acceptance superseded it, that
+    accepted input plus the route's working reserve (scheduling only: never saved as an admission, never added to a
+    refusal). The estimator route keeps its admission line, the window less its working reserve.
+    """
+    facts = host.model.facts
+    window, reserve = facts.conversation_window_tokens, facts.working_reserve_tokens or 0
+    record = host._renewal_window if host._renewal_window is not None and host._renewal_facts == facts else None
+    if not (host.state.get('serving_policy') and facts.basis == 'provider'):
+        return (record.total_equivalent, record.reserve) if record is not None else (window, reserve)
+    if record is not None:
+        limits = [record.total.tokens] if record.total else []
+        if record.input:
+            limits.append(record.input.tokens + (reserve if record.input.source == 'accepted' else 0))
+        window = min(limits, default=window)
+    return window, 0
+
+
+def renewal_due(host):
+    """Held input + pending history + growth + the frame's reserve against its window (``serving_frame``). The public
+    frame is due at equality; a serving one serves equality and is due one past it."""
+    import math
+    facts = host.model.facts
+    window, reserve = serving_frame(host)
+    if not window or not host._selected_raw_estimate and not host._held_input:
+        return False
+    density = getattr(host._physical_context, 'measurement_density', 1.0) if facts.basis == 'provider' else 1.0
+    held = host._held_input or math.ceil(host._selected_raw_estimate * density)
+    pending = math.ceil(max(0, host._history_estimate() - host._history_at_receipt) * density)
+    need = held + pending + host._growth + reserve
+    return need > window if host.state.get('serving_policy') else need >= window
+
+
 def serving_delivery_fits(host, rows, schemas):
     room = serving_delivery_room(host, rows, schemas)
     return room is None or room >= 0
@@ -100,9 +137,7 @@ def serving_delivery_room(host, rows, schemas):
     from ouroboros.llm_messages import project_wire_messages
     from ouroboros.contracts.realtime import canonical_json
     facts = host.model.facts
-    window, reserve = facts.conversation_window_tokens, facts.working_reserve_tokens or 0
-    if host._renewal_window is not None and host._renewal_facts == facts:
-        window, reserve = host._renewal_window.total_equivalent, host._renewal_window.reserve
+    window, reserve = serving_frame(host)
     if not window:
         return None  # no measured window has been declared
     density = getattr(host._physical_context, 'measurement_density', 1.0) if facts.basis == 'provider' else 1.0
@@ -226,8 +261,7 @@ def project_call_tool_results(host, ctx, results, messages, schemas, fit_candida
     def measure(candidate, tools):
         facts = dict(fit_candidate(candidate, tools))
         room = serving_delivery_room(host, candidate[len(messages):], tools)
-        window = host._renewal_window.total_equivalent if host._renewal_window else host.model.facts.conversation_window_tokens
-        reserve = host._renewal_window.reserve if host._renewal_window else host.model.facts.working_reserve_tokens or 0
+        window, reserve = serving_frame(host)  # the one measurement the room and the scheduler read
         if room is not None:
             facts.update(estimated_input_tokens=window-reserve-room, capacity_total_tokens=window,
                          target_total_tokens=window, response_reserve_tokens=reserve)
