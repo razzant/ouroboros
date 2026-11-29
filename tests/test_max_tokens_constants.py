@@ -61,10 +61,13 @@ def test_llm_client_default_max_tokens():
 
 
 def test_main_loop_explicit_max_tokens():
-    """The task loop must pin the same 64K output budget even if client defaults move."""
+    """The task loop pins its 64K reserve even if client defaults move; a fitted round may ask up to the 128K
+    ceiling only where its route proves it (``context_budget.main_reply_ceiling``)."""
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
 
-    assert MAIN_LOOP_MAX_TOKENS >= 65_536
+    assert MAIN_LOOP_MAX_TOKENS == MAIN_REPLY_RESERVE_TOKENS >= 65_536
+    assert MAIN_REPLY_CEILING_TOKENS == 131_072
 
 
 def test_vision_query_default_max_tokens():

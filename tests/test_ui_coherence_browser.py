@@ -160,6 +160,160 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     page.locator("#page-chat .cx-chip").click()
 
 
+# A wide room reads in one column (DESIGN "A wide room reads in one column"; owner 27.11: "one width for the
+# conversation", variant A; 29.11: margins at the sides, the dialogue in the centre). Read from the objects, never the
+# formula: the bar's first capsule and last control, every row in view and the composer field share the column's edges.
+COLUMN_ROWS = [row for i in range(8) for row in (
+    {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
+     "ts": f"2026-11-29T10:{i:02}:00Z"},
+    {"role": "assistant", "text": f"Answer {i}. " + "A passage of reading that runs on past a single line. " * 9,
+     "ts": f"2026-11-29T10:{i:02}:30Z"})]
+ROOM_COLUMN = """(project) => {
+    const box = (n) => n.getBoundingClientRect(), shown = (n) => n.getClientRects().length > 0;
+    const owner = project ? document.querySelector('#project-panel .chat-instance-panel:not([hidden])')
+        : document.getElementById('page-chat');
+    const bar = project ? document.querySelector('#project-panel .project-panel-bar') : owner.querySelector('.chat-page-header');
+    const feed = owner.querySelector('#chat-messages, .chat-messages'), area = owner.querySelector('#chat-input-area, .chat-input-area');
+    const title = bar.querySelector('.app-page-title-row'), room = box(owner), view = box(feed);
+    // The bar's capsules: its title and its controls (a Project reached by a jump leads with its named return).
+    const controls = [...bar.querySelectorAll('button, summary')].filter((n) => shown(n) && !n.closest('.rw-shade-anchor'));
+    const ends = controls.filter((n) => !title.contains(n)).map((n) => box(n).right);
+    // Every row of a voice the feed shows, each read on its own: one aligned row must not hide the others.
+    const rows = (voice) => [...feed.querySelectorAll(`:scope > .chat-bubble.${voice}`)].filter(shown).map(box)
+        .filter((b) => b.bottom > view.top && b.top < view.bottom);
+    const edges = (node) => [...node.querySelectorAll(':scope > .room-edge')].filter(shown).map((n) => [box(n).left, box(n).right]);
+    const field = box(area.querySelector('.chat-field')), sheet = owner.querySelector('.chat-find:not([hidden])');
+    const s = getComputedStyle(bar);
+    return {left: room.left, right: room.right, feed: [view.left, view.right],
+        start: Math.min(box(title).left, ...controls.map((n) => box(n).left)), end: Math.max(...ends),
+        ouroboros: rows('assistant').map((b) => b.left), owner: rows('user').map((b) => b.right),
+        field: [field.left, field.right], lane: feed.offsetWidth - feed.clientWidth, pad: [s.paddingLeft, s.paddingRight],
+        air: parseFloat(getComputedStyle(feed).paddingInlineEnd), sheet: sheet && [box(sheet).left, box(sheet).right],
+        edges: {bar: edges(bar), composer: edges(area)}};
+}"""
+
+
+def settle_room(page, project=False):
+    """The room's geometry pass (chat.js) runs a frame after a resize; its scrollbar lane is then on the room."""
+    page.wait_for_timeout(250)
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))))")
+    return page.evaluate(ROOM_COLUMN, project)
+
+
+def assert_one_column(m, inset):
+    """The column's edges are the field's; the bar's ends and every row in view keep to them, the feed and both of the
+    room's edges (the bar's and the composer's) to the room. ``inset`` None: wide, both voices in view."""
+    start, end = m["field"]
+    assert m["ouroboros"] or m["owner"], ("rows in view", m)
+    assert inset is not None or (m["ouroboros"] and m["owner"]), ("both voices in view", m)
+    for name, x in [("the bar's first capsule", m["start"])] + [("an Ouroboros row", x) for x in m["ouroboros"]]:
+        assert abs(x - start) <= 1, (name, "starts at the column's start", m)
+    for name, x in [("the bar's last control", m["end"])] + [("an owner's row", x) for x in m["owner"]]:
+        assert abs(x - end) <= 1, (name, "ends at the column's end", m)
+    if inset is None:  # wide: one column of --room-reading-width, centred in the room
+        assert abs(end - start - 960) <= 1 and abs((start - m["left"]) - (m["right"] - end)) <= 1, ("centred", m)
+    else:  # not wider than the column: the ordinary inset, the scrollbar inside it
+        assert abs(start - m["left"] - inset) <= 1 and abs(m["right"] - end - inset) <= 1, ("the ordinary inset", m)
+    assert abs(m["feed"][0] - m["left"]) <= 1 and abs(m["feed"][1] - m["right"]) <= 1, ("the feed spans the room", m)
+    assert m["edges"]["bar"] and m["edges"]["composer"], ("both of the room's edges are drawn", m)
+    assert all(abs(a - m["left"]) <= 1 and abs(b - m["right"]) <= 1 for a, b in m["edges"]["bar"] + m["edges"]["composer"]), m
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])  # headless Chromium hides scrollbars; WebKit draws 6px
+def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(request, monkeypatch, engine):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    page = ui["page"]
+    page.set_viewport_size({"width": 1800, "height": 900})
+    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+    # A host still starting: the room's status capsule opens its list (the sentence of what runs) on a wide bar too.
+    page.route("**/api/state", lambda route: route.fulfill(json={
+        "supervisor_ready": False, "active_chat_activities": [], "projects": []}))
+    open_app(ui)
+    page.wait_for_selector("#chat-messages .chat-bubble.assistant")
+    wide = settle_room(page)
+    assert_one_column(wide, None)
+    assert wide["start"] - wide["left"] > 200, ("the margins are the room's, not a narrow inset", wide)
+    # The margins are the feed's: a wheel over one scrolls the conversation.
+    feed = page.locator("#chat-messages")
+    top = feed.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop; }")
+    page.mouse.move((wide["left"] + wide["start"]) / 2, 450)
+    page.mouse.wheel(0, -400)
+    page.wait_for_function("(top) => document.getElementById('chat-messages').scrollTop < top", arg=top)
+    # What hangs under the bar ends where its contents end: the search sheet and the work list.
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    sheet = page.locator("#page-chat .chat-find").bounding_box()
+    assert abs(sheet["x"] + sheet["width"] - wide["end"]) <= 1 and sheet["x"] >= wide["start"] - 1, (sheet, wide)
+    page.keyboard.press("Escape")
+    page.locator("#page-chat .rw-trigger").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    shade = page.locator("#page-chat .rw-shade:not(.cx-shade)").bounding_box()
+    assert abs(shade["x"] - wide["start"]) <= 1.5 and abs(shade["x"] + shade["width"] - wide["end"]) <= 1.5, (shade, wide)
+    setup_browser.capture(page, f"room-column-wide-{engine}")
+    page.keyboard.press("Escape")
+    # Not wider than the column: the shared ordinary inset, 16px on a desk with the scrollbar inside it, 12px on a phone.
+    page.set_viewport_size({"width": 900, "height": 700})
+    assert_one_column(settle_room(page), 16)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    assert_one_column(settle_room(page), 12)
+    # Telegram's shared row keeps its reserves for Telegram's own controls.
+    page.evaluate("document.documentElement.dataset.telegramFullscreen = 'active'")
+    assert settle_room(page)["pad"] == ["104px", "102px"]
+    page.evaluate("delete document.documentElement.dataset.telegramFullscreen")
+    # A classic scrollbar wider than that inset (Firefox, a system bar shown always): the inset makes room for it with
+    # some air beside it, and the rows still end at the field's edge. WebKit draws the widened lane; headless Chromium
+    # hides scrollbars, so its lane stays none.
+    page.add_style_tag(content="::-webkit-scrollbar { width: 17px !important; }")
+    for width, height, layout, inset in ((390, 844, "stack", 12), (900, 700, "docked", 16)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function("(layout) => document.documentElement.dataset.layout === layout", arg=layout)
+        classic = settle_room(page)
+        assert classic["lane"] == (17 if engine == "webkit" else 0), classic
+        assert_one_column(classic, max(inset, 4 + classic["lane"]))
+        assert classic["air"] >= 3.5, ("the rows keep air beside the scrollbar", classic)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(request, monkeypatch, engine):
+    """A Project dragged wider than the column gathers its bar, rows, composer and search into its own column; on a
+    phone its search spans its bar, the Project's inset (wider than Main's, for its focus corners)."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    page = ui["page"]
+    page.set_viewport_size({"width": 1800, "height": 900})
+    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+    page.route("**/api/projects?id=*", lambda route: answer_projects(
+        route, [{"id": "column", "name": "A project", "chat_id": 101, "lifecycle": "active"}]))
+    open_app(ui)
+    page.evaluate("document.documentElement.style.setProperty('--project-panel-width', '1200px')")
+    page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: {id: 'column', name: 'A project'}}}))")
+    page.wait_for_function("""() => { const p = document.getElementById('project-panel'), t = getComputedStyle(p).transform;
+        return p.classList.contains('open') && !p.hidden && (t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'); }""")
+    page.wait_for_selector("#project-panel .chat-messages .chat-bubble.assistant")
+    wide = settle_room(page, True)
+    assert wide["right"] - wide["left"] > 1100, ("a Project wider than the column", wide)
+    assert_one_column(wide, None)
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    sheet = settle_room(page, True)["sheet"]
+    assert abs(sheet[1] - wide["field"][1]) <= 1 and sheet[0] >= wide["field"][0] - 1, ("the sheet ends at the column", sheet, wide)
+    page.keyboard.press("Escape")
+    # On a phone the Project covers Main at its own inset: 16px plus the scrollbar its feed draws; its search spans its bar.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    phone = settle_room(page, True)
+    assert_one_column(phone, 16 + phone["lane"])
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    sheet = settle_room(page, True)["sheet"]
+    assert abs(sheet[0] - phone["field"][0]) <= 1 and abs(sheet[1] - phone["field"][1]) <= 1, ("the bar's width", sheet, phone)
+
+
 def test_scroll_fade_tracks_edges_late_content_and_stops_after_disposal(subscription_ui):
     page = open_app(subscription_ui)
     # A flat, high-contrast strip makes the mask's painted alpha measurable. This uses the shipped CSS and binder,
@@ -1305,8 +1459,9 @@ def test_settings_page_keeps_its_fade_when_a_click_then_page_down_scroll_it(fade
     page.set_viewport_size({"width": 1100, "height": 420})
     level = open_settings(page, "permissions")
     page.wait_for_function("el => el.hasAttribute('data-scroll-below')", arg=level.element_handle())
-    lead = level.locator(".settings-page-lead").first
-    lead.click()
+    # The page starts with its first card (owner 27.11.2026): a click on that card's heading, plain text, lands in the page.
+    heading = level.locator(".settings-card-title").first
+    heading.click()
     page.keyboard.press("PageDown")
     page.wait_for_function("el => el.scrollTop > 0 && el.hasAttribute('data-scroll-above')", arg=level.element_handle())
     seen = level.evaluate(_LANDING)

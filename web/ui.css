@@ -288,6 +288,9 @@
     --sidebar-max-width: 560px;
     /* A docked room holds the fully folded composer, a question count and Latest's reserved end on one line. */
     --room-min-width: 320px;
+    /* A wide room's reading column (DESIGN "A wide room reads in one column"): px like the type, so a line keeps its
+       characters; 960 keeps the left voice's 760px measure, its 80 %. */
+    --room-reading-width: 960px;
     --project-panel-width: clamp(340px, 36vw, 440px);
     /* One hover fill for an item in a popup menu or a picker list. Six menus
        used five different fills (0.04 / 0.06 / 0.08 / an accent tint / an
@@ -957,8 +960,8 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - .section-place .section-shell .section-rail .section-pane .section-lead .section-lead-col .section-lead-page
      .section-lead-rail .section-list .section-group .section-group-title .section-rows .section-row .section-row-glyph
      .section-row-words .section-row-title .section-row-answer .section-row-end — a place's own pages (Settings,
-     Dashboard): one list whose layout the place's box decides (one column below 40rem, from it the rail beside the
-     page, where the chosen row is the soft crimson). A page never measures or re-lays it.
+     Dashboard, Extensions): one list whose layout the place's box decides (one column below 40rem, from it the rail
+     beside the page, where the chosen row is the soft crimson). A page never measures or re-lays it.
    - .ui-chip .status-badge .mcp-server-status — a status chip, .ui-chip[data-tone]: the tone's full triple, for the
      chip is the status; it lies flat, since a shadow says pressable. The two older names keep their own geometry.
    - .ui-status .settings-inline-status .wizard-runtime-status — a status sentence, .ui-status[data-tone]: a dot and
@@ -1220,7 +1223,7 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
    count come from the caller. */
 .ui-list-more { align-self: flex-start; justify-self: start; margin-top: var(--space-2); }
 
-/* === The section list: a place's own pages (Settings, Dashboard) ====================================================
+/* === The section list: a place's own pages (Settings, Dashboard, Extensions) ========================================
    A place that has pages draws one list of them, and the place's box decides the layout. The place element is
    `.section-place` (the container `sectionplace`); in it, `.section-shell[data-section-view]` holds the list's column
    `.section-rail` and the page's column `.section-pane`, and the header's lead `.section-lead` follows the same
@@ -1244,6 +1247,9 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
        rail's column. */
     --section-rail-start: var(--page-header-padding-x);
     --section-rail-end: var(--space-3);
+    /* Where both columns start under the band: the rail's first row and the open page's first card stand on one line
+       (Settings' and Extensions' pages, settings.css; the Dashboard's, style.css). */
+    --section-top: var(--space-3);
 }
 @container sectionplace (max-width: 865.98px) {
     .section-shell, .app-page-header { --section-rail-start: var(--space-3); --section-rail-end: var(--space-1); }
@@ -1261,7 +1267,7 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: var(--space-3) var(--page-header-padding-x) 56px;
+    padding: var(--section-top) var(--page-header-padding-x) 56px;
 }
 html[data-layout="stack"] .section-rail { padding-inline: 12px; }
 .section-pane { display: grid; min-width: 0; min-height: 0; }
@@ -1328,11 +1334,12 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
 .section-row-title { color: var(--text-primary); font-size: var(--type-body); font-weight: 600; line-height: var(--line-title); }
 .section-row-answer { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .section-row-answer:empty { display: none; }
-.section-row-end { display: flex; align-items: center; gap: var(--space-2); color: var(--text-disabled); }
+/* The end is one column: a status mark over the chevron or ↗, so a row with both gives up one slot of its words. */
+.section-row-end { display: flex; flex-direction: column; align-items: center; gap: var(--space-1); color: var(--text-disabled); }
 
 /* Two panes: the list is the rail beside the page, and navigation rows have no body (bible, principle 4): no card
    around a group, the group's name in the meta style, each row the app sidebar's row: a solid 18 px glyph with no
-   tile, the name over its current answer (one line that ellipsizes), a ↗ only where the row leaves for another place.
+   tile, the name over its current answer (two lines at most), a ↗ only where the row leaves for another place.
    The rail draws no scrollbar (between the panes a bar reads as a rule line); its scroll-edge fade says that more
    waits. */
 @container sectionplace (min-width: 40rem) {
@@ -1377,12 +1384,13 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
         --card-pad: 0px;
         gap: 2px;
         padding: 0;
+        border: 0;
         border-radius: 0;
         background: none;
         box-shadow: none;
     }
-    /* A row is as tall with its answer as without it (the name's line, the answer's line, their 2px and the 5px
-       insets), so rows do not move as answers arrive. */
+    /* A row is as tall with a one-line answer as without it (the name's line, the answer's line, their 2px and the 5px
+       insets), so rows do not move as answers arrive; a longer answer takes its second line. */
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row {
         column-gap: 0;
         min-height: calc(var(--type-body) * var(--line-title) + 2px + var(--type-meta) * var(--line-meta) + 10px);
@@ -1400,10 +1408,17 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-glyph > svg { width: 18px; height: 18px; }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:is([aria-current="page"], [aria-selected="true"], :hover) .section-row-glyph { color: inherit; }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-title { overflow-wrap: normal; word-break: normal; }
-    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-answer { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-end { gap: var(--space-1); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-answer:not(:empty) {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        overflow: hidden;
+    }
+    /* An end that shows something is as wide as its glyph (the 14 px chevron or ↗), so a mark alone stands on the same
+       axis as the list's ↗. */
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row[data-section-out] .section-row-end,
-    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-end:has(> .status-mark:not([hidden])) { margin-inline-start: var(--space-1); }
+    .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-end:has(> .status-mark:not([hidden])) { min-inline-size: 14px; margin-inline-start: var(--space-1); }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row:not([data-section-out]) .section-row-end > svg { display: none; }
 }
 

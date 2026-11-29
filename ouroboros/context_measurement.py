@@ -188,9 +188,9 @@ def estimate_context_prompt_tokens(
 def required_book_addition(plan: Any, mode: str) -> int:
     """What this task's directly required handbook adds to ``mode``'s view of ``plan``, its start note included
     (estimator tokens; 0 without a captured core). The window charges it; no target, memory or transcript narrowing
-    is sized by it. A first request that cannot go out with it yields only maps for it (``ContextCore.required_book_tokens``)."""
+    is sized by it. A first request that cannot go out with it yields only maps for it (``memory_floor.yield_for_book``)."""
     core = getattr(plan, "core", None)
-    return 0 if core is None else core.required_book_tokens(mode) + int(
+    return 0 if core is None else core.required_book_tokens() + int(
         (plan.projection(mode).memory_facts or {}).get(BOOK_NOTE_KEY) or 0)
 
 
@@ -244,6 +244,13 @@ class MainFitMeasurement:
     def __post_init__(self, window_record):
         if window_record is not None:
             object.__setattr__(self, "window_record", window_record)
+
+    @property
+    def raised_reply_tokens(self) -> int:
+        """The planned reply when a proven ceiling raised it past the reserve (the round asks for it there), else 0."""
+        from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+
+        return self.reply_allowance_tokens if self.reply_allowance_tokens > MAIN_REPLY_RESERVE_TOKENS else 0
 
     @property
     def probes_reply_reservation(self) -> bool:
@@ -338,7 +345,8 @@ def measure_main_fit(
     """
     from ouroboros.capability_evidence import canonical_evidence_root, is_known, resolve_main_token_density
     from ouroboros.context_budget import (
-        OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, reply_allowance_tokens,
+        OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, main_reply_ceiling, main_reply_may_grow,
+        reply_allowance_tokens,
     )
 
     raw_input = int(estimate_context_prompt_tokens(messages, tools, provider=plan.provider, reasoning_effort=reasoning_effort))
@@ -372,8 +380,17 @@ def measure_main_fit(
     book = math.ceil(raw_book * density)
     # A directly required handbook keeps the reply the same candidate without it gets (Nano's is the only elastic one):
     # a known window holds both or its deficit says so; nothing here shrinks for the book (owner 1.11.2026).
-    reply = reply_allowance_tokens(caller_max_tokens=ceiling, nano=nano, owner_nano=profile == "owner_nano",
-        input_tokens=estimated_input - book, raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current)
+    # Past the reserve the reply is planned only on the plan's own proof (``main_reply_ceiling``), as the send asks.
+    hinted = bool(getattr(plan, "first_contact", "") and getattr(plan, "first_contact_normal", None) is not None)
+    proof = current.output.tokens if current.output is not None and current.output.source != "legacy_owner_ceiling" and (
+        main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis)) else 0
+    raised = main_reply_ceiling(ceiling, proof, current.total is not None)
+    if raised > ceiling and plan.provider == "local":  # the local send keeps a quarter of its serving window
+        from ouroboros.llm_local import local_context_limits
+        raised = max(ceiling, local_context_limits(raised)[1])
+    reply = reply_allowance_tokens(caller_max_tokens=raised,
+        nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
+        raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current)
     target_deficit = max(0, total - target) if target is not None else None
     physical_input = current.input_room(reply if book else 0, under_way=True)
     capacity_deficit = max(0, estimated_input - physical_input) if physical_input is not None else None
@@ -438,8 +455,8 @@ def _no_memory_tokens(plan: Any, rendered_mode: str) -> Optional[int]:
 def mode_cause(plan: Any, rendered_mode: str) -> str:
     """Why a candidate renders below the plan's owner mode, from the plan's own facts: ``""`` when it does not; the
     start's own mode carries the start's cause (``ContextFitPlan.start``, ``memory_floor.start_cause``: ``memory``,
-    ``request``, ``route`` or ``window``), which no reprojection or route rebind replaces. A first-send preference
-    or an unmeasured Max is not a physical reason. Any other lower mode, or a start lowered by no mode switch,
+    ``request``, ``route`` or ``window``), which no reprojection or route rebind replaces. A first-send fold
+    or an unmeasured Max is not a physical reason; a first send its connection's recorded refusal lowered is ``window``. Any other lower mode, or a start lowered by no mode switch,
     is ``after_start`` (taken by the task after its start). A restored task whose start
     was not carried (``context_fit.UNKNOWN_START``) names no cause: ``""`` beside a lower mode is unknown."""
     from ouroboros.memory_floor import start_cause
@@ -453,7 +470,7 @@ def mode_cause(plan: Any, rendered_mode: str) -> str:
         started = str(getattr(plan, "initial_mode", "") or "")
         cause = start_cause(plan.projection(started).memory_facts) if started else ""
     if rendered_mode == started and cause in FIRST_CONTACT_START.values():
-        return ""
+        return "window" if cause == FIRST_CONTACT_START["maps"] else ""  # lowered by a recorded refusal: Max did not fit
     cause = "" if cause == "unmeasured" else cause
     return cause if rendered_mode == started and cause else "after_start"
 

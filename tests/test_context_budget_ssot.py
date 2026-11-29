@@ -22,6 +22,8 @@ def test_agent_context_budget_values_pinned():
     # turn and a helper leave one (owner decision 2026-10-29, question 3 = A).
     assert cb.OWNER_LOW_TARGET_TOKENS == 250_000
     assert cb.OWNER_NANO_TARGET_TOKENS == 85_000
+    # Main's reply (#4392): the reserve Low and Max fit with, and the most any Main request asks for.
+    assert (cb.MAIN_REPLY_RESERVE_TOKENS, cb.MAIN_REPLY_CEILING_TOKENS) == (65_536, 131_072)
     assert cb.start_room_levels("integrator") == 2
     assert cb.start_room_levels("consciousness") == cb.start_room_levels("consciousness", direct_chat=True) == 1
     assert cb.start_room_levels("integrator", direct_chat=True) == cb.start_room_levels("presence") == 1

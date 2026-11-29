@@ -291,7 +291,8 @@ LEGACY_POOL_TOOLS: frozenset[str] = frozenset({
 # first memory_read, the dialogue import behind chat_history and list_projects, the usage store behind
 # get_task_result and peek_task, a pack-only file read_file or search_code materializes), and read_file stamps
 # ctx.last_read_view, which only the sequential native reviewer reads: a neighbour in the same group inspecting those
-# internals may not see them yet, as every response made only of reads has behaved in the legacy pool.
+# internals may not see them yet, as every response made only of reads has behaved in the legacy pool. The finish door
+# reads the same set: a registration of bytes found unchanged after a check is no change only across these reads.
 INERT_READ_TOOLS: frozenset[str] = frozenset({
     "read_file", "list_files", "read_archive", "search_code", "query_code", "recent_tasks", "chat_history",
     "vcs_read", "get_task_result", "list_projects", "memory_read", "search_ui_translations", "inspect_subagent",
@@ -353,8 +354,8 @@ UNTRUNCATED_TOOL_RESULTS: frozenset[str] = frozenset({
     "memory_mark",
 })
 
-# Governance sources (the required-resident books stay whole in the system
-# prompt; a tool READ of one is an ordinary result under the measured frame).
+# Governance sources, read whole: a tool READ of one is an ordinary result under
+# the measured frame (BIBLE.md also rides the system prompt; the books, the Body Map).
 UNTRUNCATED_REPO_READ_PATHS: frozenset[str] = frozenset({
     "BIBLE.md",
     "README.md",

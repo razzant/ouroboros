@@ -169,7 +169,7 @@ test('a saved provider answer is finished again only by the owner pressing Finis
 test('an MCP return stopped before anything changed at the provider is sent again only on the owner\'s press, from memory', async () => {
     // The host's answer as published: HTTP 200 with ok false (docs/CLIENT_CONTRACT.md "MCP servers").
     const stopped = { ok: false, server: 'bank', code: 'MCP_UNAVAILABLE', reason: 'not_sent',
-        error: 'Sign-in stopped before anything changed at the provider: the Extra certificate bundle can\'t be used. Fix the file under Extra certificate bundle in Settings → This computer → Advanced, then try again.',
+        error: 'Sign-in stopped before anything changed at the provider: the Extra certificate bundle can\'t be used. Fix the file under Extra certificate bundle in Settings → Host computer → Advanced, then try again.',
         detail: 'OUROBOROS_EXTRA_CA_BUNDLE is not readable: /Users/synthetic-owner/bank-root.pem ([Errno 2] No such file or directory)' };
     const { root, nodes } = page();
     const sent = [];

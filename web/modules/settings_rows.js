@@ -154,7 +154,7 @@ export const ROWS = [
         meta: 'Chosen in a reply’s menu: Read aloud, then its voice.', more: '',
         control: { kind: 'door', to: 'main:context' }, aliases: ['voice', 'text to speech'], writer: '', codec: '', confirm: '', hiddenWhen: '' },
 
-    // This computer: the host's two switches (settings_autostart.js), who can reach it, and doors to its two pages.
+    // Host computer: the host's two switches (settings_autostart.js), who can reach it, and doors to its two pages.
     { id: 'computer:autostart', keys: [], page: 'computer', fold: false, name: 'Start when I sign in', meta: '', more: '',
         control: { kind: 'custom', as: 'switch' }, aliases: ['Start on sign-in', 'autostart', 'startup'], writer: 'host', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_DESKTOP_KEEP_RUNNING', keys: ['OUROBOROS_DESKTOP_KEEP_RUNNING'], page: 'computer', fold: false,
@@ -218,8 +218,8 @@ export const ROWS = [
     { id: 'OUROBOROS_CONSCIOUSNESS_AUTONOMY', keys: ['OUROBOROS_CONSCIOUSNESS_AUTONOMY'], page: 'dashboard:consciousness', fold: false,
         name: 'How far it goes', meta: '', more: '',
         control: { kind: 'strip', options: [{ value: 'observe', label: 'Advises' }, { value: 'act', label: 'Acts' },
-            { value: 'full', label: 'Evolves' }] },
-        aliases: ['Autonomy', 'Consciousness autonomy'],
+            { value: 'full', label: 'Changes itself' }] },
+        aliases: ['Autonomy', 'Consciousness autonomy', 'Changes itself', 'Evolves'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_BG_WAKEUP', keys: ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], page: 'dashboard:consciousness', fold: false,
         name: 'Wakes every', meta: '', more: '',
@@ -517,8 +517,9 @@ export const HAND_WRITTEN = [
 
 // The home of Settings (settings_home.js): its six groups in this order, each row a door to a Settings page or out of
 // Settings (`to`: a path or a door id). `glyph` names its picture; the tabs Settings had are aliases, so search still
-// finds them. `reads` names the sources its answer comes from, read again when its page is left or saved (the home's
-// READS; a row of this device's choices reads none, the device is asked at every repaint).
+// finds them, and a title its page had is `was`, which the rows on that page answer to as well. `reads` names the
+// sources its answer comes from, read again when its page is left or saved (the home's READS; a row of this device's
+// choices reads none, the device is asked at every repaint).
 export const HOME_ROWS = [
     { id: 'home:models', group: 'Mind', name: 'Models', to: 'models', glyph: 'cube', aliases: ['Model', 'Main model'], reads: ['settings'] },
     { id: 'home:agents', group: 'Mind', name: 'Agents', to: 'agents', glyph: 'agents', aliases: ['Subagents', 'Helpers'], reads: ['settings'] },
@@ -538,7 +539,7 @@ export const HOME_ROWS = [
     { id: 'home:voice', group: 'Interface', name: 'Voice and calls', to: 'voice', glyph: 'mic', aliases: ['Calls', 'Dictation'], reads: [] },
     { id: 'home:updates', group: 'System', name: 'Updates', to: 'dashboard:updates', glyph: 'refresh', aliases: ['Update channel'] },
     { id: 'home:storage', group: 'System', name: 'Storage', to: 'dashboard:storage', glyph: 'drive', aliases: ['Cleanup', 'GC Retention'] },
-    { id: 'home:computer', group: 'System', name: 'This computer', to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
+    { id: 'home:computer', group: 'System', name: 'Host computer', was: ['This computer'], to: 'computer', glyph: 'monitor', aliases: ['Advanced', 'About', 'Network', 'Startup'], reads: ['settings', 'autostart'] },
 ];
 
 // Doors search offers to pages no home row opens (settings_home.js searchEntries): the list of the forms skills

@@ -370,7 +370,7 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
             tab_selector = ' [data-dashboard-tab]' if name == 'dashboard' else ' .app-tab-strip [role="tab"]'
             tabs = page.locator(root + tab_selector).all()
             if name == 'dashboard':
-                registered = ['logs', 'activity', 'consciousness', 'costs', 'updates', 'storage', 'evolution']
+                registered = ['activity', 'logs', 'consciousness', 'costs', 'updates', 'storage', 'evolution']
                 assert [tab.get_attribute('data-dashboard-tab') for tab in tabs] == registered
             for index in range(max(1, len(tabs))):
                 tab_name = 'page'

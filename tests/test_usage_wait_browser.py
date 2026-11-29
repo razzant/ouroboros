@@ -92,6 +92,7 @@ def test_accounting_waits_fold_into_one_receipt_row_while_logs_keep_each_phase(s
 
     def logs_phases(expected):
         page.click('[data-nav-page="dashboard"]')
+        page.click('[data-dashboard-tab="logs"]')  # the Dashboard opens on Activity; Logs is chosen from its list
         page.wait_for_selector('#page-logs', state="visible")
         if not page.locator('#log-entries .log-task-card').first.get_attribute('open') == '':
             page.locator('#log-entries .log-task-card > summary').first.click()
