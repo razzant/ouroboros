@@ -399,7 +399,7 @@ def local_documents():
                 '/annual%5Ereport.txt': (200, TEXT, 'text/plain', 'annual-report.txt', len(TEXT)),
                 '/missing.pdf': (404, TEXT, 'application/pdf', 'missing.pdf', len(TEXT)),
                 '/large': (200, pdf, 'application/pdf', 'large.pdf', LARGE_BYTES),
-                '/broken': (200, TEXT, 'text/plain', 'broken.txt', len(TEXT) + 1000),
+                '/broken': (200, pdf, 'application/pdf', 'broken.pdf', len(pdf) + 1000),
                 '/slow': (200, pdf, 'application/pdf', 'slow.pdf', len(pdf)),
                 '/stalled-download': (200, BLOCK, 'application/octet-stream', 'stalled.bin', len(BLOCK) + len(TEXT)),
             }
@@ -433,7 +433,7 @@ def local_documents():
                     if release.wait(10):
                         self.wfile.write(TEXT)
                 else:
-                    self.wfile.write(data)  # /broken sends fewer bytes than its Content-Length.
+                    self.wfile.write(data)  # /broken sends fewer bytes than its Content-Length: a PDF, which every engine downloads.
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
