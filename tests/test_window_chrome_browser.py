@@ -328,10 +328,12 @@ def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subsc
     facts = page.evaluate("""() => ({ dir: document.documentElement.dir, layout: document.documentElement.dataset.layout,
         side: document.getElementById('primary-sidebar').getBoundingClientRect().toJSON(),
         pad: getComputedStyle(document.querySelector('.project-panel-bar')).paddingLeft,
+        border: parseFloat(getComputedStyle(document.getElementById('project-panel')).borderLeftWidth),
         bardir: getComputedStyle(document.querySelector('.project-panel-bar')).direction })""")
     assert clear_of_lights(close) and clear_of_lights(panic), (panel, close, panic, facts)
     if panel["x"] >= START + 12:  # the panel's own edge already clears the lights: the room's ordinary 16px inset
-        assert close["x"] - panel["x"] == pytest.approx(project_inset(page), abs=1), (panel, close, facts)
+        inner = close["x"] - panel["x"] - facts["border"]  # from the panel's inner edge, where its bar's padding starts
+        assert inner == pytest.approx(project_inset(page), abs=0.5), (panel, close, facts)
     else:
         assert close["x"] >= START, (panel, close)
     assert (width == 1230) == (panel["x"] >= START + 12), (panel, box(page, "#primary-sidebar"))

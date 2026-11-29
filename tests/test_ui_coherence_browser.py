@@ -168,44 +168,55 @@ COLUMN_ROWS = [row for i in range(8) for row in (
      "ts": f"2026-11-29T10:{i:02}:00Z"},
     {"role": "assistant", "text": f"Answer {i}. " + "A passage of reading that runs on past a single line. " * 9,
      "ts": f"2026-11-29T10:{i:02}:30Z"})]
-ROOM_COLUMN = """() => {
+ROOM_COLUMN = """(project) => {
     const box = (n) => n.getBoundingClientRect(), shown = (n) => n.getClientRects().length > 0;
-    const room = box(document.getElementById('page-chat')), feed = document.getElementById('chat-messages');
-    const bar = document.querySelector('.chat-page-header'), title = bar.querySelector('.app-page-title-row');
-    const ends = [...bar.querySelectorAll('button, summary')]
-        .filter((n) => shown(n) && !title.contains(n) && !n.closest('.rw-shade-anchor')).map((n) => box(n).right);
-    const rows = (voice) => [...feed.querySelectorAll(`.chat-bubble.${voice}`)].filter(shown).map(box);
-    const field = box(document.querySelector('#chat-input-area .chat-field'));
+    const owner = project ? document.querySelector('#project-panel .chat-instance-panel:not([hidden])')
+        : document.getElementById('page-chat');
+    const bar = project ? document.querySelector('#project-panel .project-panel-bar') : owner.querySelector('.chat-page-header');
+    const feed = owner.querySelector('#chat-messages, .chat-messages'), area = owner.querySelector('#chat-input-area, .chat-input-area');
+    const title = bar.querySelector('.app-page-title-row'), room = box(owner), view = box(feed);
+    // The bar's capsules: its title and its controls (a Project reached by a jump leads with its named return).
+    const controls = [...bar.querySelectorAll('button, summary')].filter((n) => shown(n) && !n.closest('.rw-shade-anchor'));
+    const ends = controls.filter((n) => !title.contains(n)).map((n) => box(n).right);
+    // Every row of a voice the feed shows, each read on its own: one aligned row must not hide the others.
+    const rows = (voice) => [...feed.querySelectorAll(`:scope > .chat-bubble.${voice}`)].filter(shown).map(box)
+        .filter((b) => b.bottom > view.top && b.top < view.bottom);
+    const edges = (node) => [...node.querySelectorAll(':scope > .room-edge')].filter(shown).map((n) => [box(n).left, box(n).right]);
+    const field = box(area.querySelector('.chat-field')), sheet = owner.querySelector('.chat-find:not([hidden])');
     const s = getComputedStyle(bar);
-    return {left: room.left, right: room.right, feed: [box(feed).left, box(feed).right], start: box(title).left,
-        end: Math.max(...ends), ouroboros: Math.min(...rows('assistant').map((b) => b.left)),
-        owner: Math.max(...rows('user').map((b) => b.right)), field: [field.left, field.right],
-        lane: feed.offsetWidth - feed.clientWidth, pad: [s.paddingLeft, s.paddingRight],
-        edges: [...document.querySelectorAll('#page-chat :is(.chat-page-header, #chat-input-area) > .room-edge')]
-            .filter(shown).map((n) => [box(n).left, box(n).right])};
+    return {left: room.left, right: room.right, feed: [view.left, view.right],
+        start: Math.min(box(title).left, ...controls.map((n) => box(n).left)), end: Math.max(...ends),
+        ouroboros: rows('assistant').map((b) => b.left), owner: rows('user').map((b) => b.right),
+        field: [field.left, field.right], lane: feed.offsetWidth - feed.clientWidth, pad: [s.paddingLeft, s.paddingRight],
+        air: parseFloat(getComputedStyle(feed).paddingInlineEnd), sheet: sheet && [box(sheet).left, box(sheet).right],
+        edges: {bar: edges(bar), composer: edges(area)}};
 }"""
 
 
-def settle_room(page):
+def settle_room(page, project=False):
     """The room's geometry pass (chat.js) runs a frame after a resize; its scrollbar lane is then on the room."""
     page.wait_for_timeout(250)
     page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))))")
-    return page.evaluate(ROOM_COLUMN)
+    return page.evaluate(ROOM_COLUMN, project)
 
 
 def assert_one_column(m, inset):
-    """The column's edges are the field's; every part of the room keeps to them, the feed and edges to the room."""
+    """The column's edges are the field's; the bar's ends and every row in view keep to them, the feed and both of the
+    room's edges (the bar's and the composer's) to the room. ``inset`` None: wide, both voices in view."""
     start, end = m["field"]
-    for name, x in (("the bar's first capsule", m["start"]), ("Ouroboros's cards", m["ouroboros"])):
+    assert m["ouroboros"] or m["owner"], ("rows in view", m)
+    assert inset is not None or (m["ouroboros"] and m["owner"]), ("both voices in view", m)
+    for name, x in [("the bar's first capsule", m["start"])] + [("an Ouroboros row", x) for x in m["ouroboros"]]:
         assert abs(x - start) <= 1, (name, "starts at the column's start", m)
-    for name, x in (("the bar's last control", m["end"]), ("the owner's messages", m["owner"])):
+    for name, x in [("the bar's last control", m["end"])] + [("an owner's row", x) for x in m["owner"]]:
         assert abs(x - end) <= 1, (name, "ends at the column's end", m)
     if inset is None:  # wide: one column of --room-reading-width, centred in the room
         assert abs(end - start - 960) <= 1 and abs((start - m["left"]) - (m["right"] - end)) <= 1, ("centred", m)
     else:  # not wider than the column: the ordinary inset, the scrollbar inside it
         assert abs(start - m["left"] - inset) <= 1 and abs(m["right"] - end - inset) <= 1, ("the ordinary inset", m)
     assert abs(m["feed"][0] - m["left"]) <= 1 and abs(m["feed"][1] - m["right"]) <= 1, ("the feed spans the room", m)
-    assert m["edges"] and all(abs(a - m["left"]) <= 1 and abs(b - m["right"]) <= 1 for a, b in m["edges"]), m
+    assert m["edges"]["bar"] and m["edges"]["composer"], ("both of the room's edges are drawn", m)
+    assert all(abs(a - m["left"]) <= 1 and abs(b - m["right"]) <= 1 for a, b in m["edges"]["bar"] + m["edges"]["composer"]), m
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])  # headless Chromium hides scrollbars; WebKit draws 6px
