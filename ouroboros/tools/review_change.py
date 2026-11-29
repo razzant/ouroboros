@@ -1413,9 +1413,8 @@ _DESCRIPTION = (
     "settled wave formed no verdict they buy a new wave, except a fully answered adviser-only wave is returned "
     "as NOT_PERFORMED with reused=true, while a running or unknown one is collected, never "
     "resent. A verdict never locks anything. Returns JSON {record_id, "
-    "aggregate, per_question, panel, rows, subject, checklist, tests, cost, reused, findings} (+ report for "
-    "subject=system); a code review's answer, new, reused, refused or collected by review_reference, adds "
-    "code_review_allowance: the work's one paid code-review count across its checkouts, copies and repositories."
+    "aggregate, per_question, panel, rows, subject, checklist, tests, cost, reused, findings; a code subject adds "
+    "code_review_allowance, the work's one paid code-review count, collected too} (+ report for subject=system)."
 )
 
 

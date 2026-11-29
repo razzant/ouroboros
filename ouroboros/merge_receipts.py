@@ -785,7 +785,7 @@ def coverage_reading(receipt: Dict[str, Any]) -> Tuple[str, str]:
     gaps = [str(gap).split(":")[0] for gap in coverage.get("gaps") or ()]
     status = "unknown" if gaps and coverage.get("status") == "covers_head" else coverage.get("status")
     verdict = (record.get("verdict") or {}).get("aggregate") if record.get("state") == "settled" else ""
-    if verdict == review_ledger.VERDICT_NOT_DISPATCHED:  # no reviewer read any tree: no tree difference speaks for it
+    if verdict == "NOT_DISPATCHED":  # no reviewer read any tree, so no tree difference speaks for it
         return _REFUSED, ""
     reading = {
         # Only a host record can cover a head; a receipt stored before that rule may hold a declaration's.
