@@ -231,3 +231,19 @@ def test_held_input_is_the_engines_prompt_count_when_the_split_is_smaller(host_w
         {'promptTokenCount': prompt, 'promptTokensDetails': [
             {'modality': 'TEXT', 'tokenCount': text}, {'modality': 'AUDIO', 'tokenCount': audio}]}, 'completed')
     assert host._held_input == held and learned == ([text] if held else [])
+
+
+def test_the_adapter_states_its_window_and_wire_numbers(host_world, packages):
+    """The keyless gate's pin of the Gemini numbers (27.11.2026 probes; documented input read 2026-10-21): eviction
+    trigger and sliding target on the wire, the declared window, reserve and accepted input of both selections, the
+    cold density and the engine's documented input."""
+    from ouroboros.realtime_setup import loaded_provider
+    provider = loaded_provider('gemini_live:gemini')
+    module = __import__(provider['session'].__module__, fromlist=['_'])
+    assert (module.COMPRESSION_TRIGGER_TOKENS, module.COMPRESSION_TARGET_TOKENS) == (128_000, 118_000)
+    for model in provider['catalog'].models:
+        facts = model.facts
+        assert (facts.conversation_window_tokens, facts.working_reserve_tokens, facts.accepted_input_tokens,
+                facts.basis, facts.acceptance_can_raise) == (118_000, 10_000, 129_060, 'provider', False), model.id
+    session = module.GeminiSession
+    assert (session.cold_token_density, session.engine_input_tokens) == (1.29, 131_072)
