@@ -919,7 +919,8 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      each end --edge-curve over its depth (the one edge: a room's edge and a painted fade read that curve too).
      scroll_fade.js marks live edges; a preview or a folded answer marks its clipped body, not its door. The focus
      frame puts the ring outside the mask; quiet focus omits the fade's ring.
-   - .filter-chip — a quiet filter with no body; chosen (.active), the soft crimson.
+   - .filter-chip .filter-chip-label — a quiet filter with no body; chosen (.active), the soft crimson. Its words are
+     its label, a count beside them outside it, so under forced colours only the words are underlined.
    - .ui-segment-group .ui-segment .ui-segment-fill — one choice among a few short words (page_header.js
      renderSegmentedField; a lone .ui-segment stands as a capsule); the soft crimson travels to the chosen word
      (segment_fill.js). It wraps and never scrolls sideways; a page never measures or writes its layout.
@@ -1588,7 +1589,8 @@ label.ui-field-inline > :not(input) { grid-column: 2; }  /* placed only where th
     outline: none;
     transition: border-color 0.2s, box-shadow 0.2s;
 }
-.ui-control::placeholder { color: var(--text-disabled); }
+/* A field's example is quiet but readable: the meta ink, never the disabled ink (and at full strength in every engine). */
+.ui-control::placeholder { color: var(--text-meta); opacity: 1; }
 .ui-control:focus {
     border-color: var(--focus-accent-border);
     box-shadow: 0 0 0 3px var(--focus-accent-ring);
@@ -1764,6 +1766,21 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     }
     .ui-checkbox:not(input)[aria-checked="mixed"] { background-image: linear-gradient(HighlightText, HighlightText); }
     .ui-checkbox:not(input)::before { background: HighlightText; }
+    /* They also drop the fill of a chosen tab, option or filter: its words are underlined instead, a filter's label
+       alone, never the count beside it (owner 27.11.2026). */
+    :is(.app-tab:is(.active, .is-active), .theme-choice[aria-checked="true"], .ui-segment:is(.active, [aria-checked="true"])),
+    .filter-chip.active > .filter-chip-label { text-decoration: underline; }
+    /* A list's option drops its wash as well, the one the keyboard is on among model suggestions or the chosen source:
+       its name is underlined, never the price beside it. */
+    .ui-model-option[aria-selected="true"]:not(.ui-model-option-priced),
+    .ui-model-option-priced[aria-selected="true"] > .ui-model-option-name { text-decoration: underline; }
+}
+/* Beside its page a section's chosen row underlines its name, never its answer (a list alone marks no row). */
+@container sectionplace (min-width: 40rem) {
+    @media (forced-colors: active) {
+        .section-shell:is([data-section-view="page"], [data-section-view="auto"])
+            .section-row:is([aria-current="page"], [aria-selected="true"]) .section-row-title { text-decoration: underline; }
+    }
 }
 /* The switch: a label holding a checkbox with role="switch" and aria-checked, then its track and thumb, for a change
    that acts at once (a .ui-checkbox belongs to a form with its own Save). Green when on. One that cannot be used now
