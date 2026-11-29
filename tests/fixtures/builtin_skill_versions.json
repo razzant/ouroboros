@@ -20,12 +20,12 @@
   "version": "0.1.19"
  },
  "live_conversation": {
-  "content_hash": "7bcd9cedc137dcf5279d08d283d8e11caec814226304ada47d852cb0203004f1",
-  "version": "0.1.46"
+  "content_hash": "83f6a80a650cc58d44a389c53cc1aee06e8f05fcc7880343387991d42ded9a53",
+  "version": "0.1.47"
  },
  "openai_realtime": {
-  "content_hash": "4e9df60df72526c1666cbc930556fdb444afb35345d022349335a290a39d7520",
-  "version": "0.1.14"
+  "content_hash": "ca32f8637fdca23fe87e1fd0c1a5823b56d5ec72b089c7655f0377585551bdb9",
+  "version": "0.1.15"
  },
  "telegram": {
   "content_hash": "a85cd530d81808668f31d666a4b7d766a97a61a31b9173f4607a4f7e35c18494",

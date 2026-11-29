@@ -1,7 +1,7 @@
 ---
 name: live_conversation
 description: Talk with Ouroboros using this room's ordinary memory, tools and controls.
-version: 0.1.46
+version: 0.1.47
 type: extension
 runtime: python3
 entry: plugin.py
@@ -71,4 +71,4 @@ the switch. Transport failure or a stale fit falls back; provider refusals end
 without another attempt. Committed room mail keeps its answer opportunity across
 a handoff, and an interrupted answer proves the connection just as a completed one does.
 
-Fresh candidates use the shared transcript remedies before the final physical window cut: oldest whole rows of any kind move to exact checkpoint addresses; core, assignment, notes, newest owner turn and current tail stay. A failed speculative fit keeps the serving connection only while pending deliveries fit its measured free room; otherwise the call ends with context_capacity, keeping receipts and completed effects. A change from the failed snapshot gets a fresh preparation before old-socket delivery is considered. A complete ordinary result that exceeds serving room waits in that fresh fit; if it fails, the ordinary measured range view is the fallback, without repeating the effect. In the fresh call projection, owner Nano batches more than four images to two; Max/Low keep the ten-to-five batch. Canonical call images stay intact during preparation; adoption and call end apply the same floor only to images with exact saved paths. Pixels already in the fitted prefix are not sent twice. Earlier same-source frames are captioned by the fresh engine projection; canonical originals remain readable.
+Fresh candidates use the shared transcript remedies before the final physical window cut: oldest whole rows of any kind move to exact checkpoint addresses; core, assignment, notes, newest owner turn and current tail stay. A failed speculative fit keeps the serving connection, which then takes what is owed: a result too large for its room as its saved range view, else whole; an earlier connection's batch as one host fact. The host's estimate never ends a call; the engine's refusal of a write does. Another fit is asked after that release, only when a successor could be smaller (an authored view, a newly cuttable exchange, fewer declarations, a larger window). In the fresh call projection, owner Nano batches more than four images to two; Max/Low keep the ten-to-five batch. Canonical call images stay intact during preparation; adoption and call end apply the same floor only to images with exact saved paths. Pixels already in the fitted prefix are not sent twice. Earlier same-source frames are captioned by the fresh engine projection; canonical originals remain readable.
