@@ -263,6 +263,18 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     # Telegram's shared row keeps its reserves for Telegram's own controls.
     page.evaluate("document.documentElement.dataset.telegramFullscreen = 'active'")
     assert settle_room(page)["pad"] == ["104px", "102px"]
+    page.evaluate("delete document.documentElement.dataset.telegramFullscreen")
+    # A classic scrollbar wider than that inset (Firefox, a system bar shown always): the inset makes room for it with
+    # some air beside it, and the rows still end at the field's edge. WebKit draws the widened lane; headless Chromium
+    # hides scrollbars, so its lane stays none.
+    page.add_style_tag(content="::-webkit-scrollbar { width: 17px !important; }")
+    for width, height, layout, inset in ((390, 844, "stack", 12), (900, 700, "docked", 16)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function("(layout) => document.documentElement.dataset.layout === layout", arg=layout)
+        classic = settle_room(page)
+        assert classic["lane"] == (17 if engine == "webkit" else 0), classic
+        assert_one_column(classic, max(inset, 4 + classic["lane"]))
+        assert classic["air"] >= 3.5, ("the rows keep air beside the scrollbar", classic)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
