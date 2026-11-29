@@ -38,19 +38,8 @@ export function sourceHealthHtml(source, health) {
 /** Hub rows still waiting for the owner's one-time confirmation of their suggested trust. */
 export const unconfirmedHubRows = (sources = []) => sources.filter((source) => source.kind === 'hub' && source.confirmed === false);
 
-/**
- * One source row: name and marks, trust value and ⋮, about and meta (DESIGN §6 row anatomy).
- * `health` is the catalog read's state of this source; without it the row's own state is used. `items` is the list
- * that read answered for it (null before one answered), `installed` the built-in skills installed here (null unread).
- */
-export function renderSourceRow(source, { items = null, health = null, installed = null } = {}) {
-    const id = escapeHtml(source.id);
-    const marks = [
-        source.kind === 'hub' && source.part === 'official' ? officialMarkHtml({ sourceId: source.id }) : '',  // this row's own mark
-        source.kind === 'local' ? chipHtml('Folder', 'neutral') : '',
-        // A row a build's settings supply (B9) — only when the host marks it so.
-        source.managed ? chipHtml('Set by your organization', 'neutral') : '',
-    ].join('');
+/** A source row's facts line: its address, the count of a list read for it, then its health sentence. */
+function sourceFactsHtml(source, { items = null, health = null, installed = null } = {}) {
     const meta = [];
     const state = health || source;
     const address = sourceAddressText(source);
@@ -67,6 +56,23 @@ export function renderSourceRow(source, { items = null, health = null, installed
     }
     const healthHtml = sourceHealthHtml(source, state);
     if (healthHtml) meta.push(healthHtml);
+    return meta.join(' · ');
+}
+
+/**
+ * One source row: name and marks, trust value and ⋮, about and meta (DESIGN §6 row anatomy).
+ * `health` is the catalog read's state of this source; without it the row's own state is used. `items` is the list
+ * that read answered for it (null before one answered), `installed` the built-in skills installed here (null unread).
+ */
+export function renderSourceRow(source, { items = null, health = null, installed = null } = {}) {
+    const id = escapeHtml(source.id);
+    const marks = [
+        source.kind === 'hub' && source.part === 'official' ? officialMarkHtml({ sourceId: source.id }) : '',  // this row's own mark
+        source.kind === 'local' ? chipHtml('Folder', 'neutral') : '',
+        // A row a build's settings supply (B9) — only when the host marks it so.
+        source.managed ? chipHtml('Set by your organization', 'neutral') : '',
+    ].join('');
+    const state = health || source;
     const suggested = source.confirmed === false;
     return `<div class="skills-source-row" data-source-row="${id}">
         <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong>${marks}</div>
@@ -76,7 +82,7 @@ export function renderSourceRow(source, { items = null, health = null, installed
         </div>
         <div class="skills-source-meta">
             <div class="skills-source-about">${escapeHtml(sourceAboutText(source))}</div>
-            <div class="skills-source-facts">${meta.join(' · ')}</div>
+            <div class="skills-source-facts">${sourceFactsHtml(source, { items, health, installed })}</div>
             ${sourceProblemsHtml(Array.isArray(state.problems) ? state.problems : [])}
         </div>
     </div>`;
@@ -136,6 +142,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         const focused = card.contains(active) ? active?.closest('[data-source-action], [data-source-menu]') : null;
         const items = itemsBySource();
         const health = healthById();
+        const installed = builtInInstalled();
         paintMadeHereCopy();
         const pendingRows = unconfirmedHubRows(sources);
         card.innerHTML = `
@@ -148,12 +155,26 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
                 ${pendingRows.length ? trayHtml({ sentence: 'Confirm how skills from the Ouroboros hub install. Suggested choices are shown until you do.',
                     actions: buttonHtml('Confirm…', { tone: 'primary', attrs: 'data-source-action="first_start"' }) }) : ''}
                 <div class="skills-source-rows">${sources.map((source) => renderSourceRow(source, { items: catalog ? items.get(source.id) || [] : null,
-                    health: health.get(source.id), installed: builtInInstalled() })).join('')}</div>`;
+                    health: health.get(source.id), installed })).join('')}</div>`;
         // A row drawn again keeps focus on its current control, not an old one.
         if (focused) {
             const target = [...pane.querySelectorAll('[data-source-action], [data-source-menu]')].find((node) =>
                 ['sourceAction', 'sourceId', 'sourceMenu'].every((key) => node.dataset[key] === focused.dataset[key]));
             (target || pane.querySelector('[data-source-action="add"]'))?.focus({ preventScroll: true });
+        }
+    }
+
+    // The installed list moved: only what counts it is painted again (Built in's facts, the footer's sentence), so every
+    // row stays mounted and an open row menu keeps its ⋮.
+    function repaintInstalledCounts() {
+        if (destroyed) return;
+        paintMadeHereCopy();
+        const installed = builtInInstalled();
+        for (const row of pane.querySelectorAll('[data-source-row]')) {
+            const source = sourceRows().find((item) => item.id === row.dataset.sourceRow);
+            const facts = source?.kind === 'builtin' ? row.querySelector('.skills-source-facts') : null;
+            const words = facts ? sourceFactsHtml(source, { installed }) : '';
+            if (facts && facts.innerHTML !== words) facts.innerHTML = words;
         }
     }
 
@@ -269,6 +290,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         show: (options) => load(options),
         refresh: () => load({ refresh: true }),
         repaint: render,
+        repaintInstalledCounts,
         confirmFirstStart,
         destroy() {
             destroyed = true;

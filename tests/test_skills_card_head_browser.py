@@ -165,6 +165,41 @@ def test_sources_counts_are_facts_of_a_read_list_and_built_in_counts_what_is_ins
 
 
 @pytest.mark.parametrize("browser_name,width", ENGINES)
+def test_the_installed_list_arriving_counts_built_in_and_leaves_an_open_source_menu_on_its_trigger(skills_browser, browser_name, width):
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        sources = fixture("skill_sources.json")
+        for row in sources["sources"]:
+            row["confirmed"] = True
+        skills = open_skills(page, extensions=[_row("telegram", "Telegram", source="native", payload_root="skills/native/telegram"),
+                                               _row("weather", "Local forecast")], sources=sources)
+        skills.hold = {"/api/extensions", "/api/state"}
+        page.goto(URL, wait_until="domcontentloaded")
+        skills.wait_for_request("/api/extensions")
+        open_view(page, "sources")
+        builtin = "document.querySelector('[data-source-row=builtin] .skills-source-facts')?.textContent.trim()"
+        page.wait_for_function(f"{builtin} === 'count not read'")
+        # The installed list answers: Built in counts it there and then.
+        skills.release("/api/extensions")
+        page.wait_for_function(f"{builtin} === '1 installed'")
+        # The listing's token fact answers while a source's menu is open: the page paints its cards again, and the
+        # source rows keep their nodes, so the menu stays on its ⋮ and Escape returns there.
+        page.locator('[data-source-menu="ouroboros"]').click()
+        page.evaluate("window.openedFrom = document.querySelector('[data-source-menu=ouroboros]')")
+        skills.release("/api/state")
+        page.wait_for_function("document.querySelector('.skills-card[data-skill=weather] .skills-submit-hub').dataset.submitDisabled === 'false'")
+        assert page.evaluate("openedFrom.isConnected && openedFrom.getAttribute('aria-expanded') === 'true'")
+        assert page.locator("body > .skills-card-menu-dialog:not([data-leaving])").is_visible()
+        page.keyboard.press("Escape")
+        assert page.evaluate("document.activeElement === openedFrom"), "Escape returns to the ⋮ that opened the menu"
+    finally:
+        if skills:
+            skills.close(browser)
+
+
+@pytest.mark.parametrize("browser_name,width", ENGINES)
 def test_the_first_start_question_names_no_count_its_sources_have_not_given(skills_browser, browser_name, width):
     browser = getattr(skills_browser, browser_name).launch(headless=True)
     skills = None
