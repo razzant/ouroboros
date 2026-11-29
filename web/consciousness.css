@@ -223,7 +223,7 @@ textarea.ui-control.consciousness-owner-words {
 .circles-directory > .circle-fold:first-child { padding-top: 0; }
 .circles-directory > .circle-fold:last-child { padding-bottom: 0; }
 /* The head: the name, under it its words in one line in the reading ink, the count at the end of the name's line (the
-   caret too); open, the line gives way to the words whole below. A count the name's line cannot hold beside the
+   caret too); open, the line gives way to the words below. A count the name's line cannot hold beside the
    name (a long model name, a long circle name) goes under it, still at the line's end, and wraps there: nothing in
    the head is ever wider than the head. */
 .circle-fold.ui-disclosure > summary.circle-head { align-items: flex-start; flex-wrap: wrap; }
@@ -236,8 +236,16 @@ textarea.ui-control.consciousness-owner-words {
 /* The body starts where the head's name starts: past the caret (6px and its 1.5px border), its margins and the gap. */
 .circle-body { display: flex; flex-direction: column; gap: var(--space-3); padding-inline-start: calc(7.5px + 2px + var(--space-1) + var(--space-2)); }
 .circle-words { display: flex; flex-direction: column; gap: var(--space-2); }
-/* A circle's words read whole, their lines kept, in their author's voice (a note's material, .place-note). */
+/* A circle's words, their lines kept, in their author's voice (a note's material, .place-note). An open circle folds
+   them to three lines while they run longer: the last fades on the shared edge, one line deep (circles.js marks the
+   clipped words, never the note), and More beside them shows them whole in place; Edit holds them whole. */
 .circle-words-text > p { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.circle-words-text > [data-circle-words] {
+    --circle-words-line: calc(var(--type-body) * var(--line-body));
+    --circle-words-lines: 3;
+}
+.circle-words-text > [data-circle-words]:not([data-unfolded]) { max-height: calc(var(--circle-words-line) * var(--circle-words-lines)); overflow: hidden; }
+.circle-words-text > [data-fold-clipped] { --scroll-fade-edge: var(--circle-words-line); }
 .circle-editor-end { margin-inline-start: auto; }
 .place-rows { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 /* The one place row: the §6 identity anatomy as one door. Its name, the service as a quiet label and the facts share

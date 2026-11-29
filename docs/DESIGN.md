@@ -2405,8 +2405,9 @@ the later switch changes work requests without gating messages. A linked Ourobor
 circle; the rule edit keeps the draft and shows the saved rule if it changed elsewhere. Open work opens the room the
 latest accepted work’s record names. Then one
 card: circles in the owner's order, one open, then “Not in a circle” (open while
-no circle exists). An open circle shows its words whole in their author's voice (owner tint for
-the owner's only), Edit (name, words, model, Delete), Add a place and its rows; Delete names how many
+no circle exists). An open circle shows its words in their author's voice (owner tint for
+the owner's only), three lines fading on the shared edge while they run longer, with More beside them to read them
+whole in place; then Edit (name, the whole words, model, Delete), Add a place and its rows; Delete names how many
 places keep their connection and lose its words. No feed, summary or wake list: Main holds attention.
 A circle may have a model, in the place sheet's own chooser: its places think with it unless one has
 its own, and without one they use the consciousness model; the head names it only when it has one

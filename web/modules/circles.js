@@ -2,9 +2,10 @@
 // whose shared words every place in a circle inherits beside its own notes. The page header carries New circle; the
 // body is one .ui-card directory: each circle is a row that opens (details.ui-disclosure, the Dashboard's Details
 // recipe), its head the circle's name, its words in one ellipsized line and the factual count of its places; one
-// circle is open at a time. Open, a circle shows its words whole in the voice of whoever wrote them (Edit swaps them
-// for its name, words and model with Save, Cancel and Delete; the words themselves are not a control), Add a place and
-// its place rows; the last row holds the places in no circle, open at once while there is no circle to choose. A
+// circle is open at a time. Open, a circle shows its words in the voice of whoever wrote them, three lines fading on
+// the shared edge while they run longer, More opening them whole in place (Edit swaps them for its name, the whole
+// words and model with Save, Cancel and Delete; the words themselves are not a control), Add a place and its place
+// rows; the last row holds the places in no circle, open at once while there is no circle to choose. A
 // circle may have a model: its places think with it unless one has its own, and the default is the consciousness
 // model (owner 10.11); the head names the circle's model only when it has one, and the open circle says how many of
 // its places keep their own. placeRowHtml is the app's one place row: the place's own name, the service as a quiet
@@ -142,12 +143,18 @@ export function ownModelsText(circle, places) {
     return fmt(n === 1 ? '{n} place here uses a model of its own.' : '{n} places here use a model of their own.', { n });
 }
 
-/** A circle's words in the voice of whoever wrote them: my human's in the owner's tint, Ouroboros's neutral and named. */
-export function circleWordsHtml(circle) {
+/** A circle's words in the voice of whoever wrote them: my human's in the owner's tint, Ouroboros's neutral and named.
+ *  `long` (measured: they run past three lines) folds them on the shared edge with More beside them in the foot, unless
+ *  the owner opened them (`unfolded`: whole, with Less). */
+export function circleWordsHtml(circle, { long = false, unfolded = false } = {}) {
     if (!circle.text) return `<p class="consciousness-copy">${tr('circles.words.empty', 'No words yet. Edit says who is here and what Ouroboros is here for.')}</p>`;
     const owner = OWNER_VOICE.has(circle.textAuthor);
-    return `<div class="place-note circle-words-text${owner ? ' is-owner' : ''}"><p data-i18n-authored>${escapeHtml(circle.text)}</p>${owner
-        ? '' : `<div class="place-note-foot">${chipHtml(writtenByWord(circle.textAuthor), 'neutral')}</div>`}</div>`;
+    const id = escapeHtml(circle.id);
+    const more = actButton('more', unfolded ? tr('circles.words.less', 'Less') : tr('circles.words.more', 'More'),
+        `data-circle="${id}" aria-controls="circle-words-${id}" aria-expanded="${unfolded}"${long ? '' : ' hidden'}`, 'btn-ghost');
+    return `<div class="place-note circle-words-text${owner ? ' is-owner' : ''}"><p id="circle-words-${id}" data-circle-words="${id}"${unfolded
+        ? ' data-unfolded' : long ? ' data-fold-clipped' : ''} data-i18n-authored>${escapeHtml(circle.text)}</p><div class="place-note-foot"${owner && !long
+        ? ' hidden' : ''}>${more}${owner ? '' : chipHtml(writtenByWord(circle.textAuthor), 'neutral')}</div></div>`;
 }
 
 const rowsHtml = (places, options) => (places.length
@@ -184,7 +191,8 @@ export function circleFoldHtml(circle, places, ui = {}, statuses = {}) {
     const words = editing
         ? circleEditorHtml(circle.id, { name: drafts[`${circle.id}:name`] ?? circle.name, text: drafts[`${circle.id}:text`] ?? circle.text,
             model: drafts[`${circle.id}:model`] ?? circle.model }, { saved: true, busy: ui.busy, models: ui.models, catalog: ui.catalog, modelsFailed: ui.modelsFailed, own })
-        : `<div class="circle-words">${circleWordsHtml(circle)}${own ? `<p class="consciousness-copy" data-circle-own-models>${escapeHtml(own)}</p>` : ''}
+        : `<div class="circle-words">${circleWordsHtml(circle, { long: ui.long?.has(circle.id), unfolded: ui.unfolded?.has(circle.id) })}${own
+            ? `<p class="consciousness-copy" data-circle-own-models>${escapeHtml(own)}</p>` : ''}
             <div class="place-sheet-actions">${actButton('edit', tr('circles.edit', 'Edit'), `data-circle="${id}"`, 'btn-ghost')}${actButton('add-place', tr('circles.add_place', 'Add a place'), `data-circle="${id}"`)}</div>
         </div>`;
     const line = circle.text.split('\n')[0];
@@ -274,8 +282,10 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
         // none: a letter is no arrival), read as that work's own rows.
         openWork: (place, options) => openSheet(place, { ...options, circles: view?.circles || null,
             openRoom: { room_chat_id: place.peerWork.roomChatId, work: { ...place.peerWork } } }) });
-    // One circle open at a time; the first one opens on the first visit.
-    const ui = { open: '', opened: false, editing: '', drafts: {}, creating: false, status: {}, busy: false, models: null, modelsFailed: false };
+    // One circle open at a time; the first one opens on the first visit. A circle's words that run past three lines
+    // (`long`) and those the owner opened with More (`unfolded`) are kept by its id, so every repaint draws them so.
+    const ui = { open: '', opened: false, editing: '', drafts: {}, creating: false, status: {}, busy: false, models: null, modelsFailed: false,
+        long: new Set(), unfolded: new Set() };
     let view = null, readError = '', generation = 0, behind = false;
     let disposeChoosers = () => {}, modelsAsked = false, destroyed = false;
     // The connectors' status (the account's own name for a whole-account place), read once per declared route: each
@@ -303,6 +313,19 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
             + (ui.creating ? newCircleCardHtml(ui) : '') + directory;
     }
 
+    // An open circle's words are measured in their own box whenever it is laid out at a new width or size: past three
+    // lines they fold on the shared edge (`data-fold-clipped`, ui.css) and More shows; within three, neither.
+    const wordsSizes = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => entries.forEach(({ target: words }) => {
+        if (!words.isConnected || !words.clientHeight) return;
+        const style = getComputedStyle(words), id = words.dataset.circleWords;
+        const long = words.scrollHeight > parseFloat(style.lineHeight) * parseFloat(style.getPropertyValue('--circle-words-lines')) + 1;
+        if (long) ui.long.add(id); else ui.long.delete(id);
+        words.toggleAttribute('data-fold-clipped', long && !ui.unfolded.has(id));
+        const more = words.parentElement.querySelector('[data-circles-act="more"]');
+        more.hidden = !long;
+        more.parentElement.hidden = !long && !more.nextElementSibling;  // the owner's short words have no foot at all
+    })) : null;
+
     // A repaint keeps the reader's place: the scroll, the focused control and a field's selection.
     function paint() {
         const scroll = body.scrollTop;
@@ -311,6 +334,8 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
         const selection = active?.selectionStart == null ? null : [active.selectionStart, active.selectionEnd, active.selectionDirection];
         disposeChoosers();
         body.innerHTML = html();
+        wordsSizes?.disconnect();
+        body.querySelectorAll('[data-circle-words]').forEach((words) => wordsSizes?.observe(words));
         disposeChoosers = bindModelChoosers(body);
         for (const fold of body.querySelectorAll('.circle-fold')) if (fold.hasAttribute('open')) paintedOpen.add(fold);
         body.scrollTop = scroll;
@@ -502,6 +527,13 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
         }
         if (act === 'add-place') { telegramSetup = null; addPlace(circle); return; }
         if (!circle) return;
+        if (act === 'more') {  // More: the words whole in place, read from where they start; Less: folded, More back in sight
+            const folding = ui.unfolded.delete(circle.id);
+            if (!folding) ui.unfolded.add(circle.id);
+            paint();
+            if (folding) body.querySelector(focusKeyOf(button))?.scrollIntoView?.({ block: 'nearest' });
+            return;
+        }
         if (act === 'edit') {
             ui.open = circle.id; ui.editing = circle.id; ui.status = {}; ui.modelsFailed = false; paint();
             void readSuggestions();
@@ -617,6 +649,7 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
         destroy() {
             generation += 1;
             destroyed = true;
+            wordsSizes?.disconnect();
             disposeChoosers();
             own.dispose();
             statusReads.clear();  // a late status answer finds no read of this page
