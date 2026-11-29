@@ -1,5 +1,5 @@
 /** The plain pages of Settings (docs/DESIGN.md "Settings"; the shell in settings.js draws each page's title and Back):
- * Permissions and checks, Your rules, Appearance, Notifications, Voice and calls, This computer with its Advanced and
+ * Permissions and checks, Your rules, Appearance, Notifications, Voice and calls, Host computer with its Advanced and
  * About. A page is cards of rows. A row is described in settings_rows.js and drawn and written by settings_controls.js,
  * so it saves itself and says what happened; a row whose control belongs to another module (the theme, the interface
  * size, the notifier, the host's two switches, the language) is drawn here on the same frame and keeps that module's
@@ -133,7 +133,10 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     const supervisor = row('permissions:supervisor');
     const second = row('permissions:second-check');
     supervisor.meta = settings ? facts.supervisor : '';
-    second.meta = settings ? `${facts.secondCheck}${facts.unmeasured ? ' · not measured yet: no replay of real checks exists' : ''}` : '';
+    // The state in one phrase; what makes an agent ready and what no replay measured wait behind its More, drawn
+    // wherever the second check can run and shown with each read's words in place (paintSecondCheckMore).
+    second.meta = settings ? facts.secondCheck : '';
+    second.more = facts.secondCheckMore;
     // An organization's Supervisor is said, never offered for change: its two rows lead nowhere.
     for (const each of [supervisor, second]) each.control = facts.fixed ? { kind: 'custom' } : structuredClone(rowById(each.id).control);
     // A stored cap the strip does not offer (a 4 migrated from the retired acceptance-pass setting, or written through
@@ -150,9 +153,21 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     return rows;
 }
 
+/** Second check's More (settings_controls.js draws it right after the door) says what a read says, in place: hidden
+ *  until a settings document says the second check can run here (under an organization's Supervisor it cannot, and a
+ *  failed read says neither), and worded by each read, so the page is not drawn again for it. */
+function paintSecondCheckMore(container, words) {
+    const more = rowNode(container, 'permissions:second-check')?.nextElementSibling;
+    if (!more?.classList.contains('settings-row-more')) return;
+    more.hidden = !words;
+    const copy = more.querySelector('.settings-row-copy');
+    if (words && copy.textContent !== words) copy.textContent = words;
+}
+
 const mountPermissions = rowsPage('permissions', {
     ids: () => rowsOf('permissions').map((row) => row.id),
     tune: tunePermissionRows,
+    bind: (container) => { paintSecondCheckMore(container, ''); },  // drawn hidden: the paint of a read shows it
     draw: (row) => {
         const rows = (...ids) => ids.map((id) => settingsRow(row(id))).join('');
         return lead('What Ouroboros may change, and who looks before and after.')
@@ -173,6 +188,7 @@ const mountPermissions = rowsPage('permissions', {
         // An organization's checker records a walk whenever a route of its own lacks a credential, its own answer included.
         container.querySelector('[data-safety-spares]').hidden = facts.fixed;
         container.querySelector('[data-safety-organization-rules]').hidden = !facts.organizationRules;
+        paintSecondCheckMore(container, settings ? facts.secondCheckMore : '');
     },
     shown: (container) => { void refreshSafetySkipCounter(container); },
 });
@@ -295,7 +311,7 @@ function mountVoice(container, { ctx }) {
     } };
 }
 
-/* ---- This computer ------------------------------------------------------------------------------------------------- */
+/* ---- Host computer ------------------------------------------------------------------------------------------------- */
 
 const HOST_KEY = 'OUROBOROS_SERVER_HOST';
 const PASSWORD_KEY = 'OUROBOROS_NETWORK_PASSWORD';
@@ -424,7 +440,7 @@ const mountComputer = rowsPage('computer', {
     },
 });
 
-/* This computer › Advanced: what an installation rarely changes. */
+/* Host computer › Advanced: what an installation rarely changes. */
 
 // What the core serves at its own address right now (`served_ui` on /api/state),
 // beside the saved choice that applies at the next restart; a refused choice
@@ -465,7 +481,7 @@ const mountAdvanced = rowsPage('computer/advanced', {
     shown: (container, again) => { apiClient.state().then((state) => { servedUi = state?.served_ui || null; again(); }, () => {}); },
 });
 
-/* This computer › About: the version and what Ouroboros is; Reset all data in its fold. */
+/* Host computer › About: the version and what Ouroboros is; Reset all data in its fold. */
 function mountAbout(container) {
     const custom = () => '<button type="button" class="btn btn-danger btn-sm" data-reset-all>Reset all data…</button>';
     container.innerHTML = `<section class="ui-card settings-card"><div class="about-body">
@@ -580,7 +596,7 @@ registerSettingsPage('rules', { title: 'Your rules', mount: mountRulesPage });
 registerSettingsPage('appearance', { title: 'Appearance', mount: mountAppearance });
 registerSettingsPage('notifications', { title: 'Notifications', mount: mountNotifications });
 registerSettingsPage('voice', { title: 'Voice and calls', mount: mountVoice });
-registerSettingsPage('computer', { title: 'This computer', mount: mountComputer });
+registerSettingsPage('computer', { title: 'Host computer', mount: mountComputer });
 registerSettingsPage('computer/advanced', { title: 'Advanced', mount: mountAdvanced });
 registerSettingsPage('computer/about', { title: 'About', mount: mountAbout });
 
@@ -615,14 +631,14 @@ export async function resetAllData({ onAccepted } = {}) {
             await openConfirmDialog({
                 title: 'Reset requested',
                 body: 'Ouroboros is restarting. Nothing is cleared until its work has stopped; '
-                    + 'the result will appear in Settings → This computer → About.',
+                    + 'the result will appear in Settings → Host computer → About.',
                 alert: true,
             });
             return true;
         } else {
             await openConfirmDialog({
                 title: res.ok ? 'Reset could not be confirmed' : 'Reset did not start',
-                body: data.error || 'Check the result in Settings → This computer → About before trying again.',
+                body: data.error || 'Check the result in Settings → Host computer → About before trying again.',
                 alert: true,
             });
         }

@@ -1,4 +1,4 @@
-// The main-interface choice in Settings (This computer › Advanced): one row, applied at the next restart, beside
+// The main-interface choice in Settings (Host computer › Advanced): one row, applied at the next restart, beside
 // what the core actually serves right now.
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -6,7 +6,7 @@ import test from 'node:test';
 import { ROWS, rowById } from '../modules/settings_rows.js';
 import { servedUiStatus } from '../modules/settings_ui.js';
 
-test('the choice is one row of This computer › Advanced, a plain field that travels only when edited', () => {
+test('the choice is one row of Host computer › Advanced, a plain field that travels only when edited', () => {
     const row = rowById('OUROBOROS_UI_DIR');
     assert.deepEqual([row.page, row.fold, row.control.kind, row.writer], ['computer/advanced', false, 'text', 'generic']);
     assert.equal(ROWS.filter((each) => each.keys.includes('OUROBOROS_UI_DIR')).length, 1);

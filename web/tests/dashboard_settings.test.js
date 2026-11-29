@@ -207,7 +207,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(fold.querySelector('summary').textContent, 'More: conversations at once');
     assert.deepEqual(ids(fold), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
     const autonomy = rowNode(card, 'OUROBOROS_CONSCIOUSNESS_AUTONOMY');
-    assert.deepEqual(autonomy.querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Advises', 'Acts', 'Evolves'],
+    assert.deepEqual(autonomy.querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Advises', 'Acts', 'Changes itself'],
         'what a row says of itself never overwrites a choice of its strip');
     assert.equal(autonomy.querySelector('.active').textContent, 'Acts');
     assert.equal(autonomy.querySelector('[data-row-caption]').textContent, AUTONOMY_LEVELS[1].note, 'the chosen level in its own sentence');
