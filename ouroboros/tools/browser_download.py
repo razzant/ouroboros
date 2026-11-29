@@ -498,7 +498,12 @@ def attachment_name(response):
 
 
 async def capture_response(ctx, generation, response, name, deadline):
-    """Retain the body of an attachment the engine committed: goto's response, never a second request."""
+    """Retain the body of an attachment the engine committed: goto's response, never a second request.
+
+    None when that body cannot be shown to be the bytes sent: WebKit answers a shown text document as its
+    decoded text written again as UTF-8, so a legacy charset, a byte order mark or an invalid byte changes it.
+    Only the identity length the server stated, in a charset that round trip keeps, is the file.
+    """
     revoked = threading.Event()
 
     def is_current():
@@ -508,12 +513,16 @@ async def capture_response(ctx, generation, response, name, deadline):
         status, content_type, length = NavigationDownload._metadata(response)
         if not 200 <= status < 300 or status == 206:
             raise DownloadError(f"HTTP {status} did not provide a complete successful document.")
+        if length is None or _utf8_decoder(content_type) is None:
+            return None
         try:
             body = await _within(deadline, response.body)
         except asyncio.TimeoutError:
             raise
         except Exception as exc:
             raise DownloadError("The browser did not provide the complete response body.") from exc
+        if len(body) != length:
+            return None
         candidate = Candidate(None, tuple(reversed(redirect_targets(response.request))), status, content_type,
                               length, response.request)
         saved = await _within(deadline, asyncio.to_thread, retain, ctx, body, candidate, name, deadline, is_current)

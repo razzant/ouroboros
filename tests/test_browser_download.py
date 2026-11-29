@@ -24,6 +24,7 @@ from ouroboros.tools.registry import ToolContext, ToolRegistry
 PDF_LABEL = 'Independent PDF reader control'
 TEXT = b'Independent text attachment control.\n'
 RECOVERED = b'New text after a closed connection.\n'
+LEGACY = 'Привет, мир.\n'.encode('cp1251')
 LARGE_BYTES = 26 * 1024 * 1024 + 1
 BLOCK = b'Z' * (64 * 1024)
 
@@ -389,6 +390,7 @@ def local_documents():
                 '/inline': (200, pdf, 'application/pdf', '', len(pdf)),
                 '/text': (200, TEXT, 'text/plain; charset=utf-8', 'file.txt', len(TEXT)),
                 '/capitalized': (200, TEXT, 'text/plain; charset=utf-8', 'file.txt', len(TEXT)),
+                '/legacy-charset': (200, LEGACY, 'text/plain; charset=windows-1251', 'legacy.txt', len(LEGACY)),
                 '/flaky': (200, TEXT, 'text/plain', 'recovered.txt', len(TEXT)),
                 '/retry-file': (200, RECOVERED, 'text/plain', 'new.txt', len(RECOVERED)),
                 '/retry-file?author=O%27Reilly': (200, RECOVERED, 'text/plain', 'new.txt', len(RECOVERED)),
@@ -411,7 +413,7 @@ def local_documents():
             self.send_header('Content-Type', mime)
             self.send_header('Content-Length', str(size))
             if filename:
-                kind = 'Attachment' if self.path == '/capitalized' else 'attachment'
+                kind = 'Attachment' if self.path in ('/capitalized', '/legacy-charset') else 'attachment'
                 self.send_header('Content-Disposition', f'{kind}; filename="{filename}"')
             elif self.path == '/inline':
                 self.send_header('Content-Disposition', 'inline')
@@ -584,25 +586,12 @@ def test_reader_denial_precedes_publication_and_keeps_existing_copy(tmp_path, mo
     assert published.read_bytes() == TEXT and published.stat().st_ino == before.st_ino
 
 
-@pytest.mark.parametrize('disposition,status,block,outcome', [
-    pytest.param('attachment; filename="notes.txt"', 200, '', 'download', id='attachment'),
-    pytest.param("ATTACHMENT; filename*=UTF-8''notes.txt", 200, '', 'download', id='any-case-rfc2231-name'),
-    pytest.param('Attachment; filename="notes.txt"', 200, 'BROWSER_LOCAL_READONLY_BLOCKED: synthetic decision',
-                 'blocked', id='blocked'),
-    pytest.param('attachment; filename="notes.txt"', 404, '', 'download_failed', id='http-404'),
-    pytest.param('inline; filename="notes.txt"', 200, '', 'page', id='inline'),
-    pytest.param(None, 200, '', 'page', id='no-disposition'),
-])
-def test_committed_attachment_retains_the_gotos_own_response(tmp_path, monkeypatch, disposition, status, block,
-                                                             outcome):
-    """Linux WebKit shows a displayable attachment instead of downloading it, so goto succeeds."""
+def _navigate_shown(tmp_path, monkeypatch, headers, status=200, block='', wait_for=''):
+    """Drive _navigate with a goto that succeeds: the engine showed the response instead of downloading it."""
     from tests._browser_fakes import close_generations, run_on
     from ouroboros.tools.tool_context import BrowserState
 
     url, calls, decided = 'https://documents.example/notes', [], []
-    headers = {'content-type': 'text/plain; charset=utf-8', 'content-length': str(len(TEXT))}
-    if disposition:
-        headers['content-disposition'] = disposition
 
     async def body():
         calls.append('body')
@@ -618,6 +607,10 @@ def test_committed_attachment_retains_the_gotos_own_response(tmp_path, monkeypat
     async def page_output(*_):
         return 'PAGE_OUTPUT'
 
+    async def waited(*_):
+        calls.append('wait')
+        return True, ''
+
     def first_url_block(targets, *_):
         decided.append(list(targets))
         return block
@@ -628,26 +621,74 @@ def test_committed_attachment_retains_the_gotos_own_response(tmp_path, monkeypat
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / 'data', task_id='a4018005', browser_state=generation)
     monkeypatch.setattr(browser, '_first_url_block', first_url_block)
     monkeypatch.setattr(browser, '_page_output', page_output)
+    monkeypatch.setattr(browser, '_wait_for_page_state', waited)
     try:
         kind, payload = run_on(generation, browser._navigate(
-            ctx, page, generation, url, 'screenshot', '', 30000, '', 'visible', False))
+            ctx, page, generation, url, 'screenshot', wait_for, 30000, '', 'visible', False))
     finally:
         close_generations(generation)
     root = tmp_path / 'data' / 'task_results' / 'artifacts' / ctx.task_id
-    assert kind == outcome and decided == [[url]]
+    return SimpleNamespace(url=url, kind=kind, payload=payload, calls=calls, decided=decided, root=root)
+
+
+ATTACHED = 'attachment; filename="notes.txt"'
+SHOWN_HEADERS = {'content-type': 'text/plain; charset=utf-8', 'content-length': str(len(TEXT))}
+
+
+@pytest.mark.parametrize('changes,status,block,outcome,reads', [
+    pytest.param({'content-disposition': ATTACHED}, 200, '', 'download', True, id='attachment'),
+    pytest.param({'content-disposition': "ATTACHMENT; filename*=UTF-8''notes.txt"}, 200, '', 'download', True,
+                 id='any-case-rfc2231-name'),
+    pytest.param({'content-disposition': 'Attachment; filename="notes.txt"'}, 200,
+                 'BROWSER_LOCAL_READONLY_BLOCKED: synthetic decision', 'blocked', False, id='blocked'),
+    pytest.param({'content-disposition': ATTACHED}, 404, '', 'download_failed', False, id='http-404'),
+    pytest.param({'content-disposition': 'inline; filename="notes.txt"'}, 200, '', 'page', False, id='inline'),
+    pytest.param({}, 200, '', 'page', False, id='no-disposition'),
+    # WebKit answers a shown text as its decoded text written again as UTF-8: unless the body is the
+    # identity length stated, in a charset that round trip keeps, it is not shown to be the bytes sent.
+    pytest.param({'content-disposition': ATTACHED, 'content-length': str(len(TEXT) - 1)}, 200, '', 'page', True,
+                 id='body-longer-than-length'),
+    pytest.param({'content-disposition': ATTACHED, 'content-length': str(len(TEXT) + 1)}, 200, '', 'page', True,
+                 id='body-shorter-than-length'),
+    pytest.param({'content-disposition': ATTACHED, 'content-length': None}, 200, '', 'page', False, id='no-length'),
+    pytest.param({'content-disposition': ATTACHED, 'content-encoding': 'gzip'}, 200, '', 'page', False,
+                 id='content-encoding'),
+    pytest.param({'content-disposition': ATTACHED, 'content-type': 'text/plain; charset=windows-1251'}, 200, '',
+                 'page', False, id='legacy-charset'),
+])
+def test_committed_attachment_retains_the_gotos_own_response(tmp_path, monkeypatch, changes, status, block,
+                                                             outcome, reads):
+    """Linux WebKit shows a displayable attachment instead of downloading it, so goto succeeds."""
+    headers = dict(SHOWN_HEADERS)
+    for name, value in changes.items():
+        if value is None:
+            headers.pop(name)
+        else:
+            headers[name] = value
+    shown = _navigate_shown(tmp_path, monkeypatch, headers, status, block)
+    url, payload = shown.url, shown.payload
+    # One navigation, at most one read of its response body, and one decision: never a second request.
+    assert shown.kind == outcome and shown.decided == [[url]]
+    assert shown.calls == [('goto', url)] + (['body'] if reads else [])
     if outcome != 'download':
-        assert calls == [('goto', url)] and not own_sources(root)
+        assert not own_sources(shown.root)
         assert payload == {'blocked': block, 'page': 'PAGE_OUTPUT'}.get(outcome, payload)
         assert outcome != 'download_failed' or 'HTTP 404' in payload
         return
     text, ref = payload
-    # One navigation and one read of its response body: no second request for the file.
-    assert calls == [('goto', url), 'body']
-    path, = own_sources(root)
+    path, = own_sources(shown.root)
     assert path.read_bytes() == TEXT and path.suffix == '.txt'
     assert (ref['sha256'], ref['size']) == (hashlib.sha256(TEXT).hexdigest(), len(TEXT))
     assert 'text/plain' in text and ref['sha256'] in text and f'Absolute path: {path}' in text
     assert ref['read'] == {'tool': 'read_file', 'arguments': {'root': 'artifact_store', 'path': str(path)}}
+
+
+def test_a_shown_attachment_left_as_the_page_is_decided_again_after_a_wait(tmp_path, monkeypatch):
+    headers = {**SHOWN_HEADERS, 'content-disposition': ATTACHED, 'content-type': 'text/plain; charset=koi8-r'}
+    shown = _navigate_shown(tmp_path, monkeypatch, headers, wait_for='text=notes')
+    # The first decision covers the attachment; the wait can move the page on, so its result is decided too.
+    assert (shown.kind, shown.payload) == ('page', 'PAGE_OUTPUT') and not own_sources(shown.root)
+    assert shown.calls == [('goto', shown.url), 'wait'] and shown.decided == [[shown.url], [shown.url]]
 
 
 @pytest.mark.browser
@@ -739,6 +780,19 @@ def test_direct_download_retention_and_readers(tmp_path, monkeypatch, local_docu
         # shows this text, as Linux WebKit shows every displayable attachment: goto succeeds with the file.
         # WebKit then reports no later download from that tab until another document loads.
         assert text == check_download('/capitalized', ['/capitalized'], '.txt', TEXT, 'text/plain')
+        # WebKit answers a shown windows-1251 text as UTF-8, not the bytes sent: it stays the page there.
+        begin, sources = len(hits), own_sources(root)
+        legacy_page = navigate('/legacy-charset', output='screenshot')
+        assert legacy_page.status == 'ok' and hits[begin:] == ['/legacy-charset'], legacy_page.text
+        legacy = own_sources(root) - sources
+        if engine == 'webkit':
+            assert not legacy and 'Absolute path:' not in legacy_page.text
+            assert 'browser_download_source' not in (legacy_page.meta or {})
+        else:  # Chromium downloads it natively: the exact bytes, no UTF-8 reader offered.
+            path, = legacy
+            assert path.read_bytes() == LEGACY and str(path) in legacy_page.text
+            assert legacy_page.meta['browser_download_source']['sha256'] == hashlib.sha256(LEGACY).hexdigest()
+            assert 'read_file requires UTF-8' in legacy_page.text
         assert navigate('/with-frame').status == 'ok'
         assert iframe_started.wait(2)
         try:
@@ -786,7 +840,7 @@ def test_direct_download_retention_and_readers(tmp_path, monkeypatch, local_docu
         assert hits[begin:] == ['/html'] and ctx.browser_state is generation and original.url == base + '/html'
         large = check_download('/large', ['/large'], '.pdf', pdf + b'Z' * (LARGE_BYTES - len(pdf)), 'application/pdf')
         before = own_sources(root)
-        assert before == {direct, text, recovered, large}
+        assert before == {direct, text, recovered, large, *legacy}
         assert not own_sources(drive / 'task_results' / 'artifacts' / 'a4018000')
         assert readers[large] is None
 
