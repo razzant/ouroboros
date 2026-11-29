@@ -197,7 +197,7 @@ def same_route_refusal(accumulated_usage: dict) -> bool:
                 and displaced.get("llm_call_id") == acting["llm_call_id"])
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
-            or capability_refused(accumulated_usage))
+            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage))
 
 
 def capability_refused(accumulated_usage: dict) -> bool:
@@ -205,6 +205,13 @@ def capability_refused(accumulated_usage: dict) -> bool:
     fallback's (``_acting_route_failure``, left by a walk with no answer), is an engine capability refusal."""
     failure = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
     return str(failure.get("provider_code") or "") == "model_capability_refused"
+
+
+def unsent_policy_refusal(accumulated_usage: dict) -> bool:
+    """The acting route's own current failure (read as ``capability_refused`` reads it) is a typed policy refusal that
+    sent nothing (``credential_refusal.CredentialMissing``): a salvage send on that route is refused the same way."""
+    failure = accumulated_usage.get("_acting_route_failure") or accumulated_usage.get("_last_llm_failure") or {}
+    return failure.get("failure_code") == "provider_policy_refusal" and failure.get("provider_not_dispatched") is True
 
 
 def stamp_substitutions(accumulated_usage: dict, error: Any) -> None:

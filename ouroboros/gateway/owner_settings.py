@@ -10,7 +10,9 @@ the capability-evidence acknowledgement writes its own route-fingerprinted
 ledger and never touches settings.json, so it is NOT one of these and holds no
 settings lock. Incidental writers outside those endpoints (the launcher's confirmed
 decisions, the agent's ``set_tool_timeout``) pass ``fields_on_saved_document``: their
-named fields land and nothing else, so they author no runtime mode they did not name. Four
+named fields land and nothing else, so they author no runtime mode they did not name. An endpoint's
+transform reads the settings in force and lands what it changed or names; a value it merely carried lands only
+where its absence would move it (``owner_authorship``: a first document's task bounds outrank later env ones). Four
 invariants live in this module because each of them was previously
 re-implemented (or silently skipped) per call site:
 
@@ -58,6 +60,7 @@ from ouroboros.config import defaults_for_settings_document as _defaults_for_set
 from ouroboros.context_mode_compat import normalize_context_mode_compat
 from ouroboros.control_actor import PAUSE_AUTHORS
 from ouroboros.gateway._helpers import json_error, request_drive_root
+from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, saved_document
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
 )
@@ -580,13 +583,10 @@ def settings_read_view(*, strict: bool = False) -> tuple[dict, dict]:
 
 
 def settings_in_place_of(document: dict) -> dict:
-    """What the loader reads for ``document`` once the values this tree mirrored into the environment no longer
-    stand in for a key it leaves unset (``skill_environ``); an operator's own variable still does."""
-    from ouroboros import config
-    from ouroboros.settings_integrity import settings_read_environ, skill_environ
+    """What the loader reads for ``document`` with only the operator's own variables (``owner_authorship.in_force``)."""
+    from ouroboros.gateway.owner_authorship import in_force
 
-    with settings_read_environ(skill_environ()):
-        return config.settings_of_document(document)
+    return in_force(document)
 
 
 def persisted_settings(effective: dict, document: dict, body: dict, unset: Sequence[str], kept: Sequence[str]) -> dict:
@@ -665,7 +665,7 @@ def settings_document_digest() -> str:
 
 
 def _owner_read_settings_raw(document_out: Optional[Dict[str, Any]] = None, *, strict: bool = False,
-                             behind_writer: bool = False) -> Dict[str, Any]:
+                             behind_writer: bool = False, raw_out: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Read settings for owner endpoints without applying runtime-mode ratchets.
 
     "Raw" is about the RATCHETS, never about the migrations: the document is normalized
@@ -704,6 +704,8 @@ def _owner_read_settings_raw(document_out: Optional[Dict[str, Any]] = None, *, s
                 raw, settings_path=_config.SETTINGS_PATH, warn_ambiguous=True,
             )
             document = _config.normalize_settings_raw(raw)
+            if raw_out is not None:
+                raw_out.update(raw)
     except (SettingsIntegrityError, SettingsDocumentUnreadable):
         raise
     except Exception as exc:
@@ -742,48 +744,25 @@ class _SavedDocumentFields:
         self.changes, self.check = changes, check
 
     def __call__(self, document: Dict[str, Any]) -> Dict[str, Any]:
-        from ouroboros import config as _config
         from ouroboros.deployment_policy import DeploymentPolicyRefusal, choice_refusal
-        from ouroboros.settings_scales import OPTIONAL_BOUND_LEGACY
 
         refusal = str(self.check(document) or "") if self.check is not None else ""
         if refusal:
             raise SettingsPreconditionFailed(refusal)
         if managed := next(filter(None, (choice_refusal(key, value) for key, value in self.changes.items())), ""):
             raise DeploymentPolicyRefusal(managed)  # each field is an explicit choice, even one the document holds
-        if _settings_document_present():
-            return {**_as_saved(document), **self.changes}
-        effective = _config.load_settings_lock_held()
-        return {**{key: effective[key] for key in OPTIONAL_BOUND_LEGACY}, **self.changes}
-
-
-def _as_saved(document: Dict[str, Any]) -> Dict[str, Any]:
-    """``document`` as saved, read again under the same lock: a value the read only re-typed
-    (``config.coerce_settings_raw``) keeps its exact saved form (a saved ``false`` stays ``false`` where the key's
-    default is text). A value a migration changed or derived from saved keys stays."""
-    from ouroboros import config as _config
-
-    try:
-        saved = read_settings_json_verified(_config.SETTINGS_PATH)
-    except Exception:  # the writer's strict read just succeeded; without a second one the translation stands
-        log.debug("Saved settings spelling could not be re-read; keeping the read's translation", exc_info=True)
-        return document
-    if not isinstance(saved, dict):
-        return document
-    return {key: saved[key] if key in saved and _config.coerce_settings_raw({key: saved[key]})[key] == value else value
-            for key, value in document.items()}
+        return {**document, **self.changes}
 
 
 def fields_on_saved_document(changes: Dict[str, Any],
                              check: Optional[Callable[[Dict[str, Any]], str]] = None) -> _SavedDocumentFields:
     """The ``_owner_update_settings`` transform of an incidental writer: exactly ``changes`` land on
-    the document as it is on disk inside that lock. Nothing the merged read shows is authored beside
-    them (a default, an environment value, an unauthored proposal). Every other saved value keeps its exact
-    saved form where the read only re-typed it (``_as_saved``) and otherwise stays as the read translates it,
-    a pending next-boot runtime mode included, so the ratchets meet only unchanged values. A document this creates carries the optional bounds as they resolve now, because a
-    document's presence turns their absence into the legacy finite value
-    (``settings_scales.defaults_for_settings_document``). ``check`` (optional) judges that same document
-    first; a non-empty reason refuses with ``SettingsPreconditionFailed`` and writes nothing."""
+    the document as it is on disk inside that lock, each an explicit choice. Nothing the merged read shows is
+    authored beside them (a default, an environment value, an unauthored proposal); every other saved value keeps
+    its saved form (``owner_authorship.saved_document``), a pending next-boot runtime mode included, so the
+    ratchets meet only unchanged values, and a document this creates keeps the two task bounds in force.
+    ``check`` (optional) judges that same document first; a non-empty reason refuses with
+    ``SettingsPreconditionFailed`` and writes nothing."""
     return _SavedDocumentFields(changes, check)
 
 
@@ -875,10 +854,12 @@ def _owner_update_settings(
     ``SettingsLockUnavailable`` before anything is read, checked or written), the
     persistence prologue (`config.prepare_settings_for_persist`, which proves the
     context/safety ratchets against the value ON DISK) runs while that lock is held rather
-    than before it, and ``boundary`` flips the instant the bytes land. A model slot the document
-    never authored and the transform left as read is not written (``unedited_unauthored_slots``),
-    unless the caller names it in ``authored_keys`` (a wait card's explicit choice, default-equal
-    included) or hands over a ``whole_document`` it authored (Settings save, onboarding).
+    than before it, and ``boundary`` flips the instant the bytes land. A transform receives the
+    settings in force (document, environment, default) and its result lands by ``owner_authorship``:
+    what it changed and what ``authored_keys`` names as an explicit choice (a wait card's role, the
+    context pair), the document's own keys as saved, and a carried key only where leaving it out
+    would move the value in force. So one decision moves no other value; a ``whole_document`` the
+    caller authored (Settings save, onboarding) lands as handed over.
 
     The read is strict: only an absent document is new, and a present one that does not read as
     an object refuses every writer with ``SettingsDocumentUnreadable``, its bytes untouched. A
@@ -910,24 +891,31 @@ def _owner_update_settings(
             if refusal:
                 raise SettingsPreconditionFailed(refusal)
         document: Dict[str, Any] = {}
+        raw: Dict[str, Any] = {}
         read_snapshot = settings_snapshot()
-        current = _owner_read_settings_raw(document_out=document, strict=True)
+        _owner_read_settings_raw(document_out=document, raw_out=raw, strict=True)
         if settings_snapshot() != read_snapshot:
             read_snapshot = None  # the read may straddle another write: no connection revision is carried from it
         if expected_digest and settings_document_digest() != expected_digest:
             raise SettingsPreconditionFailed(STALE_SETTINGS_READ_REFUSAL)
         check_setting_tokens(document, if_unchanged)
-        shown = dict(current)
-        effective_before = _config.settings_of_document(document, present=_settings_document_present())
-        proposed = transform(dict(document) if isinstance(transform, _SavedDocumentFields) else current)
+        from ouroboros.settings_integrity import skill_environ
+
+        present, environ = _settings_document_present(), skill_environ()  # ONE environment for every judgement below
+        view = in_force(raw if present else None, present=present, environ=environ)  # what the owner sees in force
+        exact = isinstance(transform, _SavedDocumentFields)
+        proposed = transform(dict(document) if exact else dict(view))
         if proposed is None:
             return {}
+        saved = saved_document(raw, document)
         to_write = dict(proposed)
         if not whole_document:
-            from ouroboros.server_runtime import unedited_unauthored_slots
-
-            for key in unedited_unauthored_slots(document, to_write, shown) - set(authored_keys):
-                to_write.pop(key, None)
+            decided = {*authored_keys, *(transform.changes if exact else changed_keys(proposed, view))}
+            if not present and not decided and not unset and commit_if_current is None:
+                return {}  # it changes nothing in force: no document is created for it
+            to_write = landed_document({**view, **proposed} if exact else proposed, view=view, saved=saved,
+                                       decided=decided, environ=environ)
+            authored_keys = tuple(to_write)  # the prologue keeps what the rule landed (a pinned default included)
         from ouroboros.gateway.owner_effort import check_main_ultrafast, keep_chat_ultrafast
 
         # Main's Ultrafast binding judges the document as it would land (prepared, ``unset`` removed) before the
@@ -964,7 +952,7 @@ def _owner_update_settings(
             return {}  # a replay found this decision already saved
         record_connection_revisions(to_write, connection_plan["after"])  # still under the lock; never raises
         try:
-            changes = _committed_changes(document, shown, to_write, effective_before)
+            changes = _committed_changes(saved, to_write, view, in_force(to_write, environ=environ))
             if boundary is not None:
                 boundary.receipt = settings_receipt(changes)
             return changes
@@ -1014,32 +1002,27 @@ def _retire_unserved_prior_routes(written: Dict[str, Any]) -> None:
         log.warning("Settings saved; a compatible connection's prior route could not be retired", exc_info=True)
 
 
-def _committed_changes(document: dict, shown: dict, written: dict, effective_before: dict | None = None) -> dict:
+def _committed_changes(saved: dict, written: dict, before: dict, after: dict) -> dict:
     """Each key one commit changed, with the token it installed, taken under the file lock.
 
-    A key changed when its document entry did (judged over the same defaults and types, so writing a
-    default out is no change) and the value in force moved. ``old`` is that value immediately before:
-    the environment, proposals and provider spelling the owner was shown. ``new`` is the written value
-    or, for a key the commit removed, what the loader reads in its place once the values this tree
-    mirrored into the environment no longer stand in (``skill_environ``)."""
+    A key changed when its document entry did (presence or value, judged over the same types) and the
+    value in force moved. ``old`` and ``new`` are the loader's in-place reads immediately before and
+    after the commit (``owner_authorship.in_force``) in the provider spelling the owner is shown:
+    environment, proposals and defaults included, so a choice that only equals its default still
+    reports the move it made."""
     from ouroboros import config
     from ouroboros.server_runtime import apply_runtime_provider_defaults
-    from ouroboros.settings_scales import normalize_effort_document
 
-    before = config.coerce_settings_raw(shown)
-    after = config.coerce_settings_raw({**_defaults_for_settings_document(True), **normalize_effort_document(written)})
-    in_force = config.coerce_settings_raw(apply_runtime_provider_defaults(dict(effective_before or shown))[0])
-    removed = {key for key in document if key not in written}
-    in_place = config.coerce_settings_raw(settings_in_place_of(written)) if removed else {}
+    held, put = config.coerce_settings_raw(dict(saved)), config.coerce_settings_raw(dict(written))
+    old, new = (config.coerce_settings_raw(apply_runtime_provider_defaults(dict(view))[0]) for view in (before, after))
     changes = {}
-    for key in sorted(set(before) | set(after)):
-        if before.get(key, _ABSENT) == after.get(key, _ABSENT) and key not in removed:
+    for key in sorted(set(held) | set(put)):
+        if held.get(key, _ABSENT) == put.get(key, _ABSENT):
             continue
-        sides = {"old": in_force.get(key, before.get(key, _ABSENT)),
-                 "new": (in_place if key in removed else after).get(key, _ABSENT)}
+        sides = {"old": old.get(key, _ABSENT), "new": new.get(key, _ABSENT)}
         if sides["old"] != sides["new"]:
             changes[key] = {**{side: value for side, value in sides.items() if value is not _ABSENT},
-                            **({"old_absent": True} if key not in document else {})}
+                            **({"old_absent": True} if key not in saved else {})}
     for key, token in setting_tokens(written, tuple(changes)).items():
         changes[key]["token"] = token
     return changes
