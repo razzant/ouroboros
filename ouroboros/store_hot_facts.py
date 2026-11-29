@@ -37,6 +37,7 @@ LIST_VERSION = 9
 ORIGIN_VERSION = 10
 CHAT_VERSION = 11
 WORKSPACE_VERSION = 13
+CUSTODY_START_VERSION = 14
 VERSIONS = (VERSION, LIST_VERSION, ORIGIN_VERSION, CHAT_VERSION, WORKSPACE_VERSION)
 JOB = "hot_facts"
 TASK_COLUMNS = {
@@ -69,6 +70,61 @@ _WORKSPACE_SQL = ("CASE WHEN json_valid({body}) THEN COALESCE(json_extract({body
                   "NULLIF(json_extract({body}, '$.execution_root'), ''), NULLIF(json_extract({body}, '$.request_event.execution_root'), ''), "
                   "json_extract({body}, '$.request_event.request.execution.workspaceRoot')) END")
 CUSTODY_WORKSPACE = _WORKSPACE_SQL.format(body="facts")
+# A rollback's old writer still updates the index: derive from the enduring STARTED fact, not a new
+# writer column. Zero orders missing/corrupt observations separately; only explicit non-use is NULL.
+CUSTODY_START_ORDER = (
+    "(CASE WHEN json_valid(facts) THEN CASE"
+    " WHEN json_extract(facts,'$.request_event.registration_workspace')='' THEN NULL"
+    " WHEN json_type(facts,'$._invocation_started_ordinal')='integer'"
+    " AND json_extract(facts,'$._invocation_started_ordinal')>0"
+    " THEN json_extract(facts,'$._invocation_started_ordinal') ELSE 0 END ELSE 0 END)"
+)
+CUSTODY_START_INDEX = (f"CREATE INDEX IF NOT EXISTS custody_started_order ON custody_runs({CUSTODY_START_ORDER},run_id)"
+                       f" WHERE {CUSTODY_START_ORDER} IS NOT NULL")
+# A start without that order can share only a registration of its own engine route, in its store or with one of them
+# unknown (``execution_domain.registration_engine``). Its facts give them exactly where they settle them: the route
+# 'o' (owned) or 's:' and its name, '' (unsettled: read for every registration); the store, '' when unknown or unsettled.
+CUSTODY_START_ROUTE = (
+    "(CASE WHEN json_valid(facts) THEN CASE WHEN json_type(facts,'$.kind') IS NOT NULL THEN ''"
+    " WHEN json_type(facts,'$.engine_ref') IS NOT 'object' THEN 'o'"
+    " WHEN json_extract(facts,'$.engine_ref.kind')='peer' THEN 's:peer'"
+    " WHEN json_extract(facts,'$.engine_ref.kind') IS NOT 'work' THEN 'o'"
+    " WHEN COALESCE(json_type(facts,'$.engine_ref.descriptor'),'null')='null' THEN 's:'"
+    " WHEN json_type(facts,'$.engine_ref.descriptor')='text' THEN 's:'||json_extract(facts,'$.engine_ref.descriptor')"
+    " ELSE '' END ELSE '' END)"
+)
+CUSTODY_START_STORE = (
+    "(CASE WHEN json_valid(facts) THEN CASE WHEN json_type(facts,'$.store_identity_unproven')='true' THEN ''"
+    " WHEN json_type(facts,'$.daemon_store_id')='text' AND json_extract(facts,'$.daemon_store_id')<>''"
+    " THEN json_extract(facts,'$.daemon_store_id')"
+    " WHEN COALESCE(json_type(facts,'$.daemon_store_id'),'null') NOT IN ('null','text') THEN ''"
+    " WHEN json_type(facts,'$.kind') IS NULL AND json_extract(facts,'$.engine_ref.kind')='work'"
+    " AND json_type(facts,'$.engine_ref.store')='text' THEN json_extract(facts,'$.engine_ref.store')"
+    " ELSE '' END ELSE '' END)"
+)
+# A route we cannot settle belongs in one conservative bucket, whatever the raw store says. The project
+# key is a quoted id (like the window-member prefix) plus newline and run id: it lets two index ranges
+# jump over the candidate's whole own project before LIMIT. Keep inconsistent/absent project facts outside.
+CUSTODY_UNORDERED_STORE = f"(CASE WHEN {CUSTODY_START_ROUTE}='' THEN '' ELSE {CUSTODY_START_STORE} END)"
+CUSTODY_UNORDERED_KEY = ("(json_quote(CASE WHEN json_valid(facts) THEN CASE WHEN "
+                         "json_type(facts,'$.project_id')='text' AND json_extract(facts,'$.project_id')=project_id "
+                         "THEN project_id ELSE '' END ELSE '' END)||char(10)||COALESCE(run_id,''))")
+CUSTODY_UNORDERED_INDEX = (f"CREATE INDEX IF NOT EXISTS custody_started_unordered ON custody_runs("
+                           f"{CUSTODY_START_ROUTE},{CUSTODY_UNORDERED_STORE},{CUSTODY_UNORDERED_KEY})"
+                           f" WHERE {CUSTODY_START_ORDER}=0")
+# A legacy writer can change or add a possible user behind a saved cursor. Only changes to unordered
+# sources affect this token; a rebuilt store gets a different token on its first such insert.
+CUSTODY_UNORDERED_REVISION = "custody_unordered_revision"
+_old_unordered, _new_unordered = (CUSTODY_START_ORDER.replace("facts", f"{row}.facts") + "=0" for row in ("OLD", "NEW"))
+CUSTODY_UNORDERED_TRIGGERS = tuple(
+    f"CREATE TRIGGER IF NOT EXISTS custody_unordered_{name} AFTER {event} ON custody_runs WHEN {condition} "
+    f"BEGIN INSERT INTO meta(key,value) VALUES ('{CUSTODY_UNORDERED_REVISION}', json_quote(hex(randomblob(16)))) "
+    "ON CONFLICT(key) DO UPDATE SET value=excluded.value; END"
+    for name, event, condition in (
+        ("insert", "INSERT", _new_unordered), ("delete", "DELETE", _old_unordered),
+        ("update", "UPDATE OF facts,project_id,run_id",
+         f"({' OR '.join((_old_unordered, _new_unordered))}) AND (OLD.facts IS NOT NEW.facts "
+         "OR OLD.project_id IS NOT NEW.project_id OR OLD.run_id IS NOT NEW.run_id)")))
 INDEXES = (
     f"CREATE INDEX IF NOT EXISTS tasks_underived_hot ON tasks(task_id) WHERE {TASK_UNDERIVED}",
     "CREATE INDEX IF NOT EXISTS tasks_list_stable ON tasks(list_stable, status, ts, task_id)",
@@ -107,12 +163,23 @@ SCHEMA = ";\n".join([
     *(f"ALTER TABLE {table} ADD COLUMN {name} {kind}" for table, columns in
       (("tasks", TASK_COLUMNS), ("custody_runs", CUSTODY_COLUMNS)) for name, kind in columns.items()),
     "ALTER TABLE obligations ADD COLUMN request_root_task_id TEXT",
-    *INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST, INVALIDATE_WORKSPACE,
+    *INDEXES, INVALIDATE_CUSTODY, INVALIDATE_REQUEST, INVALIDATE_WORKSPACE, CUSTODY_START_INDEX,
+    CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS,
 ]) + ";\n"
 
 
-def upgrade(txn) -> None:
-    """Schema-only addition inside the existing schema-version publication gate."""
+def upgrade(txn, held: int, target: int) -> None:
+    """Apply hot-fact schema steps inside the store's version publication transaction."""
+    if any(held < version <= target for version in VERSIONS):
+        _upgrade_projections(txn)
+    if held < CUSTODY_START_VERSION <= target:
+        txn.conn.execute(CUSTODY_START_INDEX)  # the existing STARTED fact needs no backfill
+        for sql in (CUSTODY_UNORDERED_INDEX, *CUSTODY_UNORDERED_TRIGGERS):
+            txn.conn.execute(sql)
+
+
+def _upgrade_projections(txn) -> None:
+    """Prepare typed projections and record whether their historical derivation is owed."""
     for table, columns in (("tasks", TASK_COLUMNS), ("custody_runs", CUSTODY_COLUMNS)):
         present = {row["name"] for row in txn.conn.execute(f"PRAGMA table_info({table})")}
         for name, kind in columns.items():

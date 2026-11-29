@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ouroboros.context_mode_compat import normalize_context_mode, owner_declared_low
-from ouroboros.settings_scales import EFFORT_RANGE_KEYS, effort_range, normalize_subagents_mode
+from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS, effort_range, normalize_subagents_mode
 
 COGNITION_KEYS = ("OUROBOROS_CONTEXT_MODE", *EFFORT_RANGE_KEYS, "OUROBOROS_SUBAGENTS_MODE")
 # The Main chat's own model (a route label, blank: follows Main) and tier (blank: Default) for new work there.
@@ -365,10 +365,15 @@ def ensure_project_cognition(drive_root: Any, *, baseline: Mapping[str, Any] | N
             registry._save(drive_root, data)
 
 
-def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path) -> None:
-    """Settings-write prologue; the caller already owns the settings file lock."""
+def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path, *,
+                               saved: Mapping[str, Any] | None = None) -> None:
+    """Settings-write prologue; the caller already owns the settings file lock. A write leaving each document key
+    Main's cognition reads as ``saved`` holds it cannot move it, whatever the environment supplies: no registry read."""
     from ouroboros import config
 
+    if saved is not None and all(saved.get(key) == settings.get(key) for key in (
+            *COGNITION_KEYS, "OUROBOROS_CONTEXT_MODE_AUTO_LOW", EFFORT_FORMAT_KEY)):
+        return
     current = main_cognition(config.load_settings_lock_held())
     if current != cognition_from_settings(settings):
         # The file's parent is its actual data root, including isolated readers

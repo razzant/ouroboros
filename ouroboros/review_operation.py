@@ -778,7 +778,11 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
     manifest, prompt, _refs = read_call_payload(
         root, task_id=task_id or "review", call_id=f"{operation}_prompt")
     request = ReviewRequest(**prompt["request"])
-    slot = ReviewSlot(**{**prompt["slot"], "route": ReviewRouteKind(prompt["slot"]["route"])})
+    recorded = dict(prompt["slot"])
+    # A development build with remote engines (#3404, reverted) wrote ``engine`` on every seat: "" is this machine.
+    if recorded.pop("engine", ""):
+        raise ValueError("recorded review seat ran on a remote engine this version cannot reach")
+    slot = ReviewSlot(**{**recorded, "route": ReviewRouteKind(recorded["route"])})
     slot = recorded_review_slot(request, slot, operation, manifest.get("review_operation_binding"))
     expected = review_operation_binding(request, slot, operation)
     if (manifest.get("review_operation_binding") != expected

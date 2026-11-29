@@ -159,6 +159,8 @@ def test_pending_commit_reference_collects_read_only_after_the_index_changed(aut
     payload = _payload(text)
     record_id = ref.get("review_record_id") or ref.get("record_id")
     assert payload["review_reference"]["review_record_id"] == record_id and payload["cost"]["usd"] == 0
+    allowance = payload["code_review_allowance"]  # RQ2 A3: the free readback carries the work's allowance too
+    assert (allowance["scope"], allowance["paid"], allowance["checkout_paid"]) == ("work", 1, 1), allowance
     assert all(payload["review_reference"][key] == value for key, value in ref.items() if key not in {"record_id", "shown_outcomes"})
     assert (_git(a.repo, "write-tree"), _commit_count(a)) == (changed_tree, 1), "files, index and HEAD untouched"
     assert set(a.reviewer.rounds) <= {"m1", "m2"} and len(a.reviewer.rounds) == len(set(a.reviewer.rounds))

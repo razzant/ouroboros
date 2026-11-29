@@ -94,9 +94,10 @@ def retained_child_root(canonical: pathlib.Path, child: pathlib.Path, task_id: s
 
 
 def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool = False,
-                        on_error: Any = None) -> list[pathlib.Path]:
+                        on_error: Any = None, gaps: Any = None) -> list[pathlib.Path]:
     """Read-only source candidates for the task's own retained execution bytes. With ``strict=True``, unreadable
-    placements or retry lookups raise (or report via ``on_error(path, exc)`` and stop before staler fallbacks)."""
+    placements or retry lookups raise (or report via ``on_error(path, exc)`` and stop before staler fallbacks);
+    otherwise a ``gaps`` list receives each unreadable path while the same candidates are returned."""
     from ouroboros.confined_files import physical_path, root_spellings
     from ouroboros.task_custody import child_drive_candidates
     from ouroboros.task_store import read_document
@@ -109,6 +110,8 @@ def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool =
             return True
         if strict:
             raise exc
+        if gaps is not None:
+            gaps.append(str(path))
         return False
 
     try:
@@ -120,7 +123,7 @@ def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool =
     for path in (root / "state" / "headless_tasks" / task_id / "data", root / "task_drives" / task_id):
         seen.add(path)
         try:
-            if retained_child_root(canonical, path, task_id, strict=strict):
+            if retained_child_root(canonical, path, task_id, strict=strict or gaps is not None):
                 found.append(path)
         except Exception as exc:
             if _fail(path, exc):
@@ -136,7 +139,7 @@ def retained_task_roots(canonical: pathlib.Path, task_id: str, *, strict: bool =
             continue
         seen.add(path)
         try:
-            if retained_child_root(canonical, path, task_id, strict=strict, _canonical_row=row):
+            if retained_child_root(canonical, path, task_id, strict=strict or gaps is not None, _canonical_row=row):
                 found.append(path)
         except Exception as exc:
             if _fail(path, exc):

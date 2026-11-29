@@ -70,7 +70,8 @@ class _RouteLLM:
                 raise error
             return {"content": "ok"}
 
-        request = ua.AttemptRequest(model=model, provider="openrouter", reservation_usd=1.0, drive_root=self.root,
+        request = ua.AttemptRequest(model=model, provider=getattr(self, "providers", {}).get(model, "openrouter"),
+                                    reservation_usd=1.0, drive_root=self.root,
                                     task_id="t-1a", root_task_id="t-1a", source="test.unknown_fallback_first")
         ua.execute_physical_attempt(request, send, extractor=lambda _resp: ({"prompt_tokens": 1, "completion_tokens": 1}, 0.01, True))
         return {"role": "assistant", "content": f"answer from {model}"}, {"prompt_tokens": 1, "completion_tokens": 1}
@@ -107,7 +108,7 @@ def _observe(monkeypatch, fact):
     return probes, sleeps
 
 
-def _run(tmp_path, llm, *, direct=False, notes=None, event_queue=None):
+def _run(tmp_path, llm, *, direct=False, notes=None, event_queue=None, task_type=""):
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry._ctx.is_direct_chat = direct
     notes = [] if notes is None else notes
@@ -115,7 +116,7 @@ def _run(tmp_path, llm, *, direct=False, notes=None, event_queue=None):
         text, usage, trace = run_llm_loop(
             messages=[{"role": "user", "content": "go"}], tools=registry, llm=llm, drive_logs=tmp_path,
             emit_progress=lambda text, *, incident=None, **_kw: notes.append(text), incoming_messages=__import__("queue").Queue(),
-            task_id="t-1a", drive_root=tmp_path, event_queue=event_queue)
+            task_id="t-1a", drive_root=tmp_path, event_queue=event_queue, task_type=task_type)
     return text, usage, trace, registry
 
 
@@ -548,7 +549,7 @@ def test_route_facts_reach_only_the_acting_routes_own_next_round(monkeypatch):
 
     tool_ctx = SimpleNamespace(_route_facts_pending="[ROUTE FACTS] facts")
     monkeypatch.setattr(loop_mod, "_dispatch_round_model", lambda *_a, **_kw: ({"content": "x"}, 0.0))
-    monkeypatch.setattr(loop_model_call, "_append_routing_receipts", lambda _ctx: False)
+    monkeypatch.setattr(loop_model_call.routing_wait, "append_routing_receipts", lambda _ctx: False)
     monkeypatch.setattr(loop_model_call, "_project_wake_input", lambda *_a, **_kw: False)
     monkeypatch.setattr(loop_mod, "_measure_round_main_fit", lambda *_a, **_kw: None)
 
@@ -692,3 +693,143 @@ def test_the_salvage_decision_belongs_to_the_acting_route(data_root, tmp_path, m
     assert [model for model, _messages in llm.sent] == [PRIMARY, "fb/one"] + ([] if primary_refused else [PRIMARY])
     if not primary_refused:
         assert "answer from " + PRIMARY in text
+
+
+# -- A send the host withheld (no key) speaks only for its own route ---------------------------
+
+
+class _KeylessRoutes(_RouteLLM):
+    """``keyless`` models refuse before any physical attempt, as the transport does for a route with no key."""
+
+    def __init__(self, root, keyless, **scripts):
+        super().__init__(root, **scripts)
+        self.keyless, self.refused = set(keyless), []
+
+    def chat(self, **kwargs):
+        from ouroboros.credential_refusal import CredentialMissing
+
+        if kwargs["model"] in self.keyless:
+            self.refused.append(kwargs["model"])
+            raise CredentialMissing(getattr(self, "providers", {}).get(kwargs["model"], "openrouter"), "", kwargs["model"])
+        return super().chat(**kwargs)
+
+
+def _api_errors(logs):
+    rows = [json.loads(line) for line in (logs / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    return [(row["model"], row["error_kind"]) for row in rows if row.get("type") == "llm_api_error"]
+
+
+NO_KEY = "This request could not get an API key for OpenRouter, so {} was not asked."
+
+
+def test_a_fallback_without_its_key_never_ends_the_turn_in_place_of_the_primary(data_root, tmp_path, monkeypatch):
+    """A never-chosen OpenRouter fallback on an install without its key (Carbon r1): its refusal is an unsent
+    alternative (``loop_transport.fallback_trial_evidence``), so the turn ends on the primary's received refusal and
+    names the alternative that was not sent, never "could not get an API key" as the turn's whole reason."""
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    llm = _KeylessRoutes(data_root, {"fb/one"}, **{PRIMARY: [lambda: _model_refusal("model_capability_refused")]})
+    text, usage, _trace, _registry = _run(tmp_path, llm, direct=True)
+    assert [model for model, _messages in llm.sent] == [PRIMARY] and llm.refused == ["fb/one"]
+    assert _api_errors(tmp_path) == [(PRIMARY, "bad_request"), ("fb/one", "provider_policy_refusal")]
+    assert usage["_last_llm_error_kind"] == "bad_request"
+    assert text.split("\n") == ["⚠️ A model request ended with a rejected request. Any files written so far are preserved.",
+                                f"Alternative fb/one was not sent: {NO_KEY.format('fb/one')} Check the connection in "
+                                "Settings › Accounts and keys, or choose another model."]
+
+
+@pytest.mark.parametrize("fallbacks", ["", "fb/one"], ids=["alone", "after_a_failed_fallback"])
+def test_a_primary_without_its_key_takes_no_second_send(data_root, tmp_path, monkeypatch, fallbacks):
+    """The primary had no key: the salvage summary was one more send on that same route, refused again (Carbon r1).
+    Its refusal is said once; alone it is the turn's reason, after a fallback that was asked the received refusal is."""
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallbacks)
+    llm = _KeylessRoutes(data_root, {PRIMARY}, **{"fb/one": [lambda: _model_refusal("invalid_request")]})
+    notes = []
+    text, usage, _trace, _registry = _run(tmp_path, llm, direct=True, notes=notes)
+    assert llm.refused == [PRIMARY] and [model for model, _messages in llm.sent] == (["fb/one"] if fallbacks else [])
+    assert _api_errors(tmp_path) == [(PRIMARY, "provider_policy_refusal")] + ([("fb/one", "bad_request")] if fallbacks else [])
+    assert any(NO_KEY.format(PRIMARY) in note for note in notes)  # the owner reads why the primary was not asked
+    if fallbacks:
+        assert text.startswith("⚠️ The model provider returned no usable response.") and "rejected as invalid" in text
+    else:
+        assert text.startswith("⚠️ " + NO_KEY.format(PRIMARY)) and usage["_last_llm_route_withheld"].startswith(NO_KEY.format(PRIMARY))
+
+
+# -- The primary's refusal stays the turn's reason past a fallback that was never asked (Carbon r3, C10) ---------------
+
+TERRA = "openai/gpt-6.1-terra"  # the shipped fallback proposed for an install without an OpenRouter key
+RESET = "2026-11-29T12:00:00Z"
+
+
+def _engine_refusal(code, **context):
+    """The Claudexor engine's terminal not-started receipt, raised by its transport before any generation."""
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+
+    return ClaudexorModelNotDispatched({"code": code, "message": "The engine refused before dispatch.", "retryable": False,
+                                        "context": {"generationStarted": False, **context}}, model_role="main")
+
+
+def _stopped_local_server():
+    """A stopped local server: the OpenAI SDK's connection error over the socket's refused connect."""
+    return httpx.ConnectError("[Errno 61] Connection refused")
+
+
+PRIMARY_REFUSALS = {
+    "engine_capability_refused": ("claudexor", lambda: _engine_refusal("model_capability_refused")),
+    "stopped_local_server": ("local", _stopped_local_server),
+}
+
+
+def _turn(data_root, tmp_path, monkeypatch, refusal, fallbacks, *, wait_task=None, task_type=""):
+    """One turn whose primary keeps refusing (``refusal``: its provider and failure), on ``fallbacks``."""
+    from ouroboros import loop_llm_call, model_wait, owner_pause
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallbacks)
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_kw: True)  # its repeats, at once
+    provider, step = refusal
+    llm = _KeylessRoutes(data_root, {TERRA}, **{PRIMARY: [step] * 40})
+    llm.providers = {PRIMARY: provider}
+    notes = []
+    if wait_task is None:
+        return (*_run(tmp_path, llm, direct=True, notes=notes, task_type=task_type), llm, notes)
+    monkeypatch.setattr(owner_pause, "wait_member_fence", lambda _ctx: {})  # no Pause, Stop or deadline holds it
+    monkeypatch.setattr(owner_pause, "member_fence", lambda *_a, **_kw: {})
+    monkeypatch.setattr(model_wait.TaskModelWait, "control_reason", lambda _self, **_kw: None)
+    with model_wait.task_model_wait_scope(task=wait_task, drive_root=data_root, event_queue=None, worker_slot_held=False,
+                                          owner_control=lambda: None):
+        return (*_run(tmp_path, llm, direct=True, notes=notes, task_type=task_type), llm, notes)
+
+
+@pytest.mark.parametrize("refusal", list(PRIMARY_REFUSALS))
+def test_a_primary_refused_before_dispatch_stays_the_reason_past_a_keyless_fallback(data_root, tmp_path, monkeypatch,
+                                                                                    refusal):
+    """A primary refused before any request left (the engine's ``model_capability_refused`` receipt, a stopped local
+    server's refused connect), then the shipped OpenRouter fallback on an install without that key: the turn ends on
+    the primary's own refusal, as it would with no fallback at all, and the fallback is only an alternative not sent.
+    The turn named the missing OpenRouter key instead (Carbon r3)."""
+    alone = _turn(data_root, tmp_path / "alone", monkeypatch, PRIMARY_REFUSALS[refusal], "")
+    text, usage, _trace, _registry, llm, _notes = _turn(data_root, tmp_path / "walked", monkeypatch,
+                                                         PRIMARY_REFUSALS[refusal], TERRA)
+    assert llm.refused == [TERRA] and TERRA not in [model for model, _messages in llm.sent], (text, _notes)
+    assert text.split("\n")[0] == alone[0].split("\n")[0] and "API key for OpenRouter" not in text.split("\n")[0]
+    assert usage["_last_llm_error_kind"] == alone[1]["_last_llm_error_kind"] != "provider_policy_refusal"
+    assert [line for line in text.split("\n") if TERRA in line] in ([], [
+        f"Alternative {TERRA} was not sent: {NO_KEY.format(TERRA)} Check the connection in Settings › Accounts and keys, "
+        "or choose another model."])
+
+
+@pytest.mark.parametrize("turn", ["presence", "restricted_return"])
+def test_a_deferred_primary_refusal_stays_the_reason_past_a_keyless_fallback(data_root, tmp_path, monkeypatch, turn):
+    """A turn that may not wait for the owner (a Presence turn, a program's restricted return) defers the primary's
+    spent subscription window to the configured routes. The shipped fallback without its OpenRouter key was not asked:
+    the turn ends on the spent window and its reset, never on that key (Carbon r3: the key's words ended the turn, and
+    the window's kind and reset time were overwritten)."""
+    task = ({"id": "t-1a", "_attempt": 1, "_presence_turn": True} if turn == "presence" else
+            {"id": "t-1a", "_attempt": 1, "admission_author": {"late_report_ref": "report-1"}})
+    refusal = ("claudexor", lambda: _engine_refusal("subscription_window_exhausted", resetsAt=RESET))
+    text, usage, _trace, _registry, llm, _notes = _turn(data_root, tmp_path, monkeypatch, refusal, TERRA, wait_task=task,
+                                                        task_type="presence" if turn == "presence" else "")
+    assert llm.refused == [TERRA] and TERRA not in [model for model, _messages in llm.sent], (text, _notes)
+    assert (usage["_last_llm_error_kind"], usage.get("_last_llm_reset_at")) == ("subscription_window_exhausted", RESET)
+    first = text.split("\n")[0]
+    assert "API key for OpenRouter" not in first and RESET in text
+    assert f"tried without an answer: {TERRA}" not in text

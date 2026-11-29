@@ -8,8 +8,8 @@
 // still loading has no size yet, so its row stays awake until it loads or fails). A row that changes wakes at once and
 // is laid out like any other row; inside the reading owner's write (chat_reading_position.js `mutate`) the owner
 // settles it before it restores the passage (`flush`), so the place it restores is measured with the row's new size.
-// A new width, new fonts, another theme, layout or language wake every row (a row's size can depend on any of them:
-// the dark theme's recorded answer has a line the light one has not); they sleep again once the width has held.
+// A new width, new fonts, another theme, layout or language wake every row (a row's size can depend on any of them);
+// they sleep again once the width has held.
 // A feed that is not shown lays nothing out: its rows wait until it is.
 //
 // A row holding a part sized by the window's height (a review's long detail or full body, a widget's JSON or chart:

@@ -866,7 +866,7 @@ def _words_since_reuse(ctx: ToolContext, record: Dict[str, Any]) -> Dict[str, An
 
 
 def _cycles_exhausted(ctx: ToolContext, wave: _Wave, held: int = 0) -> Optional[Dict[str, Any]]:
-    """The ceiling of this wave's pool (``review_cycles.paid_review_pool``: code review of the root's repository,
+    """The ceiling of this wave's pool (``review_cycles.paid_review_pool``: code review of the root's whole work,
     or this root's result or skill waves), ``held`` waves left to a caller about to buy one; a skill wave
     outside any task (the manual lane) meets the same number per content version (owner Q23)."""
     from ouroboros.tools.commit_gate import check_review_cycles_ceiling
@@ -884,17 +884,26 @@ def _refuse_exhausted(ctx: ToolContext, wave: _Wave, exhausted: Dict[str, Any]) 
     from ouroboros.review_cycles import emit_review_cycles_exhausted
 
     held = {"held": int(exhausted["held"])} if exhausted.get("held") else {}  # waves left to the caller's own panel
+    allowance = exhausted.get("allowance")  # a code wave's: the work's allowance the ceiling read
     emit_review_cycles_exhausted(
         getattr(ctx, "event_queue", None), ctx.drive_root, surface=wave_tool_name(wave.request),
         task_id=str(getattr(ctx, "task_id", "") or ""), cycles_paid=int(exhausted["cycles_paid"]),
         cap=int(exhausted["cap"]), enforcement=wave.enforcement, root_task_id=wave.root_task_id,
-        fingerprint=str(wave.frozen.diff_sha), root=str(wave.root), **held)
+        fingerprint=str(wave.frozen.diff_sha), root=str(wave.root), allowance=allowance, **held)
     outcome = {"blocked": True, "block_reason": "review_cycles_exhausted",  # ``cap``: the ceiling it met, a raise lifts it
                "dispatch_refusal": {"kind": "review_cycles_exhausted", "message": str(exhausted["message"]),
                                     "cap": int(exhausted["cap"]), **held}}
     result = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic={}), outcome)
     result["message"] = str(exhausted["message"])
-    return result
+    return {**result, **({"code_review_allowance": allowance} if allowance else {})}
+
+
+def _allowance(ctx: ToolContext, wave: _Wave) -> Dict[str, Any]:
+    """The work's code-review allowance beside a code wave's answer, ``{}`` beside a result or skill wave's
+    (``review_cycles.allowance_field``): the mind sees from its first review how much of it is left."""
+    from ouroboros.review_cycles import allowance_field
+
+    return allowance_field(ctx, wave.root_task_id, wave_tool_name(wave.request), checkout=wave.root)
 
 
 # --- The system review (``/review``) ----------------------------------------------
@@ -1200,7 +1209,8 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
             else:
                 prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions)
                 if prior is not None:
-                    return {**review_result(prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"])}
+                    return {**review_result(prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
+                            **_allowance(ctx, wave)}
                 exhausted = _cycles_exhausted(ctx, wave, cycles_held)
                 if exhausted is not None:
                     return _refuse_exhausted(ctx, wave, exhausted)
@@ -1221,7 +1231,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                 # (at the latest when this task ended), whether or not the call is re-issued.
                 review_pause.owe_unwaited_review(ctx, surface=kind, retry_key=wave.retry_key,
                                                  record_id=str(settled.get("record_id") or wave.record_id))
-            return settled
+            return {**settled, **_allowance(ctx, wave)}
 
 
 @contextlib.contextmanager
@@ -1404,8 +1414,8 @@ _DESCRIPTION = (
     "settled wave formed no verdict they buy a new wave, except a fully answered adviser-only wave is returned "
     "as NOT_PERFORMED with reused=true, while a running or unknown one is collected, never "
     "resent. A verdict never locks anything. Returns JSON {record_id, "
-    "aggregate, per_question, panel, rows, subject, checklist, tests, cost, reused, findings} (+ report for "
-    "subject=system)."
+    "aggregate, per_question, panel, rows, subject, checklist, tests, cost, reused, findings; a code subject adds "
+    "code_review_allowance, the work's one paid code-review count, collected too} (+ report for subject=system)."
 )
 
 

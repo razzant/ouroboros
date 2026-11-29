@@ -256,7 +256,7 @@ def _durable_admission(parent: Dict[str, Any], child: Dict[str, Any], predecesso
     return admission
 
 
-def continuation_ancestry(drive_root: Any, task_id: str) -> tuple[str, ...]:
+def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = None) -> tuple[str, ...]:
     """``task_id`` and the roots it continues, nearest first: what an account that follows a Continue chain reads.
 
     Backward only, to the origin: one stored result an episode, never a look at any other root, no family bound
@@ -264,7 +264,9 @@ def continuation_ancestry(drive_root: Any, task_id: str) -> tuple[str, ...]:
     predecessor and must match that predecessor's hash-bound ``continued_by`` claim (``_durable_admission``, the
     proof ``verified_work_episodes`` rests on); an older episode with no receipt is joined only by a claim that
     names it and is marked admitted, never by one merely prepared. A hop that cannot be proved (an unreadable
-    result, a claim naming another task, a mismatched receipt) ends the walk at the last proved episode.
+    result, a claim naming another task, a mismatched receipt) ends the walk at the last proved episode; ``gaps``,
+    when given, receives that episode when a read or check failed there (the lineage behind it is then unproven,
+    not absent). The walk's answer is the same either way.
     """
     from ouroboros.owner_continue import continued_by_binding
 
@@ -290,6 +292,8 @@ def continuation_ancestry(drive_root: Any, task_id: str) -> tuple[str, ...]:
             row = parent
     except Exception:
         log.debug("Continue ancestry of %s ends at %s", task_id, chain[-1], exc_info=True)
+        if gaps is not None:
+            gaps.append(chain[-1])
     return tuple(chain)
 
 

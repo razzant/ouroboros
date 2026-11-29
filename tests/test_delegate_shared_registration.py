@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +26,7 @@ from tests._delegated_transport_shared import (
     _LiveRunStub, _nanny_ctx, _select_transport_access,
     _owned_gateway_uses_each_test_transport as _owned_gateway_fixture,
 )
-from tests._bound_registration import BoundRegistry, STORE, binding, owner_facts
+from tests._bound_registration import BoundRegistry, STORE, binding, owner_facts, release
 from tests._store_shared import seed_result
 
 _owned_gateway_uses_each_test_transport = _owned_gateway_fixture
@@ -284,6 +286,16 @@ def _b_refused_with_nothing_sent(w, b, reason="registration_replaced"):
     assert not any(row.get("task_id") == "t-b" for row in current.owed_registrations(w.root))
 
 
+def _b_started_anew(w, b):
+    """#4365, the council's final-round clarification (2): an adopter whose registration was released while it resolved
+    (outside the route's workspace lock now), refused ``registration_replaced`` before anything of it was recorded,
+    resolves once more and starts on a fresh registration of its own: no row, request or run names the removed id."""
+    assert b["status"] == "started", b
+    [request] = _rows(w.root, custody.START_REQUESTED, "t-b")
+    assert request["project_id"] not in ("", "prj-1") and request["project_owned"], "a fresh registration of its own"
+    assert w.engine.deletes == ["prj-1"], "the removed registration was released exactly once"
+
+
 def test_a_retirement_that_reads_an_adopters_recorded_request_waits_for_it(w):
     _creator_run_ended(w)
     w.engine.on_start = lambda: _sweep(w.root, w.engine, live={"t-b"})
@@ -341,15 +353,17 @@ def test_a_definite_preparation_refusal_releases_its_use(w, monkeypatch):
     assert w.engine.deletes == ["prj-1"] and not _owed(w.root)
 
 
-def test_a_retirement_inside_an_adopters_window_refuses_the_start_before_anything_is_sent(w, monkeypatch):
+def test_a_retirement_inside_an_adopters_window_sends_nothing_on_the_removed_id_and_starts_anew(w, monkeypatch):
+    """Changed by #4365 (the council's final-round clarification (2)): this adopter used to be refused
+    ``registration_replaced`` and had to start again. Its registration's release no longer holds the route's workspace
+    lock while the engine answers, so the adopter's own first call resolves once more after that refusal and starts on
+    a fresh registration; nothing of it ever named the removed id, which went exactly once."""
     _creator_run_ended(w)
     _after_the_fence(monkeypatch, lambda: _sweep(w.root, w.engine, live={"t-b"}))
     b = _start(w.root, "t-b")
-    assert w.engine.deletes == ["prj-1"] and w.engine.projects == {}
-    _b_refused_with_nothing_sent(w, b)
-    assert w.engine.run_posts == [w.engine.started[0]], "only C's run was ever POSTed"
-    again = _start(w.root, "t-b")
-    assert again["status"] == "started" and _rows(w.root, custody.START_REQUESTED, "t-b")[-1]["project_owned"]
+    _b_started_anew(w, b)
+    assert "prj-1" not in w.engine.projects.values()
+    assert len(w.engine.run_posts) == 2 and w.engine.run_posts == w.engine.started, "C's run, then B's one run"
 
 
 @pytest.mark.parametrize("generation", ["modern", "legacy"])
@@ -372,15 +386,17 @@ def test_an_adopter_never_claims_a_registration_its_creator_removed_meanwhile(w,
         assert b["status"] == "started" and not engine.deletes
         return
     assert a["definitely_unrun"] and a["project_retired"]
-    assert engine.deletes == ["prj-1"] and engine.run_posts == []
-    _b_refused_with_nothing_sent(w, b)
-    assert len(engine.posts) == 2 and "list" not in engine.lookups, "the refused recheck read the binding's address"
+    # #4365, the council's final-round clarification (2): B, an adopter refused ``registration_replaced`` before
+    # anything of it was recorded, resolves once more and starts on a fresh registration (it used to be refused).
+    _b_started_anew(w, b)
+    assert engine.run_posts == [engine.started[0]] and len(engine.posts) == 3, "A's, B's adoption, B's fresh one"
+    assert "list" not in engine.lookups, "the refused recheck read the binding's address"
 
 
 def test_an_adopters_request_waits_for_a_removal_in_progress_and_never_lands_on_a_removed_registration(
         w, monkeypatch):
-    """B's request waits at the route's fence while the release of the folder's registration is in flight; nothing of
-    B is asked, claimed or sent meanwhile. Then the folder is unregistered: B registers it anew and starts there, never
+    """B's request waits while the release of the folder's registration is in flight; nothing of B is claimed or
+    started meanwhile. Then the folder is unregistered: B registers it anew and starts there, never
     on the removed id."""
     _creator_run_ended(w)
     deleting, waiting, release = threading.Event(), threading.Event(), threading.Event()
@@ -399,10 +415,12 @@ def test_an_adopters_request_waits_for_a_removal_in_progress_and_never_lands_on_
         sweep = worker.submit(_sweep, w.root, w.engine, {"t-b"})
         try:
             assert deleting.wait(WAIT)
-            posts = list(w.engine.posts)
+            run_posts = list(w.engine.run_posts)
             start = worker.submit(_start, w.root, "t-b")
             assert waiting.wait(WAIT)
-            assert _rows(w.root, custody.START_REQUESTED, "t-b") == [] and w.engine.posts == posts
+            # #4365: the release no longer holds the route's fence while the engine answers, so B may already ask
+            # about or register its folder meanwhile; what it never does is claim a START or send a run.
+            assert _rows(w.root, custody.START_REQUESTED, "t-b") == [] and w.engine.run_posts == run_posts
         finally:
             release.set()
         sweep.result(timeout=WAIT)
@@ -410,6 +428,42 @@ def test_an_adopters_request_waits_for_a_removal_in_progress_and_never_lands_on_
     [request] = _rows(w.root, custody.START_REQUESTED, "t-b")
     assert w.engine.deletes == ["prj-1"] and b["status"] == "started"
     assert request["project_id"] not in ("", "prj-1") and request["project_owned"], "a fresh registration of its own"
+
+
+def test_a_stop_accepted_while_a_start_waits_for_its_folders_release_sends_nothing(w, monkeypatch):
+    """#4365: B waits, outside the route's workspace fence, for the release of its folder's registration that is in
+    flight; a stop of B's task accepted meanwhile refuses B at its launch fence: no START row, no run sent, and the
+    removed registration is never named by B."""
+    _creator_run_ended(w)
+    deleting, waiting, release = threading.Event(), threading.Event(), threading.Event()
+    w.engine.on_delete = lambda: (deleting.set(), release.wait(WAIT))
+    real = usage.project_retirement_lock
+
+    @contextmanager
+    def observed(root, project_id, **kw):
+        if deleting.is_set() and project_id == "prj-1":
+            waiting.set()
+        with real(root, project_id, **kw):
+            yield
+
+    monkeypatch.setattr(usage, "project_retirement_lock", observed)
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        sweep = worker.submit(_sweep, w.root, w.engine, {"t-b"})
+        try:
+            assert deleting.wait(WAIT)
+            run_posts = list(w.engine.run_posts)
+            start = worker.submit(_start, w.root, "t-b")
+            assert waiting.wait(WAIT)
+            w.fenced["t-b"] = lambda: None  # the owner's stop of B's task, accepted while B waits
+        finally:
+            release.set()
+        sweep.result(timeout=WAIT)
+        b = start.result(timeout=WAIT)
+    assert b["status"] != "started" and w.engine.run_posts == run_posts, b
+    assert "t-b" not in {row.get("task_id") for row in _rows(w.root, custody.STARTED)}
+    assert all(row["project_id"] != "prj-1" for row in _rows(w.root, custody.START_REQUESTED, "t-b"))
+    # prj-1 went once; a fresh registration B created on resolving again (unsent) is its own to retire
+    assert w.engine.deletes[0] == "prj-1" and w.engine.deletes.count("prj-1") == 1
 
 
 def test_one_project_id_on_two_engines_is_two_registrations(tmp_path, monkeypatch):
@@ -524,8 +578,13 @@ def test_unsent_request_closes_before_delete_even_if_discharge_publication_fails
         _after_the_fence(monkeypatch, after_adoption)
         result = _start(w.root, "t-b")
         assert cleanups[0].result(timeout=WAIT) is failure_lands
-    assert claiming.is_set() and w.engine.run_posts == []
-    _b_refused_with_nothing_sent(w, result, "registration_replaced" if failure_lands else "registration_unconfirmed")
+    assert claiming.is_set()
+    if failure_lands:  # #4365, the council's final-round clarification (2): the replaced adopter starts anew
+        _b_started_anew(w, result)
+        assert w.engine.run_posts == [w.engine.started[0]]
+    else:
+        assert w.engine.run_posts == []
+        _b_refused_with_nothing_sent(w, result, "registration_unconfirmed")
     assert custody.invocation_record(w.root, "inv-a")["state"] == "failed_definite"
     if not failure_lands:
         assert _owed(w.root) == [pid]
@@ -534,7 +593,10 @@ def test_unsent_request_closes_before_delete_even_if_discharge_publication_fails
         _sweep(w.root, w.engine)  # the same release again: absent, so nothing more is removed
         [retired] = _rows(w.root, custody.PROJECT_RETIRED)
         assert retired["removal_outcome"] == "gone_after_unknown" and not w.engine.projects
-    assert not _owed(w.root) and w.engine.deletes == [pid] * (1 if failure_lands else 2)
+    # a replaced adopter's fresh registration is its own live duty (failure_lands); the removed one is owed by none
+    assert pid not in _owed(w.root) and w.engine.deletes == [pid] * (1 if failure_lands else 2)
+    fresh = [row["project_id"] for row in _rows(w.root, custody.START_REQUESTED, "t-b")]
+    assert _owed(w.root) == (fresh if failure_lands else [])
 
 
 @pytest.mark.parametrize("first_refusal", ["t-a", "t-b"], ids=["creator-first", "adopter-first"])
@@ -828,17 +890,17 @@ def test_another_stores_refusal_of_a_repeat_does_not_close_the_original_stores_p
 
     monkeypatch.setattr(w.engine, "bound_registration", answering)
     with pytest.raises(ClaudexorUnavailable):
-        policy.remove_registration(w.root, w.engine, "prj-1", facts, registration_root="/shared")
+        release(w.root, w.engine, "prj-1", facts, registration_root="/shared")
     assert current.removal_status(w.root, "prj-1", facts)[0] == "custody", "the unanswered first request stays"
     answers[0] = "other-store"
     with pytest.raises(ClaudexorUnavailable) as refused:
-        policy.remove_registration(w.root, w.engine, "prj-1", facts, registration_root="/shared")
+        release(w.root, w.engine, "prj-1", facts, registration_root="/shared")
     assert refused.value.code == "store_mismatch"
     assert current.removal_status(w.root, "prj-1", facts)[0] == "custody", "another store's word closes nothing"
     assert hold.folder_release(w.root, "/shared", facts) == "prj-1", "the folder fence waits with the intent"
     assert not hold.folder_release(w.root, "/shared", {"daemon_store_id": "store-b"}), "B's own starts proceed"
     answers[0] = "serving"
-    assert policy.remove_registration(w.root, w.engine, "prj-1", facts,
+    assert release(w.root, w.engine, "prj-1", facts,
                                        registration_root="/shared")[0] == "removed"
     assert w.engine.deletes == ["prj-1"] and not hold.folder_release(w.root, "/shared", facts), "A's answer ends it"
 
@@ -1092,7 +1154,8 @@ def test_uncertain_removal_holds_across_lanes_and_restart_until_its_repeat_is_an
     custody._CUSTODY.clear()
     current.rebuild(w.root, replace=True)
     assert _start(w.root, "t-b")["reason"] == "registration_unconfirmed" and not w.engine.run_posts
-    assert historical_retirement._release(w.root, w.engine, "prj-1", {"daemon_store_id": "s"}, "/shared")[0] == "unknown"
+    assert historical_retirement._mapped(lambda: release(w.root, w.engine, "prj-1", {"daemon_store_id": "s"},
+                                                         registration_root="/shared", lane="historical"))[0] == "unknown"
     assert w.engine.deletes == ["prj-1"], "another lane neither reads nor repeats it"
     _sweep(w.root, w.engine)  # the same release again, still without a definite answer: the mark stays
     assert w.engine.projects and _owed(w.root) == ["prj-1"] and w.engine.deletes == ["prj-1"] * 2
@@ -1137,6 +1200,264 @@ def test_an_ordinary_modern_adoption_records_one_post_and_no_registry_or_history
     monkeypatch.setattr(current, "registration_snapshot", lambda *a, **kw: pytest.fail("unrelated history read"))
     assert _start(w.root, "t-a")["status"] == "started"
     assert len(w.engine.posts) == 1 and w.engine.lookups == [] and len(w.engine.run_posts) == 1
+
+
+def _start_in_folder(w, folder, task, invocation):
+    from contextlib import ExitStack
+
+    body = {"prompt": "fixture", "scope": {"root": folder},
+            "execution": {"workspaceRoot": folder, "isolation": "live"}}
+    with ExitStack() as preparation:
+        project, owned, _, _, resolution = policy.resolve_for_start(
+            w.root, w.engine, folder, "", "readonly", task_id=task, invocation_id=invocation,
+            preparation=preparation, used_workspace=folder)
+        assert custody.record_start_requested(w.root, gateway=w.engine, run_id="", task_id=task, route="r",
+            idempotency_key=invocation, invocation_id=invocation, project_id=project, project_owned=bool(owned),
+            request=body, registration_resolution=resolution, **policy.engine_facts(w.engine))
+        return project, w.engine.start_run(body, idempotency_key=invocation)
+
+
+@pytest.mark.parametrize("engine_type,windows_keys", [
+    pytest.param(Engine, False, id="Engine"),
+    pytest.param(LegacyEngine, False, id="LegacyEngine"),
+    pytest.param(LegacyEngine, True, id="LegacyEngine-WindowsKeys"),
+])
+def test_an_unrelated_start_can_send_while_a_cold_registry_lookup_waits(w, monkeypatch, engine_type, windows_keys):
+    if windows_keys:
+        import ntpath
+
+        # Exercise Windows comparison keys without changing the host's actual fixture paths.
+        monkeypatch.setattr(policy, "os", SimpleNamespace(path=SimpleNamespace(
+            realpath=policy.os.path.realpath, normcase=ntpath.normcase)))
+
+    engine = w.use(engine_type())
+    established = _start(w.root, "t-c")
+    assert established["status"] == "started"
+    [initial] = _rows(w.root, custody.START_REQUESTED, "t-c")
+    established_id = initial["project_id"]
+    established_root = engine.registered_root(established_id)
+    policy._CREATED_REPORTED.clear()
+    reading, release = threading.Event(), threading.Event()
+
+    def slow_lookup():
+        reading.set()
+        assert release.wait(WAIT)
+
+    engine.on_lookup = slow_lookup
+    caller = threading.get_ident()
+    real_lock = usage.project_retirement_lock
+
+    def no_wait_for_b(drive, project_id, **kw):
+        if project_id == hold.FOLDER and threading.get_ident() == caller:
+            kw["timeout_sec"] = 0  # a deterministic witness, not a timing assertion
+        return real_lock(drive, project_id, **kw)
+
+    monkeypatch.setattr(usage, "project_retirement_lock", no_wait_for_b)
+
+    def resolve_a():
+        with ExitStack() as preparation:
+            return policy.resolve_for_start(w.root, engine, str(w.root / "cold"), "", "readonly",
+                                            task_id="t-a", invocation_id="a", preparation=preparation)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(resolve_a)
+        try:
+            assert reading.wait(WAIT)
+            assert _start_in_folder(w, established_root, "t-b", "b")[0] == established_id
+            assert engine.run_posts == [established["invocation_id"], "b"]
+            [request] = _rows(w.root, custody.START_REQUESTED, "t-b")
+            assert request["invocation_id"] == "b" and request["project_id"] == established_id
+            assert not _rows(w.root, custody.START_REQUESTED, "t-a")
+            assert not first.done(), "B reached START before the unrelated lookup returned"
+        finally:
+            release.set()
+        project, owned, *_ = first.result(timeout=WAIT)
+    assert project == owned and project != established_id
+    assert _owed(w.root) == sorted([project, established_id])
+
+
+@pytest.mark.parametrize("answer,arrival_budget", [("absent", 20), ("same", 20), ("unknown", 20), ("absent", 0), ("unknown", 0)])
+def test_exact_folder_start_rechecks_a_lost_release_on_the_original_binding(w, monkeypatch, answer, arrival_budget):
+    _creator_run_ended(w)
+    monkeypatch.setattr(hold, "ARRIVALS_SEC", arrival_budget)
+    facts = policy.engine_facts(w.engine)
+    old_id = "prj-1"
+    root = w.engine.registered_root(old_id)
+    hold.mark_folder_release(w.root, root, facts, old_id)
+    real, reads = w.engine.bound_registration, []
+
+    def addressed(project, store, address, **kw):
+        reads.append((project, store, address, kw.get("candidate")))
+        if answer == "unknown":
+            raise TimeoutError("bound observation failed")
+        return real(project, store, address, **kw)
+
+    if answer == "absent":
+        del w.engine.projects[root]  # release took effect, its reply was lost
+    monkeypatch.setattr(w.engine, "bound_registration", addressed)
+    if answer == "absent":
+        new_id, run = _start_in_folder(w, root, "t-b", "b")
+        [request] = _rows(w.root, custody.START_REQUESTED, "t-b")
+        assert request["project_id"] == new_id != old_id and request["registration_workspace"] == root
+        assert run["runId"] and len(w.engine.run_posts) == 2
+    else:
+        with pytest.raises(ClaudexorUnavailable) as denied:
+            _start_in_folder(w, root, "t-b", "b")
+        assert denied.value.code == "registration_unconfirmed"
+        assert len(w.engine.run_posts) == 1 and not _rows(w.root, custody.START_REQUESTED, "t-b")
+    assert reads and all(row == (old_id, STORE, root, root) for row in reads), reads
+    assert not w.engine.deletes and hold.folder_release(w.root, root, facts) == old_id
+
+
+@pytest.mark.parametrize("lock_reason,retention", [("contention", "retirement_owed"),
+                                                  ("permission_denied", "retirement_lock_refused")])
+def test_definite_nonstart_settles_when_the_retirement_lock_is_unavailable(w, monkeypatch, lock_reason, retention):
+    taking, real = [], usage._take_project_lock
+    project_lock = usage._project_lock_path(w.root, "prj-1", policy.engine_facts(w.engine))
+
+    def take(path, timeout, **facts):
+        if taking and path == project_lock:
+            facts["outcome"]["reason"] = lock_reason
+            return None
+        return real(path, timeout, **facts)
+
+    monkeypatch.setattr(usage, "_take_project_lock", take)
+    w.fenced["t-a"] = lambda: taking.append(True)
+    refused = _start(w.root, "t-a")
+    assert refused["reason"] == "owner_pause" and refused["definitely_unrun"], refused
+    assert refused["project_retention_reason"] == retention, refused
+    [request] = _rows(w.root, custody.START_REQUESTED, "t-a")
+    [failed] = _rows(w.root, custody.START_FAILED, "t-a")
+    assert (failed["invocation_id"], failed["definite"], failed["project_retention_reason"]) == (
+        request["invocation_id"], True, retention)
+    assert custody.invocation_record(w.root, request["invocation_id"])["state"] == "failed_definite"
+    assert not w.engine.run_posts and not w.engine.deletes and _owed(w.root) == ["prj-1"]
+    taking.clear()
+    _sweep(w.root, w.engine)
+    assert w.engine.deletes == ["prj-1"] and not _owed(w.root)
+
+
+def _review_start(w, monkeypatch, state):
+    from ouroboros import review_execution
+
+    monkeypatch.setenv("OUROBOROS_REVIEW_SESSION_ROUTE", "some-route=weak-model:low")
+    invocation = review_execution.SessionInvocation(
+        task_id="t-a", surface="scope_review", slot_id="slot-a", timeout_sec=30, retry_state=state)
+    return review_execution.run_delegated_review_session(
+        prompt="inspect the source", root=str(w.root / "review-repo"), custody_drive=w.root, invocation=invocation)
+
+
+@pytest.mark.parametrize("consumer", ["delegate", "review"])
+@pytest.mark.parametrize("fault,retention", [("mkdir", "retirement_lock_refused"),
+                                             ("contended", "retirement_owed"), ("post", "")])
+def test_retirement_acquisition_failure_keeps_the_consumers_original_start_fate(
+        w, monkeypatch, consumer, fault, retention):
+    from ouroboros import review_execution
+
+    engine = policy.engine_facts(w.engine)
+    lock = usage._project_lock_path(w.root, "prj-1", engine)
+    armed, state = [], {}
+    mkdir, take = Path.mkdir, usage._take_project_lock
+
+    def denied(path, *args, **kw):
+        if armed and path == lock.parent:
+            raise OSError(errno.EIO, "fixture lock directory could not be opened", str(path))
+        return mkdir(path, *args, **kw)
+
+    def short_wait(path, timeout, **kw):
+        return take(path, 0 if path == lock else timeout, **kw)
+
+    def fenced(*_args, **_kwargs):
+        if fault == "mkdir":
+            armed.append(True)
+        elif fault == "contended":
+            held.enter_context(usage.project_retirement_lock(w.root, "prj-1", engine=engine))
+        raise owner_pause.OwnerPauseRefused("owner_pause")
+
+    with ExitStack() as held:
+        if fault == "post":
+            # The provider transport has already accepted the call locally. An OS error here proves no nonstart.
+            w.engine.start_error = OSError(errno.EIO, "fixture transport lost after POST entry")
+        else:
+            monkeypatch.setattr(Path, "mkdir", denied)
+            monkeypatch.setattr(usage, "_take_project_lock", short_wait)
+            monkeypatch.setattr(delegate if consumer == "delegate" else review_execution, "run_operation", fenced)
+        if fault == "post":
+            with pytest.raises(OSError, match="fixture transport lost"):
+                _start(w.root, "t-a") if consumer == "delegate" else _review_start(w, monkeypatch, state)
+        elif consumer == "delegate":
+            refused = _start(w.root, "t-a")
+            assert (refused["reason"], refused.get("definitely_unrun"), refused.get("project_retention_reason")) == (
+                "owner_pause", True, retention), refused
+            assert not refused.get("pending_invocation_id")
+        else:
+            with pytest.raises(review_execution.ReviewRouteUnavailable) as refused:
+                _review_start(w, monkeypatch, state)
+            assert refused.value.code == "owner_pause" and not state.get("pending_invocation_id")
+
+        [request] = _rows(w.root, custody.START_REQUESTED, "t-a")
+        [failed] = _rows(w.root, custody.START_FAILED, "t-a")
+        token = request["invocation_id"]
+        sent = fault == "post"
+        reason = (("pre_custody_exit_OSError" if consumer == "delegate" else "OSError") if sent else "owner_pause")
+        assert (failed["invocation_id"], failed["reason"], failed["definite"]) == (token, reason, not sent)
+        if not sent:
+            assert failed["project_retention_reason"] == retention
+        else:
+            assert failed.get("project_retention_reason", "") == (
+                "" if consumer == "delegate" else "start_outcome_unknown_run_may_exist")
+        assert custody.invocation_record(w.root, token)["state"] == ("pending" if sent else "failed_definite")
+        assert w.engine.run_posts == ([token] if sent else [])
+        assert not w.engine.deletes and _owed(w.root) == ["prj-1"]
+        if consumer == "review" and sent:
+            assert state.get("pending_invocation_id") == token
+        armed.clear()
+
+
+@pytest.mark.parametrize("scope", ["project", "workspace"])
+@pytest.mark.parametrize("fault", ["mkdir", "open"])
+def test_preparation_os_error_is_not_busy(w, monkeypatch, scope, fault):
+    from ouroboros import platform_layer
+
+    engine = policy.engine_facts(w.engine)
+    bucket = usage._project_lock_path(w.root, "prj-1" if scope == "project" else hold.FOLDER, engine).with_suffix(".preparing")
+    mkdir, open_file = Path.mkdir, platform_layer.os.open
+
+    def denied_mkdir(path, *args, **kw):
+        if fault == "mkdir" and path == bucket:
+            raise OSError(errno.ETIMEDOUT, "fixture filesystem deadline", str(path))
+        return mkdir(path, *args, **kw)
+
+    def denied_open(path, flags, *args, **kw):
+        if fault == "open" and Path(path).parent == bucket and flags & platform_layer.os.O_EXCL:
+            raise OSError(errno.EIO, "fixture preparation lock failed", path)
+        return open_file(path, flags, *args, **kw)
+
+    monkeypatch.setattr(Path, "mkdir", denied_mkdir)
+    monkeypatch.setattr(platform_layer.os, "open", denied_open)
+    preparing = (usage.project_preparation(w.root, "prj-1", engine, "p") if scope == "project"
+                 else hold._preparing(w.root, "/work", engine, "p"))
+    with ExitStack() as stack, pytest.raises(ClaudexorUnavailable) as refused:
+        hold.acquired(stack, preparing, "The preparation could not be held")
+    assert refused.value.code == "registration_unconfirmed", str(refused.value)
+    assert ("fixture filesystem deadline" if fault == "mkdir" else "lock could not be taken: unknown") in str(refused.value)
+    assert str(refused.value).endswith("Nothing was sent.")
+    assert refused.value.__cause__.errno == (errno.ETIMEDOUT if fault == "mkdir" else errno.EIO)
+    assert list(bucket.glob("*.folder")) == []
+
+
+def test_retirement_does_not_treat_protected_publication_failure_as_acquisition_refusal(w):
+    w.engine.projects["/repo"] = "prj-1"
+    error = OSError(errno.EIO, "fixture protected publication failed")
+    calls = []
+
+    def publish(*args):
+        calls.append(args)
+        raise error
+
+    with pytest.raises(OSError) as raised:
+        policy.retire_unstarted(w.root, w.engine, "prj-1", publish=publish)
+    assert raised.value is error and len(calls) == 1 and not w.engine.deletes
 
 
 def test_engine_confirmation_precedes_the_actor_lock_and_the_claim_holds_both(w, monkeypatch):

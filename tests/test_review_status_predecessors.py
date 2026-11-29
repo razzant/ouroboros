@@ -1,6 +1,7 @@
 """``review_status`` over a recorded Continue's predecessor attempts: order, an unreadable read, and what stays listed."""
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -53,6 +54,51 @@ def _tasks(status):
     return [(row["task_id"], row["attempt"]) for row in reversed(status["attempts"])]  # oldest first
 
 
+def test_status_carries_the_works_code_review_allowance_across_checkouts_and_the_episode_it_continues(chain, tmp_path):
+    """Owner 2A: the status of this checkout's code review carries the work's allowance: the predecessor's paid wave on
+    its own drive and a paid wave in another checkout count with this work, by episode and by checkout. The read writes
+    nothing; another kind's filter carries no allowance and reads nothing more for it."""
+    import dataclasses
+
+    ctx, key, pred_root, fork, put = chain
+    canonical = ctx.budget_drive_root
+    other = tmp_path / "hand-made-clone"
+    (other / ".git").mkdir(parents=True)
+    put(pred_root, dataclasses.replace(_row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred", status="reviewed"), paid=True))
+    put(canonical, dataclasses.replace(_row(make_repo_key(other), SUCC, 1, "2026-11-21T10:00:00+00:00", "clone", status="reviewed"),
+                                       tool_name="review_change", paid=True))
+    states = [root / _STATE_RELPATH for root in (canonical, pred_root, fork) if (root / _STATE_RELPATH).exists()]
+    before = {path: path.read_bytes() for path in states}
+    allowance = _status(ctx)["code_review_allowance"]
+    assert (allowance["scope"], allowance["paid"], allowance["continues"]) == ("work", 2, [PRED]), allowance
+    assert allowance["by_root"] == {SUCC: 1, PRED: 1}
+    here = str(ctx.repo_dir.resolve())
+    assert allowance["by_checkout"] == {here: 1, str(other.resolve()): 1} and allowance["checkout_paid"] == 1
+    assert {path: path.read_bytes() for path in states} == before, "a status read writes nothing"
+    assert "code_review_allowance" not in _status(ctx, tool_name="review_result")
+
+
+def test_a_continue_hop_that_cannot_be_read_leaves_the_allowance_unproven_never_fresh(chain, monkeypatch):
+    """RQ2 A7: when the Continue walk cannot read a hop, the work's allowance is a floor whose lineage is unproven
+    and names the gap, never a fresh work's proved zero; a readable walk carries neither mark."""
+    import dataclasses
+    import ouroboros.task_results as task_results
+
+    ctx, key, pred_root, fork, put = chain
+    put(pred_root, dataclasses.replace(_row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred", status="reviewed"), paid=True))
+    proved = _status(ctx)["code_review_allowance"]
+    assert (proved["paid"], proved["continues"]) == (1, [PRED]), proved
+    assert not {"floor", "unread", "lineage"} & set(proved), proved
+
+    def busy(*args, **kwargs):
+        raise StoreBusy("current store busy", reason="contention")
+
+    monkeypatch.setattr(task_results, "load_task_result", busy)
+    unproven = _status(ctx)["code_review_allowance"]
+    assert (unproven["paid"], unproven["continues"], unproven["floor"], unproven["lineage"]) == (0, [], True, "unproven")
+    assert {"source": "continue_lineage", "at": SUCC} in unproven["unread"], unproven
+
+
 def test_a_predecessor_row_takes_its_place_by_time_not_in_front_of_the_local_ones(chain):
     ctx, key, pred_root, fork, put = chain
     put(pred_root, _row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred"))
@@ -101,8 +147,18 @@ def test_a_busy_store_names_the_gap_and_leaves_the_local_status(chain, monkeypat
     assert copy["selected_commit_attempt"]["commit_message"] == "fork copy" and "review_reference" not in copy
 
 
+def _recorded(monkeypatch, calls, *targets):
+    """Spies that record each call and pass it on: an optional read's ``except Exception`` cannot hide a call."""
+    for module, name in targets:
+        monkeypatch.setattr(module, name, lambda *args, _name=name, _real=getattr(module, name), **kwargs: (
+            calls.append(_name) or _real(*args, **kwargs)))
+
+
 def test_current_task_filter_skips_predecessor_reads_entirely(chain, monkeypatch):
+    """The current task's own filter lists its rows and reads no predecessor's. Being about the current task, it carries
+    the work's allowance (its own walk is pinned beside the allowance; stubbed here); another task's filter has none."""
     import ouroboros.owner_continue as owner_continue
+    import ouroboros.review_cycles as review_cycles
     import ouroboros.source_retention as source_retention
     import ouroboros.task_results as task_results
 
@@ -111,16 +167,18 @@ def test_current_task_filter_skips_predecessor_reads_entirely(chain, monkeypatch
     put(fork, _row(key, SUCC, 1, "2026-11-21T10:00:00+00:00", "own"),
         _row(key, PRED, 1, "2026-11-20T12:00:00+00:00", "fork copy"))
     (pred_root / _STATE_RELPATH).write_text("{not json", encoding="utf-8")
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError(f"predecessor lookup should not run for task_id={SUCC}")
-
-    monkeypatch.setattr(task_results, "load_task_result", forbidden)
-    monkeypatch.setattr(owner_continue, "continuation_chain", forbidden)
-    monkeypatch.setattr(source_retention, "retained_task_roots", forbidden)
+    calls: list = []
+    _recorded(monkeypatch, calls, (task_results, "load_task_result"), (owner_continue, "continuation_chain"),
+              (source_retention, "retained_task_roots"))
+    monkeypatch.setattr(review_cycles, "allowance_field",
+                        lambda *args, **kwargs: calls.append("allowance") or {"code_review_allowance": {"scope": "work"}})
     status = _status(ctx, task_id=SUCC)
+    assert calls == ["allowance"], calls
     assert _stamps(status) == ["2026-11-21T10:00:00+00:00"] and not status.get("predecessor_attempts_gap")
     assert status["selected_commit_attempt"]["commit_message"] == "own"
+    assert status["code_review_allowance"] == {"scope": "work"}
+    calls.clear()
+    assert "code_review_allowance" not in _status(ctx, task_id=PRED) and "allowance" not in calls, calls
 
 
 def test_unreadable_lower_priority_fallback_keeps_proven_row_and_names_gap(chain):
@@ -290,7 +348,9 @@ def test_another_checkouts_filter_keeps_a_shared_drives_rows_and_opens_no_other_
         assert str(pred_root) in _status(ctx)["predecessor_attempts_gap"]
     probes = _drive_probes(monkeypatch)
     _status(ctx)  # and lists its drives: the listing the probes must also see were another checkout's filter to make it
-    assert set(probes["listed"]) == {PRED}, probes
+    # PRED's for its commit rows; both episodes' for the work's code-review allowance, which only an unfiltered (or this
+    # checkout's code-review) status carries.
+    assert set(probes["listed"]) == {PRED, SUCC}, probes
     probes["listed"].clear()
     probes["asked"].clear()
     expected = [(SUCC, 1)] if layout == "fork" else [(PRED, 1), (SUCC, 1)]
@@ -305,32 +365,57 @@ def test_another_checkouts_filter_keeps_a_shared_drives_rows_and_opens_no_other_
     assert set(probes["asked"]) <= {here.resolve(strict=False)}, "only this call's own drive meets the placement check"
 
 
-@pytest.mark.parametrize("tool", ["review_change", "review_result", "review_skill"])
-def test_a_tool_filter_no_commit_attempt_answers_walks_no_chain_and_no_drive(chain, monkeypatch, tool):
-    """A tool filter no commit attempt answers reads neither the Continue chain nor a drive; the commit filter beside it
-    still names the unreadable predecessor drive."""
-    import dataclasses
-
-    import ouroboros.owner_continue as owner_continue
-    import ouroboros.source_retention as source_retention
-    import ouroboros.task_results as task_results
-
+def _tool_rows(chain, tool):
     ctx, key, pred_root, fork, put = chain
     put(pred_root, _row(key, PRED, 1, "2026-11-20T10:00:00+00:00", "pred"))
     put(fork, _row(key, PRED, 1, "2026-11-20T12:00:00+00:00", "fork copy"),
         dataclasses.replace(_row(key, SUCC, 1, "2026-11-21T10:00:00+00:00", "own review"), tool_name=tool))
     (pred_root / _STATE_RELPATH).write_text("{not json", encoding="utf-8")
     assert "could not be read" in _status(ctx, tool_name="commit_reviewed")["predecessor_attempts_gap"]
+    return ctx, pred_root
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError(f"no predecessor is walked for tool_name={tool}")
 
-    monkeypatch.setattr(task_results, "load_task_result", forbidden)
-    monkeypatch.setattr(owner_continue, "continuation_chain", forbidden)
-    monkeypatch.setattr(source_retention, "retained_task_roots", forbidden)
+@pytest.mark.parametrize("tool", ["review_result", "review_skill"])
+def test_a_tool_filter_no_commit_attempt_answers_walks_no_chain_and_no_drive(chain, monkeypatch, tool):
+    """A tool filter no commit attempt answers, of another kind of review, reads neither the Continue chain nor a drive
+    and carries no code allowance; the commit filter beside it still names the unreadable predecessor drive."""
+    import ouroboros.owner_continue as owner_continue
+    import ouroboros.source_retention as source_retention
+    import ouroboros.task_results as task_results
+
+    ctx, _pred_root = _tool_rows(chain, tool)
+    calls: list = []
+    _recorded(monkeypatch, calls, (task_results, "load_task_result"), (owner_continue, "continuation_chain"),
+              (source_retention, "retained_task_roots"))
     status = _status(ctx, tool_name=tool)
+    assert calls == [], calls
     assert _stamps(status) == ["2026-11-21T10:00:00+00:00"] and not status.get("predecessor_attempts_gap")
     assert status["selected_commit_attempt"]["commit_message"] == "own review"
+    assert "code_review_allowance" not in status
+
+
+def test_a_review_change_filter_lists_no_predecessor_attempt_and_carries_the_works_allowance(chain, monkeypatch):
+    """Split from the tool filters above (Carbon 1): no commit attempt answers a review_change filter, so the listing
+    walks no Continue chain and lists no drive; being about the current task's code review, the status carries the
+    work's allowance, whose own walk reads the episode it continues and names that episode's unreadable state."""
+    import pathlib
+
+    import ouroboros.owner_continue as owner_continue
+    from ouroboros.tools import review_collection
+
+    ctx, pred_root = _tool_rows(chain, "review_change")
+    listed: list = []
+    real_chain, real_roots = owner_continue.continuation_chain, review_collection.commit_attempt_roots
+    monkeypatch.setattr(owner_continue, "continuation_chain", lambda *a, **k: listed.append("chain") or real_chain(*a, **k))
+    monkeypatch.setattr(review_collection, "commit_attempt_roots",
+                        lambda *a, **k: listed.append("roots") or real_roots(*a, **k))
+    status = _status(ctx, tool_name="review_change")
+    assert listed == [] and not status.get("predecessor_attempts_gap"), (listed, status.get("predecessor_attempts_gap"))
+    assert _stamps(status) == ["2026-11-21T10:00:00+00:00"]
+    assert status["selected_commit_attempt"]["commit_message"] == "own review"
+    allowance = status["code_review_allowance"]
+    assert allowance["continues"] == [PRED] and allowance["floor"] is True, allowance
+    assert [pathlib.Path(gap["at"]).resolve() for gap in allowance["unread"]] == [pred_root.resolve()], allowance
 
 
 def test_unreadable_retry_placement_blocks_stale_canonical_and_preserves_proven_rows(chain, tmp_path, monkeypatch):

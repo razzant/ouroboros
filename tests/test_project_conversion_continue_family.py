@@ -562,7 +562,9 @@ def test_a_deleted_sibling_is_neither_adopted_nor_resurrected(tmp_path, monkeypa
 
 def test_ancestry_walks_back_over_proved_hops_only_and_reads_no_other_root(tmp_path, monkeypatch):
     """An account that follows a Continue chain (the paid code-review pool) gets the episode and the roots it
-    continues: a proved hop joins them, an unproved one ends the walk, and no unrelated root is ever read."""
+    continues: a proved hop joins them, an unproved one ends the walk, and no unrelated root is ever read. A hop
+    that cannot be read ends it the same way; a caller that passes ``gaps`` learns where (RQ2 A7), and a disproved
+    hop leaves that list empty."""
     import ouroboros.task_results as task_results
     from supervisor.continuation_admission import continuation_ancestry
     from tests._owner_continue_helpers import _interrupted
@@ -605,3 +607,11 @@ def test_ancestry_walks_back_over_proved_hops_only_and_reads_no_other_root(tmp_p
     _patch(tmp_path, successor, metadata={"continuation": {"predecessor_task_id": "first"}})
     _patch(tmp_path, "first", continued_by={**claim, "binding_sha256": "tampered"})
     assert continuation_ancestry(tmp_path, successor) == (successor,)
+    gaps: list = []
+    assert continuation_ancestry(tmp_path, successor, gaps) == (successor,) and gaps == [], "a disproved hop is no gap"
+    _patch(tmp_path, "first", continued_by=claim)
+    assert continuation_ancestry(tmp_path, successor, gaps) == (successor, "first") and gaps == []
+    monkeypatch.setattr(task_results, "load_task_result", lambda root, task_id, **kw: (
+        (_ for _ in ()).throw(OSError("result unreadable")) if task_id == "first" else real(root, task_id, **kw)))
+    assert continuation_ancestry(tmp_path, successor) == (successor,)  # the answer is the same either way
+    assert continuation_ancestry(tmp_path, successor, gaps) == (successor,) and gaps == [successor]

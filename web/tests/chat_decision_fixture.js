@@ -14,6 +14,12 @@ class Classes {
     }
 }
 
+function detach(node) {
+    const siblings = node.parentNode?.children;
+    const at = siblings ? siblings.indexOf(node) : -1;
+    if (at >= 0) siblings.splice(at, 1);
+}
+
 export class NodeStub {
     constructor(tag = 'div') {
         this.tagName = tag.toUpperCase();
@@ -25,11 +31,15 @@ export class NodeStub {
         this.type = '';
         this._text = '';
     }
+    // Inline custom properties (a settlement slot's measured extent): `style.props`.
+    get style() { return this._style ||= { props: new Map(), setProperty(key, value) { this.props.set(key, value); } }; }
+    set style(value) { this._style = value; }
     set className(value) { this.classList.set(value); }
     get className() { return [...this.classList.values].join(' '); }
     set textContent(value) { this._text = String(value ?? ''); }
     get textContent() { return this._text; }
-    append(...nodes) { nodes.forEach((node) => { node.parentNode = this; this.children.push(node); }); }
+    // Like the DOM, inserting a node moves it: it leaves its old parent first.
+    append(...nodes) { nodes.forEach((node) => { detach(node); node.parentNode = this; this.children.push(node); }); }
     appendChild(node) { this.append(node); return node; }
     // A parentless node stands in for a mounted root until it is removed.
     get isConnected() { return this.parentNode ? this.parentNode.isConnected : !this.detached; }
@@ -44,12 +54,14 @@ export class NodeStub {
     before(node) {
         const parent = this.parentNode;
         if (!parent) return;
+        detach(node);
         node.parentNode = parent;
         parent.children.splice(parent.children.indexOf(this), 0, node);
     }
     after(node) {
         const parent = this.parentNode;
         if (!parent) return;
+        detach(node);
         node.parentNode = parent;
         parent.children.splice(parent.children.indexOf(this) + 1, 0, node);
     }
@@ -80,6 +92,7 @@ export class NodeStub {
     setAttribute(name, value) { (this.attributes ||= {})[name] = String(value); }
     getAttribute(name) { return this.attributes?.[name] ?? null; }
     removeAttribute(name) { delete this.attributes?.[name]; }
+    toggleAttribute(name, force) { if (force) this.setAttribute(name, ''); else this.removeAttribute(name); return Boolean(force); }
     contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
     closest() {
         for (let node = this; node; node = node.parentNode)
@@ -109,6 +122,14 @@ export function frameBubble(_msg, card, { voice = [] } = {}) {
     return bubble;
 }
 
+// A browser's box for a stub node in a laid-out feed (chat_decision.holdSlot measures what a settlement takes away).
+export const laidOutFeed = () => ({ getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }), offsetHeight: 600 });
+export function layOut(node, top, bottom, feed) {
+    Object.assign(node, { getClientRects: () => [{}], getBoundingClientRect: () => ({ top, bottom, height: bottom - top }),
+        closest: () => feed });
+    return node;
+}
+
 export function countPropertyWrites(target, key) {
     let value = target[key];
     let writes = 0;
@@ -122,7 +143,7 @@ export function countPropertyWrites(target, key) {
 
 export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite, fetchDetail, isMain = false,
     frameNode = (_msg, node) => node, insertMessageNode = null, removeMessageNode = null, focusAfterRemoval = null,
-    onQuestionsChanged, rawDetail = false, storage = null, events = null, projectId = '', chatId = 1 } = {}) {
+    onQuestionsChanged, rawDetail = false, storage = null, events = null, projectId = '', chatId = 1, reading } = {}) {
     const prior = { document: globalThis.document, crypto: globalThis.crypto, window: globalThis.window, localStorage: globalThis.localStorage };
     const saved = new Map();
     globalThis.localStorage = storage || { getItem: key => saved.get(key) || null,
@@ -148,7 +169,7 @@ export function fixture({ fetchImpl, renderMarkdown, enhanceMarkdown, onDomWrite
         mountMarkdown: renderMarkdown ? (host, text) => { host.innerHTML = renderMarkdown(text); } : null,
         enhanceMarkdown: enhanceMarkdown || (renderMarkdown ? () => {} : null),
         showToast: (text, tone) => toasts.push({ text, tone }),
-        onDomWrite,
+        onDomWrite, reading,
         // Legacy unit mocks declare their room with project_id/chat_id. Emit the additive wire
         // projection for them; real producer and absent-proof tests opt out with rawDetail.
         fetchDetail: !fetchDetail || rawDetail ? fetchDetail : async (...args) => {

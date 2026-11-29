@@ -265,3 +265,32 @@ def test_the_old_empty_processing_reading_needs_its_exact_legacy_binding(paid, d
         review_operation.recorded_review_assignment(root, **_inputs(row))
     _gap(review_operation.collect_recorded_review_actor(root, **_inputs(row)), row)
     assert len(calls) == 1
+
+
+def _with_prompt_engine(root, row, value):
+    manifest, payload, _ = read_call_payload(root, task_id="late-cas", call_id=f'{row["operation_id"]}_prompt')
+    payload["slot"]["engine"] = value
+    _rewrite(root, row, "prompt", manifest, payload)
+
+
+def test_a_review_recorded_by_a_remote_engine_build_collects_its_local_answer(paid):
+    """A development build with remote engines (#3404, reverted) wrote ``engine: ""`` on every local seat;
+    that paid answer is still collected as recorded, at zero new sends."""
+    root, original_slot, row, calls, text = paid
+    _with_prompt_engine(root, row, "")
+    request, slot = review_operation.recorded_review_assignment(root, **_inputs(row))
+    assert slot == original_slot
+    assert review_operation_binding(request, slot, row["operation_id"]) == row["recovery_binding"]
+    actor = review_operation.collect_recorded_review_actor(root, **_inputs(row))
+    assert actor["raw_text"] == text and actor["operation_state"] == "late_settled"
+    assert len(calls) == 1
+
+
+def test_a_review_seat_recorded_on_a_remote_engine_is_a_gap_not_a_local_answer(paid):
+    """A seat that build started on a remote engine is not restored here as a local one."""
+    root, _original_slot, row, calls, _text = paid
+    _with_prompt_engine(root, row, "box")
+    with pytest.raises(ValueError, match="remote engine"):
+        review_operation.recorded_review_assignment(root, **_inputs(row))
+    _gap(review_operation.collect_recorded_review_actor(root, **_inputs(row)), row)
+    assert len(calls) == 1

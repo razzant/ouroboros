@@ -282,6 +282,9 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                     stored = _api(server.base_url, "GET", f"/api/tasks/{task_id}")["owner_quiz"][quiz_id]
                     assert stored["state"] == "answered" and stored["answered_index"] == 0
                     assert stored["publication_chat_id"] == project["chat_id"]
+                    from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW
+
+                    assert card.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
                     card.wait_for(state="detached", timeout=15000)
                     expect(pill).to_be_hidden(timeout=15000)
                     (evidence / f"{engine}-main-old-optional.json").write_text(json.dumps({
@@ -297,7 +300,7 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
 
 @pytest.mark.parametrize("live_engine", ["chromium", "webkit"])
 def test_ui_results_and_required_question_journey(wait_clone, tmp_path, monkeypatch, live_engine):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     root = tmp_path / "instance" / "data"
     root.mkdir(parents=True)
@@ -312,8 +315,9 @@ def test_ui_results_and_required_question_journey(wait_clone, tmp_path, monkeypa
     screenshots = producer_evidence_dir(tmp_path / "screenshots", "ui-result",
                                         env="OUROBOROS_BROWSER_EVIDENCE_OUT")
     screenshots.mkdir(parents=True, exist_ok=True)
+    question_text = "Which evidence should the report use?"
     steps = [
-        {"tool": "escalate", "arguments": {"question": "Which evidence should the report use?",
+        {"tool": "escalate", "arguments": {"question": question_text,
             "options": [{"label": "Primary sources", "detail": "Use the complete original measurements."},
                         {"label": "Both sources", "detail": "Include the independent replication too."}],
             "stake": "The answer determines the report's evidence.", "wait_for_answer": True}},
@@ -328,6 +332,9 @@ def test_ui_results_and_required_question_journey(wait_clone, tmp_path, monkeypa
         try:
             project = _api(server.base_url, "POST", "/api/projects", {"name": "Evidence review"})["project"]
             _seed_early_failure(root)
+            from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW, seed_reading_above_quiz
+
+            seed_reading_above_quiz(root)
             with sync_playwright() as pw:
                 browser = getattr(pw, live_engine).launch()
                 theme = 'light' if live_engine == 'webkit' else 'dark'
@@ -413,14 +420,20 @@ def test_ui_results_and_required_question_journey(wait_clone, tmp_path, monkeypa
                         assert not any(row.get("msg_type") == "quiz" for row in project_history)
                         # The Project reference is in the bubble's voice line, beside `Ouroboros`, outside the card.
                         main_question.locator('.chat-bubble-voice > .chat-quiz-project').click()
-                        quiz = page.locator(f'.chat-quiz-card[data-task-id="{task["id"]}"][data-quiz-id="{wait["quiz_id"]}"]'
-                                            ':not(.project-question-card)')
+                        project_feed = page.locator(f'#pchat-{project["id"]}-messages')
+                        quiz = project_feed.locator(f'.chat-quiz-card[data-task-id="{task["id"]}"][data-quiz-id="{wait["quiz_id"]}"]'
+                                                    ':not(.project-question-card)')
                         quiz.get_by_text("Include the independent replication too.", exact=True).wait_for()
                         # This new Project instance cold-replayed cancelable history;
                         # current activity must restore the existing Stop control.
-                        waiting_card = page.locator(f'.chat-live-card[data-task-id="{task["id"]}"]')
+                        waiting_card = project_feed.locator(f'.chat-live-card[data-task-id="{task["id"]}"]')
                         waiting_card.locator('[data-cancel-run]').wait_for(state="visible", timeout=15000)
-                        page.wait_for_function('qid => { const el=document.querySelector(`[data-quiz-id="${qid}"] .chat-quiz-question`); if(!el) return false; const r=el.getBoundingClientRect(); return r.top>=0 && r.bottom<=innerHeight; }', arg=wait["quiz_id"], timeout=15000)
+                        # The Main mirror shares the quiz ID. Check the original in its own feed,
+                        # including clipping by the scroll container, before any screenshot scrolls it.
+                        question = quiz.locator('.chat-quiz-question')
+                        expect(question).to_have_text(question_text)
+                        expect(question).to_be_visible()
+                        expect(question).to_be_in_viewport(ratio=1, timeout=15000)
                         waiting_card.screenshot(animations="disabled", path=str(screenshots / f"{live_engine}-cold-stop-control.png"))
                         # The cropped control capture intentionally scrolled;
                         # restore the quiz for the overview after its viewport assertion.
@@ -454,6 +467,12 @@ def test_ui_results_and_required_question_journey(wait_clone, tmp_path, monkeypa
                         page.evaluate(_FRAMES)
                         page.screenshot(animations='disabled', path=str(screenshots / f'{live_engine}-main-answer-confirmed.png'))
                         page.evaluate('window.__releaseAnswerCensus()')
+                        page.wait_for_function("""() => {
+                            const first = window.__answerPaint.find(frame => frame.answered && frame.visible);
+                            return first && performance.now() - first.at >= 5500;
+                        }""")
+                        assert main_question.count() == 1, 'the visible receipt must survive the grace interval'
+                        assert main_question.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
                         main_question.wait_for(state="detached", timeout=15000)
                         assert page.evaluate("window.__answerShown"), "the Main copy left without showing the recorded answer"
                         paint = page.evaluate('window.__answerPaint')
@@ -468,7 +487,7 @@ def test_ui_results_and_required_question_journey(wait_clone, tmp_path, monkeypa
                         page.evaluate("""([project, task, quiz]) => window.dispatchEvent(new CustomEvent('ouro:open-project',
                             {detail: {project, task_id: task, quiz_id: quiz}}))""", [project, task["id"], wait["quiz_id"]])
                         quiz.locator('.chat-quiz-option.chosen').filter(has_text="Both sources").wait_for(timeout=30000)
-                        task_card = page.locator(f'.chat-live-card[data-task-id="{task["id"]}"]')
+                        task_card = project_feed.locator(f'.chat-live-card[data-task-id="{task["id"]}"]')
                         history_proof = _journey_history_painted(page, project, task['id'], since)
                         assert task_card.locator('[data-live-title]').inner_text() == "still working"
                         assert task_card.get_attribute('data-finished') == '1'

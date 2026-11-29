@@ -21,7 +21,7 @@ from ouroboros.delegate_custody_current import runs as stored_runs
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.maintenance_retirement import JOB
 from tests import _dialogue as dialogue_test
-from tests._bound_registration import BoundRegistry, binding
+from tests._bound_registration import BoundRegistry, binding, release
 from tests._store_shared import seed_result
 from tests.test_delegate_result_taken import owner_chat  # noqa: F401 -- the real owner-chat fixture
 from tests.test_review_thread_retention import KEEP, TASK, THREAD, world  # noqa: F401 -- the real thread world
@@ -504,8 +504,6 @@ def test_what_no_shared_intent_proves_is_only_read_and_never_sent_again(registra
     walk's id-only DELETE, a ``historical`` mark carried over from that format and a mark whose saved intent is missing
     or already cleared are read: a present registration is held, no second request leaves from the walk or from
     custody, and the walk goes on with its cursor past the project."""
-    from ouroboros.delegate_registration_policy import remove_registration
-
     r = registrations
     root = r.engine.projects["p"] = r.minted("old")
     r.custody("run", "p")
@@ -518,7 +516,7 @@ def test_what_no_shared_intent_proves_is_only_read_and_never_sent_again(registra
 
     def custody_cannot_repeat():
         with pytest.raises(ClaudexorUnavailable, match="unconfirmed"):
-            remove_registration(r.root, r.engine, "p", facts, registration_root=root)
+            release(r.root, r.engine, "p", facts, registration_root=root)
         assert r.engine.deleted == []
 
     custody_cannot_repeat()
@@ -590,10 +588,8 @@ def test_a_still_listed_project_after_a_lost_answer_gets_the_same_release_once_m
     r.run()
     listed = r.engine.listed
     assert r.engine.deleted == ["p-1"] and _walked(r.root)["pending"]["project_id"] == "p-1"
-    from ouroboros.delegate_registration_policy import remove_registration
-
     with pytest.raises(ClaudexorUnavailable, match="unconfirmed"):
-        remove_registration(r.root, r.engine, "p-1", {"daemon_store_id": "store-1"})
+        release(r.root, r.engine, "p-1", {"daemon_store_id": "store-1"})
     r.engine.linger["p-2"] = r.engine.projects["p-2"]  # removed, yet the next listing still names it
     r.run()  # still present: the same bound release again, after the same checks, and this time answered
     walked = _walked(r.root)["registrations"]
@@ -611,7 +607,8 @@ def test_route_404_never_proves_absence(registrations, listed):
     if listed:
         r.engine.projects["p"] = folder
     r.engine.lost = [ClaudexorUnavailable("not_found", "missing", status_code=404)]
-    assert hr._release(r.root, r.engine, "p", {"daemon_store_id": "store-1"}, folder)[0] == "unknown"
+    assert hr._mapped(lambda: release(r.root, r.engine, "p", {"daemon_store_id": "store-1"}, registration_root=folder,
+                                      lane="historical"))[0] == "unknown"
     assert r.engine.deleted == ["p"] and r.engine.listed == 0
 
 
@@ -870,6 +867,7 @@ def test_a_project_kept_by_the_walks_own_pending_release_is_deferred_then_retire
     r.run()  # the release settled: the walk asks its deferred project, nothing else
     walked = _walked(r.root)
     assert r.engine.deleted == ["p-1"] and walked["deferred"] == {} and walked["registrations"]["removed"] == 1
+    assert "project_id<>?" not in scans and r.engine.listed == listed + 1, "one listing for removal readback only"
     assert not hr.owed(maintenance_jobs.job(r.root, JOB))
     r.custody("run-new", "p-new")
     r.engine.projects["p-new"] = r.minted("c-new")
@@ -877,9 +875,8 @@ def test_a_project_kept_by_the_walks_own_pending_release_is_deferred_then_retire
     assert r.engine.deleted == ["p-1"], "a registration that appears after the walk is never touched by it"
 
 
-def test_a_deferred_project_missing_from_the_list_is_reported_unconfirmed_never_kept(registrations):
-    """A deferred project whose sessions settled while it left the list was never confirmed present: the receipt
-    reports that its registration could not be confirmed and claims no retention for it (never "stay registered")."""
+def test_a_deferred_project_that_is_now_absent_is_proven_by_its_address_not_the_list(registrations):
+    """A deferred project whose sessions settled must be checked by its saved address, not the inventory."""
     r = registrations
     r.engine.projects["p-1"] = r.minted("c1")
     r.custody("run-a", "p-1", task="task-slow")
@@ -888,12 +885,14 @@ def test_a_deferred_project_missing_from_the_list_is_reported_unconfirmed_never_
     r.waits.add("task-slow")
     r.run()  # deferred: its sessions' release still waits
     r.waits.discard("task-slow")
-    r.engine.projects.pop("p-1")  # gone from the list before its release could be asked again
+    listed = r.engine.listed
+    r.engine.projects.pop("p-1")
     r.run()
     walked = _walked(r.root)
-    assert walked["deferred"] == {} and walked["registrations"]["held"] == {"not_listed": 1}
+    assert walked["deferred"] == {} and walked["registrations"]["absent"] == 1
+    assert r.engine.listed == listed and r.engine.deleted == []
     text = hr.receipt(walked)
-    assert "the registrations of 1 project could not be confirmed" in text
+    assert "1 such project was already gone" in text
     assert "stay registered" not in text, "an unconfirmed presence is never claimed as retention"
 
 
@@ -971,6 +970,593 @@ def test_a_crash_after_the_release_settled_recovers_the_count_from_the_release_r
     old_thread.touch()
     old_thread.run()
     assert _walked(old_thread.root)["threads"]["accepted"] == 1, "counted once, however often it is read back"
+
+
+def test_orphan_window_closes_only_with_the_discovery_checkpoint(registrations, monkeypatch):
+    from ouroboros import delegate_workspace_hold as hold, store
+
+    r = registrations
+    r.engine.projects["p-1"] = r.minted("orphan")
+    r.custody("run-a", "p-1")
+
+    def interrupted(*args, **kwargs):
+        raise SystemExit("before the binding answer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r.engine, "bound_registration", interrupted)
+        with pytest.raises(SystemExit, match="before the binding answer"):
+            r.run()
+
+    def windows():
+        with store.open_store(r.root, write=False) as txn:
+            return txn.set_rows(hold.HISTORICAL_WINDOWS)
+
+    saved = windows()
+    assert set(saved) == {"!p-1"} and not _walked(r.root).get("done_at")
+    r.engine.projects.pop("p-1")  # no longer listed on the next discovery; there is no release to send
+    real = maintenance_jobs.record_in
+
+    def abort_commit(txn, job, **fields):
+        row = real(txn, job, **fields)
+        if (fields.get(hr.WALK) or {}).get("done_at"):
+            assert not txn.set_rows(hold.HISTORICAL_WINDOWS)
+            raise SystemExit("before the discovery checkpoint commits")
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance_jobs, "record_in", abort_commit)
+        with pytest.raises(SystemExit, match="before the discovery checkpoint commits"):
+            r.run()
+    assert windows() == saved and not _walked(r.root).get("done_at")
+    r.run()
+    assert windows() == {} and _walked(r.root)["done_at"] and r.engine.deleted == []
+
+
+def test_parked_session_observes_a_burst_by_bounded_pages_even_after_a_busy_checkpoint(registrations, monkeypatch):
+    from ouroboros import delegate_custody as c, delegate_workspace_hold as hold, owner_keep, store
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("paged")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    r.engine.aliases = {"/fixture/alias-b": folder}
+    r.custody("run-o", "p-1", task="task-slow")
+    maintenance_jobs.record(r.root, JOB, **{hr.WALK: {"threads": {}, "task_holds": {}, "waiting": ["task-slow"],
+                                                      "threads_done_at": "2026-11-09T00:00:00+00:00"}})
+    r.waits.add("task-slow")
+    r.run()
+    with store.open_store(r.root, write=False) as txn:
+        parked = txn.set_rows(hold.HISTORICAL_WINDOWS)
+    assert set(parked) == {"!p-1"}
+    listed = r.engine.listed
+    monkeypatch.setattr(hold, "_STARTS_PER_PAGE", 2)
+    # All four different uses completed while the owner's session was still waiting. The second page is tied,
+    # as can happen in old/imported order facts. A separately kept alias appears beyond the first page.
+    for n, path in enumerate([*(f"/fixture/other{i}" for i in range(4)), "/fixture/alias-b"]):
+        t, iid, rid = f"task-{n}", f"inv-{n}", f"run-{n}"
+        seed_result(r.root, t, document(t, "completed"))
+        payload = {"task_id": t, "project_id": f"other-{n}", "invocation_id": iid, "daemon_store_id": "store-1"}
+        assert c.emit(r.root, c.START_REQUESTED, {**payload, "registration_workspace": path})
+        assert c.emit(r.root, c.STARTED, {**payload, "run_id": rid})
+        assert c.emit(r.root, c.SETTLED, {"task_id": t, "run_id": rid})
+    owner_keep.set_owner_keep(r.root, "task-4", keep=True, source=KEEP)
+    with store.open_store(r.root, write=True) as txn:
+        assert txn.set_rows(hold.HISTORICAL_WINDOWS) == parked, "no STARTED writes into a parked comparison"
+        tied = txn.custody_row("run-1")["_invocation_started_ordinal"]
+        for rid in ("run-2", "run-3"):
+            txn.put_custody(rid, {**txn.custody_row(rid), "_invocation_started_ordinal": tied}, state="closed")
+    r.run()  # no inventory or comparisons while sessions are still waiting
+    assert r.engine.listed == listed and not getattr(r.engine, "asked", [])
+    r.waits.clear()
+    real_advance = hold.HistoricalWindow.advance
+
+    def busy_once(self, *args):
+        monkeypatch.setattr(hold.HistoricalWindow, "advance", real_advance)
+        raise store.StoreBusy("checkpoint busy")
+
+    monkeypatch.setattr(hold.HistoricalWindow, "advance", busy_once)
+    assert r.run()["holds"].get("custody_unreadable") == 1
+    with store.open_store(r.root, write=False) as txn:
+        assert txn.set_rows(hold.HISTORICAL_WINDOWS) == parked
+    assert r.run()["holds"].get("workspace_observations_pending") == 1
+    assert r.run()["holds"].get("workspace_observations_pending") == 1
+    assert r.run()["holds"].get("owner_keep") == 1
+    assert r.engine.listed == listed and not r.engine.deleted
+    asked = [path for pid, path in r.engine.asked if pid == "p-1"]
+    assert asked == ["/fixture/other0", "/fixture/other1"] * 2 + [
+        "/fixture/other2", "/fixture/other3", "/fixture/alias-b"]
+    assert "workspace-use checks" in hr.receipt(_walked(r.root))
+    assert "sessions' release" not in hr.receipt(_walked(r.root))
+    owner_keep.set_owner_keep(r.root, "task-4", keep=False, source=KEEP)
+    r.run()
+    r.run()
+    assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+    with store.open_store(r.root, write=False) as txn:
+        assert txn.set_rows(hold.HISTORICAL_WINDOWS) == {}
+
+
+def test_an_unordered_old_writer_alias_is_observed_after_the_window_opens(registrations, monkeypatch):
+    from ouroboros import delegate_workspace_hold as hold, owner_keep, store
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("legacy")
+    alias = "/fixture/old-writer"
+    r.engine.aliases = {alias: folder}
+    r.custody("run-o", "p-1")
+    seed_result(r.root, "task-legacy", document("task-legacy", "completed"))
+    original = r.engine.bound_registration
+    inserted = []
+
+    def bound(pid, store_id, root, *, release=False, candidate=""):
+        if not (release or candidate or inserted):
+            inserted.append(pid)
+            # Writers predating the order fact put the same ordinary run body without the ordinal.
+            with store.open_store(r.root, write=True) as txn:
+                txn.put_custody("run-legacy", vars(RunCustody(run_id="run-legacy", task_id="task-legacy",
+                    project_id="p-legacy", daemon_store_id="store-1", settled=True, execution_root=alias)), state="closed")
+            owner_keep.set_owner_keep(r.root, "task-legacy", keep=True, source=KEEP)
+        return original(pid, store_id, root, release=release, candidate=candidate)
+
+    monkeypatch.setattr(r.engine, "bound_registration", bound)
+    assert r.run()["holds"].get("owner_keep") == 1 and not r.engine.deleted
+    with store.open_store(r.root, write=False) as txn:
+        assert txn.get_row(hold.HISTORICAL_WINDOWS, '"p-1"\nrun-legacy') == {"same": True}
+    owner_keep.set_owner_keep(r.root, "task-legacy", keep=False, source=KEEP)
+    r.run()
+    assert r.engine.deleted == ["p-1"]
+
+
+def _started(r, name, folder, **started):
+    """Another project's run ``run-<name>`` in FOLDER through the custody events, settled at once: its order is the
+    one its STARTED took."""
+    from ouroboros import delegate_custody as c
+
+    task = f"task-{name}"
+    request = {"task_id": task, "project_id": f"p-{name}", "invocation_id": f"inv-{name}", "daemon_store_id": "store-1"}
+    seed_result(r.root, task, document(task, "completed"))
+    assert c.emit(r.root, c.START_REQUESTED, {**request, "registration_workspace": folder})
+    assert c.emit(r.root, c.STARTED, {**request, "run_id": f"run-{name}", **started})
+    assert c.emit(r.root, c.SETTLED, {"task_id": task, "run_id": f"run-{name}", "route": "r"})
+    return task
+
+
+@pytest.mark.parametrize("late_keep", [False, True])
+def test_legacy_alias_keepers_before_first_walk(registrations, monkeypatch, late_keep):
+    """Two settled, disposed users of an old registration were already out of custody's held set."""
+    from ouroboros import delegate_custody as c
+
+    r = registrations
+    pid = "p-1"
+    folder = r.engine.projects[pid] = r.minted("legacy-keepers")
+    artifact = Path(folder) / "result.txt"
+    artifact.write_bytes(b"retained work")
+    r.custody("run-o", pid)
+    tasks = []
+    aliases = ["/fixture/alias-a", "/fixture/alias-b"]
+    r.engine.aliases = dict.fromkeys(aliases, folder)
+    for n, alias in enumerate(aliases):
+        task = _started(r, f"legacy-{n}", alias, snapshot_id=f"snapshot-{n}")
+        assert c.emit(r.root, c.PATCH_DISPOSED, {"task_id": task, "run_id": f"run-legacy-{n}",
+                                                 "snapshot_id": f"snapshot-{n}", "disposition": "discarded"})
+        tasks.append(task)
+    for task in tasks[:1] if late_keep else tasks:
+        owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    if late_keep:
+        real = r.engine.bound_registration
+
+        def bound(project_id, store_id, root, *, release=False, candidate=""):
+            verdict = real(project_id, store_id, root, release=release, candidate=candidate)
+            if candidate == aliases[-1]:
+                owner_keep.set_owner_keep(r.root, tasks[-1], keep=True, source=KEEP)
+            return verdict
+
+        monkeypatch.setattr(r.engine, "bound_registration", bound)
+    assert r.run()["holds"].get("owner_keep") == 1 and not r.engine.deleted
+    assert {(pid, alias) for alias in aliases}.issubset(r.engine.asked)
+    assert owner_keep.is_kept(r.root, tasks[1])
+    owner_keep.set_owner_keep(r.root, tasks[0], keep=False, source=KEEP)
+    assert r.run()["holds"].get("owner_keep") == 1 and r.engine.projects[pid] == folder
+    owner_keep.set_owner_keep(r.root, tasks[1], keep=False, source=KEEP)
+    if late_keep:
+        monkeypatch.setattr(r.engine, "bound_registration", real)
+    r.run()
+    r.run()
+    assert r.engine.deleted == [pid] and artifact.read_bytes() == b"retained work"
+
+
+def test_a_matched_predecessor_survives_its_lost_relation_and_an_interrupted_intent(registrations, monkeypatch):
+    """The walk's first page holds a settled run in another spelling of the folder; the engine matched it. Later the
+    engine can no longer relate that spelling, and a release intent is interrupted: the run's Keep still holds."""
+    from ouroboros import delegate_registration_policy as policy, delegate_workspace_hold as hold
+
+    r = registrations
+    pid, alias = "p-1", "/fixture/prior-page"
+    folder = r.engine.projects[pid] = r.minted("prior-page")
+    payload = Path(folder) / "retained.txt"
+    payload.write_text("saved", encoding="utf-8")
+    r.engine.aliases = {alias: folder}
+    r.custody("run-o", pid)
+    task = _started(r, "prior-page", alias)
+    _started(r, "next-page", "/fixture/not-q")
+    monkeypatch.setattr(hold, "_STARTS_PER_PAGE", 1)
+
+    assert r.run()["holds"].get("workspace_observations_pending") == 1
+    assert r.engine.asked == [(pid, alias)] and r.engine.deleted == []
+    r.engine.aliases.clear()  # a later engine lookup can no longer establish the relation
+    owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    assert r.run()["holds"].get("owner_keep") == 1 and r.engine.deleted == []
+    owner_keep.set_owner_keep(r.root, task, keep=False, source=KEEP)
+
+    def interrupt(*_a, **_k):
+        raise SystemExit("legacy release intent saved")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "mark_release", interrupt)
+        with pytest.raises(SystemExit, match="legacy release intent saved"):
+            r.run()
+    assert _walked(r.root)["pending"]["project_id"] == pid and r.engine.deleted == []
+    owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    assert r.run()["holds"].get("owner_keep") == 1 and r.engine.deleted == []
+    owner_keep.set_owner_keep(r.root, task, keep=False, source=KEEP)
+    r.run()
+    r.run()
+    assert r.engine.deleted == [pid] and payload.read_text(encoding="utf-8") == "saved"
+
+
+def test_unconfirmed_legacy_folder_does_not_free_the_last_page(registrations):
+    r = registrations
+    r.engine.compares_candidates = False  # valid response from an engine without the comparison field
+    r.engine.projects["p-1"] = r.minted("unconfirmed-legacy")
+    r.custody("run-o", "p-1")
+    _started(r, "unconfirmed-legacy", "/fixture/unconfirmed-legacy")
+    assert r.run()["holds"].get("workspace_unconfirmed") == 1
+    assert r.engine.asked == [("p-1", "/fixture/unconfirmed-legacy")] and r.engine.deleted == []
+    r.engine.compares_candidates = True
+    r.run()
+    assert r.engine.deleted == ["p-1"]
+
+
+def test_recovering_an_intent_waits_with_the_observed_folder_users(registrations, monkeypatch):
+    """A restarted pass must not replace its addressed answer with the empty discovery map after done_at."""
+    from ouroboros import delegate_custody as c
+    from ouroboros import delegate_registration_policy as policy
+    from ouroboros import store
+    from ouroboros.delegate_workspace_hold import HISTORICAL_WINDOWS
+
+    r = registrations
+    pid, alias = "p-1", "/fixture/remembered-alias"
+    folder = r.engine.projects[pid] = r.minted("interrupted")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    r.engine.aliases = {alias: folder}
+    r.custody("run-o", pid, task="task-slow")
+    with store.open_store(r.root, write=True) as txn:
+        txn.put_custody("run-o", vars(r.rows[-1]), state="closed")
+    monkeypatch.setattr(delegate_custody_current, "runs", stored_runs)
+    task = _started(r, "u", alias, snapshot_id="snapshot-u")
+    maintenance_jobs.record(r.root, JOB, **{hr.WALK: {"threads": {}, "waiting": ["task-slow"],
+                                                      "threads_done_at": OLD}})
+    r.waits.add("task-slow")
+    r.run()
+    assert _walked(r.root)["deferred"] == {pid: ["task-slow"]} and _walked(r.root)["done_at"]
+    assert (pid, alias) in r.engine.asked
+
+    def windows():
+        with store.open_store(r.root, write=False) as txn:
+            return txn.set_rows(HISTORICAL_WINDOWS)
+
+    observed = windows()
+    assert set(observed) == {'!p-1', '"p-1"\nrun-u'}
+    assert c.emit(r.root, c.PATCH_DISPOSED, {"run_id": "run-u", "task_id": task, "snapshot_id": "snapshot-u",
+                                             "disposition": "discarded"})
+    r.waits.clear()
+
+    def interrupted(*args, **kwargs):
+        raise SystemExit("after saving the intent, before marking the release")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "mark_release", interrupted)
+        with pytest.raises(SystemExit, match="after saving the intent"):
+            r.run()
+
+    pending = {"project_id": pid, "root": folder, "store_id": "store-1", "shared": True}
+    assert _walked(r.root)["pending"] == pending
+    assert windows() == observed and not r.engine.deleted
+    owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    before = r.engine.listed
+    for _ in range(2):  # each pass reopens the saved state, with no observations from the interrupted pass in memory
+        report = r.run()
+        walked = _walked(r.root)
+        assert (windows(), walked.get("pending"), walked.get("deferred"), walked["registrations"]["held"]) == (
+            observed, pending, {pid: []}, {})
+        assert report["holds"].get("owner_keep") == 1 and not _outcomes(report)
+        assert r.engine.projects[pid] == folder and not r.engine.deleted and r.engine.listed == before
+        assert hr.owed(maintenance_jobs.job(r.root, JOB))
+
+    owner_keep.set_owner_keep(r.root, task, keep=False, source=KEEP)
+    r.run()
+    r.run()
+    walked = _walked(r.root)
+    assert "pending" not in walked and walked["deferred"] == {} and not windows()
+    assert walked["registrations"]["removed"] == 1 and r.engine.deleted == [pid]
+    assert pid not in r.engine.projects and artifact.read_text(encoding="utf-8") == "saved"
+    assert not hr.owed(maintenance_jobs.job(r.root, JOB))
+
+
+def _unordered(r, run_id, folder, *, store, task="", **facts):
+    """A settled run of another project as a body older than the start order wrote it: no STARTED ordinal."""
+    from ouroboros import store as current
+
+    if task:
+        seed_result(r.root, task, document(task, "completed"))
+    with current.open_store(r.root, write=True) as txn:
+        txn.put_custody(run_id, {**vars(RunCustody(run_id=run_id, task_id=task, project_id=f"p-{run_id}",
+                                                   daemon_store_id=store, settled=True, execution_root=folder)),
+                                 **facts}, state="closed")
+
+
+ENGINE_B = {"kind": "work", "descriptor": "engine-b"}  # a route other than the owned engine the fixture's Q is on
+# Starts no registration of the owned engine's store-1 can share (``may_share_registration`` says so) ...
+UNRELATED = {"other_store": {"store": "store-other"},
+             "other_route_same_store": {"store": "store-1", "engine_ref": {**ENGINE_B, "store": "store-1"}},
+             "other_route_unknown_store": {"store": "", "engine_ref": ENGINE_B},
+             "other_route_unproven_store": {"store": "store-1", "store_identity_unproven": True, "engine_ref": ENGINE_B}}
+# ... and ones it can: its store, an unknown one, and another store's name that is marked unproven.
+RELATED = {"own_store": {"store": "store-1"}, "unknown_store": {"store": ""},
+           "unproven_store": {"store": "store-other", "store_identity_unproven": True}}
+
+
+@pytest.mark.parametrize("hold_by", ["keep", "continue"])
+@pytest.mark.parametrize("seen_as", ["pending_patch", "live_task", "predecessor"])
+def test_an_alias_use_first_seen_for_a_passing_reason_holds_after_that_reason_ends(registrations, monkeypatch,
+                                                                                  seen_as, hold_by):
+    """The window's first observation sees a settled run in another spelling of Q's folder only because custody
+    holds it for its patch, or because its task is live. That reason ends later (the patch is resolved, the task
+    ends) while the run's Keep or Continue still holds: Q stays registered. Once that last hold ends, Q is released
+    once and its folder's files stay."""
+    from ouroboros import delegate_custody as c
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("passing")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    r.engine.aliases = {"/fixture/passing-alias": folder}
+    r.custody("run-o", "p-1")
+    patch = {"snapshot_id": "snapshot-u"} if seen_as == "pending_patch" else {}
+    task = _started(r, "u", "/fixture/passing-alias", **patch)  # started before the window: behind its cursor
+    holding = [True]
+    if hold_by == "keep":
+        owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    else:
+        monkeypatch.setattr(delegate_continuation, "still_continuable",
+                            lambda _drive, row, *_a, **_k: row.run_id == "run-u" and holding[0])
+    reason = "owner_keep" if hold_by == "keep" else "run_unsettled"
+    first = r.run(census={task} if seen_as == "live_task" else set())
+    assert first["holds"].get(reason) == 1 and not r.engine.deleted
+    if patch:
+        assert c.emit(r.root, c.PATCH_DISPOSED, {"run_id": "run-u", "task_id": task, "snapshot_id": "snapshot-u",
+                                                 "disposition": "discarded"})
+        assert stored_runs(r.root, "run_id=?", ("run-u",))["run-u"].patch_disposed == "discarded"
+    assert r.run()["holds"].get(reason) == 1, "the use left custody's held set or the census, not Q's holds"
+    assert not r.engine.deleted
+    if hold_by == "keep":
+        owner_keep.set_owner_keep(r.root, task, keep=False, source=KEEP)
+    holding[0] = False
+    r.run()
+    r.run()
+    assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+
+
+@pytest.mark.parametrize("shape, count, released", [
+    *((name, 65, True) for name in UNRELATED), *((name, 65, False) for name in RELATED),
+    ("own_project", 64, True), ("own_project", 65, True), ("own_store", 64, True)])
+def test_unordered_starts_defer_q_only_where_they_may_share_its_registration(registrations, shape, count, released):
+    """Unread outside users defer Q only until compared. Known foreign rows and Q's separately checked users
+    cost none of the outside page (even when the own rows fill it on the uncorrected code)."""
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("unordered")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    alias = "/fixture/unordered-alias"
+    r.engine.aliases = {alias: folder}
+    r.custody("run-o", "p-1")
+    facts = {**UNRELATED, **RELATED, "own_project": {"store": "store-1", "project_id": "p-1"}}[shape]
+    for n in range(count):
+        _unordered(r, f"run-old-{n:02}", alias if shape in UNRELATED else f"/fixture/elsewhere-{n}", **facts)
+    report = r.run()
+    if released:
+        assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+        assert alias not in [path for _pid, path in getattr(r.engine, "asked", [])]
+    else:
+        assert report["holds"].get("workspace_order_unproven") == 1 and not r.engine.deleted
+        assert len(r.engine.asked) == 64
+        r.run()
+        assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+        assert len(r.engine.asked) == 65  # no repeated comparisons of the answered first page
+        assert not hr.owed(maintenance_jobs.job(r.root, JOB))
+
+
+@pytest.mark.parametrize("late", ["insert", "rewrite"])
+def test_legacy_progress_rewinds_for_a_keeper_behind_the_saved_page(registrations, late):
+    """An older writer can insert a missing-id use or recover a different folder for a passed run.
+    Neither goes behind the cursor; Keep holds the registration until it ends (not the folder's files)."""
+    from ouroboros import store
+    from ouroboros.delegate_workspace_hold import HISTORICAL_WINDOWS
+
+    r = registrations
+    pid = "p-1"
+    folder = r.engine.projects[pid] = r.minted("unordered-rewind")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    alias = "/fixture/unordered-kept-alias"
+    r.engine.aliases = {alias: folder}
+    r.custody("run-o", pid)
+    for n in range(65):
+        _unordered(r, f"run-old-{n:02}", f"/fixture/elsewhere-{n}", store="store-1")
+    assert r.run()["holds"].get("workspace_order_unproven") == 1 and not r.engine.deleted
+    with store.open_store(r.root, write=False) as txn:
+        saved = txn.get_row(HISTORICAL_WINDOWS, "!" + pid)
+    assert saved["unordered_after"][1].endswith("run-old-63")
+    keep = "task-legacy-keeper"
+    if late == "insert":
+        # Null in both the SQL column and the fact body: absence cannot prove it was Q's own member.
+        _unordered(r, "run-early", alias, store="store-1", task=keep, project_id=None)
+        with store.open_store(r.root, write=True) as txn:
+            txn.conn.execute("UPDATE custody_runs SET project_id=NULL WHERE run_id='run-early'")
+    else:
+        _unordered(r, "run-old-00", alias, store="store-1", task=keep)
+    owner_keep.set_owner_keep(r.root, keep, keep=True, source=KEEP)
+    assert r.run()["holds"].get("owner_keep") == 1 and not r.engine.deleted
+    assert (pid, alias) in r.engine.asked
+    owner_keep.set_owner_keep(r.root, keep, keep=False, source=KEEP)
+    r.run()
+    r.run()
+    assert r.engine.deleted == [pid] and artifact.read_text(encoding="utf-8") == "saved"
+    assert not hr.owed(maintenance_jobs.job(r.root, JOB))
+    with store.open_store(r.root, write=False) as txn:
+        assert not txn.set_rows(HISTORICAL_WINDOWS)
+
+
+@pytest.mark.parametrize("keeper", list(RELATED))
+@pytest.mark.parametrize("late", [False, True])
+def test_a_related_unordered_keeper_holds_q_among_unrelated_unordered_starts(registrations, monkeypatch,
+                                                                            keeper, late):
+    """Other stores and engine routes left more unordered starts in Q's folder than one probe reads. A start without
+    order that may share Q (its store, an unknown or unproven one), already there or written by an older body after
+    the window opened, sorting after all of them, is still compared: its Keep holds Q, and Q goes once it ends."""
+    from ouroboros import delegate_workspace_hold as hold
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("kept-unordered")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    alias = "/fixture/kept-alias"
+    r.engine.aliases = {alias: folder}
+    r.custody("run-o", "p-1")
+    unrelated = list(UNRELATED.values())
+    for n in range(hold._STARTS_PER_PAGE + 1):
+        _unordered(r, f"run-other-{n:02}", alias, **unrelated[n % len(unrelated)])
+
+    def keeper_starts():
+        _unordered(r, "run-zkeeper", alias, task="task-keeper", **RELATED[keeper])
+        owner_keep.set_owner_keep(r.root, "task-keeper", keep=True, source=KEEP)
+
+    if late:
+        original, written = r.engine.bound_registration, []
+
+        def bound(pid, store, root, *, release=False, candidate=""):
+            if not (release or candidate or written):  # the binding read, outside the lock: the window is open
+                written.append(pid)
+                keeper_starts()
+            return original(pid, store, root, release=release, candidate=candidate)
+
+        monkeypatch.setattr(r.engine, "bound_registration", bound)
+    else:
+        keeper_starts()
+    assert r.run()["holds"].get("owner_keep") == 1 and not r.engine.deleted
+    owner_keep.set_owner_keep(r.root, "task-keeper", keep=False, source=KEEP)
+    r.run()
+    r.run()
+    assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+
+
+def _put_unordered(txn, run_id, **facts):
+    store_id = facts.pop("store", None)
+    body = {"run_id": run_id, "settled": True, **({"daemon_store_id": store_id} if store_id is not None else {}), **facts}
+    txn.put_custody(run_id, body, state="closed")
+
+
+def test_the_unordered_probe_seeks_by_index_and_unrelated_history_adds_no_work(tmp_path):
+    """The probe of starts without order reads by three index seeks, never a scan: the rows it returns and the work
+    it does stay the same however many such starts other stores and engine routes left."""
+    from ouroboros import delegate_workspace_hold as hold, store
+    from ouroboros.store_import import ensure_current_store
+
+    ensure_current_store(tmp_path, with_children=False)
+
+    def probe(txn):
+        steps, statements = [], []
+        txn.conn.set_progress_handler(lambda: steps.append(1), 1)  # one per SQLite VM instruction
+        txn.conn.set_trace_callback(statements.append)
+        try:
+            rows = [row[2] for row in hold._unordered(txn, {"daemon_store_id": "store-1"}, "p-1", hold._STARTS_PER_PAGE + 1)]
+        finally:
+            txn.conn.set_progress_handler(None, 1)
+            txn.conn.set_trace_callback(None)
+        plans = [row[3] for sql in statements if "FROM custody_runs" in sql
+                 for row in txn.conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        return rows, len(steps), plans
+
+    unrelated = list(UNRELATED.values())
+    with store.open_store(tmp_path, write=True) as txn:
+        for n, shape in enumerate(("own_store", "unknown_store", "own_store")):
+            _put_unordered(txn, f"mine-{n}", **RELATED[shape])
+        probe(txn)  # its statements prepared once
+        before = probe(txn)
+        for n in range(2000):
+            _put_unordered(txn, f"another-{n:04}", **unrelated[n % len(unrelated)])
+            _put_unordered(txn, f"own-{n:04}", store="store-1", project_id="p-1")
+        after = probe(txn)
+    assert before[0] == after[0] == ["mine-0", "mine-2", "mine-1"]
+    # Stepping over the 2000 would cost at least one instruction each; a seek's own count varies by a few.
+    assert abs(after[1] - before[1]) <= 8, ("unrelated and own unordered starts cost the probe nothing", before, after)
+    assert len(after[2]) == 4 and all(plan.startswith("SEARCH custody_runs USING INDEX custody_started_unordered")
+                                      for plan in after[2]), after[2]
+
+
+@pytest.mark.parametrize("engine", [{"daemon_store_id": "store-1"},
+                                    {"daemon_store_id": "store-1",
+                                     "engine_ref": {"kind": "work", "descriptor": "engine-a", "store": "store-1"}}])
+def test_the_unordered_probe_reads_every_start_that_may_share_and_skips_only_proven_strangers(tmp_path, engine):
+    """Against ``may_share_registration`` itself, for a registration of the owned engine and of a work engine: the
+    probe reads every start without order that may share it, and leaves out only what the start's own facts prove
+    cannot (another route, another known store from the run or its engine reference). Facts that settle no route are
+    read for everyone."""
+    import json
+
+    from ouroboros import delegate_workspace_hold as hold, store
+    from ouroboros.execution_domain import may_share_registration
+    from ouroboros.store_import import ensure_current_store
+
+    a, b = {"kind": "work", "descriptor": "engine-a"}, {"kind": "work", "descriptor": "engine-b"}
+    shapes = {
+        "owned-same": {"store": "store-1"}, "owned-other": {"store": "store-other"}, "owned-empty": {"store": ""},
+        "owned-missing": {}, "owned-unproven": {"store": "store-other", "store_identity_unproven": True},
+        "a-same": {"store": "store-1", "engine_ref": {**a, "store": "store-1"}},
+        "a-other": {"store": "store-other", "engine_ref": a}, "a-unknown": {"engine_ref": a},
+        "a-ref-same": {"store": "", "engine_ref": {**a, "store": "store-1"}},
+        "a-ref-other": {"engine_ref": {**a, "store": "store-other"}},
+        "a-ref-other-unproven": {"store_identity_unproven": True, "engine_ref": {**a, "store": "store-other"}},
+        "b-same": {"store": "store-1", "engine_ref": {**b, "store": "store-1"}}, "b-unknown": {"engine_ref": b},
+        "b-unproven": {"store": "store-1", "store_identity_unproven": True, "engine_ref": b},
+        "work-unnamed": {"store": "store-1", "engine_ref": {"kind": "work"}},
+        "peer": {"engine_ref": {"kind": "peer", "place_id": "place", "link_id": "link"}},
+        "string-ref": {"store": "store-1", "engine_ref": "engine-a"},
+    }
+    unsettled = {"numbered-descriptor": {"store": "store-1", "engine_ref": {**a, "descriptor": 7}},
+                 "top-level-kind": {"store": "store-1", **a}, "numbered-store": {"store": 5}}
+    ensure_current_store(tmp_path, with_children=False)
+    with store.open_store(tmp_path, write=True) as txn:
+        for name, facts in {**shapes, **unsettled}.items():
+            _put_unordered(txn, name, **dict(facts))
+        # A row is excluded as this registration's own only when both project facts agree.
+        ref = engine.get("engine_ref")
+        _put_unordered(txn, "self-run", store="store-1", project_id="p-1", engine_ref=ref)
+        _put_unordered(txn, "neighbor-run", store="store-1", project_id="p-10", engine_ref=ref)
+        _put_unordered(txn, "unbound-run", store="store-1", engine_ref=ref)
+        txn.conn.execute("UPDATE custody_runs SET project_id='p-1' WHERE run_id='unbound-run'")
+        txn.conn.execute("INSERT INTO custody_runs(run_id,task_id,project_id,invocation_id,state,facts,updated_at) "
+                         "VALUES ('corrupt','','','','closed','{not json','')")
+        read = {row[2] for row in hold._unordered(txn, engine, "p-1", 100)}
+        bodies = {run_id: json.loads(raw) for run_id, raw in txn.custody_raw_rows("run_id<>'corrupt'").items()}
+    related = {run_id for run_id, body in bodies.items()
+               if run_id != "self-run" and may_share_registration(body, engine)}
+    assert related <= read, "a start that may share is never left out"
+    assert read - related <= set(unsettled) | {"corrupt"}, "beyond those, only facts the index cannot settle"
+    assert {"corrupt", "numbered-descriptor", "top-level-kind"} <= read, "an unsettled route is read for everyone"
+    assert "self-run" not in read and {"neighbor-run", "unbound-run"} <= read
+    strangers = {"owned-other", "a-ref-other", "b-same", "b-unknown", "b-unproven", "peer", "work-unnamed"}
+    assert not strangers & read and strangers <= set(bodies) - related
 
 
 def test_a_waiting_tasks_counted_release_is_not_counted_again_when_it_is_asked_again(monkeypatch):
@@ -1279,3 +1865,135 @@ def test_the_receipt_reaches_the_owners_chat_once(owner_chat):  # noqa: F811
                  "1 project disappeared after a request whose answer was lost"):
         assert fact in row["text"], (fact, row["text"])
     assert "project_has" not in row["text"], "engine codes reach the owner in words"
+
+
+def test_a_matched_alias_user_outlives_arrivals_and_its_spellings_new_folder(registrations, monkeypatch):
+    """A kept run in another spelling of Q's folder is matched by the engine, and three unrelated starts arrive while
+    the walk asks, so the pass ends before its page is answered: the match is kept at once. Later that spelling names
+    another folder and a second run uses it: asked afresh, it holds nothing, while the kept run still holds Q. Once
+    its Keep is withdrawn Q goes once and its folder's files stay."""
+    from ouroboros import delegate_workspace_hold as hold, store
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("arrivals")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    alias = "/fixture/arrivals-alias"
+    r.engine.aliases = {alias: folder}
+    r.custody("run-o", "p-1")
+    task = _started(r, "kept", alias)
+    owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    real, arrivals = r.engine.bound_registration, []
+
+    def bound(project_id, store_id, root, *, release=False, candidate=""):
+        if candidate and len(arrivals) < 3:  # each question meets one more start, read only after it
+            arrivals.append(_started(r, f"arrival-{len(arrivals)}", f"/fixture/elsewhere-{len(arrivals)}"))
+        return real(project_id, store_id, root, release=release, candidate=candidate)
+
+    monkeypatch.setattr(r.engine, "bound_registration", bound)
+    assert r.run()["holds"].get("run_unsettled") == 1 and not r.engine.deleted
+    with store.open_store(r.root, write=False) as txn:
+        assert txn.get_row(hold.HISTORICAL_WINDOWS, '"p-1"\nrun-kept') == {"same": True}, "kept before the pass ended"
+    r.engine.aliases = {alias: "/fixture/another-folder"}  # the same spelling, another folder now
+    _started(r, "second", alias)
+    assert r.run()["holds"].get("owner_keep") == 1 and not r.engine.deleted
+    assert r.engine.asked.count(("p-1", alias)) == 2, "the second run was asked; the matched one never again"
+    owner_keep.set_owner_keep(r.root, task, keep=False, source=KEEP)
+    r.run()
+    r.run()
+    assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+
+
+@pytest.mark.parametrize("envelope", ["inline", "referenced", "thread_turn", "unreadable"])
+def test_an_older_start_is_asked_where_its_envelope_says_it_ran(registrations, envelope):
+    """A settled START of another project recorded before the workspace fact, with no execution folder: a readonly
+    review seat or helper, or a thread's turn. Its envelope names the scope root it ran in, the engine rules that root
+    out and Q goes on that pass: no observation waits for a word nobody can give. A body that cannot be read is no
+    proof of non-use: Q stays registered."""
+    from ouroboros import delegate_custody as c
+    from ouroboros.observability import write_blob
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("older-readonly")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    r.custody("run-o", "p-1")
+    body = {"prompt": "review", "mode": "ask", "access": "readonly",
+            "scope": {"kind": "project", "root": "/fixture/review-root"},
+            **({"_use_thread": True, "_thread_id": "thread-1"} if envelope == "thread_turn" else {})}
+    ref = write_blob(r.root, body, kind="json")
+    source = {"inline": {"request": body}, "thread_turn": {"request": body}, "referenced": {"request_ref": ref},
+              "unreadable": {"request_ref": {**ref, "sha256": "0" * 64}}}[envelope]
+    task = "task-older"
+    seed_result(r.root, task, document(task, "completed"))
+    request = {"task_id": task, "project_id": "p-older", "invocation_id": "inv-older", "daemon_store_id": "store-1"}
+    assert c.emit(r.root, c.START_REQUESTED, {**request, **source})
+    assert c.emit(r.root, c.STARTED, {**request, "run_id": "run-older"})
+    assert c.emit(r.root, c.SETTLED, {"task_id": task, "run_id": "run-older", "route": "r"})
+    if envelope == "unreadable":
+        for _ in range(2):
+            assert r.run()["holds"].get("workspace_unconfirmed") == 1 and not r.engine.deleted
+        return
+    r.run()
+    assert ("p-1", "/fixture/review-root") in getattr(r.engine, "asked", []), "asked where its envelope says it ran"
+    assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+
+
+def test_an_exact_user_named_only_by_its_referenced_request_holds_after_its_page_and_a_restart(registrations,
+                                                                                              monkeypatch):
+    """A settled START of another project whose complete referenced request names Q's exact folder (an explicit
+    execution override; no recorded workspace, no execution root, nothing holds or links it): the exact-folder index
+    cannot see it, so only the walk's page finds it. Its page is answered (``same`` by equality) and passed, and a Keep
+    lands on its task afterwards. New passes, each reopening the observation from the store as after a restart, hold Q
+    until that Keep is withdrawn; then Q goes once and its folder's files stay."""
+    from ouroboros import delegate_custody as c, delegate_workspace_hold as hold, store
+    from ouroboros.observability import write_blob
+    from ouroboros.store_hot_facts import CUSTODY_WORKSPACE
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("exact-referenced")
+    artifact = Path(folder) / "retained.txt"
+    artifact.write_text("saved", encoding="utf-8")
+    r.custody("run-o", "p-1")
+    body = {"prompt": "work", "mode": "agent", "access": "workspace_write",
+            "scope": {"kind": "project", "root": "/fixture/u-scope"},
+            "execution": {"isolation": "live", "delegated": True, "workspaceRoot": folder}}
+    task = "task-u"
+    seed_result(r.root, task, document(task, "completed"))
+    request = {"task_id": task, "project_id": "p-u", "invocation_id": "inv-u", "daemon_store_id": "store-1"}
+    assert c.emit(r.root, c.START_REQUESTED, {**request, "request_ref": write_blob(r.root, body, kind="json")})
+    assert c.emit(r.root, c.STARTED, {**request, "run_id": "run-u"})
+    assert c.emit(r.root, c.SETTLED, {"task_id": task, "run_id": "run-u", "route": "r"})
+    _started(r, "later", "/fixture/not-q")  # the next page
+    monkeypatch.setattr(hold, "_STARTS_PER_PAGE", 1)
+    assert r.run()["holds"].get("workspace_observations_pending") == 1 and not r.engine.deleted
+    with store.open_store(r.root, write=False) as txn:
+        assert txn.get_row(hold.HISTORICAL_WINDOWS, "!p-1")["after"][1] == "run-u", "its page was answered and passed"
+        indexed = txn.conn.execute(f"SELECT registration_workspace, ({CUSTODY_WORKSPACE}) FROM custody_runs "
+                                   "WHERE run_id='run-u'").fetchone()
+    assert folder not in tuple(indexed), "the exact-folder index cannot find it: only its referenced request names it"
+    owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    for _ in range(2):
+        assert r.run()["holds"].get("owner_keep") == 1 and not r.engine.deleted, "its Keep must hold Q"
+    owner_keep.set_owner_keep(r.root, task, keep=False, source=KEEP)
+    r.run()
+    r.run()
+    assert r.engine.deleted == ["p-1"] and artifact.read_text(encoding="utf-8") == "saved"
+
+
+def test_an_exact_use_the_folder_index_finds_adds_no_window_row(registrations):
+    """A settled START of another project recorded Q's exact folder: the exact-folder index finds it on every pass,
+    so the walk's window keeps no row for it, and its Keep holds Q until withdrawn."""
+    from ouroboros import delegate_workspace_hold as hold, store
+
+    r = registrations
+    folder = r.engine.projects["p-1"] = r.minted("exact-indexed")
+    r.custody("run-o", "p-1")
+    task = _started(r, "exact", folder)
+    owner_keep.set_owner_keep(r.root, task, keep=True, source=KEEP)
+    assert r.run()["holds"].get("owner_keep") == 1 and not r.engine.deleted
+    with store.open_store(r.root, write=False) as txn:
+        assert set(txn.set_rows(hold.HISTORICAL_WINDOWS)) == {"!p-1"}, "no row beside the cursor"
+    owner_keep.set_owner_keep(r.root, task, keep=False, source=KEEP)
+    r.run()
+    assert r.engine.deleted == ["p-1"]

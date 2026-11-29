@@ -42,7 +42,6 @@ from ouroboros.context_input_selection import (
     _validate_declared_input_task,
     declared_receipt_section,
     development_required,
-    development_resident,
     required_book_unavailable,
     wake_start_checkpoint,
 )
@@ -839,26 +838,59 @@ def build_recent_sections(memory: Memory, env: Any, task_id: str = "") -> List[s
     return list(memory.recent_activity_sections(task_id))
 
 
-def _section_root_for(env: Any, ctx: Any) -> str:
+def _actor_reads(ctx: Any, task: Any, root: str, path: str) -> bool:
+    """Whether this actor's own ``read_file`` would open ``root:path`` as asked. Not where its task contract
+    disables the tool (``registry_guards._disabled_tools``: refused at dispatch whether or not the schema is shown).
+    A Presence turn under its binding's capability ceiling reads it where the ceiling grants ``read_file`` with its
+    ``path`` left to the caller and its ``root`` left to it or fixed to this one (a bound argument reads what the
+    host fixed, whatever address is asked) and the read path's own admission admits the address
+    (``core_file_tools.read_admission``). An actor whose reader cannot be told counts as having none."""
+    try:
+        from types import SimpleNamespace
+
+        from ouroboros.contracts.task_contract import canonical_tool_name
+        from ouroboros.presence_authority import presence_ceiling_from_context
+        from ouroboros.tools.registry_guards import _disabled_tools
+
+        task = task if isinstance(task, dict) else {}
+        actor = ctx if ctx is not None else SimpleNamespace(task_metadata=task, task_contract=task.get("task_contract"))
+        if "read_file" in _disabled_tools(actor):
+            return False
+        if (ceiling := presence_ceiling_from_context(ctx)) is None:
+            return True
+        from ouroboros.tools.core_file_tools import read_admission
+
+        grant = next((grant for grant in ceiling.tool_grants if canonical_tool_name(grant.name) == "read_file"), None)
+        fixed = {str(binding.argument_path[0]): binding for binding in grant.bindings if binding.argument_path} if grant else {}
+        return (grant is not None and "path" not in fixed and read_admission(ctx, root, path)[2] is None
+                and ("root" not in fixed or (fixed["root"].source, fixed["root"].static_value) == ("static", root)))
+    except Exception:
+        log.debug("actor's reader unreadable; it is told of none", exc_info=True)
+        return False
+
+
+def _section_root_for(env: Any, ctx: Any, task: Any = None) -> str:
     """Where relocated host sections are retained; empty when this actor could not read them back.
 
-    A section-floor pointer is a ``read_file(root='artifact_store', ...)``. A Presence
-    turn runs under its binding's capability ceiling; when that ceiling does not grant
-    ``read_file`` the pointer would name a source the actor cannot resolve, so its host
-    sections stay whole instead (BIBLE P1: a disclosure names a resolvable source), all
-    but the optional attachments (``memory_floor.OPTIONAL_STEPS``): short of room, one
-    keeps its heading, named unavailable to this actor, with no path to read.
+    A section-floor pointer is a ``read_file(root='artifact_store', ...)`` of a retained capture. An actor whose
+    contract disables ``read_file``, and a Presence turn whose capability ceiling does not grant the tool or admits
+    no read of the artifact store's retained captures, would be pointed at a source it cannot resolve, so its host
+    sections stay whole instead (BIBLE P1: a disclosure names a resolvable source), the Body Map among them, all but
+    the optional attachments (``memory_floor.OPTIONAL_STEPS``): short of room, one keeps its heading, named
+    unavailable to this actor, with no path to read.
     """
-    try:
-        from ouroboros.presence_authority import presence_ceiling_allows_tool, presence_ceiling_from_context
+    retained = "source_handles/context_checkpoints/host-section.md"
+    return str(env.drive_root) if _actor_reads(ctx, task, "artifact_store", retained) else ""
 
-        ceiling = presence_ceiling_from_context(ctx)
-    except Exception:
-        log.debug("presence ceiling unreadable; host sections stay whole", exc_info=True)
-        return ""
-    if ceiling is not None and not presence_ceiling_allows_tool(ceiling, "read_file"):
-        return ""
-    return str(env.drive_root)
+
+def _manuals_readable(ctx: Any, task: Any = None) -> bool:
+    """Whether this actor can follow the Body Map's addresses with ``read_file`` as the Map's reader line says: a
+    Presence ceiling that grants the tool admits exactly the addresses the Map names
+    (``presence_authority.presence_ceiling_allows_binding``). Otherwise the Map says so instead of naming a call
+    that would be refused or answered with another file."""
+    from ouroboros.reference_books import BOOK_ENTRYPOINTS
+
+    return _actor_reads(ctx, task, "system_repo", BOOK_ENTRYPOINTS["architecture"])
 
 
 def _connections(tool_registry: Any, task: Dict[str, Any]) -> Tuple[str, str]:
@@ -940,18 +972,25 @@ def _capture_context_core(
     supplementary_messages: List[Dict[str, Any]] = []
     base_prompt, base_prompt_source = _read_governance_source(env, _BASE_PROMPT_PATH, _BASE_PROMPT_FALLBACK)
     bible_md, bible_source = _read_governance_source(env, "BIBLE.md")
-    from ouroboros.reference_books import BOOK_ENTRYPOINTS, compose_book, load_reference_book
+    from ouroboros import reference_books
 
-    books, book_text, book_errors = [], {}, []
-    for book_id, entrypoint in BOOK_ENTRYPOINTS.items():
+    # One resident Body Map for every mode and focus, rendered once from both books' sources (BIBLE P1). The
+    # manuals behind it are read on demand; only a task's own requirement sends the whole handbook (section_floor).
+    required = development_required(task)
+    books, book_errors = {}, []
+    for book_id, entrypoint in reference_books.BOOK_ENTRYPOINTS.items():
         try:
-            book = load_reference_book(env.repo_dir, book_id, read_bytes=lambda path: env.repo_path(path).read_bytes())
-            books.append(book)
-            book_text[book_id] = compose_book(book)
+            books[book_id] = reference_books.load_reference_book(
+                env.repo_dir, book_id, read_bytes=lambda path: env.repo_path(path).read_bytes())
         except (OSError, ValueError) as exc:
             log.warning("Reference book unavailable (%s): %s", entrypoint, exc)
             book_errors.append(f"Reference book source unavailable: {entrypoint}. {exc}. Full context is not established.")
-            book_text[book_id] = ""
+    body_map, body_map_parts = "", ""
+    if "architecture" in books:
+        map_view, body_map_parts = reference_books.body_map(books["architecture"], books.get("development"),
+                                                            readable=_manuals_readable(ctx, task))
+        body_map = map_view.text
+    development_md = reference_books.compose_book(books["development"]) if required and "development" in books else ""
     from ouroboros.context_layout import task_design_navigation
 
     # DESIGN follows the selected body, not document names or task prose. Capture its
@@ -993,14 +1032,6 @@ def _capture_context_core(
 
         seen = reach(canonical_root)
     view_spec, view, view_json = _capture_memory_view(task, canonical_root, ctx, declared=declared)
-
-    # Max keeps the full capability/WHY map even for external work: binding a
-    # folder changes tools' default target, not the mind's knowledge of its body.
-    # Its handbook follows the subject of the work (BIBLE P1); Low/Nano and children
-    # receive both books' authored orientation through the same captured-source projection.
-    # A direct requirement is not a subject: fitting reads the subject's default, then adds the book (section_floor).
-    required = development_required(task)
-    docs_need_development = development_resident(task, design_ctx, subject_only=required)
 
     semi_stable_parts, subagent_catalog = [], None
     try:
@@ -1188,21 +1219,21 @@ def _capture_context_core(
         base_prompt=base_prompt,
         base_prompt_source=base_prompt_source,
         bible_source=bible_source, bible_md=bible_md,
-        architecture_md=book_text["architecture"],
-        development_md=book_text["development"],
+        body_map=body_map, body_map_parts=body_map_parts,
+        development_md=development_md,
         semi_stable_text=semi_stable_text,
         dynamic_text="\n\n".join(dynamic_parts),
         semi_stable_sections=capture_sections(semi_stable_parts, prefix="stable"),
         dynamic_head_sections=capture_sections(head_parts, prefix="head"),
         dynamic_sections=capture_sections(dynamic_parts, prefix="dynamic"),
-        section_root=_section_root_for(env, ctx), section_task_id=str(task.get("id") or ""),
+        section_root=_section_root_for(env, ctx, task), section_task_id=str(task.get("id") or ""),
         user_content_json=json.dumps(_first_user_content(task, env, attachment_facts=attachment_facts),
                                      ensure_ascii=False, sort_keys=True),
         initial_attachment_facts=attachment_facts,
-        docs_need_development=docs_need_development, development_required=required,
-        reference_books=tuple(books),
+        development_required=required,
+        reference_books=tuple(books.values()),
         reference_book_errors=tuple(book_errors),
-        compact_reference_docs=is_child,
+        delegated_focus=is_child,
         dynamic_head_text="\n\n".join(head_parts),
         memory_view_json=view_json, memory_view_sequence=view.chronicle_sequence,
         supplementary_messages_json=json.dumps(supplementary_messages, ensure_ascii=False, sort_keys=True),

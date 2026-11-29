@@ -284,7 +284,7 @@ export function createChatInstance({
         enhanceMarkdown: enhanceMountedMarkdown,
         showToast,
         fetchDetail: fetchTaskDetailStrict,
-        onDomWrite: withStableViewport,
+        onDomWrite: withStableViewport, reading: () => reading,
         isMain, chatId, projectId,
         insertMessageNode,
         onQuestionsChanged: mainWaiting?.refresh,
@@ -610,7 +610,7 @@ export function createChatInstance({
     // Text fitting changes layout a frame later; a follower lands again.
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
     const reading = createChatReadingPosition({
-        feed: messagesDiv, alive: () => !destroyed,
+        feed: messagesDiv, alive: () => !destroyed, band,
         afterWrite: () => { rowSleep.flush(); roomWork?.update(); }, activity: () => { _hasNewActivity = true; },
         updateButton: updateScrollButton,
         visible: () => !destroyed && isInstanceVisible(),
@@ -2594,7 +2594,7 @@ export function createChatInstance({
         if (leaving || !page.getClientRects().length) return false;
         // Stage only changed CSS properties; then apply the measurements in one timeline transaction.
         const changes = [];
-        const setProperty = (name, value) => page.style.getPropertyValue(name) !== value && (changes.push([name, value]), true);
+        const setProperty = (name, value, el = page) => el.style.getPropertyValue(name) !== value && (changes.push([el, name, value]), true);
         const shortMoved = syncShortRoom(page);
         let chromeMoved = false;
         if (pageHeader && messagesDiv) {
@@ -2613,17 +2613,15 @@ export function createChatInstance({
                     + box(inputArea).height - box(input).height)}px`);
             }
         }
+        // The scrollbar the feed draws (none where scrollbars overlay the page), on the room that holds its bar: its rows
+        // give the lane back at their inline end, keeping the bar's edges (style.css "A wide room reads in one column").
+        setProperty('--chat-feed-lane', `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`, focusPanel || page);
         placeRoomEdges(pageHeader, inputArea);  // a room's edges end at its capsules (page_header.js)
         if (changes.length || shortMoved) {
-            const write = () => { for (const [name, value] of changes) page.style.setProperty(name, value); };
+            const write = () => { for (const [el, name, value] of changes) el.style.setProperty(name, value); };
             const apply = () => preserveStickiness ? withStableViewport(write) : write();
             if ((chromeMoved || shortMoved) && composer) composer.remeasureInput(apply);
             else if (changes.length) apply();
-        }
-        // The scrollbar this feed draws (none where scrollbars overlay the page): a Project's focus corners keep off it.
-        if (asPanel) {
-            const lane = `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`;
-            if (lane !== page.style.getPropertyValue('--chat-feed-lane')) page.style.setProperty('--chat-feed-lane', lane);
         }
         updateScrollButton();
     }
