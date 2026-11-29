@@ -92,6 +92,7 @@ def result_contract_words() -> Tuple[list, list, list]:
     the packet's and a retrieving seat's composition). The rubric (a guide), the request, the reply, the produced
     material and the receipts are data."""
     from ouroboros.owner_words import reviewer_words_material
+    from ouroboros.review_evidence_sections import readings_words_material
     from ouroboros.review_words import words_material
     from ouroboros.tools.review_multi_model import triad_stable_head
 
@@ -100,7 +101,8 @@ def result_contract_words() -> Tuple[list, list, list]:
                     {"retained": "⟨copy⟩"}, {"retained_gap": "⟨why⟩"}, {"link": "⟨link text⟩"})],
                 "issues": ["⟨issue⟩"], "effects": [{"tool": "⟨tool⟩", "receipt": "⟨receipt⟩", "host_notes": ["⟨note⟩"]}],
                 "words_section": "⟨source words⟩", "contents_section": "⟨excerpts⟩"}
-    own = [RESULT_CHECKLIST_SECTION, *heads, _SUBJECT_HEAD, *_ASK_WORDS.values(), *reviewer_words_material(),
+    own = [RESULT_CHECKLIST_SECTION, *heads, _SUBJECT_HEAD, *_ASK_WORDS.values(), *readings_words_material(),
+           *reviewer_words_material(),
            *words_material(RESULT_WORDS_SOURCE), *(answer_text(reply=reply, produced=material, verification="⟨verification⟩")
              for reply, material in (("⟨reply⟩", produced), ("", {})))]
     return (own, [RESULT_USER_TURN, triad_stable_head(RESULT_LAYER, ""), _packet_prompt("⟨head⟩", "⟨subject⟩")],
@@ -232,7 +234,8 @@ def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = F
     lines = [f"[Result review] This exact result was reviewed (record {record.get('record_id')}: {aggregate}) before "
              "what was asked last changed; its reviewers did not see these words of your human:"]
     lines += [f"- {text}".replace("\n", "\n  ") for text in words] or [  # each whole and dated, every one
-        "- (the request changed: its claims, contract or readings; no row of your human is new to that review)"]
+        "- (the request changed: its claims, contract, readings or the room's late reviews; no row of your human is new "
+        "to that review)"]
     found = _outcome_lines(record) if outcome else []
     if found:
         lines += ["What that review found:", *found]

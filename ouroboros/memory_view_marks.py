@@ -28,7 +28,7 @@ def _mark_target(target: Any) -> str:
     if target.get("kind") == "chronicle":
         return f"node {target.get('id')}"
     if target.get("kind") == "chat_row" and target.get("row_sha256"):
-        return chat_chain.format_address(dict(target))
+        return chat_chain.address_text(dict(target))  # an incomplete address reads "?", never breaking the view
     if target.get("kind") == "task":
         return f"task {target.get('task_id')}"
     location = f" at {target['location']}" if target.get("location") else ""

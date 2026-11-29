@@ -79,7 +79,8 @@ def test_the_mark_tool_text_says_who_sees_a_mark_on_every_route():
     # What a release does to my human's row, read where the code makes it (the marked-row test below).
     assert ("If I release a mark on my human's row, it stops bringing the row when the host next gathers their words "
             "for a work; other sources may still carry it") in schema["description"]
-    assert "A mark on a task, a record or a source carries no chat row." in schema["description"]
+    assert ("Only a chat-row target carries one of my human's rows, a source addressed by a row included; a mark on "
+            "a task or a record carries none.") in schema["description"]
     integrating = {role for role, spec in ROLE_DEFAULTS.items() if spec.marks == "all"}
     helpers = {role for role, spec in ROLE_DEFAULTS.items() if spec.marks == "room_and_global"}
     assert integrating == {"integrator", "consciousness", "presence"} and helpers == {"child", "nanny"}
@@ -128,6 +129,8 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     theirs = json.loads(_memory_mark(ctx, address=rows["cm-1"], text="Their standing ask", quote="old cookie"))
     assert json.loads(_memory_mark(ctx, address=rows["out-1"], text="My own promise"))["ok"]
     assert json.loads(_memory_mark(ctx, task_id="root0001", text="A lesson on my own task"))["ok"]
+    note = json.loads(_chronicle_write(ctx, kind="note", text="A note of my own"))
+    assert json.loads(_memory_mark(ctx, node_id=note["node_id"], text="A lesson on my own note"))["ok"]
     room = create_project(tmp_path, "quotas", name="Quotas")["chat_id"]
     bind_task_to_project(tmp_path, "work0003", "quotas", room, origin={"absent": "system"})
 
@@ -155,6 +158,7 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     assert carried("work0002") == []  # released: the row no longer rides with this work's words
     released = _memory_read(ctx, node_id=theirs["mark_id"])
     assert "Their standing ask" in released and "scope it wider" in released  # the mark and its reason stay readable
-    assert any(row.get("client_message_id") == "cm-1" for _address, row, _pos in chat_chain.iter_rows(tmp_path))
+    by_address = _memory_read(ctx, room_id="1", rows=True, **{"from": rows["cm-1"], "to": rows["cm-1"]})
+    assert "Keep the old cookie name" in by_address  # the row itself, read by its own address after the release
     assert json.loads(_memory_mark(ctx, address=rows["cm-1"], text="For every work", scope="global"))["ok"]
     assert carried("work0003") == [("marked", ts, "Keep the old cookie name")]  # a global mark: every work
