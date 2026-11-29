@@ -526,12 +526,13 @@ def _subject_changed_paths(frozen: Any, target_repo) -> tuple[str, str]:
     return changed, _build_preflight_staged(target_repo, fallback=changed)
 
 
-def _review_history_brief(ctx: ToolContext, frozen: Any, rebuttal: str = "") -> str:
-    """Bind the shared cold dispute before any seat is prepared."""
+def _review_history_brief(ctx: ToolContext, frozen: Any, rebuttal: str = "") -> dict:
+    """Bind the shared cold dispute before any seat is prepared; its two renderings for the packet's fit ladder
+    (``review_history_brief.history_choice``)."""
     from ouroboros.review_history import prepare_history
-    from ouroboros.tools.review_helpers import review_history_brief
+    from ouroboros.review_history_brief import history_choice
 
-    return review_history_brief(
+    return history_choice(
         prepare_history(ctx, frozen, rebuttal), drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
         repo_root=frozen.spec.root if frozen is not None else getattr(ctx, "repo_dir", None), task_id=str(ctx.task_id or ""))
 
@@ -622,7 +623,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         _handle_review_block_or_warning(ctx, blocked_msg, "Review checklist failed to load; nothing was reviewed and the outcome returns before Git. ")
         return None, None, True
 
-    review_history_section = _review_history_brief(ctx, frozen, review_rebuttal)
+    history = _review_history_brief(ctx, frozen, review_rebuttal)
+    review_history_section = history["whole"]  # every round whole unless the packet cannot hold them (A2_REWORK 12)
 
     touched_paths = [f.strip() for f in review_changed.strip().splitlines() if f.strip()]
 
@@ -731,6 +733,12 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         words_section = words.omission()
     if task_evidence or words_section:
         _assemble_prompt.compact_optional_evidence = _compact_task_evidence
+
+    def _shorten_history(reason: str) -> None:  # the fit ladder's measured unfit, or an unevidenced window
+        nonlocal review_history_section
+        from ouroboros.review_history_brief import shortened
+        review_history_section, _assemble_prompt.shorten_history = shortened(history, reason), None
+    _assemble_prompt.shorten_history = _shorten_history if history["choice"] else None
 
     def _fallback():  # the older selection, with evidence compaction undone: it may fit beside it whole
         nonlocal governance, task_evidence_compact, words_section

@@ -77,7 +77,35 @@ _HISTORY_WORDS = {
              "is that seat's decision row below, verbatim; `read` opens the whole original.\n\n```json\n{index}\n```\n",
     "other_checkout": "another checkout's round: its decisions are verbatim in the index below, its whole text "
                       "behind their sources and the record's reader `read`",
+    # Why a seat reads other checkouts' rounds shortened (A2_REWORK 12, Fable D5: whole unless it cannot hold them).
+    "shortened_unfit": "\nOther checkouts' rounds above are shortened because the whole reading does not fit this "
+                       "seat's window: their decisions are verbatim in the index, their letters behind their sources.\n",
+    "shortened_unknown": "\nOther checkouts' rounds above are shortened because this seat's window is not evidenced "
+                         "(the conservative reading): their decisions are verbatim in the index, their letters behind "
+                         "their sources.\n",
 }
+
+
+def history_choice(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> dict:
+    """The two renderings a seat's fit chooses between (A2_REWORK 12, Fable D5: no blanket cap): ``whole``, every
+    round whole, and ``short``, other checkouts' rounds shortened (``_rounds_in_brief``); ``shortened(reason)`` is
+    the short one with the words that say why (``shortened_unfit``: measured against the seat's own window;
+    ``shortened_unknown``: no evidenced window, the conservative reading). Equal renderings leave nothing to choose."""
+    whole = render_review_history(history, drive_root=drive_root, repo_root=None, task_id=task_id)
+    short = render_review_history(history, drive_root=drive_root, repo_root=repo_root, task_id=task_id)
+    return {"whole": whole, "short": short, "choice": whole != short}
+
+
+def shortened(choice: dict, reason: str) -> str:
+    return choice["short"] + _HISTORY_WORDS[reason]
+
+
+def window_evidenced(window: Any) -> bool:
+    """A reviewer window the fit may trust (``scope_window_provenance``): confirmed or asserted, never a sizing
+    fallback or a stale record."""
+    from ouroboros.tools.scope_window import WINDOW_ASSERTED, WINDOW_CONFIRMED, scope_window_provenance
+
+    return scope_window_provenance(window) in (WINDOW_CONFIRMED, WINDOW_ASSERTED)
 
 
 def _said_in(entry: Any, findings: list) -> bool:

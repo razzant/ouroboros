@@ -185,6 +185,11 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     # buys no second cold-density probe for the same route).
     slot_limits = None if calibrated is not None else {key: _slot_input_limit(index) for index, key in enumerate(keys)}
     input_limit = calibrated if calibrated is not None else _rv._quorum_input_token_limit(keys, slot_limits)
+    from ouroboros.review_history_brief import window_evidenced
+    from ouroboros.reviewer_window import resolve_reviewer_window
+    if getattr(assemble, "shorten_history", None) and not all(window_evidenced(resolve_reviewer_window(
+            model, **binding)) for model, binding in zip(api_models, bindings)):
+        assemble.shorten_history("shortened_unknown")  # an unevidenced window: the conservative history, said so
     prompt, stable_prefix_len = assemble(current_files_section, diff_text)
     if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "compact_optional_evidence", None):
         assemble.compact_optional_evidence()
@@ -219,6 +224,9 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         if "measured" in outcomes or route_changed:
             slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
             input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
+    if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "shorten_history", None):
+        assemble.shorten_history("shortened_unfit")  # other checkouts' rounds go short before any subject evidence
+        prompt, stable_prefix_len = assemble(current_files_section, diff_text)
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         prompt, stable_prefix_len = assemble(fit_note, diff_text)
@@ -718,12 +726,11 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     from ouroboros.tools import review as _rv
     from ouroboros.tools.review_brief_coupling import BriefIntent
     from ouroboros.tools.review_helpers import (
-        build_goal_section, build_rebuttal_section, build_scope_section, goal_with_author_questions,
-        review_history_brief, review_subject_pulse,
-    )
+        build_goal_section, build_rebuttal_section, build_scope_section, goal_with_author_questions, review_subject_pulse)
     from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
     from ouroboros.review_records import ReviewSlot
     from ouroboros.review_history import wave_preparation
+    from ouroboros.review_history_brief import history_choice, shortened
 
     def _field(name: str, default: Any = "") -> Any:
         if isinstance(seat, dict):
@@ -749,8 +756,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     if not (isinstance(review_history, dict) and review_history.get("kind") == "review_dispute_history"):
         review_history = wave_preparation(None, frozen_subject, review_history, drive=drive_root, own=attempts_root,
                                           task=task_id, surface=str(frozen_subject.spec.surface or "change"))
-    history_section = review_history_brief(review_history, drive_root=drive_root,
-                                           repo_root=frozen_subject.spec.root, task_id=task_id)
+    choice = history_choice(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root, task_id=task_id)
+    history_section = choice["whole"]  # every round whole unless the seat cannot hold them (A2_REWORK 12)
     model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")
     route = _field("route", None)
     delegated = str(getattr(route, "value", route) or "") == "agent_session"
@@ -814,6 +821,11 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
         words_section = words.omission()
     if words_section:
         _assemble.compact_optional_evidence = _compact_words
+
+    def _shorten(reason: str) -> None:
+        nonlocal history_section
+        history_section, _assemble.shorten_history = shortened(choice, reason), None
+    _assemble.shorten_history = _shorten if choice["choice"] else None
 
     def _fallback():  # the older selection, with the words compaction undone: they may fit beside it whole
         nonlocal governance, words_section

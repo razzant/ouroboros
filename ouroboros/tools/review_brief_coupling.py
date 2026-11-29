@@ -52,7 +52,6 @@ from ouroboros.tools.review_helpers import (
     format_prompt_code_block,
     format_review_history_entry,
     load_checklist_section,
-    review_history_brief,
 )
 from ouroboros.tools.review_synthesis import build_coupling_part
 
@@ -188,6 +187,25 @@ def first_send_bound(brief: BriefInputs) -> int:
     output_reserve, _margin = window_scaled_reserves(
         window, output_reserve=_review_output_budget(), tokenizer_margin=50_000)
     return review_native_transcript_bound(brief.model, output_reserve=output_reserve, **binding)
+
+
+def _history_unfit(brief: BriefInputs, complete: str) -> str:
+    """Why this seat reads other checkouts' rounds shortened, "" when it holds the whole reading: the complete brief
+    with every round whole (its diff inline) and the reply reserve within the seat's own evidenced window. A
+    delegated harness evidences no window, and neither does a sizing fallback: the conservative reading, said so."""
+    from ouroboros.review_history_brief import window_evidenced
+    from ouroboros.reviewer_window import window_scaled_reserves
+    from ouroboros.tools.review_multi_model import _review_output_budget
+    from ouroboros.tools.scope_window import scope_window
+
+    window = None if brief.delegated else scope_window(brief.model, **{
+        "model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
+        "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local})
+    if window is None or not window_evidenced(window):
+        return "shortened_unknown"
+    reserve, _margin = window_scaled_reserves(window.window_tokens, output_reserve=_review_output_budget(),
+                                              tokenizer_margin=50_000)
+    return "" if len(complete) // _CHARS_PER_ESTIMATED_TOKEN + reserve <= int(window.window_tokens) else "shortened_unfit"
 
 
 def _first_send_chars(repo_dir: pathlib.Path, brief: BriefInputs, brief_text: str,
@@ -575,8 +593,11 @@ def build_retrieving_brief(
                                       intent.preflight_execution, intent.diff_pulse)
     scope_section = build_scope_section(intent.scope)
     rebuttal_section = build_rebuttal_section(intent.review_rebuttal)
-    history_section = review_history_brief(intent.review_history, drive_root=brief.drive_root,
-                                           repo_root=brief.history_root or repo_dir, task_id=brief.task_id)
+    from ouroboros.review_history_brief import history_choice, shortened
+
+    choice = history_choice(intent.review_history, drive_root=brief.drive_root,
+                            repo_root=brief.history_root or repo_dir, task_id=brief.task_id)
+    history_section = choice["whole"]  # every round whole unless this seat cannot hold them (A2_REWORK 12)
     coupling_history_section = build_coupling_history_section(intent.coupling_history)
 
     bound = first_send_bound(brief)
@@ -648,7 +669,10 @@ def build_retrieving_brief(
         ) if PART_COUPLING in parts else ""
         return "\n\n".join(p for p in (part1, part2, answer_format) if p.strip()), part1, part2
 
-    delivery: Dict[str, Any] = {"diff_chars": len(body)}
+    if choice["choice"] and (reason := _history_unfit(brief, _assemble(_diff_slot(brief, header, body, ""))[0])):
+        history_section = shortened(choice, reason)
+    delivery: Dict[str, Any] = {"diff_chars": len(body), "history": "shortened" if choice["choice"] and
+                                history_section != choice["whole"] else "whole"}
     if unavailable:
         diff_slot = _retrieval_slot(brief, unavailable)
         delivery.update(diff_delivery="retrieved_by_reviewer", diff_reason=unavailable)

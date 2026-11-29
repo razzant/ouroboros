@@ -610,6 +610,9 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
 
     ctx, project = _foreign_project(tmp_path, monkeypatch)
     monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "10")
+    # No seat's window is evidenced here: every seat reads the conservative shortened rounds, said so (A2_REWORK 12;
+    # a seat whose evidenced window holds the whole reading gets it: its own test pins both directions).
+    monkeypatch.setattr("ouroboros.review_history_brief.window_evidenced", lambda window: False)
 
     def on(root, task=ctx.task_id):
         return ToolContext(repo_dir=ctx.repo_dir, system_repo_dir=ctx.system_repo_dir, drive_root=ctx.drive_root,
@@ -654,6 +657,7 @@ def test_one_task_on_two_checkouts_and_another_repository_is_one_dispute_and_a_s
             # Another checkout's round is its record, standing and the author's answer, its decisions in the index:
             # the golden seats' PASS explanations live only in their raw letters, named there by their sources.
             assert text.count("another checkout's round") == len([e for e in earlier if e.startswith("rl-")])
+            assert "window is not evidenced (the conservative reading)" in text
             assert "CORE_FINDING" not in text
             assert "SIBLING_FINDING" not in text, "another task's rounds never join"
     inputs = {rid: review_ledger.load_record(ctx.drive_root, rid)["brief"]["dispute_input"] for rid in (second, third)}
@@ -1328,3 +1332,53 @@ def test_a_named_review_is_compared_beside_the_automatic_quota_never_in_place_of
     assert out["not_compared"] == ["h5"]
     again = review_history.subject_comparison(ctx, None, heads, named="h2")
     assert [a["review_record_id"] for a in again["anchors"]] == ["h2", "h1", "h3", "h4", "h5"] and again["not_compared"] == []
+
+
+@pytest.mark.parametrize("window", ["fits", "unfit", "unknown"])
+@pytest.mark.parametrize("retrieves", [False, True], ids=["packet", "retrieving"])
+def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_them(
+        staged_body, tmp_path, monkeypatch, retrieves, window):
+    """A2_REWORK 12 (Fable D5: no blanket cap), both directions for each transport's own fit. A seat whose evidenced
+    window holds the whole reading gets every round whole (another checkout's letter inline); one that cannot,
+    measured against its own window (the packet's fit ladder; the retrieving brief's complete reading), gets the
+    shortened rounds with every decision verbatim in the index, the letters by address and the words saying why;
+    an unevidenced window keeps the conservative shortened reading and says so."""
+    from ouroboros import capability_evidence, reviewer_window
+    from ouroboros import review_ledger as ledger
+    from ouroboros.reviewer_window import ReviewerWindow
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_admission import build_two_part_brief
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+    from tests.test_review_ledger import BOTH, _answer, _facts, _raw
+
+    letter = "THE OTHER CHECKOUT'S WHOLE LETTER " + "evidence " * 20_000
+    tokens = {"fits": 1_000_000, "unfit": 90_000, "unknown": 1_000_000}[window]
+    status = "" if window == "unknown" else "confirmed"
+    monkeypatch.setattr(reviewer_window, "resolve_reviewer_window", lambda model, **_k: ReviewerWindow(
+        window_tokens=tokens if status else 0, status=status, model=model))
+    monkeypatch.setattr("ouroboros.tools.scope_window.scope_window", lambda model, **_k: ReviewerWindow(
+        window_tokens=tokens, status=status, model=model))
+    for owner in (review_tool, reviewer_window):
+        monkeypatch.setattr(owner, "reviewer_context_window", lambda *a, **k: tokens)
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **k: None)
+    root, drive, there = Path(staged_body["repo"]), tmp_path / "data", tmp_path / "there"
+    (there / ".git").mkdir(parents=True)
+    frozen = freeze_subject(ToolContext(repo_dir=root, drive_root=drive), ReviewSubjectSpec(
+        root_kind="system_repo", root=str(root), kind="index", governance_root=str(root), surface="change", layer="body"))
+    answers = {"change": _answer("change", "FAIL", [{"item": "parser", "verdict": "FAIL", "severity": "critical",
+                                                      "reason": "THERE FINDING"}]), "coupling": _answer("coupling")}
+    rid = ledger.write_record(drive, ledger.build_commit_gate_record(_facts(
+        [_raw("s1", "m1", parts=BOTH, raw_text=letter, answers=answers)], task_id="public-task"), drive_root=drive))[
+        "record_id"]
+    ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(there)}})
+    brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "api_chat",
+                                          "retrieves": retrieves}, drive_root=drive, task_id="public-task",
+                                 review_history=[])
+    text = brief["system"]
+    assert "THERE FINDING" in text, len(text)  # the decision, verbatim in the index, in every reading
+    if window == "fits":
+        assert "THE OTHER CHECKOUT'S WHOLE LETTER" in text and "another checkout's round" not in text
+    else:
+        assert "THE OTHER CHECKOUT'S WHOLE LETTER" not in text and "another checkout's round" in text, len(text)
+        assert ("does not fit this seat's window" if window == "unfit" else "window is not evidenced") in text
