@@ -7828,7 +7828,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     padding: 0;
     border: 0;
     background: none;
-    text-align: left;
+    text-align: start;
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-section);
@@ -7847,7 +7847,7 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
-.skills-card-name-more { margin-left: var(--space-1); color: var(--text-meta); font-weight: 400; }
+.skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
     align-items: center;

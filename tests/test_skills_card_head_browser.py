@@ -380,3 +380,35 @@ def test_under_a_finger_a_wrapped_name_keeps_the_switch_and_menu_on_its_first_li
     finally:
         if skills:
             skills.close(browser)
+
+
+# A wrapped name's last line and its "›", in the reading direction set on the page.
+NAME_LINES = """dir => {
+    document.documentElement.dir = dir;
+    const name = document.querySelector('.skills-card[data-skill="a_skill_whose_name_is_long_enough_to_wrap"] .skills-card-name');
+    const words = document.createRange();
+    words.selectNodeContents(name.querySelector('[data-i18n-authored]'));
+    const lines = [...words.getClientRects()], box = name.getBoundingClientRect();
+    const more = name.querySelector('.skills-card-name-more').getBoundingClientRect(), last = lines.at(-1);
+    return dir === 'rtl'
+        ? {lines: lines.length, start: box.right - last.right, gap: last.left - more.right}
+        : {lines: lines.length, start: last.left - box.left, gap: more.left - last.right};
+}"""
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_a_wrapped_name_starts_on_its_reading_side_with_its_arrow_after_it(skills_browser, browser_name):
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True).new_page()
+        skills = open_skills(page, extensions=[_row("a_skill_whose_name_is_long_enough_to_wrap", LONG), _row("notes", "Keeps short notes.")])
+        page.goto(URL, wait_until="domcontentloaded")
+        page.locator('.skills-card[data-skill="notes"]').wait_for()
+        for direction in ("ltr", "rtl"):
+            facts = page.evaluate(NAME_LINES, direction)
+            # Each line of a wrapped name starts at the name's reading start; the › follows its last word, a gap apart.
+            assert facts["lines"] > 1 and abs(facts["start"]) <= 1 and facts["gap"] >= 2, (direction, facts)
+    finally:
+        if skills:
+            skills.close(browser)
