@@ -133,6 +133,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         selectedType: '',
         filter: '',
         showHidden: true,
+        listing: null,  // the host's last answer: the filter it matched and whether its cap cut the list
         rootPath: '',
         dragDepth: 0,
         contextPath: '',
@@ -552,8 +553,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (request !== viewRequest) return;
         const revision = draftRevision;
         hideContextMenu();
-        const query = options.useBackendDefault === true ? '' : `?${new URLSearchParams({ path })}`;
-        const data = await fetchJson(`/api/files/list${query}`);
+        const filter = state.filter.trim();  // matched by the host before its cap: a folder longer than its list is searched whole
+        const query = String(new URLSearchParams({ ...(options.useBackendDefault === true ? {} : { path }), ...(filter ? { filter } : {}) }));
+        const data = await fetchJson(`/api/files/list${query && `?${query}`}`);
         if (request !== viewRequest) return;
         if (!preserveEditor && revision !== draftRevision) {
             showStatus('New edits kept. Choose the folder again when ready to leave.');
@@ -572,6 +574,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         state.path = data.path || '.';
         state.parentPath = data.parent_path || '.';
         state.entries = Array.isArray(data.entries) ? data.entries : [];
+        state.listing = { filter: data.filter || '', cut: Boolean(data.truncated) };
         renderBreadcrumb(Array.isArray(data.breadcrumb) ? data.breadcrumb : []);
         renderList();
 
@@ -651,15 +654,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('file', previewEl);
     }
 
-    function filenameFromPath(path) {
-        return String(path || '').split('/').filter(Boolean).pop() || 'download';
-    }
-
     async function downloadFile(path, { openExternal = false } = {}) {
         if (!path) return;
-        const params = new URLSearchParams({ path });
-        const url = `/api/files/download?${params.toString()}`;
-        const filename = filenameFromPath(path);
+        const url = `/api/files/download?${new URLSearchParams({ path })}`;
+        const filename = path.split('/').filter(Boolean).pop() || 'download';
         const result = await downloadViaHostBridge(url, filename, { openExternal });
         if (result.native) showStatus(openExternal ? `Opened ${filename} externally.` : `${filename} saved to ${result.path || 'Downloads'}.`, 'success');
     }
@@ -840,9 +838,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('file', previewContentEl.querySelector('.files-editor-name'));
     }
 
+    // A list the host cut at its cap or filtered itself holds part of the folder: the host filters it again; a whole one, here.
     searchEl.addEventListener('input', () => {
         state.filter = searchEl.value || '';
-        renderList();
+        if (state.listing?.cut || state.listing?.filter) loadDirectory(state.path, { keepStatus: true }).catch(showError);
+        else renderList();
     });
     page.querySelector('#files-hidden').addEventListener('change', (event) => {
         state.showHidden = event.target.checked;

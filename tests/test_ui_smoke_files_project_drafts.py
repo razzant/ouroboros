@@ -821,6 +821,56 @@ def test_what_the_list_says_in_place_of_rows_reads_in_the_meta_ink(files_ui, sch
     assert all(note["theme"] == scheme and note["ink"] == note["meta"] and note["contrast"] >= 4.5 for note in seen), seen
 
 
+LISTED = """() => [...document.querySelectorAll('#files-list .files-entry:not(.parent-link) .files-entry-name')].map((name) => name.textContent)"""
+
+
+def test_a_hidden_folder_past_the_lists_cap_is_found_by_the_filter(files_ui):
+    """Hidden entries come last (owner decision 27.11.2026, #4372 item 2: not lost, at the end), so where a folder is
+    longer than the host's list its cap cuts them: the filter of such a list asks the host, which matches names before
+    the cap, and finds the hidden folder past it (and says "No matches" only when the whole folder has none). A list that
+    holds the whole folder is filtered in the page, with no request. The answers here keep the host's order and a cap of 3."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    folders = {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"], "Projects": ["app.py", "readme.md"]}
+    asked = []
+
+    def listing(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        path, needle = query.get("path", ["."])[0], query.get("filter", [""])[0].strip().lower()
+        asked.append((path, needle))
+        names = sorted((name for name in folders.get(path, []) if needle in name.rstrip("/").lower()),
+                       key=lambda name: (name.startswith("."), not name.endswith("/"), name.lower()))
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in names[:3]]
+        route.fulfill(json={"path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries,
+                            "truncated": len(names) > 3, "filter": needle})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    assert page.evaluate(LISTED) == ["Desktop", "Documents", "Projects"], "the cap cuts the hidden folder first"
+    page.fill("#files-search", ".ass")
+    page.wait_for_selector('#files-list .files-entry[data-path=".assets"]', timeout=5000)
+    assert page.evaluate(LISTED) == [".assets"] and asked[-1] == (".", ".ass"), asked
+    page.fill("#files-search", "zzz")
+    page.wait_for_function("() => document.querySelector('#files-list .files-empty')?.textContent === 'No matches in this folder.'",
+                           timeout=5000)
+    page.fill("#files-search", "")
+    page.wait_for_function("() => document.querySelectorAll('#files-list .files-entry').length === 3", timeout=5000)
+    assert asked[-1] == (".", ""), asked
+
+    # A folder its list holds whole: the filter narrows the rows in the page and asks the host nothing.
+    page.locator(".files-entry").filter(has_text="Projects").click()
+    page.wait_for_selector("#files-list .files-entry.parent-link")
+    reads = len(asked)
+    page.fill("#files-search", "app")
+    assert page.evaluate(LISTED) == ["app.py"] and len(asked) == reads, asked[reads:]
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")
