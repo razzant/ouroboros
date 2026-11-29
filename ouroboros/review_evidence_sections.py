@@ -244,8 +244,7 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
     readings = []
     for mark in store.active_marks(room) if store.log_path.exists() else []:
         if is_late_review_mark(mark):  # its full source by the path a reading seat opens, not a reader it cannot call
-            target = mark.get("target_ref") if isinstance(mark.get("target_ref"), dict) else {}
-            readings.append({**late_review_entry(mark, str), "path": str(target.get("path") or "not recorded")})
+            readings.append({**late_review_entry(mark, str), "path": _runtime_path(mark.get("target_ref"))})
             continue
         author = mark.get("author") if isinstance(mark.get("author"), dict) else {}
         readings.append({"id": mark.get("id"), "scope": mark.get("scope") or "room", "text": mark.get("text") or "",
@@ -253,6 +252,18 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
                          "date": str(mark.get("ts") or "")[:10] or "date not recorded",
                          "target": mark_entry(mark, str)["target"], "own": str(author.get("task_id") or "") == task_id})
     return ("Main" if room == str(WEB_UI_CHAT_ID) else f"Project room {room}"), readings
+
+
+def _runtime_path(target: Any) -> str:
+    """A task source's path in the runtime data (its task's artifact store, ``headless.ARTIFACTS_DIR``), which a
+    reviewing seat with file tools opens; ``""`` for any other source, whose place the ask does not claim."""
+    from ouroboros.headless import ARTIFACTS_DIR
+
+    target = target if isinstance(target, dict) else {}
+    if target.get("kind") != "task_source" or target.get("root") != "artifact_store":
+        return ""
+    task_id, path = str(target.get("task_id") or ""), str(target.get("path") or "")
+    return f"{ARTIFACTS_DIR.as_posix()}/{task_id}/{path}" if task_id and path else ""
 
 
 # How a result ask names the marks in force (``marks_in_force``): the readings, then the room's late reviews as advice.
@@ -264,6 +275,7 @@ _READINGS = {"head": "Readings: the marks in force at this ask ({room} and the g
              "own": "; set by the work under review",
              "late_head": "Late review feedback (host) of {room}: {intro}",
              "late": "- [mark {id} by host, kept since {date}; full source {path} in the runtime data, sha256 {sha}] {text}",
+             "late_unplaced": "- [mark {id} by host, kept since {date}; full source sha256 {sha}] {text}",
              "unreadable": "Readings: the marks in force could not be read here ({error})."}
 
 
@@ -292,7 +304,7 @@ def readings_lines(ctx: Any, task_id: str) -> List[str]:
     late = [item for item in marks if "late_review" in item]
     lines = [_READINGS["head"].format(room=room), *(_indented(_READINGS["reading"].format(
         **{**item, "own": _READINGS["own"] if item["own"] else ""})) for item in readings)] if readings else []
-    return lines + ([_late_head(room), *(_indented(_READINGS["late"].format(
+    return lines + ([_late_head(room), *(_indented(_READINGS["late" if item["path"] else "late_unplaced"].format(
         id=item["id"], date=item["date"], path=item["path"], text=item["text"], sha=item["late_review"]["sha256"][:12]))
         for item in late)] if late else [])
 
@@ -307,7 +319,8 @@ def readings_words_material() -> List[str]:
             *(_READINGS["reading"].format(**item, scope=scope, own=own)
               for scope in ("room", "global") for own in ("", _READINGS["own"])),
             *(_late_head(room) for room in rooms),
-            _READINGS["late"].format(id="⟨id⟩", date="⟨date⟩", path="⟨path⟩", sha="⟨sha⟩", text="⟨text⟩"),
+            *(_READINGS[key].format(id="⟨id⟩", date="⟨date⟩", path="⟨path⟩", sha="⟨sha⟩", text="⟨text⟩")
+              for key in ("late", "late_unplaced")),
             _READINGS["unreadable"].format(error="⟨error⟩")]
 
 

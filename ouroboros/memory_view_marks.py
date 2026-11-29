@@ -27,8 +27,10 @@ def _mark_target(target: Any) -> str:
     target = _mapping(target)
     if target.get("kind") == "chronicle":
         return f"node {target.get('id')}"
-    if target.get("kind") == "chat_row":
+    if target.get("kind") == "chat_row" and target.get("row_sha256"):
         return chat_chain.address_text(dict(target))  # an incomplete address reads "?", never breaking the view
+    if target.get("kind") == "chat_row" and not (target.get("path") or target.get("location")):
+        return "?"  # a row named by nothing it can be found by: no digest, path or location
     if target.get("kind") == "task":
         return f"task {target.get('task_id')}"
     location = f" at {target['location']}" if target.get("location") else ""

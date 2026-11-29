@@ -450,7 +450,8 @@ def _marks_in_force(ctx, tag: str) -> tuple:
     assert mark.ok and late.status == "saved", late
     kept = next(item for item in store.active_marks("1") if item["id"] == late.mark_id)
     return (f"Read the {tag} rule", draft_signer(author), f"task t-{tag}", str(mark.record["ts"])[:10], late.mark_id,
-            minute(kept["ts"]).split(" ")[0], kept["target_ref"]["path"], *kept["text"].split("\n"))
+            minute(kept["ts"]).split(" ")[0], f"task_results/artifacts/done-{tag}/{kept['target_ref']['path']}",
+            *kept["text"].split("\n"))
 
 
 def test_every_line_a_result_seat_is_handed_is_in_its_contract(tmp_path, monkeypatch):
