@@ -32,7 +32,6 @@ def schedule_subagent_properties() -> Dict[str, Any]:
     from ouroboros.configured_subagents import SESSION_ACCESS_LOWERING
     from ouroboros.delegate_documents import attachment_parameters
     from ouroboros.delegate_readonly_inputs import input_files_parameter
-    from ouroboros.remote_placement import computer_request_parameters
     from ouroboros.settings_scales import EFFORT_SCALE
     from ouroboros.subagent_work_order import knowledge_notes_parameter
 
@@ -46,7 +45,6 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "edits cannot retarget it."
             ),
         },
-        **computer_request_parameters(),
         "supervisor": {
             "type": "string",
             "description": (

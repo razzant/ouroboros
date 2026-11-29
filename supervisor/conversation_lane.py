@@ -722,7 +722,6 @@ def handle_direct_turn_bound(evt: Dict[str, Any], ctx: Any) -> None:
         for key in BOUND_FACTS:
             if key in facts and facts[key] is not None:
                 meta["task"][key] = facts[key]
-        from ouroboros.remote_recipients import STARTED_KEY, complete
         from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY, lead_snapshot, processing_snapshot
 
         # The admitted tier, for its card; an owner tier act already on the row is newer than any admission frame.
@@ -733,10 +732,6 @@ def handle_direct_turn_bound(evt: Dict[str, Any], ctx: Any) -> None:
         held = meta["task"].get("metadata") if isinstance(meta["task"].get("metadata"), dict) else {}
         if (lead := lead_snapshot(facts.get(LEAD_KEY))) and LEAD_KEY not in held:
             meta["task"]["metadata"] = {**held, LEAD_KEY: lead}
-        stamp = facts.get(STARTED_KEY)  # host first-step frame for this physical attempt; keep an admitted stamp
-        if (STARTED_KEY not in held and isinstance(stamp, dict) and stamp.get("task_id") == task_id
-                and stamp.get("purpose") == "work" and isinstance(stamp.get("room"), str) and complete(stamp)):
-            meta["task"]["metadata"] = {**(meta["task"].get("metadata") or {}), STARTED_KEY: dict(stamp)}
         if meta["task"].get("_project_admission") is not None:
             meta["task"].pop("_project_scope_none", None)  # a real basis replaces attested absence
         persist_queue_snapshot(reason="conversation_turn_bound")

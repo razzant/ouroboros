@@ -201,7 +201,6 @@ def post_commit_failure_response(exc: BaseException, boundary: CommitBoundary) -
 def settings_write_refusal(exc: Exception) -> JSONResponse | None:
     """The same typed pre-commit refusals on generic and dedicated owner writers."""
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
-    from ouroboros.remote_recipients import RecipientPreview, RecipientsUnconfirmed
     from ouroboros.settings_integrity import SettingsPublicationRefused
 
     if isinstance(exc, SettingsPublicationRefused):
@@ -212,9 +211,6 @@ def settings_write_refusal(exc: Exception) -> JSONResponse | None:
             return unsaved_error(str(exc), 409, code="reset_interrupted", reason_code="reset_interrupted")
         status = 503 if exc.cause == "state_lock_unavailable" else 409
         return unsaved_error(str(exc), status, code="settings_publication_refused", reason_code=exc.cause)
-    if isinstance(exc, (RecipientPreview, RecipientsUnconfirmed)):  # 409 with its preview (remote_recipients)
-        return unsaved_error(str(exc), 409, code=exc.code, recipients=exc.view)
-
     for error, status, code in (
         (DeploymentPolicyRefusal, 403, MANAGED_BY_DEPLOYMENT),
         (BindingRefused, 400, "main_binding_invalid"),
@@ -413,12 +409,9 @@ def record_settings_change(request: Request | None, changes: Optional[Dict[str, 
     ``{"withheld": "secret"|"structure"}``, plus the declared origin. A write the app did not declare also
     puts one quiet System row (``settings_changed``) in Main; the app's own Save already says what it
     saved. Neither step can undo or fail the save."""
+    if not changes:
+        return
     try:
-        from ouroboros.gateway.state_publication import settings_written
-
-        settings_written(request)  # the post-save GET may otherwise join a pre-save production
-        if not changes:
-            return
         origin = origin or declared_settings_origin(request)
         projected = project_settings_changes(changes)
         owner_audit(request, "settings_changed", {**origin, "changes": projected})
@@ -617,7 +610,7 @@ def settings_roster_error(raw: Any, stored: dict, body: dict) -> str:
     """A switch-only edit is judged on the rows it switches: a stored twin pair never blocks another
     row's switch or the roster's own, while switching a twin keeps that twin. Other edits are judged whole."""
     from ouroboros.configured_subagents import (
-        SUBAGENTS_SETTING, configured_subagents_dict, parse_configured_subagents, roster_engine_keys, roster_save_error,
+        SUBAGENTS_SETTING, configured_subagents_dict, parse_configured_subagents, roster_save_error, subagent_handle,
     )
 
     try:
@@ -625,12 +618,12 @@ def settings_roster_error(raw: Any, stored: dict, body: dict) -> str:
     except (TypeError, ValueError):
         return roster_save_error(raw, stored, body)  # the authoritative parser and judge answer
     def seats(catalog, facts):
-        return [({k: v for k, v in row.items() if k != "enabled"}, key)
-                for row, key in zip(configured_subagents_dict(catalog)["items"], roster_engine_keys(catalog, facts))]
+        return [({k: v for k, v in row.items() if k != "enabled"}, item.route.kind, subagent_handle(item, facts))
+                for row, item in zip(configured_subagents_dict(catalog)["items"], catalog.items)]
     old, new = seats(before, stored), seats(after, {**stored, **body})
-    engines = [seat[1] for seat in new]
-    switched = [seat[1] for seat, a, b in zip(new, before.items, after.items) if a.enabled != b.enabled]
-    if old != new or any(engine is not None and engines.count(engine) > 1 for engine in switched):
+    engines = [seat[1:] for seat in new]
+    switched = [seat[1:] for seat, a, b in zip(new, before.items, after.items) if a.enabled != b.enabled]
+    if old != new or any(engines.count(engine) > 1 for engine in switched):
         return roster_save_error(raw, stored, body)
     return ""
 
@@ -941,7 +934,7 @@ def _owner_update_settings(
         # prologue's own effects, so its refusal writes nothing (invariant 2).
         try:
             to_write = _config.prepare_settings_for_persist(
-                to_write, authored_keys=authored_keys, unset=unset,
+                to_write, authored_keys=authored_keys,
                 allow_context_lowering=allow_context_lowering,
                 allow_safety_lowering=allow_safety_lowering,
                 judge=lambda prepared: check_main_ultrafast(

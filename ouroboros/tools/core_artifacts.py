@@ -579,7 +579,6 @@ def _escalate(
     materials: list | None = None,
     reply_to: dict | None = None,
     request_id: str = "",
-    *, _computer_offer: Any = None,
 ) -> str:
     """One escalation verb for the whole tree (owner decision 31 hierarchy).
 
@@ -626,6 +625,7 @@ def _escalate(
         # through the same decision ingress.
         return ("⚠️ ESCALATE_UNAVAILABLE: this is a live owner conversation — "
                 "ask the question directly in your reply instead of a card.")
+    parent_task_id = str(meta.get("parent_task_id") or "").strip()
     delegation_role = str(meta.get("delegation_role") or "").strip()
     wait_owner = callable(getattr(ctx, "owner_wait_callback", None)) or (
         origin is not None and callable(getattr(ctx, "review_wait_callback", None)))
@@ -783,7 +783,6 @@ def _escalate(
         **({"reply_to": reply_to} if reply_to else {}),
         presence_contact=origin,
         request_fingerprint=fingerprint,
-        **({"_computer_offer": _computer_offer} if _computer_offer is not None else {}),
     )
     if asked.get("refused"):
         if asked["refused"] in {"request_id_conflict", "wait_ended"}:

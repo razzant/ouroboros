@@ -165,13 +165,12 @@ def test_api_route_display_cases_the_web_card_reads_too(case):
                                   "configured_subagent": {"route": raw}}, task_id="child", event="scheduled")
     assert meta.get("requested_executor_route", {}) == want
     # The route grammar the web readers share (harness_presentation.apiRouteParts): its head's validity and the added key.
-    from ouroboros.provider_models import claudexor_engine, connection_id, parse_model_route
+    from ouroboros.provider_models import connection_id, parse_model_route
 
     parts = parse_model_route(case["raw"].removesuffix(" (local)"))
     assert parts.valid is case["valid"]
-    named = parts.valid and parts.kind not in ("local", "claudexor") and parts.connection
+    named = parts.valid and parts.kind != "local" and parts.connection
     assert (connection_id(parts.kind, parts.connection) if named and not case["raw"].endswith(" (local)") else "") == case["connection"]
-    assert claudexor_engine(case["raw"]) == case.get("engine", "")
 
 
 def test_an_empty_row_snapshot_yields_to_the_saved_selection_and_a_full_one_keeps_priority():

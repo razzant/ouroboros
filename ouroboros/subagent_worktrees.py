@@ -547,7 +547,6 @@ class ExecutionSnapshotHandle:
     # the baseline manifest (a heavy tree is visible the moment it is snapshotted).
     provisioning_sec: float = 0.0
     git_dir: str = ""  # Stable shared Git metadata survives deletion of a source worktree.
-    copy_root: str = ""  # Set when the run starts below the root of this prepared copy.
 
 
 def _git_env_index(index_path: Path) -> Dict[str, str]:

@@ -16,9 +16,6 @@ export const fluentIcon = (name, size = 20, style = 'filled') => fillIcon(FLUENT
 
 const filled = (name) => FLUENT[`${name}-20-filled`];
 const regular = (name) => FLUENT[`${name}-20-regular`];
-// The copied set has no server: two stacked racks with a light each, drawn here on the set's 20×20 filled canvas
-// (its 2px corners and weight); evenodd cuts the lights out of the racks.
-const SERVER_BODY = '<path fill-rule="evenodd" d="M5 3h10a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2m1.5 2.25a.75.75 0 1 0 0 1.5a.75.75 0 0 0 0-1.5M9.25 5.5a.5.5 0 0 0 0 1h4.25a.5.5 0 0 0 0-1zM5 11h10a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2m1.5 2.25a.75.75 0 1 0 0 1.5a.75.75 0 0 0 0-1.5M9.25 13.5a.5.5 0 0 0 0 1h4.25a.5.5 0 0 0 0-1z"/>';
 
 const PAGE_BODIES = {
     chat: filled('chat'),
@@ -55,11 +52,6 @@ const CONTROL_BODIES = {
     share: filled('share'),
     // Consciousness, its own time: the header's chip and the Dashboard's wakes.
     brain: filled('brain-circuit'),
-    // This computer (MacBook Pro), wherever a computer is named: Settings › Computers, a card's Runs on (Fluent desktop).
-    monitor: filled('desktop'),
-    // Another computer a Claudexor serves (computers.js): the one server glyph, only beside such a computer's name and
-    // on Settings' Claudexor engines row.
-    server: SERVER_BODY,
     close: regular('dismiss'),
     chevron: regular('chevron-down'),
     'message-circle': filled('comment'),

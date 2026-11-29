@@ -2,7 +2,7 @@
 // for every row and saves them with its Finish; Settings draws the heads as a list and one form on an agent's page,
 // where every change is one write of the roster (settings_controls.js writeEntry).
 
-import { apiClient, apiFetch } from './api_client.js';
+import { APP_SETTINGS_ORIGIN, apiClient, apiFetch } from './api_client.js';
 import {
     FILTERS, patchAgentsList, projectAgentsList, renderAgentsListHtml,
     renderListAboveHtml, renderListBelowHtml, renderListFactsHtml,
@@ -11,14 +11,14 @@ import {
     FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows,
     bindStatusSurface, boundedStatusRefresh, claudexorStatus,
 } from './claudexor_status_store.js';
-import { markRecheckRow, recheckFromSettings } from './consciousness_api.js';
+import { markRecheckRow, recheckFromSettings, saveCheckerSettings } from './consciousness_api.js';
 import { harnessIdentityMarkup, identityPartsHtml } from './harness_presentation.js';
 import {
     EFFORT_CHOICES, ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL,
     compoundSessionEffort, compoundSessionEffortConflict, apiConnections, configuredApiProviders, changeRouteChoice, routeModelFields,
     routeModelInputHtml, routeCatalogPick, routeTargetFromModel, routeSupportsAccount, effortSelectHtml,
     encodeRouteChoice, indexProfilesByHarness, mintStableId, profileOptionsFor,
-    routeChoiceGroups, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
+    routeChoiceGroups, sameEngineAs, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
     PROCESSING_CHOICES, PROCESSING_PREFERENCE_KEY, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
     tierPriced, withoutPrice } from './route_editor_primitives.js';
 import { catalogPrograms } from './model_program.js';
@@ -29,13 +29,11 @@ import { mergeModelCatalog, catalogReadNote, mergeHarnessModelCatalog, watchAcco
 import { bindSourcePickers } from './source_picker.js';
 import {
     harnessMap, lastReviewRunText, modelTariffText, reviewCostText, reviewMoneyLine, reviewTwinAllowed, rowIdentity, rowMeta, rowStatus, rowStatusReason, rowTaskRun,
-    sessionRouteVerdict, reviewPoolRows, reviewPoolCopies, reviewCopiesText,
+    sessionRouteVerdict,
 } from './subagent_status_primitives.js';
 import { bindRecheckMarks, recheckMarkHtml, syncRecheckState } from './safety_recheck.js';
-import { CODECS, CONFIRMS, bindSettingRows, doorSign, landed, outcomeLine, paintWithRow, setButtonBusy, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
+import { CODECS, CONFIRMS, bindSettingRows, doorSign, outcomeLine, paintWithRow, setButtonBusy, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
-import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, legacyPins, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, startSeat, withoutLegacyPin } from './agent_computer_field.js';
-import { NEW_SESSIONS_KEY } from './computers.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { revealNewRow } from './ui_helpers.js';
 import { createHint } from './ui_hint.js';
@@ -55,7 +53,7 @@ const ROW_KEYS = new Set([
     'subagent_id', 'name', 'recommended_use', 'route', 'effort', 'processing_preference', 'access', 'enabled',
     'review_eligible', 'delivery', 'minted_from', 'rechecks_flags',
 ]);
-const ROUTE_KEYS = new Set(['kind', 'target_id', 'credential_profile_id', 'engine', 'workspace']);  // the last two: agent_computer_field.js
+const ROUTE_KEYS = new Set(['kind', 'target_id', 'credential_profile_id']);
 
 function ownUnknownKeys(value, allowed) {
     return Object.keys(value || {}).filter((key) => !allowed.has(key));
@@ -157,7 +155,7 @@ export function parseAvailableSubagentsSetting(value) {
     for (const [index, row] of input.items.entries()) {
         const rowError = rowParseError(row, index);
         if (rowError) return refuse(rowError);
-        canonicalItems.push(keepLegacyEngine(row, canonicalRow({ ...row, route: { ...row.route, kind: row.route.kind.trim().toLowerCase() } })));
+        canonicalItems.push(canonicalRow({ ...row, route: { ...row.route, kind: row.route.kind.trim().toLowerCase() } }));
     }
     const setting = { enabled: input.enabled, items: canonicalItems };
     const errors = validateAvailableSubagentsSetting(setting);
@@ -169,7 +167,7 @@ export function parseAvailableSubagentsSetting(value) {
 // list validator and the per-row display read this one source. `ids` accumulates
 // in list order, so a repeated stable ID blames the later row. `rows` ride only
 // on the save of an EDITED roster: twins saved earlier load and re-save.
-function rowErrors(row, index, ids, rows = null, inherited = '', computers) {
+function rowErrors(row, index, ids, rows = null, inherited = '') {
     const errors = [];
     const id = String(row?.subagent_id || '').trim();
     if (!SUBAGENT_ID_PATTERN.test(id)) {
@@ -187,7 +185,7 @@ function rowErrors(row, index, ids, rows = null, inherited = '', computers) {
     if (![ROUTE_KIND_API_MODEL, ROUTE_KIND_AGENT_SESSION].includes(route.kind)) errors.push('must use API model or Agent session.');
     if (!routeModelFields(route).model.trim() && route.kind !== ROUTE_KIND_AGENT_SESSION
         || !String(route.target_id || '').trim()) errors.push('needs a model or agent-session route.');
-    // A hidden pin can still belong to an unfinished draft; canonicalRow drops it from the saved choice.
+    if (!routeSupportsAccount(route) && route.credential_profile_id) errors.push('can pin an account only for a subscription model or Agent session.');
     if (route.kind === ROUTE_KIND_AGENT_SESSION) {
         const target = String(route.target_id || '');
         const parts = target.split('=');
@@ -203,7 +201,7 @@ function rowErrors(row, index, ids, rows = null, inherited = '', computers) {
     const encodedEffort = route.kind === ROUTE_KIND_AGENT_SESSION
         ? compoundSessionEffortConflict(route.target_id, row?.effort) : '';
     if (encodedEffort) errors.push(`effort “${row.effort}” conflicts with compound route effort “${encodedEffort}”.`);
-    const twin = rows && String(route.target_id || '').trim() ? sameEngineAs(rows, index, inherited, computers) : -1;
+    const twin = rows && String(route.target_id || '').trim() ? sameEngineAs(rows, index, inherited) : -1;
     if (twin >= 0 && !reviewTwinAllowed(rows[twin], row)) {
         errors.push(`runs the same engine as Subagent ${twin + 1} — change its model, effort, access, account or processing, mark both as Reviewer for a repeated review, or remove it.`);
     }
@@ -217,7 +215,35 @@ const listLevelErrors = (setting) => (setting.items.length > MAX_AVAILABLE_SUBAG
 const atLimit = (state) => Boolean(state?.loaded) && (state.setting?.items?.length || 0) >= MAX_AVAILABLE_SUBAGENTS;
 const held = (state) => (atLimit(state) ? ' aria-disabled="true"' : '');
 
-export { reviewPoolRows, reviewPoolCopies, reviewCopiesText };
+/** The rows that review: marked Reviewer and switched on, in catalog order. */
+export function reviewPoolRows(setting) {
+    return (setting?.items || []).filter((row) => row?.review_eligible === true && row?.enabled !== false);
+}
+
+/** Pool rows running an earlier pool row's engine (`sameEngineAs`), grouped under the row they copy. */
+export function reviewPoolCopies(setting, inherited = '') {
+    const items = setting?.items || [];
+    const pool = reviewPoolRows(setting);
+    const groups = new Map();
+    pool.forEach((row, index) => {
+        const first = pool[sameEngineAs(pool, index, inherited)];
+        if (first) groups.set(first, [...(groups.get(first) || []), row]);
+    });
+    return [...groups].map(([kept, copies]) => ({ keep: items.indexOf(kept), copies: copies.map((row) => items.indexOf(row)) }));
+}
+
+const subagentList = (indices) => `Subagents ${indices.slice(0, -1).map((index) => index + 1).join(', ')} and ${indices.at(-1) + 1}`;
+
+/** The offer under a pool of copies: what they cost when a review asks every copy, and how many independent seats the pool has. How many seats a review asks follows the strictness, never this line. */
+export function reviewCopiesText(groups, poolSize) {
+    if (!groups.length) return '';
+    const independent = poolSize - groups.reduce((sum, group) => sum + group.copies.length, 0);
+    const named = groups.map((group) => subagentList([group.keep, ...group.copies])).join('; ');
+    const cost = groups.length === 1
+        ? `are copies of one model: a review that asks all of them pays for ${groups[0].copies.length + 1} runs of it`
+        : 'are copies of one model per group: a review that asks every copy pays for each one';
+    return `${named} ${cost} and gets no second opinion. The pool has ${independent} independent seat${independent === 1 ? '' : 's'}, with or without the copies.`;
+}
 
 /** `subagent_runtime.PACKET_ONLY_POOL_WARNING`, the save warning of a pool no row of which reads the repository. */
 export const PACKET_ONLY_POOL_WARNING = 'Every reviewer is a Packet row, so none reads the repository and the coupling question (how the change fits the rest of the code) goes unanswered: every review of a commit to Ouroboros itself ends without a verdict. Mark a reviewer that reads the work itself.';
@@ -265,11 +291,8 @@ function reviewException(row) {
 
 function reviewRepeat(row, state, index) {
     const items = state.setting?.items || [];
-    const twin = row.review_eligible === true && row.enabled !== false
-        ? sameEngineAs(items, index, state.processingPreference, state.computers, {
-            review: true, accept: (i) => items[i].review_eligible === true && items[i].enabled !== false,
-        }) : -1;
-    return twin >= 0
+    const twin = row.review_eligible === true ? sameEngineAs(items, index, state.processingPreference) : -1;
+    return twin >= 0 && items[twin]?.review_eligible === true
         ? `Repeat of Subagent ${twin + 1}: another independent run of the same model, not a different reviewer.` : '';
 }
 
@@ -332,7 +355,7 @@ function reviewPoolSummary(state, settings = false) {
     // An empty pool, no rows at all included, reviews on the main model alone (`review_pool_slots`).
     const why = marked ? 'Every row marked Reviewer is switched off' : 'No row is marked Reviewer';
     const empty = state.loaded && !pool ? `${why}, so the main model reviews alone: one model, no second opinion.` : '';
-    const groups = state.loaded ? reviewPoolCopies(state.setting, state.processingPreference, state.computers) : [];
+    const groups = state.loaded ? reviewPoolCopies(state.setting, state.processingPreference) : [];
     const payload = state.reviewPool || {};
     const migration = migrationNote(payload.migration);
     let note = payload.load_error || '';
@@ -346,7 +369,6 @@ function reviewPoolSummary(state, settings = false) {
         // Settings asks in a dialog when the server refuses (writeEntry); setup ticks the box before its Finish.
         empty, confirm: Boolean(items.length && !pool) && !settings, note, history: migration.history,
         copies: reviewCopiesText(groups, pool),
-        keepOne: groups.length > 0 && reviewPoolCopies(state.setting, state.processingPreference, state.computers, { removable: true }).length > 0,
     };
 }
 
@@ -379,11 +401,11 @@ function reviewDeliveryHtml(row, state, index) {
                 </div>`;
 }
 
-export function validateAvailableSubagentsSetting(setting, { uniqueEngines = false, processingPreference = '', computers } = {}) {
+export function validateAvailableSubagentsSetting(setting, { uniqueEngines = false, processingPreference = '' } = {}) {
     if (!setting || typeof setting.enabled !== 'boolean' || !Array.isArray(setting.items)) return ['Available subagents configuration is not loaded.'];
     const ids = new Set();
     const rows = uniqueEngines ? setting.items : null;
-    return [...listLevelErrors(setting), ...setting.items.flatMap((row, index) => rowErrors(row, index, ids, rows, processingPreference, computers))];
+    return [...listLevelErrors(setting), ...setting.items.flatMap((row, index) => rowErrors(row, index, ids, rows, processingPreference))];
 }
 
 export function buildAvailableSubagentsSetting(setting) {
@@ -482,7 +504,7 @@ export function agentName(row, state = {}) {
     const target = String(row?.route?.target_id || '').trim();
     const model = String(routeModelFields(row?.route || {}, state.modelSources).model || '').trim();
     const short = model.slice(model.lastIndexOf('/') + 1) || (row?.route?.kind === ROUTE_KIND_AGENT_SESSION ? target : '');
-    return short ? short + subagentHandle(comparisonRow(row, state.computers), state.processingPreference).slice(target.length) : 'New agent';
+    return short ? short + subagentHandle(row, state.processingPreference).slice(target.length) : 'New agent';
 }
 // Sentences number the cards of setup ("Subagent 2"); a page of Settings has no numbers and names the agent instead.
 const namedRows = (text, state) => String(text || '').replace(/Subagents? (\d+(?:(?:, | and )\d+)*)/g,
@@ -541,9 +563,8 @@ function subagentFormParts(row, state, index) {
     const rowKey = row._uiKey || row.subagent_id;
     const session = row.route.kind === ROUTE_KIND_AGENT_SESSION;
     const split = routeModelFields(row.route, state.modelSources);
-    const showEngine = agentShowsEngine(row.route, split);
-    const harnesses = harnessMap(state.snapshot), away = showEngine ? awayEngine(row, state.computers) : '';
-    const there = away ? awayModels(row, state.computers, state.remoteEngines, { session, ...split, label: session ? harnesses[split.harness]?.display_name || split.harness : split.sourceLabel }) : null, catalog = away ? null : catalogForRow(row, state), items = away ? there.items : catalog?.items ?? state.apiModels;
+    const harnesses = harnessMap(state.snapshot);
+    const catalog = catalogForRow(row, state), items = catalog?.items ?? state.apiModels;
     const routeGroups = routeChoiceGroups({
         harnesses: state.catalogKnown ? (state.snapshot?.harnesses || []) : [],
         modelSources: state.modelSources, sourceDescriptors: state.sourceDescriptors, providers: state.providers, connections: state.connections,
@@ -552,8 +573,8 @@ function subagentFormParts(row, state, index) {
         sourcesKnown: state.sourcesKnown, hasConfiguredAccounts: accountRows(state.snapshot || {}).length > 0,
     });
     // Only a confirmed Accounts read narrows the catalog's carriers; the catalog read still labels the model.
-    const native = session && !away && (state.sessionCatalog?.(row) || harnesses[split.harness]);
-    const modelOptions = away ? [] : sessionModelOptions(accountScopedModelCatalog(native, row.route.credential_profile_id), split.model,
+    const native = session && (state.sessionCatalog?.(row) || harnesses[split.harness]);
+    const modelOptions = sessionModelOptions(accountScopedModelCatalog(native, row.route.credential_profile_id), split.model,
         { catalogKnown: state.catalogKnown, snapshot: state.accountsKnown ? state.snapshot : null, pin: row.route.credential_profile_id });
     const profileOptions = profileOptionsFor((indexProfilesByHarness(state.snapshot)[split.harness]) || [], row.route.credential_profile_id || '',
         { accountsKnown: state.accountsKnown && Boolean(split.harness), labelled: true });
@@ -562,12 +583,11 @@ function subagentFormParts(row, state, index) {
     return {
         route: `<div class="available-subagent-route">
                 ${field('Source', selectHtml(`data-subagent-field="route" aria-label="Source for Subagent ${ordinal}"`, routeGroups, encodeRouteChoice(row)))}
-                ${state.computers?.engines && showEngine ? computerFieldHtml(row, state.computers, ordinal, field) : ''}
                 <div class="ui-field available-subagent-field available-subagent-field-model">Model ${session
-                    ? modelChooserHtml(`data-subagent-field="model" aria-label="Agent session model for Subagent ${ordinal}"`, split.model, `actor-${rowKey}-models`, modelOptions, { placeholder: 'Engine default model', programs: away ? [] : catalogPrograms(native, {harness: split.harness, profile: row.route.credential_profile_id}) })
-                    : routeModelInputHtml(`data-subagent-field="model" aria-label="${showEngine ? 'Subscription' : 'API'} model for Subagent ${ordinal}"`, row.route, tierPriced(row.processing_preference || state.processingPreference)
-                        ? items.map((item) => withoutPrice(item, { tiered: true })) : items, `actor-${rowKey}-models`, {programs: split.subscription && !away ? catalogPrograms(catalog, {source: split.source, profile: row.route.credential_profile_id, sources: state.modelSources}) : []})}</div>${there ? there.noteHtml : ''}
-                ${away ? awayAccountHtml(row, state.computers, ordinal, field) : showEngine
+                    ? modelChooserHtml(`data-subagent-field="model" aria-label="Agent session model for Subagent ${ordinal}"`, split.model, `actor-${rowKey}-models`, modelOptions, { placeholder: 'Engine default model', programs: catalogPrograms(native, {harness: split.harness, profile: row.route.credential_profile_id}) })
+                    : routeModelInputHtml(`data-subagent-field="model" aria-label="${split.subscription ? 'Subscription' : 'API'} model for Subagent ${ordinal}"`, row.route, tierPriced(row.processing_preference || state.processingPreference)
+                        ? items.map((item) => withoutPrice(item, { tiered: true })) : items, `actor-${rowKey}-models`, {programs: split.subscription ? catalogPrograms(catalog, {source: split.source, profile: row.route.credential_profile_id, sources: state.modelSources}) : []})}</div>
+                ${routeSupportsAccount(row.route)
                     ? field('Account', selectHtml(`data-subagent-field="account" aria-label="Account for Subagent ${ordinal}"`, [{ label: '', options: profileOptions }], row.route.credential_profile_id || ''))
                     : ''}
                 ${field('Reasoning effort', `<span class="available-subagent-effort-facet" data-subagent-effort-facet data-named="${escapeHtml(namedRowEffort(row))}">${effortFacetHtml(row, ordinal)}</span>`)}
@@ -643,7 +663,7 @@ export function availableSubagentsRenderSignature(state, nowMs = Date.now()) {
             ? sessionRouteVerdict(row, state, nowMs).text : ''),
         state.apiModels, state.sourceDescriptors, state.modelSources, state.modelCatalog, state.modelCatalogNote, state.processingPreference,
         state.providers, state.connections, state.providerProfiles, state.reviewPool, state.allowEmptyReviewPool,
-        state.filter, state.tickCaption, state.unsavedId, state.computers, state.remoteEngines,
+        state.filter, state.tickCaption, state.unsavedId,
         currentLanguage(), dictionaryRevision(),  // prices and tariffs are composed words: another language, or its dictionary arriving, is another paint
     ]);
 }
@@ -657,6 +677,7 @@ let seed = null;
 let reveal = '';
 const GONE = new Error('The agent is no longer on the list.');
 const LIVE_FLAGS = ['enabled', 'review_eligible', 'rechecks_flags'];
+const landed = (outcome) => outcome.state === 'saved' || outcome.state === 'saved_then_failed';
 
 /** What a roster write says, in the one wording of every row; a list that changed elsewhere says so. */
 export function rosterResult(outcome) {
@@ -753,7 +774,7 @@ export function createAvailableSubagentsEditor({
         if (!state.loaded) return [state.parseError || 'Available subagents draft is still loading. Retry the preview before finishing.'];
         if (state.parseError) return [state.parseError];
         return [
-            ...validateAvailableSubagentsSetting(state.setting, { uniqueEngines: state.dirty, processingPreference: state.processingPreference, computers: state.computers }),
+            ...validateAvailableSubagentsSetting(state.setting, { uniqueEngines: state.dirty, processingPreference: state.processingPreference }),
             ...poolErrors(),
         ];
     }
@@ -773,7 +794,7 @@ export function createAvailableSubagentsEditor({
         // Each line of the pool: its words where it has any, and whether it shows.
         for (const [name, text, shown] of [['count', summary.count], ['stays', summary.stays, summary.stays],
             ['empty', null, summary.empty], ['empty-text', summary.empty], ['confirm', null, summary.confirm],
-            ['copies', null, summary.copies], ['copies-text', said(summary.copies)], ['keep-one', null, summary.keepOne], ['note', summary.note, summary.note],
+            ['copies', null, summary.copies], ['copies-text', said(summary.copies)], ['note', summary.note, summary.note],
             ['history', null, summary.history], ['history-text', summary.history]]) {
             const node = container.querySelector(`[data-review-pool-${name}]`);
             if (!node) continue;
@@ -822,7 +843,7 @@ export function createAvailableSubagentsEditor({
         if (listView) return shown.length;  // a head holds no form: its facts are drawn with it
         const ids = new Set();
         state.setting.items.forEach((row, index) => {
-            const rowErrs = state.loaded ? rowErrors(row, index, ids, state.dirty ? state.setting.items : null, state.processingPreference, state.computers) : [];
+            const rowErrs = state.loaded ? rowErrors(row, index, ids, state.dirty ? state.setting.items : null, state.processingPreference) : [];
             const judged = Boolean(row._uiAttempted) && rowErrs.length > 0;
             if (judged && !structural) shown.push(...rowErrs);
             const el = container.querySelector(`[data-subagent-row="${row._uiKey || row.subagent_id}"]`);
@@ -915,7 +936,7 @@ export function createAvailableSubagentsEditor({
     // transaction, and `edit` changes what no single entry holds (the roster's own switch, the one
     // re-check mark, the copies). A list never saved is written as shown, without this page's
     // unsaved form. The page then shows what the server holds.
-    async function write(id, change, { edit = null, name = '', busy = null, settle = null, quiet = false, companions = null, dependencies = [] } = {}) {
+    async function write(id, change, { edit = null, name = '', busy = null, settle = null, quiet = false } = {}) {
         const doc = getDoc();
         const held = busy && doc?.activeElement === busy ? focusSnapshot(host(), doc) || busy : null;  // disabling drops its focus
         setButtonBusy(busy, true);
@@ -924,16 +945,15 @@ export function createAvailableSubagentsEditor({
         try {
             outcome = await writeEntry(KEY, id, change, { name, ask: page.ctx.ask,
                 shown: page.entry ? JSON.parse(state.loadedFingerprint || 'null') : buildAvailableSubagentsSetting(state.setting),
-                checker: (input) => saveAgentSettings(input, edit, dependencies), companions });
+                checker: ({ body }) => saveCheckerSettings({ [KEY]: edit ? edit(body[KEY]) : body[KEY] }, {
+                    allowEmptyReviewPool: body[ALLOW_EMPTY_REVIEW_POOL] === true, ifUnchanged: body.if_unchanged, headers: APP_SETTINGS_ORIGIN }) });
         } catch (error) { if (error !== GONE) throw error; outcome = { state: 'changed_elsewhere' }; }
-        const saved = landed(outcome) || outcome.code === 'no_changes';
-        if (saved) settle?.();
-        state.html = ''; state.listProjection = null;  // live switches return to their stored values
-        if (!settle || saved) await page.reload();  // a failed form Save leaves this exact draft in place
+        if (landed(outcome)) settle?.();
+        state.html = ''; state.listProjection = null;  // drawn again from what the server holds: a refused or declined switch returns to its stored value
+        await page.reload();
         setButtonBusy(busy, false);
         if (held && doc.activeElement === doc.body) { if (held === busy) busy.focus?.(); else restoreFocus(host(), held); }
-        if (!quiet) showResult(settle && outcome.state === 'changed_elsewhere'
-            ? { state: 'refused', message: 'Settings changed elsewhere. Your draft is still here.' } : outcome);
+        if (!quiet) showResult(outcome);
         return outcome;
     }
 
@@ -944,13 +964,15 @@ export function createAvailableSubagentsEditor({
         const row = current();
         state.saveAttempted = row._uiAttempted = true;
         if (renderValidation()) return;
-        const [fresh, next] = [!live(row), canonicalRow(row)];
+        const fresh = !live(row);
         const outcome = await write(row.subagent_id, (before) => {
             if (Boolean(before) === fresh) throw GONE;  // removed elsewhere, or its new id was taken: nothing is put back
+            const next = canonicalRow(row);
             if (before) for (const flag of LIVE_FLAGS) { delete next[flag]; if (before[flag] !== undefined) next[flag] = before[flag]; }
             return next;
-        }, { busy: button, companions: draftedComputerSettings(row), settle: () => { state.dirty = false; } });
-        if (!fresh || !landed(outcome) || state.destroyed) return;
+        }, { busy: button, settle: () => { state.dirty = false; } });
+        if (!fresh || !landed(outcome)) return;
+        state.dirty = false;  // the new agent is on the list now: this page keeps no form, and the list shows it
         reveal = row.subagent_id;
         page.ctx.openSettings('agents');
     }
@@ -1007,14 +1029,11 @@ export function createAvailableSubagentsEditor({
                 const saved = state.loadedItems.find((item) => item.subagent_id === row.subagent_id);
                 const picked = routeCatalogPick(event, row.route.target_id, undefined, saved?.route.target_id);
                 if (picked === null) return;
-                const previous = encodeRouteChoice(row), showedEngine = agentShowsEngine(row.route);
-                row.route.target_id = picked ?? routeTargetFromModel(row.route, event.target.value, undefined, row._uiAnchor ??= row.route.target_id);
-                // Its anchor: the route before its first edit, a pick from the list or a route spelled in full; typing never moves it (#3404).
-                if (picked || row.route.target_id === event.target.value.trim()) row._uiAnchor = row.route.target_id;
+                const previous = encodeRouteChoice(row);
+                row.route.target_id = picked ?? routeTargetFromModel(row.route, event.target.value);
                 if (namedRowEffort(row)) delete row.effort;  // the owner's pick of a named model retires the pin
-                const sourceChanged = previous !== encodeRouteChoice(row);
-                if (sourceChanged) delete row.route.credential_profile_id;
-                const structural = sourceChanged || showedEngine !== agentShowsEngine(row.route);
+                const structural = previous !== encodeRouteChoice(row);
+                if (structural) delete row.route.credential_profile_id;
                 markDirty({ structural });
                 if (structural) paint(); else renderValidation(); // keeps the disclosed id current, caret intact
             });
@@ -1026,7 +1045,6 @@ export function createAvailableSubagentsEditor({
                 markDirty({ structural: true });
                 paint();
             });
-            bindComputerField(rowElement, row, () => { markDirty({ structural: true }); paint(); });
             // Processing, Access and Delivery: a plain choice, stored unless it is the default (inherit; Reads the work itself).
             for (const field of ['processing_preference', 'access', 'delivery']) {
                 rowElement.querySelector(`[data-subagent-field="${field}"]`)?.addEventListener('change', (event) => {
@@ -1043,7 +1061,7 @@ export function createAvailableSubagentsEditor({
                 // A copy IS the same engine, so it is born a judged draft: its card names the twin
                 // until one engine field changes. The owner made the copy, so it carries no
                 // factory or migration origin.
-                const { minted_from: _origin, ...source } = withoutLegacyPin(row, canonicalRow(row));
+                const { minted_from: _origin, ...source } = canonicalRow(row);
                 const copy = { ...source, ...mintRowKeys(), _uiAttempted: true };
                 if (page) { seed = copy; page.ctx.openSettings('agents/new'); return; }  // an unsaved agent's own page
                 state.setting.items.splice(state.setting.items.indexOf(row) + 1, 0, copy);
@@ -1096,7 +1114,7 @@ export function createAvailableSubagentsEditor({
         });
         const below = renderListBelowHtml({
             empty: pool.empty, confirm: pool.confirm, allowEmpty: state.allowEmptyReviewPool,
-            copies: pool.copies ? said(pool.copies) : '', keepOne: pool.keepOne, validation: errors[0] || '',
+            copies: pool.copies ? said(pool.copies) : '', validation: errors[0] || '',
         });
         const renderRowActions = (item) => `${toggleHtml('enabled', `Available: ${item.facts.name}`, item.enabled, true)}${doorSign()}`;
         const selectFilter = (key) => {
@@ -1127,7 +1145,7 @@ export function createAvailableSubagentsEditor({
                 const template = getDoc().createElement('template');
                 template.innerHTML = availableSubagentRowMarkup(row, state, index);
                 const desired = template.content.firstElementChild;
-                updateRouteControlOptions(el, desired); patchModelNote(el, desired);
+                updateRouteControlOptions(el, desired);
                 const identity = el.querySelector('.available-subagent-route-identity-wrap');
                 if (identity) identity.innerHTML = headMarkHtml(row, state);
             });
@@ -1186,19 +1204,16 @@ export function createAvailableSubagentsEditor({
             renderValidation();
             onChange(buildAvailableSubagentsSetting(state.setting));
         });
-        // Only offered IDs still equivalent in both roles in fresh Settings may leave.
+        // The copies leave the list, the first row of each model stays: a draft edit in setup; in Settings it asks, then removes at once the copies of the list the server holds then.
         container.querySelector('[data-review-pool-keep-one]')?.addEventListener('click', async (event) => {
-            const copiesOf = (roster, computers, preference = state.processingPreference) => new Set(
-                reviewPoolCopies(roster, preference, computers, { removable: true })
-                    .flatMap((group) => group.copies.map((index) => roster.items[index].subagent_id)));
-            const copies = copiesOf(state.setting, state.computers);
+            const copiesOf = (roster) => new Set(reviewPoolCopies(roster, state.processingPreference).flatMap((group) => group.copies));
+            const copies = copiesOf(state.setting);
             if (!copies.size) return;
-            const without = (roster, gone) => ({ ...roster, items: roster.items.filter((row) => !(copies.has(row.subagent_id) && gone.has(row.subagent_id))) });
+            const without = (roster, gone) => ({ ...roster, items: roster.items.filter((_row, index) => !gone.has(index)) });
             if (page) {
                 const button = event.target;
                 if (await CONFIRMS.removeEntry({ name: copies.size === 1 ? '1 copy' : `${copies.size} copies` }, null, null, page.ctx.ask)) {
-                    void write('', () => null, { busy: button, dependencies: [NEW_SESSIONS_KEY, PROCESSING_PREFERENCE_KEY],
-                        edit: (roster, fresh) => without(roster, copiesOf(roster, fieldComputers(fresh), String(fresh?.[PROCESSING_PREFERENCE_KEY] || ''))) });
+                    void write('', () => null, { busy: button, edit: (roster) => without(roster, copiesOf(roster)) });
                 }
                 return;
             }
@@ -1296,24 +1311,14 @@ export function createAvailableSubagentsEditor({
         return { loaded: state.loaded, error: state.parseError };
     }
 
-    function adoptPreviewComparison(response) {
-        if (!page) {
-            state.computers = response?.computers;  // only the assignment map; Settings' engine catalogue is not in setup
-            state.processingPreference = String(response?.processing_preference || '');
-            if (response?.assignments_if_unchanged) Object.assign(state, { assignmentsRead: response.assignments_if_unchanged, savedPins: legacyPins(response.available_subagents) });  // only a read of the saved roster carries one, with its old pins
-        }
-    }
-
     function applyGeneratedPreview(response) {
         const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
         state.source = String(response?.source || state.source || 'onboarding_default');
         state.diagnostics = response?.diagnostics || [];
         const canApply = generatedPreviewCanReplace({ dirty: state.dirty, parsedSetting: parsed.setting });
         const sameAssignment = parsed.setting && state.loaded
-            && JSON.stringify(buildAvailableSubagentsSetting(parsed.setting)) === JSON.stringify(buildAvailableSubagentsSetting(state.setting))
-            && parsed.setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
+            && JSON.stringify(buildAvailableSubagentsSetting(parsed.setting)) === JSON.stringify(buildAvailableSubagentsSetting(state.setting));
         if (canApply) {
-            adoptPreviewComparison(response);
             Object.assign(state, { loaded: true, parseError: '', saveAttempted: false });
             if (!sameAssignment) state.setting = attachUiKeys(parsed.setting, state.setting.items);
         } else if (!parsed.setting && !state.loaded) state.parseError = parsed.error;
@@ -1422,7 +1427,6 @@ export function createAvailableSubagentsEditor({
         applyOwnerPreview(response) {
             const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
             if (!parsed.setting) return { applied: false, error: parsed.error };
-            adoptPreviewComparison(response);
             load(parsed.setting, { source: 'configured_by_owner', diagnostics: response?.diagnostics || [] });
             markDirty({ structural: true }); paint();
             return { applied: true, error: '' };
@@ -1434,7 +1438,6 @@ export function createAvailableSubagentsEditor({
             state.processingPreference = String(settings?.[PROCESSING_PREFERENCE_KEY] || '');
             state.tickCaption = reviewerTickCaption(settings?.OUROBOROS_RUNTIME_MODE);
             setSourceContext({ settings, providerProfiles: settings?._meta?.setup_contract?.providerProfiles });
-            if (page) { state.computers = fieldComputers(settings); if (page.entry) readFieldEngines(state, settings, () => paint({ discoveryOnly: true })); }  // the Engine field and what that engine serves: Settings only
             const loaded = load(availableSubagentsLoadValue(settings), {
                 source: String(meta.source || 'configured'), diagnostics: meta.diagnostics || meta.diagnostic || [], automatic: meta.automatic === true });
             // The saved list on a core without scoped catalogues: its head's rate and mark follow the window's one catalogue read.
@@ -1460,9 +1463,6 @@ export function createAvailableSubagentsEditor({
         },
         get allowEmptyReviewPool() { return ALLOW_EMPTY_REVIEW_POOL in availableSubagentsSavePayload(state); },
         get setting() { return buildAvailableSubagentsSetting(state.setting); },
-        get assignmentsRead() { return state.assignmentsRead; },
-        get seats() { return new Map(state.setting.items.map((row) => [row.subagent_id, startSeat(canonicalRow(row), state.computers, state.savedPins?.get(row.subagent_id))])); },  // Setup's Summary: each row's seat as Start saves it
-        discardDraft() { state.dirty = false; state.signature = ''; },  // the next read of the saved roster replaces every row
         get loaded() { return state.loaded; },
         get destroyed() { return state.destroyed; },
         get dirty() { return state.dirty; },

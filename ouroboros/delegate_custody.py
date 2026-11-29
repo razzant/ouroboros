@@ -28,7 +28,6 @@ from ouroboros.delegate_custody_usage import (
     project_retirement_lock,
     summary_of,
 )
-from ouroboros.remote_stops import incident_after
 from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 # The harness's own terminal vocabulary — one definition for the tool, the settler and
@@ -59,8 +58,6 @@ STORE_BOUND = "delegate_run_store_bound"
 PROJECT_RETIRED = "delegate_run_project_retired"
 PROJECT_RETIRE_FAILED = "delegate_run_project_retire_failed"
 REGISTRATION_OWED = "delegate_run_registration_owed"  # a creation no run row owns (delegate_registration_policy)
-REMOTE_COPY_RETIRED = "delegate_run_remote_copy_retired"  # a staged host copy removed (``remote_workspace``)
-REMOTE_START_PHASE = "delegate_run_remote_start_phase"  # ``RemoteEngineGateway._record_phase``, ``remote_stops.unsent``
 CANCEL_HANDOFF = "delegate_run_cancel_handoff"
 CANCEL_OUTCOME = "delegate_run_cancel_outcome"
 UNCONFINED = "delegate_run_unconfined"
@@ -160,7 +157,6 @@ class RunCustody:
     daemon_store_id: str = ""  # the engine store that admitted the run; "" = unbound (older engine or receipt)
     # The work-engine locator is bound before POST; it is not admission-store proof.
     engine_ref: Dict[str, Any] = field(default_factory=dict)
-    remote_copy_retired: bool = False  # a remote run's staged host copy is removed; until then the row holds it
     # Configured-actor binding. Empty on historical/root-legacy delegate starts.
     selected_subagent_id: str = ""
     config_fingerprint: str = ""
@@ -538,6 +534,7 @@ def _iter_rows(path: pathlib.Path, *, strict: bool = False, start_offset: Option
             except OSError:
                 if strict:
                     raise
+                continue
 
 
 from ouroboros.delegate_registration_policy import (
@@ -674,14 +671,14 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
         _supersede(state, entry)
         return
     custody = state.get(run_id)
-    # A terminal/incident row may outlive STARTED or follow a refused start: keep its identity, source and engine.
+    # A terminal/incident row may outlive STARTED or follow a refused start;
+    # preserve the event's own identity and source in live and import paths.
     if custody is None and kind in (SETTLED, CONTAINMENT_FAULT, TERMINAL_OBSERVED):
         custody = state[run_id] = RunCustody(
             run_id=run_id, task_id=str(row.get("task_id") or ""), route_id=str(row.get("route") or ""),
             root_task_id=str(row.get("root_task_id") or ""), parent_task_id=str(row.get("parent_task_id") or ""),
             invocation_id=str(row.get("invocation_id") or ""),
-            project_id=str(row.get("project_id") or ""), source=str(row.get("source") or ""),
-            engine_ref=copy.deepcopy(row["engine_ref"]) if isinstance(row.get("engine_ref"), dict) else {})
+            project_id=str(row.get("project_id") or ""), source=str(row.get("source") or ""))
     if custody is None:
         return
     if kind in (CANCEL_HANDOFF, CANCEL_OUTCOME, START_STATE_OBSERVED):  # a recovered start's facts: its owner folds them
@@ -799,11 +796,8 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
         # the leak shape); no ledger row exists and none ever will.
         custody.settled = True
         custody.containment_fault = {}
-    elif kind == REMOTE_COPY_RETIRED:
-        custody.remote_copy_retired = True
     elif kind == CONTAINMENT_FAULT and not (row.get("yields") is True and custody.containment_fault):
-        # a yielding row never replaces a standing incident; an owed remote stop outlasts other incidents
-        custody.containment_fault = incident_after(custody.containment_fault, row)
+        custody.containment_fault = dict(row)
     elif kind == CONTAINMENT_RESOLVED:
         if not row.get("expected_reason") or row["expected_reason"] == custody.containment_fault.get("reason"):
             custody.containment_fault = {}
@@ -862,7 +856,10 @@ def lookup(drive_root: Any, task_id: str, run_id: str) -> Tuple[str, Optional[Ru
     return OWNED, custody
 
 
-from ouroboros.delegate_evidence import task_execution_evidence  # noqa: F401,E402 -- the completion seam, tests and patches name it here
+# The read-side evidence projection lives in `ouroboros/delegate_evidence.py`
+# (extracted at this module's size ceiling); re-exported here because the
+# completion seam, the tests and monkeypatch targets name it on THIS surface.
+from ouroboros.delegate_evidence import task_execution_evidence  # noqa: F401,E402
 
 
 def delegated_capture_dir(drive_root: Any, task_id: str, run_id: str) -> pathlib.Path:
@@ -1380,8 +1377,8 @@ def undisposed_patches(drive_root: Any, state: Optional[Dict[str, RunCustody]] =
 
 
 def record_containment_fault(drive_root: Any, custody: RunCustody, reason: str,
-                             detail: str = "", **facts: Any) -> bool:
-    """A run we tried to stop and could not verify stopped is a LOUD, durable incident; returns whether it landed.
+                             detail: str = "", **facts: Any) -> None:
+    """A run we tried to stop and could not verify stopped is a LOUD, durable incident.
 
     It surfaces as a CRITICAL health invariant until a verified terminal receipt (or a
     settlement) resolves it — never as a reassuring string in a tool result.
@@ -1400,7 +1397,7 @@ def record_containment_fault(drive_root: Any, custody: RunCustody, reason: str,
     """
     from ouroboros.utils import truncate_review_artifact
 
-    return emit(drive_root, CONTAINMENT_FAULT, {
+    emit(drive_root, CONTAINMENT_FAULT, {
         "run_id": custody.run_id, "task_id": custody.task_id, "route": custody.route_id,
         "project_id": custody.project_id, "reason": reason,
         "detail": truncate_review_artifact(str(detail or ""), 2000),
@@ -1425,22 +1422,21 @@ def cancel_and_verify(drive_root: Any, gateway: Any, custody: RunCustody, reason
     if (recovered and not custody.settled
             and (observed := prepare_recovered_cancel(drive_root, gateway, custody, reason, owner_stop)) is not None):
         return observed
-    accepted, control_status, control_error, unsent, intent = False, "", "", False, ""
+    receipt, accepted, control_error, unsent = None, False, "", False
 
     def outcome(kind: str, state: str = "", **extra: Any) -> Dict[str, Any]:
-        return _cancel_result(drive_root, custody, kind, accepted=accepted, control_status=control_status,
-                              state=state, stop_intent=intent, **extra)
+        return _cancel_result(drive_root, custody, kind, accepted=accepted,
+                              control_status=str((receipt or {}).get("status") or ""), state=state, **extra)
 
     if custody.settled:
         return outcome(CANCEL_CONFIRMED, "settled")
     try:
         receipt = gateway.cancel_run(custody.run_id, reason=str(reason or ""))
-        row = receipt if isinstance(receipt, dict) else {}
-        accepted, control_error = accept_verified_cancel(drive_root, custody.engine_ref, row, require_verdict=recovered)
-        control_status, intent = str(row.get("status") or ""), str(row.get("stopIntent") or "")
+        accepted, control_error = accept_verified_cancel(drive_root, getattr(custody, "engine_ref", None), receipt,
+                                                        require_verdict=recovered)
     except ClaudexorUnavailable as exc:
         # A refused control is no verdict on the run. Only the read-back decides whether it left the store.
-        control_error, intent = f"{exc.code}: {exc}", str(getattr(exc, "stop_intent", "") or "")
+        control_error = f"{exc.code}: {exc}"
         unsent = recovered and not exc.status_code and (
             is_pre_dispatch_transport_failure(exc) or peer_cancel_proven_unsent(custody.engine_ref, exc))
     try:
@@ -1469,12 +1465,15 @@ def cancel_and_verify(drive_root: Any, gateway: Any, custody: RunCustody, reason
                    detail=f"daemon refused the cancel; run state is {state or 'unknown'}")
 
 
-def _cancel_result(drive_root: Any, custody: RunCustody, outcome: str, *, accepted: bool, control_status: str,
-                   state: str, fault_reason: str = "", detail: str = "", control_owed: bool = False,
-                   terminal_detail: Optional[Dict[str, Any]] = None, stop_intent: str = "") -> Dict[str, Any]:
+def _cancel_result(drive_root: Any, custody: RunCustody, outcome: str, *, accepted: bool,
+                   control_status: str, state: str, fault_reason: str = "",
+                   detail: str = "", control_owed: bool = False,
+                   terminal_detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     emit(drive_root, CANCEL_OUTCOME, {
         "run_id": custody.run_id, "task_id": custody.task_id, "outcome": outcome,
-        "accepted": accepted, "control_status": control_status, "state": state, "control_owed": control_owed})
+        "accepted": accepted, "control_status": control_status, "state": state,
+        "control_owed": control_owed,
+    })
     if fault_reason:
         record_containment_fault(drive_root, custody, fault_reason, detail)
     elif outcome == CANCEL_CONFIRMED:
@@ -1483,9 +1482,8 @@ def _cancel_result(drive_root: Any, custody: RunCustody, outcome: str, *, accept
               "fault_reason": fault_reason, "detail": detail}
     if control_owed:  # the owed control IS the new fact; without it the historical six-key shape stays untouched
         result["control_owed"] = True
-    if stop_intent:  # a remote Stop: what this Mac kept of it (``stopIntent``), a local fact beside the verdict
-        result["stop_intent"] = stop_intent
-    if terminal_detail is not None:  # the read-back, for the caller; the custody event keeps the control facts alone
+    # Keep the read-back for the caller. The custody event contains only the control facts.
+    if terminal_detail is not None:
         result["terminal_detail"] = terminal_detail
     return result
 
@@ -1588,7 +1586,9 @@ __all__ = [
 ]
 
 
-from ouroboros.delegate_custody_reconcile import (  # noqa: E402, F401 -- this facade stays its leaves' one import surface
+# v7next F2 (D07): moved spans live in their owner leaves; re-exported here
+# so this facade stays the single import surface for callers and tests.
+from ouroboros.delegate_custody_reconcile import (  # noqa: E402, F401 -- intentional public re-exports
     _reconcile_each,
     _reconcile_one,
     _recover_pending_invocation,

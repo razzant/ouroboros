@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from ouroboros.gateway.attachment_contracts import QuizAnswerFile
-from ouroboros.gateway.work_contracts import RecipientConfirmation, RecipientsPreview
 
 try:
     from typing import Literal, NotRequired, TypedDict
@@ -51,7 +50,6 @@ class DecisionRequest(TypedDict):
     credential_profile_id: NotRequired[str]
     use_local: NotRequired[bool]
     persist_role: NotRequired[bool]
-    recipient_confirmation: NotRequired[RecipientConfirmation]  # model wait: the owner's answer about a server engine
     values: NotRequired[Dict[str, Any]]  # card: form field values
 
 
@@ -124,7 +122,6 @@ class DecisionResponse(TypedDict, total=False):
     card_id: str
     revision: int
     winner: Dict[str, Any]  # {request_id, at, delivery}
-    recipients: RecipientsPreview  # model-wait 409: what would go to a server engine
 
 
 class SecretRequestField(TypedDict):

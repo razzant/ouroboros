@@ -118,8 +118,7 @@ export class ElementStub {
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
     appendChild(node) { return this.insertBefore(node, null); }
-    // As in a browser, each string becomes one text node, mounted in the given order.
-    append(...nodes) { nodes.forEach((node) => this.appendChild(typeof node === 'string' ? new TextStub(node) : node)); }
+    append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
     prepend(...nodes) { const before = this.children[0] || null; nodes.forEach((node) => this.insertBefore(node, before)); }
     before(node) { return this.parentNode?.insertBefore(node, this); }
     after(node) { const list = this.parentNode?.children || []; return this.parentNode?.insertBefore(node, list[list.indexOf(this) + 1] || null); }
