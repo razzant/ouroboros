@@ -1636,6 +1636,40 @@ def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, 
             "arguments"]["path"]).read_text(encoding="utf-8") == "THE OTHER CHECKOUT'S LETTER"
 
 
+@pytest.mark.parametrize("seat", ["packet", "delegated", "the author"])
+def test_the_authors_selected_account_names_its_source_by_the_seats_own_reader(seat):
+    """Astra RA3, found in the C11 re-measure, both directions: the author's selected account of earlier sources
+    carries its exact source, and a seat is given that source by its own reader (a packet seat: not readable by it;
+    a delegated seat: its project copy), never by the owner's task-relative read_file; without a seat's reader (the
+    author's own reading) the owner's address stays."""
+    from ouroboros.review_history_brief import packet_reader, render_review_history
+
+    digest = "a" * 64
+    owner = {"tool": "read_file", "arguments": {"root": "artifact_store", "path": f"source_handles/x-{digest}.json"}}
+    source = {"kind": "task_source", "root": "artifact_store", "path": f"source_handles/x-{digest}.json",
+              "sha256": digest, "size": 3, "read": owner}
+    asked = []
+
+    def delegated(given):
+        asked.append(given)
+        return {"path": f".review-drive/task-1/{digest}.txt", "read_with": "your own file tools"}
+    history = {"kind": "review_dispute_history", "status": "complete", "rounds": [], "decision_rows": [], "gaps": [],
+               "record_heads": [], "authored_view": {"authorship": "actor", "texts": ["THE AUTHOR'S ACCOUNT"],
+                                                     "source_ref": source, "rule": "Author's account."}}
+    reader = {"packet": packet_reader, "delegated": delegated, "the author": None}[seat]
+    text = render_review_history(history, drive_root=None, repo_root=None, task_id="task-1", reader=reader)
+    view = json.loads(text.split("### Author's selected account of earlier review sources\n\n", 1)[1].split("\n", 1)[0])
+    assert view["texts"] == ["THE AUTHOR'S ACCOUNT"] and view["source_ref"]["sha256"] == digest
+    if reader is None:
+        assert view["source_ref"]["read"] == owner and "read" not in view
+    else:
+        assert "read" not in view["source_ref"] and '"tool": "read_file"' not in text
+        assert view["read"] == (reader(source) if seat == "packet" else asked[0] and delegated(source))
+    if seat == "delegated":
+        assert asked[0] == {"ref": {k: v for k, v in source.items() if k != "read"}, "role": "authored_view",
+                            "task_id": "task-1"}
+
+
 @pytest.mark.parametrize("windows,shortened", [((1_000_000, 1_000_000), None), ((1_000_000, 60_000), "shortened_packet"),
                                                ((60_000,), "shortened_unfit")], ids=["roomy", "mixed", "small"])
 def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smallest_seat(monkeypatch, windows,

@@ -265,9 +265,12 @@ def render_review_history(history: Any, *, drive_root: Any, repo_root: Any, task
     if dispute.get("paid_briefs"):
         section += _HISTORY_WORDS["paid"].format(briefs=json.dumps(dispute["paid_briefs"], ensure_ascii=False,
                                                                    sort_keys=True))
-    if dispute.get("authored_view"):
-        section += _HISTORY_WORDS["authored"].format(view=json.dumps(dispute["authored_view"], ensure_ascii=False,
-                                                                     sort_keys=True))
+    if authored := dispute.get("authored_view"):
+        if reader is not None and isinstance(authored.get("source_ref"), dict):  # its exact source by this seat's reader
+            bare = {key: value for key, value in authored["source_ref"].items() if key != "read"}
+            authored = {**authored, "source_ref": bare, "read": reader({"ref": bare, "role": "authored_view",
+                                                                        "task_id": task_id})}
+        section += _HISTORY_WORDS["authored"].format(view=json.dumps(authored, ensure_ascii=False, sort_keys=True))
     if dispute["decision_rows"] or dispute["gaps"]:
         index = _display_view({"status": dispute["status"], "decision_rows": dispute["decision_rows"],
                                "gaps": dispute["gaps"]})
