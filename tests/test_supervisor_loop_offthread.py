@@ -22,6 +22,7 @@ re-read before every step. Every guard below is pinned in both directions.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -559,32 +560,181 @@ def test_a_reconcile_thread_that_cannot_start_releases_its_latch_and_waits_a_cad
     assert marker[0] == clock[0] - 10.0, "not due again until a full cadence has passed"
 
 
-def test_startup_custody_still_runs_inline_and_starts_no_maintenance_thread(tmp_path, monkeypatch):
-    """Startup reconciles addressed custody inline; historical refresh and bulk
-    state housekeeping belong to the later maintenance pass."""
+@pytest.fixture
+def custody_steps(quiet_tick, monkeypatch):
+    """Every custody step of the startup sweep and of the custody pass records its name and thread;
+    the pass's retirers, projections and engine facts are idle. The reconcile reports two outcomes, the
+    backfill one healed task."""
     from ouroboros import process_custody as pc
-    from ouroboros import server_maintenance as sm
 
-    order: list = []
-    monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
-    monkeypatch.setattr(pc, "reap_orphaned_processes",
-                        lambda root, **kw: order.append(("reap", threading.current_thread().name)) or [])
-    monkeypatch.setattr(sm, "_reconcile_delegated_runs",
-                        lambda live, **kw: order.append(("reconcile", threading.current_thread().name)))
-    monkeypatch.setattr("ouroboros.delegate_terminal.backfill_terminal_reconciliations",
-                        lambda root: order.append(("backfill", "")) or [])
-    monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda live=None: order.append(("cursor", "")))
-    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries",
-                        lambda root: order.append(("replay", "")))
-    monkeypatch.setattr("ouroboros.delegate_state_sweep.sweep_settled_delegate_state",
-                        lambda root: order.append(("delegate_state", "")) or {})
+    sm = quiet_tick
+    steps: list = []
+
+    def step(name, value=()):
+        return lambda *a, **kw: steps.append((name, threading.current_thread().name)) or value
+
+    monkeypatch.setattr(pc, "reap_orphaned_processes", step("reap"))
+    monkeypatch.setattr("ouroboros.local_custody_repair.reconcile_open_local_custody", step("local_custody"))
+    monkeypatch.setattr("ouroboros.process_scope.settle_task_scopes", step("scopes"))
+    monkeypatch.setattr(sm, "_reconcile_delegated_runs", step("reconcile", [{"action": "left_live"}, {"action": "absent"}]))
+    monkeypatch.setattr("ouroboros.delegate_terminal.backfill_terminal_reconciliations", step("backfill", ["t-healed"]))
+    monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", step("cursor", 0))
+    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", step("replay"))
+    monkeypatch.setattr("ouroboros.terminal_projection.reconcile_terminal_projections", lambda *a: None)
+    monkeypatch.setattr("ouroboros.claudexor_exit_facts.refresh_route_health", lambda *a, **k: None)
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes", "_release_finished_scratch",
+                 "_record_engine_pass"):
+        monkeypatch.setattr(sm, name, lambda: None)
+    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
+    return steps
+
+
+def _boot_pass_rows(root) -> list:
+    path = root / "logs" / "supervisor.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return [row for row in rows if row.get("type") == "custody_boot_pass"]
+
+
+def test_startup_settles_before_readiness_and_the_first_custody_pass_owns_the_delegated_runs(
+    quiet_tick, custody_steps, monkeypatch, tmp_path,
+):
+    """Before readiness, inline on the loop's own thread, startup settles what the first dispatch must not
+    race: orphaned processes, ended owners' local custody, ended tasks' scopes, owed answers. The delegated
+    runs are the generation's first custody pass's, on its own thread: their reconcile, then the disclosure
+    backfill, then the cursor (a heal keeps its ``boot_backfill`` attribution). A later pass of the same
+    generation reconciles again and backfills nothing; another generation's first pass backfills again. The
+    first pass, and only it, journals its steps' seconds and its counts, once."""
+    sm = quiet_tick
     threads = _track_threads(monkeypatch)
 
     sm._startup_custody_sweep()
-    assert [name for name, _ in order] == ["reap", "reconcile", "backfill", "replay"]
-    assert {thread for _, thread in order[:2]} == {threading.current_thread().name}
+    loop = threading.current_thread().name
+    assert custody_steps == [(name, loop) for name in ("reap", "local_custody", "scopes", "replay")]
     assert threads == [], "startup custody never hands its work to a maintenance thread"
+
+    def tick(generation) -> list:
+        custody_steps.clear()
+        sm._periodic_supervisor_maintenance([0.0], [time.time()], stop_event=generation)
+        for thread in threads:
+            thread.join(5)
+        assert {thread for _name, thread in custody_steps} == {"custody-maintenance"}
+        return [name for name, _thread in custody_steps]
+
+    generation = threading.Event()
+    assert tick(generation) == ["reap", "scopes", "reconcile", "backfill", "cursor"]
+    assert tick(generation) == ["reap", "scopes", "reconcile", "cursor"], "the backfill runs once per generation"
+    [row] = _boot_pass_rows(tmp_path)
+    assert list(row["steps_sec"])[:6] == ["terminal_projections", "reap_orphaned_processes", "settle_task_scopes",
+                                          "reconcile_delegated_runs", "backfill_terminal_disclosures",
+                                          "cursor_refresh_settled_terminals"]
+    assert {"refresh_route_health", "prune_review_checkouts", "record_engine_pass"} <= set(row["steps_sec"])
+    assert all(isinstance(sec, float) and sec >= 0 for sec in row["steps_sec"].values()), row
+    assert row["counts"] == {"reaped": 0, "scopes_settled": 0, "reconcile_outcomes": 2,
+                             "reconcile_actions": {"left_live": 1, "absent": 1}, "backfill_refreshed": 1,
+                             "cursor_refreshed": 0}
+    assert isinstance(row["process_age_sec"], float)
+    assert tick(threading.Event()) == ["reap", "scopes", "reconcile", "backfill", "cursor"], "a new generation"
+    assert len(_boot_pass_rows(tmp_path)) == 2
+
+
+def test_a_custody_thread_that_cannot_start_stays_due_and_the_next_tick_starts_it(
+    quiet_tick, custody_steps, monkeypatch, caplog,
+):
+    """A refused thread start is the one custody failure the tick sees itself: the latch opens again and
+    the cadence is NOT stamped, so the next tick starts the pass (a generation's boot pass waits one tick,
+    not a 600 s cadence); a pass that started stamps it."""
+    import logging
+
+    sm = quiet_tick
+
+    def refuse(**kwargs):
+        raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr(sm, "threading", SimpleNamespace(Thread=refuse))
+    marker = [0.0]
+    with caplog.at_level(logging.WARNING):
+        sm._periodic_supervisor_maintenance(marker, [time.time()])
+    assert marker == [0.0] and not sm._CUSTODY_SWEEP_LOCK.locked(), "still due, latch open"
+    assert any("custody-maintenance could not start" in r.getMessage() for r in caplog.records)
+
+    threads = _track_threads(monkeypatch)
+    sm._periodic_supervisor_maintenance(marker, [time.time()])
+    for thread in threads:
+        thread.join(5)
+    assert marker[0] > 0.0 and "custody-maintenance" in [thread.name for thread in threads]
+    assert [name for name, _thread in custody_steps] == ["reap", "scopes", "reconcile", "cursor"]
+
+
+def test_a_held_delegated_reconcile_delays_neither_readiness_nor_the_first_intake_and_assignment(
+    tmp_path, monkeypatch,
+):
+    """The 29.11 boot spent about 31 of its 34 custody seconds in the delegated-run reconcile on the loop,
+    before readiness. The real supervisor now reaches readiness, takes its first bridge intake and runs
+    its first assignment while that reconcile is held on the generation's first custody pass, which tick 1
+    started before assigning; the readiness row carries each startup phase's wall and loop-thread CPU."""
+    import server
+    from ouroboros import server_liveness, server_maintenance as sm, subscription_census
+    from supervisor import workers
+    from tests.test_server_shutdown import _supervisor_harness
+
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"])  # tick 1 runs, tick 2 ends the loop
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def held_reconcile(_live, **_kwargs):
+        entered.set()
+        release.wait(5)
+        finished.set()
+        return []
+
+    seen: list = []
+
+    def intake(_bridge, offset, _ctx, **_kwargs):
+        seen.append(("intake", rec.ready.is_set(), finished.is_set()))
+        return offset
+
+    def assign():
+        entered.wait(5)  # tick 1 started the custody pass before this call: it is held in the reconcile now
+        seen.append(("assign", entered.is_set(), finished.is_set()))
+
+    monkeypatch.setattr(server, "_startup_custody_sweep", sm._startup_custody_sweep)
+    monkeypatch.setattr(server, "_periodic_supervisor_maintenance", sm._periodic_supervisor_maintenance)
+    monkeypatch.setattr(server, "_process_bridge_updates", intake)
+    monkeypatch.setattr(workers, "assign_tasks", assign)
+    for module in (sm, server_liveness):
+        monkeypatch.setattr(module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(sm, "_CUSTODY_SWEEP_LOCK", threading.Lock())
+    monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])
+    monkeypatch.setitem(subscription_census._PASS, "dispatched", time.time())
+    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
+    for name in ("_run_terminal_duty", "_run_cold_custody", "_run_schedule_duty", "_run_census_duty"):
+        monkeypatch.setattr(sm, name, lambda *args: next(arg for arg in args if hasattr(arg, "release")).release())
+    monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
+    monkeypatch.setattr(sm, "dispatch_display_projections", lambda ctx=None: None)
+    monkeypatch.setattr("supervisor.schedule_time.pass_due", lambda *a: False)
+    monkeypatch.setattr("supervisor.owner_pause_control.settlement_look_owed", lambda *a: False)
+    monkeypatch.setattr("ouroboros.process_custody.reap_orphaned_processes", lambda *a, **kw: [])
+    monkeypatch.setattr("ouroboros.local_custody_repair.reconcile_open_local_custody", lambda root: [])
+    monkeypatch.setattr("ouroboros.process_scope.settle_task_scopes", lambda *a, **kw: [])
+    monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda root: [])
+    monkeypatch.setattr("ouroboros.terminal_projection.reconcile_terminal_projections", lambda *a: None)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon",
+                        lambda: SimpleNamespace(clear_start_failure_latch=lambda **kw: False))
+    monkeypatch.setattr(sm, "_reconcile_delegated_runs", held_reconcile)
+    try:
+        server._run_supervisor({})
+        assert server._supervisor_error is None and rec.ready.is_set()
+        assert seen[:2] == [("intake", True, False), ("assign", True, False)], seen
+    finally:
+        release.set()
+        deadline = time.monotonic() + 10
+        while sm._CUSTODY_SWEEP_LOCK.locked() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    assert finished.is_set() and not sm._CUSTODY_SWEEP_LOCK.locked()
+    path = tmp_path / "logs" / "supervisor.jsonl"
+    [ready] = [row for row in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+               if row.get("type") == "supervisor_ready"]
+    assert {"startup:queue_restore", "startup:custody", "startup:task_recovery"} <= set(ready["phases"]), ready
+    assert all(set(phase) == {"wall_sec", "loop_thread_cpu_sec"} for phase in ready["phases"].values()), ready
 
 
 def test_drive_custody_rides_the_reconcile_pass_bounded_and_never_startup(tmp_path, monkeypatch):

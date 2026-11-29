@@ -649,7 +649,7 @@ def _run_supervisor(settings: dict) -> None:
         BOOT.step_started("supervisor")  # tasks_ready is this generation's; its sub-steps follow
         # Watch startup stalls; even a failed watchdog start publishes an init outcome.
         from ouroboros.server_liveness import loop_phase_facts, note_supervisor_ready, run_startup_phase
-        _loop_liveness = [time.monotonic(), {}, time.thread_time(), None]  # slots: server_liveness.py
+        _loop_liveness = [time.monotonic(), {}, time.thread_time(), None, {}]  # slots: server_liveness.py
         _loop_liveness[1], _loop_liveness[0] = loop_phase_facts(_loop_liveness, "startup", new_tick=True), time.monotonic()
         _start_supervisor_liveness_watchdog(_loop_liveness, _watchdog_stop)
         run_startup_phase(_loop_liveness, "startup:usage_store", lambda: usage_store.migrate_from_journal(pathlib.Path(DATA_DIR)))
@@ -799,11 +799,11 @@ def _run_supervisor(settings: dict) -> None:
     _supervisor_ready.set()
     _supervisor_init_done.set()
     BOOT.step_ended("supervisor")
-    note_supervisor_ready()
+    note_supervisor_ready(_loop_liveness)
 
     offset = 0
     crash_count = 0
-    _last_custody_reap = [0.0]  # recovered checking copies become eligible off-loop after readiness
+    _last_custody_reap = [0.0]  # due on tick 1: delegated runs' boot pass and recovered checking copies, off-loop
     _last_review_job_reconcile = [time.time()]
     # The watchdog was started before startup recovery; never start another here.
     tick_publisher_started()  # queue marks publish on this loop's tick while it lives (queue_publication)

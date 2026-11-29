@@ -1,8 +1,9 @@
 """Portable S12 composition: saved-work recovery and delegated startup custody.
 
 The Linux scenario owns SIGKILL and /proc proof. Here the real checkpoint,
-queue restore, SQLite store and boot sweep meet the real gateway client over
-the loopback fake. A crash preserves the leaf; a deliberate Stop cancels it.
+queue restore, SQLite store, boot sweep and the delegated reconcile of the
+generation's first custody pass meet the real gateway client over the loopback
+fake. A crash preserves the leaf; a deliberate Stop cancels it.
 """
 from __future__ import annotations
 
@@ -15,6 +16,14 @@ from tests._usage_store_testing import ledger_rows
 from tests.system_e2e.harness import ArtifactOracle
 from tests.system_e2e.interfaces import FAKE_HANG_MARKER, FakeClaudexorDaemon
 from tests.test_restart_saved_work import _working_run
+
+
+def _restart_custody(server_maintenance) -> None:
+    """A restart's custody of this root: the startup sweep before readiness, then the delegated-run
+    reconcile that the generation's first custody pass runs with the same live source
+    (``server_maintenance._run_periodic_custody_sweep``)."""
+    server_maintenance._startup_custody_sweep()
+    server_maintenance._reconcile_delegated_runs(server_maintenance._live_task_ids)
 
 
 
@@ -70,7 +79,7 @@ def test_saved_parent_boot_retains_then_settles_original_run(tmp_path, monkeypat
         assert server_maintenance._live_task_ids() == set()
 
         for _ in range(2):
-            server_maintenance._startup_custody_sweep()
+            _restart_custody(server_maintenance)
         reconciled = oracle.events(custody.RECONCILED)
         assert [row["action"] for row in reconciled] == ["left_live", "left_live"]
         assert all(row["run_id"] == run_id and row["state"] == "running" for row in reconciled)
@@ -91,8 +100,8 @@ def test_saved_parent_boot_retains_then_settles_original_run(tmp_path, monkeypat
         # The boot/periodic reconciler now observes either the deliberate owner
         # terminal or the engine's natural completion; neither starts another run.
         custody._CUSTODY.clear()
-        server_maintenance._startup_custody_sweep()
-        server_maintenance._startup_custody_sweep()
+        _restart_custody(server_maintenance)
+        _restart_custody(server_maintenance)
         expected = "cancelled" if owner_stop else "succeeded"
         settled = oracle.events(custody.SETTLED)
         assert len(settled) == 1 and settled[0]["run_id"] == run_id and settled[0]["state"] == expected

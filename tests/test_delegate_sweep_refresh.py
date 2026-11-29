@@ -351,19 +351,50 @@ def test_backfill_lock_timeout_is_fail_soft_and_heals_on_the_next_boot(tmp_path,
     assert load_task_result(tmp_path, "t-locked")["delegated_runs_unreconciled"] == []
 
 
-def test_same_boot_sweep_settlement_is_cleared_in_the_same_generation(tmp_path, monkeypatch):
-    """Server ordering (fable #9): the backfill runs AFTER the startup orphan
-    reconcile, so a settlement performed by THIS boot's sweep — even one whose
-    outcome shape the sweep-side refresh filter never sees — is already visible
-    to the backfill audit and the stored row heals in the same generation."""
-    # Campaign owner: the startup sweep lives in ouroboros.server_maintenance
-    # (server.py delegates); DATA_DIR is its module-level binding.
+@pytest.fixture
+def restart(tmp_path, monkeypatch):
+    """A restart over ``tmp_path``: the startup sweep and the generation's first custody pass (its boot pass for
+    the delegated runs), with the real reconcile wrapper, backfill and cursor; the reaper, scopes, projections,
+    route facts and retirers are idle, and no engine is reachable (the orphan read finds nothing by default)."""
+    import threading
+
+    from ouroboros import server_maintenance as sm
+
+    monkeypatch.setattr(sm, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
+    for leaf in ("ouroboros.process_custody.reap_orphaned_processes", "ouroboros.process_scope.settle_task_scopes",
+                 "ouroboros.local_custody_repair.reconcile_open_local_custody",
+                 "supervisor.terminal_delivery.replay_pending_deliveries",
+                 "ouroboros.terminal_projection.reconcile_terminal_projections",
+                 "ouroboros.claudexor_exit_facts.refresh_route_health", "ouroboros.delegate_custody.reconcile_orphaned_runs"):
+        monkeypatch.setattr(leaf, lambda *a, **kw: [])
+    monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon",
+                        lambda: types.SimpleNamespace(clear_start_failure_latch=lambda **kw: False))
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway",
+                        lambda **kw: pytest.fail("no engine is started by this restart"))
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes",
+                 "_release_finished_scratch", "_record_engine_pass"):
+        monkeypatch.setattr(sm, name, lambda: None)
+    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
+
+    def first_pass() -> None:
+        latch = threading.Lock()
+        latch.acquire()
+        sm._run_periodic_custody_sweep(threading.Event(), latch)  # a new generation's token: its boot pass
+        assert not latch.locked()
+
+    return types.SimpleNamespace(startup=sm._startup_custody_sweep, first_pass=first_pass)
+
+
+def test_same_boot_sweep_settlement_is_cleared_in_the_same_generation(tmp_path, monkeypatch, restart):
+    """Server ordering (fable #9): in the generation's first custody pass the backfill runs AFTER the
+    orphan reconcile, so a settlement performed by THIS boot's reconcile — even one whose outcome shape
+    the sweep-side refresh filter never sees — is already visible to the backfill audit and the stored
+    row heals in the same generation, as ``boot_backfill`` (the pass's cursor runs after the backfill)."""
     from ouroboros import delegate_custody as custody_mod
-    from ouroboros import server_maintenance as server_mod
 
     _emit_started(tmp_path, "run-5", "t-late")
     _stale_terminal_result(tmp_path, "t-late", delegated_runs_unreconciled=["run-5"])
-    monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
 
     def fake_reconcile(drive_root, *, running_task_ids, gateway_factory,
                        recoverable_handles, replay_pending, observe_pending):
@@ -371,11 +402,48 @@ def test_same_boot_sweep_settlement_is_cleared_in_the_same_generation(tmp_path, 
         return []
 
     monkeypatch.setattr(custody_mod, "reconcile_orphaned_runs", fake_reconcile)
-    server_mod._startup_custody_sweep()
+    restart.startup()
+    assert load_task_result(tmp_path, "t-late")["delegated_runs_unreconciled"] == ["run-5"], \
+        "startup leaves the delegated runs to the first custody pass"
+    restart.first_pass()
 
     result = load_task_result(tmp_path, "t-late")
     assert result["delegated_runs_unreconciled"] == []
     assert result["delegate_terminal_reconciliation"]["trigger"] == "boot_backfill"
+
+
+def test_a_restart_heals_flag_only_and_receipt_only_tasks_in_the_first_custody_pass(tmp_path, restart):
+    """The two stale shapes a previous generation leaves: a flagged result whose closing receipt is
+    gone (the cursor reads receipts only, so only the backfill reaches it) and a closing receipt under
+    an unflagged result. Startup heals neither; the generation's first custody pass heals both as
+    ``boot_backfill`` and retires the receipt, leaving its cursor nothing to do."""
+    from ouroboros import obligations
+
+    _emit_started(tmp_path, "run-flag", "t-flag")
+    _emit_settled(tmp_path, "run-flag", "t-flag")
+    _stale_terminal_result(tmp_path, "t-flag", delegated_runs_unreconciled=["run-flag"])
+    obligations.remove(tmp_path, "delegated_runs", "t-flag")  # its receipt is gone: the flag alone stands
+    _emit_started(tmp_path, "run-receipt", "t-receipt")
+    write_task_result(
+        tmp_path, "t-receipt", STATUS_FAILED, delegated_runs_unreconciled=[],
+        actual_substrate="harness_attempted", delegated_runs_started=1, delegated_runs_settled=0,
+        delegated_runs_succeeded=0, delegated_runs_failed=0, delegated_runs_source_unresolved=0,
+    )
+    _emit_settled(tmp_path, "run-receipt", "t-receipt")
+    assert _receipts(tmp_path) == ["t-receipt"]
+    assert "t-flag" in obligations.members(tmp_path, "delegated_runs"), "flagged, with no receipt"
+
+    restart.startup()
+    assert load_task_result(tmp_path, "t-flag")["delegated_runs_unreconciled"] == ["run-flag"]
+    assert load_task_result(tmp_path, "t-receipt")["actual_substrate"] == "harness_attempted"
+
+    restart.first_pass()
+    flag, receipt = load_task_result(tmp_path, "t-flag"), load_task_result(tmp_path, "t-receipt")
+    assert flag["delegated_runs_unreconciled"] == []
+    assert flag["delegate_terminal_reconciliation"]["trigger"] == "boot_backfill"
+    assert receipt["actual_substrate"] == "harness_used"
+    assert receipt["delegate_terminal_reconciliation"]["trigger"] == "boot_backfill"
+    assert _receipts(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------

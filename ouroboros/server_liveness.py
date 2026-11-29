@@ -28,11 +28,12 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 
 # The loop hands the watchdog ONE list: [0] the monotonic stamp the watchdog
 # triggers on, [1] the facts published with that stamp, [2] the loop thread's CPU
-# base and [3] the worst worker-event lag of the drain in progress. The LOOP
+# base, [3] the worst worker-event lag of the drain in progress and [4] each
+# startup phase's measurements by name (``run_startup_phase``). The LOOP
 # THREAD owns every write; the watchdog only reads them, so it never takes a
 # lock, calls the daemon or touches disk — a watchdog that waits on the thread it
 # watches reports nothing. Older/foreign callers may pass the stamp alone.
-_STAMP, _FACTS, _CPU, _LAG = 0, 1, 2, 3
+_STAMP, _FACTS, _CPU, _LAG, _PHASES = 0, 1, 2, 3, 4
 
 # A stall row carries the loop thread's stack at onset: at most this many
 # innermost frames, each one line, so the journal row stays bounded.
@@ -68,10 +69,12 @@ def _daemon_pin_matched() -> Optional[bool]:
         return None
 
 
-def note_supervisor_ready() -> None:
+def note_supervisor_ready(liveness: Optional[list] = None) -> None:
     """Record one durable boot fact, never a gate: this process reached readiness
     and how old it was (``process_age_sec``; on an ordinary start that is the
-    whole boot, on an in-process revival the age of the surviving process).
+    whole boot, on an in-process revival the age of the surviving process), and,
+    from the generation's loop ``liveness``, the wall and loop-thread CPU seconds of
+    each startup phase in the order they ran (``phases``: ``run_startup_phase``).
     The lifecycle jobs record their own durations beside it
     (``usage_store_migration``, ``startup_migration``)."""
     from ouroboros.server_process import PROCESS_STARTED_MONOTONIC
@@ -79,21 +82,41 @@ def note_supervisor_ready() -> None:
 
     log.info("Supervisor ready.")
     try:
+        phases = liveness[_PHASES] if liveness is not None and len(liveness) > _PHASES else None
         append_jsonl(DATA_DIR / "logs" / "supervisor.jsonl", {
             "ts": utc_now_iso(), "type": "supervisor_ready",
-            "process_age_sec": round(time.monotonic() - PROCESS_STARTED_MONOTONIC, 3)})
+            "process_age_sec": round(time.monotonic() - PROCESS_STARTED_MONOTONIC, 3),
+            **({"phases": dict(phases)} if phases is not None else {})})
     except Exception:
         log.debug("supervisor_ready fact not recorded", exc_info=True)
+
+
+def note_boot_custody_pass(root: Any, steps: Dict[str, float], counts: Dict[str, Any]) -> None:
+    """Record in ``root``, never a gate, the end of a generation's first custody pass, its boot pass for
+    the delegated runs (``server_maintenance._run_periodic_custody_sweep``): the wall seconds of each step
+    that ran, in order (``steps_sec``), the counts the pass held (``counts``) and the process age."""
+    from ouroboros.server_process import PROCESS_STARTED_MONOTONIC
+
+    try:
+        append_jsonl(root / "logs" / "supervisor.jsonl", {
+            "ts": utc_now_iso(), "type": "custody_boot_pass", "steps_sec": dict(steps), "counts": dict(counts),
+            "process_age_sec": round(time.monotonic() - PROCESS_STARTED_MONOTONIC, 3)})
+    except Exception:
+        log.debug("custody_boot_pass fact not recorded", exc_info=True)
 
 
 def run_startup_phase(liveness: list, phase: str, step: Callable[[], Any]) -> Any:
     """Run one startup step under its own visible sub-phase (a stall inside it is
     journaled with that name, and the boot document shows it as a step), then publish
-    ``startup`` again."""
+    ``startup`` again. That stamp's facts measure the phase: its wall and loop-thread
+    CPU seconds are kept by name for the readiness row (``note_supervisor_ready``)."""
     liveness[1], liveness[0] = loop_phase_facts(liveness, phase), time.monotonic()
     with BOOT.step(phase):
         result = step()
     liveness[1], liveness[0] = loop_phase_facts(liveness, "startup"), time.monotonic()
+    if len(liveness) > _PHASES:
+        liveness[_PHASES][phase] = {"wall_sec": liveness[_FACTS]["cpu_interval_sec"],
+                                    "loop_thread_cpu_sec": liveness[_FACTS]["loop_thread_cpu_sec"]}
     return result
 
 

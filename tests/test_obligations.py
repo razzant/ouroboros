@@ -268,6 +268,9 @@ def test_boot_custody_never_folds_chain(tmp_path, monkeypatch):
     monkeypatch.setattr(c, "custody_rows", lambda *a, **kw: pytest.fail("custody history fold"))
     monkeypatch.setattr(c, "_iter_rows", lambda *a, **kw: pytest.fail("custody history fold"))
     sm._startup_custody_sweep()
+    # The delegated runs' boot custody, which the generation's first custody pass runs.
+    sm._reconcile_delegated_runs(sm._live_task_ids)
+    sm._backfill_terminal_disclosures()
 
 
 def test_addressed_custody_backfill_keeps_terminal_receipt_without_history(tmp_path, monkeypatch):

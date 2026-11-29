@@ -124,6 +124,13 @@ def quiet_custody(root, monkeypatch, engine):
         monkeypatch.setattr(maintenance, name, lambda: None)
 
 
+def restart_custody():
+    """A restart's custody: the startup sweep before readiness, then the delegated-run reconcile the
+    generation's first custody pass runs with the same live source (``_run_periodic_custody_sweep``)."""
+    maintenance._startup_custody_sweep()
+    maintenance._reconcile_delegated_runs(maintenance._live_task_ids)
+
+
 @pytest.mark.parametrize("source_kind", ["git", "directory", "workspace"])
 def test_recovered_review_uses_native_subject_and_separate_terminal_bytes(tmp_path, monkeypatch, source_kind):
     root = tmp_path / "data"
@@ -131,7 +138,7 @@ def test_recovered_review_uses_native_subject_and_separate_terminal_bytes(tmp_pa
     entry, area, source = prepared(tmp_path, root, source_kind=source_kind)
     quiet_custody(root, monkeypatch, Engine())
     for _ in range(2):
-        maintenance._startup_custody_sweep()
+        restart_custody()
     saved = current.run(root, entry.run_id)
     assert saved.settled and saved.terminal_state == "succeeded" and saved.terminal_source
     assert body._read_source(root, saved, saved.terminal_source)["primaryOutput"]["text"] == ANSWER
@@ -152,7 +159,7 @@ def test_recovered_review_uses_native_subject_and_separate_terminal_bytes(tmp_pa
         assert receipt["source"]["tree"] == source["tree"]
     elif source_kind == "directory":
         assert (evidence / "files" / "check.py").read_bytes() == b"# reviewer or delegate output\n"
-    maintenance._startup_custody_sweep()
+    restart_custody()
     maintenance._prune_review_checkouts()
     assert rc._receipt(root, "review", "op-one") == receipt
     assert len(list(evidence.parent.glob("evidence*"))) == 1
@@ -327,7 +334,7 @@ def test_supervisor_reaches_ready_and_real_assignment_while_both_captures_are_bl
         assert not release.is_set() and not current.run(root, entries[0].run_id).patch_captured
         assert not rc._receipt(root, "review", "op-one")
         # Another recovery observes the same settlements without joining either archive.
-        maintenance._startup_custody_sweep()
+        restart_custody()
         release.set()
         _until(lambda: current.run(root, entries[0].run_id).patch_captured)
         _until(lambda: rc._receipt(root, "review", "op-one").get("status") == "retained")
@@ -354,7 +361,7 @@ def test_body_stop_mid_capture_keeps_named_files_pending_for_the_next_generation
     entry, area, _source = prepared(tmp_path, root, "ordinary")
     engine = Engine()
     quiet_custody(root, monkeypatch, engine)
-    maintenance._startup_custody_sweep()
+    restart_custody()
     actual = worktrees.capture_result_commit
     entered, release = threading.Event(), threading.Event()
     def blocked(*args, **kwargs):

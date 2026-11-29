@@ -61,13 +61,14 @@ def startup_owners(tmp_path, monkeypatch):
     return queue, workers, post_task_checkpoint, registry
 
 
-def test_the_startup_sweep_reconciles_delegated_runs_too(monkeypatch, startup_owners):
+def test_the_boot_pass_reconciles_delegated_runs_against_the_actual_empty_live_set(monkeypatch, startup_owners):
     """A fresh generation has no surviving queue, direct or post-task owners.
 
-    Startup must reconcile with that actual empty set, without inheriting another
-    test's queue. Liveness now arrives as the sweep's one CALLABLE source (INV-B:
-    candidates first, liveness second), so the assertion reads what it produces.
-    An in-process revival with live owners is covered separately.
+    Startup leaves the delegated runs to the generation's first custody pass, whose reconcile
+    must judge them against that actual empty set, without inheriting another test's queue.
+    Liveness arrives as the sweep's one CALLABLE source (INV-B: candidates first, liveness
+    second), so the assertion reads what it produces. An in-process revival with live owners
+    is covered separately.
     """
     import ouroboros.server_maintenance as sm
     import ouroboros.delegate_custody as dc
@@ -76,9 +77,11 @@ def test_the_startup_sweep_reconciles_delegated_runs_too(monkeypatch, startup_ow
     seen = {}
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
     monkeypatch.setattr(dc, "reconcile_orphaned_runs",
-                        lambda root, **kw: seen.setdefault("live", kw.get("running_task_ids")) or [])
+                        lambda root, **kw: seen.setdefault("live", kw.get("running_task_ids")) and [])
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
+    assert "live" not in seen, "startup reconciles no delegated run: the first custody pass owns them"
+    sm._reconcile_delegated_runs(sm._live_task_ids)  # that pass's reconcile and source (test_supervisor_loop_offthread)
     assert seen["live"] is sm._live_task_ids
     assert seen["live"]() == set(), "an empty live set is the point: nothing survived the restart"
 
@@ -110,7 +113,8 @@ def test_startup_revival_keeps_actual_current_owners(tmp_path, monkeypatch, star
     monkeypatch.setattr(pc, "reap_orphaned_processes",
                         lambda root, **kw: seen.__setitem__("processes", kw["running_task_ids"]) or [])
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
-    sm._startup_custody_sweep()
+    sm._startup_custody_sweep()  # the processes before readiness; the delegated runs are the first pass's:
+    sm._reconcile_delegated_runs(sm._live_task_ids)  # its reconcile, with the source it passes
     # ONE source, evaluated by each surface after it has read its own candidates.
     assert seen["processes"] is seen["delegated"] is sm._live_task_ids
     assert seen["delegated"]() == expected
