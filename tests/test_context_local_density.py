@@ -309,8 +309,8 @@ def test_a_cold_max_start_counts_the_lower_frame_it_can_send(routes, monkeypatch
     book = "## Fixture Max book\n\n" + "An unsendable chapter. " * 70_000
     sections = context_fit.reference_doc_sections
 
-    def with_book(env, *, context_mode, **kwargs):
-        parts, development = sections(env, context_mode=context_mode, **kwargs)
+    def with_book(*, context_mode, **kwargs):  # #4430: keyword-only, the capture holds every source
+        parts, development = sections(context_mode=context_mode, **kwargs)
         return ([*parts, book] if context_mode == "max" else parts), development
 
     monkeypatch.setattr(context_fit, "reference_doc_sections", with_book)
