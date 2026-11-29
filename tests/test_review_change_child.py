@@ -321,7 +321,10 @@ def test_copy_sources_and_paid_owner_survive_execution_gc(tree, tmp_path):
     assert len(_starts()) == 1
 
 
-def test_cycle_pools_join_the_code_tools_and_keep_repo_and_root_partitions(tree, tmp_path):
+def test_cycle_pools_join_the_code_tools_and_every_checkout_of_the_work_and_keep_root_partitions(tree, tmp_path):
+    """Owner 2A: the commit gate spends the work's one allowance, and so does a hand-made copy with identical history
+    and remote but no host copy provenance (C11's shape): its first wave after the cap is refused at $0 and says the
+    copy was never reviewed in this work. A different task tree is independently counted, on that copy too."""
     import shutil
     from types import SimpleNamespace
     from ouroboros.tools.commit_gate import count_paid_review_cycles
@@ -331,25 +334,33 @@ def test_cycle_pools_join_the_code_tools_and_keep_repo_and_root_partitions(tree,
                            _current_review_tool_name='commit_reviewed')
     assert count_paid_review_cycles(gate, root_task_id=parent.task_id) == 1  # the gate spends the same allowance
     assert count_paid_review_cycles(gate, root_task_id='different-root') == 0
-    # Identical Git history and remote without host copy provenance is NOT a
-    # shared paid owner. A different task tree is independently counted too.
     unrelated = tmp_path / 'unregistered-repo'
     shutil.copytree(project, unrelated)
     other = dataclasses.replace(parent, workspace_root=unrelated)
-    assert _call(other)['aggregate'] == 'PASS'
-    next_tree = dataclasses.replace(parent, task_id='different-root',
+    refused = _call(other)
+    assert (refused.get('dispatch_refusal') or {}).get('kind') == 'review_cycles_exhausted', refused
+    allowance = refused['code_review_allowance']
+    assert (allowance['paid'], allowance['by_checkout'], allowance['checkout_paid']) == (1, {str(project): 1}, 0), allowance
+    assert '; this checkout had no paid code review in this work' in refused['message']
+    assert str(unrelated.resolve()) not in refused['message'] and str(project) not in refused['message']
+    assert len(_starts()) == 1
+    next_tree = dataclasses.replace(parent, task_id='different-root', workspace_root=unrelated,
                                     task_metadata={'root_task_id': 'different-root'})
     assert _call(next_tree, goal='New task tree')['aggregate'] == 'PASS'
-    assert len(_starts()) == 3
+    assert len(_starts()) == 2
     refused = _call(parent, goal='Original tree is still capped')
     assert (refused.get('dispatch_refusal') or {}).get('kind') == 'review_cycles_exhausted', refused
-    assert len(_starts()) == 3
+    assert len(_starts()) == 2
 
 
-def test_a_commit_wave_keeps_its_source_pool_after_its_copy_record_is_gone(tree, tmp_path):
-    """A commit-gate wave bought in a registered copy counts in its source's pool, and still does once the copy's
-    record is removed; a row written before the pin resolves its physical checkout, which then owns it alone."""
+def test_a_commit_wave_counts_for_its_work_and_its_pin_only_breaks_the_allowance_down(tree, tmp_path):
+    """A commit-gate wave bought in a registered copy counts in the work's allowance (owner 2A), and still does once
+    the copy's record is removed and even without its pin. The pinned budget owner (``review_budget_repo_key``, still
+    written: the key a rollback to per-repository pools reads) only breaks the allowance down: by the copy's source
+    while it stands; a row written before the pin names the vanished copy's own path. Whether a checkout had a wave
+    is read from the repository the row froze (RQ2 A2): the copy's wave is the copy's, never its source's."""
     from types import SimpleNamespace
+    from ouroboros.review_cycles import code_review_allowance
     from ouroboros.review_state import update_state
     from ouroboros.subagent_worktrees import remove_worktree
     from ouroboros.tools.commit_gate import _record_commit_attempt, count_paid_review_cycles
@@ -360,16 +371,26 @@ def test_a_commit_wave_keeps_its_source_pool_after_its_copy_record_is_gone(tree,
     _record_commit_attempt(committer, 'candidate', 'reviewing', phase='review', paid=True, review_retry_key='wave-1')
     [row] = load_state(parent.drive_root).attempts
     assert (row.repo_key, row.review_budget_repo_key, row.paid) == (str(copy), str(project), True)
+    gate = SimpleNamespace(drive_root=parent.drive_root, repo_dir=project, _current_review_tool_name='commit_reviewed')
 
     def source_pool(tool):
-        gate = SimpleNamespace(drive_root=parent.drive_root, repo_dir=project, _current_review_tool_name=tool)
-        return count_paid_review_cycles(gate, root_task_id=parent.task_id)
+        return count_paid_review_cycles(SimpleNamespace(**{**vars(gate), '_current_review_tool_name': tool}),
+                                        root_task_id=parent.task_id)
 
-    assert source_pool('commit_reviewed') == source_pool('review_change') == 1
+    def breakdown():
+        return code_review_allowance(gate, parent.task_id)['by_checkout']
+
+    assert source_pool('commit_reviewed') == source_pool('review_change') == 1 and breakdown() == {str(project): 1}
+    source = code_review_allowance(gate, parent.task_id)
+    assert (source['checkout'], source['checkout_paid']) == (str(project), 0), source
+    own = code_review_allowance(gate, parent.task_id, checkout=copy)
+    assert (own['checkout'], own['checkout_paid'], own['by_checkout']) == (str(copy), 1, {str(project): 1}), own
     assert remove_worktree(task_id=child.task_id, worktree_root=tmp_path / 'copies', data_dir=parent.drive_root)
     assert not copy.exists() and source_pool('commit_reviewed') == source_pool('review_change') == 1
+    assert breakdown() == {str(project): 1}
     update_state(parent.drive_root, lambda state: setattr(state.attempts[0], 'review_budget_repo_key', ''))
-    assert source_pool('commit_reviewed') == 0  # no pin and no record: the vanished copy is its own owner
+    assert source_pool('commit_reviewed') == 1  # no pin and no record: still the work's wave
+    assert breakdown() == {str(Path(copy).resolve()): 1}  # the vanished copy names itself in the breakdown
 
 
 def test_exact_sequential_cap_and_free_replay(tree, monkeypatch):
@@ -533,7 +554,11 @@ def test_paid_count_does_not_reread_copy_registry_for_unrelated_history(tree, mo
     child.repo_dir = project
     child._current_review_tool_name = 'review_change'
     assert count_paid_review_cycles(child, root_task_id=parent.task_id) == 3
-    assert len(calls) == 1  # one owner resolution, not one full registry read per historical row
+    assert calls == []  # the work's count reads no copy registry at all (owner 2A: no repository decides it)
+    from ouroboros.review_cycles import code_review_allowance
+    fact = code_review_allowance(child, parent.task_id, 'review_change')
+    assert (fact['paid'], fact['by_checkout']) == (3, {str(project): 3})
+    assert len(calls) == 1  # its breakdown: one owner resolution, not one full registry read per historical row
 
 
 def test_the_acting_work_order_offers_the_review_its_tools_admit():

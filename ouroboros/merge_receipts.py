@@ -754,11 +754,12 @@ def upsert_body(body: str, block: str) -> str:
 # The card's head says a short coverage label unless the review passed exactly what merged; a sentence that says
 # more than the label is the row's second line, inside the card's Details (DESIGN principle 7, owner 04.11 1A).
 # A label names a known state: no review declared, only the latest changes reviewed, other code than the reviewed
-# tree as earlier code (DESIGN "Reviews inside task cards", owner 29.10 A); every other gap leaves the coverage
-# unknown, which a gap's sentence need not say again: it names the gap.
+# tree as earlier code (DESIGN "Reviews inside task cards", owner 29.10 A), a named review that sent nobody as not
+# reviewed whatever the trees; every other gap leaves the coverage unknown, which a gap's sentence need not repeat.
 _EARLIER, _UNKNOWN = "earlier version reviewed", "review coverage unknown"
 _REJECTED, _NO_VERDICT = "review rejected it", "no review verdict"
 _UNDECLARED, _LATEST_ONLY = "no review declared", "only latest changes reviewed"
+_REFUSED = "not reviewed: refused before sending"
 # The coverage gap a card says when several are named, first match wins (codes: ``review_coverage``,
 # ``_recompute_coverage``): earlier code, then what the review read, the record, the base, its named tasks; any
 # other gap is an unrecorded fact.
@@ -784,6 +785,8 @@ def coverage_reading(receipt: Dict[str, Any]) -> Tuple[str, str]:
     gaps = [str(gap).split(":")[0] for gap in coverage.get("gaps") or ()]
     status = "unknown" if gaps and coverage.get("status") == "covers_head" else coverage.get("status")
     verdict = (record.get("verdict") or {}).get("aggregate") if record.get("state") == "settled" else ""
+    if verdict == "NOT_DISPATCHED":  # no reviewer read any tree, so no tree difference speaks for it
+        return _REFUSED, ""
     reading = {
         # Only a host record can cover a head; a receipt stored before that rule may hold a declaration's.
         "covers_head": ((_UNKNOWN, "A review was declared; Ouroboros holds no record of it.") if not record

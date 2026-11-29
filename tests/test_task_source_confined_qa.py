@@ -364,7 +364,8 @@ def test_a_confined_handle_opens_only_its_own_sidecar_names(tmp_path, monkeypatc
 def test_retained_placement_distinguishes_unreadable_from_confirmed_absence(tmp_path, monkeypatch):
     """Trigger 2 (#2901): ordinary optional callers keep the fail-soft contract (``strict=False``), while
     ``strict=True`` raises on unreadable stores or directories and returns ``False``/empty on confirmed absence,
-    links, or readable non-matching rows."""
+    links, or readable non-matching rows. A caller's ``gaps`` list (RQ2 A4) gets each unreadable path while the
+    fail-soft answer stays the same, and stays empty on every confirmed absence."""
     import errno
     from ouroboros import source_retention, task_store
     from ouroboros.store import StoreBusy
@@ -376,6 +377,8 @@ def test_retained_placement_distinguishes_unreadable_from_confirmed_absence(tmp_
     # Confirmed nonmatch: origin drive exists and its store is readable, but successor has no row there.
     assert source_retention.retained_child_root(anchor, drive, successor, strict=True) is False
     assert source_retention.retained_task_roots(anchor, successor, strict=True) == []
+    gaps: list = []
+    assert source_retention.retained_task_roots(anchor, successor, gaps=gaps) == [] and gaps == []
 
     real_read = task_store.read_document
 
@@ -394,6 +397,9 @@ def test_retained_placement_distinguishes_unreadable_from_confirmed_absence(tmp_
             source_retention.retained_child_root(anchor, drive, successor, strict=True)
         with pytest.raises(StoreBusy):
             source_retention.retained_task_roots(anchor, successor, strict=True)
+        assert source_retention.retained_task_roots(anchor, successor, gaps=gaps) == []
+        assert [Path(path).resolve() for path in gaps] == [drive.resolve()], gaps
+        gaps.clear()
 
     # Non-absence OSError on an existing directory raises in strict mode, stays fail-soft in default mode.
     def eio_dir(*_a, **_k):
@@ -405,6 +411,9 @@ def test_retained_placement_distinguishes_unreadable_from_confirmed_absence(tmp_
         with pytest.raises(OSError) as exc_info:
             source_retention.retained_child_root(anchor, drive, successor, strict=True)
         assert exc_info.value.errno == errno.EIO
+        assert source_retention.retained_task_roots(anchor, successor, gaps=gaps) == []
+        assert [Path(path).resolve() for path in gaps] == [drive.resolve()], gaps
+        gaps.clear()
 
     # Symlink/junction and missing directory remain confirmed nonmatch even in strict mode.
     elsewhere = anchor / "task_drives" / "elsewhere"
@@ -413,6 +422,8 @@ def test_retained_placement_distinguishes_unreadable_from_confirmed_absence(tmp_
     _junction_or_link(drive, elsewhere)
     assert source_retention.retained_child_root(anchor, drive, successor, strict=True) is False
     assert source_retention.retained_task_roots(anchor, successor, strict=True) == []
+    assert source_retention.retained_task_roots(anchor, successor, gaps=gaps) == [] and gaps == []
     drive.unlink()
     assert source_retention.retained_child_root(anchor, drive, successor, strict=True) is False
     assert source_retention.retained_task_roots(anchor, successor, strict=True) == []
+    assert source_retention.retained_task_roots(anchor, successor, gaps=gaps) == [] and gaps == []

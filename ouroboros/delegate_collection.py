@@ -321,9 +321,11 @@ def earlier_answer_owed(entry, full):
             and earlier_read_retry(full.get("primary_output")) == "transient")
 
 
-def _retain_output(root, entry, detail, gateway, staging_task_id="", output_authority=None, *, retained=None):
+def _retain_output(root, entry, detail, gateway, staging_task_id="", output_authority=None, *,
+                   retained=None, staging_allowed=None):
     from ouroboros.delegate_output import refresh_terminal_primary, retain_terminal_bytes
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
+    from ouroboros.store import StoreError
     from ouroboros.tools.delegate_terminal_evidence import resolved_terminal_payload
 
     full = retained if retained is not None else retained_payload(root, entry, require_complete=False)
@@ -346,6 +348,19 @@ def _retain_output(root, entry, detail, gateway, staging_task_id="", output_auth
         full["primary_output"] = primary
     if disclosure is not None:
         full["primary_output_full"] = disclosure
+    # Choose the shelf after engine I/O. A superseded recipient loses delivery,
+    # not the body's obligation to retain what it just read for the starter.
+    if staging_allowed is not None and not staging_allowed():
+        staging_task_id = ""
+    # A claimed continuation can bind during I/O. Prefer its fresh head, but
+    # metadata unreadability must not discard already acquired output.
+    try:
+        fresh = current.run(root, entry.run_id)
+    except (OSError, StoreError):
+        log.debug("Continuation head unavailable while retaining %s", entry.run_id, exc_info=True)
+        fresh = entry
+    if fresh is not None and fresh.superseded_by:
+        full["superseded_by"] = fresh.superseded_by
     # An earlier read still owed leaves the final complete. No reader can use the
     # updated primary until its artifact and publication have both been confirmed.
     text = json.dumps(full, ensure_ascii=False, indent=2)
@@ -374,9 +389,9 @@ def directory_discard_owed(entry) -> bool:
 
 
 def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = None,
-                     allow_review: bool = False, staging_task_id: str = "", stopped=None, failures=None,
+                     allow_review: bool = False, staging_task_id: str = "", staging_allowed=None, stopped=None, failures=None,
                      output_authority=None, recapture=False, generation=GENERATION, background=False,
-                     output_retry=False, gateway_factory=None, earlier_reader=None) -> dict:
+                     output_retry=False, gateway_factory=None, earlier_reader=None, read_custody=None) -> dict:
     """One result-owner entry for foreground collection and the body, including recovered debt.
 
     A contending caller reads committed facts; it never times out an integration
@@ -386,6 +401,10 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     ``earlier_reader`` attaches, where no gateway is in hand, for the one read a whole final may still owe (its
     earlier answer's): that gateway serves the output's retention alone, never capture, evidence or a disposition.
     A pass attaches to the run's engine at most once: when ``gateway_factory`` was already tried, its answer stands.
+    ``staging_allowed`` rechecks a retry recipient after the read and before staging; unproven authority leaves the
+    same publication owed or retained on the physical starter's shelf.
+    ``read_custody`` lets an explicit successor classify failed keyed reads. The best-effort head refresh during
+    retention still falls back to the pre-I/O row so it cannot discard output already acquired.
     """
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.delegate_continuation import disposition_refusal
@@ -394,14 +413,15 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     from ouroboros import delegate_capture_job
 
     root = pathlib.Path(root)
+    read_run = read_custody if read_custody is not None else current.run
     if stopped is not None and stopped():
         return {"status": "pending", "reason": "runtime_closing"}
-    entry = current.run(root, run_id)
+    entry = read_run(root, run_id)
     if entry is None or (entry.review_owned and not allow_review):
         return {"status": "unavailable", "reason": "collection_owner_mismatch"}
     if detail is not None:
         observe_run(root, entry, detail)
-    entry = current.run(root, run_id)
+    entry = read_run(root, run_id)
     if entry is None or not entry.terminal_source:
         return {"status": "pending", "reason": "terminal_not_observed"}
     lock, held = c.disposition_lock_path(root, entry), {}
@@ -415,7 +435,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     errors = []
     owned_gateway = earlier_gateway = None
     try:
-        entry = current.run(root, run_id)
+        entry = read_run(root, run_id)
         if entry is None:
             return {"status": "unavailable", "reason": "custody_missing"}
         if entry.named_evidence:
@@ -464,7 +484,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 observe_run(root, entry, gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
             except Exception as exc:
                 _collection_failure(entry, "observation", exc, failures)
-            entry = current.run(root, run_id)
+            entry = read_run(root, run_id)
         try:
             detail = _read_source(root, entry, entry.terminal_source)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -478,15 +498,24 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             # ordinary read when the link permits it, without ever faking an empty ordinary result.
             from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
             try:
-                if observe_run(root, entry, gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC)):
-                    entry = current.run(root, run_id) or entry
-                    detail = _read_source(root, entry, entry.terminal_source)
+                upgraded = observe_run(root, entry, gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
             except Exception as exc:
                 _collection_failure(entry, "observation", exc, failures)
+            else:
+                if upgraded:
+                    if read_custody is not None:
+                        entry = read_run(root, run_id) or entry
+                    try:
+                        if read_custody is None:
+                            entry = read_run(root, run_id) or entry
+                        detail = _read_source(root, entry, entry.terminal_source)
+                    except Exception as exc:
+                        _collection_failure(entry, "observation", exc, failures)
         if retry_output:
             try:
                 retention = _retain_output(root, entry, detail, gateway if gateway is not None else earlier_gateway,
-                                           staging_task_id, output_authority, retained=retained if earlier_only else None)
+                                           staging_task_id, output_authority, retained=retained if earlier_only else None,
+                                           staging_allowed=staging_allowed)
             except Exception as exc:
                 errors.append(f"output:{type(exc).__name__}")
                 retention = {"retry": failure_retry(exc)}
@@ -498,7 +527,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 output_attempt = {"terminal_sha": entry.terminal_source.get("sha256"), "generation": generation,
                                   "retry": retention.get("retry", "")}
         transient |= output_attempt.get("retry") == "transient"
-        entry = current.run(root, run_id)
+        entry = read_run(root, run_id)
         closing = stopped is not None and stopped()
         if closing:
             from ouroboros.execution_domain import is_peer_ref
@@ -508,7 +537,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                      **({"peer_billed": True} if peer else {})}
         else:
             money = record_terminal_money(root, entry, detail, failures=failures)
-        entry = current.run(root, run_id)
+        entry = read_run(root, run_id)
         # This lock is shared with continue/apply. A possibly-started successor
         # owns the mutable snapshot, even before it has a bound run id.
         if (due and entry is not None and not (stopped is not None and stopped())
@@ -532,12 +561,12 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 transient |= failure_retry(exc) == "transient" or (capture or {}).get("retry") == "transient"
                 _collection_failure(entry, "capture", exc, failures)
                 if capture and capture.get("status") in delegate_capture_job.READY:
-                    capture = capture_projection(root, current.run(root, run_id) or entry, reader_task_id=staging_task_id)
+                    capture = capture_projection(root, read_run(root, run_id) or entry, reader_task_id=staging_task_id)
             else:
                 accepted = True
                 if failures is not None:
                     failures.pop("capture", None)
-        entry = current.run(root, run_id)
+        entry = read_run(root, run_id)
         if entry is not None:
             closing = stopped is not None and stopped()
             # Named evidence and evidence-only cleanup come AFTER full output
@@ -553,7 +582,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                     _collection_failure(entry, "named_evidence", exc, failures)
             if not closing and entry.project_persistent and entry.project_owned:
                 c.retire_project(root, gateway, entry)  # records kept, never deletes the project
-            fresh = current.run(root, run_id)
+            fresh = read_run(root, run_id)
             named = fresh.named_evidence
             retry = ("transient" if closing or transient or not fresh.settled
                      or named.get("retry") == "transient" else "changed_input" if output_owed(fresh) else "")
