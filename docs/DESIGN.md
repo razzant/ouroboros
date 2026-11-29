@@ -196,8 +196,10 @@ one walk the same path; its quantities are records in the style sheets (below), 
    page has no caption line.
 2. **Body.** A place with pages is one section list (§10 "A section with pages"). Every control comes from the register
    of parts in `web/ui.css` (principle 8); a part that cannot do the job changes there, every consumer named.
-3. **Edges.** Content starts under the band and passes under the one edge (§10 "One edge"); a long description folds on
-   the shared edge, its door outside the fold (principle 9).
+3. **First row and edges.** The first row starts under the band (in the macOS window under the lights' row, §10 "Page
+   header"; in a room it clears the bar, "A room's edges"). Content passes under the one edge where more waits (§10
+   "One edge"), except the Widgets board, crisp, and a room's feed, unmasked; a long description folds on the shared
+   edge, its door outside the fold (principle 9).
 4. **States.** Each place draws its reading, empty, partial and failed states in its own words, at the counts and the
    longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7).
 5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
@@ -842,7 +844,7 @@ Beside the toast for news, the other channels:
 | An action succeeded and its result shows anyway (saved, copied) | A short mark at the element, or nothing | Itself |
 | An action failed and can be tried again | A line where the action lives, with its retry; the words stay in their field | The next result, an edit, a cancel or leaving the page |
 | The owner must decide | The question card in the feed, or a dialog; a notice may remind of it, never replace it | The answer |
-| A state of a room or place (starting, reconnecting, a list still being read) | Its status in the room's header, its details in the work list | The state passing |
+| A state of a room (starting, reconnecting, a list still being read) | Its status in the room's header, its details in the work list | The state passing |
 | An event that explains what follows (a setting changed elsewhere, a work stopped) | A System row in the feed | It stays in the history |
 | The program retries by itself | One phrase in the status while the person has something to wait for; otherwise nothing | Success, or the move to failed |
 
