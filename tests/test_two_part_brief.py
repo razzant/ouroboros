@@ -256,19 +256,25 @@ LEFT_OUT = {(150, 280): None, (150, 400): None, (150, 584): _PROTOCOL, (900, 0):
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
     """Whether the packet carries, under ``address``, that unit's own source: a whole document's text, a section as
-    its file holds it, or (an excerpt) nothing but lines of the section it is cut from. A richer delivery than the
-    one named holds the shorter one's source too."""
+    its file holds it, or (an excerpt of principles 1–N) that section from its heading through the last line of its
+    principle N, continuation lines included, under the excerpt's own heading. A richer delivery than the one named
+    holds the shorter one's source too."""
+    import re
+
     path, _, title = address.partition("#")
     if not title:
         return (root / path).read_text(encoding="utf-8").strip() in text
     if "(excerpt: " not in title:
         return _source_section(root, address) in text
     source = (root / path).read_text(encoding="utf-8")
+    head = next(line for line in source.splitlines() if line.startswith("## " + title.split(" (excerpt", 1)[0]))
+    section = _source_section(root, f"{path}#{head[3:]}")
     if title.endswith("(excerpt: the whole section)"):
-        head = next(line for line in source.splitlines() if line.startswith("## " + title.split(" (excerpt", 1)[0]))
-        return _source_section(root, f"{path}#{head[3:]}") in text
-    lines = [line for line in _delivered_unit(text, address).splitlines() if line.strip()]
-    return len(lines) >= 9 and all(line in source for line in lines)
+        return section in text
+    rows, number = section.splitlines(), re.search(r"\(excerpt: principles 1–(\d+) only\)$", title)[1]
+    last = next(i for i, row in enumerate(rows) if row.startswith(f"{number}. "))
+    end = next((i for i in range(last + 1, len(rows)) if rows[i][:1].strip()), len(rows))  # the first unindented line after it
+    return "\n".join(rows[:end]).strip() in _delivered_unit(text, address)
 
 
 FIXTURE_SENTINEL = "// fixture line 00007: "  # inside the source, outside the diff's hunk
