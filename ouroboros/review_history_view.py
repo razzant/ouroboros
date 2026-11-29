@@ -1080,7 +1080,9 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     older = [facts for i in standing_checkout_rows(messages) if (facts := _row_facts(messages[i])) is not None]
     updates, named = [], {value for key, value in pending.items() if key.startswith("record:")}
     for view, rows in views:
-        sent = set(named)  # a change body travels with its record: named here, or its part sent now
+        # A change body travels with its record's news: named here, or a decision new in its part (its words, not a
+        # standing that moved: Astra RA2); a hand-over carries none, the bodies stand where they stood.
+        sent, fresh = (set() if materialize else set(named)), set()
         for row in rows:
             identity = _review_index_identity(row)
             earlier = last.get(identity)
@@ -1091,26 +1093,24 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                            and shown_by(_row_facts(row) or {}, older, accounts=identity == ("commit", "accounts")))
             if due:
                 updates.append(row)
-                sent.add(identity[1].removeprefix("record:") if identity[0] == "commit" else None)
+                held = set((_row_facts(earlier) or {}).get("decisions", ())) if earlier is not None else set()
+                fresh |= set() if materialize else {(_decision_ref(r.get("source")) or {}).get("sha256") for r in view[
+                    "mandatory"].get("decision_rows") or [] if isinstance(r, Mapping) and r.get("decision_ref") not in
+                    held and identity[1] == "record:" + str(r.get("review_record_id"))}
+                news = identity == ("commit", "accounts") or earlier is None  # a record shown the first time
+                sent.add(identity[1].removeprefix("record:") if news and not materialize else None)
         waves = view["history"].get("rounds") or []
         for body in view["bodies"]:
             ident, at = _sha(body["binding"]), body["path"][1] if body["path"][0] == "rounds" else None
             owner = (waves[at].get("review_record_id") or "accounts") if isinstance(at, int) and at < len(waves) \
                 and isinstance(waves[at], Mapping) else "accounts"
-            if ident not in known and (rows[0][REVIEW_CONTEXT_INDEX_KEY]["family"] == "plan" or owner in sent):
+            if ident not in known and (rows[0][REVIEW_CONTEXT_INDEX_KEY]["family"] == "plan" or owner in sent
+                                       or body["binding"]["source_ref"].get("sha256") in fresh):
                 updates.append(_body_message(body, task))
                 known.add(ident)
     return updates
 
 
-def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> list:
-    """At the first rewrite that admits them (``start``: where this candidate is rewritten or departs from the last
-    send), the whole-checkout change rows from before parts at or after ``start`` hand over: the parts they and the
-    rows after them do not yet show are written right after the last of them and after every earlier copy of the
-    same parts (a record revised again since its last copy: the newest copy stands last), so each is represented
-    (``obsolete_review_index_positions``) in this same candidate, before its fit check, and leaves with the
-    rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. All or
-    nothing: unless every admitted row is then represented, or when the producer cannot be read, ``messages`` is
 def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list, fit: Any, schemas: Any,
                            results: Sequence[dict] = ()) -> tuple[list, list]:
     """An ordinary turn's review updates read after the transcript as it stands, its prefix kept (CHECKLISTS 24).
@@ -1145,6 +1145,14 @@ def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list,
     return (rebuilt, again) if facts is not None and over(rebuilt, again) < excess else (messages, updates)
 
 
+def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> list:
+    """At the first rewrite that admits them (``start``: where this candidate is rewritten or departs from the last
+    send), the whole-checkout change rows from before parts at or after ``start`` hand over: the parts they and the
+    rows after them do not yet show are written right after the last of them and after every earlier copy of the
+    same parts (a record revised again since its last copy: the newest copy stands last), so each is represented
+    (``obsolete_review_index_positions``) in this same candidate, before its fit check, and leaves with the
+    rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. All or
+    nothing: unless every admitted row is then represented, or when the producer cannot be read, ``messages`` is
     returned as it is (BIBLE P1: the decision list never leaves before its replacement stands)."""
     admitted = [i for i in standing_checkout_rows(messages) if i >= start]
     if not admitted or not getattr(ctx, "task_id", ""):
@@ -1381,9 +1389,13 @@ def _canonical_index(row: Mapping[str, Any]) -> tuple | None:
 
 def _same_index(row: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
     """The same resident content (``_canonical_index``): identical, or the same decisions in another display, such as
-    a running work's full copy from before an Update, so a display change alone never re-sends a row."""
-    if row.get(REVIEW_CONTEXT_INDEX_KEY) == current.get(REVIEW_CONTEXT_INDEX_KEY):
+    a running work's full copy from before an Update, so a display change alone never re-sends a row; a change part
+    is the same part while its 6A content identity stands, whatever custody churned (Astra RA2)."""
+    meta, now = row.get(REVIEW_CONTEXT_INDEX_KEY), current.get(REVIEW_CONTEXT_INDEX_KEY)
+    if meta == now:
         return True
+    if isinstance(meta, Mapping) and meta.get("contribution") and isinstance(now, Mapping):
+        return _review_index_identity(dict(row)) == _review_index_identity(dict(current)) and meta.get("sha256") == now.get("sha256")
     canonical = _canonical_index(row)
     return canonical is not None and canonical == _canonical_index(current)
 

@@ -602,7 +602,8 @@ def subject_comparison(ctx: Any, frozen: Any, heads: list, *, named: str = "") -
 
     Anchors: every head of this checkout's own series (``series_heads``, the same subject
     included; a record of another checkout in the task's dispute earns no comparison) and the
-    review the author named (``since_review``: any task or copy of this repository). Each keeps
+    review the author named (``since_review``: any task or copy of this repository, compared beside the first
+    ``_COMPARED_ANCHORS`` heads, never in place of one: Astra RA2). Each keeps
     the earlier record's identity, surface, state and verdict label (which covered its own
     bytes only) apart from the author's recorded
     disposition, and its relation to the current subject: ``same_subject`` (same checkout,
@@ -613,7 +614,8 @@ def subject_comparison(ctx: Any, frozen: Any, heads: list, *, named: str = "") -
     a verdict, a review scope or a reuse identity. ``{}`` when there is nothing to compare."""
     from ouroboros.review_ledger import ledger_root
 
-    order = list(dict.fromkeys([*([named] if named else []), *(str(rid) for rid in heads or [] if rid)]))
+    heads = [rid for rid in dict.fromkeys(str(rid) for rid in heads or [] if rid) if rid != named]
+    order = [*([named] if named else []), *heads[:_COMPARED_ANCHORS]]  # the named review is outside the quota
     if not order:
         return {}
     try:
@@ -622,7 +624,7 @@ def subject_comparison(ctx: Any, frozen: Any, heads: list, *, named: str = "") -
         return {"anchors": [], "gap": f"the current subject could not be identified ({type(exc).__name__}: {exc})",
                 "named": named}
     drive, anchors, excerpts = ledger_root(ctx), [], 0
-    for rid in order[:_COMPARED_ANCHORS]:
+    for rid in order:
         try:
             anchor = _anchor(ctx, drive, rid, now, named=rid == named, excerpt=excerpts < _EXCERPTS)
         except Exception as exc:  # noqa: BLE001 -- brief material: a stated gap, never a failed wave
@@ -630,7 +632,7 @@ def subject_comparison(ctx: Any, frozen: Any, heads: list, *, named: str = "") -
                       "reason": f"the comparison could not be computed ({type(exc).__name__})"}
         excerpts += int(bool(anchor.get("excerpt")))
         anchors.append(anchor)
-    return {"anchors": anchors, "not_compared": order[_COMPARED_ANCHORS:],
+    return {"anchors": anchors, "not_compared": heads[_COMPARED_ANCHORS:],
             "current": {key: now[key] for key in ("root", "kind", "base", "head", "tree", "surface")}}
 
 

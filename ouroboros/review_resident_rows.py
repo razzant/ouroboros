@@ -216,8 +216,9 @@ def content_identity(view: Mapping[str, Any]) -> str:
     address table, each decision's and attachment's address key, the record revision). So a new or repaired gap, an
     obligation opened or resolved, a pending record settling (``review_record``: its state and aggregate verdict,
     with or without decisions), a standing that moved or an author group's change appends the part, and a receipt,
-    address or revision churning alone appends nothing."""
-    facts = {key: value for key, value in view.items() if key not in ("addresses", *_DISPLAY_KEYS)}
+    address or revision churning alone appends nothing. Read before the writer's display (``_index_message``), so a
+    ``display`` or ``record_subjects`` here is the producer's own field and counts like any other (Astra RA2)."""
+    facts = {key: value for key, value in view.items() if key != "addresses"}
     facts["decision_rows"] = [_without(row, "source", "revision") for row in view.get("decision_rows") or []]
     if isinstance(view.get("attachments"), list):
         facts["attachments"] = [_without(item, "source") for item in view["attachments"]]
@@ -304,8 +305,8 @@ def row_facts(view: Mapping[str, Any]) -> dict:
     if isinstance(view.get("review_record"), Mapping):
         facts["records"].add(str(view["review_record"].get("review_record_id")))
     for key, value in view.items():
-        if key in ("decision_rows", "addresses", "review_record", "grouped_in", "status", *_DISPLAY_KEYS):
-            continue
+        if key in ("decision_rows", "addresses", "review_record", "grouped_in", "status"):
+            continue  # a display key left after ``_resident_view`` is the producer's own field: a fact like others
         facts["keys"].add(key)
         items = value if isinstance(value, list) else [value]
         if key == "unapplied_review_groups":
@@ -462,16 +463,15 @@ def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]
 
 
 def decisions_split(messages: Sequence[dict]) -> str:
-    """The facts row's split of the resident review decisions, typed from the standing change parts' meta, no text
-    read: ``records R; current X, earlier Y`` (open and author groups when there are any), and the whole-checkout rows
-    from before parts still standing, which carry no counts. "" when no standing part carries them."""
-    obsolete = set(obsolete_review_index_positions(messages))
+    """The facts row's split of the resident review decisions, typed from the change rows' meta and identity alone
+    (no text decoded, Astra RA2): the newest copy of each part gives ``records R; current X, earlier Y`` (open and
+    author groups when there are any), and each whole-checkout row from before parts still resident is named
+    uncounted. "" when no standing part carries counts."""
+    latest = {identity: index for index, row in enumerate(messages)
+              if (identity := _review_index_identity(row)) is not None and identity[0] == "commit"}
     totals, records, untyped = {"current": 0, "historical": 0, "open": 0, "groups": 0}, 0, 0
-    for index, row in enumerate(messages):
-        identity = _review_index_identity(row)
-        if identity is None or identity[0] != "commit" or index in obsolete:
-            continue
-        counts = row[REVIEW_CONTEXT_INDEX_KEY].get("standing")
+    for identity, index in latest.items():
+        counts = messages[index][REVIEW_CONTEXT_INDEX_KEY].get("standing")
         if isinstance(counts, Mapping):
             records += identity[1].startswith("record:")
             for key in totals:

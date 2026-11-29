@@ -1308,3 +1308,23 @@ def test_a_brief_keeps_one_inline_copy_of_shared_words_and_a_pending_round_of_an
     from ouroboros.review_history_brief import _rounds_in_brief, history_material
     [short] = [w for w in _rounds_in_brief(history["rounds"], second, set(), {one}) if w.get("review_record_id") == one]
     assert short["round"] in history_material()  # the words the seats read are review-contract material (Astra RA2)
+
+
+def test_a_named_review_is_compared_beside_the_automatic_quota_never_in_place_of_a_head(tmp_path, monkeypatch):
+    """Astra RA2 repair 4: the review the author names (here a result) is compared in addition to the first
+    ``_COMPARED_ANCHORS`` heads of the checkout's code series, so naming it defers no code head; heads beyond the
+    quota are named as not compared, and a named head is compared once."""
+    from types import SimpleNamespace
+
+    from ouroboros import review_history
+
+    monkeypatch.setattr(review_history, "_current_subject", lambda ctx, frozen: dict.fromkeys(
+        ("root", "kind", "base", "head", "tree", "surface"), "x"))
+    monkeypatch.setattr(review_history, "_anchor", lambda ctx, drive, rid, now, *, named, excerpt: {
+        "review_record_id": rid, "named": named, "relation": "changed"})
+    ctx, heads = SimpleNamespace(drive_root=tmp_path, task_id="t"), ["h1", "h2", "h3", "h4", "h5"]
+    out = review_history.subject_comparison(ctx, None, heads, named="result-1")
+    assert [a["review_record_id"] for a in out["anchors"]] == ["result-1", "h1", "h2", "h3", "h4"]
+    assert out["not_compared"] == ["h5"]
+    again = review_history.subject_comparison(ctx, None, heads, named="h2")
+    assert [a["review_record_id"] for a in again["anchors"]] == ["h2", "h1", "h3", "h4", "h5"] and again["not_compared"] == []

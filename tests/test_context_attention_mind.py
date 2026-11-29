@@ -483,6 +483,13 @@ def test_size_facts_name_the_change_disputes_parts_and_split_its_decisions_from_
     label = next(label for label, _tokens in largest_parts(ctx, measured=False) if label.startswith("review decisions"))
     assert label.startswith(f"review decisions ×{2 + len(parts)}")
     assert "records 3; current 3, earlier 9; 1 earlier whole-checkout row uncounted" in label
+    from unittest.mock import patch
+
+    from ouroboros import review_resident_rows as resident
+    covered = view._index_message(view.split_review_history(history)["mandatory"], "commit", "/repo")
+    with patch.object(resident, "_resident_view", side_effect=AssertionError("decoded")):  # Astra RA2: meta only
+        assert resident.decisions_split([*messages[:3], covered, *parts]) == (
+            "records 3; current 3, earlier 9; 1 earlier whole-checkout row uncounted")
 
 
 def test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once(tmp_path):

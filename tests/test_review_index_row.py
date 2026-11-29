@@ -1063,6 +1063,9 @@ def test_a_parts_identity_follows_every_operative_fact_and_ignores_custody(tmp_p
     obligation = {"obligation_id": "obl-2", "item": "tests", "severity": "critical", "reason": "NEW OBLIGATION"}
     assert changed(lambda h: h["open_obligations"].append(obligation)) == [("commit", "accounts")]
     assert changed(lambda h: h.update(open_obligations=h["open_obligations"][:1])) == [("commit", "accounts")]
+    for key in ("display", "record_subjects"):  # a producer's own field of these names is a fact (Astra RA2)
+        assert changed(lambda h: h.update({key: {"producer": 1}})) == [("commit", "accounts")], key
+        assert changed(lambda h: h.update({key: {"producer": 2}})) == [("commit", "accounts")], key
 
     def churn(h):  # custody alone: every record's revision, and the seats' models its address entry names
         for wave in h["rounds"]:
@@ -1259,6 +1262,13 @@ def test_an_ordinary_turn_sends_what_the_old_row_contradicts_and_a_fold_never_do
     folded = view.refresh_compacted_review_context(ctx, [*head, opaque, {"role": "assistant", "content": "note"}],
                                                    floor=2, selection=None)
     assert [view._review_index_identity(r) for r in folded if view.REVIEW_CONTEXT_INDEX_KEY in r] == [("commit", "/repo")]
+    revised = deepcopy(base)  # custody alone (a record revision) before the floor: the same part, nothing appended
+    revised["rounds"][0]["revision"] += 1
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(revised))
+    prior = [*head, *_parts(base), {"role": "assistant", "content": "note"}]
+    folded = view.refresh_compacted_review_context(ctx, prior, floor=len(prior) - 1, selection=None)
+    assert [view._review_index_identity(r) for r in folded[len(prior):] if view.REVIEW_CONTEXT_INDEX_KEY in r] == []
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(base))
     plain = _old_row(base)  # the positive control: a represented row hands over in the same fold
     folded = view.refresh_compacted_review_context(ctx, [*head, plain, {"role": "assistant", "content": "note"}],
                                                    floor=2, selection=None)
@@ -1468,9 +1478,10 @@ def test_a_hand_over_writes_a_record_revised_again_after_its_last_copy_so_the_ne
 
 
 def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_with_anothers(tmp_path, monkeypatch):
-    """Astra R11, both directions: after a recorded cut took every selectable body, a notification naming rec-3
+    """Astra R11 / RA2, both directions: after a recorded cut took every selectable body, a notification naming rec-3
     re-sends rec-3's own bodies and never rec-1's or rec-2's; a generic notification with nothing changed re-sends
-    none; a changed rec-1 brings rec-1's bodies back with its part."""
+    none; a standing that moved on rec-1 (a successor wave made it current) sends rec-1's part and no body, the exact
+    body staying in custody; a decision whose words changed brings its body back with the part."""
     history = commit_history()
     state = {"history": history}
     ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
@@ -1494,7 +1505,10 @@ def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_wit
         if row["review_record_id"] == "rec-1":
             row["history_role"] = "current"
     state["history"] = changed
-    assert set(bodies({"commit": ""})) == {"rec-1"}  # rec-1's part is sent now, and its bodies with it
+    assert bodies({"commit": ""}) == [] and ("commit", "record:rec-1") in [view._review_index_identity(r) for r in
+        view.review_context_updates(ctx, families={"commit": ""}, messages=messages)]  # the part, no body
+    state["history"] = _with_changed_author_decision(changed, record="rec-1")
+    assert set(bodies({"commit": ""})) == {"rec-1"}  # a decision with new words: its body with its part
 
 
 
