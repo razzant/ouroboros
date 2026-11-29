@@ -11,7 +11,7 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
 import {
-    continuableReview, fillFindingsOnOpen, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere, patchInstalledSkillEnrichment,
+    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere, observePurposeFolds, patchInstalledSkillEnrichment,
     renderInstalledSkillCard,
     renderRequirementNotice,
 } from './skill_card_renderer.js';
@@ -611,6 +611,7 @@ export function initSkills(ctx = {}) {
         const sentence = filter === 'needs' && !members ? NOTHING_NEEDS_YOU : FILTER_EMPTY;
         if (sentence !== filterEmptySentence) filterEmpty.textContent = filterEmptySentence = sentence;
         filterEmpty.hidden = !(total && !shown);
+        foldInstalledPurposes(container);  // shown cards measured as painted and filtered
     }
 
     function paintChrome() {
@@ -1544,6 +1545,7 @@ export function initSkills(ctx = {}) {
     container.addEventListener('change', onChange);
     container.addEventListener('toggle', onToggle, true);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    const stopFolds = observePurposeFolds(container);
 
     // Another surface asks for one installed skill's entry ({skill}), a Browse search ({query}) or a Browse category
     // ({category}): the dictation chooser's engines (dictation_chooser.js), a place's connector (place_sheet.js). The
@@ -1585,5 +1587,6 @@ export function initSkills(ctx = {}) {
         container.removeEventListener('toggle', onToggle, true);
         document.removeEventListener('visibilitychange', onVisibilityChange);
         window.removeEventListener('ouro:open-skills', onOpenSkills);
+        stopFolds();
     } };
 }

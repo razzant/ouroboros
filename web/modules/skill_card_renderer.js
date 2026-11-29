@@ -915,7 +915,9 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
         skill.health_regressed ? `<div class="skills-load-error">Regression: was live at ${escapeHtml(String((skill.last_known_good || {}).version || '?'))} (${escapeHtml(String((skill.last_known_good || {}).sha || '').slice(0, 12))}); broken after a code update.</div>` : '',
     ].join('');
     // Details: independently updated facts and the review block (kept while its key holds).
+    // Its first row holds the whole purpose once the two lines on the card are measured to cut it (foldInstalledPurposes).
     const details = skill.lifecycle_virtual ? '' : `<details class="ui-disclosure skills-details"><summary>Details</summary><div class="skills-details-body">
+            <div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose</span><span class="skills-detail-value"></span></div>
             <div class="skills-details-facts" data-skill-detail-review>${detailRow('Review', `${escapeHtml(reviewSentence(skill))} ${statusBadge(runsOver(skill) === 'no_review_verdict' ? '' : skill.review_status, skill.review_gate, skill.review_profile)}`)}</div>
             <div class="skills-review-block" data-review-key="${escapeHtml(reviewBlockKey(skill))}">${reviewHistory(skill)}${reviewFindings(skill)}</div>
             <div class="skills-details-overflow" data-skill-detail-overflow>${(model.overflow || []).join('')}</div>
@@ -940,17 +942,43 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     return `<article class="ui-card skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
         <header class="skills-card-head">
             <div class="skills-card-title">
-                <div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div>
+                <div class="skills-card-head-row"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-status">${model.chip}</span><div class="skills-card-toggle">${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div></div>
                 ${description ? `<p class="skills-card-purpose">${escapeHtml(description)}</p>` : ''}
                 <div class="skills-card-who">${installedWhoHtml(skill, model)}${signInMetaHtml(skill.name, options.signIn)}</div>
                 ${countsAsYoursText(skill) ? `<p class="skills-card-facts">${escapeHtml(countsAsYoursText(skill))}</p>` : ''}
             </div>
-            <div class="skills-card-toggle"><span class="skills-card-status">${model.chip}</span>${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div>
         </header>
         ${details}
         <div class="skills-card-trays" id="${trayId}" data-skill-trays>${model.trays.join('')}${widgetsButton}</div>
         <div data-skill-errors>${errors}</div>
     </article>`;
+}
+
+/** The installed purposes fold to two lines only where their words overflow (the shared edge, data-fold-clipped), and
+ *  only then Details holds the whole purpose (its words are never there twice otherwise): every measure first, then every
+ *  mark, so a pass costs one layout. */
+export function foldInstalledPurposes(list) {
+    const purposes = [...list.querySelectorAll('.skills-card-purpose')];
+    const cut = purposes.map((node) => node.scrollHeight > node.clientHeight + 1);
+    purposes.forEach((node, index) => {
+        node.toggleAttribute('data-fold-clipped', cut[index]);
+        const whole = node.closest('.skills-card')?.querySelector('[data-skill-detail-purpose]');
+        if (!whole) return;
+        whole.hidden = !cut[index];
+        const words = whole.querySelector('.skills-detail-value'), text = cut[index] ? node.textContent : '';
+        if (words && words.textContent !== text) words.textContent = text;
+    });
+}
+
+/** Measure again whenever the list takes a new width (the window, the sidebar, its pane coming into view). */
+export function observePurposeFolds(list) {
+    if (typeof ResizeObserver !== 'function') return () => {};
+    let width = -1;
+    const observer = new ResizeObserver(([entry]) => {
+        if (entry && entry.contentRect.width !== width) { width = entry.contentRect.width; foldInstalledPurposes(list); }
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
 }
 
 /** A changed tray keeps a focused action only while that exact action survives in the same tray. */
@@ -990,7 +1018,7 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
         '[data-skill-detail-review]', '[data-skill-detail-overflow]', '[data-skill-detail-contributions]', '[data-skill-detail-facts]', '[data-skill-detail-source-notes]']) {
         const target = card.querySelector(selector), source = next.querySelector(selector);
         if (!target && source) {
-            if (selector === '.skills-card-purpose') card.querySelector('.skills-head-title')?.after(source);
+            if (selector === '.skills-card-purpose') card.querySelector('.skills-card-head-row')?.after(source);
             else if (selector === '[data-skill-detail-contributions]') card.querySelector('[data-skill-detail-overflow]')?.after(source);
         } else if (target && !source) target.remove();
         else if (target && source && selector === '[data-skill-detail-contributions]') patchContributionRows(target, source);

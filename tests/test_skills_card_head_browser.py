@@ -1,7 +1,9 @@
-"""A locked Publish and the Sources counts in real engines, with no running backend (owner decision of 27.11.2026).
+"""Skill cards, a locked Publish and the Sources counts in real engines, with no running backend (owner decision of 27.11.2026).
 
 A locked Publish says why inside its open menu, with Open Settings only for the key the host names.
 A Sources count is a fact of a list read for that source: never 0 from an unread one; Built in counts what is installed.
+The switch and ⋮ stand on the name's line at the card's end at every width; the purpose folds to two lines only when it
+overflows, and Details then holds it whole.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import pytest
 from tests._skills_page_harness import (
     capture,
     fixture,
+    no_overflow,
     open_skills,
     open_view,
     skills_browser as _skills_browser,
@@ -128,6 +131,65 @@ def test_the_first_start_question_names_no_count_its_sources_have_not_given(skil
         words = dialog.inner_text()
         assert "Skills marked Official by the maintainer" in words and "Skills shared by other people" in words, words
         assert "0 skills" not in words
+    finally:
+        if skills:
+            skills.close(browser)
+
+
+LONG = ("Reads the local forecast for every place you name, keeps the hourly table for the next three days, warns before "
+        "rain or frost reaches a place on your list and says which source each number came from, so a plan made from it "
+        "can be checked against the forecast service it trusted.")
+
+
+def _geometry(page, name: str):
+    return page.evaluate("""name => {
+        const card = document.querySelector(`.skills-card[data-skill="${name}"]`);
+        const box = (selector) => { const node = card.querySelector(selector); return node && node.getBoundingClientRect().toJSON(); };
+        const purpose = card.querySelector('.skills-card-purpose');
+        return {row: box('.skills-card-head-row'), title: box('.skills-head-title'), chip: box('.skills-card-status .skills-chip'),
+            toggle: box('.ui-switch-track'), menu: box('.skills-card-menu-trigger'), purpose: box('.skills-card-purpose'),
+            clipped: purpose?.hasAttribute('data-fold-clipped'), lines: purpose && purpose.clientHeight / parseFloat(getComputedStyle(purpose).lineHeight),
+            whole: !card.querySelector('[data-skill-detail-purpose]')?.hidden};
+    }""", name)
+
+
+def _middle(box):
+    return box["top"] + box["height"] / 2
+
+
+@pytest.mark.parametrize("browser_name,width", ENGINES)
+def test_switch_and_menu_close_the_name_line_and_a_purpose_folds_only_when_it_overflows(skills_browser, browser_name, width):
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        skills = open_skills(page, extensions=[_row("weather", LONG), _row("notes", "Keeps short notes.")])
+        skills.answers["/api/skills/lifecycle-queue"] = {"events": [], "active": {
+            "id": "disable-notes", "target": "notes", "kind": "disable", "status": "running"}}
+        page.goto(URL, wait_until="domcontentloaded")
+        page.locator('.skills-card[data-skill="notes"] .skills-card-status .skills-chip').wait_for()
+        for name in ("weather", "notes"):
+            facts = _geometry(page, name)
+            for control in ("toggle", "menu"):
+                # On the name's line: its middle within the name's box, never a row of its own under the text.
+                assert facts["title"]["top"] - 1 <= _middle(facts[control]) <= facts["title"]["bottom"] + 1, (name, control, facts)
+            assert abs(facts["menu"]["right"] - facts["row"]["right"]) <= 1, ("⋮ closes the line at the card's end", facts)
+            assert facts["purpose"]["top"] >= max(facts["toggle"]["bottom"], facts["menu"]["bottom"]) - 1, facts
+            assert abs(facts["purpose"]["width"] - facts["row"]["width"]) <= 1, ("the purpose runs the card's width", facts)
+        chip = _geometry(page, "notes")
+        if width < 600:  # a narrow card gives the chip its own line under the name's
+            assert chip["chip"]["top"] >= chip["title"]["bottom"] - 1, chip
+        else:
+            assert chip["title"]["top"] - 1 <= _middle(chip["chip"]) <= chip["title"]["bottom"] + 1, chip
+        long, short = _geometry(page, "weather"), _geometry(page, "notes")
+        assert long["clipped"] and round(long["lines"]) == 2, long
+        assert not short["clipped"] and not short["whole"], short
+        weather = page.locator('.skills-card[data-skill="weather"]')
+        weather.locator('.skills-details > summary').click()
+        whole = weather.locator('[data-skill-detail-purpose]')
+        assert whole.is_visible() and LONG in whole.inner_text(), "Details holds the whole purpose a fold cuts"
+        assert no_overflow(page)
+        capture(page, browser_name, width, "card-head")
     finally:
         if skills:
             skills.close(browser)

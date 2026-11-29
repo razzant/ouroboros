@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-    continuableReview, fillFindingsOnOpen, installedSkillModel, installedWhoHtml, isMadeHere, renderInstalledSkillCard,
+    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedWhoHtml, isMadeHere, renderInstalledSkillCard,
     reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
@@ -330,6 +330,34 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.match(legacy, /data-submit-disabled="true"/);
     assert.match(legacy, /Publishing needs a GitHub token: Settings › Accounts and keys › GitHub\./);
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
+});
+
+test('the head\'s first line holds the name, the chip and then the switch and ⋮; purpose and who run under it', () => {
+    const html = renderInstalledSkillCard(skill({ enabled: true, description: 'Reads the forecast.', lifecycle_pending: true, lifecycle_kind: 'disable' }));
+    const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose">/s.exec(html)?.[1] || '';
+    assert.ok(row, 'the purpose follows the first line, outside it');
+    const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
+    assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
+    assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
+    // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
+    assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);
+    assert.equal(html.split('Reads the forecast.').length, 2, 'the words are drawn once');
+});
+
+test('a purpose folds on the shared edge only when its words overflow, and Details shows it whole only then', () => {
+    const card = (scrollHeight, clientHeight, clipped = false) => {
+        const words = { textContent: clipped ? 'Long words.' : '' };
+        const row = { hidden: !clipped, querySelector: () => words };
+        const node = { scrollHeight, clientHeight, textContent: 'Long words.', attrs: new Set(clipped ? ['data-fold-clipped'] : []),
+            toggleAttribute(name, on) { if (on) this.attrs.add(name); else this.attrs.delete(name); },
+            closest: (selector) => (selector === '.skills-card' ? { querySelector: () => row } : null) };
+        return { node, row, words };
+    };
+    const long = card(72, 48), short = card(24, 48), shrunk = card(48, 48, true);
+    foldInstalledPurposes({ querySelectorAll: () => [long.node, short.node, shrunk.node] });
+    assert.ok(long.node.attrs.has('data-fold-clipped') && !long.row.hidden && long.words.textContent === 'Long words.', 'cut: faded, whole in Details');
+    assert.ok(!short.node.attrs.has('data-fold-clipped') && short.row.hidden && short.words.textContent === '', 'whole already: no fade, no repeat');
+    assert.ok(!shrunk.node.attrs.has('data-fold-clipped') && shrunk.row.hidden && shrunk.words.textContent === '', 'a wider card that fits it drops both');
 });
 
 test('a locked Publish says why under itself; Open Settings stands only where the verdict names the key to set', () => {
