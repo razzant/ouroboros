@@ -71,7 +71,7 @@ def test_round_consumer_preserves_role_pin_locality_and_exact_isolation(monkeypa
                             exact_model_route=exact, task_metadata={}, _execution_trace={})
     monkeypatch.setattr(loop, "_dispatch_round_model", lambda *_a, **_k: ({"content": "accepted fallback"}, 0))
     monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *_a, **_k: None)
-    monkeypatch.setattr(loop_model_call, "_append_routing_receipts", lambda _ctx: False)
+    monkeypatch.setattr(loop_model_call.routing_wait, "append_routing_receipts", lambda _ctx: False)
     monkeypatch.setattr(loop_model_call, "_project_wake_input", lambda _ctx: False)
     ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), llm=object(), context_fit_plan=None,
         messages=[{"role": "user", "content": "go"}], defer_resource_wait=deferred, attempt_cap=None,
