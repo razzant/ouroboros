@@ -1600,6 +1600,49 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
         assert ("does not fit this seat's input limit" if window == "unfit" else "window is not evidenced") in text
 
 
+@pytest.mark.parametrize("change", ["moderate", "one line"])
+def test_a_delegated_seat_is_never_handed_an_assignment_above_its_capacity(staged_body, tmp_path, monkeypatch, change):
+    """Astra RA5F F5, both directions: a delegated seat whose window holds 52,000 tokens reads other checkouts' rounds
+    shortened, and a moderate staged diff that would leave the assignment above its capacity (though under the
+    session's 400,000-character layout ceiling) is paged, priced with the page's real address; a one-line change
+    stays inline beside the shortened reading."""
+    import subprocess
+
+    from ouroboros import capability_evidence, reviewer_window
+    from ouroboros import review_ledger as ledger
+    from ouroboros.reviewer_window import ReviewerWindow
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_admission import build_two_part_brief
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+    from tests.test_review_ledger import BOTH, _answer, _facts, _raw
+
+    monkeypatch.setattr("ouroboros.tools.scope_window.scope_window", lambda model, **_k: ReviewerWindow(
+        window_tokens=52_000, status="confirmed", model=model))
+    for owner in (review_tool, reviewer_window):
+        monkeypatch.setattr(owner, "reviewer_context_window", lambda *a, **k: 52_000)
+    monkeypatch.setattr(capability_evidence, "probe", lambda *a, **k: None)
+    root, drive, there = Path(staged_body["repo"]), tmp_path / "data", tmp_path / "there"
+    (there / ".git").mkdir(parents=True)
+    if change == "moderate":
+        (root / "moderate.txt").write_text("".join(f"line {i}: " + "y" * 60 + "\n" for i in range(3_000)), encoding="utf-8")
+        subprocess.run(["git", "add", "moderate.txt"], cwd=root, check=True, capture_output=True)
+    frozen = freeze_subject(ToolContext(repo_dir=root, drive_root=drive), ReviewSubjectSpec(
+        root_kind="system_repo", root=str(root), kind="index", governance_root=str(root), surface="change", layer="body"))
+    answers = {"change": _answer("change", "FAIL", [{"item": "parser", "verdict": "FAIL", "severity": "critical",
+                                                      "reason": "THERE FINDING"}]), "coupling": _answer("coupling")}
+    rid = ledger.write_record(drive, ledger.build_commit_gate_record(_facts([_raw(
+        "s1", "m1", parts=BOTH, raw_text="A LONG FOREIGN LETTER " + "z " * 200_000, answers=answers)],
+        task_id="public-task"), drive_root=drive))["record_id"]
+    ledger.revise_record(drive, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": str(there)}})
+    brief = build_two_part_brief(frozen, {"slot_id": "fresh", "model": "fake/reviewer", "route": "agent_session",
+                                          "retrieves": True}, drive_root=drive, task_id="public-task", review_history=[])
+    manifest = brief["manifest"]
+    assert manifest["history"] == "shortened"
+    assert manifest["diff_delivery"] == ("paged" if change == "moderate" else "inline"), manifest["diff_delivery"]
+    assert len(brief["system"]) // 4 <= 32_500 or manifest.get("brief_delivery") == "paged"  # never above its capacity
+
+
 def test_a_seat_entry_is_named_in_the_index_only_where_the_shown_row_holds_it_and_shared_bytes_stay_exact(tmp_path):
     """Fable F1, Carbon RA3-F4, Astra RA3 (author attribution), both directions. An entry is named `in_index` only
     where the row the brief shows still holds the critic's words: an author's note on a current FAIL keeps the

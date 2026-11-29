@@ -230,12 +230,25 @@ def history_views(repo_dir: pathlib.Path, stored: Sequence[dict]) -> list:
              "source_ref": {"sha256": item["sha256"]}} for item in stored if item.get("session_relative_path")]
 
 
-def _history_unfit(brief: BriefInputs, complete: str) -> str:
-    """Why this seat reads other checkouts' rounds shortened, "" when it holds the whole reading: the complete brief
-    as delivered (its diff paged where the builder pages it) within the seat's usable input, read through the
-    canonical resolver the seat is sized with (``scope_window``, a delegated route's own acknowledgment included;
-    ``reviewer_input_limit`` charges the reply reserve to a total window only). "Unknown" only where no number exists
-    (BIBLE P1: absent evidence is unknown, not denied)."""
+def _diff_page_preview(brief: BriefInputs, body: str, tree_sha: str) -> Dict[str, Any]:
+    """The source and required-source row the diff's page would get (``_store_review_source``), computed without
+    writing it, so a fit is priced on the address and manifest the seat would receive."""
+    from ouroboros.artifacts import actor_source_reference
+    from ouroboros.tools.scope_required_sources import source_text_identity
+
+    raw = body.encode("utf-8")
+    ref = actor_source_reference(category="context_checkpoints", source_id=DIFF_SOURCE_ID, data=raw, extension="txt")
+    relative = f".review-drive/{brief.task_id}/{ref['sha256']}.txt"
+    row = {"root": "session_root" if brief.delegated else "artifact_store",
+           "path": relative if brief.delegated else ref["path"], **source_text_identity(raw),
+           "coverage_basis": "candidate_blob", "disposition": "review_subject", **({"candidate_tree": tree_sha} if tree_sha else {})}
+    return {**ref, "session_relative_path": relative, "required_row": row}
+
+
+def _usable_input(brief: BriefInputs) -> Optional[int]:
+    """This seat's usable input in estimated tokens, read through the canonical resolver the seat is sized with
+    (``scope_window``, a delegated route's own acknowledgment included; ``reviewer_input_limit`` charges the reply
+    reserve to a total window only); ``None`` only where no number exists (BIBLE P1: absent evidence is unknown)."""
     from ouroboros.reviewer_window import reviewer_input_limit, window_scaled_reserves
     from ouroboros.tools.review_multi_model import _review_output_budget
     from ouroboros.tools.scope_window import scope_window
@@ -245,9 +258,18 @@ def _history_unfit(brief: BriefInputs, complete: str) -> str:
         "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local})
     sized = window.sizing_window(0)
     if not int(sized):
-        return "shortened_unknown"
+        return None
     reserve, margin = window_scaled_reserves(int(sized), output_reserve=_review_output_budget(), tokenizer_margin=50_000)
-    usable = reviewer_input_limit(sized, reserve) - margin
+    return max(0, reviewer_input_limit(sized, reserve) - margin)
+
+
+def _history_unfit(brief: BriefInputs, complete: str, usable: Any = ...) -> str:
+    """Why this seat reads other checkouts' rounds shortened, "" when it holds the whole reading: the complete brief
+    as delivered (its diff paged where the builder pages it) within the seat's usable input (``_usable_input``).
+    "Unknown" only where no number exists."""
+    usable = _usable_input(brief) if usable is ... else usable
+    if usable is None:
+        return "shortened_unknown"
     return "" if len(complete) // _CHARS_PER_ESTIMATED_TOKEN <= usable else "shortened_unfit"
 
 
@@ -746,25 +768,36 @@ def build_retrieving_brief(
     ceiling = SESSION_INLINE_DIFF_CEILING_CHARS if brief.delegated else native_landing_at(bound)
     first_send = lambda slot: _first_send_chars(  # noqa: E731 -- the seat's first send with this diff slot
         repo_dir, brief, _assemble(slot)[0], required_ref if required_rows is not None else None)
+    usable = _usable_input(brief)
+    over = lambda text: usable is not None and len(text) // _CHARS_PER_ESTIMATED_TOKEN > usable  # noqa: E731
     diff_slot = _retrieval_slot(brief, unavailable) if unavailable else _diff_slot(brief, header, body, "")
+    paged_slot, paged_rows = None, required_rows
+    if not unavailable and str(brief.source_root or "").strip() and str(brief.task_id or "").strip():
+        # The page the diff would be, priced as delivered (its address and its required-source row), unwritten.
+        preview = _diff_page_preview(brief, body, tree_sha)
+        paged_slot = _diff_slot(brief, header, body, _paged_diff_pointer(brief, body, preview))
+        paged_rows = [*(required_rows or []), preview["required_row"]]
+    pages = lambda slot: paged_slot is not None and (first_send(slot) >= ceiling  # noqa: E731
+                                                     or over(_assemble(slot)[0]))
     if choice["choice"]:
-        # The history first, on the delivery the whole reading would get: its diff paged where that send pages it,
-        # so a diff the store must carry never costs the seat the whole reading (Astra RA3); then the diff's own
-        # delivery against the history the seat receives (Carbon RA4D-F3).
-        pageable = not unavailable and bool(str(brief.source_root or "").strip() and str(brief.task_id or "").strip())
-        fit_slot = _diff_slot(brief, header, body, _paged_diff_pointer(brief, body, {
-            "path": DIFF_SOURCE_ID, "session_relative_path": DIFF_SOURCE_ID, "sha256": "0" * 64})) if pageable and \
-            first_send(diff_slot) >= ceiling else diff_slot
-        if reason := _history_unfit(brief, _assemble(fit_slot)[0]):
+        # The history first, on the delivery the whole reading would get: its diff paged where that send pages it
+        # (the layout ceiling or this seat's own capacity), priced with the page's real address and manifest row
+        # (Astra RA5F F5); then the diff's own delivery against the history the seat receives (Carbon RA4D-F3).
+        section, required_section = required_section, (_required_sources_section(
+            paged_rows, required_sources_ref(paged_rows, staged_tree_sha=tree_sha), layer=layer)
+            if pages(diff_slot) else required_section)
+        fit_slot = paged_slot if pages(diff_slot) else diff_slot
+        if reason := _history_unfit(brief, _assemble(fit_slot)[0], usable):
             history_section = shortened(choice, reason)
+        required_section = section
     if unavailable:
         delivery.update(diff_delivery="retrieved_by_reviewer", diff_reason=unavailable)
     else:
         measured = first_send(diff_slot)
-        # Choose inline versus paged delivery using the initial layout hint;
+        # Choose inline versus paged delivery using the initial layout hint and this seat's capacity;
         # a delegated session keeps its own conservative inline ceiling.
         delivery.update(diff_delivery="inline", first_send_chars=measured, first_send_ceiling=ceiling)
-        if measured >= ceiling:
+        if measured >= ceiling or over(_assemble(diff_slot)[0]):
             source = _store_review_source(repo_dir, brief, body.encode("utf-8"), DIFF_SOURCE_ID)
             if source.get("path"):
                 diff_row = {**source["required_row"], "disposition": "review_subject"}
@@ -783,7 +816,7 @@ def build_retrieving_brief(
     task_text, part1, part2 = _assemble(diff_slot)
     delivery["history"] = "shortened" if choice["choice"] and history_section != choice["whole"] else "whole"
     measured = _first_send_chars(repo_dir, brief, task_text, required_ref if required_rows is not None else None)
-    if measured >= ceiling:
+    if measured >= ceiling or over(task_text):  # the layout's ceiling or this seat's own capacity
         # History, manifests and task evidence can exceed the layout even after
         # the diff was paged. Keep the complete assembled brief as another source.
         source = _store_review_source(repo_dir, brief, task_text.encode("utf-8"), COMPLETE_BRIEF_SOURCE)
