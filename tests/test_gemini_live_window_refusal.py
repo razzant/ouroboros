@@ -205,12 +205,15 @@ def test_the_post_acknowledgement_image_write_classifies_a_refusal_like_the_read
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ending", ["refused", "network"])
-def test_a_prepared_successors_catch_up_write_classifies_a_refusal_like_the_reader(host_world, gemini, monkeypatch,
-                                                                                    ending):
-    """GWREV1 Astra 3: a prepared adapter acknowledged its setup, a canonical row arrived, and its first catch-up
-    write (clientContent) met 1007: the engine's refusal, as on the reader and the seeded image; a network break
-    keeps the existing handling of a lost prepared transport."""
+@pytest.mark.parametrize("order", ["read_first", "write_first"])
+@pytest.mark.parametrize("case", ["receipt", "error", "bare"])
+def test_a_prepared_catch_up_write_meets_a_close_as_on_the_development_branch(host_world, gemini, monkeypatch, case,
+                                                                            order):
+    """GWREV6: the lease's waiting reader is already reading a prepared socket natively, so its catch-up write does not
+    know what the socket received. It no longer classifies: for a usage receipt then 1007, an explicit engine error
+    then the close, and a bare 1007, in both arrival orders, the close escapes as the plain ConnectionClosed(1007) the
+    development branch ends with (shown equal against its adapter; the bare case untyped again is the disclosed
+    residual of the work that keeps an incumbent serving when a candidate fails)."""
     from websockets.exceptions import ConnectionClosed
     from ouroboros.contracts.live_conversation import LiveOptions
     from tests._live_wire import Wire
@@ -219,30 +222,48 @@ def test_a_prepared_successors_catch_up_write_classifies_a_refusal_like_the_read
     host.model = gemini.CATALOG.model("")
     host.turn.native_model = host.model.id
     wire = Wire()
-    original = wire.send
     monkeypatch.setitem(host_world.provider, "session", lambda choice, options, *, observe: gemini.GeminiSession(
         choice, options, connect=wire.connect, observe=observe))
+    marker = {"receipt": {"usageMetadata": {"promptTokenCount": 71000}},
+              "error": {"error": {"code": 400, "message": "Synthetic explicit provider error"}}, "bare": None}[case]
 
     async def run():
         lease = await host.prepare_session(LiveOptions())
+        session, journaled, loop = lease.session, asyncio.Event(), asyncio.get_running_loop()
+        native_observe, native_send = session.observe, wire.send
+
+        def observe(direction, raw):
+            native_observe(direction, raw)
+            if direction == "receive" and marker is not None and json.loads(raw) == marker:
+                journaled.set()
+
+        async def send(raw):
+            if "clientContent" in json.loads(raw):
+                def deliver():
+                    if marker is not None:
+                        wire.put(marker)
+                    wire.put(refused())
+                if order == "read_first":
+                    deliver()
+                    await (journaled.wait() if marker is not None else asyncio.sleep(0.05))
+                else:
+                    loop.call_later(0.05, deliver)
+                raise refused()
+            await native_send(raw)
+        session.observe, wire.send = observe, send
+        for _ in range(400):
+            if session.read_task is not None and not session.read_task.done():
+                break
+            await asyncio.sleep(0.005)
+        assert session.read_task is not None and not session.read_task.done()  # the waiting reader reads natively
+        await host.observe_context({"role": "user", "content": "One synthetic catch-up."})
+
+        async def consume(active):
+            pytest.fail("a closed catch-up reached the consumer")
         try:
-            assert lease is not None and not lease.session.generated and "setup" in wire.sent[0]
-
-            async def send(raw):
-                if "clientContent" in json.loads(raw):
-                    raise refused() if ending == "refused" else ConnectionClosedError(None, None)
-                return await original(raw)
-            wire.send = send
-            await host.observe_context({"role": "user", "content": "The owner added this sentence during preparation."})
-
-            async def consume(session):
-                pytest.fail("a closed write reached the consumer")
             with pytest.raises((RealtimeSetupError, ConnectionClosed)) as raised:
-                await asyncio.wait_for(lease.run(consume), 30)
-            if ending == "refused":
-                assert isinstance(raised.value, RealtimeSetupError) and raised.value.code == "input_refused", raised.value
-            else:  # the existing handling of a lost prepared transport, never the engine's refusal
-                assert getattr(raised.value, "code", None) == "prepared_stale", raised.value
+                await asyncio.wait_for(lease.run(consume), 8)
+            assert isinstance(raised.value, ConnectionClosed) and raised.value.rcvd.code == 1007, raised.value
         finally:
             await lease.close()
     asyncio.run(run())

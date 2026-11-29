@@ -348,11 +348,6 @@ class PreparedConnection:
                     await self._adopt()
                 except (OSError, ConnectionClosed) as exc:
                     from ouroboros.realtime_session import transport_loss
-                    # No consumer reads this connection before adoption: its catch-up write's close is classified
-                    # here, by the adapter's own reading of it (an engine refusal stays the engine's refusal).
-                    classify = getattr(self.session, 'refused_input', None)
-                    if callable(classify) and (refused := classify(exc)) is not None:
-                        raise refused from exc
                     if self.ahead and transport_loss(exc):
                         raise RealtimeSetupError('prepared_stale', 'prepared transport closed before handoff') from exc
                     raise

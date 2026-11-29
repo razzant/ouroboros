@@ -372,9 +372,9 @@ class GeminiSession(JsonSession):
         """Recorded 27.11.2026 (m08): Gemini answers setupComplete even for a setup above the model's input limit, then
         closes 1007 before any generation with no error event and no usage. The engine refused this input after
         accepting the setup: no retry. 1007 is Google's generic invalid-argument code, so nothing is learned from it.
-        The reader classifies the closes it reads; a write classifies only where no reader consumes this connection:
-        the setup images in ``open`` here, and a prepared connection's catch-up, which its lease classifies through
-        this method before adoption. Any other write meeting the close raises it plainly for the reader to drain."""
+        The reader classifies the closes it reads. A write classifies only the setup images inside ``open``, where no
+        reader of any kind exists yet; every other write meeting the close raises it plainly, as on the development
+        branch, for whatever reads the socket to drain."""
         rcvd = getattr(exc, 'rcvd', None)
         if rcvd is None or rcvd.code != 1007 or self.generated:
             return None
