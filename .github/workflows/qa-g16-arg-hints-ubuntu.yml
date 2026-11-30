@@ -1,0 +1,73 @@
+# This workflow lives only on the one-use QA ref; the product commit is the checkout.
+name: G16 focused Ubuntu QA
+on:
+  push:
+    branches: ['qa/g16-arg-hints-08f4695a-ubuntu']
+permissions:
+  contents: read
+jobs:
+  focused-ubuntu:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      PRODUCT_HEAD: '08f4695aa49f39be183b969ea89dadacd09515e4'
+      PRODUCT_BASE: 'e34c47d25c417ed4358881da460b0e431080d218'
+      PRODUCT_TREE: 'fc829bbaf299403e6be379d4c4b75c2e1d4c36cc'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_HEAD }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify checked-out product identity
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$PRODUCT_HEAD"
+          test "$(git rev-parse HEAD^1)" = "$PRODUCT_BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$PRODUCT_HEAD $PRODUCT_BASE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/ci-evidence"
+          printf '%s\n' '{"tier":"selected"}' > "$RUNNER_TEMP/ci-evidence/selection.json"
+          printf 'workflow=%s\nchecking_ref=%s\nrun=%s\nattempt=%s\nhead=%s\nbase=%s\ntree=%s\n' \
+            "$GITHUB_WORKFLOW_SHA" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$PRODUCT_HEAD" "$PRODUCT_BASE" "$PRODUCT_TREE" | tee "$RUNNER_TEMP/ci-evidence/subject.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Refusals, caller schemas and tool-message delivery
+        id: focused
+        timeout-minutes: 8
+        shell: bash
+        run: >-
+          python -m pytest -o addopts='' -q -ra --tb=short --timeout=90
+          -m 'not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet'
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/focused"
+          tests/test_arg_feedback.py tests/test_delegate_start_root_selector.py tests/test_typed_tool_refusals.py
+          tests/test_tool_result_delivery.py::test_handle_tool_calls_delivers_through_the_measured_frame
+          tests/test_review_index_row.py::test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old_row
+          tests/test_review_index_row.py::test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_hands_it_over
+          tests/test_reference_book_validation.py::test_current_reference_books_pass_the_final_chaptered_admission
+          tests/test_docs_sync.py::test_architecture_component_map_covers_every_live_runtime_module
+      - name: Pairwise size and book guards on the product diff
+        id: size
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 8
+        shell: bash
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.PRODUCT_BASE }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: >-
+          env -u GITHUB_EVENT_NAME -u GITHUB_REF
+          python -m pytest -o addopts='' -m size_ratchet -q -ra --tb=short
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/size"
+          tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py tests/test_smoke.py
+      - uses: ./.github/actions/test-evidence
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        with:
+          name: g16-ubuntu
+          passes: focused=${{ steps.focused.outcome }} size=${{ steps.size.outcome }}
