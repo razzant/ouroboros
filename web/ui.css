@@ -789,8 +789,9 @@
    is put in place. A track nobody bound fills its chosen option itself, as before. The layout is never measured or
    written: a track wider than its row wraps onto another line inside its own body and an option alone wider than its
    line breaks its words, so a strip never scrolls sideways. The track is the control's height and its options that
-   height less the inset, their corners concentric with its own. Under a finger the track is the touch minimum: an
-   option's reach ends at the track's edge, and the lines of a wrapped track lie further apart than two reaches. */
+   height less the inset; its corner is a card's (the object radius), or the larger one concentric with its options
+   where they need it (under a finger). Under a finger the track is the touch minimum: an option's reach ends at the
+   track's edge, and the lines of a wrapped track lie further apart than two reaches. */
 .ui-segment-group {
     --segment-inset: 3px;
     --control-h: var(--control-h-sm);
@@ -801,7 +802,7 @@
     width: fit-content;
     max-width: 100%;
     padding: var(--segment-inset);
-    border-radius: calc(var(--control-h) / 2 + var(--segment-inset));
+    border-radius: max(var(--radius-object), calc(var(--control-h) / 2 + var(--segment-inset)));
     background: var(--surface-capsule);
     box-shadow: var(--elev-rest);
 }

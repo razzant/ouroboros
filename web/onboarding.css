@@ -115,7 +115,7 @@ textarea::placeholder {
   gap: 14px;
   padding: var(--wizard-shell-pad);
   border: 1px solid transparent;
-  border-radius: 12px;
+  border-radius: var(--radius-inner);
   background: transparent;
 }
 
@@ -168,7 +168,7 @@ textarea::placeholder {
   justify-content: center;
   margin-bottom: 0;
   padding: 4px 9px;
-  border-radius: 999px;
+  border-radius: var(--pill-radius);
   background: var(--status-neutral-bg);
   color: var(--status-neutral-fg);
   font-size: var(--type-meta);
@@ -391,7 +391,7 @@ textarea::placeholder {
   color: var(--text);
   box-shadow: var(--elev-rest);
   padding: 10px 14px;
-  border-radius: 999px;
+  border-radius: var(--pill-radius);
   cursor: pointer;
   transition: var(--motion-tone);
 }
@@ -425,7 +425,7 @@ textarea::placeholder {
   align-items: center;
   justify-content: center;
   padding: 5px 10px;
-  border-radius: 999px;
+  border-radius: var(--pill-radius);
   background: var(--status-neutral-bg);
   color: var(--status-neutral-fg);
   font-size: var(--type-meta);
@@ -471,7 +471,7 @@ textarea::placeholder {
   display: inline-flex;
   margin-bottom: 10px;
   padding: 4px 8px;
-  border-radius: 999px;
+  border-radius: var(--pill-radius);
   background: var(--status-neutral-bg);
   color: var(--status-neutral-fg);
   font-size: var(--type-meta);
@@ -512,7 +512,7 @@ textarea::placeholder {
 
 .wizard-test-result {
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: var(--radius-inner);
   border: 1px solid rgba(var(--neutral-rgb), 0.08);
   background: rgba(var(--neutral-rgb), 0.03);
   color: var(--muted);
@@ -664,7 +664,7 @@ textarea::placeholder {
 .agent-rung-tone {
   justify-self: start;
   padding: 2px 9px;
-  border-radius: 999px;
+  border-radius: var(--pill-radius);
   border: 1px solid var(--border);
   background: var(--status-neutral-bg);
   color: var(--status-neutral-fg);
@@ -829,7 +829,7 @@ textarea::placeholder {
   width: 6px;
   height: 6px;
   margin-right: 7px;
-  border-radius: 999px;
+  border-radius: var(--pill-radius);
   background: currentColor;
   vertical-align: middle;
   position: relative;
@@ -1524,7 +1524,7 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio) {
   width: 100%;
   min-width: 0;
   padding: 10px 12px;
-  border-radius: 12px;
+  border-radius: var(--radius-inner);
   border: 1px solid var(--border);
   background: rgba(var(--wizard-rgb), 0.72);
   color: var(--text);
