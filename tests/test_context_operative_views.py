@@ -79,28 +79,41 @@ def test_world_and_subagents_keep_names_and_state(tmp_path, monkeypatch):
 
 
 
-def test_runtime_view_counts_schedules_candidates_and_the_letter_and_keeps_authority_exact():
+def test_runtime_views_keep_the_schedule_digest_whole_and_count_candidates_and_the_letter(tmp_path):
     import copy
+    import datetime as dt
     import json
+    from dataclasses import replace
+    from types import SimpleNamespace
 
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_fit import ContextCore, build_context_fit_plan
     from ouroboros.context_sections import runtime_host_section
+    from supervisor.schedule_view import digest
 
-    held = [{"id": f"s{i}", "name": "Daily check " * 10, "status": "held", "followup_hold": True} for i in range(17)]
+    standing = [{"id": f"s{i}", "name": f"Daily check {i}", "trigger": {"type": "cron", "expr": "0 9 * * *"}}
+                for i in range(10)]
+    once = [{"id": f"o{i}", "name": f"One-shot {i}", "trigger": {"type": "once", "run_at": "2027-01-02T11:00:00Z"}}
+            for i in range(9)]
+    held = {**standing[0], "id": "held", "enabled": False, "followup_hold": {"reason": "owner hold"}}
+    inactive = {**standing[0], "id": "inactive", "enabled": False}
+    schedules = digest([*standing, held, inactive, *once], dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc))
+    assert all(schedules[group] for group in ("standing", "attention", "one_shots"))
+    assert schedules["omitted_count"] and schedules["inactive_standing_count"] and schedules["pointer"]
     data = {"runtime_mode": "advanced", "git_head": "abc123",
             "task_contract": {"objective": "Exact owner words", "grants": ["read every source"]},
             "capabilities": {"filesystem": {"writable_roots": ["task_drive", "user_files"], "profile": "full"},
                              "mutative_subagent_surfaces": ["external_workspace"]},
-            "scheduled_tasks": {"active": [{"id": "a"}], "held": held, "waiting": [], "omitted_count": 4},
-            "body_candidates": [{"id": f"c{i}", "path": "/candidates/" + "deep/" * 10 + str(i)} for i in range(6)],
+            "scheduled_tasks": schedules,
+            "body_candidates": [{"id": f"c{i}", "path": f"/candidates/{i}", "detail": "candidate detail " * 150}
+                                for i in range(48)],
             "official_update": {"status": "update_available", "letter": {"state": "ready", "relation": "pending",
                                                                        "text": "What changes in this update. " * 40}}}
     before = copy.deepcopy(data)
     section = runtime_host_section(data)
     assert section.full_text == "## Runtime context\n\n" + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     view = json.loads(section.operative_view.split("\n\n", 1)[1])
-    schedules = view["scheduled_tasks"]
-    assert (schedules["held"]["count"], schedules["active"]["count"], schedules["waiting"]["count"]) == (17, 1, 0)
-    assert schedules["omitted_count"] == 4 and view["body_candidates"]["count"] == 6
+    assert view["scheduled_tasks"] == schedules and view["body_candidates"]["count"] == len(data["body_candidates"])
     letter = view["official_update"]["letter"]
     assert letter["text"] == {"chars": len(data["official_update"]["letter"]["text"]),
                               "details": "retained full runtime section"}
@@ -110,8 +123,40 @@ def test_runtime_view_counts_schedules_candidates_and_the_letter_and_keeps_autho
     for key in ("runtime_mode", "git_head", "task_contract"):
         assert view[key] == data[key]
     assert view["capabilities"] == data["capabilities"]
-    assert "Daily check" not in section.operative_view and "Daily check" in section.full_text
-    assert len(section.operative_view) < len(section.full_text) / 3 and data == before
+    assert len(section.operative_view) < len(section.full_text)
+
+    core = ContextCore(base_prompt="System.", bible_md="Constitution.", body_map="", development_md="",
+                       semi_stable_text="", dynamic_text=section.full_text, user_content_json='"Show my schedules."',
+                       dynamic_sections=(section,), section_root=str(tmp_path))
+    route = {"provider": "synthetic", "model": "synthetic"}
+    for window in (200_000, 18_000):
+        evidence = SimpleNamespace(route_fp="r", status="confirmed", stale=False, window_tokens=window,
+                                   response_limit={"max_output_tokens": 4096, "status": "confirmed",
+                                                   "source": "test", "route_fp": "r"},
+                                   route_facts={"basis": "estimator", "working_reserve_tokens": 1024})
+        for mode in ("max", "low", "nano"):
+            task_id = f"schedules-{window}-{mode}"
+            plan = build_context_fit_plan(SimpleNamespace(drive_root=tmp_path), replace(core, section_task_id=task_id),
+                                          {"id": task_id, "type": "task"}, preferred_mode=mode,
+                                          route_resolver=lambda *_a, **_kw: (route, evidence))
+            assert plan.output_reserve_tokens == 4096
+            assert plan.initial_mode == mode, (window, mode, plan.initial_mode)
+            projection = plan.projection(plan.initial_mode)
+            text = projection.system_message()["content"][-1]["text"]
+            payload = text.split("## Runtime context\n\n", 1)[1]
+            rendered, end = json.JSONDecoder().raw_decode(payload)
+            addressed = [row for row in projection.memory_facts.get("host_sections_addressed", ())
+                         if row["section_id"] == "runtime"]
+            if window == 18_000:
+                assert rendered == view, (window, mode)
+                (receipt,) = addressed
+                assert receipt["reader"] in payload[end:]
+                assert read_actor_source_bytes(tmp_path, task_id, receipt["source_ref"]).decode() == section.full_text
+            else:
+                assert not addressed
+                assert rendered == data, mode
+            assert rendered["scheduled_tasks"] == schedules, (window, mode)
+    assert data == before
 
 
 def test_runtime_view_counts_the_routing_manifests_history_and_keeps_their_omissions():
