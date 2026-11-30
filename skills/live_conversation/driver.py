@@ -81,6 +81,7 @@ class _Call:
     def __init__(self, host):
         self.host, self.hub = host, host.hub
         self.tool_queue, self.rows = asyncio.Queue(maxsize=32), asyncio.Queue(maxsize=256)
+        self.tool_backlog = []  # taken from the queue behind a batch of another issuing conversation
         self.connected = asyncio.Event()
         self.tool_refit = asyncio.Event()
         self.pending_offers = []
@@ -734,7 +735,7 @@ class _Call:
                  ((await fallback(results, self.serving_catalog()) if fallback and results else None) or results)}
         owed = sorted(self.owed_calls(batch))
         lines = [f"{call['function']['name']}({call['function'].get('arguments') or ''}): "
-                 f"{shown.get(call['id'], 'did not run; nothing was recorded for it')}" for call in batch.calls]
+                 f"{shown.get(call['id'], 'no result was recorded for it')}" for call in batch.calls]
         fact = {"role": "user", "content": "[Host fact; not owner words] A tool batch requested on an earlier connection "
                 "of this call finished; this connection never issued it, so its results are here:\n" + "\n".join(lines)
                 + ("\nYou may continue from them, act or stay silent; completed effects stay done." if owed else "")}
@@ -742,11 +743,20 @@ class _Call:
             fact["_tool_answer"] = owed
         update = ContextUpdate((fact, *(row for row in batch.messages if row.get("role") != "tool")), respond=bool(owed))
         await self.connected.wait()
-        await self.custody_write(self.session.send(update))
+        self.response_open = self.response_open or bool(owed)  # its answer is asked for: quiet waits for it
+        try:
+            await self.custody_write(self.session.send(update))
+        except BaseException:
+            self.response_open = bool(self.active_responses)
+            raise
         self.sent_unrecorded(self.session, update.messages)
         self.deferred_tool_outputs.pop(0)
-        self.pending_offers[:] = [row for row in self.pending_offers if all(row is not offer for offer in offers or ())
-                                  or not set(row.get("_tool_answer") or owed) <= set(owed)]
+        for offer in offers or ():  # a pointer shared with other batches keeps only the ids still owed elsewhere
+            left = [cid for cid in offer.get("_tool_answer") or () if cid not in owed]
+            if left:
+                offer["_tool_answer"] = left
+            else:
+                self.pending_offers[:] = [row for row in self.pending_offers if row is not offer]
 
     async def close_preparation(self):
         task, self.preparing = self.preparing, None
@@ -887,9 +897,13 @@ class _Call:
 
     async def tools(self):
         while True:
-            calls = [await self.tool_queue.get()]
+            calls = [self.tool_backlog.pop(0) if self.tool_backlog else await self.tool_queue.get()]
             while not self.tool_queue.empty():
-                calls.append(self.tool_queue.get_nowait())
+                self.tool_backlog.append(self.tool_queue.get_nowait())
+            # One batch, one issuer: the current conversation's calls are answered natively, never in an old one's fact.
+            issuer = lambda call: self.issued.get(call["id"], (None,))[0]
+            while self.tool_backlog and issuer(self.tool_backlog[0]) == issuer(calls[0]):
+                calls.append(self.tool_backlog.pop(0))
             self.tools_running = True
             self.hub.send_activity("working", ", ".join(call["function"]["name"] for call in calls))
             try:

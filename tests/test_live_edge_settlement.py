@@ -12,7 +12,7 @@ import pytest
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_stack import stack
 from tests._live_world import host_world as host_world
-from tests.test_grok_openai_protocol import make, providers as providers
+from tests.test_grok_openai_protocol import drain, make, providers as providers
 from tests.test_live_stack_preparation import request
 
 
@@ -308,4 +308,83 @@ def test_a_failed_openai_answer_writes_nothing_more_on_its_connection(providers)
         after = sum(e.get("type") == "response.create" for e in wire.sent)
         await session.close()
         assert after == before and [e.kind for e in ended] == ["response_done", "closed"]
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("second", ["written-too", "still-owed"])
+def test_each_earlier_batch_fact_retires_only_its_own_ids_from_a_shared_pointer(host_world, second):
+    """Two earlier-connection batches share one answer pointer (EDGEREV1 Carbon F4, Neon F7). Written as host facts, both
+    retire it: no pointer to "the fitted history" survives them; one still owed keeps the pointer with its own id. The
+    fact asks for an answer, so the call is not quiet until it comes."""
+    from types import SimpleNamespace
+    from skills.live_conversation.driver import _Call, _EarlierBatch
+
+    async def exercise():
+        call = _Call(host_world.host)
+        sent = []
+
+        async def send(command):
+            sent.append(command)
+        call.session = SimpleNamespace(send=send, renewal_ready=True, selected=SimpleNamespace(tools_json="[]"))
+        call.conversation = 2
+        call.connected.set()
+        pointer = call.offer_tool_answer(["c1"])
+        assert call.offer_tool_answer(["c2"]) is pointer
+        batches = [(_EarlierBatch(({"role": "tool", "tool_call_id": cid, "content": "result " + cid},), (), (),
+                                  ({"id": cid, "function": {"name": "tool_" + cid, "arguments": "{}"}},)), [pointer])
+                   for cid in ("c1", "c2")]
+        call.deferred_tool_outputs.extend(batches if second == "written-too" else batches[:1])
+        await call.release_serving()
+        assert all(command.respond for command in sent) and call.response_open
+        if second == "written-too":
+            assert len(sent) == 2 and pointer not in call.pending_offers
+        else:
+            assert len(sent) == 1 and pointer in call.pending_offers and pointer["_tool_answer"] == ["c2"]
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["only-current", "old-and-current"])
+def test_a_current_call_is_answered_natively_even_queued_behind_an_earlier_ones(providers, mixed):
+    """The call-wide tool worker can drain an earlier conversation's call together with the current one's (EDGEREV1
+    Astra 4): each runs once, the current one gets its native result, and only the earlier one becomes a host fact."""
+    from skills.live_conversation.driver import _Call
+    from tests.test_live_conversation_driver import Host, Batch
+
+    async def exercise():
+        host = Host()
+        call = _Call(host)
+        call.conversation = 2
+        session, wire = make(providers, "openai")
+        await session.open()
+        await session.receive()
+        call.session = session
+        call.connected.set()
+        call.delivered_catalog = ()
+        ids = ["earlier", "current"] if mixed else ["current"]
+        ran = []
+
+        async def run(calls):
+            ran.extend(c["id"] for c in calls)
+            return Batch([{"role": "tool", "tool_call_id": c["id"], "content": "result-for-" + c["id"]} for c in calls])
+        host.tool_batch = run
+        call.failed_preparation_revision = 0
+        for cid in ids:
+            if cid == "current":
+                session.convert({"type": "response.done", "response": {"id": "tool-req", "status": "completed",
+                    "output": [{"type": "function_call", "call_id": cid, "name": "quick_tool", "arguments": "{}"}]}})
+            call.issued[cid] = (1 if cid == "earlier" else 2, 0)
+            call.tool_queue.put_nowait({"id": cid, "type": "function", "function": {"name": "quick_tool", "arguments": "{}"}})
+        worker = asyncio.create_task(call.tools())
+        try:
+            await asyncio.wait_for(call.tool_queue.join(), 10)
+            await call.release_serving()
+            await drain(session, wire)  # the engine acknowledges the fact's items; the queued native result follows them
+            outputs = [e["item"]["call_id"] for e in wire.sent if e.get("item", {}).get("type") == "function_call_output"]
+            facts = sum("this connection never issued it" in str(e) for e in wire.sent)
+            assert sorted(ran) == sorted(ids) and outputs == ["current"] and facts == int(mixed)
+            assert not session.waiting_tools
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            await session.close()
     asyncio.run(exercise())
