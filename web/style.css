@@ -6659,6 +6659,23 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 @container (max-width: 420px) {
     .evo-campaign-actions { margin-inline-start: 0; }
 }
+/* A narrow tab body (a phone, a narrow window): the main action takes its own row and Pause and Run review share the
+   next, half each, so none is left alone on a row; Pause keeps its place while it waits. The version check starts its
+   own line, and the dot that led to it goes with the line it would have ended. */
+@container dashboard (max-width: 32rem) {
+    .evo-campaign-actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-inline-start: 0; }
+    .evo-campaign-actions > .btn-primary { grid-column: 1 / -1; }
+    .evo-story-status > .evo-meta:has(+ .evo-progress) { display: none; }
+    .evo-story-status > .evo-progress { flex-basis: 100%; }
+}
+/* There, under a finger, each row of verbs keeps the touch minimum as its least height and grows with a long
+   translation instead of cutting it: the box comes from its tokens, a line's inset as with a mouse. */
+@media (pointer: coarse) {
+    @container dashboard (max-width: 32rem) {
+        .evo-campaign-actions { --control-h: auto; --control-pad-y: var(--space-2);
+            grid-auto-rows: minmax(var(--touch-target-min), auto); }
+    }
+}
 
 /* How Ouroboros changed: the head, one measure at a time (the shared segments, wrapping on a narrow card so none
    hides past its edge), the chart, how it is measured behind a disclosure, and the chosen version. */

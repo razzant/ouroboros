@@ -257,6 +257,94 @@ def test_campaign_keeps_readable_text_when_status_and_actions_grow(subscription_
     assert not any(path == "/api/command" for path, _body in subscription_ui["posts"])
 
 
+# The campaign's three verbs and the story's status line as laid out: each verb's box and whether its words are cut,
+# the card's inner width, and the status line's parts (the separators' own display kept).
+_NARROW_FACTS = """() => {
+    const card = document.querySelector('.evo-campaign'), s = getComputedStyle(card);
+    const box = (n) => { const r = n.getBoundingClientRect(); return {x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width, h: r.height}; };
+    const verbs = Object.fromEntries(['evo-start', 'evo-stop', 'evo-review'].map((id) => {
+        const n = document.getElementById(id); return [id, {...box(n), cut: n.scrollHeight > n.clientHeight + 1}]; }));
+    const status = [...document.querySelector('.evo-story-status').children].map((n) => ({
+        cls: n.className, text: n.textContent.trim(), shown: getComputedStyle(n).display !== 'none', ...box(n)}));
+    return {verbs, status, coarse: matchMedia('(pointer: coarse)').matches,
+        available: card.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight), left: box(card).x + parseFloat(s.paddingLeft)};
+}"""
+
+
+@pytest.mark.parametrize("touch", [False, True])
+def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(subscription_ui, touch):
+    """On a narrow tab body (owner 27.11.2026, #4371 item 1) Start campaign… takes the whole row and Pause and Run
+    review… share the next, half each, so none stands alone; Pause keeps its place while it has nothing to pause. The
+    version check starts its own line and no dot ends the line before it, while a failure keeps the dot before Try
+    again. Under a finger a verb keeps the touch minimum and grows with a long translation instead of cutting it. A wide
+    body keeps the three verbs on one row and the check beside the count."""
+    page = subscription_ui["new_page"](has_touch=touch)
+    try:
+        ui = {**subscription_ui, "page": page}
+        answers = {"now": history(refresh="running")}
+        checking = "() => document.querySelector('.evo-story-status').textContent.includes('Checking for new versions')"
+
+        def rows(facts):
+            start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
+            assert abs(start["x"] - facts["left"]) <= 1 and abs(start["w"] - facts["available"]) <= 1, ("Start's own row", facts)
+            assert pause["y"] >= start["b"] and abs(pause["y"] - review["y"]) <= 0.5, ("Pause and Run review share the next row", facts)
+            assert abs(pause["w"] - review["w"]) <= 1 and abs(pause["x"] - facts["left"]) <= 1, ("half each", facts)
+            assert abs(pause["w"] + review["w"] + 8 - facts["available"]) <= 1, ("the two halves fill the row", facts)
+            return start, pause, review
+
+        open_evolution(ui, lambda: answers["now"], width=390, height=844)
+        page.wait_for_function(checking)
+        english = page.evaluate(_NARROW_FACTS)
+        assert english["coarse"] == touch, english
+        rows(english)
+        assert page.locator("#evo-stop").is_disabled(), "Pause keeps its place while there is nothing to pause"
+        setup_browser.capture(page, f"evolution-narrow-{'touch' if touch else 'mouse'}")
+        # A long translation: the same rows, and the verb grows instead of cutting its words.
+        page.route("**/api/ui/i18n", lambda route: route.fulfill(json={"language": "de", "english": False,
+                   "revision": 1, "entries": {"Run review…": {"text": "Eine unabhängige Überprüfung der Arbeit starten…"}}}))
+        subscription_ui["errors"].watch(page)  # the test reloads this page
+        page.reload()
+        page.locator('[data-dashboard-tab="evolution"]').click()
+        page.wait_for_function("() => document.querySelector('#evo-review').textContent.includes('Überprüfung')")
+        page.wait_for_function(checking)
+        narrow = page.evaluate(_NARROW_FACTS)
+        start, pause, review = rows(narrow)
+        assert not any(verb["cut"] for verb in narrow["verbs"].values()), ("a long translation grows, never cut", narrow)
+        if touch:
+            assert min(verb["h"] for verb in narrow["verbs"].values()) >= 44 - 0.5, ("the touch minimum", narrow)
+        assert review["h"] > 44 + 0.5, ("the translated verb wraps to a third line and its row grows with it", narrow)
+        count, dot, check = narrow["status"][:3]
+        assert "versions since" in count["text"] and dot["text"] == "·" and "Checking" in check["text"], narrow
+        assert not dot["shown"] and check["y"] >= count["b"] - 0.5, ("the check starts its own line, no dot ends one", narrow)
+        assert overflow(page) == {"page": 0, "panel": 0}
+        # The objective is a one-line field: a cut example ends in an ellipsis; a multiline field wraps instead.
+        fields = page.evaluate("""() => { const input = document.querySelector('#setting-OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE');
+            const area = document.body.appendChild(Object.assign(document.createElement('textarea'), { className: 'ui-control' }));
+            const out = [input.tagName, getComputedStyle(input).textOverflow, getComputedStyle(area).textOverflow];
+            area.remove(); return out; }""")
+        assert fields == ["INPUT", "ellipsis", "clip"], fields
+        # A failure keeps the dot that parts it from Try again.
+        answers["now"] = history(refresh="failed", error="RuntimeError: git cat-file failed (rc=128)")
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', {detail: {tab: 'evolution'}}))")
+        page.locator(".evo-story-status [data-retry]").wait_for()
+        failed = page.evaluate(_NARROW_FACTS)["status"]
+        assert [part["shown"] for part in failed if part["text"] == "·"] == [True, True], failed
+        # A wide body: one row of verbs and the check beside the count, its dot shown.
+        answers["now"] = history(refresh="running")
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', {detail: {tab: 'evolution'}}))")
+        page.wait_for_function("() => document.querySelector('.evo-story-status').textContent.includes('Checking for new versions')")
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        wide = page.evaluate(_NARROW_FACTS)
+        start, pause, review = (wide["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
+        assert abs(start["y"] - pause["y"]) <= 0.5 and abs(pause["y"] - review["y"]) <= 0.5, ("one row", wide)
+        count, dot, check = wide["status"][:3]
+        assert dot["shown"] and abs(check["y"] - count["y"]) <= 2, ("the check beside the count", wide)
+        setup_browser.capture(page, f"evolution-wide-{'touch' if touch else 'mouse'}")
+    finally:
+        page.close()
+
+
 def test_history_states_never_hold_the_campaign_or_drop_a_saved_copy(subscription_ui):
     answers = {"now": history(refresh="running", versions=False)}
     asked = []
