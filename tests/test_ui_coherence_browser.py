@@ -286,7 +286,7 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(request, monkeypatch, engine):
     """A Project dragged wider than the column gathers its bar, rows, composer and search into its own column; on a
-    phone its search spans its bar, the Project's inset (wider than Main's, for its focus corners)."""
+    phone its search spans its bar at Main's phone inset, which keeps every bar control at the touch minimum."""
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
     ui = request.getfixturevalue("subscription_ui")
     page = ui["page"]
@@ -309,11 +309,12 @@ def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(reque
     sheet = settle_room(page, True)["sheet"]
     assert abs(sheet[1] - wide["field"][1]) <= 1 and sheet[0] >= wide["field"][0] - 1, ("the sheet ends at the column", sheet, wide)
     page.keyboard.press("Escape")
-    # On a phone the Project covers Main at its own inset: 16px plus the scrollbar its feed draws; its search spans its bar.
+    # On a phone the Project covers Main at Main's phone inset (12px, or the scrollbar its feed draws plus 4px where that is
+    # wider), so its bar keeps every control at the touch minimum at 320px; its search spans its bar.
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
     phone = settle_room(page, True)
-    assert_one_column(phone, 16 + phone["lane"])
+    assert_one_column(phone, max(12, 4 + phone["lane"]))
     page.keyboard.press("ControlOrMeta+f")
     page.wait_for_selector("#project-panel .chat-find:not([hidden])")
     sheet = settle_room(page, True)["sheet"]
