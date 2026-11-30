@@ -306,7 +306,11 @@ def test_prepared_socket_lost_before_catchup_leaves_the_incumbent_with_the_words
             await run.wait(lambda: 'Answer before the prepared socket failed.' in old.spoken)
             await run.quiet()
             assert run.host.connection_number == 1 and len(run.provider.connections) == 2, 'the live incumbent kept serving'
-            assert sum('Exact words arriving after the prepared fit.' in str(r) for r in run.transcript()) == 1
+            # The caption's row reaches the dialogue store on its own writer, after the answer: wait for it to exist,
+            # then require exactly one (neither lost nor doubled).
+            words = lambda: sum('Exact words arriving after the prepared fit.' in str(r) for r in run.transcript())
+            await run.wait(lambda: words() >= 1)
+            assert words() == 1
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
