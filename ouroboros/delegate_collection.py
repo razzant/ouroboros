@@ -180,6 +180,25 @@ def complete_terminal_facts(gateway, run_id: str, detail: dict) -> dict:
                                   **({"runDir": str(folder)} if folder is not None else {})}}
 
 
+def fact_folder(entry, observed: dict, detail: dict) -> str:
+    """The local folder of the run's remote facts for the observation ``observed``, "" while unproven: the one this
+    pass mirrored into ``detail`` (``complete_terminal_facts``), else the one the observation's own retained bytes
+    name (an ordinary read mirrored them first), taken only on the run's remote engine at that very snapshot's place
+    on its shelf, never another path."""
+    summary = c.summary_of(detail)
+    folder, facts = summary.get("runDir"), summary.get("remoteArtifacts")
+    if not (isinstance(folder, str) and folder and isinstance(facts, dict) and facts.get("state") == "mirrored"):
+        return ""
+    if "runDir" not in c.summary_of(observed):
+        return folder
+    from ouroboros.execution_domain import is_remote_ref, recorded_ref
+    from ouroboros.remote_fact_mirror import fact_mirror_root
+
+    ref = recorded_ref(entry)
+    return folder if (is_remote_ref(ref) and "remoteRunDir" in summary and pathlib.Path(folder).parts == (
+        *fact_mirror_root(ref, entry.run_id).parts, "final", str(facts.get("snapshot") or "")[:32])) else ""
+
+
 def _collection_failure(entry, step, exc, failures) -> bool:
     """A changed physical failure is loud; unchanged retries keep the same known debt."""
     signature = (entry.terminal_source.get("sha256"), type(exc).__name__,
@@ -543,17 +562,13 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
         fact_snapshot = None
         if retry_output:
             if not (stopped is not None and stopped()):
+                observed = detail
                 try:
-                    observed_detail = detail
-                    detail = complete_terminal_facts(gateway, run_id, detail)
+                    detail = complete_terminal_facts(gateway, run_id, observed)
                 except OSError as exc:
                     _collection_failure(entry, "remote_facts", exc, failures)
-                else:
-                    summary = c.summary_of(detail)
-                    artifacts = summary.get("remoteArtifacts")
-                    if (detail is not observed_detail and isinstance(artifacts, dict)
-                            and artifacts.get("state") == "mirrored" and summary.get("runDir")):
-                        fact_snapshot = {"terminal_sha": entry.terminal_source["sha256"], "run_dir": summary["runDir"]}
+                if folder := fact_folder(entry, observed, detail):
+                    fact_snapshot = {"terminal_sha": entry.terminal_source["sha256"], "run_dir": folder}
             try:
                 retention = _retain_output(root, entry, detail, gateway if gateway is not None else earlier_gateway,
                                            staging_task_id, output_authority, retained=retained if earlier_only else None,
