@@ -314,16 +314,21 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
     }
 
     // An open circle's words are measured in their own box whenever it is laid out at a new width or size: past three
-    // lines they fold on the shared edge (`data-fold-clipped`, ui.css) and More shows; within three, neither.
+    // lines they fold on the shared edge (`data-fold-clipped`, ui.css) and More shows; within three, neither. What the
+    // measure decides is drawn on the next frame: a door shown inside the observer's delivery grows the page other
+    // observers watch (its scroller) within that same delivery, which WebKit reports as a ResizeObserver loop.
+    const nextFrame = (draw) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(draw) : draw());
     const wordsSizes = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => entries.forEach(({ target: words }) => {
         if (!words.isConnected || !words.clientHeight) return;
         const style = getComputedStyle(words), id = words.dataset.circleWords;
         const long = words.scrollHeight > parseFloat(style.lineHeight) * parseFloat(style.getPropertyValue('--circle-words-lines')) + 1;
         if (long) ui.long.add(id); else ui.long.delete(id);
-        words.toggleAttribute('data-fold-clipped', long && !ui.unfolded.has(id));
-        const more = words.parentElement.querySelector('[data-circles-act="more"]');
-        more.hidden = !long;
-        more.parentElement.hidden = !long && !more.nextElementSibling;  // the owner's short words have no foot at all
+        nextFrame(() => {
+            words.toggleAttribute('data-fold-clipped', long && !ui.unfolded.has(id));
+            const more = words.parentElement.querySelector('[data-circles-act="more"]');
+            more.hidden = !long;
+            more.parentElement.hidden = !long && !more.nextElementSibling;  // the owner's short words have no foot at all
+        });
     })) : null;
 
     // A repaint keeps the reader's place: the scroll, the focused control and a field's selection.

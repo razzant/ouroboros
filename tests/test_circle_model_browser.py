@@ -17,6 +17,7 @@ import pathlib
 import pytest
 
 from tests.test_effort_range_browser import _launch
+from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401 - pytest fixture: the real SPA over a static server
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
 
 pytestmark = [pytest.mark.ui_browser]
@@ -352,3 +353,52 @@ def test_long_circle_words_fold_to_three_lines_and_more_reads_them_whole(direct_
             assert page.locator('[data-circles-draft="team:text"]').input_value() == words
         finally:
             browser.close()
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def spa_ui(request, monkeypatch):
+    """The real SPA over a static server, no app boot: the test answers the reads its case needs, and any page error
+    fails it (tests/ui_console_errors.py)."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = request.param
+    return ui
+
+
+def _open_circles(ui, circles, viewport):
+    page = ui["new_page"](viewport=viewport)
+    # Window `error` events from before any page script runs: `pageerror` does not carry a ResizeObserver loop in every
+    # engine (tests/test_composer_resize_loop_browser.py records them the same way).
+    page.add_init_script("window.__windowErrors = []; addEventListener('error', (e) => window.__windowErrors.push(String(e.message)));")
+    page.route("**/api/places", lambda route: route.fulfill(json={
+        "ok": True, "places": [], "circles": circles, "migration_problems": [], "connectors": []})
+        if route.request.method == "GET" else route.continue_())
+    page.route("**/api/model-catalog*", lambda route: route.fulfill(json=_catalog()))
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#chat-input", timeout=30_000)
+    return page
+
+
+def test_an_open_circles_fold_is_drawn_without_a_resize_observer_loop(spa_ui):
+    """An open circle's long words (owner decision 27.11.2026, #4372 item 1) fold to three lines with More, measured by the
+    page's observer of their box. What it decides is drawn on the next frame, never inside the observer's delivery where
+    the door's foot grows the page other observers watch: neither engine reports a ResizeObserver loop (WebKit did as
+    the owner's long words gained their foot), and the fold, More and Less still work."""
+    words = " ".join(["Who is here: the team, its partners and their questions; answer by the facts, keep money out."] * 6)
+    page = _open_circles(spa_ui, [{**_circle("team", "Team", "", 3), "text": words},
+                                  {**_circle("home", "Home", "", 4), "text": "Family errands."}], {"width": 390, "height": 844})
+    more = '[data-circles-act="more"][data-circle="team"]'
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles', {detail: {circle: 'team'}}))")
+    page.wait_for_selector(f'[data-circle-words="team"][data-fold-clipped] ~ .place-note-foot {more}', timeout=30_000)
+    page.click(more)
+    page.wait_for_selector('[data-circle-words="team"][data-unfolded]', timeout=10_000)
+    page.click(more)
+    page.wait_for_selector('[data-circle-words="team"][data-fold-clipped]', timeout=10_000)
+    page.click('.circle-fold[data-circle="home"] > summary')
+    page.wait_for_selector('.circle-fold[data-circle="home"][open] [data-circle-words="home"]', timeout=10_000)
+    page.click('.circle-fold[data-circle="team"] > summary')
+    page.wait_for_selector('.circle-fold[data-circle="team"][open] [data-circle-words="team"][data-fold-clipped]', timeout=10_000)
+    page.evaluate("() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    assert page.is_visible(more) and page.inner_text(more) == "More"
+    errors = page.evaluate("() => window.__windowErrors")
+    assert not [error for error in errors if "ResizeObserver loop" in error], errors
