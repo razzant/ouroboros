@@ -59,7 +59,8 @@ test('an answered root names its work and that only the work after the answer re
     const row = (phase, late_work) => liveActivityRowHtml({ activity_id: 'late-root', kind: 'direct_chat', phase,
         started_at: 0, late_work }, 1_700_000_100_000);
     const pausing = row('budget_pausing', { title: 'Audit <the> release', answered_at: '2026-10-13T21:11:55Z' });
-    assert.match(pausing, /<span class="ui-row-title activity-name">Audit &lt;the&gt; release<\/span>/);
+    // Its title is the task's own name: authored words the page's translation never takes.
+    assert.match(pausing, /<span class="ui-row-title activity-name" data-i18n-authored>Audit &lt;the&gt; release<\/span>/);
     assert.match(pausing, /Remaining work pausing · answer delivered <time datetime="2026-10-13T21:11:55.000Z"[^>]*>[^<]+<\/time>/);
     assert.doesNotMatch(pausing, /Direct turn|budget_pausing|data-budget-paused/);
     const running = row('finalizing', { title: 'Audit', answered_at: 'not a time' });
@@ -68,6 +69,16 @@ test('an answered root names its work and that only the work after the answer re
     assert.match(deferred, /<span class="ui-row-title activity-name">Answered task<\/span>/);
     assert.match(deferred, /Remaining work paused · answer delivered/);
     assert.match(deferred, /data-budget-paused="1"/, 'a deferred late review keeps the shared Resume');
+    // A continuation of a work nobody named is said so in every phase, its work by its typed facts (owner 27.11.2026,
+    // #4368 item 5), never by the work's id; an ordinary answered root keeps its own name.
+    const unnamed = { work_id: 'aa5649a9', name: 'aa5649a9', episode: { task_id: 'aa5649a9-c1', live: true }, activity: 'working',
+        transition: 'none', confirmed: true, because: [], tails: [], controls: [] };
+    for (const phase of ['working', 'finalizing', 'budget_paused']) {
+        const continued = liveActivityRowHtml({ activity_id: 'aa5649a9-c1', kind: 'managed_task', phase, started_at: 0,
+            late_work: { title: 'Continue: aa5649a9', answered_at: '' } }, 1_700_000_100_000, null, false, unnamed);
+        assert.match(continued, /activity-name" data-i18n-authored>Continued task, not named yet<\/span>/, phase);
+        assert.doesNotMatch(continued, />aa5649a9</, phase);
+    }
     // Positive control: a live direct turn without late work keeps its plain census line, in the chip's word.
     assert.match(liveActivityRowHtml({ activity_id: 'turn', kind: 'direct_chat', phase: 'working', started_at: 0 }),
         /<span class="ui-row-title activity-name">Direct turn<\/span>\s*<span class="ui-row-meta activity-sub"><span class="status-mark activity-mark"[^>]*>(?:<i><\/i>){3}<\/span><span data-i18n-skip>Working<\/span><\/span>/);

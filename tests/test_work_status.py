@@ -230,7 +230,7 @@ def test_the_state_projection_places_a_held_dependency_only_on_the_nested_waiter
 _AT = "2026-11-03T18:05:00+00:00"
 _NAMED, _TIME = {"kind": "task", "name": "Draft the notes"}, {"kind": "time", "at": _AT}
 @pytest.mark.parametrize(("sleep", "text", "wake"), [
-    ({"tasks": ["kid"]}, "Sleeping until Draft the notes finishes", [_NAMED]),
+    ({"tasks": ["kid"]}, "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes", [_NAMED]),
     ({"tasks": ["gone"]}, "Sleeping until the task it chose finishes", [{"kind": "tasks", "count": 1}]),
     # Every source it chose is said, joined by "or", its time last: a time alone also wakes on any message.
     ({"wake_at": _AT, "any_mail": True}, f"Sleeping until a message arrives or {_AT}", [{"kind": "mail"}, _TIME]),
@@ -278,6 +278,18 @@ def test_a_peer_question_wait_waits_on_the_linked_ouroboros_and_never_lights_the
     assert snap["work_summary"]["turn"] == 0 and snap["rooms"]["77"]["amber"] is False
 
 
+def test_a_name_inside_a_waiting_sentence_stands_in_quotes_and_in_its_own_direction():
+    """Owner 27.11.2026: a task's title inside the waiting sentence is quoted, so a title in another language never
+    breaks the sentence; the quotes are the product's own and the name is set apart in its own direction (U+2068 …
+    U+2069), whatever its script. The structured name the browser composes from stays as written."""
+    for name in ("Подготовить релиз", "إعداد ملاحظات الإصدار", "Release «7.12» notes"):
+        said = ws.sleep_reason({"tasks": ["kid"], "senders": ["mail"]}, {"kid": name, "mail": name})
+        assert said["text"] == f"Sleeping until \u201c\u2068{name}\u2069\u201d finishes or \u201c\u2068{name}\u2069\u201d writes"
+        assert said["wake"] == [{"kind": "task", "name": name}, {"kind": "sender", "name": name}]
+    counted = ws.sleep_reason({"tasks": ["a", "b"]}, {})["text"]
+    assert not set(counted) & {"\u201c", "\u201d", "\u2068", "\u2069"}, "a clause without a name adds neither"
+
+
 def test_the_projection_names_a_sleeps_helper_from_its_own_census_row():
     """No stored result is read here (``work_fields`` answers none): the name is the census row's own."""
     from tests._work_projection_shared import work_fields
@@ -288,7 +300,7 @@ def test_the_projection_names_a_sleeps_helper_from_its_own_census_row():
                                                     "sleep": sleep}},
            "kid": {"running": True, "suggested_name": "Continue: Draft the notes"}}
     (work,) = work_fields(owners, raw)["works"]
-    assert work["because"] == [{"code": "sleeping", "text": "Sleeping until Draft the notes finishes or writes",
+    assert work["because"] == [{"code": "sleeping", "text": "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes or writes",
                                 "wake": [{"kind": "task_or_writes", "name": "Draft the notes"}]}]
     # A helper the census does not hold is counted, never named by its id.
     (work,) = work_fields(owners[:1], {"root": raw["root"]})["works"]
@@ -316,7 +328,7 @@ def test_a_queued_root_says_the_work_it_stands_behind_by_that_works_name_and_not
                          (folder, {"task_id": "holder", "lane": "folder", "name": "Add Ollama support",
                                    "folder": "/work/shared"})):
         assert queued_of([holder, row("q", "queued", chat_id=1)], {**live, "q": {"lane_wait": wait}}) == [
-            {"code": "queued", "text": "behind \u201cAdd Ollama support\u201d", "behind": behind}]
+            {"code": "queued", "text": "behind \u201c\u2068Add Ollama support\u2069\u201d", "behind": behind}]
     # A retried tree (its row is the retry, the wait names the tree) and a holder whose queue row holds no title or
     # name of its own (the census row's derived name) are named as their work reads in the list.
     retry = row("holder-r2", original_task_id="holder", root_task_id="holder")
@@ -336,10 +348,10 @@ def test_a_queued_root_says_the_work_it_stands_behind_by_that_works_name_and_not
         said = queued_of([by_request, row("q", "queued", chat_id=1)],
                          {"holder-r2": {"running": True, "original_task_id": "holder", "root_task_id": "holder"},
                           "q": {"lane_wait": {**project, "task_id": held_by}}})
-        assert said[0]["text"] == "behind \u201cBuild from source\u201d", held_by
+        assert said[0]["text"] == "behind \u201c\u2068Build from source\u2069\u201d", held_by
     bare = queued_of([row("holder", suggested_name="Derived from the request"), row("q", "queued", chat_id=1)],
                      {"holder": {"running": True}, "q": {"lane_wait": project}})
-    assert bare[0]["text"] == "behind \u201cDerived from the request\u201d"
+    assert bare[0]["text"] == "behind \u201c\u2068Derived from the request\u2069\u201d"
     # A holder the list does not hold or cannot name, or no wait at all: no cause, as before.
     for owners, raw in (([row("q", "queued")], {"q": {"lane_wait": project}}),
                         ([row("holder"), row("q", "queued", chat_id=1)], {"holder": {"running": True},

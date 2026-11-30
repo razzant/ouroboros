@@ -1539,7 +1539,14 @@ def get_tools() -> List[ToolEntry]:
                     "apply LIVE apply into the non-Git payload with content-hash CAS (nothing is staged into your active root) and make its review "
                     "stale before reuse. Ordinary-folder copies use the engine's complete file "
                     "manifest and per-file baseline checks; paths may select files and remaining "
-                    "results stay retained. Direct ordinary-folder work has already changed the "
+                    "results stay retained; files a partial or refused apply delivered (wrote, or found already in place) "
+                    "stay and are never sent again, and a later apply is a new attempt for the rest. Kept for comparison "
+                    "instead: a change one may have left half made and what depends on it; a change under a folder an "
+                    "apply delivered or may have made that is not a folder just before sending; a change under a folder "
+                    "that replaced a file or link of the original, which the engine's check on a copy of the original "
+                    "cannot make. A delivered folder removed after that check may be made again. A copy an older "
+                    "Ouroboros applied without recording all it delivered sends no apply: compare its files, then reject. "
+                    "Direct ordinary-folder work has already changed the "
                     "source: apply acknowledges those effects, reject cannot undo them, and no full "
                     "rollback is promised. Unapplied copies can be explicitly rejected; conflicts "
                     "retain their snapshot and results. A Git run whose private copy is gone with no usable capture "
@@ -1562,7 +1569,7 @@ def get_tools() -> List[ToolEntry]:
                         "decision": {"type": "string", "enum": ["apply", "reject"], "default": "apply", "description": "apply = integrate the captured result: Git changes are STAGED into the recorded target (a new file its ignore rules exclude is delivered unstaged and named); skill changes are applied LIVE into the non-Git payload with content-hash CAS; directory copies use engine file delivery. reject = explicit discard of unapplied results, never an undo of direct effects."},
                         "paths": {"type": "array", "items": {"type": "string"}, "description": "For an engine directory copy, optionally select a nonempty list of captured file paths to apply; omit for the complete result. Remaining changes stay retained until applied or explicitly rejected. Git and skill captures are whole-result operations: omit paths or pass [] for the complete capture; nonempty selections are unsupported there."},
                         "reason": {"type": "string", "description": "Optional rationale recorded in the verdict and the durable disposition row."},
-                        "acknowledge_ambiguous": {"type": "boolean", "default": False, "description": "Set true ONLY after inspecting an INTEGRATE_DELEGATED_APPLY_AMBIGUOUS state (a crashed apply left a durable unresolved intent): resolves that stale intent and re-runs the normal disposition guards, which re-verify the tree. A no-op when no ambiguity is pending."},
+                        "acknowledge_ambiguous": {"type": "boolean", "default": False, "description": "Set true ONLY after inspecting an INTEGRATE_DELEGATED_APPLY_AMBIGUOUS state (an apply left a durable intent with an unknown outcome): resolves that stale intent and re-runs the normal disposition guards, which re-verify the tree. A directory copy's apply instead resends only its original paths selection under the original key, and its reject has the engine discard what it still holds, keeping what that apply wrote. A no-op when no ambiguity is pending."},
                     },
                     "required": ["run_id"],
                 },

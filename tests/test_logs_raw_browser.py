@@ -83,7 +83,7 @@ def _chunk(payload, offset):
             "text": payload[offset:end].decode()}
 
 
-def _mount(browser, url, rows=()):
+def _mount(browser, url, rows=(), works=()):
     page = browser.new_page(viewport={"width": 390, "height": 780}, accept_downloads=True)
     page.goto(url + "/api/health")
     page.set_content('''<link rel="stylesheet" href="/static/ui.css"><link rel="stylesheet" href="/static/style.css">
@@ -97,7 +97,7 @@ def _mount(browser, url, rows=()):
         route.fulfill(json={"name": name, "entries": list(rows) if name == "events" else [], "view": "compact",
                             "gaps": [], "skipped_rows": 0})
     page.route("**/api/logs/*?view=compact*", history)
-    page.evaluate('''async () => {
+    page.evaluate('''async (works) => {
         const {initLogs} = await import('/static/modules/logs.js');
         window.state = {activePage:'dashboard', dashboardActiveSubtab:'logs'};
         const handlers = new Map();
@@ -105,10 +105,36 @@ def _mount(browser, url, rows=()):
         window.reopen = () => handlers.get('open')();  // a reconnect: the recent history is read again
         window.expose = shown => { state.activePage = shown ? 'dashboard' : 'chat';
             dispatchEvent(new CustomEvent('ouro:page-shown', {detail:{page:state.activePage}})); };
-        initLogs({mount:document.getElementById('raw-mount'), state, ws:{on:(type,fn)=>handlers.set(type,fn)}});
-    }''')
+        initLogs({mount:document.getElementById('raw-mount'), state, ws:{on:(type,fn)=>handlers.set(type,fn)},
+            stateSnapshots:{latest:() => ({works}), watch:() => () => {}}});  // the newest state read: the works it names
+    }''', list(works))
     page.wait_for_function("() => !document.querySelector('.logs-history-status').textContent.includes('Loading')")
     return page, calls
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_an_opened_row_on_a_phone_reads_its_tasks_whole_name(raw_server, engine):
+    """A row's head names its task by its work's name: closed, a long name is one line cut at its end; opened, the
+    name reads whole (owner 27.11.2026: the task's title takes the id's place, and the id itself is in the fold)."""
+    from playwright.sync_api import sync_playwright
+
+    name = "Safety verdict for the release of the notes, the screenshots, the installers and the download page"
+    work = {"work_id": "t-long", "name": name, "episode": {"task_id": "t-long", "live": True}}
+    measure = "n => ({ text: n.textContent, whole: n.scrollWidth <= n.clientWidth + 1, height: n.getBoundingClientRect().height })"
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            page, _ = _mount(browser, raw_server.url, works=[work])
+            page.evaluate("() => emit({type: 'cancel_intent', event: 'requested', task_id: 't-long', ts: '2026-11-26T13:00:00Z'})")
+            task = page.locator(".log-entry:not(.log-task-card) .log-task")
+            closed = task.evaluate(measure)
+            assert closed["text"] == name and not closed["whole"], closed
+            page.locator(".log-entry:not(.log-task-card) > summary").click()
+            opened = task.evaluate(measure)
+            assert opened["whole"] and opened["height"] > closed["height"], (closed, opened)
+            assert page.locator(".log-entry:not(.log-task-card) .log-facts").inner_text().endswith("task t-long")
+        finally:
+            browser.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
