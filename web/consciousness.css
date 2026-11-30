@@ -238,11 +238,16 @@ textarea.ui-control.consciousness-owner-words {
 .circle-words { display: flex; flex-direction: column; gap: var(--space-2); }
 /* A circle's words, their lines kept, in their author's voice (a note's material, .place-note). An open circle folds
    them to three lines while they run longer: the last fades on the shared edge, one line deep (circles.js marks the
-   clipped words, never the note), and More beside them shows them whole in place; Edit holds them whole. */
+   clipped words, never the note), and More beside them shows them whole in place; Edit holds them whole. A line is
+   the words' own line box (1lh), as circles.js measures it, so a reader's own spacing or minimum font size folds
+   three whole lines; an engine without the unit keeps the body type's line. */
 .circle-words-text > p { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .circle-words-text > [data-circle-words] {
     --circle-words-line: calc(var(--type-body) * var(--line-body));
     --circle-words-lines: 3;
+}
+@supports (height: 1lh) {
+    .circle-words-text > [data-circle-words] { --circle-words-line: 1lh; }
 }
 .circle-words-text > [data-circle-words]:not([data-unfolded]) { max-height: calc(var(--circle-words-line) * var(--circle-words-lines)); overflow: hidden; }
 .circle-words-text > [data-fold-clipped] { --scroll-fade-edge: var(--circle-words-line); }

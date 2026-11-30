@@ -402,3 +402,31 @@ def test_an_open_circles_fold_is_drawn_without_a_resize_observer_loop(spa_ui):
     assert page.is_visible(more) and page.inner_text(more) == "More"
     errors = page.evaluate("() => window.__windowErrors")
     assert not [error for error in errors if "ResizeObserver loop" in error], errors
+
+
+# One open circle's words: their box against their whole height, their own line box, the fold mark and whether More shows.
+_LINES = """(id) => { const words = document.querySelector(`.circle-fold[open] [data-circle-words="${id}"]`);
+    const more = words.parentElement.querySelector('[data-circles-act="more"]');
+    return {height: words.clientHeight, whole: words.scrollHeight, line: parseFloat(getComputedStyle(words).lineHeight),
+            clipped: words.hasAttribute('data-fold-clipped'), more: more.getClientRects().length > 0}; }"""
+
+
+def test_a_readers_own_line_spacing_folds_three_whole_lines(spa_ui):
+    """The fold of an open circle's words (owner decision 27.11.2026, #4372 item 1: three lines, More only while they run
+    longer) is three of the words' own line boxes, as the page measures them: with a reader's own spacing (a user style
+    of 2) three lines read whole with no More and a fourth folds them with More. The review's double-spaced reader lost
+    the third line with no More to read it."""
+    lines = ["First instruction", "Second instruction", "Third instruction", "Fourth instruction"]
+    page = _open_circles(spa_ui, [{**_circle("team", "Team", "", 3), "text": "\n".join(lines[:3])},
+                                  {**_circle("home", "Home", "", 4), "text": "\n".join(lines)}], {"width": 1280, "height": 900})
+    page.add_style_tag(content=".circle-words-text > p { line-height: 2 !important; }")
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles', {detail: {circle: 'team'}}))")
+    page.wait_for_selector('.circle-fold[data-circle="team"][open] [data-circle-words="team"]', timeout=30_000)
+    page.evaluate("() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    three = page.evaluate(_LINES, "team")
+    assert three["line"] >= 27 and abs(three["height"] - 3 * three["line"]) <= 1, ("the reader's own spacing", three)
+    assert three["whole"] <= three["height"] + 1 and not three["clipped"] and not three["more"], ("three lines whole", three)
+    page.click('.circle-fold[data-circle="home"] > summary')
+    page.wait_for_selector('.circle-fold[data-circle="home"][open] [data-circle-words="home"][data-fold-clipped]', timeout=10_000)
+    four = page.evaluate(_LINES, "home")
+    assert abs(four["height"] - 3 * four["line"]) <= 1 and four["whole"] > four["height"] + 1 and four["more"], ("a fourth folds", four)
