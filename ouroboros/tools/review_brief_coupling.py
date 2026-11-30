@@ -207,18 +207,20 @@ def _history_reader(repo_dir: pathlib.Path, brief: BriefInputs) -> Any:
         ref = source.get("ref") if isinstance(source.get("ref"), dict) else {}
         key = str(ref.get("sha256") or "")
         if key not in held:
+            stored: Dict[str, Any] = {}
             try:
                 raw = read_source(brief.drive_root, str(source.get("task_id") or brief.task_id), source)
                 name = pathlib.PurePosixPath(str(ref.get("path") or "")).name
                 stored = _store_review_source(repo_dir, brief, raw, name.rsplit("-", 1)[0] or "review-letter")
-            except (OSError, ValueError, TypeError, KeyError) as exc:
+                if stored.get("session_relative_path"):  # this reader holds the project copy until its wave releases it
+                    holders = repo_dir / (stored["session_relative_path"] + ".holders")
+                    holders.mkdir(parents=True, exist_ok=True)
+                    (holders / reader.token).touch()
+            except (OSError, ValueError, TypeError, KeyError) as exc:  # one letter unreadable, never the wave (O1)
+                release_history_views(history_views(repo_dir, [stored], reader.token))  # a copy without its mark goes
                 stored = {"error": type(exc).__name__}
             if not stored.get("path"):
                 return _HISTORY_WORDS["not_readable"]
-            if stored.get("session_relative_path"):  # this reader holds the project copy until its wave releases it
-                holders = repo_dir / (stored["session_relative_path"] + ".holders")
-                holders.mkdir(parents=True, exist_ok=True)
-                (holders / reader.token).touch()
             reader.stored.append(stored)
             held[key] = ({"path": stored["session_relative_path"], "read_with": "your own file tools"}
                          if stored.get("session_relative_path") else stored["read"])
@@ -374,7 +376,8 @@ def _store_review_source(
     ``read_file(root="artifact_store", …)`` resolves under its data root. A
     delegated harness has no artifact store, only the project, so its brief
     additionally materializes the byte-exact copy inside the review's
-    git-ignored ``.review-drive`` view (locally excluded in an external project).
+    ``.review-drive`` view, a tree that ignores itself whatever the project's own
+    rules (its own ``.gitignore``: the copies and their holder marks included).
     A store the host cannot write is not a
     refusal: the caller keeps the inline diff or the unavailable-preimage
     diagnostic, with the reason stated in either case.
@@ -395,28 +398,18 @@ def _store_review_source(
     source: Dict[str, Any] = {**ref, "data_root": root}
     if brief.delegated:
         from ouroboros.review_evidence import materialize_commit_review_session_view
+        from ouroboros.utils import write_bytes_atomic
 
+        try:  # nothing of ours can enter a contributor's index, whatever the project ignores (Astra RA6D D5)
+            if not (ignore := repo_dir / ".review-drive" / ".gitignore").is_file():
+                write_bytes_atomic(ignore, b"# Ouroboros review copies: disposable, never part of the project\n*\n")
+        except OSError as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
         view = materialize_commit_review_session_view(
             {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir)
-        if view.get("session_source_status") != "ready" and (repo_dir / ".git").exists():
-            # External projects need not carry Ouroboros's .gitignore. Keep the
-            # generated input out of their candidate without editing tracked files.
-            from ouroboros.utils import run_cmd
-
-            try:
-                exclude = repo_dir / run_cmd(["git", "rev-parse", "--git-path", "info/exclude"], cwd=repo_dir).strip()
-                exclude.parent.mkdir(parents=True, exist_ok=True)
-                with exclude.open("a", encoding="utf-8") as stream:
-                    stream.write("\n/.review-drive/\n")
-                view = materialize_commit_review_session_view(
-                    {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir)
-            except (OSError, RuntimeError) as exc:
-                return {"error": f"{type(exc).__name__}: {exc}"}
         if view.get("session_source_status") != "ready" and not (repo_dir / ".git").exists():
             # Project-scoped review also supports ordinary non-Git workspaces;
             # no Git ignore check is meaningful there.
-            from ouroboros.utils import write_bytes_atomic
-
             relative = pathlib.Path(".review-drive") / task_id / (ref["sha256"] + ".txt")
             try:
                 write_bytes_atomic(repo_dir / relative, raw)
@@ -681,6 +674,20 @@ def build_retrieving_brief(
     repo_dir: pathlib.Path, brief: BriefInputs,
 ) -> Tuple[str, Dict[str, Any]]:
     """The two-part brief for ONE retrieving seat, plus the manifest of what it
+    delivered (``_retrieving_brief``). A brief that fails to build lets go of the
+    history copies its reader took: no manifest names them (Astra RA6D D10)."""
+    reader = _history_reader(pathlib.Path(repo_dir), brief)
+    try:
+        return _retrieving_brief(pathlib.Path(repo_dir), brief, reader)
+    except BaseException:
+        release_history_views(history_views(pathlib.Path(repo_dir), reader.stored, reader.token))
+        raise
+
+
+def _retrieving_brief(
+    repo_dir: pathlib.Path, brief: BriefInputs, reader: Any,
+) -> Tuple[str, Dict[str, Any]]:
+    """The two-part brief for ONE retrieving seat, plus the manifest of what it
     delivered.
 
     Same role, checklist, output contract, calibration and intent context for
@@ -716,7 +723,6 @@ def build_retrieving_brief(
     rebuttal_section = build_rebuttal_section(intent.review_rebuttal)
     from ouroboros.review_history_brief import history_choice, shortened
 
-    reader = _history_reader(repo_dir, brief)
     choice = history_choice(intent.review_history, drive_root=brief.drive_root,
                             repo_root=brief.history_root or repo_dir, task_id=brief.task_id, reader=reader)
     history_section = choice["whole"]  # every round whole unless this seat cannot hold them (A2_REWORK 12)
