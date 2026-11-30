@@ -5,9 +5,14 @@ Envelope types are owned by ``claudexor_contracts.py`` and re-exported from
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
+import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable
 
 from ouroboros.claudexor_observations import passive_read_error as _read_error
@@ -27,6 +32,20 @@ ACCOUNT_MODEL_UNSUPPORTED = "account_model_unsupported"
 # server.log (INFO) does not keep.
 _SAMPLE_SEC = 60.0
 _last_sample: tuple[float, str] | None = None
+_PASSIVE_LOCK = threading.Lock()
+_PASSIVE_IN_FLIGHT: dict[tuple[str, str | None, str, int], Future] = {}
+
+
+def _account_revision() -> int:
+    # A worker reader (inspect_subagent) never loads the Starlette accounts module; in the server,
+    # claudexor_accounts is loaded before any account write can move _ACCOUNTS_REVISION from 0.
+    accounts = sys.modules.get("ouroboros.gateway.claudexor_accounts")
+    return accounts.account_read_revision() if accounts is not None else 0
+
+
+def _fence_accounts(payload: dict[str, Any], revision: int) -> dict[str, Any]:
+    accounts = sys.modules.get("ouroboros.gateway.claudexor_accounts")
+    return accounts.coherent_accounts(payload, revision) if accounts is not None else payload
 
 
 def _elapsed_ms(start: float) -> int:
@@ -89,14 +108,10 @@ def _quota_read(gateway: Any, *, model: str | None = None, request_kind: str = "
     return read_quota(gateway, model=model, request_kind=request_kind)
 
 
-def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> dict[str, Any]:
-    """Owned-only authenticated GETs; no handshake, diagnosis, refresh or wake.
-
-    The existing transport still sends the protocol-major header and enforces
-    loopback discovery. This projection does not negotiate execution features
-    or claim engine/runtime health. Only its two required reads share a barrier.
-    """
-    from ouroboros.claudexor_daemon import owned_config_dir
+def _read_quota_payload(
+    *, home: Path, model: str | None = None, request_kind: str = "text",
+) -> dict[str, Any]:
+    """Execute one uncached passive two-facet read against ``home`` and log once."""
     from ouroboros.gateways.claudexor import ClaudexorGateway, discover_daemon_at
 
     global _last_sample
@@ -113,7 +128,7 @@ def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> d
     }
     discovery_start = time.monotonic()
     try:
-        gateway = ClaudexorGateway(discover_daemon_at(owned_config_dir()))
+        gateway = ClaudexorGateway(discover_daemon_at(home))
     except Exception as exc:
         payload["read_errors"]["discovery"] = _read_error(exc)
     else:
@@ -152,3 +167,80 @@ def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> d
             "claudexor_passive_quota_read reads=%s read_errors=%s timings_ms=%s",
             payload["reads"], payload["read_errors"], payload["timings_ms"])
     return payload
+
+
+def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> dict[str, Any]:
+    """Owned-only authenticated GETs; no handshake, diagnosis, refresh or wake.
+
+    Concurrent callers in this process for the same ``(owned_config_dir, model,
+    request_kind, account_read_revision)`` join one in-flight two-facet read,
+    receive independent deep copies fenced against concurrent account writes,
+    and never cache a completed answer.
+    """
+    from ouroboros.claudexor_daemon import owned_config_dir
+
+    home = Path(owned_config_dir())
+    revision = _account_revision()
+    key = (str(home), model, request_kind, revision)
+    with _PASSIVE_LOCK:
+        current = _PASSIVE_IN_FLIGHT.get(key)
+        if current is not None and not current.done():
+            shared, owner = current, False
+        else:
+            shared = Future()
+            shared.set_running_or_notify_cancel()
+            _PASSIVE_IN_FLIGHT[key] = shared
+            owner = True
+    if owner:
+        try:
+            result = _read_quota_payload(home=home, model=model, request_kind=request_kind)
+        except BaseException as exc:
+            with _PASSIVE_LOCK:
+                if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                    del _PASSIVE_IN_FLIGHT[key]
+            shared.set_exception(exc)
+        else:
+            with _PASSIVE_LOCK:
+                if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                    del _PASSIVE_IN_FLIGHT[key]
+            shared.set_result(result)
+        finally:
+            with _PASSIVE_LOCK:
+                if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                    del _PASSIVE_IN_FLIGHT[key]
+    return _fence_accounts(copy.deepcopy(shared.result()), revision)
+
+
+_DEFAULT_QUOTA_PAYLOAD = _quota_payload
+
+
+def _in_flight_future(
+    revision: int, *, model: str | None = None, request_kind: str = "text",
+) -> Future | None:
+    if _quota_payload is not _DEFAULT_QUOTA_PAYLOAD:
+        return None
+    from ouroboros.claudexor_daemon import owned_config_dir
+
+    key = (str(Path(owned_config_dir())), model, request_kind, revision)
+    with _PASSIVE_LOCK:
+        current = _PASSIVE_IN_FLIGHT.get(key)
+        return current if current is not None and not current.done() else None
+
+
+async def await_quota_payload(
+    *,
+    revision: int | None = None,
+    model: str | None = None,
+    request_kind: str = "text",
+    to_thread: Callable[..., Any] = asyncio.to_thread,
+) -> dict[str, Any]:
+    """Join an already-running passive read on the loop, or run the leader on a thread."""
+    rev = _account_revision() if revision is None else revision
+    shared = _in_flight_future(rev, model=model, request_kind=request_kind)
+    if shared is not None:
+        inner = asyncio.wrap_future(shared)
+        inner.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        return _fence_accounts(copy.deepcopy(await asyncio.shield(inner)), rev)
+    if model is None and request_kind == "text":
+        return await to_thread(_quota_payload)
+    return await to_thread(lambda: _quota_payload(model=model, request_kind=request_kind))

@@ -46,12 +46,14 @@ def child(tid, parent="owner", depth=1):
     return task(tid, delegation_role="subagent", root_task_id="owner", parent_task_id=parent, depth=depth)
 
 
-def machine(monkeypatch, available_gib, *, total_gib=10, pressure=False, calls=None, vm=None):
+def machine(monkeypatch, available_gib, *, total_gib=10, pressure=False, calls=None, vm=None, admission_gib=None):
     """The host reading: ``total_gib`` with ``available_gib`` reclaimable; a reserve of 10% (1 GiB of 10)."""
     def physical_memory():
         if calls is not None:
             calls.append((queue._queue_lock._is_owned(), lifecycle._WORKER_LIFECYCLE_LOCK._is_owned()))
-        return MemorySnapshot(int(total_gib * GIB), int(available_gib * GIB), pressure, vm)
+        return MemorySnapshot(
+            int(total_gib * GIB), int(available_gib * GIB), pressure, vm,
+            None if admission_gib is None else int(admission_gib * GIB))
 
     monkeypatch.setattr(pool_admission, "physical_memory", physical_memory)
 
@@ -535,35 +537,67 @@ def test_byte_noise_keeps_the_census_and_a_changed_verdict_moves_it(assigning, m
         assert _census() != census
 
 
-def test_a_macos_measurement_rides_the_dated_facts_and_admits_exactly_what_the_same_reading_admits(
+def test_a_macos_measurement_rides_the_dated_facts_and_darwin_admission_uses_f_tight(
         assigning, monkeypatch):
-    """Issue #3397 is decided on numbers: a macOS reading's measurement-only figures (``host_memory.DarwinVM``) are
-    published with the dated facts, rated against this process's previous reading, and change nothing it decides:
-    with them or without, however alarming they read (an upper estimate under the reserve, heavy swapping, warn),
-    the same total, available and verdict admit the same starts and publish the same facts. A reading without them
-    (Linux, Windows, an unknown machine) publishes none."""
-    assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
-    ticks = iter(range(1, 100))
+    """Diagnostic VM figures (``DarwinVM.measurement``) ride ``vm_measurement`` rated against the previous reading,
+    while ``admission_available_bytes`` governs starts: the 14:05Z 128 GiB compressed snapshot admits 2 instead of 7,
+    tightened below reserve + T holds at 0 while slot 0 acts, ``floor = 1`` still admits when ``acting == 0`` unless
+    pressure is critical (0), and both ``available_bytes`` and ``admission_available_bytes`` appear in ``facts()``,
+    ``/status`` and ``engine_pool_line``."""
+    from ouroboros.engine_facts import engine_pool_line
+    from supervisor.state import status_text
 
-    def alarming():  # each reading a second after the one before, a GiB more swapped out
+    # 1. Exact 14:05Z pressured 128 GiB Mac snapshot: 30.88 GB available, 19.42 GB F_tight, T = 2.24 GB => 2 starts (not 7).
+    assigning.original.rss = {"rss_bytes": 2_238_709_185, "rss_measure": "current"}
+    monkeypatch.setattr(pool_admission, "physical_memory", lambda: MemorySnapshot(
+        137_438_953_472, 30_877_843_456, False,
+        DarwinVM(16384, {"Pages free": 42110, "Pages speculative": 0, "Pages inactive": 1842524,
+                         "File-backed pages": 1143395, "Swapouts": 100}, 2, 1.0),
+        19_423_313_920))
+    assert starts() == 2
+    facts = pool_admission.facts()
+    assert (facts["available_bytes"], facts["admission_available_bytes"], facts["starts_admitted"], facts["reason"]) == (
+        30_877_843_456, 19_423_313_920, 2, "memory_room")
+    queue.persist_queue_snapshot("darwin_1405")
+    line = engine_pool_line(assigning.root)
+    assert "available 28.8 GiB (admission 18.1 GiB) of 128.0 GiB, reserve 12.8 GiB" in line
+    owner_status = status_text(workers.WORKERS, workers.PENDING, workers.RUNNING)
+    assert "admission_available=18.1 GiB, available=28.8 GiB, reserve=12.8 GiB" in owner_status
+
+    # 2. Tighter F_tight (< reserve + T) admits 0 while acting == 1 (memory_full), floor = 1 when acting == 0, 0 on critical.
+    assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    ticks = iter(range(2, 100))
+
+    def alarming():
         tick = next(ticks)
         pages = {"Pages free": 0, "Pages speculative": 0, "Pages inactive": 9 * GIB // 16384, "File-backed pages": 0,
                  "Swapouts": tick * GIB // 16384}
         return DarwinVM(16384, pages, 2, float(tick))
 
-    for available, pressure in ((9, False), (0.5, False), (9, True), (9, None)):
-        machine(monkeypatch, available, pressure=pressure)
-        admitted, published = starts(), pool_admission.facts()
-        machine(monkeypatch, available, pressure=pressure, vm=alarming())
-        assert starts() == admitted, (available, pressure)
-        measured = pool_admission.facts()
-        figures = measured.pop("vm_measurement")
-        assert figures["file_bounded_upper_bytes"] == 0 < measured["reserve_bytes"]
-        assert {**measured, "read_at": None} == {**published, "read_at": None}, (available, pressure)
+    machine(monkeypatch, 9, pressure=False, vm=alarming(), admission_gib=1.5)  # < 1 GiB reserve + 1 GiB T
+    assert starts() == 0
+    measured = pool_admission.facts()
+    figures = measured.pop("vm_measurement")
+    assert (measured["available_bytes"], measured["admission_available_bytes"], measured["reason"]) == (
+        9 * GIB, int(1.5 * GIB), "memory_full")
+    machine(monkeypatch, 9, pressure=False, vm=alarming(), admission_gib=1.5)
+    starts()
+    figures = pool_admission.facts()["vm_measurement"]
     assert (figures["rate_interval_sec"], figures["rates_bytes_per_sec"]["swapouts"]) == (1.0, GIB), "since the last"
+
+    # Floor = 1 when acting == 0 and booting == 0 under non-critical warn; critical holds at 0.
+    workers.RUNNING.clear()
+    assigning.original.busy_task_id = None
+    assigning.original.ready_identity = None
+    assert starts() == 1
+    machine(monkeypatch, 9, pressure=True, vm=alarming(), admission_gib=1.5)
+    assert starts() == 0 and pool_admission.facts()["reason"] == "memory_pressure_critical"
+
+    # Non-Darwin reading carries no vm_measurement and admission_available_bytes == available_bytes.
     machine(monkeypatch, 9)
     starts()
-    assert "vm_measurement" not in pool_admission.facts()
+    plain = pool_admission.facts()
+    assert "vm_measurement" not in plain and plain["admission_available_bytes"] == plain["available_bytes"] == 9 * GIB
 
 
 def test_the_published_facts_reach_the_mind_dated_and_the_worker_never_reads_the_machine(assigning, monkeypatch,

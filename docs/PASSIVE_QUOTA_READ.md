@@ -4,15 +4,18 @@
 `api_claudexor_status` calls the full Accounts builder. It takes precedence over
 `include=models`; other status selectors keep their existing behavior.
 
-`gateway/claudexor_passive.py` discovers the owned loopback descriptor and issues
-exactly two concurrent reads, with bearer/protocol headers kept server-side:
+`gateway/claudexor_passive.py` coalesces concurrent same-process callers per
+`(owned_config_dir, model, request_kind, account_read_revision)` onto one
+in-flight `Future` (shielded on the HTTP loop, never cached past completion,
+independent copy per caller), discovers that home's loopback descriptor and
+issues two concurrent reads with bearer/protocol headers kept server-side:
 
 - `GET /v2/credential-profiles` for the account roster.
 - `GET /v2/quota?view=resources_freshness&requestKind=text` for one quota/resource
   envelope with per-constraint freshness and an explicit availability scope.
 
 No handshake, catalog, doctor, status builder, provider refresh, runtime
-preparation, daemon startup, settings write or account mutation is requested.
+preparation, daemon startup, settings write or account mutation runs here.
 `claudexor_observations.read_quota` also serves full Accounts, delegated route
 health and the primary-route observation: the readers share engine facts, not
 separate resource/quota interpretations.
@@ -201,11 +204,9 @@ keeps the aggregate unknown unless a live dated block remains. A newer `observed
 alone is not a changed fact; ageing into unknown is. Nothing refreshes, starts,
 selects or generates; `tests/test_primary_quota_observation.py` drives the loop.
 
-For an unchanged primary binding, checks are at least 120 s apart. A changed
-fact re-emits the whole set into context, including unchanged rows. The
-recorded 43-row sample was about 9.4 kB per emission. The interval bounds
-cadence, not cumulative context cost. Actual emission frequency is unknown;
-token price was not measured.
+Unchanged primary bindings check at least 120 s apart; a changed fact re-emits
+the whole set (~9.4 kB for a 43-row sample). The interval bounds cadence, not
+cumulative context cost (emission frequency and token price unmeasured).
 
 ## Limits and checks
 
@@ -236,15 +237,14 @@ Successful transport does not refresh observations. Display each constraint's
 freshness; legacy aggregate freshness does not prove independent freshness.
 Preserve the last dated roster/value on read failure, not an invented zero.
 
-The roster producer still calls `readHarnesses` through a config-versioned cache;
-a cold/config-changed cache may run `statusAllForAccounts`. This core path removes
-unrelated diagnostics, not that engine-internal latency. The absent `daemon`
-field is not a daemon-down observation. Engines without `resources_freshness`
-(including 4.2.0) refuse it with 400, so each quota read pays one extra
-GET, older engines up to two; the negotiated view is deliberately not cached.
+The roster producer calls `readHarnesses` via a config-versioned cache (cold or
+changed caches may run `statusAllForAccounts`); passive reads skip unrelated
+diagnostics, not that internal latency. Absent `daemon` is not daemon-down.
+Engines without `resources_freshness` (including 4.2.0) answer 400, costing one
+extra GET (older engines up to two); negotiated views are never cached.
 
-`test_claudexor_quota_passive.py` drives the real handler and synthetic gateway,
-including exact selectors, no lifecycle work, concurrent facets, catalog barrier,
-malformed/legacy/freshness cases, safe diagnostics and the shared roster decision.
-`test_subagent_inspection.py` covers configured snapshots, strict subjects and the public registry;
-route/review tests preserve dispatch and account-pin behavior.
+`test_claudexor_quota_passive.py` drives the handler and synthetic gateway
+(selectors, single-flight, no lifecycle work, concurrent facets, catalog barrier,
+malformed/legacy/freshness cases, safe errors and roster rules).
+`test_subagent_inspection.py` covers configured snapshots, strict subjects and
+registry wiring; route/review tests preserve dispatch and account pins.

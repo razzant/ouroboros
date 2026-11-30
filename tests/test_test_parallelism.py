@@ -42,7 +42,7 @@ def test_native_probe_failure_admits_one_worker(monkeypatch):
 def test_physical_headroom_parent_slots_and_other_runs_cap_the_same_budget(monkeypatch, requested, inherited,
                                                                            host, expected):
     peak = config.TEST_WORKER_PEAK_RSS_BYTES
-    # macOS's measurement-only figures change no budget, however alarming (issue #3397: an upper estimate of 0, warn).
+    # Diagnostic DarwinVM fields alone do not alter admission unless admission_available_bytes bounds the snapshot.
     alarming = host_memory.DarwinVM(16384, dict.fromkeys(("Pages free", "Pages speculative", "Pages inactive",
                                                           "File-backed pages"), 0), 2, 0.0)
 
@@ -56,6 +56,26 @@ def test_physical_headroom_parent_slots_and_other_runs_cap_the_same_budget(monke
         monkeypatch.setattr(budget, "physical_memory", lambda vm=vm: host_memory.MemorySnapshot(
             10 * peak, 4 * peak, False, vm))
         assert budget.admission(requested, env=env) == budget.Admission(expected, host or budget.HostRuns()), vm
+
+
+def test_top_level_test_admission_uses_admission_room_bytes_with_floor_one_and_spares_nested_budget(monkeypatch):
+    """macOS F_tight bounds capacity via admission_room_bytes with floor 1, while nested OURO_TEST_WORKER_BUDGET
+    still skips the host ledger/census and critical-pressure hold."""
+    peak = config.TEST_WORKER_PEAK_RSS_BYTES
+    monkeypatch.setattr(budget, "other_runs", lambda: budget.HostRuns(slots=3, leases=((100, "run_tests.py peer"),)))
+    # 10*peak total => 1*peak reserve. 8*peak available_bytes, 5*peak admission_available_bytes => capacity 4.
+    # Top-level subtracts the peer's 3 slots (4 - 3 = 1); nested OURO_TEST_WORKER_BUDGET=3 skips the ledger and keeps 3.
+    monkeypatch.setattr(budget, "physical_memory", lambda: host_memory.MemorySnapshot(
+        10 * peak, 8 * peak, True, None, 5 * peak))
+    top = budget.admission(16, env={})
+    assert (top.workers, top.host.held, bool(top.critical_at)) == (1, 3, True)
+    monkeypatch.setattr(budget, "other_runs", lambda: pytest.fail("nested child must not read ledger or census"))
+    assert budget.admission(16, env={budget.NESTED_WORKERS_ENV: "3"}) == budget.Admission(3, budget.HostRuns())
+    # Tightened below reserve => capacity floors at 1 (never 0).
+    monkeypatch.setattr(budget, "other_runs", lambda: budget.HostRuns())
+    monkeypatch.setattr(budget, "physical_memory", lambda: host_memory.MemorySnapshot(
+        10 * peak, 8 * peak, False, None, peak // 2))
+    assert budget.admission(16, env={}) == budget.Admission(1, budget.HostRuns())
 
 
 def _lock_is_free(ledger: Path) -> bool:

@@ -61,6 +61,7 @@ def passive_engine(monkeypatch, tmp_path):
     monkeypatch.setattr(claudexor_accounts, "_STATUS_IN_FLIGHT", {})
     monkeypatch.setattr(claudexor_accounts, "_FACET_MEMORY", {})
     monkeypatch.setattr(claudexor_accounts, "_ACCOUNTS_REVISION", 0)
+    monkeypatch.setattr(claudexor_passive, "_PASSIVE_IN_FLIGHT", {})
     monkeypatch.setattr(claudexor_passive, "_last_sample", None, raising=False)
     monkeypatch.setattr(owned, "owned_config_dir", lambda: config_dir)
     calls = []
@@ -785,3 +786,177 @@ def test_a_confirmed_settings_change_marks_the_subscription_census_and_a_refused
     assert claudexor_accounts.account_read_revision() == 1
     assert census.read_file()["pending"] is True and census.request_mtime() is not None
     assert census.refresh() == "none"  # the duty's read lands: no enabled subscription account now
+
+
+def test_concurrent_passive_callers_join_one_read_pair_without_cross_contaminating_selectors_or_caching(
+    passive_engine, caplog,
+):
+    """Concurrent same-key _quota_payload callers share 1 engine GET pair and 1 log sample, get independent deep
+    copies, keep distinct (model, request_kind) selectors separate, and issue a fresh read once completed."""
+    engine = passive_engine
+    engine.provision()
+    named = deepcopy(_NAMED)
+    engine.state["responses"]["/v2/credential-profiles"] = {
+        "profiles": [named], "harnessAccounts": [], "accountPools": [_POOL],
+    }
+    engine.state["responses"]["/v2/quota"] = deepcopy(ENGINE_FRESHNESS_QUOTA)
+    quota_entered, release_default = Event(), Event()
+
+    def hold_default_quota(request):
+        if dict(request.url.params) == QUOTA_VIEW:
+            quota_entered.set()
+            assert release_default.wait(10)
+
+    engine.state["hooks"]["/v2/quota"] = hold_default_quota
+    caplog.set_level(logging.DEBUG, logger="ouroboros.gateway.claudexor_passive")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        leader = pool.submit(claudexor_passive._quota_payload)
+        assert quota_entered.wait(5)
+        for _ in range(200):
+            if len(claudexor_passive._PASSIVE_IN_FLIGHT) == 1:
+                break
+            Event().wait(0.005)
+        assert len(claudexor_passive._PASSIVE_IN_FLIGHT) == 1
+        joiners = [pool.submit(claudexor_passive._quota_payload) for _ in range(3)]
+        # Distinct (model, request_kind) selectors run independently without joining the blocked default read.
+        scoped_text = pool.submit(claudexor_passive._quota_payload, model="auto", request_kind="text")
+        scoped_image = pool.submit(claudexor_passive._quota_payload, model="auto", request_kind="image")
+        assert scoped_text.result(5)["reads"]["quota"] == "ok"
+        assert scoped_image.result(5)["reads"]["quota"] == "ok"
+        release_default.set()
+        shared_answers = [leader.result(5), *(future.result(5) for future in joiners)]
+
+    assert claudexor_passive._PASSIVE_IN_FLIGHT == {}
+    quota_calls = [params for _, path, params in engine.calls if path == "/v2/quota"]
+    roster_calls = [path for _, path, _ in engine.calls if path == "/v2/credential-profiles"]
+    assert quota_calls.count(QUOTA_VIEW) == 1, "4 concurrent default callers issued exactly 1 default quota GET"
+    assert quota_calls.count({"view": "resources_freshness", "model": "auto", "requestKind": "text"}) == 1
+    assert quota_calls.count({"view": "resources_freshness", "model": "auto", "requestKind": "image"}) == 1
+    assert len(roster_calls) == 3, "1 roster read per distinct selector key"
+    records = [r for r in caplog.records if r.name == "ouroboros.gateway.claudexor_passive"]
+    assert len(records) == 3, "1 log record per physical passive read"
+
+    # Independent deep copies: mutating one caller's returned dict leaves siblings untouched.
+    shared_answers[0]["profiles"]["profiles"].clear()
+    shared_answers[0]["quota"][0]["constraints"].clear()
+    assert len(shared_answers[1]["profiles"]["profiles"]) == 1
+    assert len(shared_answers[1]["quota"][0]["constraints"]) == 2
+
+    # No TTL cache: a subsequent call after completion executes a fresh engine read pair.
+    engine.state["hooks"].pop("/v2/quota", None)
+    engine.state["responses"]["/v2/credential-profiles"] = EMPTY_ROSTER
+    after = claudexor_passive._quota_payload()
+    assert after["profiles"] == EMPTY_ROSTER
+    assert [params for _, path, params in engine.calls if path == "/v2/quota"].count(QUOTA_VIEW) == 2
+
+
+def test_mid_flight_account_change_fences_every_joined_passive_caller_and_error_propagates_cleanly(
+    passive_engine, monkeypatch,
+):
+    """If _account_changed fires while a shared passive read is in flight, every pre-write caller gets
+    reads.accounts='not_read', profiles={}, unified_accounts=False, and 'accounts' stripped from read_errors
+    while keeping quota intact; a post-write caller starts a fresh revision key; and unexpected errors propagate."""
+    from ouroboros.gateway import claudexor_accounts
+
+    engine = passive_engine
+    engine.provision()
+    engine.state["errors"]["/v2/credential-profiles"] = (503, {"code": "daemon_recovery_only", "message": "busy"})
+    engine.state["responses"]["/v2/quota"] = deepcopy(ENGINE_FRESHNESS_QUOTA)
+    quota_entered, release = Event(), Event()
+
+    def hold_quota(_request):
+        if not release.is_set():
+            quota_entered.set()
+            assert release.wait(10)
+
+    engine.state["hooks"]["/v2/quota"] = hold_quota
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first = pool.submit(claudexor_passive._quota_payload)
+        assert quota_entered.wait(5)
+        second = pool.submit(claudexor_passive._quota_payload)
+        claudexor_accounts._account_changed("claude", "work-research", False, home=str(engine.config_dir))
+        engine.state["errors"].pop("/v2/credential-profiles", None)
+        engine.state["responses"]["/v2/credential-profiles"] = {
+            "profiles": [{**_NAMED, "profile": {**_NAMED["profile"], "enabled": False}}],
+            "harnessAccounts": [], "accountPools": [],
+        }
+        release.set()
+        post_write = pool.submit(claudexor_passive._quota_payload)
+        fenced_a, fenced_b, fresh = first.result(5), second.result(5), post_write.result(5)
+
+    for fenced in (fenced_a, fenced_b):
+        assert fenced["reads"] == {"catalog": "not_read", "accounts": "not_read", "quota": "ok"}
+        assert fenced["profiles"] == {} and fenced["unified_accounts"] is False
+        assert "accounts" not in fenced["read_errors"]
+        assert fenced["quota"] == ENGINE_FRESHNESS_QUOTA["snapshots"]
+    assert fresh["reads"] == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
+    assert fresh["profiles"]["profiles"][0]["profile"]["enabled"] is False
+    assert claudexor_passive._PASSIVE_IN_FLIGHT == {}
+
+    # Unexpected exception in _read_quota_payload propagates to leader and joiners and cleans up _PASSIVE_IN_FLIGHT.
+    boom_entered, boom_release = Event(), Event()
+
+    def boom(**_kwargs):
+        boom_entered.set()
+        assert boom_release.wait(10)
+        raise RuntimeError("injected passive failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claudexor_passive, "_read_quota_payload", boom)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(claudexor_passive._quota_payload)
+            assert boom_entered.wait(5)
+            f2 = pool.submit(claudexor_passive._quota_payload)
+            boom_release.set()
+            with pytest.raises(RuntimeError, match="injected passive failure"):
+                f1.result(5)
+            with pytest.raises(RuntimeError, match="injected passive failure"):
+                f2.result(5)
+        assert claudexor_passive._PASSIVE_IN_FLIGHT == {}
+    assert claudexor_passive._quota_payload()["reads"]["quota"] == "ok"
+
+
+def test_cancelling_an_async_http_waiter_never_cancels_the_shared_passive_read(passive_engine):
+    """An HTTP ?view=quota follower joining an in-flight Future via asyncio.shield cannot cancel the shared read."""
+    import asyncio
+    from starlette.requests import Request
+
+    engine = passive_engine
+    engine.provision()
+    engine.state["responses"]["/v2/quota"] = deepcopy(ENGINE_FRESHNESS_QUOTA)
+    quota_entered, release = Event(), Event()
+
+    def hold_quota(_request):
+        quota_entered.set()
+        assert release.wait(10)
+
+    engine.state["hooks"]["/v2/quota"] = hold_quota
+
+    async def scenario():
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        def req():
+            return Request({"type": "http", "method": "GET", "path": "/api/claudexor/status",
+                            "query_string": b"view=quota", "headers": []}, receive)
+
+        leader_task = asyncio.create_task(api_claudexor_status(req()))
+        await asyncio.to_thread(lambda: assert_wait(quota_entered))
+        cancelled_follower = asyncio.create_task(api_claudexor_status(req()))
+        surviving_follower = asyncio.create_task(api_claudexor_status(req()))
+        await asyncio.sleep(0.02)
+        cancelled_follower.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_follower
+        release.set()
+        r1, r2 = await asyncio.gather(leader_task, surviving_follower)
+        return json.loads(r1.body), json.loads(r2.body)
+
+    def assert_wait(ev):
+        assert ev.wait(5)
+
+    b1, b2 = asyncio.run(scenario())
+    assert b1["reads"]["quota"] == "ok" and b2["reads"]["quota"] == "ok"
+    assert b1["quota"] == ENGINE_FRESHNESS_QUOTA["snapshots"] == b2["quota"]
+    assert [path for _, path, _ in engine.calls if path == "/v2/quota"] == ["/v2/quota"]

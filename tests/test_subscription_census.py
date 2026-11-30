@@ -820,3 +820,44 @@ def test_an_unreadable_or_foreign_file_reads_as_no_census(engine):
         assert census._file_state()[0] == "unreadable" and census.read_file() is None
     engine["path"].unlink()
     assert census._file_state() == ("absent", None)
+
+
+def test_real_single_flight_passive_read_crossed_by_account_change_returns_roster_changed_without_failure_streak(
+    monkeypatch, tmp_path,
+):
+    """End-to-end with unpatched claudexor_passive._quota_payload: concurrent census.refresh() and a passive caller
+    share 1 _read_quota_payload call, and a mid-flight _account_changed returns 'roster_changed' with failing_since=None."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from ouroboros import config
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(census, "_PASS", _fresh_pass())
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "owned_config_dir", lambda: tmp_path / "cx")
+    monkeypatch.setattr(claudexor_accounts, "_ACCOUNTS_REVISION", 0)
+    monkeypatch.setattr(claudexor_accounts, "_FACET_MEMORY", {})
+    monkeypatch.setattr(claudexor_passive, "_PASSIVE_IN_FLIGHT", {})
+    entered, release, calls = Event(), Event(), []
+
+    def physical_read(*, home, model=None, request_kind="text"):
+        calls.append((str(home), model, request_kind))
+        if not release.is_set():
+            entered.set()
+            assert release.wait(10)
+        return _live_payload()
+
+    monkeypatch.setattr(claudexor_passive, "_read_quota_payload", physical_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        census_future = pool.submit(census.refresh)
+        assert entered.wait(5)
+        sibling_future = pool.submit(claudexor_passive._quota_payload)
+        claudexor_accounts._account_changed("claude", "claude-room", False, home=str(tmp_path / "cx"))
+        release.set()
+        outcome = census_future.result(5)
+        sibling = sibling_future.result(5)
+
+    assert len(calls) == 1, "census and sibling passive caller shared 1 physical read"
+    assert outcome == "roster_changed" and census._PASS["failing_since"] is None
+    assert sibling["reads"] == {"catalog": "not_read", "accounts": "not_read", "quota": "ok"}
+    assert census.refresh() == "written" and len(calls) == 2
