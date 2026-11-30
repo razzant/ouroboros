@@ -14,6 +14,7 @@ import logging
 import contextlib
 import copy
 from datetime import datetime, timezone
+import json
 import math
 import pathlib
 import queue
@@ -1158,8 +1159,9 @@ def _failed_capture_is_comparable(capture: Any) -> bool:
     )
 
 
-def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) -> Callable[[Any], bool]:
+def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, reply_bound: bool = True) -> Callable[[Any], bool]:
     """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
+    ``reply_bound``: its reply under the failed allowance, except a start whose work went to its exact source.
 
     Size recovery also binds the round. Output recovery may carry its exact
     comparison with an unsent prepared view in the saved task across rounds.
@@ -1174,7 +1176,7 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) ->
             request.candidate_measurement_kind == "canonical_json_v1"
             and request.provider == failed.provider
             and request.model == failed.model
-            and request.max_completion_tokens <= failed.max_completion_tokens  # the retry's ceiling is the failed allowance
+            and (not reply_bound or request.max_completion_tokens <= failed.max_completion_tokens)  # the failed allowance
             and (not same_round or None not in (request.physical_context, failed.physical_context)
                  and request.physical_context.round_id == failed.physical_context.round_id)
             and request.candidate_raw_sha256 != failed.candidate_raw_sha256
@@ -1200,7 +1202,7 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     """Deliver a wake's observation by its exact source when the whole one cannot fit.
 
     Re-decided at every round boundary until a response has consumed the wake
-    input, on that round's actual request: tool-inclusive measurement (the tools
+    input (``_input_consumed``), on that round's actual request: tool-inclusive measurement (the tools
     and route of THIS call, so a grown tool set or a switched route is measured
     again), the answer reserve and one clock line against a KNOWN capacity.
     Unknown capacity sends the whole input, as any call does; a real provider
@@ -1216,9 +1218,8 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     if not isinstance(wake, dict) or not wake.get("projection_text"):
         return False
     index = next((i for i, message in enumerate(ctx.messages) if message.get("role") == "user"), None)
-    if index is None or any(isinstance(message, dict) and message.get("role") == "assistant"
-                            for message in ctx.messages[index + 1:]):
-        return False  # a response already followed the wake input: consumed history, never rewritten
+    if index is None or _input_consumed(ctx, index):
+        return False  # consumed history, never rewritten
     from ouroboros.context_input_selection import wake_deliveries, wake_input_checkpoint, whole_wake_input
     if not hasattr(tool_ctx, "_wake_input_full_message"):  # a projected start's whole input is its plan's
         tool_ctx._wake_input_full_message = whole_wake_input(ctx.messages[index], ctx.context_fit_plan, wake)
@@ -1263,22 +1264,43 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     return True
 
 
+def _input_consumed(ctx: _RoundModelCallContext, index: int) -> bool:
+    """A response consumed the first user input (``index``): a reply read it (``transcript_prefix.note_prefix_answer``,
+    an empty or output-limited one included), the work came back cold, or an assistant row follows it beyond the
+    start's own rows (``core.supplementary_messages_json``: a review history's applied capsules, never a reply)."""
+    from ouroboros.loop_round_limits import COLD_RETURN_ATTR
+    from ouroboros.transcript_prefix import _answer
+
+    core = getattr(getattr(ctx, "context_fit_plan", None), "core", None)
+    own = sum(row.get("role") == "assistant" for row in json.loads(getattr(core, "supplementary_messages_json", "[]")))
+    replies = sum(isinstance(row, dict) and row.get("role") == "assistant" for row in ctx.messages[index + 1:])
+    return bool(_answer(getattr(ctx, "accumulated_usage", None))[0] or getattr(ctx.tools._ctx, COLD_RETURN_ATTR, False)
+                or replies > own)
+
+
 def _project_start_input(ctx: _RoundModelCallContext) -> bool:
     """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
-    beside the minimum view its start's local exact count admitted without the round's own lines
-    (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's source, then the passes."""
+    beside the minimum view its start's local exact count admitted without the round's own lines, with the view the
+    start walks for that pointer (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's
+    source, then the passes, its reply following that view (``_recover_context_overflow``)."""
     index = next((i for i, message in enumerate(ctx.messages) if message.get("role") == "user"), None)
-    if index is None or any(isinstance(message, dict) and message.get("role") == "assistant"
-                            for message in ctx.messages[index + 1:]):
-        return False  # a response already followed the input: consumed history, never rewritten
+    if index is None or _input_consumed(ctx, index):
+        return False  # consumed history, never rewritten
     from ouroboros.context_input_selection import exact_input_delivery
     root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
-    content = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
-                                   ctx.active_context_mode, ctx.messages[index])
-    if content is None:
+    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
+                                     ctx.active_context_mode, ctx.messages[index])
+    if delivered is None:
         return False
+    content, plan = delivered
     ctx.messages[index] = {"role": "user", "content": content}
-    invalidate_task_cache_splits(ctx.task_id)
+    if plan is not ctx.context_fit_plan:  # the view the start walks for the pointer: its system rows and room data
+        ctx.messages[:] = plan.reproject_transcript(ctx.messages, ctx.active_context_mode)
+        ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
+        _adopt_view_facts(ctx.tools._ctx, plan, ctx.active_context_mode)
+        rewrite_view(ctx.tools._ctx, ctx.task_id, "input_pointer")  # its cached splits go with the old view
+    else:
+        invalidate_task_cache_splits(ctx.task_id)
     _loop().seal_task_transcript(ctx.messages)
     ctx.tools._ctx.messages = ctx.messages
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
@@ -1470,11 +1492,12 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         density, ctx.refused_density = ctx.refused_density, None  # the retry is measured and sent ordinarily
         if (fit := _loop()._measure_round_main_fit(ctx, automatic_pass_used=True)) is None:
             return None, cost, ctx.active_context_mode
+        moved = steps == (INPUT_POINTER_STEP,)  # the work went to its source: the reply follows the view it left
         try:
             retry_msg, retry_cost = _loop()._dispatch_round_model(
                 ctx, fit, attempt_cap=1,
-                candidate_predicate=_strict_context_shrink_predicate(failed_capture),
-                max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS),
+                candidate_predicate=_strict_context_shrink_predicate(failed_capture, reply_bound=not moved),
+                max_tokens=None if moved else min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS),
             )
         except PhysicalAttemptPreconditionFailed:  # the changed, unsent view is not the refused request
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))

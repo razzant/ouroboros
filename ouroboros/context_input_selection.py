@@ -442,18 +442,59 @@ EXACT_VIEW_KEY = "exact_view_tokens"
 
 
 def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any]) -> Any:
-    """Owner-Nano's exact input pointer as the first user content (``loop_model_call._project_start_input``) for a
-    send its size refused, while ``message`` still carries the plan's whole input beside the minimum view a local
-    exact count admitted at the start (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines,
-    so no view of the known window holds the whole input beside them (#1527). ``None`` otherwise, or when the source
-    cannot be retained (``task_input_pointer``)."""
+    """Owner-Nano's exact input pointer for a send its size refused (``loop_model_call._project_start_input``), while
+    ``message`` still carries the plan's whole input beside the minimum view a local exact count admitted at the start
+    (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines, so no view of the known window holds
+    the whole input beside them (#1527). ``(the pointer as the first user content, the plan whose view the start walks
+    for that pointer)``: the view the start-time rescue sends (``rescued_start``), the room the work leaves going back
+    to memory (BIBLE P1: an outline only where the window needs the room); the plan as it is when even that walk is
+    refused. ``None`` otherwise, or when the source cannot be retained (``task_input_pointer``)."""
+    from dataclasses import replace
+
+    from ouroboros.context_fit import MinimumViewUnfit, _request_tokens
+    from ouroboros.section_floor import projection_fields
+
     projection = plan.projection(mode) if drive_root and hasattr(plan, "projection") else None
     facts = getattr(projection, "memory_facts", None)
     if (not isinstance(facts, dict) or not facts.get(EXACT_VIEW_KEY) or projection.user_content_json is not None
             or message.get("content") != json.loads(plan.user_content_json)):
         return None
     pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json)
-    return None if pointer is None else json.loads(pointer)
+    if pointer is None:
+        return None
+    try:
+        contents, walked = start_view(plan, pointer)
+    except MinimumViewUnfit:
+        return json.loads(pointer), plan
+    if walked != mode:
+        return json.loads(pointer), plan
+    system, facts, data = contents[walked]
+    estimated = _request_tokens(system, pointer, supplementary_messages_json=plan.core.supplementary_messages_json,
+                                room_data=data, provider=plan.provider, base_url=plan.route_base_url)
+    view = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
+                   estimated_tokens=estimated, calibrated_tokens=int(estimated * projection.calibration_ratio),
+                   user_content_json=pointer, room_data=data, **projection_fields(system, facts))
+    return json.loads(pointer), replace(plan, **{f"{mode}_projection": view})
+
+
+def start_view(plan: Any, user_content_json: str, *, core: Any = None, governance: Any = None,
+               retain: Any = None) -> Tuple[Any, str]:
+    """``user_content_json`` walked as a fresh start of this plan's one captured frame by the start's own fitter
+    (``context_fit._view_projections``): its core (``core``: another memory in it), books (``governance``: rendered
+    once for several walks), the tool schemas in the shape the start priced, window record, reply and working reserves,
+    density and owner mode. ``retain`` prices a host step's section at the address its capture would publish and writes
+    nothing (``memory_floor.counterfactual_starts``)."""
+    from ouroboros import context_fit as cf
+
+    core, record = core or plan.core, plan.window_record
+    return cf._view_projections(
+        core, governance or {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
+        preferred=plan.preferred_mode, tool_schemas=json.loads(plan.start_tool_schemas_json),
+        window_tokens=record.total_equivalent, known_window=record.usable is not None,
+        output_reserve=plan.output_reserve_tokens, window_record=record, ratio=float(plan.max_projection.calibration_ratio),
+        working_reserve_tokens=plan.working_reserve_tokens, retain=retain, provider=plan.provider,
+        nano_base=getattr(plan, "start_nano_base", None), reasoning_effort=getattr(plan, "start_reasoning_effort", ""),
+        base_url=getattr(plan, "route_base_url", ""))
 
 
 def _wake_forms(wake: Dict[str, Any]) -> List[str]:

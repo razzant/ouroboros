@@ -1446,7 +1446,7 @@ def reprojected(captured: mv.MemoryViewSnapshot, fresh: mv.MemoryViewSnapshot) -
 
 def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapshot]) -> Dict[str, Any]:
     """Each named memory fitted as a fresh start of this plan's one captured frame by the start's own fitter
-    (``context_fit._view_projections``): the same core, books, assignment, tool schemas in the shape the start priced, window
+    (``context_input_selection.start_view``): the same core, books, assignment, tool schemas in the shape the start priced, window
     record, reply and working reserves, density and owner mode; nothing else is read. A host step's section is
     priced at the address its capture would publish (``section_floor.predicted_section``) and nothing is written: no
     view receipt, calibration, checkpoint or plan. When no view holds the whole input, the start's own rescue applies
@@ -1458,6 +1458,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     owner-Nano view, whose exact count production asks first and this read never does: not "does not fit"; and every
     arm of a start a fresh chat's first-send preference shaped: its sizes are not this plan's, so no arm repeats it)."""
     from ouroboros import context_fit as cf
+    from ouroboros.context_input_selection import start_view
     from ouroboros.section_floor import predicted_section
 
     core, record = getattr(plan, "core", None), getattr(plan, "window_record", None)
@@ -1470,7 +1471,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     if core.held_note_resume is not None:  # a cold return's held frame, receipts and listed maps are its own, never a fresh start's
         core = dataclasses.replace(core, held_note_resume=None)
     schemas, ratio = json.loads(plan.start_tool_schemas_json), float(plan.max_projection.calibration_ratio)
-    governance = {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}
+    governance = {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}  # one frame, every arm
     rescues, last = rescued_inputs(plan)
     started, cause = plan.start or ("", "")
     if not started:
@@ -1490,14 +1491,8 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                           else "memory capture unavailable: " + str(snapshot.store_status.get("state"))}
             continue  # an unreadable journal is not an empty history that fits Max
         def fit(user_content_json: str, snapshot=snapshot) -> Tuple[Dict[str, Any], str]:
-            return cf._view_projections(
-                dataclasses.replace(core, memory_view_json=mv.snapshot_json(snapshot)), governance,
-                user_content_json, preferred=plan.preferred_mode, tool_schemas=schemas,
-                window_tokens=record.total_equivalent, known_window=record.usable is not None,
-                output_reserve=plan.output_reserve_tokens, window_record=record, ratio=ratio,
-                working_reserve_tokens=plan.working_reserve_tokens, work_room_levels=snapshot.spec.work_room_levels,
-                retain=predicted_section, provider=plan.provider, nano_base=getattr(plan, "start_nano_base", None),
-                reasoning_effort=getattr(plan, "start_reasoning_effort", ""), base_url=getattr(plan, "route_base_url", ""))
+            arm = dataclasses.replace(core, memory_view_json=mv.snapshot_json(snapshot))  # this memory in the frame
+            return start_view(plan, user_content_json, core=arm, governance=governance, retain=predicted_section)
         rescued = False
         try:
             try:

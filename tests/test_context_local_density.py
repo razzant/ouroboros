@@ -761,7 +761,8 @@ def _counted_just_under(counted, witness, usable):
 
 def _first_round(env, task, plan, monkeypatch):
     """The plan's first Main round as the capacity lane runs the product's own (``first_round``): a stub server
-    answers whatever reaches it and generates nothing. Returns its answer, the passes' checkpoints and what was sent."""
+    answers whatever reaches it and generates nothing. Returns its answer, the passes' checkpoints, what was sent and
+    the round's context."""
     from ouroboros import context_health
     from ouroboros.llm import LLMClient
     from ouroboros.tools.registry import ToolContext, ToolRegistry
@@ -778,26 +779,41 @@ def _first_round(env, task, plan, monkeypatch):
     ctx = ToolContext(repo_dir=env.repo_dir, drive_root=env.drive_root, task_id=task["id"], current_chat_id=1,
                       current_task_type="task", task_metadata={}, is_direct_chat=False)
     registry.set_context(ctx)
-    _call, message, passes = first_round(llm, registry, ctx, plan, [], task, env.drive_root)
-    return message, passes, sent
+    call, message, passes = first_round(llm, registry, ctx, plan, [], task, env.drive_root)
+    return message, passes, sent, call
 
 
+CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
+
+
+@pytest.mark.parametrize("own", [[], [CAPSULE]], ids=["no-own-rows", "review-capsule"])
 def test_a_view_its_count_admitted_whose_send_is_refused_goes_out_with_the_exact_input_pointer(
-        routes, monkeypatch, tmp_path):
+        routes, monkeypatch, tmp_path, own):
     """Astra, Grok and Opus r11: the start's exact count leaves out the round's own lines, so a minimum view counted
     just under the usable input is refused by its first send, and the passes cannot fold it further: the start ended
     in ``context_overflow`` with nothing sent. Before r11 it went out on the exact input pointer (#1527); now the
-    refused send delivers that pointer before the passes, and the start proceeds with its memory whole."""
+    refused send delivers that pointer before the passes, and the start proceeds with its memory whole.
+
+    r13: an assistant row the start's own request carries after the input (a review history's applied capsule, Astra 3
+    and Opus C1 r12) is no reply that read it. The pointer goes out in the view the start walks for it, as the start's
+    own pointer rescue sends it (Opus A1 r12: r12 kept the minimum view and its 8 192 reply ceiling), and its reply
+    follows that view: what the window leaves beside the exact input."""
     from ouroboros.artifacts import read_actor_source_bytes
 
     local, _remote, _foreign = routes
     env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
-    counted = []
-    _instance(monkeypatch, _exact(_counted_just_under(counted, (usable + 100) / view, usable), window=80_000),
-              window=80_000)
+    core = replace(core, supplementary_messages_json=json.dumps(own, ensure_ascii=False, sort_keys=True))
+    counted, counts = [], []
+    tokens = _counted_just_under(counted, (usable + 100) / view, usable)
+    measure = _exact(lambda payload: counts.append(tokens(payload)) or counts[-1], window=80_000)
+    _instance(monkeypatch, measure, window=80_000)
     plan = _start(env, core, task, local)()
     assert plan.projection("nano").user_content_json is None and len(counted) == 2  # admitted whole by its count
-    message, passes, sent = _first_round(env, task, plan, monkeypatch)
+    _instance(monkeypatch, _exact(lambda _payload: usable + 500, window=80_000), window=80_000)
+    rescued = _start(env, core, task, local)().projection("nano")  # the same start, its count over: its own pointer
+    assert rescued.user_content_json.startswith('"[Exact task input source]')
+    _instance(monkeypatch, measure, window=80_000)
+    message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
     assert len(sent) == 1, passes  # 6254f653: nothing sent after four context_reclaim_emergency passes
     assert passes[0] == "task_input_by_source" and message["content"] == "Reply."  # it proceeds
     assert json.loads(core.user_content_json) in _flat(counted[2]["messages"])  # the whole input was refused
@@ -807,7 +823,40 @@ def test_a_view_its_count_admitted_whose_send_is_refused_goes_out_with_the_exact
     source = json.loads(pointer.rsplit("\n", 1)[1])
     assert read_actor_source_bytes(env.drive_root, task["id"], source) == core.user_content_json.encode()
     assert abracadabra("Nano mark", 1_800).splitlines()[-1] in request  # memory kept
+    assert all(row["content"][0]["text"] in request for row in own)  # the start's own rows stay
     assert plan.projection("nano").memory_facts["exact_view_tokens"] == usable - 20  # the receipt names its count
+    sent_view = call.context_fit_plan.projection("nano")  # r13: the view walked for the pointer, its system rows too
+    assert (sent_view.system_content_json, sent_view.room_data, sent_view.user_content_json) == (
+        rescued.system_content_json, rescued.room_data, rescued.user_content_json)
+    assert call.messages[0] == call.context_fit_plan.messages_for("nano")[0]
+    assert sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192  # the reply follows that view
+
+
+def _unsent_round(env, task, plan, monkeypatch):
+    """The plan's first round set up as ``first_round`` sets it up, not sent: its context."""
+    monkeypatch.setattr(loop, "_call_round_model", lambda call: (None, 0.0, call.active_context_mode))
+    return _first_round(env, task, plan, monkeypatch)[3]
+
+
+@pytest.mark.parametrize("read", [True, False], ids=["read", "unread"])
+def test_only_an_unread_start_input_is_replaced_by_its_pointer(routes, monkeypatch, tmp_path, read):
+    """Astra 3 r12: whether the input was read is the read-reply receipt's (``transcript_prefix.note_prefix_answer``),
+    an empty reply at its output limit included, which leaves no assistant row: after one, a later grown request had
+    the pointer put in place of the task it had already read."""
+    from ouroboros.loop_model_call import _project_start_input
+    from ouroboros.transcript_prefix import note_prefix_answer
+
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    _instance(monkeypatch, _exact(_counted_just_under([], (usable + 100) / view, usable), window=80_000), window=80_000)
+    plan = _start(env, core, task, local)()
+    call = _unsent_round(env, task, plan, monkeypatch)
+    if read:  # an empty reply at its output limit: it read the input, and left no row
+        note_prefix_answer(call.accumulated_usage, {"prompt_tokens": usable - 20, "completion_tokens": 8_192}, MODEL, True)
+    assert not any(row["role"] == "assistant" for row in call.messages)
+    assert _project_start_input(call) is not read
+    task_row = next(row for row in call.messages if row["role"] == "user")
+    assert (task_row["content"] == json.loads(core.user_content_json)) is read
 
 
 def test_the_pairwise_start_fit_never_says_an_exactly_admitted_start_did_not_fit(routes, monkeypatch, tmp_path):
