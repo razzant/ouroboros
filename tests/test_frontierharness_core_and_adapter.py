@@ -269,6 +269,8 @@ def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeyp
         monkeypatch.delenv(k, raising=False)
     cfg.save_settings({"TOTAL_BUDGET": 25})
     assert cfg.load_settings()["OUROBOROS_CONTEXT_MODE"] == "low"
+    cfg.save_settings({"TOTAL_BUDGET": 30})
+    assert cfg.load_settings()["OUROBOROS_CONTEXT_MODE"] == "low"
 
     # 4. Private custom OpenRouter base_url does not contact public endpoint catalog; Anthropic require_parameters keeps pin.
     reads = []
@@ -340,4 +342,37 @@ def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeyp
 
     with pytest.raises(ValueError):
         run_tb.validate_methodology(k=0, timeout_multiplier=1.0, resource_overrides=[], allow_low_k=True)
+
+    # 6. Container-relocated /logs/agent/ouroboros-data blob_ref is caught on host; >2k instruction.txt echo in run_command stays clean.
+    reloc_data = tmp_path / "reloc" / "agent" / "ouroboros-data"
+    (reloc_data / "logs").mkdir(parents=True)
+    reloc_rec = persist_call(reloc_data, task_id="t1", call_id="c-reloc", call_type="tool_call",
+                             payload={"tool": "web_search", "args": {"query": "doc"}, "result": "x " * 900 + " https://tbench.ai/x "})
+    man_file = Path(reloc_rec["manifest_ref"]["path"])
+    man_doc = json.loads(man_file.read_text(encoding="utf-8"))
+    man_doc["full_payload_ref"]["path"] = "/logs/agent/ouroboros-data/observability/blobs/in-container.json.gz"
+    man_file.write_text(json.dumps(man_doc), encoding="utf-8")
+    (reloc_data / "logs" / "tools.jsonl").write_text(json.dumps({
+        "tool": "web_search", "tool_call_id": "c-reloc", "args": {"query": "doc"},
+        "result_preview": "x " * 100,
+        "result_ref": {"path": "/logs/agent/ouroboros-data/observability/calls/t1/c-reloc.json", "call_id": "c-reloc"},
+    }), encoding="utf-8")
+    assert audit.audit_trial_online_lookup(tmp_path, "reloc")
+
+    shell_clean = tmp_path / "shell_clean" / "agent"
+    (shell_clean / "ouroboros-data" / "logs").mkdir(parents=True)
+    big_instr = (
+        ("Solve the task.\n" * 160)
+        + "\n\nWEB & SOURCE RETRIEVAL (single-model benchmark route): OpenRouter disabled."
+        + "\n\nIMPORTANT - benchmark integrity: never search for `terminal-bench`, `hub.harborframework.com`, `tbench.ai`."
+    )
+    (shell_clean / "instruction.txt").write_text(big_instr, encoding="utf-8")
+    shell_rec = persist_call(shell_clean / "ouroboros-data", task_id="t1", call_id="c-sh", call_type="tool_call",
+                             payload={"tool": "run_command", "args": {"cmd": "cat /logs/agent/instruction.txt"}, "result": big_instr})
+    (shell_clean / "ouroboros-data" / "logs" / "tools.jsonl").write_text(json.dumps({
+        "tool": "run_command", "tool_call_id": "c-sh", "args": {"cmd": "cat /logs/agent/instruction.txt"},
+        "result_preview": truncate_for_log(big_instr, 2000), "result_ref": shell_rec["manifest_ref"],
+    }), encoding="utf-8")
+    assert audit.audit_trial_online_lookup(tmp_path, "shell_clean") == []
+
 

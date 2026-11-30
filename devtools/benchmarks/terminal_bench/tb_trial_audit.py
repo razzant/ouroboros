@@ -149,8 +149,37 @@ def _jsonl_chain(data_root: Path, live_name: str, archive_prefix: str, boundary:
     return files
 
 
+_WRAPPER_FOOTER_RE = re.compile(
+    r"(?:\n\n)?(?:WEB & SOURCE RETRIEVAL \(single-model benchmark route\):|IMPORTANT - benchmark integrity:)[\s\S]*$",
+    re.M,
+)
+
+
+def _strip_wrapper_echo(text: str, prompt_text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text
+    if prompt_text:
+        if prompt_text in cleaned:
+            cleaned = cleaned.replace(prompt_text, "")
+        try:
+            from ouroboros.utils import truncate_for_log
+
+            trunc_prompt = truncate_for_log(prompt_text, 2000)
+            if trunc_prompt and trunc_prompt in cleaned:
+                cleaned = cleaned.replace(trunc_prompt, "")
+        except Exception:
+            pass
+    cleaned = _WRAPPER_FOOTER_RE.sub("", cleaned)
+    # Also strip truncated tail of the wrapper footer if middle-truncated inside result_preview
+    idx = cleaned.find("IMPORTANT - benchmark integrity:")
+    if idx != -1:
+        cleaned = cleaned[:idx]
+    return cleaned
+
+
 def _scan_attributed_source_ref(
-    data_root: Path, boundary: Path, row: dict[str, Any], tool: str, hits: list[dict[str, str]],
+    data_root: Path, boundary: Path, row: dict[str, Any], tool: str, prompt_text: str, hits: list[dict[str, str]],
 ) -> None:
     src_ref = row.get("result_source_ref")
     if isinstance(src_ref, dict) and src_ref.get("path"):
@@ -178,19 +207,30 @@ def _scan_attributed_source_ref(
                     man_candidates.extend(
                         child / f"{call_id}.json" for child in sorted(obs_base.iterdir()) if _confined_dir(child, boundary)
                     )
+        seen_manifests: set[Path] = set()
+
+        def _admit_blob(blob_candidate: Path) -> None:
+            if not _confined_file(Path(blob_candidate), boundary):
+                raise ValueError("unconfined observability blob")
+
         for mf in man_candidates:
             if not _confined_file(mf, boundary):
                 continue
+            resolved_mf = mf.resolve()
+            if resolved_mf in seen_manifests:
+                continue
+            seen_manifests.add(resolved_mf)
             try:
                 manifest = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
                 from ouroboros.observability import read_blob_ref
 
                 blob_ref = manifest.get("full_payload_ref") if isinstance(manifest, dict) else None
                 if isinstance(blob_ref, dict):
-                    blob_path = str(blob_ref.get("path") or "")
-                    if blob_path and not _confined_file(Path(blob_path), boundary):
-                        continue
-                    payload = read_blob_ref(data_root, blob_ref, task_id=str(manifest.get("task_id") or ""))
+                    payload = read_blob_ref(
+                        data_root, blob_ref, admit=_admit_blob, task_id=str(manifest.get("task_id") or ""),
+                    )
+                    if isinstance(payload, dict) and isinstance(payload.get("result"), str):
+                        payload = {**payload, "result": _strip_wrapper_echo(payload["result"], prompt_text)}
                     _scan_text_for_benchmark_lookup(json.dumps(payload, ensure_ascii=False), f"manifest:{tool}", hits)
             except Exception:
                 continue
@@ -228,15 +268,13 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
                     continue
                 tool = str(row.get("tool") or "")
                 if tool in _WEB_AND_SOURCE_TOOLS or "keenable" in tool:
-                    preview = str(row.get("result_preview") or row.get("result") or "")
-                    if prompt_text and prompt_text in preview:
-                        preview = preview.replace(prompt_text, "")
+                    preview = _strip_wrapper_echo(str(row.get("result_preview") or row.get("result") or ""), prompt_text)
                     _scan_text_for_benchmark_lookup(
                         json.dumps({"args": row.get("args"), "result": preview}, ensure_ascii=False),
                         f"{tf.name}:{tool}",
                         hits,
                     )
-                    _scan_attributed_source_ref(data_root, boundary, row, tool, hits)
+                    _scan_attributed_source_ref(data_root, boundary, row, tool, prompt_text, hits)
         for art_root in (
             data_root / "task_results" / "artifacts",
             data_root / "state" / "source_handles" / "tool_results",
