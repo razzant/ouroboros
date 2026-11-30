@@ -1662,6 +1662,35 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
     moving = bar_signs(page)
     assert (moving["glyph"], moving["mark"]) == (False, "moving owner"), moving
+    # A short room (a phone on its side): the open list reaches the composer and covers it, its last command whole
+    # and pressable; closed, the bar is back on its own layer.
+    page.set_viewport_size({"width": 844, "height": 390})
+    transport.activities = []
+    transport.refresh()
+    control.click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["note"] == "Nothing running or queued.", "the short room's list")
+    settle_unfold(page, "main")
+    short = page.evaluate("""() => {
+        const bar = document.querySelector('#page-chat .chat-page-header'), composer = document.getElementById('chat-input-area');
+        const body = bar.querySelector('.rw-shade-body'); body.scrollTop = body.scrollHeight;
+        const rows = [...bar.querySelectorAll('.rw-extras > *')].filter((el) => getComputedStyle(el).display !== 'none');
+        const last = rows.at(-1).getBoundingClientRect(), top = composer.getBoundingClientRect().top;
+        const hit = document.elementFromPoint(last.left + last.width / 2, last.top + last.height / 2);
+        return { reaches: last.bottom > top, hit: rows.at(-1).contains(hit), bar: Number(getComputedStyle(bar).zIndex),
+                 composer: Number(getComputedStyle(composer).zIndex) };
+    }""")
+    evidence(f"room-commands-short-room-{room_ui['engine']}", short)
+    assert short["hit"] and short["bar"] > short["composer"], short
+    capture(page, "room-commands-short-room")
+    page.keyboard.press("Escape")
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the short room's list closed")
+    closed_layers = page.evaluate("""() => [document.querySelector('#page-chat .chat-page-header'),
+        document.getElementById('chat-input-area')].map((el) => Number(getComputedStyle(el).zIndex))""")
+    assert closed_layers[0] == closed_layers[1], closed_layers
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
+    transport.activities = states["answer"]
+    transport.refresh()
     # Wide again: the caret and the owner's dot.
     transport.activities = states["answer"]
     transport.refresh()

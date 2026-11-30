@@ -188,6 +188,10 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .rw-shade-body { min-height: 0; overflow-y: scroll; overscroll-behavior: contain; }
 /* Main and Project: the header floats over the transcript, so its anchor hangs from the header's bottom edge. */
 :is(.chat-page-header, .project-panel-bar) > .rw-shade-anchor { position: absolute; left: 0; right: 0; top: 100%; height: 0; z-index: 30; }
+/* An open sheet of the bar (its work list, its consciousness sheet) owns the interaction and covers what lies under it:
+   where a short room lets it reach the composer, the composer's floating rows pass under it until it closes. */
+.chat-page-header:is([data-rw-open], [data-cx-shade]), .project-panel-bar[data-cx-shade],
+.project-panel[data-rw-open] .project-panel-bar { z-index: calc(var(--z-page-header) + 1); }
 /* The room's commands are the list's last rows, under their label (room_work.js): Search this chat, then what a narrow
    bar keeps here (Main's Restart and budget, page_header.js): the same nodes lie flat, the budget saying its name and
    its amount, and an empty group takes no room. */
