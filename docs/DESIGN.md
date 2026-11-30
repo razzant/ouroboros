@@ -203,7 +203,7 @@ one walk the same path; its quantities are records in the style sheets (below), 
 4. **States.** Each place draws its reading, empty, partial and failed states in its own words, at the counts and the
    longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7).
 5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
-   the channel table beside the notices rule).
+   the channel table beside the notices rule); what may cover what is in §10 "Layers and dismissal".
 6. **Frames.** A visible change is looked at before and after on the flows it touches (CONTRIBUTING's evidence); a
    frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line and the scale on
    the finished screen; it judges nothing and blocks nothing.
@@ -3838,9 +3838,10 @@ first, then top layer. Dialogs, menus and the work list keep their dismissal; Es
 × and the scrim close their layer; a Project reached by a jump closes by ×, its scrim or Back to where the jump
 was pressed. A Project covering Main (phone card or finger's docked column) is modal, with
 the docked sidebar live and covered room inert once it arrives. Modal layers make the shell inert, never overlays;
-closing refocuses the opener unless focus moved somewhere live. One same-address history entry exists while any
-layer is open: Back closes it before leaving the app, without address routing. Close and More use the shared
-glyphs (`web/modules/page_icons.js`).
+closing refocuses the opener unless focus moved somewhere live. A menu or sheet may cover what lies under it while it
+owns the interaction; a notice or a floating command leaves other available controls reachable. One same-address
+history entry exists while any layer is open: Back closes it before leaving the app, without address routing. Close
+and More use the shared glyphs (`web/modules/page_icons.js`).
 
 ### Page header
 
