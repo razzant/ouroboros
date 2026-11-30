@@ -915,13 +915,15 @@ def available_attachment_transfers(history: dict, operative: Any, transfers: Seq
 
 def selected_review_history(history: dict, *, drive_root: Any, task_id: str, operative_subject: Any = None) -> dict:
     """One selected task-result pointer for both plan and commit/change history."""
+    import sqlite3
+
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_results import load_task_result
 
     try:
         saved = load_task_result(drive_root, task_id, strict=True) or {}
         selection = saved.get(SELECTED_VIEW_FIELD)
-    except (OSError, ValueError, TypeError, StoreError) as exc:
+    except (OSError, ValueError, TypeError, StoreError, sqlite3.Error) as exc:  # an unopenable store: no selection read
         selection = {"unavailable": type(exc).__name__}
     return project_review_history(history, operative_subject=operative_subject, selection=selection,
         source_reader=lambda ref: read_actor_source_bytes(drive_root, task_id, ref))
