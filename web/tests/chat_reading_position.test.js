@@ -1610,6 +1610,15 @@ test('a primary button held on what the feed shows holds the rest until released
     f.gesture({ type: 'dragend', target: text });
     f.frame(); f.frame();
     assert.equal(ran.at(-1), 'dragged', 'the drag took the press: the next quiet frames run it');
+    // A context menu takes it over the same way: a Ctrl+click on macOS WebKit sends pointerdown and contextmenu, then
+    // neither pointerup, pointercancel nor dragstart.
+    f.reading.whenResting(() => { ran.push('ctrl-click'); });
+    f.gesture({ type: 'pointerdown', button: 0, ctrlKey: true, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['dragged', false], 'a Ctrl+click holds it as any primary press');
+    f.gesture({ type: 'contextmenu', button: 0, ctrlKey: true, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['ctrl-click', true], 'the menu took the press: the next quiet frames run it');
 });
 
 test('a node changes unseen only when nothing of it shows in the read band and its change moves no line that does', () => {
