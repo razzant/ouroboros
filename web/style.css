@@ -3313,8 +3313,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     transition: transform 0.18s ease;
 }
 
-/* Details' own state, never the card's: the Reviews door beside it turns only with its own (below). */
-.chat-live-summary-side[aria-expanded="true"] > .chat-live-chevron {
+/* Details' own state, never the card's: the Reviews door beside it turns only with its own (below), and a line's
+   chevron, after its Details as on the card, only with its line. */
+.chat-live-summary-side[aria-expanded="true"] > .chat-live-chevron,
+.chat-live-line-toggle[aria-expanded="true"] > .chat-live-line-expand-label > .chat-live-chevron {
     transform: rotate(180deg);
 }
 
@@ -3939,7 +3941,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .chat-live-review-summary > .chat-live-chevron,
+    .chat-live-chevron,
     .review-check-head > .review-chevron,
     .review-facts-summary > svg { transition: none; }
 }
@@ -4237,7 +4239,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
-    text-align: left;
+    text-align: start;
 }
 
 .chat-live-line-toggle:focus-visible {
@@ -4279,7 +4281,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     white-space: nowrap;
 }
 
+/* `Details` and the card's chevron, spaced as on the card; `Show full` alone while the full text waits to be read. */
 .chat-live-line-expand-label {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
     color: var(--text-secondary);
     font-size: var(--type-meta);
     white-space: nowrap;

@@ -28,6 +28,11 @@ import {
     renderMarkdown,
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
+import { renderSkillIcon } from './page_icons.js';
+
+// The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
+// after Details and on Reviews, and a line that unfolds in place wears the same one after the same word.
+export const LIVE_CHEVRON = renderSkillIcon('chevron', { size: 14, className: 'chat-live-chevron' });
 
 export function withTaskCostMeta(summary, payload, { replace = false, rawTs = '' } = {}) {
     const projection = taskCostProjection(payload, rawTs);
@@ -153,6 +158,9 @@ export function buildTimelineItemHtml(item, record) {
         && displayBody !== item.outputPreview && String(item.dedupeKey || '').startsWith('subagent-result:')
         ? item.outputPreview.slice(0, 200) : '';
     const loadingFull = expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull && !item.fullReadError);
+    // The line unfolds in place under the card's Details and chevron; a full text not read yet keeps its own command,
+    // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds.
+    const readOwed = !expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull);
     // A late-review row offers its exact applied review record (`cardRowSummary`).
     const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
     const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review' || Boolean(item.serviceStop);
@@ -175,7 +183,7 @@ export function buildTimelineItemHtml(item, record) {
                 ${displayBody ? `aria-controls="${escapeHtmlAttr(bodyId)}"` : ''}
             >
                 <span class="chat-live-line-head">${headContent}</span>
-                <span class="chat-live-line-expand-label">${expanded ? 'Collapse' : ((item.truncated && item.fullRef) ? 'Show full' : 'Expand')}</span>
+                <span class="chat-live-line-expand-label">${readOwed ? 'Show full' : `Details${LIVE_CHEVRON}`}</span>
             </div>
         `
         : `<div class="chat-live-line-head">${headContent}</div>`;

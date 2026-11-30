@@ -691,6 +691,57 @@ def test_each_door_chevron_says_its_own_door_in_every_state(engine):
                     card.screenshot(path=shot)
 
 
+
+# A line inside the card that unfolds in place: the card's word with the card's chevron after it, at the inline end in either
+# direction, turned by the line's own state alone and still under reduced motion (the owner's choice of 27.11.2026, #4373
+# item 9). The reasoning row holds the whole thought behind its preview, so it unfolds in place.
+THINKING = ("Сверяю остатки трёх складов по одной выборке, затем пересчитываю итог и длинные названия позиций. " * 6).strip()
+LINE_DOOR = """id => { const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
+    const toggle = [...card.querySelectorAll(':scope > .chat-live-timeline [data-live-line-toggle]')]
+        .find((el) => el.querySelector('.chat-live-line-title')?.textContent.trim() === 'Thinking');
+    if (!toggle) return null;
+    const label = toggle.querySelector('.chat-live-line-expand-label'), chevron = label.querySelector(':scope > .chat-live-chevron');
+    const words = document.createRange();
+    words.selectNodeContents(label.firstChild);
+    const w = words.getBoundingClientRect(), c = chevron?.getBoundingClientRect(), turn = chevron && getComputedStyle(chevron).transform;
+    return {text: label.textContent.trim(), open: toggle.getAttribute('aria-expanded') === 'true',
+        after: c ? (getComputedStyle(label).direction === 'rtl' ? c.right <= w.left + 0.5 : c.left >= w.right - 0.5) : null,
+        turned: Boolean(turn && turn !== 'none' && new DOMMatrix(turn).a < 0),
+        motion: chevron ? getComputedStyle(chevron).transitionDuration : null}; }"""
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_line_unfolds_under_the_cards_details_and_chevron(engine):
+    """A line's local unfold says Details with the card's chevron after the word, in both directions; its chevron turns
+    with the line alone while the card's own Details keeps the card's state, and holds still under reduced motion."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
+        page = room["page"]
+        room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+        _settle(page)
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        _settle(page)
+        page.evaluate(CHEVRONS_STILL)
+        closed = page.evaluate(LINE_DOOR, "w-root")
+        assert closed == {"text": "Details", "open": False, "after": True, "turned": False, "motion": "0.18s"}, closed
+        card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking").click()
+        _settle(page)
+        page.evaluate(CHEVRONS_STILL)
+        opened = page.evaluate(LINE_DOOR, "w-root")
+        assert opened == {"text": "Details", "open": True, "after": True, "turned": True, "motion": "0.18s"}, opened
+        assert page.evaluate(DOORS, "w-root")["details"] == [True, True], "the card's Details keeps the card's own state"
+        shot = _evidence(f"line-details-open-{engine}-light-1100.png")
+        if shot:
+            card.screenshot(path=shot)
+        page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
+        _settle(page)
+        assert page.evaluate(LINE_DOOR, "w-root")["after"] is True, "right to left, the chevron still follows the word"
+        page.emulate_media(reduced_motion="reduce")
+        _settle(page)
+        assert page.evaluate(LINE_DOOR, "w-root")["motion"] == "0s", "reduced motion: the chevron turns without moving"
+
 # A Swarm root's stored detail in the host's receipt facts. Details reads it, the way the line reaches a card.
 SWARM = {"status": "failed", "metadata": {"subagents_mode": "swarm"}, "swarm_efficiency": {"subagent_count": 2}}
 SWARM_SHORT = "Swarm · 2 subagents requested"

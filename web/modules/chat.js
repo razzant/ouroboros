@@ -2,7 +2,7 @@ import { escapeHtmlAttr, isoMicros } from './utils.js';
 import { tr } from './i18n.js';
 import { bindCompactMarkdown, destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
 import { clearReloadParams } from './layers.js';
-import { fluentIcon, renderSkillIcon } from './page_icons.js';
+import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { createRoomHeader, roomBarHtml } from './chat_header.js';
 import { placeRoomEdges, ROOM_EDGE_HTML, watchRoomEdges } from './page_header.js';
@@ -166,12 +166,11 @@ import {
     cardRowEvidenceRef,
     createSubagentCardSummarizer,
     refitCollapsedActivity,
+    LIVE_CHEVRON as CHEVRON,
 } from './chat_activity.js';
 
 
 const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
-// Details and Reviews use the shared control glyph; ::after remains the touch hit area.
-const CHEVRON = renderSkillIcon('chevron', { size: 14, className: 'chat-live-chevron' });
 
 
 export function initChat(ctx) {
