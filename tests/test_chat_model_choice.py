@@ -69,11 +69,13 @@ def _registry_row(root, pid: str) -> dict:
 def test_the_choice_is_checked_by_the_route_grammar_never_by_a_catalog():
     assert normalize_model_choice("") == normalize_model_choice(None) == {"kind": "main"}
     # An unlisted model, a named connection and a bare OpenRouter id are routes like any other.
-    for model in ("claudexor::codex=gpt-7-unreleased", "openai-compatible@work::my/model", "vendor/model"):
+    # ``claudexor@x::`` names where a subscription model runs (a remote engine): a route like any other.
+    for model in ("claudexor::codex=gpt-7-unreleased", "claudexor@x::codex=m", "openai-compatible@work::my/model",
+                  "vendor/model"):
         assert normalize_model_choice({"kind": "model", "model": f" {model} "}) == {"kind": "model", "model": model, "use_local": False}
     assert normalize_model_choice({"kind": "model", "model": "qwen3 (local)"}) == {"kind": "model", "model": "qwen3", "use_local": True}
     for bad in ({"kind": "fallback"}, {"kind": "pin"}, {"kind": "model", "model": ""}, {"kind": "model", "model": "claudexor::codex"},
-                {"kind": "model", "model": "claudexor@x::codex=m"}, {"kind": "model", "model": "a\nb"},
+                {"kind": "model", "model": "claudexor@X Y::codex=m"}, {"kind": "model", "model": "a\nb"},
                 {"kind": "model", "model": ASTRA, "use_local": True}, {"kind": "model", "model": ASTRA, "use_local": "yes"},
                 "not json", [CHOSEN]):
         with pytest.raises(ValueError):
@@ -168,6 +170,8 @@ def test_a_new_room_copies_the_main_chats_choice_as_it_is(room):
 @pytest.mark.parametrize("model,local,account,pin,reset", [
     (ASTRA, False, "kept", "acc-main", True),
     ("claudexor::claude=some-model", False, "auto", "", True),
+    # The same source on a remote engine: that engine's accounts are its own, so this computer's pin is not kept.
+    ("claudexor@vps::codex=gpt-6-astra", False, "auto", "", True),
     (OPUS, False, "none", "", True),
     ("local-model", True, "none", "", True),
     (SOL, False, "kept", "acc-main", False),
@@ -185,6 +189,20 @@ def test_mains_role_writer_keeps_only_same_subscription_source_pin_and_resets_on
     if not reset:
         assert windows["main"] == 123456
     assert saved.get("OUROBOROS_MAIN_CHAT_MODEL", "") == ""  # the role's write names no chat's model
+
+
+@pytest.mark.parametrize("model,account,pin", [
+    ("claudexor@vps::codex=gpt-6-astra", "kept", "vps-acc"),  # same source and engine: its account stays
+    (ASTRA, "auto", ""),  # the owned engine never receives a server's pin
+    ("claudexor@lab::codex=gpt-6-astra", "auto", ""),
+])
+def test_a_remote_mains_pin_stays_on_its_engine(room, model, account, pin):
+    save_owner({**OWNER, "OUROBOROS_MODEL": "claudexor@vps::codex=gpt-6.1-sol",
+                "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "vps-acc"})})
+    result = _write_main_route(None, {"kind": "model", "model": model, "use_local": False}, origin=TOOL)
+    assert result["account"] == account
+    assert json.loads(_saved()["OUROBOROS_MODEL_ACCOUNTS"])["main"] == pin
+    assert not _saved().get("OUROBOROS_MAIN_CHAT_MODEL")
 
 
 def test_mains_role_writer_keeps_the_manual_window_on_a_locality_change_and_records_its_receipt(room, monkeypatch):

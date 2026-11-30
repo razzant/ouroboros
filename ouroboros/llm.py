@@ -331,9 +331,11 @@ class LLMClient(
         caller-owned wire affinity, separate from cache, role and billing scope;
         no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
         this attempt finally takes (``llm_openai_compatible.resolve_service_effort``)."""
+        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
+        check_computer_model(model, use_local, model_role)
         reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
         messages = self._normalize_system_message_placement(messages)
         with capture_attempt_ids() as attempt_ids:
@@ -410,9 +412,11 @@ class LLMClient(
 
         Temperature hints, resource waiting and caller conversation identity
         follow ``chat``'s effective-route contract, and so does a service call's effort."""
+        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
+        check_computer_model(model, use_local, model_role)
         reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
         messages = self._normalize_system_message_placement(messages)
         no_proxy = no_proxy or transport_no_proxy()

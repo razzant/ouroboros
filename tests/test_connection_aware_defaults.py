@@ -203,7 +203,7 @@ def test_a_rows_identity_reads_the_route_grammar_and_keeps_every_other_axis():
     assert api("openai::gpt-6-luna") == api("openai@default::gpt-6-luna") != api("openai/gpt-6-luna")
     distinct = [api("z-ai/glm-5.3"), api("openrouter@byok::z-ai/glm-5.3"), api("z-ai/glm-5.3 (local)"),
                 api("z-ai/glm-5.3-flash"), api("z-ai/glm-5.3", processing="fast"),
-                api("claudexor::codex=gpt-6-astra"), api("claudexor::codex=gpt-6-astra", pin="koshak"),
+                api("claudexor::codex=gpt-6-astra"), api("claudexor::codex=gpt-6-astra", pin="lagoon"),
                 _row_identity(RouteSpec(ROUTE_KIND_AGENT_SESSION, "z-ai/glm-5.3"))]
     assert len(set(distinct)) == len(distinct)
 

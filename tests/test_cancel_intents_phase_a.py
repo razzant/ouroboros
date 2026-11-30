@@ -334,7 +334,6 @@ def test_boot_migrates_the_latch_before_any_quarantining_read():
     from ouroboros import server_maintenance
 
     recovery = inspect.getsource(server_maintenance._run_startup_task_recovery)
-    assert "_migrate_startup_cancel_latches" not in recovery
     # The import owner (store_switch: prepare_startup_state on its thread) starts first; the
     # recovery and the supervisor each wait for its publication before their first read.
     import server

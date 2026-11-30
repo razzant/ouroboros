@@ -10,6 +10,10 @@ capture retries need new facts, explicit recapture or a new body/child after
 transient failure. Permissions and reclaimed/over-cap output need changed input
 or explicit retry. Ticks visit only runs owing work and decode no summaries;
 plain retained reads request no retry. Money retries stay local to collection.
+The local copy of the run's remote facts (``fact_snapshot``) of the observation an attempt was
+made for joins that attempt as it stands: an address earns no retry. It rides the row that publishes the answer
+(``apply_output_spilled``), so no refusal of a later write can drop it from an answer already published, or
+alone (``record_fact_snapshot``) when that pass publishes nothing.
 """
 from __future__ import annotations
 
@@ -46,11 +50,55 @@ def output_owed(entry):
             or entry.output_terminal_sha != entry.terminal_source.get("sha256"))
 
 
+def apply_output_spilled(custody, row):
+    """One OUTPUT_SPILLED row onto its run (``delegate_custody._apply``, live and replayed alike): the retained
+    output it names and the terminal observation that output materializes, which ``output_owed`` reads back. The
+    folder of the run's remote facts that this very read mirrored (``fact_snapshot``) joins the attempt as it
+    stands in the same row, for the observation the row itself names: a snapshot naming another one, or a row
+    naming none, keeps nothing, and a row without a snapshot keeps what the attempt holds. A receipt holding only
+    that folder is no attempt made: it still earns its one (``collection_due``). The answer keeps that folder too
+    (``pin_answer_folder``); an answer of another observation starts with its own folder unknown."""
+    if not (row.get("staged") and str(row.get("artifact") or "")):
+        return
+    custody.output_artifact = str(row.get("artifact") or "")
+    custody.output_source = dict(row["source"]) if isinstance(row.get("source"), dict) else {}
+    # Strict: a row that does not POSITIVELY claim full content replays as
+    # incomplete. An absent flag must never bless a preview as the result.
+    custody.output_complete = row.get("full_content") is True
+    sha = str(row.get("sha256") or "")
+    if custody.output_consumed and sha and custody.output_sha and sha != custody.output_sha:
+        # Different content re-staged at the same path: the old acknowledgement
+        # named other bytes and does not transfer to content never read.
+        custody.output_consumed = False
+    custody.output_sha = sha
+    terminal = str(row.get("terminal_sha") or custody.output_terminal_sha)
+    if terminal != custody.output_terminal_sha:  # another observation's answer: its own folder is not known yet
+        custody.output_run_dir = ""
+    custody.output_terminal_sha = terminal
+    # Bound to the row's own observation, never to one an earlier row left on the run.
+    snapshot, observed = row.get("fact_snapshot"), row.get("terminal_sha")
+    if observed and isinstance(snapshot, dict) and snapshot.get("terminal_sha") == observed:
+        custody.collection_attempt = {**copy.deepcopy(custody.collection_attempt), "fact_snapshot": dict(snapshot)}
+    pin_answer_folder(custody)  # the answer's own folder: its row's, or one its attempt already holds
+
+
+def pin_answer_folder(custody):
+    """Keep on the retained answer (``output_run_dir``) the folder its own observation's facts were mirrored into,
+    once the run's attempt holds it (its OUTPUT_SPILLED row, or the attempt recording it later), so a later
+    observation's attempt replacing that one never takes it away; another observation's folder is never kept."""
+    snapshot, sha = custody.collection_attempt.get("fact_snapshot"), custody.output_terminal_sha
+    folder = (snapshot.get("run_dir") if sha and isinstance(snapshot, dict)
+              and snapshot.get("terminal_sha") == sha else "")
+    if isinstance(folder, str) and folder:
+        custody.output_run_dir = folder
+
+
 def capture_required(entry):
     from ouroboros.delegate_directory import is_in_place_run
 
     return (entry.mode != "plan" and not entry.patch_disposed and not entry.superseded_by
             and not is_in_place_run(entry)  # its edits are already in place: nothing to capture
+            and not (entry.engine_ref or {}).get("workspace")  # nor a declared remote workspace's (``remote_workspace``)
             and bool(entry.execution_root or entry.resource_ref.get("workspace_kind") == "directory"))
 
 
@@ -91,14 +139,35 @@ def collection_due(entry, *, generation=GENERATION, recapture=False):
             or (attempt.get("retry") == "transient" and attempt.get("generation") != generation))
 
 
-def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None):
+def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None, fact_snapshot=None):
     from ouroboros import delegate_custody as custody
 
     outcome = {"inputs": inputs(entry), "generation": generation, "retry": retry, "errors": list(errors)}
     output = entry.collection_attempt.get("output") if output is None else output
     if output:
         outcome["output"] = output
+    # An unrelated follow-up capture can update this receipt without discarding the snapshot of the same observation.
+    for snapshot in (fact_snapshot, entry.collection_attempt.get("fact_snapshot")):
+        if isinstance(snapshot, dict) and snapshot.get("terminal_sha") == outcome["inputs"]["terminal_sha"]:
+            outcome["fact_snapshot"] = snapshot
+            break
     if entry.collection_attempt == outcome:
         return True
+    return custody.emit(root, custody.COLLECTION_ATTEMPTED,
+                        {"run_id": entry.run_id, "task_id": entry.task_id, "outcome": outcome})
+
+
+def record_fact_snapshot(root, entry, fact_snapshot):
+    """The local copy of a run's remote facts, read in a pass that makes no attempt of its own (an earlier answer's),
+    joins the attempt already made when both are of the very terminal observation: that attempt's inputs, generation,
+    retry, errors and output stay as they are, so the address spends no retry. One snapshot is written once."""
+    from ouroboros import delegate_custody as custody
+
+    attempt, sha = entry.collection_attempt, entry.terminal_source.get("sha256")
+    if (not sha or not isinstance(fact_snapshot, dict) or fact_snapshot.get("terminal_sha") != sha
+            or not isinstance(attempt, dict) or (attempt.get("inputs") or {}).get("terminal_sha") != sha
+            or attempt.get("fact_snapshot") == fact_snapshot):
+        return False
+    outcome = {**copy.deepcopy(attempt), "fact_snapshot": fact_snapshot}
     return custody.emit(root, custody.COLLECTION_ATTEMPTED,
                         {"run_id": entry.run_id, "task_id": entry.task_id, "outcome": outcome})
