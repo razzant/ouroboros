@@ -1222,3 +1222,48 @@ def test_a_full_answer_outgrowing_the_closing_box_keeps_the_newest_message_follo
     else:
         # The reader turned back up while it grew: the follow is his to end, so the next message changes nothing read.
         assert before['end'] > 48 and after['end'] > 48 and abs(moved) <= 2, (before, after, moved)
+
+
+# Each frame until the card's held box is gone (and eight frames more): the top of the first bubble after the card that
+# stands in the read band, the box's height and whether it is moving.
+READ_PAST = """quiz => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), card = feed.querySelector(`[data-quiz-id="${quiz}"]`);
+    const band = (""" + BAND + """)(feed), steps = [];
+    const row = [...feed.querySelectorAll('.chat-bubble')].find(b => !b.contains(card) && b.getBoundingClientRect().top >= band.top);
+    let gone = 0;
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        steps.push({top: row.getBoundingClientRect().top, height: slot ? slot.getBoundingClientRect().height : null,
+            running: !!slot?.getAnimations().some(a => a.playState === 'running')});
+        gone += slot ? 0 : 1;
+        if (gone < 8 && steps.length < 360) requestAnimationFrame(look); else done(steps);
+    };
+    look();
+})"""
+
+
+@pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
+def test_a_box_whose_answer_grows_while_it_closes_opens_unseen_once_read_past(quiz_lab, browser_engine, tmp_path):
+    page, source, frame, card = quiz_lab('late-above', '2026-09-01T11:20:30Z', '', 'Which layout ships?')
+    _settle_composer(page, folded=False)
+    _place(card, 360)  # the card shows in the read band, the rows after it below
+    source.update(quiz_state='answered', answered_index=1, comment='')
+    held = page.evaluate(SETTLE_HOLDING, [frame, 'late-above'])
+    assert held, 'the answer field gave its box to the record'
+    # While the empty box closes, the reader reads on until the card has left the band above, and the full answer
+    # arrives: longer than the box, the record no longer fits what the box closed to.
+    by = card.evaluate("""card => { const feed = card.closest('#chat-messages'), band = (""" + BAND + """)(feed);
+        return Math.ceil(card.closest('.chat-bubble').getBoundingClientRect().bottom - band.top + 40); }""")
+    source.update(comment=LATE_ANSWER)
+    caught = page.evaluate(LATE_IN_CLOSE, ['late-above', {**frame, 'comment': LATE_ANSWER}, by])
+    steps = page.evaluate(READ_PAST, 'late-above')
+    _screenshot(page, tmp_path, f'late-above-{browser_engine}')
+    (_evidence_dir(tmp_path) / f'late-above-{browser_engine}.json').write_text(
+        json.dumps({'held': held, 'by': by, 'caught': caught, 'steps': steps}, indent=1), encoding='utf-8')
+    assert caught is not None, steps[:4]
+    # From the frame the closing has ended above the band, what the reader reads stays where it is: the box never grows
+    # back up there, and it opens there unseen.
+    start = next(i for i, step in enumerate(steps) if step['height'] is None or (step['height'] <= 1 and not step['running']))
+    after = steps[start:]
+    assert all(abs(step['top'] - after[0]['top']) <= 2 for step in after), (start, after)
+    assert all(step['height'] is None or step['height'] <= 1 for step in after) and after[-1]['height'] is None, after
