@@ -1625,6 +1625,45 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
         assert ("does not fit this seat's input limit" if window == "unfit" else "window is not evidenced") in text
 
 
+@pytest.mark.parametrize("left_out,history,final", [(12_000, "whole", 75_000), (0, "short", 48_000)],
+                         ids=["settlement fills past the seat", "nothing left out"])
+def test_a_history_cut_kept_for_a_seat_is_undone_when_the_settlement_fills_past_it(monkeypatch, left_out, history,
+                                                                                  final):
+    """Fable seat RA6D NF4, both directions: 200K/200K/128K packet seats (limits 90,909 / 90,909 / 58,181); other
+    checkouts' rounds go short so the 128K seat holds the packet, then the governance settlement fills it to the
+    quorum with a unit the share left out. Past that seat, the cut serves nobody: the whole reading goes and the
+    settlement fills beside it (the seat named). With nothing left out the short reading stays and every seat holds."""
+    from types import SimpleNamespace
+
+    from ouroboros.review_records import ReviewSlot
+    from ouroboros.tools import governance_context, review as review_tool
+    from ouroboros.tools.review_admission import fit_triad_prompt
+
+    windows = (200_000, 200_000, 128_000)
+    models = [f"fake/m{i}" for i in range(3)]
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda model, **_k: windows[models.index(model)])
+    state = {"history": "whole", "extra": 0}
+
+    def assemble(files, diff):
+        return ("x" * (4 * ((63_000 if state["history"] == "whole" else 48_000) + state["extra"])), 0)
+
+    def shorten(reason):
+        state["history"], assemble.shorten_history = "short", None
+
+    def reset():
+        state.update(history="whole", extra=0)
+        assemble.shorten_history = shorten
+    monkeypatch.setattr(governance_context, "settled_by_fit", lambda governance, tokens, limit, measure: (
+        left_out if tokens + left_out <= limit else 0))
+    assemble.shorten_history, assemble.reset, assemble.governance = shorten, reset, (lambda: "governance")
+    assemble.settle = lambda extra: state.update(extra=extra)
+    ctx = SimpleNamespace(_review_degraded_reasons=[])
+    prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", ctx=ctx, slots=[
+        ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)], compact_diff=lambda: "")
+    assert not error and state["history"] == history and len(prompt) == 4 * final
+    assert ("s2 (" in " ".join(ctx._review_degraded_reasons)) is (history == "whole")
+
+
 @pytest.mark.parametrize("change", ["moderate", "one line"])
 def test_a_delegated_seat_is_never_handed_an_assignment_above_its_capacity(staged_body, tmp_path, monkeypatch, change):
     """Astra RA5F F5, both directions: a delegated seat whose window holds 52,000 tokens reads other checkouts' rounds

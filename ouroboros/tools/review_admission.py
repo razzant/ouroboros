@@ -139,7 +139,7 @@ def triad_fit_note() -> str:
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
                      subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None,
-                     limits=None) -> tuple:
+                     limits=None, seat_history=True) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
     duplicated by the complete staged diff — full snapshots first, then unchanged
     diff context. Each api slot's limit uses its REAL window from Capability
@@ -200,13 +200,14 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     prompt, stable_prefix_len = assemble(*rung)
     # Other checkouts' rounds go short first, before any subject evidence (the owner's words, task evidence, files,
     # diff): kept when the quorum needs it or a seat then holds what the whole reading did not, else undone.
-    whole = estimate_tokens(prompt)
-    if input_limit and whole > min([*caps.values(), input_limit]) and getattr(assemble, "shorten_history", None):
+    whole, kept_for = estimate_tokens(prompt), []
+    if input_limit and whole > min([*caps.values(), input_limit] if seat_history else [input_limit]) and getattr(
+            assemble, "shorten_history", None):
         assemble.shorten_history("shortened_unfit" if len(api_models) == 1 else "shortened_packet")
         short_prompt, short_prefix = assemble(*rung)
         short = estimate_tokens(short_prompt)
-        if whole > input_limit or any(short <= cap < whole for cap in caps.values()) or not getattr(
-                assemble, "reset", None):
+        kept_for = [] if whole > input_limit else [cap for cap in caps.values() if short <= cap < whole]
+        if whole > input_limit or kept_for or not getattr(assemble, "reset", None):
             prompt, stable_prefix_len = short_prompt, short_prefix
         else:  # no seat gains: the whole reading stays
             assemble.reset()
@@ -248,7 +249,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                 assemble.reset()
                 return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo,
                                         ctx=ctx, subject=subject, slots=slots, compact_diff=compact_diff,
-                                        calibrated=input_limit, limits=slot_limits)
+                                        calibrated=input_limit, limits=slot_limits, seat_history=seat_history)
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         rung = (fit_note, diff_text)
@@ -275,7 +276,8 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.fallback()  # the governance selection that fit before (``GovernanceContext.fallback``), once
         assemble.fallback = None
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
-                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit, limits=caps)
+                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit, limits=caps,
+                                seat_history=seat_history)
     if input_limit and getattr(assemble, "settle", None):
         # The inline share was provisional; this rendering's own size settles it (``settled_by_fit``, #4419).
         from ouroboros.tools.governance_context import settled_by_fit
@@ -287,6 +289,13 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.settle(settled_by_fit(assemble.governance(), prompt_tokens, input_limit, measure))
         prompt, stable_prefix_len = assemble(*rung)
         prompt_tokens = estimate_tokens(prompt)
+    if kept_for and not any(prompt_tokens <= cap for cap in kept_for) and getattr(assemble, "reset", None):
+        # The settlement filled the packet past every seat the history cut was kept for: that cut serves nobody, so the
+        # whole reading goes and the settlement fills beside it (Fable seat RA6D NF4).
+        assemble.reset()
+        return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
+                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit,
+                                limits=caps, seat_history=False)
     below = [f"{key} ({cap} tokens)" for key, cap in caps.items() if cap < prompt_tokens]
     if below and input_limit and prompt_tokens <= input_limit and isinstance(getattr(ctx, "_review_degraded_reasons", None), list):
         ctx._review_degraded_reasons.append(f"triad_packet_seat_exceeded: the packet sent is {prompt_tokens} tokens, above the "
