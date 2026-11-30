@@ -44,6 +44,7 @@ from ouroboros.request_wire_contract import (
     CACHE_HINT_FIELDS,
     HINT_WITHDRAWAL_REASON,
     NESTED_REASONING_FIELD,
+    NESTED_TEMPLATE_FIELD,
     OPTIONAL_REQUEST_FIELDS,
     OPTIONAL_SAMPLING_FIELDS,
     PendingWireAction,
@@ -779,10 +780,10 @@ def _context_overflow_evidence(error: Any) -> bool:
 def _field_is_present(payload: Mapping[str, Any], field: str) -> bool:
     if field in CACHE_HINT_FIELDS:
         return bool(cache_hint_holders(payload, field))
-    if field != NESTED_REASONING_FIELD:
+    if field not in (NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD):
         return field in payload
     extra = payload.get("extra_body")
-    return isinstance(extra, Mapping) and isinstance(extra.get("reasoning"), Mapping)
+    return isinstance(extra, Mapping) and isinstance(extra.get(field.removeprefix("extra_body.")), Mapping)
 
 
 def _error_tokens(message: str) -> frozenset[str]:
@@ -955,7 +956,7 @@ def _classify_action(
         return None
     named = []
     compact = low.replace(".", "_")
-    for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD):
+    for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD):
         # Responses names its carrier's tier, not the object: a refused ``reasoning.effort`` drops ``reasoning``.
         aliases = {field, field.replace(".", "_"), field.split(".")[-1], *(("reasoning.effort",) if field == "reasoning" else ())}
         implicated = (evidence.param in aliases if evidence.param else

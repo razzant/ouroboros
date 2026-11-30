@@ -434,7 +434,7 @@ def effort_request_facts(target: Dict[str, Any], payload: Dict[str, Any]) -> Dic
         fields["output_config.effort"] = copy.deepcopy(output["effort"])
     extra = payload.get("extra_body")
     extra = extra if isinstance(extra, dict) else {}
-    for key in ("reasoning", "thinking"):
+    for key in ("reasoning", "thinking", "chat_template_kwargs"):  # the last: a local template's switch for none
         if key in extra:
             fields[f"extra_body.{key}"] = copy.deepcopy(extra[key])
     options = payload.get("options")

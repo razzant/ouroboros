@@ -72,12 +72,14 @@ def find_semantic_duplicate_id(
     call_type: str,
     drive_root: Any = None,
     model: str = "",
-    reasoning_effort: str = "low",
+    reasoning_effort: Optional[str] = None,
 ) -> Optional[str]:
     """Return the id of the existing candidate that ``new_item`` is a high-confidence
     semantic duplicate of, or None. ``candidates`` is a list of ``{"id", "text"}``
     dicts (already filtered/ranked/capped by the caller). Never raises. Without a
-    ``model`` (omitted, empty or None) this is a Light-role call; an explicit model is unlabelled."""
+    ``model`` (omitted, empty or None) this is a Light-role call; an explicit model is unlabelled.
+    Without a ``reasoning_effort`` the call asks its route's service effort
+    (``llm_openai_compatible.service_call_effort``: none on the person's own model, else low)."""
     new_text = _bounded_compare_text(new_item)
     if not new_text:
         return None
@@ -105,6 +107,10 @@ def find_semantic_duplicate_id(
         client = LLMClient()
         # One binding: the Light model always travels with its role-owned account and options.
         use_model, use_local, model_role = (model, False, "") if model else (*following_route("light"), "light")
+        if not reasoning_effort:
+            from ouroboros.llm_openai_compatible import service_call_effort
+
+            reasoning_effort = service_call_effort(use_model, use_local)
         messages = [{"role": "user", "content": prompt}]
         if drive_root is not None:
             from ouroboros.llm_observability import chat_observed

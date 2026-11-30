@@ -497,7 +497,7 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
     """The second round of a tool task, and the reasoning shapes both paths must read alike."""
 
     def test_a_replayed_call_renders_as_an_object_only_when_the_template_needs_one(self):
-        from ouroboros.local_model_server import object_tool_arguments, render_tool_arguments_on_retry
+        from ouroboros.local_model_server import object_tool_arguments, served_formatter_call
 
         history = [{"role": "user", "content": "read it"},
                    {"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function", "function": {
@@ -516,9 +516,9 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
             seen.append(messages[1]["tool_calls"][0]["function"]["arguments"])
             return "rendered"
 
-        self.assertEqual(render_tool_arguments_on_retry(iterating)(None, messages=history), "rendered")
+        self.assertEqual(served_formatter_call(iterating)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), {"path": "README.md", "limit": 3})
-        self.assertEqual(render_tool_arguments_on_retry(printing)(None, messages=history), "rendered")
+        self.assertEqual(served_formatter_call(printing)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), '{"path": "README.md", "limit": 3}')
         self.assertEqual(history[1]["tool_calls"][0]["function"]["arguments"], '{"path": "README.md", "limit": 3}')
         odd = [history[0], {"role": "assistant", "tool_calls": [{"function": {"name": "x", "arguments": "not json"}}]}]
@@ -532,18 +532,18 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
         self.assertIs(replayed[1]["tool_calls"][0]["function"]["arguments"], deep)
         self.assertEqual(replayed[1]["tool_calls"][1]["function"]["arguments"], {"path": "README.md", "limit": 3})
         with self.assertRaises(TypeError):  # converted still fails on the raw text: the template's own error
-            render_tool_arguments_on_retry(iterating)(None, messages=too_deep)
+            served_formatter_call(iterating)(None, messages=too_deep)
         alone = [history[0], {"role": "assistant", "tool_calls": [{"function": {"name": "x", "arguments": deep}}]}]
         self.assertEqual(object_tool_arguments(alone), alone)
         with self.assertRaises(TypeError):  # nothing changed: the first formatter error stands, unmasked
-            render_tool_arguments_on_retry(iterating)(None, messages=alone)
+            served_formatter_call(iterating)(None, messages=alone)
         with self.assertRaises(TypeError):  # a template error the conversion cannot change stays the error
-            render_tool_arguments_on_retry(iterating)(None, messages=odd)
+            served_formatter_call(iterating)(None, messages=odd)
 
     def test_the_server_process_installs_the_retry_once(self):
         import sys
         import types
-        from ouroboros.local_model_server import install_object_tool_arguments
+        from ouroboros.local_model_server import install_served_formatter_call
 
         class Formatter:
             def __call__(self, *, messages, **kwargs):
@@ -554,11 +554,11 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
         saved = {name: sys.modules.get(name) for name in ("llama_cpp", "llama_cpp.llama_chat_format")}
         sys.modules.update({"llama_cpp": package, "llama_cpp.llama_chat_format": module})
         try:
-            install_object_tool_arguments()
+            install_served_formatter_call()
             first = Formatter.__call__
-            install_object_tool_arguments()
+            install_served_formatter_call()
             self.assertIs(Formatter.__call__, first)
-            self.assertTrue(first._ouroboros_object_arguments)
+            self.assertTrue(first._ouroboros_served_call)
         finally:
             for name, value in saved.items():
                 if value is None:
@@ -580,7 +580,7 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
         server_package, server_main = types.ModuleType("llama_cpp.server"), types.ModuleType("llama_cpp.server.__main__")
         chat_format.Jinja2ChatFormatter, package.llama_chat_format = Formatter, chat_format
         server_main.create_app = lambda *a, **k: None
-        server_main.main = lambda: served.append(getattr(Formatter.__call__, "_ouroboros_object_arguments", False))
+        server_main.main = lambda: served.append(getattr(Formatter.__call__, "_ouroboros_served_call", False))
         package.server, server_package.__main__ = server_package, server_main
         names = ("llama_cpp", "llama_cpp.llama_chat_format", "llama_cpp.server", "llama_cpp.server.__main__")
         saved = {name: sys.modules.get(name) for name in names}

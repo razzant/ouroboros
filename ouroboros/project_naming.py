@@ -222,6 +222,7 @@ def llm_project_name(
             deadline_ts = min(deadline_ts, caller_deadline_ts)
         from ouroboros import model_concurrency
         from ouroboros.llm import LLMClient
+        from ouroboros.llm_openai_compatible import service_call_effort
 
         client = llm_client or LLMClient()
         model = _light_naming_model()
@@ -232,7 +233,7 @@ def llm_project_name(
             model=model,
             model_role="light",
             tools=None,
-            reasoning_effort="low",
+            reasoning_effort=service_call_effort(model, use_local),
             max_tokens=256,
             use_local=use_local,
             timeout=max(0.0, deadline_ts - time.time()),

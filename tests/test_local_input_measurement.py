@@ -41,6 +41,18 @@ def test_selected_formatter_tokenizer_and_serving_capacity_are_used(native_model
     assert "actual rendered template" not in str(result)
 
 
+def test_the_count_renders_and_fingerprints_the_requests_template_switch(native_model):
+    """The switch a ``none`` request carries reaches the counted render and its fingerprint, which then equals the
+    host candidate's (the switch still in ``extra_body`` there) and differs from a request without it."""
+    plain = {"model": "local-model", "messages": [{"role": "user", "content": "exact"}]}
+    switch = {"enable_thinking": False}
+    result = measure_chat_input(native_model, {**plain, "chat_template_kwargs": switch})
+    assert native_model.seen[-1]["enable_thinking"] is False
+    assert result["native_input_sha256"] == input_fingerprint({**plain, "extra_body": {"chat_template_kwargs": switch}})
+    assert result["native_input_sha256"] != measure_chat_input(native_model, plain)["native_input_sha256"]
+    assert "enable_thinking" not in native_model.seen[-1]
+
+
 def test_measurement_fingerprint_is_after_host_metadata_scrubbing(native_model):
     payload = {"model": "local-model", "messages": [
         {"role": "user", "content": "exact", "_context_capsule": "host-only"},
