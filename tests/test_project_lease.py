@@ -281,27 +281,21 @@ def _empty_legacy_registry(drive_root):
 
 
 def _write_bindings(drive_root, rows):
-    """Write the durable task->project bindings file directly.
+    """Write the durable task->project binding rows directly (``tests._bindings``).
 
     bind_task_to_project would CREATE the registry row it binds to, which is
     exactly the state these tests must not have: the guard only matters for a
     store whose registry row is missing.
     """
-    import json
+    from tests._bindings import save_bindings
 
-    state = drive_root / "state"
-    state.mkdir(parents=True, exist_ok=True)
-    (state / "project_task_bindings.json").write_text(
-        json.dumps({"bindings": rows}), encoding="utf-8"
-    )
+    save_bindings(drive_root, {"bindings": rows})
 
 
 def _read_bindings(drive_root):
-    import json
+    from tests._bindings import load_bindings
 
-    return json.loads(
-        (drive_root / "state" / "project_task_bindings.json").read_text(encoding="utf-8")
-    )["bindings"]
+    return load_bindings(drive_root)["bindings"]
 
 
 def _binding(project_id, task_id="t-1"):

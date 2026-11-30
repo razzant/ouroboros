@@ -306,17 +306,17 @@ def test_a_failed_first_snapshot_retries_the_same_nonce_into_the_same_room(host,
 def test_unreadable_missing_or_closed_room_refuses_without_falling_back_to_main(host, damage, error, claimed):
     from ouroboros import projects_registry as registry
     from ouroboros.task_results import load_task_result
+    from tests._bindings import break_bindings, load_bindings, save_bindings
 
     worker_task = _start(host)
     project = _convert(host)
     _interrupt(host, worker_task)
-    bindings = registry._bindings_path(host.root)
     if damage == "bindings_unreadable":
-        bindings.write_text("{torn", encoding="utf-8")
+        break_bindings(host.root)
     elif damage == "binding_malformed":
-        data = json.loads(bindings.read_text(encoding="utf-8"))
+        data = load_bindings(host.root)
         data["bindings"]["pred-1"]["project_chat_id"] = "not-a-room"
-        bindings.write_text(json.dumps(data), encoding="utf-8")
+        save_bindings(host.root, data)
     elif damage == "project_missing":
         path = registry._registry_path(host.root)
         data = json.loads(path.read_text(encoding="utf-8"))

@@ -86,7 +86,7 @@ def test_the_bind_inserts_once_enriches_one_way_and_refuses_another_project(root
     assert "origin_absent" not in enriched and enriched["bound_at"] == _row("t1")["bound_at"]
     assert _bind(root, _row("t1", ref=_ref(ts="2026-11-30T09:59:00Z"), text="other"))[1] == "unchanged", \
         "an existing ref is never changed"
-    assert sb.task_row(root, "t1")["source_text"] == "opening words"
+    assert sb.task_row(root, "t1")[1]["source_text"] == "opening words"
     with store.open_store(root, write=False) as txn:
         assert txn.conn.execute("SELECT first_seq, seq FROM task_bindings WHERE task_id='t1'").fetchone()[:] == (1, 2)
 
@@ -97,13 +97,13 @@ def test_copies_are_kept_once_per_exact_byte_sequence(root):
         _bind(root, _row(f"t{index}", ref=_ref(client=f"c{index}"), text=text))
     with store.open_store(root, write=False) as txn:
         assert txn.conn.execute("SELECT count(*) FROM binding_texts").fetchone()[0] == 4, "whitespace is not identity"
-    assert [sb.task_row(root, f"t{index}")["source_text"] for index in range(5)] == words
+    assert [sb.task_row(root, f"t{index}")[1]["source_text"] for index in range(5)] == words
     posix = "file \udcff name"  # a POSIX name byte kept as its surrogate
     _bind(root, _row("t-bytes", ref=_ref(client="cb"), text=posix))
     with store.open_store(root, write=False) as txn:
         kind = txn.conn.execute("SELECT typeof(text) FROM binding_texts WHERE digest=?",
                                 (sb.text_digest(posix),)).fetchone()[0]
-    assert kind == "blob" and sb.task_row(root, "t-bytes")["source_text"] == posix
+    assert kind == "blob" and sb.task_row(root, "t-bytes")[1]["source_text"] == posix
     assert sb.text_digest(posix) == hashlib.sha256(posix.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -159,7 +159,7 @@ def test_the_boot_import_merges_archives_and_removes_the_older_lock(tmp_path):
     assert not sb.legacy_path(tmp_path).exists() and not lock.exists()
     assert (tmp_path / "archive" / f"project_task_bindings_{sha}.json").read_bytes() == raw
     assert list(sb.projection(tmp_path)) == ["t1", "t2", "bad"] and sb.projection(tmp_path)["bad"] == "not a row"
-    assert sb.task_row(tmp_path, "t1")["source_text"] == "first words"
+    assert sb.task_row(tmp_path, "t1")[1]["source_text"] == "first words"
     _legacy(tmp_path, {"t1": _row("t1", ref=_ref(), text="first words")})  # the same rows again: nothing moves
     seq = _meta(tmp_path, sb.SEQ)
     assert sb.import_legacy(tmp_path)["inserted"] == 0 and _meta(tmp_path, sb.SEQ) == seq
@@ -184,7 +184,7 @@ def test_an_import_conflict_keeps_the_table_row_and_names_both_values(root):
     _legacy(root, {"t1": _row("t1", project="room-b", chat=202, origin_absent="system")})
     outcome = sb.import_legacy(root)
     assert outcome["conflicts"] == 1
-    row = sb.task_row(root, "t1")
+    row = sb.task_row(root, "t1")[1]
     assert row["project_id"] == "room-a" and row["import_conflict"]["project_id"] == "room-b"
     events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
     assert [event["kept"]["project_id"] for event in events if event["type"] == "binding_import_conflict"] == ["room-a"]
@@ -221,7 +221,7 @@ def test_an_unchanged_return_is_removed_and_an_extended_one_merges(root):
     outcome = sb.import_legacy(root)
     assert outcome["inserted"] == 1 and outcome["archived"] and _meta(root, sb.EXPORT) is None
     assert list(sb.projection(root)) == ["t1", "t2", "old-body"]
-    assert sb.task_row(root, "old-body")["source_text"] == "the older body's bind"
+    assert sb.task_row(root, "old-body")[1]["source_text"] == "the older body's bind"
 
 
 def test_a_missing_expected_return_stays_unavailable_and_is_told_once(root):
@@ -245,8 +245,9 @@ def test_a_damaged_copy_is_named_by_the_export_and_never_fatal(root):
     _bind(root, _row("t1", ref=_ref(), text="kept words"))
     with store.open_store(root, write=True) as txn:
         txn.conn.execute("DELETE FROM binding_texts")
-    row = sb.task_row(root, "t1")
-    assert "source_text" not in row and row["project_id"] == "room-a", "the binding stands without its copy"
+    held, row = sb.task_row(root, "t1")
+    assert held and "source_text" not in row and row["project_id"] == "room-a", "the binding stands without its copy"
+    assert sb.task_row(root, "absent") == (False, None)
     receipt = sb.export_for_older_body(root)
     assert receipt["texts_missing"] == ["t1"] and "source_text" not in json.loads(
         sb.legacy_path(root).read_text())["bindings"]["t1"]

@@ -223,8 +223,8 @@ def test_owner_wait_restoration_uses_its_existing_settlement_owner(restart_case,
 
 @pytest.mark.parametrize("change", ["none", "foreign_transaction", "unreadable_result"])
 def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, monkeypatch, change):  # noqa: F811
-    from ouroboros import projects_registry as registry
     from supervisor import update_merge
+    from tests._bindings import break_bindings, heal_bindings
     from tests.test_project_authority_outages import _resolver, _acknowledged_resolver_restart
 
     monkeypatch.setattr(workers, "ensure_worker_pool_started", lambda **_kw: True)
@@ -233,9 +233,7 @@ def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, 
     assert queue.persist_queue_snapshot()
     _acknowledged_resolver_restart(host.root, queue.PENDING)
     write_task_result(host.root, task["id"], "scheduled", admitted_dispatch="possible")
-    bindings = registry._bindings_path(host.root)
-    bindings.parent.mkdir(parents=True, exist_ok=True)
-    bindings.write_text("{torn")
+    break_bindings(host.root)
     queue.PENDING.clear()
     assert queue.restore_pending_from_snapshot() == 1
     assert update_merge.enqueue_assisted_resolution_task(tx) == task["id"]
@@ -246,6 +244,14 @@ def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, 
         update_merge.write_update_tx({**tx, "target_sha": "different"})
     elif change == "unreadable_result":
         unreadable_result(monkeypatch, task["id"])
+    expiry.reap()
+    assert not queue.RUNNING and not host.attempts
+    # The deadline's owed answer needs the room the bindings name: while they cannot be read it stays owed
+    # (``terminal_delivery.lineage_chat_id`` raises) and the row stays in custody, whatever the transaction says.
+    assert queue.PENDING == [task] and not expiry.frames
+    heal_bindings(host.root)
+    queue.enforce_task_timeouts()  # the next pass hands the marked row to the reaper again
+    assert expiry.jobs.qsize() == 1
     expiry.reap()
     assert not queue.RUNNING and not host.attempts
     if change == "none":

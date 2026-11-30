@@ -118,10 +118,12 @@ def test_a_fixed_row_type_keeps_its_producers_address_and_borrows_no_lineage(sub
 
 
 def _count_store_work(monkeypatch):
-    from ouroboros import store, task_status, task_store
+    """``open_store``: the lineage and task reads the rule makes (bodies, results); ``bindings``: its reads of the
+    bindings' current revision (``store_bindings.projection``, one per resolver: a map served only after it)."""
+    from ouroboros import store_bindings, task_status, task_store
 
     counts = {"open_store": 0, "load_effective_task_result": 0}
-    real_open, real_load = store.open_store, task_status.load_effective_task_result
+    real_open, real_load, real_map = pr.open_store, task_status.load_effective_task_result, store_bindings.projection
 
     def _open(*a, **k):
         counts["open_store"] += 1
@@ -131,10 +133,14 @@ def _count_store_work(monkeypatch):
         counts["load_effective_task_result"] += 1
         return real_load(*a, **k)
 
-    monkeypatch.setattr(store, "open_store", _open)
+    def _map(*a, **k):
+        counts["bindings"] = counts.get("bindings", 0) + 1
+        return real_map(*a, **k)
+
     monkeypatch.setattr(task_store, "open_store", _open)
     monkeypatch.setattr(pr, "open_store", _open)
     monkeypatch.setattr(task_status, "load_effective_task_result", _load)
+    monkeypatch.setattr(store_bindings, "projection", _map)
     return counts
 
 
@@ -159,12 +165,14 @@ def test_a_warm_frame_opens_no_store_and_a_cold_task_id_opens_at_most_once(tmp_p
 
     lineage = {"delegation_role": "subagent", "parent_task_id": "root-1", "root_task_id": "root-1"}
     frame("kid-1", lineage)
+    per_frame = counts.pop("bindings") / 10
     assert counts == {"open_store": 0, "load_effective_task_result": 0}, "a frame carrying its lineage opens nothing"
+    assert per_frame == (2 if through_handler else 1), "one current bindings revision per room rule, nothing more"
     frame("grand-1", {})
     opened = counts["open_store"]
     assert 0 < opened <= 2, "one indexed read per unseen id on the chain (grand-1, mid-1 is bound)"
     frame("grand-1", {})
-    assert counts["open_store"] == opened, "warm frames open nothing"
+    assert counts["open_store"] == opened, "warm frames read no lineage"
     assert counts["load_effective_task_result"] == 0, "the seam never parses a result body"
     assert {a[0][0] for a in sent} == {rooms["a"], rooms["b"]}
 
@@ -232,7 +240,7 @@ def test_a_healthy_warm_frame_still_opens_no_store(tmp_path, monkeypatch):
     counts = _count_store_work(monkeypatch)
     for _ in range(10):
         assert pr.project_chat_for_task_tree(tmp_path, "grand-1") == rooms["b"]
-    assert counts["open_store"] == 0
+    assert counts["open_store"] == 0 and counts["bindings"] == 10, "each frame: its bindings revision, no lineage"
 
 
 def test_an_absent_id_is_read_once_per_resolver(tmp_path, monkeypatch):
@@ -361,9 +369,10 @@ def test_new_quiz_uses_the_same_nearest_ancestor_room_then_keeps_its_publication
     pinned = {'publication_chat_id': 1, 'publication_evidence': 'pre_exposure'}
     assert resolve_quiz_publication(tmp_path, 'great-1', pinned, rooms['b']) == 1
     # An outage may not silently select Main for a new publication; an already-bound one needs no resolver.
-    from ouroboros.projects_registry import _bindings_path
-    _bindings_path(tmp_path).write_text('{')
-    with pytest.raises(ValueError):
+    from ouroboros.store import StoreError
+    from tests._bindings import break_bindings
+    break_bindings(tmp_path)
+    with pytest.raises(StoreError):
         resolve_quiz_publication(tmp_path, 'great-1', {}, 1)
     assert resolve_quiz_publication(tmp_path, 'great-1', pinned, 0) == 1
 

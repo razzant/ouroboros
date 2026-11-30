@@ -13,6 +13,7 @@ from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import queue, workers
 from tests.test_project_hold_recovery import resume_after_app_stop, worker
 from tests.test_swarm_host_admission import host  # noqa: F401
+from tests._bindings import break_bindings, heal_bindings
 from tests._store_shared import unreadable_result
 
 
@@ -41,9 +42,7 @@ def test_known_none_recovers_same_id_after_bindings_outage(host, monkeypatch, pr
     original = copy.deepcopy(admit_main(host, producer))
     assert "_project_admission" not in original
     assert queue.persist_queue_snapshot()
-    path = registry._bindings_path(host.root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("{torn", encoding="utf-8")
+    break_bindings(host.root)
     host.pending.clear()
     queue.restore_pending_from_snapshot()
     sent = worker(host, monkeypatch)
@@ -53,7 +52,7 @@ def test_known_none_recovers_same_id_after_bindings_outage(host, monkeypatch, pr
     assert queue.persist_queue_snapshot()
     host.pending.clear()
     queue.restore_pending_from_snapshot()
-    path.write_text('{"bindings": {}}', encoding="utf-8")
+    heal_bindings(host.root)
     registry._registry_path(host.root).write_text("{still torn", encoding="utf-8")
     resume_after_app_stop(host, original["id"])
     workers.assign_tasks()
@@ -144,9 +143,9 @@ def test_old_main_snapshot_cannot_replay_after_handoff(host, monkeypatch):  # no
     queue.RUNNING.clear()
     workers.WORKERS[0].busy_task_id = None
     queue.QUEUE_SNAPSHOT_PATH.write_bytes(old)
-    registry._bindings_path(host.root).write_text("{torn", encoding="utf-8")
+    break_bindings(host.root)
     queue.restore_pending_from_snapshot()
-    registry._bindings_path(host.root).write_text('{"bindings": {}}', encoding="utf-8")
+    heal_bindings(host.root)
     workers.assign_tasks()
     assert len(sent) == 1
 
@@ -200,8 +199,10 @@ def test_main_steers_healthy_foreign_task_despite_corrupt_registry(host, monkeyp
 @pytest.mark.parametrize("authority", ["registry", "bindings"])
 def test_fresh_main_admission_distinguishes_irrelevant_registry_from_unknown_scope(host, producer, authority):  # noqa: F811
     registry.create_project(host.root, "neighbor")
-    path = registry._registry_path(host.root) if authority == "registry" else registry._bindings_path(host.root)
-    path.write_text("{torn", encoding="utf-8")
+    if authority == "registry":
+        registry._registry_path(host.root).write_text("{torn", encoding="utf-8")
+    else:
+        break_bindings(host.root)
     if authority == "registry":
         row = admit_main(host, producer)
         assert row["_project_scope_none"] is True and row["admitted_dispatch"] == "none"
@@ -244,26 +245,36 @@ def test_early_promotion_refusals_have_positive_never_admitted_evidence(host, re
 
 
 def test_admission_and_revalidation_read_bindings_once_per_operation(host, monkeypatch):  # noqa: F811
+    """One read of the current bindings map per admission and per revalidation pass, however many rows it
+    covers: never a display's last-known map, never a per-task row read beside it."""
+    from ouroboros import store_bindings
     from supervisor.task_admission import revalidate_project_holds
 
     reads = []
-    original = registry._load_bindings
+    projection, task_row = store_bindings.projection, store_bindings.task_row
+
     def counted(root, **kwargs):
-        reads.append(kwargs.get("strict"))
-        return original(root, **kwargs)
-    monkeypatch.setattr(registry, "_load_bindings", counted)
+        reads.append("last_known" if kwargs.get("last_known") else "current")
+        return projection(root, **kwargs)
+
+    def counted_row(root, task_id):
+        reads.append("row")
+        return task_row(root, task_id)
+
+    monkeypatch.setattr(store_bindings, "projection", counted)
+    monkeypatch.setattr(store_bindings, "task_row", counted_row)
     for i in range(8):
         row = {"id": f"main-{i}", "type": "task", "chat_id": 1, "root_task_id": f"main-{i}",
                "origin_message_ref": {"chat_id": 1, "client_message_id": f"origin-{i}"}}
         reads.clear()
         admitted = queue.enqueue_task(row)
-        assert not admitted.get("_admission_blocked") and reads == [True]
+        assert not admitted.get("_admission_blocked") and reads == ["current"]
         admitted["_project_admission_restore_hold"] = {"reason": "project_routing_fence_lookup_failed"}
         write_task_result(host.root, row["id"], "scheduled")
     reads.clear()
     with queue._queue_lock:
         revalidate_project_holds()
-    assert reads == [True]
+    assert reads == ["current"]
     assert all(not row.get("_project_admission_restore_hold") for row in host.pending)
 
 
@@ -352,9 +363,7 @@ def test_host_producer_row_recovers_once_after_bindings_fault(host, monkeypatch,
     assert receipt["status"] == "scheduled" and receipt["host_admission"]["status"] == "accepted"
     assert "admitted_dispatch" not in receipt
     assert queue.persist_queue_snapshot()
-    path = registry._bindings_path(host.root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("{torn", encoding="utf-8")
+    break_bindings(host.root)
     host.pending.clear()
     queue.restore_pending_from_snapshot()
     sent = worker(host, monkeypatch)
@@ -368,7 +377,7 @@ def test_host_producer_row_recovers_once_after_bindings_fault(host, monkeypatch,
     elif veto == "legacy":
         for key in ("_project_scope_none", "admitted_dispatch"):
             host.pending[0].pop(key)
-    path.write_text('{"bindings": {}}', encoding="utf-8")
+    heal_bindings(host.root)
     if not veto:
         resume_after_app_stop(host, tid)
     workers.assign_tasks()

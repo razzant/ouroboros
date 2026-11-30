@@ -19,6 +19,7 @@ from ouroboros.owner_mailbox import (KIND_CARD_INPUT, KIND_OWNER_TEXT, KIND_QUIZ
                                      write_owner_message, write_task_message)
 from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.tools.tool_context import ToolContext
+from tests._bindings import load_bindings, save_bindings
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 ROOT = "root0001"
@@ -86,11 +87,13 @@ def _annotate(tmp_path, client_id, *, action="promote_chat_to_task", status="sch
 
 
 def _bind(tmp_path, task_id=ROOT, **origin):
-    path = tmp_path / "state" / "project_task_bindings.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"bindings": {}}
+    """A binding row exactly as written (its retained copy included), beside the rows the store already holds."""
+    from ouroboros import store_bindings
+
+    store_bindings.prepare(tmp_path)  # the store and its tables, as the first bind of a fresh root makes them
+    data = load_bindings(tmp_path)
     data["bindings"][task_id] = {"task_id": task_id, "project_id": "p", "project_chat_id": -7, **origin}
-    path.write_text(json.dumps(data), encoding="utf-8")
+    save_bindings(tmp_path, data)
 
 
 def _texts(rows):
@@ -172,11 +175,13 @@ def test_schedule_never_reads_dialogue_and_a_render_reads_the_room_once(tmp_path
     import ouroboros.dialogue_store as ds
     import ouroboros.project_dialogue as project_dialogue
 
+    # Arranged before the refusal: the first bind of a fresh root creates its current store, and that first-touch
+    # import (the boot's job on an install) reads the dialogue store's probes; the claims below are about the run.
+    room = _project(tmp_path)
     refuse = _raising(AssertionError("the dialogue store was read"))
     for module, name in ((ds, "iter_probes"), (ds, "annotation_sources"), (project_dialogue, "resolve_owner_message_source"),
                          (chat_chain, "room_rows"), (project_dialogue, "project_origin_rows")):
         monkeypatch.setattr(module, name, refuse)
-    room = _project(tmp_path)
     ref = build_owner_message_ref(chat_id=room, client_message_id="msg-9", ts=TS, text="Go")
     ctx = _ctx(tmp_path, metadata={"origin_message_ref": ref, "root_task_id": ROOT},
                directives=[{"source": "initial_user", "content": "Go"}, {"source": "owner_mailbox", "content": "On"}])
@@ -556,7 +561,7 @@ def test_history_carriers_fall_through_in_order(tmp_path):
     assert (_texts(rows), rows[0]["carrier"], absent) == (["origin text"], "origin_message", "")
     rows, _ = ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
     assert (_texts(rows), rows[0]["carrier"]) == (["binding text"], "binding")
-    (tmp_path / "state" / "project_task_bindings.json").unlink()
+    save_bindings(tmp_path, {"bindings": {}})  # the binding gone: no row, the next carrier speaks
     rows, _ = ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
     assert (_texts(rows), rows[0]["carrier"], rows[0]["source"]) == (["annotated text"], "annotation",
                                                                      "promote_chat_to_task")

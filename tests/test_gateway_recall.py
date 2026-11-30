@@ -20,6 +20,7 @@ from ouroboros import dialogue_recall, dialogue_store as ds
 from ouroboros.gateway import recall
 from ouroboros.gateway.history_contracts import RecallRowResponse, RecallSearchResponse
 from ouroboros.gateway.schema import validate_ingress
+from tests._bindings import break_bindings, save_bindings
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -454,10 +455,9 @@ def _bound_world(root):
                 "text": "archive founding words"}
     ds.append(root, "chat", founding)
     ref = build_owner_message_ref(chat_id=1, client_message_id="", ts="", text=founding["text"])
-    (root / "state").mkdir(exist_ok=True)
-    (root / "state" / "project_task_bindings.json").write_text(json.dumps({"bindings": {
+    save_bindings(root, {"bindings": {
         "bound": {"project_id": project["id"], "project_chat_id": project["chat_id"], "chat_id": project["chat_id"],
-                  "source_ref": ref, "source_text": founding["text"]}}}), encoding="utf-8")
+                  "source_ref": ref, "source_text": founding["text"]}}})
     _say(root, "2026-11-01T10:00:00Z", "archive bound work", chat_id=0, direction="out", task_id="bound")
     _say(root, "2026-11-01T11:00:00Z", "archive loner reply", direction="out", task_id="loner")  # its room needs lineage
     return project
@@ -479,7 +479,7 @@ def _break(root, monkeypatch, source):
 
         monkeypatch.setattr(projects_registry, "list_reserved_projects", strict_broken)
     elif source == "bindings":
-        (root / "state" / "project_task_bindings.json").write_text("{not json", encoding="utf-8")
+        break_bindings(root)
     elif source == "lineage":
         monkeypatch.setattr(projects_registry, "_read_lineage", lambda *_a, **_kw: None)
     else:
@@ -533,7 +533,7 @@ def test_the_door_tells_an_import_still_running_from_an_observed_edit(tmp_path, 
 
 
 
-@pytest.mark.parametrize("damage", ["registry removed beside its witness", "registry malformed", "bindings malformed"])
+@pytest.mark.parametrize("damage", ["registry removed beside its witness", "registry malformed", "bindings unreadable"])
 def test_a_read_scoped_to_a_room_never_certifies_an_absence_it_could_not_check(tmp_path, damage):
     from ouroboros import room_appearances
     from ouroboros.tools.control_runtime import _chat_history
@@ -551,7 +551,7 @@ def test_a_read_scoped_to_a_room_never_certifies_an_absence_it_could_not_check(t
     elif damage == "registry malformed":
         registry.write_text("{not json", encoding="utf-8")
     else:
-        (tmp_path / "state" / "project_task_bindings.json").write_text("{not json", encoding="utf-8")
+        break_bindings(tmp_path)
     door = _search(tmp_path, "archive bound", room_id=alpha)  # typed: never an escaping exception
     assert door["total"] is None and door["rows"] == [] and sum("rooms_unreadable" in gap for gap in door["gaps"]) == 1
     mind = str(_chat_history(SimpleNamespace(drive_root=tmp_path, task_metadata={}, pending_events=[], task_id="t"),
@@ -569,8 +569,7 @@ def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_pat
     for many in (2, 8):
         bindings = {f"task{n}": {"project_id": project["id"], "project_chat_id": project["chat_id"],
                                  "chat_id": project["chat_id"]} for n in range(many)}
-        (tmp_path / "state" / "project_task_bindings.json").write_text(json.dumps({"bindings": bindings}),
-                                                                         encoding="utf-8")
+        save_bindings(tmp_path, {"bindings": bindings})
         for n in range(many):
             _say(tmp_path, f"2026-11-0{many}T10:0{n}:00Z", f"archive{many} bound {n}", chat_id=0, direction="out",
                  task_id=f"task{n}")
