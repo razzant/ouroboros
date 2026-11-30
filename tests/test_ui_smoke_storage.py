@@ -90,6 +90,7 @@ _FOCUS_RING = """(place) => {
             around: [tray.top - ring.top, ring.right - tray.right, ring.bottom - tray.bottom, tray.left - ring.left],
             clear: [before ? ring.top - box(before).bottom : null, after ? box(after).top - ring.bottom : null]};
 }"""
+_CARET_MOTION = "(selector) => getComputedStyle(document.querySelector(selector), '::before').transitionDuration"
 # Folders of deleted projects: its step below the trays, where its name starts against the card's content edge, its lines.
 _DELETED_FOLD = """() => {
     const fold = document.querySelector('[data-storage-deleted]');
@@ -220,6 +221,20 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         gaps = [gap for gap in ring["clear"] if gap is not None]
         if not ring["drawn"] or min(ring["around"]) < 0 or max(ring["around"]) - min(ring["around"]) > 1 or not gaps or min(gaps) < 0:
             problems.append(f"the focus ring does not follow the folder's tray inside its gaps: {ring}")
+        # Under reduced motion the shared caret turns at once for every consumer, Storage's folders and Costs' Budget
+        # limits; allowed motion keeps its turn (D3).
+        page.emulate_media(reduced_motion="reduce")
+        turns = {"Storage": page.evaluate(_CARET_MOTION, ".storage-folder > details > summary")}
+        page.locator('[data-dashboard-tab="costs"]').click()
+        budget = ".costs-budget details.ui-disclosure > summary"
+        page.locator(budget).first.wait_for()
+        turns["Budget limits"] = page.evaluate(_CARET_MOTION, budget)
+        page.emulate_media(reduced_motion="no-preference")
+        if page.evaluate(_CARET_MOTION, budget) == "0s":
+            problems.append("the caret no longer turns when motion is allowed")
+        problems.extend(f"the {where} caret turns under reduced motion ({duration})" for where, duration in turns.items() if duration != "0s")
+        page.locator('[data-dashboard-tab="storage"]').click()
+        expect(page.locator('[data-storage-place="model_calls"] > .storage-folder-fold')).to_have_attribute("open", "")
         # Folders of deleted projects starts at the card's edge a step under the trays, in either direction (D2).
         _check_deleted_fold(page.evaluate(_DELETED_FOLD), problems, "1100 left to right")
         was = page.evaluate("() => document.documentElement.getAttribute('dir')")
