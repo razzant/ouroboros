@@ -559,8 +559,8 @@ class _Call:
         text = take() if take is not None and self.told_beyond != self.conversation else None
         if text is None:
             return
-        self.told_beyond = self.conversation
         await self.host.record_fact(text)
+        self.told_beyond = self.conversation  # after the record: a cancelled one is told again
         self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
                                           "_canonical": True})
         self.delivery_due.set()

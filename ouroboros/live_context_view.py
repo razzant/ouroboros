@@ -144,13 +144,18 @@ def beyond_window_fact(host):
     if not window or not held or held <= window:
         return None
     unit = ("tokens by the engine's own count" if facts.basis == 'provider'
-            else "units of the host's own estimate, which counts no audio")
-    known = (f" The largest input this engine is recorded to have accepted is {facts.accepted_input_tokens:,} tokens."
+            else "units of the host's own estimate (it counts no audio)")
+    status = getattr(host, '_held_status', 'completed')
+    answer = "last completed answer" if status == 'completed' else f"latest answer receipt ({status})"
+    known = (f" This engine's catalogue records an accepted input of {facts.accepted_input_tokens:,} tokens."
              if facts.accepted_input_tokens else "")
-    return (f"This call's connection held {held:,} {unit} on its last completed answer, past this engine's declared "
-            f"window of {window:,}. Nothing was cut.{known} How well the engine keeps the earliest words past its "
-            "window is not measured; this room's record keeps every word and memory_read reads it. Folding my memory "
-            "into my own shorter tellings lets a fresh connection fit.")
+    # Only what the host did and what the engine reported: an engine may drop or compress early words past its window
+    # (Gemini's own compression starts at its trigger), and the host is not told which.
+    return (f"This call's connection held {held:,} {unit} on its {answer}, past this engine's declared window of "
+            f"{window:,}. Since it opened, the host has removed nothing from it; whether the engine still keeps the "
+            f"earliest words past its window, or compresses them, it does not report.{known} This room's record keeps "
+            "every word and memory_read reads it. Folding my memory into my own shorter tellings lets a fresh "
+            "connection fit.")
 
 
 def serving_delivery_fits(host, rows, schemas):
@@ -274,7 +279,7 @@ def record_response_context(host, key, usage, raw_usage, status):
     if measured:
         if host._held_input:
             host._growth = max(host._growth, measured - host._held_input)
-        host._held_input = measured
+        host._held_input, host._held_status = measured, status
         host._history_at_receipt = host._history_estimate()
         host._serving_history_at_receipt = host._serving_history_estimate()
 

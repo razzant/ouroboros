@@ -467,3 +467,21 @@ def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_
     sent = fallback_call_tool_results(host, rows, host.schemas) or rows
     assert out == [chosen, unasked] and chosen["result"] in sent[0]["content"]
     assert (unasked["result"] in sent[1]["content"]) is not source_saved
+
+
+@pytest.mark.parametrize("engine", ["openai", "gemini"])
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+def test_the_beyond_window_fact_claims_only_what_the_host_did_and_the_engine_reported(host_world, engine, status):
+    """Past its declared window (EDGEREV1 Opus F-C, Neon F10c, Astra 8): the fact names the receipt that crossed it
+    (a completed answer only when it was one), says what the host did since the connection opened, never that nothing
+    was cut, since Gemini's own compression starts at its trigger and no engine reports what it keeps."""
+    from dataclasses import replace
+    from ouroboros.live_context_view import beyond_window_fact, record_response_context
+    host = host_world.host
+    window = 290_666 if engine == "openai" else 118_000
+    host.model = replace(host.model, facts=replace(host.model.facts, basis="provider", acceptance_can_raise=True,
+                                                 conversation_window_tokens=window))
+    record_response_context(host, "receipt", {"text_input_tokens": window + 1000}, {"input_tokens": window + 1000}, status)
+    fact = beyond_window_fact(host)
+    assert fact and f"{window + 1000:,}" in fact and "Nothing was cut" not in fact
+    assert ("last completed answer" in fact) is (status == "completed"), fact
