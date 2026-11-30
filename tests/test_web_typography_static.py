@@ -183,6 +183,27 @@ def test_no_uppercase_label_pattern_in_any_sheet() -> None:
     )
 
 
+def test_every_font_weight_is_on_the_published_scale(tmp_path) -> None:
+    """The type ladder publishes three weights (docs/DESIGN.md design bible, "Type": 400 to read, 500 for a status word,
+    a root's title or a setting's name, 600 for labels, controls and a setting's value): a big figure stays the main
+    element by its size, never by an in-between weight (#4375 item 4, owner 27.11.2026). Weights are read exactly as the
+    physical report reads the scale (devtools/ui_physical_checks.py), and they carry no recorded debt there."""
+    import devtools.ui_physical_checks as checks
+
+    def weights(web: pathlib.Path) -> list[tuple[str, str, list[int]]]:
+        literals = checks.scale_literals(checks.first_party_sheets(web), web.parent)
+        return sorted((sheet, value, lines) for (sheet, prop, value), lines in literals.items() if prop == "font-weight")
+
+    assert weights(WEB) == [], f"a first-party weight outside 400, 500 and 600: {weights(WEB)}"
+    debt = checks.read_debt(checks.DEBT_PATH)
+    assert debt is not None and not [key for key in debt if key[1] == "font-weight"], "weights keep no debt"
+    specimen = tmp_path / "web"
+    specimen.mkdir()
+    (specimen / "page.css").write_text(".a { font-weight: 650; }\n.b { font-weight: 600; }\n/* font-weight: 700 */\n"
+                                       ".c { font-weight: bold; }\n.d { font-weight: inherit; }\n", encoding="utf-8")
+    assert weights(specimen) == [("web/page.css", "650", [1]), ("web/page.css", "bold", [4])]
+
+
 # ---------------------------------------------------------------------------
 # Token hygiene: declared <-> used, in both directions
 # ---------------------------------------------------------------------------

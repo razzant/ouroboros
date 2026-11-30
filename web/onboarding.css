@@ -124,7 +124,7 @@ textarea::placeholder {
   margin: 0;
   font-size: var(--type-page);
   line-height: var(--line-title);
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: 0;
 }
 
@@ -173,7 +173,7 @@ textarea::placeholder {
   color: var(--status-neutral-fg);
   font-size: var(--type-meta);
   line-height: 1;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: 0.04em;
 }
 
@@ -224,7 +224,7 @@ textarea::placeholder {
   margin: 0 0 6px;
   font-size: var(--type-page);
   line-height: var(--line-title);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .step-copy {
@@ -476,7 +476,7 @@ textarea::placeholder {
   color: var(--status-neutral-fg);
   font-size: var(--type-meta);
   line-height: var(--line-meta);
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: 0.02em;
 }
 
