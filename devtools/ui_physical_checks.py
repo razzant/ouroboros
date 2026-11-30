@@ -39,12 +39,14 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
    of it that shows, since a press there operates it. A box counts by the part of it that shows, inside the window and
    every box whose overflow cuts it (up to a fixed box; a row scrolled wholly out of its feed is not shown). A layer
    lies on a control where a press at one of nine points across the overlap of those parts lands on the layer and,
-   under the box the layer floats in, on the control. A notice or a floating command lying on another control warns
-   with both, their boxes, the overlap, the points it takes and at how many of nine points across the control a press
-   still reaches it; what a menu or a sheet lies over is counted beside it, never warned and its reach not read (a
-   frame cannot tell how long it owns the interaction). Counts are of overlaps, a layer's with a control. A walk that
-   met none of these layers measured nothing (``not_run``), and a page that does not open leaves it incomplete, as it
-   does the line's; so does a page whose cover read fails, named with its error, while its line stays measured.
+   under the box the layer floats in, on the control. A notice or a floating command lying on a control that a press
+   reaches at none of the nine points read across it (a sampling limit: nine points, not every pixel) leaves it
+   unreachable and warns, with both, their boxes, the overlap and the points it takes; one over part of a control a
+   press still reaches is a fact beside the result, with that reach, and reads clean. What a menu or a sheet lies over
+   is counted beside it, never warned and its reach not read (a frame cannot tell how long it owns the interaction).
+   Counts are of overlaps, a layer's with a control. A walk that met none of these layers measured nothing
+   (``not_run``), and a page that does not open leaves it incomplete, as it does the line's; so does a page whose cover
+   read fails, named with its error, while its line stays measured.
 
     python devtools/ui_physical_checks.py [--url http://127.0.0.1:8765] [--engine chromium|webkit]
         [--viewport 1280x860 --viewport 390x844] [--window-chrome TOP,START[,MID]] [--out report.json]
@@ -474,13 +476,14 @@ LIES_ON = ("notice", "floating command")  # they leave other controls reachable;
 
 
 def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
-    """What covers what, from measurements: a notice or a floating command lying on another available control warns
-    with both, their boxes, the overlap, the points it takes and how many points across the control a press still
-    reaches; what a menu or a sheet lies over is counted beside it and never warns (its reach is not read). Counts are
-    of overlaps, a layer's with a control: two notices on one control are two. Every layer measured is in the
-    observations with its box. A walk that met none of these layers measured nothing (not_run); a page that did not
-    open, or whose cover read failed (named with its error), leaves it incomplete (not_run unless something already
-    lies on a control); a page no row opens is named."""
+    """What covers what, from measurements: a notice or a floating command lying on an available control that a press
+    reaches at none of the nine points read across it leaves that control unreachable and warns, with both, their
+    boxes, the overlap and the points it takes; one over part of a control a press still reaches is a fact with that
+    reach, named in the reason, and reads clean. What a menu or a sheet lies over is counted beside it and never warns
+    (its reach is not read). Counts are of overlaps, a layer's with a control: two notices on one control are two.
+    Every layer measured is in the observations with its box. A walk that met none of these layers measured nothing
+    (not_run); a page that did not open, or whose cover read failed (named with its error), leaves it incomplete
+    (not_run unless a control is already left unreachable); a page no row opens is named."""
     if unavailable:
         return result("floating_cover", NOT_RUN, unavailable)
     views = measured or []
@@ -492,6 +495,8 @@ def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
             seen.append({**where, "box": layer["box"], "over": len(layer["over"])})
             if layer["kind"] in LIES_ON:
                 lying += [{**where, "cover_box": layer["box"], **control, "lies_on": True} for control in layer["over"]]
+    unreached = [row for row in lying if not row.get("reachable")]
+    reach = sorted(row["reachable"] for row in lying if row.get("reachable"))
     drawn = [view for view in views if "layers" in view]
     missing = [{"page": v["page"], "viewport": v["viewport"], "missing": v["missing"]} for v in views if v.get("missing")]
     unread = [{"page": v["page"], "viewport": v["viewport"], "cover_error": v["cover_error"]} for v in views if v.get("cover_error")]
@@ -500,23 +505,25 @@ def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
     walked = (f"{', '.join(f'{kinds[kind]} {kind}(s)' for kind in KINDS if kinds[kind])} on {len(drawn)} page view(s), "
               f"against {sum(view.get('available', 0) for view in drawn)} available control(s)")
     notes = "".join(f"; {note}" for note in (
+        reach and f"{len(reach)} overlap(s) cover part of a control, each still reached at "
+                  f"{reach[0]}{f' to {reach[-1]}' if reach[-1] != reach[0] else ''} of 9 points",
         allowed and f"{allowed} overlap(s) with a menu or a sheet, which may cover what lies under it while it owns "
                     "the interaction",
         missing and f"{len(missing)} page view(s) did not open",
         unread and f"{len(unread)} page view(s) not measured ({unread[0]['cover_error']})",
         unwalked and f"not walked: {', '.join(sorted({row['page'] for row in unwalked}))} (no sidebar row opens it)") if note)
     facts = lying + seen + missing + unread + unwalked
-    if lying:
-        unreached = sum(1 for row in lying if not row["reachable"])
-        return result("floating_cover", WARN, f"{len(lying)} overlap(s) of a notice or a floating command on an available "
-                      f"control, {unreached} of them on one reached at none of the points read; {walked}{notes}", facts)
+    rule = "an available control that a press reaches at none of the nine points read across it"
+    if unreached:
+        return result("floating_cover", WARN, f"{len(unreached)} overlap(s) of a notice or a floating command on {rule}; "
+                      f"{walked}{notes}", facts)
     if not seen:
         return result("floating_cover", NOT_RUN, f"no notice, floating command, menu or sheet on the {len(drawn)} page "
                       f"view(s) drawn: nothing to measure{notes}", facts)
     if missing or unread:
-        return result("floating_cover", NOT_RUN, f"incomplete: no notice or floating command lies on another available "
-                      f"control; {walked}{notes}", facts)
-    return result("floating_cover", CLEAN, f"no notice or floating command lies on another available control; {walked}{notes}", facts)
+        return result("floating_cover", NOT_RUN, f"incomplete: no notice or floating command lies on {rule}; "
+                      f"{walked}{notes}", facts)
+    return result("floating_cover", CLEAN, f"no notice or floating command lies on {rule}; {walked}{notes}", facts)
 
 
 # ---- the report ----------------------------------------------------------------------------------------------------------

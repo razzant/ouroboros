@@ -4,7 +4,9 @@ never clean, what was not measured is said, and the run exits 0 whatever it find
 and cover checks are judged from measurements in the shape the page's scripts return (their browser side is
 test_ui_physical_checks_browser.py), and the scale check reads sheets written for the case. The cover check follows
 DESIGN §10 "Layers and dismissal" (owner decision 30.11.2026): a notice or a floating command leaves other available
-controls reachable, and a menu or sheet may cover what lies under it while it owns the interaction."""
+controls reachable, and a menu or sheet may cover what lies under it while it owns the interaction. It warns where a
+press reaches a control under a notice or a floating command at none of the nine points read across it; a partial
+overlap is a fact with its reach."""
 from __future__ import annotations
 
 import builtins
@@ -286,20 +288,27 @@ def _lying(found):
     return [(row["kind"], row["cover"], row["control"], row["reachable"]) for row in found["observations"] if row.get("lies_on")]
 
 
-def test_a_notice_or_a_floating_command_on_another_control_warns_with_both_and_their_boxes():
+def test_a_notice_or_a_floating_command_warns_where_it_leaves_a_control_reached_at_none_of_its_points():
     found = checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Close search (Esc)")))])
     assert found["status"] == "warn" and found["reason"].startswith(
-        "1 overlap(s) of a notice or a floating command on an available control, 1 of them on one reached at none of the "
-        "points read; 1 notice(s) on 1 page view(s), against 40 available control(s)"), found
+        "1 overlap(s) of a notice or a floating command on an available control that a press reaches at none of the "
+        "nine points read across it; 1 notice(s) on 1 page view(s), against 40 available control(s)"), found
     assert found["observations"][0] == {
         "page": "chat", "viewport": "v", "kind": "notice", "cover": "Search failed", "cover_box": [900.0, 76.0, 360.0, 48.0],
         "control": "Close search (Esc)", "box": [1180.0, 84.0, 30.0, 30.0], "overlap": [1180.0, 84.0, 30.0, 30.0],
         "taken": 9, "reachable": 0, "lies_on": True}
-    # On a corner of a larger control it still lies on it: the reach the control keeps elsewhere is said beside it.
+    # On a corner of a larger control a press still reaches elsewhere (a photo's ••• on its opener): the overlap and
+    # that reach are facts and named in the reason, and the control stays reachable, so it reads clean.
     photo = _layer("floating command", "Photo actions", _over("Open photo", reachable=8), box=(183.0, 307.0, 30.0, 30.0))
     corner = checks.judge_cover([_screen(photo)])
-    assert corner["status"] == "warn" and _lying(corner) == [("floating command", "Photo actions", "Open photo", 8)], corner
-    assert "0 of them on one reached at none" in corner["reason"], corner
+    assert corner["status"] == "clean" and _lying(corner) == [("floating command", "Photo actions", "Open photo", 8)], corner
+    assert corner["reason"].startswith("no notice or floating command lies on an available control that a press reaches "
+                                       "at none of the nine points read across it; 1 floating command(s)"), corner
+    assert "; 1 overlap(s) cover part of a control, each still reached at 8 of 9 points" in corner["reason"], corner
+    # Beside a control left unreachable the partial overlaps are said all the same, their reach as a range.
+    both = checks.judge_cover([_screen(photo, _layer("notice", "Search failed", _over("Find"), _over("Copy", reachable=3)))])
+    assert both["status"] == "warn" and both["reason"].startswith("1 overlap(s) of a notice"), both
+    assert "2 overlap(s) cover part of a control, each still reached at 3 to 8 of 9 points" in both["reason"], both
     # The counts are of overlaps, a layer's with a control: two notices on one control are two.
     twice = checks.judge_cover([_screen(_layer("notice", "Saved", _over("Find")), _layer("notice", "Search failed", _over("Find")))])
     assert twice["reason"].startswith("2 overlap(s) of a notice or a floating command on an available control"), twice
@@ -311,8 +320,9 @@ def test_a_notice_clear_of_controls_and_a_sheet_over_what_lies_under_it_read_cle
                     _layer("menu", "Photo actions"))
     found = checks.judge_cover([clear, sheet])
     assert found["status"] == "clean" and found["reason"].startswith(
-        "no notice or floating command lies on another available control; 1 notice(s), 1 menu(s), 1 sheet(s) on 2 page "
-        "view(s), against 80 available control(s); 2 overlap(s) with a menu or a sheet"), found
+        "no notice or floating command lies on an available control that a press reaches at none of the nine points read "
+        "across it; 1 notice(s), 1 menu(s), 1 sheet(s) on 2 page view(s), against 80 available control(s); 2 overlap(s) "
+        "with a menu or a sheet"), found
     assert [(row["kind"], row["cover"], row["over"]) for row in found["observations"]] == [
         ("notice", "Saved", 0), ("sheet", "Search this chat", 2), ("menu", "Photo actions", 0)]
     # What the sheet lies over is allowed for a menu or a sheet alone: the same place under a notice warns.
@@ -327,7 +337,8 @@ def test_nothing_measured_is_not_run_and_never_clean():
         nothing = checks.judge_cover(views)
         assert nothing["status"] == "not_run" and "nothing to measure" in nothing["reason"], nothing
     assert checks.judge_cover(None, "no page to draw")["reason"] == "no page to draw"
-    # A page that did not open leaves the walk incomplete, not clean; a notice already on a control still warns.
+    # A page that did not open leaves the walk incomplete, not clean; a control a notice already leaves unreachable
+    # still warns.
     clear = _screen(_layer("notice", "Saved"))
     incomplete = checks.judge_cover([clear, shut])
     assert incomplete["status"] == "not_run" and incomplete["reason"].startswith("incomplete:"), incomplete
@@ -345,7 +356,7 @@ def test_a_page_whose_cover_read_failed_leaves_the_walk_incomplete_and_names_the
     assert {"page": "files", "viewport": "v", "cover_error": failed["cover_error"]} in found["observations"]
     alone = checks.judge_cover([failed])
     assert alone["status"] == "not_run" and "injected" in alone["reason"], alone
-    # Something already lying on a control still warns, whatever another page could not read.
+    # A control already left unreachable still warns, whatever another page could not read.
     assert checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Close"))), failed])["status"] == "warn"
 
 

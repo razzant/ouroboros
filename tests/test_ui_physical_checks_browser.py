@@ -4,11 +4,14 @@ measured and warns, whether it moved a little or a whole row down, in the macOS 
 first row is Find a project and +, never Main's card under it. In Telegram's fullscreen a section's row holds what the
 layout keeps on it (the drawer picture, and the action where the row has room), so the action a narrow row puts under
 it is said and not compared, and either one moved off the row warns. The cover check's browser side (COVER_JS; DESIGN §10
-"Layers and dismissal", owner decision 30.11.2026) reads what a press meets: a notice or a floating command lying on
-another control warns, also a stack that takes the pointer itself and a ••• lifted in its own box, while a held notice,
-a floating command on its own bar's pad and a sheet over what lies under it do not; a cover read that fails on a page
-leaves that page's line measured and the cover not_run with the error. WebKit is the engine of the desktop
-app's window, Chromium the bundled one; a missing engine skips unless OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
+"Layers and dismissal", owner decision 30.11.2026) reads what a press meets: a notice or a floating command on a control
+a press reaches at none of the nine points read warns (also a stack that takes the pointer itself, a switch pressed on
+its label, the strip a scrolling feed leaves of a row), while one over part of a control a press still reaches (a •••
+lifted in its own box over its photo's opener, ↓ over a corner of a row's control) is said with that reach, and a held
+notice, a floating command on its own bar's pad and a sheet over what lies under it (a dialog its backdrop carries
+among them) warn of nothing; a disabled, inert or transparent-boxed control is not available, and a cover read that
+fails on a page leaves that page's line measured and the cover not_run with the error. WebKit is the engine of the
+desktop app's window, Chromium the bundled one; a missing engine skips unless OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
 from __future__ import annotations
 
 import os
@@ -188,13 +191,13 @@ def layers(found):
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_a_notice_or_a_floating_command_on_a_control_warns_and_a_sheet_may_cover_what_lies_under_it(engine):
+def test_a_control_left_unreachable_under_a_notice_or_a_floating_command_warns_and_a_sheet_may_cover_what_lies_under_it(engine):
     notice, latest = ("notice", "Search failed"), ("floating command", "Scroll to latest message")
     with browser(engine) as instance:
         # Clear of every control, and ↓ on its own bar over a row the bar already hides: both measured, neither warns.
         calm = cover(instance)
         assert calm["status"] == "clean" and layers(calm) == [(*notice, 0), (*latest, 0)], (engine, calm)
-        # A control under the notice: warned with both boxes, reached at none of its points.
+        # A control wholly under the notice: reached at none of its points, warned with both boxes.
         under = cover(instance, "#find { left: 760px; top: 85px; }")
         assert under["status"] == "warn" and lying(under) == [(*notice, "Find", 0)], (engine, under)
         row = next(row for row in under["observations"] if row.get("lies_on"))
@@ -204,12 +207,14 @@ def test_a_notice_or_a_floating_command_on_a_control_warns_and_a_sheet_may_cover
         assert held["status"] == "clean" and layers(held) == [(*latest, 0)], (engine, held)
         cut = cover(instance, "#find { left: 700px; top: 140px; } .toast-stack { pointer-events: auto; padding: 0 0 62px 44px; }")
         assert lying(cut) == [(*notice, "Find", 0)], (engine, cut)
-        # ••• floats in its own positioned box over a corner of the photo's opener, which a press still reaches elsewhere.
+        # ••• floats in its own positioned box over a corner of the photo's opener, which a press still reaches elsewhere:
+        # said with that reach, and the opener stays reachable.
         photo = cover(instance, ".tile { display: block; }")
-        assert lying(photo) == [("floating command", "Photo actions", "Open photo", 8)], (engine, photo)
-        # ↓ off its bar, over a row: it lies on the row's control.
+        assert photo["status"] == "clean" and lying(photo) == [("floating command", "Photo actions", "Open photo", 8)], (
+            engine, photo)
+        # ↓ off its bar, over a row: it lies on a corner of the row's control, which a press still reaches at 3 points.
         off_bar = cover(instance, ".float { top: -45px; } #reply { bottom: 70px; }")
-        assert lying(off_bar) == [(*latest, "Reply", 3)], (engine, off_bar)
+        assert off_bar["status"] == "clean" and lying(off_bar) == [(*latest, "Reply", 3)], (engine, off_bar)
         # A sheet over what lies under it is said, never warned; its own close is its own. What lies under it may lie
         # covered, so where a press still reaches it is not read (it is for the notice's Find above).
         view, sheet = reading(instance, css=".sheet { display: block; }")
