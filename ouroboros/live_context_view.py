@@ -106,8 +106,8 @@ def serving_frame(host):
 
 
 def renewal_due(host):
-    """Held input + pending history + growth + the frame's reserve against its window (``serving_frame``). The public
-    frame is due at equality; a serving one serves equality and is due one past it."""
+    """Held input + pending history + growth + the frame's reserve against its window (``serving_frame``); equality
+    serves in both frames, so one past it is due."""
     import math
     facts = host.model.facts
     window, reserve = serving_frame(host)
@@ -117,7 +117,7 @@ def renewal_due(host):
     held = host._held_input or math.ceil(host._selected_raw_estimate * density)
     pending = math.ceil(max(0, host._history_estimate() - host._history_at_receipt) * density)
     need = held + pending + host._growth + reserve
-    return need > window if host.state.get('serving_policy') else need >= window
+    return need > window  # equality serves; a fit at the edge keeps its whole reserve (#4515)
 
 
 def refit_snapshot(host):
@@ -252,19 +252,25 @@ def record_response_context(host, key, usage, raw_usage, status):
     facts = host.model.facts
     axes = [usage.get(axis) for axis in ('text_input_tokens', 'audio_input_tokens', 'image_input_tokens', 'video_input_tokens')]
     total = max(input_token_witness(raw_usage) or 0, sum(value for value in axes if type(value) is int and value >= 0))
-    supported = not (facts.basis == 'provider' and not facts.acceptance_can_raise
-                     and facts.conversation_window_tokens and total > facts.conversation_window_tokens)
+    bounded = facts.basis == 'provider' and not facts.acceptance_can_raise
+    # Physically possible: up to the engine's documented input (else what it accepted), so a cold-admitted prompt above
+    # the window (e01, 118,821) teaches the density and asks for a fresh fit; aggregated multi-pass records beyond it
+    # stay out. Acceptance is still learned only within the window. A route without a declared window bounds nothing.
+    window = facts.conversation_window_tokens
+    single = getattr(host, '_engine_input_tokens', None) or facts.accepted_input_tokens or 0
+    supported = not (bounded and window and total > max(window, single))
     host._record_text_density(key, usage if supported else {}, raw_usage if supported else {})
     if status in {'completed', 'interrupted'}:
         record_live_exposure(host, key)
-    if status == 'completed' and supported:
+    if status == 'completed' and not (bounded and window and total > window):
         from ouroboros.realtime_setup import observe_live_input
         observe_live_input(host, raw_usage)
     measured = 0
     if facts.basis == 'estimator':
         measured = host._selected_raw_estimate + max(0, host._text_estimate() - host._selected_text_estimate)
-    elif supported and any(value is not None for value in axes) and all(value is None or type(value) is int and value >= 0 for value in axes):
-        measured = sum(value or 0 for value in axes)
+    elif supported and total and all(value is None or type(value) is int and value >= 0 for value in axes):
+        # A validated native total is held with or without a modality split; only text evidence teaches density.
+        measured = total  # the engine's own prompt count when its modality split leaves framing out (G14: 1.5k)
     if measured:
         if host._held_input:
             host._growth = max(host._growth, measured - host._held_input)

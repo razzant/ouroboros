@@ -129,7 +129,7 @@ def test_a_provider_route_serves_its_window_and_asks_a_fresh_fit_one_past_it():
     facts = RouteFacts(conversation_window_tokens=290_666, working_reserve_tokens=10_000, basis='provider')
     due = lambda held, **kw: renewal_due(planning_host(facts, held=held - 70, growth=70, **kw))
     assert (due(280_666), due(290_666), due(290_667)) == (False, False, True)
-    assert (due(280_665, serving=False), due(280_666, serving=False)) == (False, True)
+    assert (due(280_666, serving=False), due(280_667, serving=False)) == (False, True)  # public frame: equality serves
     declared = WindowRecord('route', total=WindowLimit(290_666, 'total', 'catalog'), reserve=12_485)
     assert (due(290_666, record=declared), due(290_667, record=declared)) == (False, True)
     accepted = WindowRecord('route', input=WindowLimit(296_494, 'input', 'accepted'), reserve=65_536)
