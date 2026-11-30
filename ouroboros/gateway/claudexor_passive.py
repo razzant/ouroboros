@@ -169,11 +169,56 @@ def _read_quota_payload(
     return payload
 
 
-def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> dict[str, Any]:
+def _acquire_in_flight(
+    key: tuple[str, str | None, str, int], *, join: bool = True,
+) -> tuple[Future, bool]:
+    with _PASSIVE_LOCK:
+        current = _PASSIVE_IN_FLIGHT.get(key)
+        if join and current is not None and not current.done():
+            return current, False
+        shared = Future()
+        shared.set_running_or_notify_cancel()
+        if current is None or current.done():
+            _PASSIVE_IN_FLIGHT[key] = shared
+        return shared, True
+
+
+def _run_in_flight(
+    key: tuple[str, str | None, str, int],
+    shared: Future,
+    *,
+    home: Path,
+    model: str | None,
+    request_kind: str,
+) -> None:
+    try:
+        result = _read_quota_payload(home=home, model=model, request_kind=request_kind)
+    except BaseException as exc:
+        with _PASSIVE_LOCK:
+            if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                del _PASSIVE_IN_FLIGHT[key]
+        if not shared.done():
+            shared.set_exception(exc)
+    else:
+        with _PASSIVE_LOCK:
+            if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                del _PASSIVE_IN_FLIGHT[key]
+        if not shared.done():
+            shared.set_result(result)
+    finally:
+        with _PASSIVE_LOCK:
+            if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                del _PASSIVE_IN_FLIGHT[key]
+
+
+def _quota_payload(
+    *, model: str | None = None, request_kind: str = "text", join: bool = True,
+) -> dict[str, Any]:
     """Owned-only authenticated GETs; no handshake, diagnosis, refresh or wake.
 
     Concurrent callers in this process for the same ``(owned_config_dir, model,
-    request_kind, account_read_revision)`` join one in-flight two-facet read,
+    request_kind, account_read_revision)`` join one in-flight two-facet read
+    (``join=False`` starts a fresh read without reusing a pre-request flight),
     receive independent deep copies fenced against concurrent account writes,
     and never cache a completed answer.
     """
@@ -182,49 +227,13 @@ def _quota_payload(*, model: str | None = None, request_kind: str = "text") -> d
     home = Path(owned_config_dir())
     revision = _account_revision()
     key = (str(home), model, request_kind, revision)
-    with _PASSIVE_LOCK:
-        current = _PASSIVE_IN_FLIGHT.get(key)
-        if current is not None and not current.done():
-            shared, owner = current, False
-        else:
-            shared = Future()
-            shared.set_running_or_notify_cancel()
-            _PASSIVE_IN_FLIGHT[key] = shared
-            owner = True
+    shared, owner = _acquire_in_flight(key, join=join)
     if owner:
-        try:
-            result = _read_quota_payload(home=home, model=model, request_kind=request_kind)
-        except BaseException as exc:
-            with _PASSIVE_LOCK:
-                if _PASSIVE_IN_FLIGHT.get(key) is shared:
-                    del _PASSIVE_IN_FLIGHT[key]
-            shared.set_exception(exc)
-        else:
-            with _PASSIVE_LOCK:
-                if _PASSIVE_IN_FLIGHT.get(key) is shared:
-                    del _PASSIVE_IN_FLIGHT[key]
-            shared.set_result(result)
-        finally:
-            with _PASSIVE_LOCK:
-                if _PASSIVE_IN_FLIGHT.get(key) is shared:
-                    del _PASSIVE_IN_FLIGHT[key]
+        _run_in_flight(key, shared, home=home, model=model, request_kind=request_kind)
     return _fence_accounts(copy.deepcopy(shared.result()), revision)
 
 
 _DEFAULT_QUOTA_PAYLOAD = _quota_payload
-
-
-def _in_flight_future(
-    revision: int, *, model: str | None = None, request_kind: str = "text",
-) -> Future | None:
-    if _quota_payload is not _DEFAULT_QUOTA_PAYLOAD:
-        return None
-    from ouroboros.claudexor_daemon import owned_config_dir
-
-    key = (str(Path(owned_config_dir())), model, request_kind, revision)
-    with _PASSIVE_LOCK:
-        current = _PASSIVE_IN_FLIGHT.get(key)
-        return current if current is not None and not current.done() else None
 
 
 async def await_quota_payload(
@@ -234,13 +243,38 @@ async def await_quota_payload(
     request_kind: str = "text",
     to_thread: Callable[..., Any] = asyncio.to_thread,
 ) -> dict[str, Any]:
-    """Join an already-running passive read on the loop, or run the leader on a thread."""
+    """Acquire or join the in-flight Future on the loop before dispatching worker I/O."""
     rev = _account_revision() if revision is None else revision
-    shared = _in_flight_future(rev, model=model, request_kind=request_kind)
-    if shared is not None:
-        inner = asyncio.wrap_future(shared)
-        inner.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
-        return _fence_accounts(copy.deepcopy(await asyncio.shield(inner)), rev)
-    if model is None and request_kind == "text":
-        return await to_thread(_quota_payload)
-    return await to_thread(lambda: _quota_payload(model=model, request_kind=request_kind))
+    if _quota_payload is not _DEFAULT_QUOTA_PAYLOAD:
+        raw = (await to_thread(_quota_payload) if model is None and request_kind == "text"
+               else await to_thread(lambda: _quota_payload(model=model, request_kind=request_kind)))
+        return _fence_accounts(copy.deepcopy(raw), rev)
+    from ouroboros.claudexor_daemon import owned_config_dir
+
+    home = Path(owned_config_dir())
+    key = (str(home), model, request_kind, rev)
+    shared, owner = _acquire_in_flight(key, join=True)
+    if owner:
+        async def _drive() -> None:
+            try:
+                stub = await to_thread(
+                    lambda: _run_in_flight(key, shared, home=home, model=model, request_kind=request_kind)
+                )
+            except BaseException as exc:
+                with _PASSIVE_LOCK:
+                    if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                        del _PASSIVE_IN_FLIGHT[key]
+                if not shared.done():
+                    shared.set_exception(exc)
+            else:
+                if not shared.done():
+                    with _PASSIVE_LOCK:
+                        if _PASSIVE_IN_FLIGHT.get(key) is shared:
+                            del _PASSIVE_IN_FLIGHT[key]
+                    shared.set_result(stub)
+
+        driver = asyncio.ensure_future(_drive())
+        driver.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    inner = asyncio.wrap_future(shared)
+    inner.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    return _fence_accounts(copy.deepcopy(await asyncio.shield(inner)), rev)

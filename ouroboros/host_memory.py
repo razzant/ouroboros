@@ -3,8 +3,10 @@
 The one reader the pool's admission of new processes (``supervisor.pool_admission``), the test runner's
 worker budget (``test_parallelism``) and the overload stop of an owned test tree (``process_overload``)
 share. A reading carries the host reserve (``config.HOST_MEMORY_RESERVE_FRACTION`` of the total),
-``room_bytes`` above it for ``process_overload``, and ``admission_room_bytes`` for non-destructive spawn
-admission; each caller keeps its decision. Only macOS's fixed physical total is cached per process.
+``room_bytes`` above it for inherited nested test budgets (``test_parallelism``), and
+``admission_room_bytes`` for non-destructive top-level spawn admission (``pool_admission`` and top-level
+``test_parallelism``), while ``process_overload`` compares ``available_bytes`` directly against
+``reserve_bytes``; each caller keeps its decision. Only macOS's fixed physical total is cached per process.
 
 macOS: ``hw.memsize``, free + inactive + speculative pages from ``vm_stat`` (``available_bytes``), and the
 kernel's pressure level, of which only critical counts (unreadable: unknown). Non-destructive spawn admission
