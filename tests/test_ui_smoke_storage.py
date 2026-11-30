@@ -51,6 +51,7 @@ _FOLDER_ROWS = """() => [...document.querySelectorAll('.storage-folder')].filter
         caretAfter: !['none', 'normal'].includes(after.content) && after.borderRightStyle !== 'none',
         tray: getComputedStyle(li).backgroundColor,
         card: getComputedStyle(li.closest('.ui-card')).backgroundColor,
+        edge: ['Style', 'Width', 'Color'].map((part) => getComputedStyle(li)[`borderTop${part}`]),
     };
 })"""
 
@@ -66,6 +67,7 @@ def _assert_folders_are_trays_led_by_the_shared_caret(page):
         assert not row["caretAfter"], f"no caret of the page's own after the numbers: {row}"
         assert max(row["centres"]) - min(row["centres"]) <= 1, f"caret, key, name, size and change share one line: {row}"
         assert row["tray"] not in ("rgba(0, 0, 0, 0)", "transparent", row["card"]), f"a folder lies on a tray: {row}"
+        assert row["edge"] == ["solid", "1px", "rgba(0, 0, 0, 0)"], f"its edge is transparent, drawn in forced colours: {row}"
     for index in {row["list"] for row in rows}:
         ends = [row["sizeEnd"] for row in rows if row["list"] == index]
         assert max(ends) - min(ends) <= 1, f"sizes end on one edge whatever the change beside them: {rows}"
@@ -90,7 +92,17 @@ _FOCUS_RING = """(place) => {
             around: [tray.top - ring.top, ring.right - tray.right, ring.bottom - tray.bottom, tray.left - ring.left],
             clear: [before ? ring.top - box(before).bottom : null, after ? box(after).top - ring.bottom : null]};
 }"""
+# The disclosure's indicator as drawn: whatever its glyph (#3372's), it is there and points another way when open.
+_CARET = """(place) => {
+    const caret = getComputedStyle(document.querySelector(`[data-storage-place="${place}"] > details > summary`), '::before');
+    return {content: caret.content, display: caret.display, visibility: caret.visibility, opacity: parseFloat(caret.opacity),
+            size: [parseFloat(caret.width) || 0, parseFloat(caret.height) || 0],
+            turn: [caret.transform, caret.rotate, caret.scale, caret.translate].join(' | ')};
+}"""
 _CARET_MOTION = "(selector) => getComputedStyle(document.querySelector(selector), '::before').transitionDuration"
+# Finite motions only: the status marks loop.
+_SETTLE = """async () => { await Promise.all(document.getAnimations()
+    .filter((motion) => Number.isFinite(motion.effect?.getComputedTiming().endTime)).map((motion) => motion.finished.catch(() => {}))); }"""
 # Folders of deleted projects: its step below the trays, where its name starts against the card's content edge, its lines.
 _DELETED_FOLD = """() => {
     const fold = document.querySelector('[data-storage-deleted]');
@@ -209,14 +221,24 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
             page.mouse.click(x, edges["y"])
             if state.evaluate("node => node.open") is not opened:
                 problems.append(f"a press 4 px inside app_state's tray at x={x:.0f} left it {'closed' if opened else 'open'}")
-        # The keyboard opens and closes a folder from its name, as a pointer does; the focus ring keeps an even margin
-        # round the tray inside its gaps (D1).
+        # The keyboard opens and closes a folder from its name, as a pointer does; the caret is drawn in both states and
+        # points another way when open (D4), and the focus ring keeps an even margin round the tray inside its gaps (D1).
         program = page.locator('[data-storage-place="program"] > .storage-folder-fold')
         program.locator(":scope > summary").focus()
+        carets = {"closed": page.evaluate(_CARET, "program")}
         page.keyboard.press("Enter")
         expect(program).to_have_attribute("open", "")
+        page.evaluate(_SETTLE)
+        carets["open"] = page.evaluate(_CARET, "program")
         page.keyboard.press("Space")
         expect(program).not_to_have_attribute("open", "")
+        page.evaluate(_SETTLE)
+        for state_name, caret in carets.items():
+            if (caret["content"] in ("none", "normal") or caret["display"] == "none" or caret["visibility"] != "visible"
+                    or caret["opacity"] <= 0 or min(caret["size"]) <= 0):
+                problems.append(f"no visible caret on a {state_name} folder: {caret}")
+        if carets["open"]["turn"] == carets["closed"]["turn"]:
+            problems.append(f"the caret points the same way open and closed: {carets}")
         ring = page.evaluate(_FOCUS_RING, "program")
         gaps = [gap for gap in ring["clear"] if gap is not None]
         if not ring["drawn"] or min(ring["around"]) < 0 or max(ring["around"]) - min(ring["around"]) > 1 or not gaps or min(gaps) < 0:
