@@ -119,6 +119,7 @@ def _call(host, *, wedged=False):
     from skills.live_conversation.driver import _Call
     call = _Call(host)
     call.session = SimpleNamespace(language_update_unanswered=wedged, selected=None)
+    call.wedged = call.session if wedged else None  # its language wait expired unanswered
     call.delivered_catalog = tuple(host.schemas)
     return call
 
@@ -732,4 +733,32 @@ def test_a_settlement_latches_after_its_fact_is_recorded_and_a_cancelled_fact_is
         await call.settle_candidate("authentication")
         host.record_fact = record
         assert (call.renewing, call.resume) == (True, True) and not call.release_first
+    asyncio.run(exercise())
+
+
+def test_a_language_answer_still_within_its_wait_is_not_a_wedge(host_world):
+    """An update written moments ago and not yet answered is an ordinary pending answer (EDGEREV2 Astra 3.5): a key
+    refusal of one more open is settled while it waits; once its wait expired unanswered the incumbent cannot serve and
+    the refusal ends the call."""
+    from types import SimpleNamespace
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host = host_world.host
+
+    async def exercise():
+        for expired in (False, True):
+            call = _call(host)
+            call.session = SimpleNamespace(language_update_unanswered=True, selected=None)
+            call.wedged = call.session if expired else None
+            call.renewing = True
+
+            async def refuse():
+                raise RealtimeSetupError("authentication", "synthetic refusal of one more open")
+            call.preparing = asyncio.create_task(refuse())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            if expired:
+                with pytest.raises(RealtimeSetupError):
+                    await call.check_preparation()
+            else:
+                await call.check_preparation()
+                assert not call.renewing and call.preparing is None
     asyncio.run(exercise())
