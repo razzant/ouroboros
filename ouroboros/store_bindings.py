@@ -75,7 +75,7 @@ _HELD_LOCK = threading.Lock()
 # ---------------------------------------------------------------------------------------------- the codec
 
 def text_digest(text: str) -> str:
-    """The key of a retained copy: SHA-256 of its exact UTF-8 bytes (a POSIX surrogate kept as its byte)."""
+    """The key of a retained copy: SHA-256 of its exact UTF-8 bytes (a lone surrogate as its ``surrogatepass`` bytes)."""
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -612,6 +612,8 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
 
     root = pathlib.Path(root)
     source = legacy_path(root)
+    if store.probe(root)[0] == "absent":  # no store, no binding: nothing is created for an export
+        return {"status": "nothing_to_export", "at": utc_now_iso(), "door": str(door), "rows": 0, "path": ""}
     with writer_lock(registry_path(root)):
         with store.open_store(root, write=True, service=True) as txn:
             state = _state(txn)
@@ -667,16 +669,23 @@ def abandon_export(root: Any) -> bool:
 
 def evidence(root: Any) -> bool:
     """Whether ROOT's current store proves Project history: a binding row, or a genuine legacy file imported
-    (an empty one included). Non-creating; a store that cannot answer raises its typed error."""
+    (an empty one included). Non-creating; a store that cannot answer raises its typed error. Another install's
+    root is read only by that install (``install_identity``): here it proves nothing."""
     from ouroboros import store
+    from ouroboros.install_identity import StoreForeign
 
-    with store.open_store(root, write=False) as txn:
-        if not _present(txn):
-            return False
-        receipt = txn.meta(IMPORT) or {}
-        if isinstance(receipt, dict) and (receipt.get("legacy") or receipt.get("state") in ("failed", "owed")):
-            return True
-        return txn.conn.execute(f"SELECT 1 FROM {TABLE} LIMIT 1").fetchone() is not None
+    if store.probe(root)[0] == "absent":
+        return False
+    try:
+        with store.open_store(root, write=False) as txn:
+            if not _present(txn):
+                return False
+            receipt = txn.meta(IMPORT) or {}
+            if isinstance(receipt, dict) and (receipt.get("legacy") or receipt.get("state") in ("failed", "owed")):
+                return True
+            return txn.conn.execute(f"SELECT 1 FROM {TABLE} LIMIT 1").fetchone() is not None
+    except StoreForeign:
+        return False
 
 
 def main(argv: Optional[List[str]] = None) -> int:
