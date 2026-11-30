@@ -698,7 +698,7 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     if field is None:
         return payload
     limit = response_limit_for_target(target)
-    payload = {**payload, field: limit.route_ceiling(payload[field], target, sealed_provider_routing(payload)) if helper else main_wire_ceiling(payload[field], limit, context, target, payload)}
+    payload = {**payload, field: limit.route_ceiling(payload[field], target, sealed_provider_routing(payload) or {}) if helper else main_wire_ceiling(payload[field], limit, context, target, payload)}
     context = context or _helper_attempt_context(target, payload)
     if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
         return priced_for(payload, context) if helper else payload  # only a context built here is bound

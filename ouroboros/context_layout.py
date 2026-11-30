@@ -243,12 +243,16 @@ def author_design_source(ctx: Any, task: Mapping[str, Any]) -> tuple[pathlib.Pat
     from ouroboros.context_input_selection import _explicit_self_body_docs_flag
     from ouroboros.review_body_fact import BODY_FALSE, BODY_TRUE
     from ouroboros.tool_access_roots import folderless_scratch_dir
+    from ouroboros.workspace_copies import copy_binding
 
     root, body = _design_source(ctx, task)
     if body == BODY_TRUE:
         return root, False
     if _explicit_self_body_docs_flag(dict(task)) is True or (
-        body != BODY_FALSE and folderless_scratch_dir(ctx, create=False) is not None
+        body != BODY_FALSE and (
+            folderless_scratch_dir(ctx, create=False) is not None
+            or bool(copy_binding(task) or copy_binding(ctx))
+        )
     ):
         return serving_repo_dir_for(ctx), True
     return None, False

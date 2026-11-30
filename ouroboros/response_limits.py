@@ -6,6 +6,7 @@ Metadata adapters publish only fields meaning a maximum; no error-number learnin
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 from typing import Any
 
 
@@ -62,23 +63,32 @@ class ResponseLimit:
             return False
         if not target or self.status != "confirmed" or target.get("provider") != "openrouter":
             return True
-        from ouroboros.llm_routing import _resolve_or_provider, routing_admits_any_endpoint
+        from ouroboros.llm_routing import routing_admits_any_endpoint
 
-        routing = _resolve_or_provider(target.get("provider_routing")) if routing is None else routing
+        routing = _target_or_provider(target, routing)
         return not routing_admits_any_endpoint({key: value for key, value in routing.items() if value not in ([], {}, "")}
                                                if isinstance(routing, dict) else routing)  # an empty list excludes nothing
 
 
+def _target_or_provider(target: dict, routing: Any = None) -> Any:
+    if routing is not None:
+        return routing
+    if "capability_route" in target and target.get("provider_routing") is None and "OUROBOROS_OR_PROVIDER" not in os.environ:
+        return {}
+    from ouroboros.llm_routing import _resolve_or_provider
+
+    return _resolve_or_provider(target.get("provider_routing"))
+
+
 def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None) -> tuple[int, int] | None:
     """``(min_max, max_max)`` completion tokens across strictly pinned OpenRouter endpoints, or ``None``."""
-    from ouroboros.llm_routing import _resolve_or_provider
     from ouroboros.openrouter_attribution import is_public_openrouter_api
     from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
 
     base_url = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
     if base_url and not is_public_openrouter_api(base_url):
         return None
-    effective = _resolve_or_provider(target.get("provider_routing")) if routing is None else routing
+    effective = _target_or_provider(target, routing)
     if not isinstance(effective, dict):
         return None
     cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "")}
@@ -445,15 +455,15 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
                        account_fingerprint=evidence.account_fingerprint)
     allow_fetch = route.get("allow_fetch", True)
     eff_target = target or {"provider": provider, "model": route["model"], "base_url": base_url}
-    from ouroboros.llm_routing import _resolve_or_provider
-    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    if provider == "openrouter" and allow_fetch:
+        from ouroboros.openrouter_attribution import is_public_openrouter_api
 
-    eff_base = str((eff_target.get("capability_route") or {}).get("dispatch_base_url") or base_url or "")
-    if (provider == "openrouter" and allow_fetch and (not eff_base or is_public_openrouter_api(eff_base))
-            and (_resolve_or_provider(eff_target.get("provider_routing")) or {}).get("only")):
-        from ouroboros.pricing import _read_endpoint_catalog
+        eff_base = str((eff_target.get("capability_route") or {}).get("dispatch_base_url") or base_url or "")
+        eff_or = _target_or_provider(eff_target)
+        if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and eff_or.get("only"):
+            from ouroboros.pricing import _read_endpoint_catalog
 
-        _read_endpoint_catalog(route["model"], allow_live_fetch=True)
+            _read_endpoint_catalog(route["model"], allow_live_fetch=True)
     res = resolve_response_limit(drive_root, provider=provider, model=route["model"], base_url=base_url,
         options=options or None, allow_fetch=allow_fetch, api_key=api_key, read_failed=read_failed,
         observed=read or None)
@@ -551,37 +561,33 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
 
     try:
         if capability_route and not use_local:
-            full = {}
-            try:
-                full = dispatch_target(model)
-            except (ValueError, ConnectionUnavailable):
-                full = {}
             model = capability_route["model"]
-            target = {**full, "provider": capability_route["provider"], "model": model,
+            target = {"provider": capability_route["provider"], "model": model,
                       "base_url": capability_route["dispatch_base_url"]}
         else:
             target = {"provider": "local", "model": model, "base_url": ""} if use_local else dispatch_target(model)
     except (ValueError, ConnectionUnavailable):
         return requested  # A malformed identity or a refused connection has no known maximum.
     provider = target.get("provider", "")
-    from ouroboros.llm_routing import _resolve_or_provider
-    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    pinned_routing = {} if capability_route else None
+    if provider == "openrouter" and allow_fetch:
+        from ouroboros.openrouter_attribution import is_public_openrouter_api
 
-    eff_base = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
-    if (provider == "openrouter" and allow_fetch and (not eff_base or is_public_openrouter_api(eff_base))
-            and (_resolve_or_provider(target.get("provider_routing")) or {}).get("only")):
-        from ouroboros.pricing import _read_endpoint_catalog
+        eff_base = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
+        eff_or = _target_or_provider(target, pinned_routing)
+        if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and eff_or.get("only"):
+            from ouroboros.pricing import _read_endpoint_catalog
 
-        _read_endpoint_catalog(model, allow_live_fetch=True)
+            _read_endpoint_catalog(model, allow_live_fetch=True)
     options = model_account_options(model, role=model_role, credential_profile_id=credential_profile_id,
         model_route=model_route) if provider == "claudexor" else None
     limit = resolve_response_limit(canonical_evidence_root(), provider=provider, model=model,
         base_url=target.get("base_url", ""), options=options, allow_fetch=allow_fetch,
         api_key=target.get("api_key"))
-    capped = limit.route_ceiling(requested, target)
+    capped = limit.route_ceiling(requested, target, pinned_routing)
     if not raise_proven or use_local or capped < requested:
         return capped
-    proven_max = limit.proven_output_tokens(target)
+    proven_max = limit.proven_output_tokens(target, pinned_routing)
     if proven_max <= requested:
         return capped
     from ouroboros.reviewer_window import resolve_reviewer_window

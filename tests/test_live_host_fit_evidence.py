@@ -94,9 +94,9 @@ def test_fresh_default_max_connects_with_real_gemini_envelope_and_allowance(tmp_
     root.mkdir()
     monkeypatch.setattr(config, 'DATA_DIR', root)
     monkeypatch.setenv('OUROBOROS_DATA_DIR', str(root))
-    # No owner context-mode setting: use the application's actual default.
+    # No owner context-mode setting: brand-new install without settings.json defaults to 'low'.
     monkeypatch.setattr(config, 'runtime_setting', lambda key, default=None: default)
-    assert config.get_context_mode() == 'max'
+    assert config.get_context_mode() == 'low'
     env, memory = Env(repo_dir=ROOT, drive_root=root), Memory(repo_dir=ROOT, drive_root=root)
     memory.ensure_files()
     live_config = LiveConfig(enabled=True, provider='fixture:gemini')
@@ -126,7 +126,7 @@ def test_fresh_default_max_connects_with_real_gemini_envelope_and_allowance(tmp_
     _publish(root)
     messages, _ = context.build_llm_messages(env, memory, task, ctx=ctx,
         tool_schemas=tools.schemas(), route_resolver=turn.resolve_route)
-    assert ctx.context_fit_plan.preferred_mode == 'max'
+    assert ctx.context_fit_plan.preferred_mode == 'low'
     assert ctx.context_fit_plan.initial_mode == 'nano'  # ordinary physical fallback before sending
     hub = LiveCallHub(turn.spec)
     with task_model_wait_scope(task=task, drive_root=root, event_queue=None, worker_slot_held=False) as owner:
