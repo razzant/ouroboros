@@ -531,10 +531,7 @@ class _Call:
         except BaseException as exc:
             if getattr(exc, 'code', None) != 'context_capacity':
                 self.preparing = None
-                # Even a raw close is its socket, never the serving one's. With no incumbent able to serve, the engine's
-                # typed refusal of this open ends the call: the compulsory open would meet it again.
-                if candidate_failed(exc) and not (self.cannot_serve() and isinstance(exc, RealtimeSetupError)
-                                                  and exc.code != 'prepared_stale'):
+                if self.settles(exc):
                     return await self.settle_candidate(getattr(exc, 'code', None))
                 raise  # credentials, quota and policy keep their terminal contract
             revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
@@ -606,12 +603,14 @@ class _Call:
         failed = reader is not None and reader.task.done()
         error = reader.task.exception() if failed and not reader.task.cancelled() else None
         await self.close_preparation()
-        if error is not None and not candidate_failed(error):
-            raise error  # a call-wide refusal its waiting reader read keeps its terminal contract
-        if self.provider_closed or self.hub.closed or self.hub.ended_by_owner:
-            return True  # a real loss or End took the transition during the close
+        if self.hub.closed or self.hub.ended_by_owner:
+            return True  # End took the transition during the close
+        if error is not None and not self.settles(error):
+            raise error  # what its waiting reader read follows the same rule as a failed open
+        if self.provider_closed:
+            return True  # a real loss took the transition during the close
         if failed:  # its own transport or engine refused it while waiting: settled like a failed open
-            await self.settle_candidate()
+            await self.settle_candidate(getattr(error, 'code', None))
             return True
         self.renewing = False
         if self.request_renewal() is False:
@@ -629,6 +628,12 @@ class _Call:
         lease = task.result()
         return (getattr(lease, 'catch_up', lambda: True)() is True and not getattr(lease, 'stale', lambda: False)()
                 and self.preparing_options == session_options(self.host, ''))
+
+    def settles(self, exc):
+        """A candidate's own failure is settled; with no incumbent able to serve, the engine's typed refusal ends the call
+        (the compulsory open would meet it again), and only a lost route or a stale lease leaves a sequential fit."""
+        return candidate_failed(exc) and not (self.cannot_serve() and isinstance(exc, RealtimeSetupError)
+                                              and exc.code != 'prepared_stale')
 
     def cannot_serve(self):
         """Only a switch helps an incumbent that is lost, or wedged behind a language update its engine never answered."""

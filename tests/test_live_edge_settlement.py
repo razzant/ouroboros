@@ -664,3 +664,27 @@ def test_the_owners_end_is_read_before_a_failed_candidate(host_world, ended):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("wedged", [False, True], ids=["serving", "wedged"])
+def test_a_ready_candidates_reader_refusal_follows_the_same_rule_and_keeps_its_code(host_world, wedged):
+    """What a ready candidate's waiting reader read is judged like a failed open (EDGEREV2 Neon F2, Astra 3.5): settled
+    with its code while the incumbent serves (the key refusal is told once), and with an incumbent that cannot serve
+    its typed refusal ends the call instead of a doomed sequential open."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host = host_world.host
+
+    async def exercise():
+        call = _call(host, wedged=wedged)
+        call.renewing = True
+        call.preparing = await _ready(_Lease(reader_error=RealtimeSetupError("authentication", "synthetic key refusal")))
+        before = len(host.messages)
+        if wedged:
+            with pytest.raises(RealtimeSetupError) as error:
+                await call.settle_stale_successor()
+            assert error.value.code == "authentication"
+        else:
+            assert await call.settle_stale_successor() is True and not call.renewing
+            assert len(host.messages) - before == 1, "the reader's code reached the settlement"
+    asyncio.run(exercise())
+
