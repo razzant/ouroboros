@@ -32,6 +32,7 @@ server_pid_path = pathlib.Path("/logs/agent/ouroboros.pid")
 runner_identity_path = pathlib.Path("/logs/agent/ouroboros-runner.pid")
 runner_stop_path = pathlib.Path("/logs/agent/ouroboros-runner.stop")
 starter_state_path = pathlib.Path("/logs/agent/ouroboros-data/state/skill_starter.json")
+starter_report_path = pathlib.Path("/logs/agent/ouroboros-starter-skills.json")
 
 FINAL_STATUSES = {"completed", "failed", "cancelled", "rejected_duplicate"}
 POLL_INTERVAL_SEC = 2
@@ -157,6 +158,21 @@ def poll_task(
     return {}, reason, error
 
 
+def _skill_is_ready(skill: str, ext: dict[str, Any]) -> bool:
+    rows = ext.get("skills") or ext.get("extensions") or ext.get("items") or []
+    live_tools = set((ext.get("live") or {}).get("tools") or [])
+    row_ok = any(
+        isinstance(it, dict) and str(it.get("name") or "") == skill and it.get("enabled")
+        and (it.get("executable_review", True) if "executable_review" in it else it.get("executable", True))
+        for it in rows
+    )
+    if not row_ok:
+        return False
+    if skill == "keenable":
+        return {"ext_8_keenable_search_web_pages", "ext_8_keenable_fetch_page_content"} <= live_tools
+    return True
+
+
 def wait_for_starter_skills(
     max_wait_sec: float,
     expected_skills: list[str] | None = None,
@@ -182,21 +198,16 @@ def wait_for_starter_skills(
         else:
             missing = []
             try:
-                ext = api("GET", "/api/extensions", timeout=5)
-                items = ext.get("extensions") or ext.get("items") or []
-                ready = {
-                    str(it.get("name") or "")
-                    for it in items
-                    if isinstance(it, dict) and it.get("enabled") and it.get("executable", True)
-                }
-                missing = [s for s in expected if s not in ready]
+                req_timeout = max(0.5, min(5.0, end - clock()))
+                ext = api("GET", "/api/extensions", timeout=req_timeout)
+                missing = [s for s in expected if not _skill_is_ready(s, ext if isinstance(ext, dict) else {})]
             except Exception:
                 missing = list(expected)
             if not missing:
                 return []
             if clock() >= end:
                 return missing
-        sleep(0.5)
+        sleep(min(0.5, max(0.05, end - clock())))
 
 
 def run_task(cfg: dict[str, Any] | None = None) -> int:
@@ -208,11 +219,24 @@ def run_task(cfg: dict[str, Any] | None = None) -> int:
     if runner_stop_path.exists():
         raise SystemExit(1)
     phase_started = time.time()
+    expected_skills = list(cfg.get("expected_starter_skills") or [])
     missing_skills = wait_for_starter_skills(
         float(cfg.get("wait_starter_skills_sec") or 0.0),
-        list(cfg.get("expected_starter_skills") or []),
+        expected_skills,
     )
-    starter_elapsed = max(0.0, time.time() - phase_started)
+    post_starter_now = time.time()
+    starter_elapsed = max(0.0, post_starter_now - phase_started)
+    if expected_skills:
+        try:
+            starter_report_path.parent.mkdir(parents=True, exist_ok=True)
+            starter_report_path.write_text(json.dumps({
+                "expected": expected_skills,
+                "missing": missing_skills,
+                "ready": not missing_skills,
+                "elapsed_sec": round(starter_elapsed, 3),
+            }, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
     instruction = instruction_path.read_text(encoding="utf-8")
     task_body: dict[str, Any] = {
         "description": instruction,
@@ -227,9 +251,14 @@ def run_task(cfg: dict[str, Any] | None = None) -> int:
     }
     raw_timeout = int(cfg.get("task_timeout") or 0)
     harbor_left = float(cfg.get("harbor_left") or 0.0)
+    phase_end = cfg.get("harbor_phase_end_epoch")
+    safety_sec = int(cfg.get("deadline_safety_sec") or 0)
     poll_grace = float(cfg.get("poll_grace_sec") or 60.0)
-    task_timeout = max(1, raw_timeout - int(starter_elapsed)) if raw_timeout > 0 else 0
-    if task_timeout > 0:
+    if raw_timeout > 0:
+        if isinstance(phase_end, (int, float)) and phase_end > 0 and safety_sec > 0:
+            task_timeout = max(1, min(raw_timeout, int(float(phase_end) - post_starter_now - safety_sec)))
+        else:
+            task_timeout = max(1, raw_timeout - int(starter_elapsed))
         task_body["timeout_sec"] = task_timeout
     created = api("POST", "/api/tasks", task_body)
     task_id = str(created.get("task_id") or "").strip()
@@ -240,7 +269,10 @@ def run_task(cfg: dict[str, Any] | None = None) -> int:
     task_id_path.write_text(task_id, encoding="utf-8")
     emit({"type": "task_created", "task_id": task_id, "data": created})
 
-    poll_deadline = phase_started + harbor_left + poll_grace if raw_timeout > 0 else None
+    if raw_timeout > 0:
+        poll_deadline = (float(phase_end) + poll_grace) if isinstance(phase_end, (int, float)) and phase_end > 0 else (phase_started + harbor_left + poll_grace)
+    else:
+        poll_deadline = None
     latest, gave_up, last_error = poll_task(task_id, poll_deadline)
     if gave_up:
         with stderr_log.open("a", encoding="utf-8") as handle:

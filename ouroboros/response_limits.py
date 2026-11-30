@@ -83,7 +83,7 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None) -> tup
         return None
     cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "")}
     only = cleaned.get("only")
-    if (set(cleaned) > {"only", "allow_fallbacks"} or cleaned.get("allow_fallbacks") is not False
+    if (set(cleaned) > {"only", "allow_fallbacks", "require_parameters"} or cleaned.get("allow_fallbacks") is not False
             or not isinstance(only, list) or not only or not all(isinstance(s, str) and s.strip() for s in only)):
         return None
     model = str((target.get("capability_route") or {}).get("model") or target.get("model")
@@ -445,7 +445,12 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
                        account_fingerprint=evidence.account_fingerprint)
     allow_fetch = route.get("allow_fetch", True)
     eff_target = target or {"provider": provider, "model": route["model"], "base_url": base_url}
-    if provider == "openrouter" and allow_fetch and eff_target.get("provider_routing"):
+    from ouroboros.llm_routing import _resolve_or_provider
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+    eff_base = str((eff_target.get("capability_route") or {}).get("dispatch_base_url") or base_url or "")
+    if (provider == "openrouter" and allow_fetch and (not eff_base or is_public_openrouter_api(eff_base))
+            and (_resolve_or_provider(eff_target.get("provider_routing")) or {}).get("only")):
         from ouroboros.pricing import _read_endpoint_catalog
 
         _read_endpoint_catalog(route["model"], allow_live_fetch=True)
@@ -456,8 +461,7 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
         pinned = _pinned_openrouter_endpoint_limits(eff_target)
         if pinned is not None:
             res = replace(res, max_output_tokens=pinned[0], status="confirmed",
-                          source=res.source if res.source != "none" else "openrouter_endpoints",
-                          observed_at=res.observed_at or utc_now_iso(), stale=False)
+                          source="openrouter_endpoints", observed_at=utc_now_iso(), stale=False)
     return res
 
 
@@ -560,7 +564,12 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
     except (ValueError, ConnectionUnavailable):
         return requested  # A malformed identity or a refused connection has no known maximum.
     provider = target.get("provider", "")
-    if provider == "openrouter" and allow_fetch and target.get("provider_routing"):
+    from ouroboros.llm_routing import _resolve_or_provider
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+    eff_base = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
+    if (provider == "openrouter" and allow_fetch and (not eff_base or is_public_openrouter_api(eff_base))
+            and (_resolve_or_provider(target.get("provider_routing")) or {}).get("only")):
         from ouroboros.pricing import _read_endpoint_catalog
 
         _read_endpoint_catalog(model, allow_live_fetch=True)

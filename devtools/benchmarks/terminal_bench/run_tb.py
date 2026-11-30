@@ -299,6 +299,13 @@ def validate_methodology(
     allow_setup_build_multipliers: bool = False,
     allow_low_k: bool = False,
 ) -> None:
+    if int(k) < 1:
+        raise ValueError(f"k must be >= 1 (got {k!r})")
+    if float(timeout_multiplier) <= 0 or float(setup_timeout_multiplier) <= 0 or float(build_timeout_multiplier) <= 0:
+        raise ValueError(
+            "Timeout multipliers must be > 0 "
+            f"(got timeout={timeout_multiplier}, setup={setup_timeout_multiplier}, build={build_timeout_multiplier})"
+        )
     if int(k) < 5 and not allow_low_k:
         raise ValueError(
             "Terminal-Bench leaderboard mode requires k >= 5. Pass --allow-low-k for a LOCAL, "

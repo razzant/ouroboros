@@ -143,7 +143,10 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
 
     def _fake_api(method, path, body=None, timeout=30):
         if path == "/api/extensions":
-            return {"extensions": [{"name": "keenable", "enabled": True, "executable": True}]}
+            return {
+                "skills": [{"name": "keenable", "enabled": True, "executable_review": True}],
+                "live": {"tools": ["ext_8_keenable_search_web_pages", "ext_8_keenable_fetch_page_content"]},
+            }
         if method == "POST":
             posted.append(body)
             return {"task_id": "t1"}
@@ -304,7 +307,12 @@ def test_disclosure_ledger_flags_poll_suspect_and_zeros_online_lookup_cheats(tmp
             "reward": 1.0,
             "run_events": [{"type": "final"}],
             "events": [],
-            "tools": [{"tool": "ext_8_keenable_fetch_page_content", "args": {"url": "https://example.org/page"}, "result_preview": "truncated"}],
+            "tools": [{
+                "tool": "ext_8_keenable_fetch_page_content",
+                "args": {"url": "https://example.org/page"},
+                "result_preview": "truncated",
+                "result_source_ref": {"path": "source_handles/tool_results/keenable-1234.txt"},
+            }],
             "artifact_result": "Full fetched markdown from https://github.com/laude-institute/terminal-bench/blob/main/tasks/x/solution/solve.sh",
         },
         "hung_then_cancelled": {

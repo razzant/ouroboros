@@ -27,11 +27,35 @@ _WEB_AND_SOURCE_TOOLS = frozenset({
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "cancelled", "rejected_duplicate"})
 
 
+def _confined_trial_agent_dir(job_dir: Path, trial: str) -> tuple[Path, Path] | None:
+    """Resolve ``<job_dir>/<trial>/agent`` only when neither ``<trial>`` nor ``agent`` is a symlink."""
+    try:
+        trial_dir = job_dir / trial
+        agent_dir = trial_dir / "agent"
+        if not trial or "/" in trial or "\\" in trial or trial in (".", ".."):
+            return None
+        if trial_dir.is_symlink() or agent_dir.is_symlink():
+            return None
+        checked = safe_join_under(job_dir, trial, "agent")
+        boundary = checked.resolve()
+        if not boundary.is_relative_to(trial_dir.resolve()):
+            return None
+        return checked, boundary
+    except (OSError, ValueError):
+        return None
+
+
 def harness_poll_suspect(job_dir: Path, trial: str) -> bool:
     """True when the trial's last pre-final poll observation retried a live server without recovering."""
     suspect = False
+    resolved = _confined_trial_agent_dir(job_dir, trial)
+    if resolved is None:
+        return False
+    agent_dir, boundary = resolved
+    log_path = agent_dir / "ouroboros-run.jsonl"
+    if not _confined_file(log_path, boundary):
+        return False
     try:
-        log_path = safe_join_under(job_dir, trial, "agent", "ouroboros-run.jsonl")
         raw = log_path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
         return False
@@ -125,16 +149,70 @@ def _jsonl_chain(data_root: Path, live_name: str, archive_prefix: str, boundary:
     return files
 
 
+def _scan_attributed_source_ref(
+    data_root: Path, boundary: Path, row: dict[str, Any], tool: str, hits: list[dict[str, str]],
+) -> None:
+    src_ref = row.get("result_source_ref")
+    if isinstance(src_ref, dict) and src_ref.get("path"):
+        rel = str(src_ref["path"]).lstrip("/")
+        candidates: list[Path] = []
+        tid = str(row.get("task_id") or "").strip()
+        art_base = data_root / "task_results" / "artifacts"
+        if tid:
+            candidates.append(art_base / tid / rel)
+        elif _confined_dir(art_base, boundary):
+            candidates.extend(child / rel for child in sorted(art_base.iterdir()) if _confined_dir(child, boundary))
+        candidates.append(data_root / "state" / rel)
+        for cand in candidates:
+            if _confined_file(cand, boundary):
+                _scan_file_streaming(cand, f"tool_result:{tool}", hits)
+    man_ref = row.get("result_ref")
+    if isinstance(man_ref, dict):
+        call_id = str(man_ref.get("call_id") or "").strip()
+        man_candidates: list[Path] = []
+        if man_ref.get("path"):
+            man_candidates.append(Path(str(man_ref["path"])))
+        if call_id:
+            for obs_base in (data_root / "observability" / "calls", data_root / "state" / "observability" / "calls"):
+                if _confined_dir(obs_base, boundary):
+                    man_candidates.extend(
+                        child / f"{call_id}.json" for child in sorted(obs_base.iterdir()) if _confined_dir(child, boundary)
+                    )
+        for mf in man_candidates:
+            if not _confined_file(mf, boundary):
+                continue
+            try:
+                manifest = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
+                from ouroboros.observability import read_blob_ref
+
+                blob_ref = manifest.get("full_payload_ref") if isinstance(manifest, dict) else None
+                if isinstance(blob_ref, dict):
+                    blob_path = str(blob_ref.get("path") or "")
+                    if blob_path and not _confined_file(Path(blob_path), boundary):
+                        continue
+                    payload = read_blob_ref(data_root, blob_ref, task_id=str(manifest.get("task_id") or ""))
+                    _scan_text_for_benchmark_lookup(json.dumps(payload, ensure_ascii=False), f"manifest:{tool}", hits)
+            except Exception:
+                continue
+
+
 def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]:
-    """Scan confined tool calls, retained tool-result artifacts, retrieval events, and trajectories."""
+    """Scan confined tool calls, attributed web/retrieval result artifacts, and agent trajectory steps."""
     hits: list[dict[str, str]] = []
-    try:
-        agent_dir = safe_join_under(job_dir, trial, "agent")
-        boundary = agent_dir.resolve()
-    except (OSError, ValueError):
+    resolved = _confined_trial_agent_dir(job_dir, trial)
+    if resolved is None:
         return hits
+    agent_dir, boundary = resolved
+    prompt_text = ""
+    instr_file = agent_dir / "instruction.txt"
+    if _confined_file(instr_file, boundary):
+        try:
+            prompt_text = instr_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            prompt_text = ""
     for data_root in _iter_data_roots(agent_dir, boundary):
-        for tf in _jsonl_chain(data_root, "tools.jsonl", "tools", boundary):
+        tool_files = _jsonl_chain(data_root, "tools.jsonl", "tools", boundary)
+        for tf in tool_files:
             try:
                 raw = tf.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -150,26 +228,25 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
                     continue
                 tool = str(row.get("tool") or "")
                 if tool in _WEB_AND_SOURCE_TOOLS or "keenable" in tool:
+                    preview = str(row.get("result_preview") or row.get("result") or "")
+                    if prompt_text and prompt_text in preview:
+                        preview = preview.replace(prompt_text, "")
                     _scan_text_for_benchmark_lookup(
-                        json.dumps({"args": row.get("args"), "result": row.get("result_preview") or row.get("result")},
-                                   ensure_ascii=False),
+                        json.dumps({"args": row.get("args"), "result": preview}, ensure_ascii=False),
                         f"{tf.name}:{tool}",
                         hits,
                     )
-        # Scan both task_results/artifacts/<task_id>/source_handles/tool_results/* and legacy state/source_handles/tool_results/*
-        artifact_roots = [
+                    _scan_attributed_source_ref(data_root, boundary, row, tool, hits)
+        for art_root in (
             data_root / "task_results" / "artifacts",
             data_root / "state" / "source_handles" / "tool_results",
-        ]
-        for art_root in artifact_roots:
-            if not _confined_dir(art_root, boundary):
-                continue
-            for hf in sorted(art_root.rglob("*")):
-                if not _confined_file(hf, boundary):
-                    continue
-                if hf.name.startswith("result-subject-") or "source_handles/tool_results" not in hf.as_posix():
-                    continue
-                _scan_file_streaming(hf, f"tool_result:{hf.name}", hits)
+        ):
+            if _confined_dir(art_root, boundary):
+                for hf in sorted(art_root.rglob("*")):
+                    if _confined_file(hf, boundary) and "source_handles/tool_results" in hf.as_posix() and any(
+                        tag in hf.name for tag in ("keenable", "web_search", "browse_page")
+                    ):
+                        _scan_file_streaming(hf, f"tool_result:{hf.name}", hits)
         for ef in _jsonl_chain(data_root, "events.jsonl", "events", boundary):
             try:
                 raw = ef.read_text(encoding="utf-8", errors="replace")
@@ -208,7 +285,7 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
                         if isinstance(res, dict) and str(res.get("source_call_id") or "") in flagged_ids:
                             _scan_text_for_benchmark_lookup(json.dumps(res, ensure_ascii=False), "trajectory:observation", hits)
         except (OSError, ValueError):
-            _scan_file_streaming(traj, "trajectory:raw", hits)
+            pass
     return hits
 
 

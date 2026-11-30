@@ -847,11 +847,14 @@ PY
         await self._upload_runner(environment)
         starter_raw = str(env.get("OUROBOROS_STARTER_SKILLS") or "").strip()
         wait_starter = 20.0 if starter_raw and starter_raw != "[]" else 0.0
+        harbor_left = self._harbor_phase_left_sec()
         runner_cfg = {
             "workspace_dir": self.workspace_dir,
             "disabled_tools": self._disabled_tools(),
             "task_timeout": int(self._effective_task_timeout_sec()),
-            "harbor_left": round(self._harbor_phase_left_sec(), 3),
+            "harbor_left": round(harbor_left, 3),
+            "harbor_phase_end_epoch": round(time.time() + harbor_left, 3) if harbor_left > 0 else 0.0,
+            "deadline_safety_sec": int(self._DEADLINE_SAFETY_SEC),
             "poll_grace_sec": float(self._PAST_HARBOR_KILL_SEC),
             "truncation_reason_codes": sorted(RUNTIME_TRUNCATION_REASON_CODES),
             "wait_starter_skills_sec": wait_starter,

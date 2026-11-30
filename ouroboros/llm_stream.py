@@ -919,11 +919,12 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
     except BaseException as exc:
         if interrupted and not assembly.accumulator.done and not isinstance(exc, PhysicalDispatchInterrupted):
             exc = PhysicalDispatchInterrupted(interrupted[0])
+        # A rejected body that reached its terminal frame is complete wire.
         assembly.retain(complete=assembly.accumulator.done, error=exc)
         try:
             response.close()
         except BaseException:
-            pass
+            pass  # Cleanup cannot replace the original stream/cancellation cause.
         raise exc
     finally:
         cancel_timers()

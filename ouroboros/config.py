@@ -503,6 +503,8 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     env_context = stored is None and "OUROBOROS_CONTEXT_MODE" not in authored and any(
         k in os.environ for k in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW")
     )
+    if stored is None and not env_context and "OUROBOROS_CONTEXT_MODE" not in settings:
+        settings = {"OUROBOROS_CONTEXT_MODE": "low", "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false", **settings}
     carry_fresh_low = (stored is None and not env_context
                        and settings.get("OUROBOROS_CONTEXT_MODE") == "low")
     prepared = {k: v for k, v in settings.items() if k not in unauthored and not (

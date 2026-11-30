@@ -726,7 +726,8 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
 
 
 def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
-    """The lowest fresh witness of this route and view (and of a Claudexor model's bucket), capped at 1.0."""
+    """Lowest fresh witness of this route/view (plus ``owner_turn`` for child/nanny) capped at 1.0; ``None`` if unreadable.
+    Lower bound of ``resolve_main_token_density`` for ``context_start_bound``."""
     try:
         store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
         witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
@@ -740,7 +741,8 @@ def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
     view_kind: str = "",
 ) -> Tuple[float, str]:
-    """Newest comparable witness of this exact route and view (or parent owner_turn for child/nanny), else cold estimate."""
+    """Newest comparable witness (0.5x..2x raw input) of this exact route/view, else cold estimate.
+    ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8); ``child``/``nanny`` fall back only to ``owner_turn``."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
 

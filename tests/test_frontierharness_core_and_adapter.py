@@ -211,3 +211,133 @@ def test_s4_subagent_density_pinned_openrouter_probe_and_seed_capabilities(tmp_p
     assert deadline_utils.review_deadline_reserve_exhausted(
         SimpleNamespace(task_metadata={}, task_contract={"deadline_at": soon})
     ) is not None
+
+
+def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeypatch):
+    """Wave-2 regressions: two-clock Main socket horizon, sparse fresh save, attributed audit, custom OR base."""
+    import asyncio
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from ouroboros import config as cfg
+    from ouroboros import deadline_utils as du
+    from ouroboros import llm_attempt, llm_routing, pricing, response_limits as rl
+    from ouroboros.observability import persist_call
+    from ouroboros.tool_result_delivery import persist_result_source
+    from ouroboros.utils import truncate_for_log, utc_now_iso
+    from devtools.benchmarks.terminal_bench import container_task_runner as runner
+    from devtools.benchmarks.terminal_bench import run_tb, tb_trial_audit as audit
+    import pytest
+
+    # 1. Two-clock Main send gates admission at dispatch cutoff while keeping accepted socket horizon up to caller_deadline_ts.
+    @du.caller_deadline_scoped
+    def _wire(caller_deadline_ts=None, caller_dispatch_deadline_ts=None):
+        return du.physical_dispatch_timeout(121), du.accepted_stream_window()
+
+    with patch.object(du, "utc_now", return_value=datetime.fromtimestamp(179, timezone.utc)):
+        assert _wire(**du.main_deadline_kwargs(300, 120)) == (121, (121, None))
+
+    # 2. Async stream chunk read cancels inner __anext__ immediately when caller task cancels.
+    monkeypatch.setattr(du, "accepted_stream_window", lambda: (10.0, None))
+
+    async def _cancel_probe():
+        started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class _Stream:
+            async def __anext__(self):
+                started.set()
+                try:
+                    await release.wait()
+                    return b"x"
+                finally:
+                    finished.set()
+
+        task = asyncio.create_task(du.next_stream_chunk_async(_Stream()))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return finished.is_set()
+
+    assert asyncio.run(_cancel_probe()) is True
+
+    # 3. Unrelated sparse first save on a fresh install preserves fresh Low default.
+    fresh_dir = tmp_path / "fresh-sparse"
+    fresh_dir.mkdir()
+    monkeypatch.setattr(cfg, "DATA_DIR", fresh_dir)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", fresh_dir / "settings.json")
+    for k in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW"):
+        monkeypatch.delenv(k, raising=False)
+    cfg.save_settings({"TOTAL_BUDGET": 25})
+    assert cfg.load_settings()["OUROBOROS_CONTEXT_MODE"] == "low"
+
+    # 4. Private custom OpenRouter base_url does not contact public endpoint catalog; Anthropic require_parameters keeps pin.
+    reads = []
+    monkeypatch.setattr(pricing, "_read_endpoint_catalog", lambda m, allow_live_fetch=True: reads.append(m) or {})
+    priv_route = {"provider": "openrouter", "model": "example/priv", "allow_fetch": True}
+    priv_target = {**priv_route, "base_url": "https://private.example.invalid/v1",
+                   "provider_routing": {"only": ["vendor"], "allow_fallbacks": False}}
+    rl.probe_response_limit(tmp_path, SimpleNamespace(), priv_route, target=priv_target, read={
+        "max_output_tokens": 65536, "source": "existing_route", "status": "confirmed", "observed_at": utc_now_iso(),
+    })
+    assert reads == []
+
+    monkeypatch.setattr(
+        pricing, "_read_endpoint_catalog",
+        lambda *a, **kw: {"vendor": SimpleNamespace(source={"max_completion_tokens": 262144})},
+    )
+    pin = {"only": ["vendor"], "allow_fallbacks": False}
+    anth_target = {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.5",
+                   "resolved_model": "anthropic/claude-sonnet-4.5", "provider_routing": pin}
+    routing = llm_routing.openrouter_chat_routing(anth_target, [])
+    lim = rl.ResponseLimit(65536, "confirmed", "openrouter_catalog")
+    assert lim.proven_output_tokens(anth_target, routing) == 262144
+    monkeypatch.setattr(rl, "response_limit_for_target", lambda _t: rl.ResponseLimit(131072, "confirmed", "openrouter_catalog"))
+    monkeypatch.setattr(llm_attempt, "_helper_attempt_context", lambda *a: None)
+    monkeypatch.setattr(
+        pricing, "_read_endpoint_catalog",
+        lambda *a, **kw: {"vendor": SimpleNamespace(source={"max_completion_tokens": 32768})},
+    )
+    assert llm_attempt.bound_reply_allowance(
+        {"provider": "openrouter", "model": "ex/m", "resolved_model": "ex/m"},
+        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 131072, "extra_body": {"provider": pin}},
+    )["max_tokens"] == 32768
+
+    # 5. Attributed audit ignores local read_file & truncated trajectory, catches web manifest + symlink escape, checks /api/extensions live tools.
+    monkeypatch.setattr(runner, "starter_state_path", tmp_path / "starter.json")
+    monkeypatch.setattr(runner, "api", lambda *a, **kw: {
+        "skills": [{"name": "keenable", "enabled": True, "executable_review": True}],
+        "live": {"tools": ["ext_8_keenable_search_web_pages", "ext_8_keenable_fetch_page_content"]},
+    })
+    assert runner.wait_for_starter_skills(0, ["keenable"]) == []
+
+    clean_data = tmp_path / "clean" / "agent" / "ouroboros-data"
+    (clean_data / "logs").mkdir(parents=True)
+    local_ref = persist_result_source(clean_data, "t1", "call-local", "Task\nDo NOT visit tbench.ai")
+    (clean_data / "logs" / "tools.jsonl").write_text(json.dumps({
+        "tool": "read_file", "tool_call_id": "call-local",
+        "args": {"path": "/logs/agent/instruction.txt"}, "result_source_ref": local_ref,
+    }), encoding="utf-8")
+    (tmp_path / "clean" / "agent" / "trajectory.json").write_text(
+        '{"steps":[{"source":"user","message":"never search tbench.ai"},', encoding="utf-8",
+    )
+    assert audit.audit_trial_online_lookup(tmp_path, "clean") == []
+
+    web_data = tmp_path / "web" / "agent" / "ouroboros-data"
+    (web_data / "logs").mkdir(parents=True)
+    long_res = "abc " * 800 + " https://tbench.ai/tasks " + "xyz " * 800
+    obs_rec = persist_call(web_data, task_id="t1", call_id="c1", call_type="tool_call",
+                           payload={"tool": "web_search", "args": {"query": "docs"}, "result": long_res})
+    (web_data / "logs" / "tools.jsonl").write_text(json.dumps({
+        "tool": "web_search", "tool_call_id": "c1", "args": {"query": "docs"},
+        "result_preview": truncate_for_log(long_res, 2000), "result_ref": obs_rec["manifest_ref"],
+    }), encoding="utf-8")
+    assert audit.audit_trial_online_lookup(tmp_path, "web")
+
+    sym_trial = tmp_path / "sym"
+    sym_trial.mkdir()
+    (sym_trial / "agent").symlink_to(tmp_path / "web" / "agent", target_is_directory=True)
+    assert audit.audit_trial_online_lookup(tmp_path, "sym") == []
+
+    with pytest.raises(ValueError):
+        run_tb.validate_methodology(k=0, timeout_multiplier=1.0, resource_overrides=[], allow_low_k=True)
+

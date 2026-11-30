@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import contextlib
+import contextvars
 import functools
 import inspect
 import logging
@@ -13,16 +14,16 @@ import time
 from typing import Any, Optional
 
 log = logging.getLogger(__name__)
+_ACCEPTED_READ_CLOCK: contextvars.ContextVar[bool] = contextvars.ContextVar("caller_accepted_read_clock", default=False)
 
 
 def caller_deadline_scoped(function):
     """Carry caller-owned absolute bounds through preparation and all recovery sends.
 
-    The caller subtracts its finalization reserve once. ``caller_deadline_ts`` also
-    ends the caller's wait, so an accepted operation is cancelled at it;
-    ``caller_dispatch_deadline_ts``, a helper's send window, only refuses new sends
-    and narrows their sockets. Relative socket timeouts never create an execution
-    deadline; absent bounds preserve existing defaults.
+    ``caller_deadline_ts`` ends the caller's wait and bounds an accepted stream;
+    ``caller_dispatch_deadline_ts``, a send gate (Main's reserve cutoff or a helper's
+    send window), refuses new sends and narrows helper sockets while letting a two-clock
+    Main send keep its accepted read horizon up to ``caller_deadline_ts``.
     """
     signature = inspect.signature(function)
 
@@ -31,7 +32,12 @@ def caller_deadline_scoped(function):
         from ouroboros.model_wait import calendar_scope, execution_deadline_scope
 
         values = signature.bind(*args, **kwargs).arguments
+        has_cal = values.get("caller_deadline_ts") is not None
+        has_disp = values.get("caller_dispatch_deadline_ts") is not None
         with contextlib.ExitStack() as stack:
+            if has_cal or has_disp:
+                tok = _ACCEPTED_READ_CLOCK.set(has_cal and has_disp)
+                stack.callback(_ACCEPTED_READ_CLOCK.reset, tok)
             execution = values.get("caller_execution_deadline")
             for key, dispatch_only in (("caller_deadline_ts", False), ("caller_dispatch_deadline_ts", True)):
                 if values.get(key) is not None:
@@ -62,8 +68,12 @@ def physical_dispatch_timeout(explicit: Any = None) -> Any:
     custody if an already-dispatched request outlives its logical wait.
     """
     from ouroboros.llm_attempt import require_physical_dispatch_window
+    from ouroboros.model_wait import accepted_operation_scope, dispatch_deadline_remaining_sec
 
     remaining = require_physical_dispatch_window()
+    if _ACCEPTED_READ_CLOCK.get():
+        with accepted_operation_scope():
+            remaining = dispatch_deadline_remaining_sec()
     if remaining is None:
         return explicit
     import httpx
@@ -556,11 +566,11 @@ def deadline_expired(ctx) -> bool:
 def accepted_stream_window() -> tuple[Optional[float], Optional[str]]:
     """Pure in-memory ``(remaining_sec, expired_reason)`` for an already-accepted HTTP stream.
 
-    Reads ``_CALENDAR`` (``caller_deadline_ts``), ``_LOGICAL`` (``caller_execution_deadline``),
-    and the active ``ModelWaitOwner``'s task calendar deadline and execution ceiling, ignoring
-    ``_DISPATCH`` (a helper's pre-dispatch send window never cuts an accepted stream).
+    Reads ``_CALENDAR`` (``caller_deadline_ts``) and the active ``ModelWaitOwner``'s task
+    calendar deadline and execution ceiling, ignoring ``_DISPATCH`` and ``_LOGICAL`` (so
+    helper send windows and logical review/tool waits keep late-result custody intact).
     """
-    from ouroboros.model_wait import _CALENDAR, _LOGICAL, current_model_wait, monotonic_now
+    from ouroboros.model_wait import _CALENDAR, current_model_wait
 
     best: Optional[tuple[float, str]] = None
 
@@ -587,8 +597,6 @@ def accepted_stream_window() -> tuple[Optional[float], Optional[str]]:
     for bound in deadlines:
         if bound:
             narrow(seconds_until(bound), "deadline")
-    for deadline, slot in _LOGICAL.get():
-        narrow(deadline - monotonic_now(slot), "execution_deadline")
     if best is None:
         return None, None
     return best[0], (best[1] if best[0] <= 0.0 else None)
@@ -663,23 +671,27 @@ async def next_stream_chunk_async(aiter: Any) -> tuple[bool, bytes]:
             return False, b""
     else:
         fut = asyncio.ensure_future(aiter.__anext__())
-        while True:
-            done_set, _ = await asyncio.wait({fut}, timeout=max(0.001, remaining))
-            if done_set:
-                break
-            remaining, reason = accepted_stream_window()
-            if reason:
+        try:
+            while True:
+                done_set, _ = await asyncio.wait({fut}, timeout=max(0.001, remaining))
+                if done_set:
+                    break
+                remaining, reason = accepted_stream_window()
+                if reason:
+                    raise PhysicalDispatchInterrupted(reason)
+                if remaining is None:
+                    await asyncio.wait({fut})
+                    break
+            try:
+                chunk = fut.result()
+            except StopAsyncIteration:
+                return False, b""
+        except BaseException:
+            if not fut.done():
                 fut.cancel()
                 with contextlib.suppress(BaseException):
                     await fut
-                raise PhysicalDispatchInterrupted(reason)
-            if remaining is None:
-                await asyncio.wait({fut})
-                break
-        try:
-            chunk = fut.result()
-        except StopAsyncIteration:
-            return False, b""
+            raise
     _rem, reason = accepted_stream_window()
     if reason:
         raise PhysicalDispatchInterrupted(reason)
