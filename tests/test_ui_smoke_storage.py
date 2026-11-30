@@ -117,6 +117,18 @@ _DELETED_FOLD = """() => {
             start: rtl ? edge - name.right : name.left - edge,
             lines: Math.round(name.height / parseFloat(getComputedStyle(label).lineHeight))};
 }"""
+# A wide card under a finger: two columns, every folder the touch minimum tall, the card's commands the normal height.
+_WIDE_TOUCH = """() => {
+    const root = getComputedStyle(document.documentElement), px = (name) => parseFloat(root.getPropertyValue(name));
+    const lists = [...document.querySelectorAll('.storage-folders > ul')].map((node) => node.getBoundingClientRect());
+    const heights = [...document.querySelectorAll('.storage-folder > details > summary')].filter((node) => node.getClientRects().length)
+        .map((node) => node.getBoundingClientRect().height);
+    const height = (selector) => { const node = document.querySelector(selector); return node && node.getClientRects().length
+        ? node.getBoundingClientRect().height : null; };
+    return {coarse: matchMedia('(pointer: coarse)').matches, columns: lists.length === 2 && Math.abs(lists[0].left - lists[1].left) > 1,
+            reach: px('--touch-target-min'), shortest: Math.min(...heights), normal: px('--control-h'),
+            measure: height('[data-storage-action="measure"]'), door: height('[data-storage-door]')};
+}"""
 
 
 def _check_deleted_fold(fold, problems, where):
@@ -271,8 +283,10 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         page.locator('[data-storage-place="model_calls"] .storage-parts > summary').click()
         expect(page.locator('[data-storage-place="model_calls"] .storage-parts-list')).to_be_visible()
 
-        # A tablet under a finger, in a touch context of its own: on the narrow tablet card (820 x 1180) Folders of deleted
-        # projects keeps its name on one or two lines (D2).
+        # A tablet and a wide card under a finger, in a touch context of their own: on the narrow tablet card (820 x 1180)
+        # Folders of deleted projects keeps its name on one or two lines (D2); on a wide card (two columns) every folder keeps
+        # the touch minimum, which beats the folder's own 32 px only by being the stronger rule, and the card's commands
+        # stand at the normal height (D6).
         fingers = page.context.browser.new_context(viewport={"width": 820, "height": 1180}, has_touch=True, color_scheme="dark")
         try:
             touch = fingers.new_page()
@@ -284,11 +298,22 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
             touch.locator('[data-dashboard-tab="storage"]').click()
             touch.locator("[data-storage-deleted]").wait_for(state="visible", timeout=30_000)
             tablet = touch.evaluate(_DELETED_FOLD)
+            touch.set_viewport_size({"width": 1538, "height": 1048})
+            touch.locator("[data-storage-door]").wait_for(state="visible", timeout=30_000)
+            card = touch.evaluate(_WIDE_TOUCH)
+            touch.screenshot(path=str(evidence / "storage-wide-touch.png"))
         finally:
             fingers.close()
         _check_deleted_fold(tablet, problems, "820 touch")
         if tablet and tablet["lines"] > 2:
             problems.append(f"820 touch: Folders of deleted projects stacks into {tablet['lines']} lines: {tablet}")
+        if not card["coarse"] or not card["columns"]:
+            problems.append(f"the wide touch case is not two columns under a coarse pointer: {card}")
+        if card["shortest"] < card["reach"] - 0.5:
+            problems.append(f"a folder under a finger is {card['shortest']:.1f}px tall, under the {card['reach']:.0f}px touch minimum: {card}")
+        for command in ("measure", "door"):
+            if card[command] is None or abs(card[command] - card["normal"]) > 0.5:
+                problems.append(f"the card's {command} command is {card[command]}px, not the normal {card['normal']:.0f}px: {card}")
 
         # Free temporary space: the door previews without side effects over the real server; with no
         # finished work in this install the list is empty and the door stays.
