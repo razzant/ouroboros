@@ -64,6 +64,20 @@ BAND = """feed => {
     const composer = room.querySelector('#chat-input-area').getBoundingClientRect();
     return {top: Math.max(box.top, header.bottom), bottom: Math.min(box.bottom, composer.top)};
 }"""
+# A settled card's held box in one frame: its height and bottom margin, and the height transition it runs, if one
+# does (its eased progress, its timing and the heights it runs between), read from the engine's own animation.
+SLOT_MOTION = """slot => {
+    const run = slot && slot.getAnimations().find(a => a.transitionProperty === 'height' && a.playState === 'running');
+    const keys = run && run.effect.getKeyframes(), timing = run && run.effect.getTiming();
+    return {slot: slot ? slot.getBoundingClientRect().height : null, margin: slot ? parseFloat(getComputedStyle(slot).marginBottom) : null,
+        curve: run ? {progress: run.effect.getComputedTiming().progress, duration: timing.duration, easing: timing.easing,
+            from: parseFloat(keys[0].height), to: parseFloat(keys[keys.length - 1].height)} : null};
+}"""
+# The stylesheet's motion for a closing box.
+CLOSE_MOTION = """() => {
+    const root = getComputedStyle(document.documentElement);
+    return {duration: parseFloat(root.getPropertyValue('--motion-close')), easing: root.getPropertyValue('--ease-sheet')};
+}"""
 
 GESTURE = """([id, quiz, delta, steps, frame, inertia = 0, observed = null]) => new Promise(done => {
     const feed = document.querySelector('#chat-messages');
@@ -85,12 +99,14 @@ GESTURE = """([id, quiz, delta, steps, frame, inertia = 0, observed = null]) => 
         const mirror = card()?.closest('.chat-bubble')?.getBoundingClientRect();
         const passage = observed && feed.querySelector(observed)?.getBoundingClientRect();
         trace.push({at: performance.now(), phase, st: feed.scrollTop, top: box.top,
-            height: feed.scrollHeight, band: view, folded: composer.hasAttribute('data-folded'),
+            height: feed.scrollHeight, end: feed.scrollHeight - feed.clientHeight - feed.scrollTop, band: view,
+            folded: composer.hasAttribute('data-folded'),
             passage: passage?.top, passageVisible: !!passage && passage.bottom > view.top && passage.top < view.bottom,
             rowVisible: row.isConnected && box.bottom > view.top && box.top < view.bottom,
             mirror: !!mirror, mirrorTop: mirror?.top, mirrorHeight: mirror?.height,
             mirrorVisible: !!mirror && mirror.bottom > view.top && mirror.top < view.bottom,
-            chosen: card()?.querySelector('.chat-quiz-option.chosen .chat-quiz-option-label')?.textContent.trim()});
+            chosen: card()?.querySelector('.chat-quiz-option.chosen .chat-quiz-option-label')?.textContent.trim(),
+            ...(""" + SLOT_MOTION + """)(card()?.querySelector('.chat-settle-slot'))});
     };
     let i = 0;
     sample();
@@ -410,13 +426,41 @@ CLOSING = """([quiz, observed]) => new Promise(done => {
     const steps = [], node = feed.querySelector(observed);
     const look = () => {
         const slot = card.querySelector('.chat-settle-slot');
-        steps.push({top: node.getBoundingClientRect().top, slot: slot && slot.getBoundingClientRect().height,
+        steps.push({top: node.getBoundingClientRect().top, ...(""" + SLOT_MOTION + """)(slot),
             moving: slot ? slot.getAnimations().filter(a => a.playState === 'running').map(a => a.transitionProperty) : [],
             end: feed.scrollHeight - feed.clientHeight - feed.scrollTop});
         if ((slot || steps.length < 3) && steps.length < 240) requestAnimationFrame(look); else done(steps);
     };
     look();
 })"""
+
+
+def _closes_on_its_curve(steps, motion, above):
+    """The held box closes by one height transition from the box it held, on the stylesheet's close motion, and in
+    every frame from the last one before it until the box is gone the box stands on that transition's curve and the
+    observed `line` has moved by exactly what the box gave up: a line below the box rises into it; a line `above` it
+    comes down as the feed's end comes down to meet the shorter card, once the end has taken up the distance the
+    reader kept from it (`end` in the held frame). The engine's own animation says where the motion is, so this holds
+    however few frames an engine draws, and a jump still fails: no transition, one that starts short of the held box or
+    runs another motion, a box off its curve or past its end, a line that moves by more or less than the box."""
+    first = next((index for index, step in enumerate(steps) if step['curve']), None)
+    assert first, ('the box closes by its height transition, after a frame that holds it', steps)
+    held, curve = steps[first - 1], steps[first]['curve']
+    assert held['slot'] is not None and abs(curve['from'] - held['slot']) <= 1, ('it starts at the held box', held, curve)
+    assert curve['duration'] == motion['duration'] and ''.join(curve['easing'].split()) == ''.join(motion['easing'].split()), \
+        ('on the close motion', curve, motion)
+    for index, step in enumerate(steps[first - 1:], start=first - 1):
+        if step['slot'] is None:
+            break
+        if step['curve']:
+            assert (step['curve']['from'], step['curve']['to']) == (curve['from'], curve['to']), ('one transition', step)
+            on = curve['from'] + (curve['to'] - curve['from']) * step['curve']['progress']
+            assert abs(step['slot'] - on) <= 1, ('the box stands on its curve', step)
+        else:
+            assert abs(step['slot'] - (curve['to'] if index >= first else held['slot'])) <= 1, ('nothing past the curve', step)
+        given = (held['slot'] - step['slot']) + (held['margin'] - step['margin'])
+        moved = step['line'] - held['line'] if above else held['line'] - step['line']
+        assert abs(moved - (max(0.0, given - held['end']) if above else given)) <= 1, ('the line moves by what the box gives up', held, step)
 
 
 @pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
@@ -441,10 +485,11 @@ def test_a_short_answer_at_the_tail_closes_its_box_smoothly_after_release(quiz_l
     # The release moves nothing at once: the first frame after it still shows the passage where the finger left it.
     assert abs(next(step for step in trace if step['phase'] == 'after-release')['passage'] - last_held['passage']) <= 2, trace
     # At rest the box closes on the sheet curve, frame by frame. The feed's end comes down to meet the shorter card, so
-    # the passage above it only moves down, never back, and the card keeps no empty chin.
+    # the passage above it only moves down, never back, by what the box gives up, and the card keeps no empty chin.
     tops = [step['passage'] for step in trace if step['phase'] == 'after-release'] + [step['top'] for step in closing]
     assert all(b >= a - 0.5 for a, b in zip(tops, tops[1:])), tops
-    assert len({round(top) for top in tops if last_held['passage'] + 1 < top < tops[-1] - 1}) >= 2, tops
+    _closes_on_its_curve([{**step, 'line': step['passage']} for step in trace]
+                         + [{**step, 'line': step['top']} for step in closing], page.evaluate(CLOSE_MOTION), above=True)
     assert not rested['slot'] and abs(rested['gap'] - rested['margin']) <= 1 and closing[-1]['end'] <= 2, (rested, closing)
     _screenshot(page, tmp_path, f'short-tail-{browser_engine}')
 
@@ -692,7 +737,7 @@ SETTLING = """([frame, quiz]) => new Promise(done => {
     const time = card.closest('.chat-bubble').querySelector('.msg-time'), steps = [];
     const look = () => {
         const slot = card.querySelector('.chat-settle-slot');
-        steps.push({state: card.dataset.state, time: time.getBoundingClientRect().top, slot: slot && slot.getBoundingClientRect().height,
+        steps.push({state: card.dataset.state, time: time.getBoundingClientRect().top, ...(""" + SLOT_MOTION + """)(slot),
             moving: slot ? slot.getAnimations().filter(a => a.playState === 'running').map(a => a.transitionProperty) : []});
     };
     const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
@@ -730,10 +775,10 @@ def test_a_no_comment_receipt_closes_the_field_box_at_rest_and_keeps_no_empty_ch
     assert all(b <= a + 0.5 for a, b in zip(times, times[1:])), times
     assert abs((start - times[-1]) - (field + gap)) <= 1 and not rested['slot'] and abs(rested['gap'] - rested['margin']) <= 1, \
         (start, field, gap, steps[-1], rested)
-    between = {round(top) for top in times if times[-1] + 1 < top < start - 1}
     if motion == 'smooth':  # on the sheet curve, frame by frame
-        assert len(between) >= 3 and any('height' in step['moving'] for step in steps), steps
+        _closes_on_its_curve([{**step, 'line': step['time']} for step in steps], page.evaluate(CLOSE_MOTION), above=False)
     else:  # reduced motion: at once, with no transition
+        between = {round(top) for top in times if times[-1] + 1 < top < start - 1}
         assert not between and not any(step['moving'] for step in steps), steps
 
 
