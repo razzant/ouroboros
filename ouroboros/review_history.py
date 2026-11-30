@@ -219,6 +219,7 @@ def _author_decisions(drive_root: Any, record: dict, gaps: list) -> list:
 
 def _record_view(drive_root: Any, record: dict, seen: dict, gaps: list) -> dict:
     from ouroboros.review_ledger import seat_text_source
+    from ouroboros.review_records import AUTHOR_CONCLUSION_VALUES
 
     rid, task_id = record["record_id"], str(record.get("task_id") or "")
     brief = record.get("brief") or {}
@@ -226,8 +227,9 @@ def _record_view(drive_root: Any, record: dict, seen: dict, gaps: list) -> dict:
             "subject": copy.deepcopy(record.get("subject") or {}), "verdict": copy.deepcopy(record.get("verdict") or {}),
             "commit_message": str(brief.get("goal") or ""), "state": record.get("state"),
             "brief": {k: copy.deepcopy(brief[k]) for k in ("goal", "scope", "author_questions") if k in brief},
-            "critical": [], "advisory": [], "reviewers": [],
-            "author_decisions": _author_decisions(drive_root, record, gaps)}
+            "critical": [], "advisory": [], "reviewers": [],  # the author's conclusion is no decision on the findings:
+            "author_decisions": [decision for decision in _author_decisions(drive_root, record, gaps)  # ``concluded``
+                                 if decision.get("disposition") not in AUTHOR_CONCLUSION_VALUES]}
     for row in record.get("rows") or []:
         # The seat's answer, else its failure or pending note; the source's role says which.
         response = seat_text_source(row)
@@ -284,7 +286,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     ``attempts_root`` names the task's own data folder, where the commit gate writes its attempt rows, read beside
     them when it is another folder. ``series_root`` (a new wave's preparation, of kind ``series_surface``) adds
     ``series_heads``: the heads of that checkout's own series, whichever entrance found them (an attempt, the index,
-    a name), and ``presented_records``, the records shown.
+    a name), and ``presented_records``, the records shown. The work's resident reading (none of those three) adds
+    ``concluded`` when a code record's change ended (``review_doctrine.concluded_records``).
     """
     if isinstance(history, dict) and history.get("kind") == "review_dispute_history":
         return copy.deepcopy(history)
@@ -379,13 +382,18 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     rounds.extend(copy.deepcopy(list(history or [])))
     # A record succeeds only its own series: its kind, and for code its checkout. A link an older wave wrote across
     # kinds or checkouts demotes nothing.
-    referenced = {p for record in records.values()
-                  for p in ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
-                  if p in records and _series_class(records[p].get("surface")) == _series_class(record.get("surface"))
-                  and (_series_class(record.get("surface")) != "code" or _checkout(records[p]) == _checkout(record))}
+    succeeds = {rid: [p for p in ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
+                      if p in records and _series_class(records[p].get("surface")) == _series_class(record.get("surface"))
+                      and (_series_class(record.get("surface")) != "code" or _checkout(records[p]) == _checkout(record))]
+                for rid, record in records.items()}
+    referenced = {p for earlier in succeeds.values() for p in earlier}
     heads = [rid for rid in dict.fromkeys(r.get("review_record_id") for r in rounds) if rid in records
              and rid not in referenced]
-    from ouroboros.review_doctrine import history_author_fields
+    from ouroboros.review_doctrine import concluded_records, history_author_fields
+
+    # The work's resident reading says which code changes ended (owner 1A), for the window's emergency cut alone.
+    concluded = concluded_records(drive_root, tasks, {rid: r for rid, r in records.items() if _series_class(r.get(
+        "surface")) == "code"}, succeeds) if repo_root is None and previous_records is None and series_root is None else {}
 
     decision_rows = []
     for row in rounds:
@@ -407,7 +415,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                                   **history_author_fields(decision)})
     from ouroboros.review_history_view import canonical_decision_projection
     result = canonical_decision_projection({"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete",
-            "rounds": rounds, "decision_rows": decision_rows, "gaps": gaps, "record_heads": heads})
+            "rounds": rounds, "decision_rows": decision_rows, "gaps": gaps, "record_heads": heads,
+            **({"concluded": concluded} if concluded else {})})
     if series_root is not None:
         key, kind = checkout_key(series_root), _series_class(series_surface)
         result["series_heads"] = [rid for rid in heads if rid != exclude_record_id

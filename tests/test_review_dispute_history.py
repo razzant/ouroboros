@@ -2088,3 +2088,77 @@ def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smal
     assert len(prompt) == 4 * final
     notes = " ".join(ctx._review_degraded_reasons)
     assert [f"s{i}" for i in range(len(windows)) if f"s{i} (" in notes] == exceeded, notes
+
+
+def test_a_change_ends_only_by_a_record_in_the_data_and_its_earlier_rounds_inherit_it(tmp_path):
+    """Owner 1A (28.11), both directions, on real ledger records and receipts. The work's resident reading names a code
+    record concluded by a merged receipt naming it (that record alone: never the other half of a joint change), by a
+    commit landed under it, or by its author's own conclusion; an earlier round of the same checkout inherits it from a
+    concluded head. A round superseded on a checkout whose head did not end, a receipt that is not merged, a pending
+    record and one whose author deferred stay in work. The author's conclusion is no decision on the findings: the
+    record's verdict and decision rows are as they were. A brief's reading (a checkout's series) and a rejoin's pinned
+    reading carry no conclusion."""
+    from ouroboros import merge_receipts
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_records import build_author_disposition
+    from ouroboros.task_results import write_task_result
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    task, here = "task-1", tmp_path / "here"
+
+    def record(root, previous=(), **fields):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text="Answer")], task_id=task), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "state": "settled",
+            "subject": {**r["subject"], "root": str(root)}, **fields,
+            "brief": {**r["brief"], "dispute_input": {"previous_records": list(previous), "gaps": []}}})
+        return rid
+
+    def merged(rid, number, status="merged"):
+        merge_receipts.write_receipt(tmp_path, task, {
+            "schema": 1, "receipt_id": f"receipt-{number}", "state": "settled", "number": number,
+            "repo": {"url": f"https://github.com/o/r/pull/{number}"}, "observed_before": {}, "coverage": {},
+            "requested": {"method": "merge", "expected_head_sha": "a" * 40}, "review": {"record": {"record_id": rid}},
+            "outcome": {"status": status, "merge_sha": "d" * 40, "merged_at": "2026-11-25T17:29:28Z"}})
+
+    def author(rid, disposition):
+        assert ledger.note_author_decision(tmp_path, rid, build_author_disposition(
+            disposition=disposition, rationale=f"{disposition}: the simpler variant won", subject_hash="s" * 64,
+            enforcement="advisory"))
+
+    first = record(here)
+    second = record(here, [first])
+    head = record(here, [second])  # one checkout's series, its head merged
+    joint = record(tmp_path / "hub")  # the joint change's other half, which the receipt does not name
+    old = record(tmp_path / "other")
+    newer = record(tmp_path / "other", [old])  # superseded, but its head did not end
+    landed, dropped = record(tmp_path / "landed"), record(tmp_path / "dropped")
+    pending, deferred = record(tmp_path / "pending", state="pending"), record(tmp_path / "deferred")
+    write_task_result(tmp_path, task, "running")
+    for number, rid in enumerate((head, pending, deferred), 7):
+        merged(rid, number)
+    merged(newer, 99, status="queued")
+    assert ledger.note_commit_landing(tmp_path, landed, None, {"commit_sha": "a" * 40, "tree_sha": "b" * 40,
+                                                                "parent_sha": "c" * 40, "author_subject": ""})
+    author(deferred, "deferred")
+    before = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True)
+    verdict = ledger.load_record(tmp_path, dropped)["verdict"]
+    author(dropped, "abandoned")
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True)
+    concluded = history["concluded"]
+    assert concluded[head] == {"by": "merge_receipt", "pr": 7, "receipt_id": "receipt-7",
+                               "merged_at": "2026-11-25T17:29:28Z"}
+    assert concluded[second] == {"by": "earlier_round_of", "record_id": head}
+    assert concluded[first] == {"by": "earlier_round_of", "record_id": second}
+    assert concluded[landed]["by"] == "commit_landing" and concluded[landed]["commit_sha"] == "a" * 40
+    assert concluded[dropped]["by"] == "author" and concluded[dropped]["disposition"] == "abandoned"
+    assert set(concluded) == {first, second, head, landed, dropped}
+    assert not {joint, old, newer, pending, deferred} & set(concluded)  # the other half, superseded, queued: in work
+    assert set(before["concluded"]) == set(concluded) - {dropped}
+    shown = lambda h: [{k: v for k, v in row.items() if k != "revision"} for row in h["decision_rows"]  # noqa: E731
+                       if row.get("review_record_id") == dropped]
+    assert shown(history) == shown(before) and ledger.load_record(tmp_path, dropped)["verdict"] == verdict
+    for reading in (dict(repo_root=None, discover=True, series_root=here), dict(repo_root=here),
+                    dict(repo_root=None, previous_records=[head])):
+        assert "concluded" not in review_dispute_history(drive_root=tmp_path, task_id=task, **reading)

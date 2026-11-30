@@ -707,6 +707,11 @@ def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str
                                           read_only_lookup, request_reach)
 
     status = (receipt.get("outcome") or {}).get("status", "unknown")
+    merged_record = ((receipt.get("review") or {}).get("record") or {}).get("record_id")
+    if status == "merged" and merged_record:  # the work's review accounts read the merge at this tool boundary
+        from ouroboros.review_history_view import queue_review_history_context
+
+        queue_review_history_context(ctx, family="commit", record_id=str(merged_record))
     # The stored outcome is GitHub's readback; the receipt's own request may still be proven to have changed nothing.
     ended = no_effect_request(receipt).removeprefix("request ")
     refused = bool(ended) and status != "merged"

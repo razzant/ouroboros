@@ -1141,6 +1141,9 @@ def record_bound_commit_success(ctx: ToolContext, commit_message: str, started_a
         ledger.note_commit_landing(ledger.ledger_root(ctx), record_id, landing if authored else None, {
             "commit_sha": commit_sha, "tree_sha": tree, "parent_sha": (parents or [""])[0],
             "author_subject": subject if authored else ""} if commit_sha else None)
+        from ouroboros.review_history_view import queue_review_history_context
+
+        queue_review_history_context(ctx, family="commit", record_id=record_id)  # the accounts read the landing
 
 
 def _read_only_why(ctx, attempt, record, staged):

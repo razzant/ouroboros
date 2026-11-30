@@ -9,7 +9,8 @@ report is a gap, never a fabricated verification. The fact is not an input to
 Cyber Pro also freezes ``evidence_at_decision`` when the author chooses.
 The ``landing`` field (kind ``commit_landing``) is a different fact, written only after Git succeeds,
 as is the record's ``commit_landings``: each commit that landed under it, against the reviewed tree,
-with the author decision that governed that commit.
+with the author decision that governed that commit. Whether a code record's change ended at all is
+read from such facts (``concluded_records``): a merge receipt, a landing or the author's conclusion.
 """
 
 from __future__ import annotations
@@ -580,6 +581,60 @@ def public_commit_landings(record: Any) -> List[Dict[str, str]]:
              "reviewed_subject": row.get("reviewed_subject") if row.get("reviewed_subject") in _RELATIONS else "unknown"}
             for row in rows if isinstance(row, dict) and _OBJECT_NAME.fullmatch(str(row.get("commit_sha") or ""))
             ] if isinstance(rows, list) else []
+
+
+def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, Dict[str, Any]],
+                      succeeds: Dict[str, List[str]]) -> Dict[str, Dict[str, Any]]:
+    """The work's code records whose change the data shows ended (owner 1A, 28.11), ``{record id: by what}``: a merged
+    receipt naming the record (``merge_receipts``, read on every episode in ``tasks``), a commit landed under it
+    (``commit_landings``), or its author's own conclusion (its current author decision, ``review_records``'s
+    ``AUTHOR_CONCLUSION_VALUES``); an earlier round a concluded record succeeds on its checkout (``succeeds``) inherits
+    it. A record still pending, or whose current author decision is ``partial`` or ``deferred``, stays in work whatever
+    else is true. Supersession alone, a folder, a timer or silence concludes nothing, a receipt concludes only the record
+    it names, and an unreadable receipt store concludes nothing by receipt. No verdict, standing or brief changes: the
+    window's emergency cut alone reads this (``context_renewal``)."""
+    from ouroboros.review_records import AUTHOR_CONCLUSION_VALUES
+
+    merged: Dict[str, Dict[str, Any]] = {}
+    for task in tasks if drive_root is not None else ():
+        try:
+            from ouroboros.merge_receipts import task_receipts
+
+            receipts = task_receipts(drive_root, task)
+        except Exception:  # noqa: BLE001 -- an unreadable store proves no merge
+            continue
+        for receipt in receipts:
+            rid = ((receipt.get("review") or {}).get("record") or {}).get("record_id")
+            if rid in records and (receipt.get("outcome") or {}).get("status") == "merged":
+                merged.setdefault(rid, receipt)
+
+    def author(rid: str) -> Dict[str, Any]:
+        decision = records[rid].get("author_decision")
+        return decision if isinstance(decision, dict) else {}
+
+    def in_work(rid: str) -> bool:
+        return records[rid].get("state") != "settled" or author(rid).get("disposition") in {"partial", "deferred"}
+
+    concluded: Dict[str, Dict[str, Any]] = {}
+    for rid in [rid for rid in records if not in_work(rid)]:
+        landed, receipt = public_commit_landings(records[rid]), merged.get(rid)
+        if receipt is not None:
+            concluded[rid] = {"by": "merge_receipt", "pr": receipt.get("number"), "receipt_id": receipt.get("receipt_id"),
+                              "merged_at": (receipt.get("outcome") or {}).get("merged_at")}
+        elif landed:
+            concluded[rid] = {"by": "commit_landing", "commit_sha": landed[-1]["commit_sha"],
+                              "recorded_at": landed[-1]["recorded_at"]}
+        elif author(rid).get("disposition") in AUTHOR_CONCLUSION_VALUES:
+            concluded[rid] = {"by": "author", **{key: author(rid).get(key) for key in (
+                "disposition", "rationale", "recorded_at", "decided_by_task") if author(rid).get(key)}}
+    heads = list(concluded)
+    while heads:
+        head = heads.pop()
+        for earlier in succeeds.get(head) or ():
+            if earlier in records and earlier not in concluded and not in_work(earlier):
+                concluded[earlier] = {"by": "earlier_round_of", "record_id": head}
+                heads.append(earlier)
+    return dict(sorted(concluded.items()))
 
 
 def public_card_decision(decision: Any) -> Optional[Dict[str, Any]]:

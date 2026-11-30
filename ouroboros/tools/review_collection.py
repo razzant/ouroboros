@@ -987,3 +987,36 @@ def without_broken_subagent_check(ctx, disposition):
         note_commit_call(ctx, f"subagent_check was set aside ({exc}); the decision records no helper check.")
         return {key: value for key, value in disposition.items() if key != "subagent_check"}
     return disposition
+
+
+def conclude_change(ctx, reference, value):
+    """The author's $0 word that a recorded code review's change ended (owner 1A, 28.11): given up (``abandoned``),
+    merged where no ``pr_merge`` receipt records it (``merged``), or, ``deferred``, in work again. It is the record's
+    author decision (``review_ledger.note_author_decision``) on this task's record or one a recorded Continue
+    predecessor received; no seat is sent and no verdict, answer or standing changes (``review_doctrine``'s
+    ``concluded_records`` reads it, and only a physical cut of the window acts on it)."""
+    from ouroboros.review_history_view import queue_review_history_context
+    from ouroboros.review_ledger import ledger_root, load_record, note_author_decision
+    from ouroboros.review_records import AUTHOR_CONCLUSION_VALUES, build_author_disposition
+
+    rid = str(reference.get("record_id") or reference.get("review_record_id") or "") if isinstance(reference, dict) else ""
+    record = load_record(ledger_root(ctx), rid) if rid else None
+    if not record or not continued_review_author(ctx, record.get("task_id")):
+        raise ValueError("review_reference does not name this author's review record")
+    if record.get("surface") not in {"change", "commit_gate", "preflight"}:
+        raise ValueError(f"only a code review's change is concluded; this record reviews a {record.get('surface')}")
+    if (not isinstance(value, dict) or set(value) - {"disposition", "rationale"}
+            or value.get("disposition") not in AUTHOR_CONCLUSION_VALUES | {"deferred"}):
+        raise ValueError("author_disposition here is {disposition: abandoned | merged | deferred, rationale}")
+    subject, verdict = record.get("subject") or {}, str((record.get("verdict") or {}).get("aggregate") or "")
+    decision = build_author_disposition(disposition=value["disposition"], rationale=value.get("rationale", ""),
+                                        subject_hash=str(subject.get("diff_sha") or subject.get("tree_sha") or rid),
+                                        reviewer_signal=verdict, enforcement="advisory")
+    if record.get("task_id") != str(ctx.task_id):
+        decision["decided_by_task"] = str(ctx.task_id)
+    if note_author_decision(ledger_root(ctx), rid, decision) is None:
+        raise LookupError("the review ledger could not record it; nothing changed")
+    queue_review_history_context(ctx, family="commit", record_id=rid)
+    return {"record_id": rid, "author_decision": decision, "aggregate": verdict, "dispatched": False,
+            "cost": {"usd": 0.0, "unknown": False},
+            "note": "No seat was sent; the verdict, every answer and its standing are unchanged."}
