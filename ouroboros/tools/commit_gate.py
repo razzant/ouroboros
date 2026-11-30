@@ -1446,3 +1446,8 @@ def _bind_attempt_record_id(ctx: ToolContext, record_id: str) -> None:
             row.review_record_id = record_id
 
     update_state(pathlib.Path(ctx.drive_root), _mutate)
+    from ouroboros.review_cycles import note_paid_code_wave  # the canonical receipt names the record too (RA6D-F1)
+
+    note_paid_code_wave(ctx, ctx.drive_root, repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)),
+                        tool_name=_current_review_tool_name(ctx), task_id=str(getattr(ctx, "task_id", "") or ""),
+                        attempt=int(number))

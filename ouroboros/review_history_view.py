@@ -18,18 +18,14 @@ The resident ``[Current review decisions]`` row is the 6A view of the mandatory
 part (``review_index_view``): every decision verbatim, the operative subject,
 untransferred attachments and gaps, with reviewer letters,
 receipts, route/custody metadata and manifests behind one address table of exact
-readers. Repeated deliveries leave the display without changing what it says
-(``_display_view``): a review record's repeated subject once (``record_subjects``),
-and a review part's remark that is a field of its own reason named by ``remark_field``,
-the rows so named listed in the marker ``display``. A row so written names its root
-``checkout`` in the display envelope (``display: 1``), not ``repo_root``, so a reader
-from before the display, which rebuilds bindings from the visible decisions,
-recognizes none; a row with nothing to leave out is written as that reader wrote it.
-The envelope alone decides how a row is read (``_resident_view``). Both shapes are one
-identity (family, root) whose hash the writer takes over the full view; a new copy is
-appended only when the decisions change and is never rewritten in place between folds,
-so an earlier display of the same decisions stays current (``_same_index``).
-Superseded copies are typed host state named by ``obsolete_review_index_positions``.
+readers. The plan family is one row; the change family is the task's one dispute
+(``review_history.review_dispute_history``, any checkout) as parts: one row per review
+record and one task accounts row (``review_resident_rows.change_parts``). Its identity's
+hash is taken over the full view; a row is appended only when it differs from the last
+copy of its own identity (A, then B, then A again appends A) and is never rewritten in
+place between folds, so an earlier display of the same decisions stays current
+(``_same_index``). How a written row is displayed, read back and superseded is
+``review_resident_rows``'s.
 """
 from __future__ import annotations
 
@@ -37,66 +33,20 @@ import copy
 import hashlib
 import json
 from typing import Any, Callable, Mapping, Sequence
+from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, _DECISION_KINDS, _FAMILY_KINDS,
+                                            _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
+                                            _note_bindings, _resident_view, _review_index_identity, _row_facts,
+                                            _sha, _union, _whole_checkout, body_binding, change_parts,
+                                            content_identity, obsolete_review_index_positions, part_standing,
+                                            repeated_bodies, shown_by, standing_checkout_rows)
 from ouroboros.store import StoreError
 
 _DEFAULT_SELECTION = object()
 
 VIEW_KIND = "review_history_view"
-BODY_KIND = "review_history_body"
 REVIEW_HISTORY_MESSAGE_KEY = "_review_history_source"
-REVIEW_CONTEXT_INDEX_KEY = "_review_context_index"
 SELECTED_VIEW_FIELD = "selected_review_history_view"
 _VIEW_VERSION = 1
-_HEX = frozenset("0123456789abcdef")
-
-
-def _bytes(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-                      allow_nan=False).encode("utf-8")
-
-
-def _sha(value: Any) -> str:
-    return hashlib.sha256(_bytes(value)).hexdigest()
-
-
-def _hash(value: Any) -> bool:
-    return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
-
-
-def _immutable_ref(value: Any) -> dict | None:
-    """Identity only: display readers/absolute aliases do not change the source."""
-    if not isinstance(value, Mapping) or not _hash(value.get("sha256")):
-        return None
-    if not isinstance(value.get("path"), str) or not value["path"]:
-        return None
-    size = value.get("size", value.get("bytes"))
-    if type(size) is not int or size < 0:
-        return None
-    return {"kind": value.get("kind", "legacy_wave"), "root": value.get("root", ""),
-            "path": value["path"], "size": size, "sha256": value["sha256"]}
-
-
-def body_binding(source: Mapping[str, Any], field: str, value: Any) -> dict | None:
-    """Bind a logical field to its immutable wave/supplement AND its exact value.
-
-    ``source`` is C's {source_ref, field, read, file} address or a bare source ref.
-    The returned object can ride the existing unit/capsule ``source_refs`` list.
-    Unbound legacy inline material remains full; a cycle id is never a source.
-    """
-    ref = _immutable_ref(source.get("source_ref", source)) if isinstance(source, Mapping) else None
-    if ref is None or not isinstance(field, str) or not field:
-        return None
-    return {"kind": BODY_KIND, "source_ref": ref, "field": field, "content_sha256": _sha(value)}
-
-
-def _binding(value: Any) -> dict:
-    if not isinstance(value, Mapping) or value.get("kind") != BODY_KIND:
-        raise ValueError("Invalid review body binding")
-    ref = _immutable_ref(value.get("source_ref"))
-    if ref is None or not isinstance(value.get("field"), str) or not value["field"] or not _hash(value.get("content_sha256")):
-        raise ValueError("Incomplete review body source identity")
-    return {"kind": BODY_KIND, "source_ref": ref, "field": value["field"],
-            "content_sha256": value["content_sha256"]}
 
 
 def _at(value: Any, path: Sequence[Any]) -> Any:
@@ -165,12 +115,6 @@ def split_review_history(history: dict, *, operative_subject: Any = None) -> dic
     if operative_subject is not None:
         mandatory["operative_subject"] = copy.deepcopy(operative_subject)
     return {"mandatory": mandatory, "bodies": bodies}
-
-
-# The decision kinds each family's producers name: the plan's, and a change review's (``review_dispute_history``).
-_FAMILY_KINDS = {"plan": frozenset({"plan_objection", "plan_finding", "plan_author", "plan_closure"}),
-                 "commit": frozenset({"review_part", "author_decision"})}
-_DECISION_KINDS = _FAMILY_KINDS["plan"] | _FAMILY_KINDS["commit"]
 
 
 def _decision_ref(source: Any) -> dict | None:
@@ -324,7 +268,9 @@ def project_decision_groups(history: dict, notes: Sequence[dict], *, source_hist
 
     Producers name current/open rows. Selection declares that the other named
     history is closed for this author's account; it never changes closure or
-    clears open work. The exact member list lives in the selected source.
+    clears open work. The exact member list lives in the selected source; a change
+    group also names its members (record and ``decision_ref``) from the bindings
+    validated here, so each record's part points at the group holding its decisions.
     """
     entries = {_sha(e["bound_decision"]): e for e in decision_entries(source_history) if e["bound_decision"]}
     family = "commit" if source_history.get("kind") == "review_dispute_history" else "plan"
@@ -347,7 +293,10 @@ def project_decision_groups(history: dict, notes: Sequence[dict], *, source_hist
         groups.append({"decision_kind": "actor_history_group", "authorship": "actor", "group_ref": group_id,
             "remark": note["remark"], "reason": note["reason"], "covered_decisions": len(selected),
             "source": {"source_ref": copy.deepcopy(source["source_ref"]), "field": f"review_notes[{source['note_index']}]"},
-            "rule": "Author's account of selected historical decisions; no new closure or reviewer verdict."})
+            "rule": "Author's account of selected historical decisions; no new closure or reviewer verdict.",
+            **({"members": [{"review_record_id": entry["row"].get("review_record_id"),
+                             "decision_ref": "decision:" + _sha(entry["bound_decision"])} for entry in selected]}
+               if family == "commit" else {})})
         replaced.update({entry["index"]: group_id for entry in selected})
     if not groups:
         return result, groups, gaps
@@ -410,100 +359,32 @@ _RULE_CONTENT = ("Every decision's finding, status and reason is verbatim and op
 _RULE_STANDING = "This supersedes earlier copies of the same family and is not a new verdict."
 INDEX_RULE = _RULE_CONTENT + _RULE_STANDING
 # The rule of a row written with the display (``_display_view``) also says what its display keys mean.
-DISPLAY_RULE = (_RULE_CONTENT + "A subject a review record repeats is written once in `record_subjects` (by "
-                "`review_record_id`; other subjects stay inline); `display.remark_rows` "
-                "lists the positions in `decision_rows` whose remark is the field of their own `reason` named by "
-                "`remark_field`. " + _RULE_STANDING)
+_RULE_DISPLAY = ("A subject a review record repeats is written once in `record_subjects` (by `review_record_id`; "
+                 "other subjects stay inline); `display.remark_rows` lists the positions in `decision_rows` whose "
+                 "remark is the field of their own `reason` named by `remark_field`. ")
+DISPLAY_RULE = _RULE_CONTENT + _RULE_DISPLAY + _RULE_STANDING
+# The change dispute's parts: the whole rule once, on the task accounts row; a record's row says enough alone.
+CONTRIBUTION_RULE = (_RULE_CONTENT + _RULE_DISPLAY + "This task's change reviews, from every checkout, are one "
+                     "dispute: one row per review record and this task accounts row (task-wide status and gaps, "
+                     "author groups with their members, rounds no record owns). A row supersedes earlier copies of the same record or "
+                     "accounts, and a whole-checkout row from before these rows once the rows after it represent "
+                     "everything it holds; it is not a new verdict.")
+RECORD_RULE = ("One review record's part of this task's change dispute: `review_record` names it and where it "
+               "stands, its decisions are verbatim (`remark_field` names the field of a decision's own `reason` that "
+               "is its remark), `grouped_in` names the author groups holding others, its readers are behind "
+               "`addresses`; the task accounts row states the whole rule. Not a new verdict.")
 # Producer fields the resident row carries by address instead of verbatim.
 _INDEX_ADDRESSED = frozenset({"rounds", "decision_rows", "author_selections", "current_author_plan", "record_heads", "kind"})
-# A review part's remark is the first of these fields of its answer (``review_history.review_dispute_history``).
-_REMARK_FIELDS = ("items", "findings", "summary")
-# The view keys of the display; a producer view that already has one is shown whole.
-_DISPLAY_KEYS = ("display", "record_subjects")
 
 
-def _same_json(left: Any, right: Any) -> bool:
-    """Canonical JSON equality, as source bindings compare (``true`` is not ``1``); no canonical form equals nothing."""
-    try:
-        return _bytes(left) == _bytes(right)
-    except (TypeError, ValueError):
-        return False
-
-
-def _display_view(view: Mapping[str, Any]) -> dict:
-    """A view without repeated deliveries (BIBLE P1): the subject of a review record (a non-empty string id whose
-    two or more rows all carry one canonical subject) once in ``record_subjects``, and a review part's remark that is
-    canonically a field of its own ``reason`` named by ``remark_field``, the rows so named listed in the marker
-    ``display``. ``_expanded_view`` is its exact inverse for a row the writer put in the display envelope
-    (``_resident_view``), so nothing a decision says, its source binding or a saved note changes. A row with its own
-    ``remark_field``, another kind or any other shape stays whole; a view that already has a display key, or has
-    nothing to leave out, is returned whole."""
-    rows = view.get("decision_rows")
-    if any(key in view for key in _DISPLAY_KEYS) or not isinstance(rows, list):
-        return dict(view)
-    members: dict = {}
-    for row in rows:
-        rid = row.get("review_record_id") if isinstance(row, Mapping) else None
-        if isinstance(rid, str) and rid:
-            members.setdefault(rid, []).append(row)
-    subjects = {rid: group[0]["subject"] for rid, group in members.items() if len(group) > 1  # a repeat, or inline
-                and all("subject" in row and _same_json(row["subject"], group[0]["subject"]) for row in group)}
-    compact, aliased = [], []
-    for index, row in enumerate(rows):
-        if isinstance(row, Mapping):
-            rid, reason = row.get("review_record_id"), row.get("reason")
-            row = {key: value for key, value in row.items()
-                   if not (key == "subject" and isinstance(rid, str) and rid in subjects)}
-            if (row.get("decision_kind") == "review_part" and "remark" in row and "remark_field" not in row
-                    and isinstance(reason, Mapping)):
-                field = next((name for name in _REMARK_FIELDS if name in reason
-                              and _same_json(reason[name], row["remark"])), None)
-                if field is not None:
-                    del row["remark"]
-                    row["remark_field"] = field
-                    aliased.append(index)
-        compact.append(row)
-    if not subjects and not aliased:
-        return dict(view)
-    return {**view, "decision_rows": compact, **({"record_subjects": subjects} if subjects else {}),
-            "display": {"version": 1, "remark_rows": aliased}}
-
-
-def _expanded_view(current: Mapping[str, Any]) -> Mapping[str, Any]:
-    """The view exactly as its producer wrote it: a display under the marker ``display`` (``_display_view``) is
-    restored, and only when displaying the restored view gives back the same canonical bytes; else it is verbatim."""
-    if not isinstance(current.get("display"), Mapping) or current["display"].get("version") != 1:
-        return current
-    view = {key: value for key, value in current.items() if key not in _DISPLAY_KEYS}
-    try:  # any shape the display did not write fails here or in the check below and is read verbatim
-        subjects = current.get("record_subjects") or {}
-        view["decision_rows"] = rows = [dict(row) if isinstance(row, Mapping) else row
-                                        for row in current["decision_rows"]]
-        for row in rows:
-            rid = row.get("review_record_id") if isinstance(row, dict) else None
-            if isinstance(rid, str) and rid in subjects and "subject" not in row:
-                row["subject"] = copy.deepcopy(subjects[rid])
-        for index in current["display"]["remark_rows"]:
-            rows[index]["remark"] = copy.deepcopy(rows[index]["reason"][rows[index].pop("remark_field")])
-    except (KeyError, IndexError, TypeError, AttributeError):
-        return current
-    return view if _same_json(_display_view(view), current) else current
-
-
-def _compact_envelope(meta: Any) -> bool:
-    """The writer put this row in the display envelope: its meta ``display`` is exactly the integer 1."""
-    return isinstance(meta, Mapping) and type(meta.get("display")) is int and meta["display"] == 1
-
-
-def _resident_view(row: Mapping[str, Any]) -> Mapping[str, Any]:
-    """A resident row's view as its producer wrote it. The envelope decides: a row in the display envelope is
-    expanded (``_expanded_view``); any other row is read verbatim, whatever its content looks like."""
-    current = json.loads(row["content"].partition("\n")[2])["current"]
-    return _expanded_view(current) if _compact_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY)) else current
-
-
-def _reader(source: Any, ref: dict) -> dict | None:
-    """The reader the producer advertised for this source; a task source's own read_file call otherwise."""
+def _reader(source: Any, ref: dict, task_id: str = "") -> dict | None:
+    """The reader the producer advertised for this source; a task source's own read_file call otherwise. A ledger
+    source another task owns (a Continue root's: ``review_ledger.retain_text_source`` names its ``task_id``) is read
+    through that owner, ``memory_read`` with the owner in the reference, since its task-relative reader resolves
+    under the reading task (``memory_form_facts._portable_source``)."""
+    owner = source.get("task_id") if isinstance(source, Mapping) else None
+    if task_id and isinstance(owner, str) and owner and owner != task_id and ref.get("kind") == "task_source":
+        return {"tool": "memory_read", "arguments": {"source_ref": {**ref, "task_id": owner}}}
     carriers = (source, source.get("source_ref"), source.get("ref")) if isinstance(source, Mapping) else ()
     for carrier in carriers:
         if isinstance(carrier, Mapping) and isinstance(carrier.get("read"), Mapping):
@@ -541,7 +422,7 @@ def review_index_view(mandatory: Mapping[str, Any], family: str, *, task_id: str
 
     def address(source: Any, what: str) -> str | None:
         ref = _decision_ref(source)
-        return None if ref is None else entry(_sha(ref), what, _reader(source, ref), ref)
+        return None if ref is None else entry(_sha(ref), what, _reader(source, ref, task_id), ref)
 
     rounds = []
     for wave in mandatory.get("rounds") or []:
@@ -665,21 +546,60 @@ def _index_bindings(current: Mapping[str, Any]) -> dict:
     return bindings
 
 
-def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str = "") -> dict:
+def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str = "",
+                   record: str | None = None) -> dict:
     """One resident row. Shown with the display (``_display_view``) it names its root ``checkout`` with ``display: 1``
     and no ``repo_root``, a shape a reader from before the display, which rebuilds each binding from the visible
-    decision, does not recognize; with nothing to leave out it is written exactly as that reader wrote it."""
+    decision, does not recognize; with nothing to leave out it is written exactly as that reader wrote it. ``record``
+    makes it a part of the change dispute (``change_parts``): that record's (its id) or the task accounts (""), in
+    the ``contribution`` envelope no reader from before parts recognizes, shown with the display when it saves."""
     current = review_index_view(mandatory, family, task_id=task_id)
+    if record:  # the record's own facts, typed: what it is and where it stands, its subject when no decision says it
+        wave = next((w for w in mandatory.get("rounds") or [] if isinstance(w, Mapping)), {})
+        verdict = wave.get("verdict")
+        current["review_record"] = {"review_record_id": record, "surface": wave.get("surface"),
+                                    "revision": wave.get("revision"), "state": wave.get("state"),
+                                    "aggregate": verdict.get("aggregate") if isinstance(verdict, Mapping) else verdict,
+                                    **({} if any(isinstance(row, Mapping) and "subject" in row for row in
+                                                 current["decision_rows"]) else {"subject": wave.get("subject")})}
     shown = _display_view(current)
-    if "display" in shown and "display" not in current:
+    displayed = "display" in shown and "display" not in current
+    if record is not None:
+        facts = {"family": family, "current": shown if displayed else current,
+                 "rule": RECORD_RULE if record else CONTRIBUTION_RULE,
+                 **({"review_record": record} if record else {"part": "task accounts"})}
+        meta = {"family": family, "contribution": "record" if record else "accounts",
+                **({"record": record} if record else {}), **({"display": 1} if displayed else {}),
+                "standing": part_standing(current)}
+    elif displayed:
         facts, meta = {"family": family, "current": shown, "rule": DISPLAY_RULE}, {
             "family": family, "checkout": repo, "display": 1}
     else:
         facts, meta = {"family": family, "current": current, "rule": INDEX_RULE}, {"family": family, "repo_root": repo}
     text = "[Current review decisions]\n" + json.dumps(facts, ensure_ascii=False, sort_keys=True)
-    return {"role": "user", "content": text, REVIEW_CONTEXT_INDEX_KEY: {
-        **meta, "sha256": review_index_identity(current),  # the full view's hash, whatever the display shows
+    return {"role": "user", "content": text, REVIEW_CONTEXT_INDEX_KEY: {  # the full view's hash, whatever is shown
+        **meta, "sha256": content_identity(current) if record is not None else review_index_identity(current),
         "visible_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
+
+
+def _resident_records(messages: Sequence[dict]) -> list[str]:
+    """The review records the change rows in ``messages`` show: each record's part, and every record a standing
+    whole-checkout row from before parts holds, so an update reads them by name even where the index cannot."""
+    obsolete, records = set(obsolete_review_index_positions(messages)), {}
+    for index, row in enumerate(messages):
+        identity = _review_index_identity(row)
+        if identity is None or identity[0] != "commit" or index in obsolete:
+            continue
+        if identity[1].startswith("record:"):
+            records[identity[1].removeprefix("record:")] = None
+        elif _whole_checkout(identity) and (facts := _row_facts(row)) is not None:
+            records.update(dict.fromkeys(sorted(facts["records"])))
+    return list(records)
+
+
+def _change_rows(mandatory: Mapping[str, Any], task_id: str) -> list[dict]:
+    """The change dispute's resident rows: one per review record, then the task accounts (``change_parts``)."""
+    return [_index_message(part, "commit", task_id=task_id, record=rid) for rid, part in change_parts(mandatory)]
 
 
 def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_root: Any = None) -> tuple[dict, list[dict]]:
@@ -698,7 +618,7 @@ def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_r
         locations.append((["plan_review_authority"], "plan", "", operative_review_subject(plan)))
     for i, review in enumerate(runtime_data.get("commit_review_authority") or []):
         if isinstance(review.get("dispute_history"), dict):
-            locations.append((["commit_review_authority", i], "commit", review["repo_root"], None))
+            locations.append((["commit_review_authority", i], "commit", review.get("repo_root") or "", None))
     if not locations:
         return runtime_data, []
     result, messages, accounts = copy.deepcopy(runtime_data), [], set()
@@ -707,15 +627,18 @@ def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_r
         history = review["dispute_history"]
         view = (selected_review_history(history, drive_root=drive_root, task_id=task_id, operative_subject=operative)
                 if drive_root is not None else project_review_history(history, operative_subject=operative))
-        index = _index_message(view["mandatory"], family, repo, task_id=task_id)
+        rows = ([_index_message(view["mandatory"], family, repo, task_id=task_id)] if family == "plan"
+                else _change_rows(view["mandatory"], task_id))
         if family == "plan":
             _address_runtime_review_mirrors(result, history)
-        review["dispute_history"] = {"representation": "resident_review_index", **index[REVIEW_CONTEXT_INDEX_KEY],
+        metas = [row[REVIEW_CONTEXT_INDEX_KEY] for row in rows]
+        review["dispute_history"] = {"representation": "resident_review_index", **(metas[0] if family == "plan" else {
+            "family": family, "records": [meta["record"] for meta in metas if meta.get("record")]}),
             "rule": "The current review decisions (every finding, status and reason verbatim), the operative subject, "
-                    "untransferred attachments, gaps and one address table follow the assignment in a resident row."}
+                    "untransferred attachments, gaps and one address table follow the assignment in resident rows."}
         if "operative_subject" in review:
-            review["operative_subject"] = {"representation": "resident_review_index", **index[REVIEW_CONTEXT_INDEX_KEY]}
-        messages.append(index)
+            review["operative_subject"] = {"representation": "resident_review_index", **metas[0]}
+        messages.extend(rows)
         if view["actor_account"]:
             for capsule in selected_actor_capsules(view["actor_account"]):
                 if _sha(capsule) not in accounts:
@@ -992,13 +915,15 @@ def available_attachment_transfers(history: dict, operative: Any, transfers: Seq
 
 def selected_review_history(history: dict, *, drive_root: Any, task_id: str, operative_subject: Any = None) -> dict:
     """One selected task-result pointer for both plan and commit/change history."""
+    import sqlite3
+
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_results import load_task_result
 
     try:
         saved = load_task_result(drive_root, task_id, strict=True) or {}
         selection = saved.get(SELECTED_VIEW_FIELD)
-    except (OSError, ValueError, TypeError, StoreError) as exc:
+    except (OSError, ValueError, TypeError, StoreError, sqlite3.Error) as exc:  # an unopenable store: no selection read
         selection = {"unavailable": type(exc).__name__}
     return project_review_history(history, operative_subject=operative_subject, selection=selection,
         source_reader=lambda ref: read_actor_source_bytes(drive_root, task_id, ref))
@@ -1026,11 +951,14 @@ def publish_review_history_view(ctx: Any, capsule: dict, receipt: dict, *, trans
     return pointer
 
 
-def queue_review_history_context(ctx: Any, *, family: str, repo_root: Any = None) -> None:
-    """Typed producer notification, consumed once at the completed tool boundary."""
+def queue_review_history_context(ctx: Any, *, family: str, repo_root: Any = None, record_id: str = "") -> None:
+    """Typed producer notification, consumed once at the completed tool boundary. The change family is the task's
+    one dispute, whatever checkout ``repo_root`` named; ``record_id`` names the producing record, so an ordinary
+    update reads it by name beside the index."""
     pending = dict(getattr(ctx, "_pending_review_context", {}) or {})
-    repo = str(repo_root or getattr(ctx, "repo_dir", "") or "")
-    pending["plan" if family == "plan" else "commit:" + repo] = "" if family == "plan" else repo
+    pending["plan" if family == "plan" else "commit"] = ""
+    if family != "plan" and record_id:
+        pending["record:" + str(record_id)] = str(record_id)
     ctx._pending_review_context = pending
 
 
@@ -1100,45 +1028,149 @@ def _project_for_context(ctx, history, operative, selection):
         source_reader=lambda ref: read_actor_source_bytes(root, str(ctx.task_id), ref))
 
 
-def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = None,
-                           messages: Sequence[dict] = (), selection: Any = _DEFAULT_SELECTION) -> tuple[list, dict]:
+def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = None, messages: Sequence[dict] = (),
+                           selection: Any = _DEFAULT_SELECTION, materialize: bool = False) -> list:
     """Typed producer updates, measured with the whole batch before delivery.
 
-    Exact bodies already in canonical messages are not appended twice. A new
-    index copy is appended only when its 6A identity (``review_index_identity``)
-    differs from every copy of the same family and root (``_review_index_identity``,
-    in either shape) already in the transcript: churned receipts or addresses, or
-    a display change alone, append nothing. Copies are never rewritten in place here;
-    the superseded ones are host state (``obsolete_review_index_positions``).
+    Exact bodies already in canonical messages are not appended twice. A row is appended only when its 6A identity
+    (the meta ``sha256``) differs from the LAST valid copy of its own identity (``_review_index_identity``, in any
+    shape) in ``messages``, or none stands, so a decision that returns to an earlier state is current again; churned
+    receipts or addresses, or a display change alone, append nothing. The change family is the task's one dispute
+    read as a cold reading reads it (the attempt rows and the exact-task index, so its gaps are the reading's own and
+    a damaged index stays a stated gap, Astra RA2), with the producing records ``families`` names (``record:<id>``)
+    and the records already resident read by name. Copies are never rewritten in place here; the superseded ones are
+    host state (``obsolete_review_index_positions``). While whole-checkout rows from before parts stand, a part none
+    of whose copies stands and whose every fact they show the same way (``shown_by``) counts as shown and is not sent;
+    new or changed decisions and newly operative accounts are. ``materialize`` (a rewrite that admits those rows,
+    ``materialize_change_parts``) sends the task accounts whether or not they show it, as their representation needs.
+    A change body travels with its record (named here, or its part sent now): a body a recorded cut removed comes back
+    for its own record's news, never for another's (Astra R11).
     """
     pending = dict(families if families is not None else getattr(ctx, "_pending_review_context", {}) or {})
     if not pending:
-        return [], {}
+        return []
     from ouroboros.review_history import review_dispute_history
 
     root, task = getattr(ctx, "budget_drive_root", None) or ctx.drive_root, str(ctx.task_id)
     known = {_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) for row in messages
              if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)}
-    indexes = {(*identity, row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]) for row in messages
-               if (identity := _review_index_identity(row)) is not None}
-    updates, identities = [], {}
-    for key, repo in pending.items():
-        family = "plan" if key == "plan" else "commit"
-        if family == "plan":
-            history, operative = current_plan_history(ctx)
-        else:
-            history, operative = review_dispute_history(drive_root=root, repo_root=repo, task_id=task, attempts_root=ctx.drive_root), None
+    last = {identity: row for row in messages if (identity := _review_index_identity(row)) is not None}
+    views = []
+    if "plan" in pending:
+        history, operative = current_plan_history(ctx)
         view = _project_for_context(ctx, history, operative, selection)
-        index = _index_message(view["mandatory"], family, repo, task_id=task)
-        if (family, repo, index[REVIEW_CONTEXT_INDEX_KEY]["sha256"]) not in indexes:
-            updates.append(index)
-        identities[key] = index[REVIEW_CONTEXT_INDEX_KEY]["sha256"]
+        views.append((view, [_index_message(view["mandatory"], "plan", task_id=task)]))
+    if any(key != "plan" for key in pending):
+        named = [value for key, value in pending.items() if key.startswith("record:")]
+        history = review_dispute_history(drive_root=root, repo_root=None, task_id=task, attempts_root=ctx.drive_root,
+                                         include_records=[*named, *_resident_records(messages)], discover=True)
+        view = _project_for_context(ctx, history, None, selection)
+        views.append((view, _change_rows(view["mandatory"], task)))
+    older = [facts for i in standing_checkout_rows(messages) if (facts := _row_facts(messages[i])) is not None]
+    exposed = _union([facts for row in messages if (identity := _review_index_identity(row)) and _whole_checkout(
+        identity) and (facts := _row_facts(row)) is not None])  # what any old whole-checkout row has shown
+    updates, named = [], {value for key, value in pending.items() if key.startswith("record:")}
+    for view, rows in views:
+        # A change body travels with its record's news: named here, or a decision new in its part (its words, not a
+        # standing that moved: Astra RA2); a hand-over carries none, the bodies stand where they stood.
+        sent, fresh = (set() if materialize else set(named)), set()
+        for row in rows:
+            identity = _review_index_identity(row)
+            earlier = last.get(identity)
+            if earlier is not None:
+                due = earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]
+            else:
+                due = not (older and not (materialize and identity == ("commit", "accounts"))
+                           and shown_by(_row_facts(row) or {}, older, accounts=identity == ("commit", "accounts")))
+            if due:
+                updates.append(row)
+                held = set((_row_facts(earlier) or {}).get("decisions", ())) if earlier is not None else set(
+                    exposed["decisions"])  # an old row's showing is a showing: a cut there stays cut (Astra RA3)
+                fresh |= set() if materialize else {(str(r.get("review_record_id")), (_decision_ref(r.get("source")) or {}).get(
+                    "sha256")) for r in view["mandatory"].get("decision_rows") or [] if isinstance(r, Mapping) and r.get(
+                    "decision_ref") not in held and identity[1] == "record:" + str(r.get("review_record_id"))}
+                news = identity == ("commit", "accounts") or earlier is None and identity[1].removeprefix(
+                    "record:") not in exposed["records"]  # a record shown the first time
+                sent.add(identity[1].removeprefix("record:") if news and not materialize else None)
+        waves = view["history"].get("rounds") or []
         for body in view["bodies"]:
-            ident = _sha(body["binding"])
-            if ident not in known:
-                updates.append(_body_message(body, task))
+            ident, at = _sha(body["binding"]), body["path"][1] if body["path"][0] == "rounds" else None
+            owner = (waves[at].get("review_record_id") or "accounts") if isinstance(at, int) and at < len(waves) \
+                and isinstance(waves[at], Mapping) else "accounts"
+            if ident not in known and (rows[0][REVIEW_CONTEXT_INDEX_KEY]["family"] == "plan" or owner in sent
+                                       or (owner, body["binding"]["source_ref"].get("sha256")) in fresh):
+                updates.append(_body_message(body, task))  # a fresh decision brings its own record's body only
                 known.add(ident)
-    return updates, identities
+        updates += [_body_message(body, task) for body in repeated_bodies(waves, view["bodies"], sent, known, fresh)]
+    return updates
+
+
+def fitting_review_updates(ctx: Any, pending: Mapping[str, str], messages: list, deliver: Any = None) -> tuple[list, list]:
+    """An ordinary turn's review updates read after the transcript as it stands, its prefix kept (CHECKLISTS 24).
+    While whole-checkout rows from before parts stand, the decision is the publisher's own: ``deliver(rows, news,
+    trace)`` runs the very batch delivery the turn publishes (projected result sources, staged outward dialogue, the
+    fit rules) on a trial trace. Only when the transcript as it stands cannot be published within its window
+    (``minimum_view_unfit``) do the old rows hand over (``materialize_change_parts``) and leave as one retained host
+    record (``context_source_view.retire_host_rows``), and only when that rewritten request is published within it
+    (Astra RA3: the same request decided and published)."""
+    updates = review_context_updates(ctx, families=pending, messages=messages)
+
+    def unfit(rows: list, news: list) -> bool:
+        trace: dict = {}
+        deliver(rows, news, trace)
+        return any(r.get("status") == "minimum_view_unfit" for r in trace.get("tool_result_delivery") or [])
+    if deliver is None or not standing_checkout_rows(messages) or not unfit(messages, updates):
+        return messages, updates
+    rows = list(messages)
+    handed = materialize_change_parts(ctx, rows)
+    if handed is rows:
+        return messages, updates
+    from ouroboros.context_source_view import retire_host_rows
+
+    covered = [i for i in obsolete_review_index_positions(handed) if _whole_checkout(_review_index_identity(handed[i]))]
+    rebuilt, facts = retire_host_rows(handed, covered, start=covered[0], cause="review_update_unfit", drive_root=getattr(
+        ctx, "budget_drive_root", None) or ctx.drive_root, task_id=str(ctx.task_id),
+        where="where this turn's review news and results did not fit beside them, their parts written instead")
+    if facts is None:
+        return messages, updates
+    again = review_context_updates(ctx, families=pending, messages=rebuilt)
+    held = {_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) for row in [*rebuilt, *again]
+            if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)}  # the wave's letters this turn sends stay sent
+    again += [row for row in updates if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)
+              and _sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) not in held]
+    return (messages, updates) if unfit(rebuilt, again) else (rebuilt, again)
+
+
+def materialize_change_parts(ctx: Any, messages: list, *, start: int = 0) -> list:
+    """At the first rewrite that admits them (``start``: where this candidate is rewritten or departs from the last
+    send), the whole-checkout change rows from before parts at or after ``start`` hand over: the parts they and the
+    rows after them do not yet show are written right after the last of them and after every earlier copy of the
+    same parts (a record revised again since its last copy: the newest copy stands last), so each is represented
+    (``obsolete_review_index_positions``) in this same candidate, before its fit check, and leaves with the
+    rewrite's other superseded host rows. A part an earlier row the rewrite does not admit shows stays unsent. Per
+    checkout: a row some fact of which no part holds stays byte-exact and the parts it shows stay unsent, while each
+    provable row hands over; none provable, or an unread producer, returns ``messages`` (BIBLE P1)."""
+    admitted = [i for i in standing_checkout_rows(messages) if i >= start]
+    if not admitted or not getattr(ctx, "task_id", ""):
+        return messages
+    held = {rid for i in admitted for rid in (_row_facts(messages[i]) or {}).get("records", ())}  # read by name
+
+    def hand(moving: list) -> tuple:  # the rows in ``moving`` hand over; any other old row stays where it is
+        rows = [row for row in review_context_updates(ctx, families={"commit": "", **{"record:" + rid: rid for rid in
+                sorted(held)}}, materialize=True, messages=[r for i, r in enumerate(messages) if i not in moving])
+                if _review_index_identity(row)]
+        written = {_review_index_identity(row) for row in rows}  # each after the last copy of its own identity too
+        at = 1 + max([moving[-1], *(i for i, row in enumerate(messages) if _review_index_identity(row) in written)])
+        candidate = [*messages[:at], *rows, *messages[at:]]
+        covered = set(obsolete_review_index_positions(candidate))
+        return candidate, [i for i in moving if i in covered], rows
+    try:
+        candidate, covered, rows = hand(admitted)
+        if rows and covered and len(covered) < len(admitted):  # each provable checkout hands over on its own (Astra
+            candidate, covered, rows = hand(covered)          # RA3): an opaque one stays byte-exact beside it
+    except Exception:  # noqa: BLE001 -- an unread producer leaves every row as it stands
+        return messages
+    return candidate if rows and covered else messages
 
 
 def attachment_transfer_options(ctx: Any) -> dict:
@@ -1153,12 +1185,13 @@ def attachment_transfer_options(ctx: Any) -> dict:
 
 
 def review_note_options(ctx: Any) -> dict:
+    """Every decision the mind may shorten or group: the plan's and the task's one change dispute (every checkout,
+    found cold in the ledger index as at capture); single notes and groups are checked on that union."""
     histories = [current_plan_history(ctx)[0]]
     from ouroboros.review_history import review_dispute_history
     root = getattr(ctx, "budget_drive_root", None) or ctx.drive_root
-    repo = getattr(ctx, "repo_dir", None)
-    if repo is not None:
-        histories.append(review_dispute_history(drive_root=root, repo_root=repo, task_id=str(ctx.task_id), attempts_root=ctx.drive_root))
+    histories.append(review_dispute_history(drive_root=root, repo_root=None, task_id=str(ctx.task_id),
+                                            attempts_root=ctx.drive_root, discover=True))
     entries = [entry for history in histories for entry in decision_entries(history)]
     selected = {}
     for history in histories:
@@ -1186,14 +1219,20 @@ def resolve_observed_review_notes(notes: Sequence[dict], observed: dict) -> list
 
     No alias registry and no positional-id lookup: each digest names an exact
     decision from this view, then publication rechecks its current source binding.
+    The pinned inspection wins; a reference it does not hold (none pinned, or an
+    older, partial list) is rebuilt from the verified resident rows that name it.
     """
     entries = (observed.get("review_decisions") or {}).get("entries", [])
     bindings = {"decision:" + _sha(e["bound_decision"]): e["bound_decision"] for e in entries if e.get("bound_decision")}
-    if not entries:  # the resident rows name the same refs: rebuild each binding from its row and address
+    wanted = {value for note in notes if isinstance(note, dict) for field in ("bound_decision", "bound_decisions")
+              for value in (note.get(field) if isinstance(note.get(field), list) else [note.get(field)])
+              if isinstance(value, str)}
+    if wanted - set(bindings):  # the resident rows name the same refs: rebuild each binding from its row and address
         for row in observed.get("messages", []):
             if _review_index_identity(row) is not None:
                 try:
-                    bindings.update(_index_bindings(_resident_view(row)))
+                    for ref, binding in _index_bindings(_resident_view(row)).items():
+                        bindings.setdefault(ref, binding)
                 except (ValueError, KeyError, TypeError):
                     continue
     result = copy.deepcopy(list(notes))
@@ -1209,31 +1248,8 @@ def resolve_observed_review_notes(notes: Sequence[dict], observed: dict) -> list
     return result
 
 
-def _note_bindings(note: dict) -> list[dict]:
-    if not isinstance(note, dict) or ("bound_decision" in note) == ("bound_decisions" in note):
-        raise ValueError("Name one bound_decision or a group of bound_decisions")
-    values = note.get("bound_decisions") if "bound_decisions" in note else [note["bound_decision"]]
-    if not isinstance(values, list) or not values:
-        raise ValueError("Decision group needs exact source bindings")
-    bindings = [_binding(value) for value in values]
-    return list({_sha(binding): binding for binding in bindings}.values())
-
-
 def _note_key(note: dict) -> str:
     return _sha(sorted(_sha(binding) for binding in _note_bindings(note)))
-
-
-def _foreign_group(note: Any, family: str) -> bool:
-    """A group that is wholly the other family's account: every member's decision kind (its binding's
-    ``decision:<kind>`` field) is that family's, as plan objections beside a change review or change decisions beside
-    the plan. Any other group is this family's, so a stale or unresolved one (a member reopened on a newer source, a
-    record unreadable now) stays a gap; an unreadable group is never proven foreign."""
-    try:
-        other = _FAMILY_KINDS["commit" if family == "plan" else "plan"] if family in _FAMILY_KINDS else None
-        return bool(other) and all(binding["field"] in {"decision:" + kind for kind in other}
-                                   for binding in _note_bindings(note))
-    except (ValueError, TypeError, AttributeError):
-        return False
 
 
 def _group_note_payload(note: dict) -> dict:
@@ -1253,6 +1269,9 @@ def _available_review_notes(ctx, notes, *, requested_from=None):
                 raise ValueError("stale_or_unknown_decision")
             if "bound_decisions" in note and any(not current[_sha(binding)]["groupable"] for binding in bindings):
                 raise ValueError("current_or_unresolved_decision_stays_explicit")
+            if "bound_decisions" in note and all(any(binding["field"].removeprefix("decision:") in kinds
+                                                     for binding in bindings) for kinds in _FAMILY_KINDS.values()):
+                raise ValueError("a group holds one family's decisions: plan and change decisions share no account")
             if not all(isinstance(note.get(k), str) and note[k].strip() for k in ("remark", "reason")):
                 raise ValueError("short_remark_and_reason_missing")
             accepted.append({**({"bound_decisions": bindings} if "bound_decisions" in note else {"bound_decision": bindings[0]}),
@@ -1315,8 +1334,22 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
         accepted, transfer_gaps = available_attachment_transfers(
             history, operative, [*inherited, *transfers], requested_from=len(inherited))
         receipt["review_transfers"] = {"applied": accepted, "unapplied": transfer_gaps}
-    chosen_notes, note_gaps, options = _available_review_notes(
-        ctx, [*old_notes, *review_notes], requested_from=len(old_notes))
+    if review_notes or transfers:
+        chosen_notes, note_gaps, options = _available_review_notes(
+            ctx, [*old_notes, *review_notes], requested_from=len(old_notes))
+    else:  # an ordinary fold names no decision: the earlier selections carry over as written, not revalidated
+        chosen_notes, note_gaps, options = [], [], None  # (the projection still applies only what stays bound)
+        for note in old_notes:
+            kept = {key: copy.deepcopy(note[key]) for key in ("bound_decision", "bound_decisions", "remark", "reason")
+                    if isinstance(note, dict) and key in note}
+            try:
+                _note_bindings(kept)
+            except (ValueError, TypeError, AttributeError) as exc:
+                note_gaps.append({"selection": copy.deepcopy(note), "reason": str(exc)})
+                continue
+            chosen_notes.append(kept)
+        if chosen_notes:  # said, not counted as applied: this fold read no option list (Astra R13)
+            receipt["review_notes"] = {"carried_without_revalidation": len(chosen_notes)}
     # Origin is stamped at validation, before inherited and unselected entries
     # become the historical receipt. Never infer a request failure from that list.
     receipt["request_exceptions"] = [
@@ -1341,45 +1374,6 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
     return pointer, capsule, accepted, saved
 
 
-def _review_index_identity(row: dict) -> tuple[str, str] | None:
-    """``(family, root)`` of a valid resident row, in either shape: the ``repo_root`` a row without the display
-    names, or the ``checkout`` of a row in the display envelope (``_compact_envelope``), so the two shapes supersede
-    each other; any other tag is an unknown row, never retired."""
-    meta, text = row.get(REVIEW_CONTEXT_INDEX_KEY), row.get("content")
-    if (not isinstance(meta, dict) or meta.get("family") not in {"plan", "commit"} or not _hash(meta.get("sha256"))
-            or not isinstance(text, str)
-            or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
-        return None
-    if _compact_envelope(meta):
-        root = meta.get("checkout")
-    elif "display" not in meta:
-        root = meta.get("repo_root")
-    else:  # an envelope tag no writer emits: an unknown row, never retired
-        return None
-    return (meta["family"], root) if isinstance(root, str) else None
-
-
-def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]:
-    """The superseded copies of the resident review row: every valid copy of one
-    (family, root) identity (``_review_index_identity``) except the newest in ``messages``, as sorted positions.
-
-    The newest copy is never named; a row whose visible text no longer matches its
-    binding is unknown and stays whole. Superseded copies are typed host state: the
-    host retires them at its rewrite boundaries (an applied fold, a recovery pass
-    after a provider refusal, a renewal) after retaining the exact transcript
-    checkpoint; ``refresh_compacted_review_context`` does the same at an applied
-    authored fold. Transcript identity only, never a read of producer state.
-    """
-    latest, obsolete = {}, []
-    for index, row in enumerate(messages):
-        identity = _review_index_identity(row)
-        if identity is not None:
-            if identity in latest:
-                obsolete.append(latest[identity])
-            latest[identity] = index
-    return tuple(sorted(obsolete))
-
-
 def _canonical_index(row: Mapping[str, Any]) -> tuple | None:
     """A resident row's identity and content as its producer wrote them (``_resident_view``). A gap the row names for
     a group of the other family's decisions (``_foreign_group``, the producer's own rule: an account a reader from
@@ -1397,9 +1391,13 @@ def _canonical_index(row: Mapping[str, Any]) -> tuple | None:
 
 def _same_index(row: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
     """The same resident content (``_canonical_index``): identical, or the same decisions in another display, such as
-    a running work's full copy from before an Update, so a display change alone never re-sends a row."""
-    if row.get(REVIEW_CONTEXT_INDEX_KEY) == current.get(REVIEW_CONTEXT_INDEX_KEY):
+    a running work's full copy from before an Update, so a display change alone never re-sends a row; a change part
+    is the same part while its 6A content identity stands, whatever custody churned (Astra RA2)."""
+    meta, now = row.get(REVIEW_CONTEXT_INDEX_KEY), current.get(REVIEW_CONTEXT_INDEX_KEY)
+    if meta == now:
         return True
+    if isinstance(meta, Mapping) and meta.get("contribution") and isinstance(now, Mapping):
+        return _review_index_identity(dict(row)) == _review_index_identity(dict(current)) and meta.get("sha256") == now.get("sha256")
     canonical = _canonical_index(row)
     return canonical is not None and canonical == _canonical_index(current)
 
@@ -1416,37 +1414,56 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
     current: a stale last copy before the floor gets the current index appended after it. A copy
     of the same decisions in another display (``_same_index``) is never re-sent: it takes the
     current display in place where its position may be rewritten and stays as it is before the
-    floor.
+    floor. A whole-checkout change row from before parts leaves (at or after the floor) once the
+    parts represent it (``_covered``); until then it stays byte-identical.
     """
     families = dict(getattr(ctx, "_pending_review_context", {}) or {})
     for row in candidate:
         identity = _review_index_identity(row)
         if identity is not None:
-            family, repo = identity
-            families["plan" if family == "plan" else "commit:" + repo] = repo
+            families["plan" if identity[0] == "plan" else "commit"] = ""
+    families.update({"record:" + rid: rid for rid in _resident_records(candidate)})  # shown stays in the dispute
     if not families:
         return candidate
     base = [row for row in candidate if _review_index_identity(row) is None]
-    updates, _ = review_context_updates(ctx, families=families, messages=base, selection=selection)
+    updates = review_context_updates(ctx, families=families, messages=base, selection=selection)
     desired = {_review_index_identity(row): row for row in updates if _review_index_identity(row) is not None}
     positions = {identity: [i for i, row in enumerate(candidate) if _review_index_identity(row) == identity]
                  for identity in desired}
-    replacements, removed = {}, set()
-    for identity, indices in positions.items():
-        if not indices:
-            continue
-        current = desired.pop(identity)
-        # The same decisions in an earlier display (a running work's full copy from before an Update) are current.
-        same = [i for i in indices if _same_index(candidate[i], current)]
-        at = (same[-1] if same else indices[-1]) if floor is None else indices[-1]  # with a floor: the last copy
-        removed.update(i for i in indices if i != at and (floor is None or i >= floor))
-        if floor is None or at >= floor:  # a rewritable position: the current display, whether or not it is the same
-            if candidate[at].get(REVIEW_CONTEXT_INDEX_KEY) != current[REVIEW_CONTEXT_INDEX_KEY]:
-                replacements[at] = current
-        elif at not in same:
-            desired[identity] = current  # appended at the tail; the same decisions before the floor stay as they are
-    return [replacements.get(i, row) for i, row in enumerate(candidate) if i not in removed] + [
-        *desired.values(), *(row for row in updates if _review_index_identity(row) is None)]
+    standing = standing_checkout_rows(candidate)
+
+    def fold(keep: Sequence[int]) -> list:  # ``keep``: whole-checkout rows that stay; a part they show stays unsent
+        wanted, held = dict(desired), [facts for i in keep if (facts := _row_facts(candidate[i])) is not None]
+        for identity in [identity for identity, indices in positions.items() if not indices and held]:
+            if (identity != ("commit", "accounts") or len(held) == len(standing)) and shown_by(
+                    _row_facts(wanted[identity]) or {}, held, accounts=identity == ("commit", "accounts")):
+                del wanted[identity]
+        replacements, removed = {}, set()
+        for identity, indices in positions.items():
+            if not indices:
+                continue
+            current = wanted.pop(identity)
+            # The same decisions in an earlier display (a running work's full copy from before an Update) are current.
+            same = [i for i in indices if _same_index(candidate[i], current)]
+            at = (same[-1] if same else indices[-1]) if floor is None else indices[-1]  # with a floor: the last copy
+            removed.update(i for i in indices if i != at and (floor is None or i >= floor))
+            if floor is None or at >= floor:  # a rewritable position: the current display, whether or not it is the same
+                if candidate[at].get(REVIEW_CONTEXT_INDEX_KEY) != current[REVIEW_CONTEXT_INDEX_KEY]:
+                    replacements[at] = current
+            elif at not in same:
+                wanted[identity] = current  # appended at the tail; the same decisions before the floor stay as they are
+        result = [replacements.get(i, row) for i, row in enumerate(candidate) if i not in removed] + [
+            *wanted.values(), *(row for row in updates if _review_index_identity(row) is None)]
+        covered = {i for i in obsolete_review_index_positions(result)
+                   if (floor is None or i >= floor) and _whole_checkout(_review_index_identity(result[i]))}
+        return [row for i, row in enumerate(result) if i not in covered]
+
+    # The rows before the floor stay; the rest hand over per checkout (as ``materialize_change_parts``): a row that
+    # stays unrepresented keeps the parts it shows unsent, never doubling the display beside it.
+    result = fold([i for i in standing if floor is not None and i < floor])
+    shown = {id(row) for row in result}  # a row that stayed keeps the parts it shows unsent; the others still go
+    stayed = [i for i in standing if (floor is not None and i < floor) or id(candidate[i]) in shown]
+    return fold(stayed) if any(id(candidate[i]) in shown for i in standing if floor is None or i >= floor) else result
 
 
 def retain_transfer_only_checkpoint(ctx: Any, messages: list, receipt: dict) -> dict:
