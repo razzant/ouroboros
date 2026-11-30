@@ -1449,7 +1449,9 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     priced at the address its capture would publish (``section_floor.predicted_section``) and nothing is written: no
     view receipt, calibration, checkpoint or plan. When no view holds the whole input, the start's own rescue applies
     as production's (``context_input_selection.rescued_start``) to the deliveries this start captured, in its order
-    (``rescued_inputs``); an arm on one says ``"input": "rescued"``. ``{"measured": False, "missing": [...]}`` names
+    (``rescued_inputs``); an arm on one says ``"input": "rescued"``. The exact count a local route's owner-Nano rescue
+    asks first is never asked here: with no delivery captured, that arm is unmeasured for it, never "does not fit"
+    (an exactly admitted start sent its whole input). ``{"measured": False, "missing": [...]}`` names
     inputs this plan lacks; each arm is ``{"mode", "max_room", "steps", "host"}`` (plus ``"local_admission_deferred":
     True`` where a local route deferred required-handbook admission to its exact count), ``{"refused": reason}`` when no
     start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included, and every
@@ -1515,8 +1517,11 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                     raise unfit
                 rescued = True
         except cf.MinimumViewUnfit as unfit:
-            arms[name] = ({"unmeasured": "the whole input does not fit and this start captured no rescue of it"}
-                          if unfit.physical and not unfit.required_book_tokens and not rescues else {"refused": str(unfit)})
+            counted = plan.provider == "local" and plan.preferred_mode == "nano"  # production asks its exact count
+            cause = ("a local route's exact count decides this view (rescued_start); this read asks no count" if counted
+                     else "the whole input does not fit and this start captured no rescue of it")
+            arms[name] = ({"unmeasured": cause} if unfit.physical and not unfit.required_book_tokens and not rescues
+                          else {"refused": str(unfit)})
             continue
         except Exception as exc:  # the read keeps its other answers; this arm is unknown, never a mode
             if not isinstance(exc, _UncapturedRescue):

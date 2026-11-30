@@ -1263,6 +1263,29 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     return True
 
 
+def _project_start_input(ctx: _RoundModelCallContext) -> bool:
+    """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
+    beside the minimum view its start's local exact count admitted without the round's own lines
+    (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's source, then the passes."""
+    index = next((i for i, message in enumerate(ctx.messages) if message.get("role") == "user"), None)
+    if index is None or any(isinstance(message, dict) and message.get("role") == "assistant"
+                            for message in ctx.messages[index + 1:]):
+        return False  # a response already followed the input: consumed history, never rewritten
+    from ouroboros.context_input_selection import exact_input_delivery
+    root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
+    content = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
+                                   ctx.active_context_mode, ctx.messages[index])
+    if content is None:
+        return False
+    ctx.messages[index] = {"role": "user", "content": content}
+    invalidate_task_cache_splits(ctx.task_id)
+    _loop().seal_task_transcript(ctx.messages)
+    ctx.tools._ctx.messages = ctx.messages
+    _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
+        "checkpoint_kind": "task_input_by_source", "round": ctx.round_idx, "after_overflow": True})
+    return True
+
+
 def _call_round_model(ctx: _RoundModelCallContext) -> Tuple[Any, float, str]:
     from ouroboros.presence_continuation import covered_send  # only an answered send covers (``reply_anchor``)
     return covered_send(ctx.tools._ctx, lambda: output_recovery.call(ctx, _call_round_model_once))
@@ -1335,7 +1358,8 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         learn_window_from_refusal(ctx, _loop(), failed_capture, _context_fit_round_id(ctx))
     # The model-free change already made (the steps below) earns the first retry; memory keeps that view's unless refused.
     rebound = ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)
-    prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else REBOUND_VIEW_STEP if rebound else
+    prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else
+                INPUT_POINTER_STEP if _project_start_input(ctx) else REBOUND_VIEW_STEP if rebound else
                 RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else "")
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
 
@@ -1345,6 +1369,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
 # earning one strictly smaller check/retry. Each runs once per round whatever the route, so a configured fallback
 # receives the view as applied and walks nothing again. The fallback chain and the end of the path follow in the caller.
 WAKE_DELIVERY_STEP = "wake_delivery"  # the change applied before the passes, when there was one
+INPUT_POINTER_STEP = "input_pointer"  # or owner-Nano's exact input pointer beside a view its start counted exactly
 REBOUND_VIEW_STEP = "rebound_view"  # or the view the refusal's route rebind narrowed
 RESERVE_REPLY_STEP = "reserve_reply"  # or, its reply raised past the reserve (#4392), the same view at the reserve
 
@@ -1416,9 +1441,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
                               prepared: str = "", sized: bool = False) -> Tuple[Any, float, str]:
     """Run the refusal passes: each pass that changed the candidate earns one strictly smaller retry.
 
-    ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, the view a
-    route rebind narrowed after the refusal, or a refused raised reply lowered to the reserve): it is retried first,
-    then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``).
+    ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, owner-Nano's
+    exact input pointer, the view a route rebind narrowed after the refusal, or a refused raised reply lowered to the
+    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``).
     """
     def _skipped(reason: str) -> Tuple[Any, float, str]:
         _emit_overflow_retry_skipped(ctx, reason)

@@ -11,7 +11,7 @@ import math
 from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
-from ouroboros.context_timing import counted
+from ouroboros.context_timing import apart, counted
 from ouroboros.utils import estimate_tokens
 
 if TYPE_CHECKING:
@@ -165,12 +165,15 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     priced by an exact count on this computer). The count becomes the route's ordinary witness at that size. Nothing
     is asked for a request with images (the server counts their placeholders), for one too small to be recorded or
     too small for the resolver to compare with ``sendable``, or while an owner's finite slot is busy or an owner's
-    limit of zero or less leaves no queue to wait in."""
+    limit of zero or less leaves no queue to wait in. The sample it renders and counts is advice beside the build,
+    whose walk renders the same story and room again by design: its work stays apart from the build's receipt
+    (``context_timing.apart``), never read there as work done again (``context_health``)."""
     route, forms, usable = local or ({}, None, None)
     if str((route or {}).get("provider") or "") != "local":
         return model
     try:
-        _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
+        with apart():
+            _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
     except Exception:  # a count is advice: the start keeps its estimate
         pass
     return LOCAL_DENSITY_MODEL
@@ -227,10 +230,12 @@ def _cold_start_sample(forms, usable, sendable):
 
 
 def _instance_count(rows, schemas) -> int:
-    """The serving instance's exact count of these rows, or 0. The helper price a count outside a Main attempt binds
-    stays in its own context copy (``llm_helper_window._PRICED``); an owner's finite slot is tried once, never waited
-    for, and an owner's limit of zero or less has no queue to try, so no count opens beside a generation and its
-    timeout."""
+    """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
+    count) once the slot is held, so nothing is rendered for a count that cannot open. The helper price a count
+    outside a Main attempt binds stays in its own context copy (``llm_helper_window._PRICED``); an owner's finite slot
+    is tried once, never waited for, and an owner's limit of zero or less has no queue to try, so no count opens
+    beside a generation and its timeout. The count prepares and seals its own candidate as a send does: the lane's
+    estimates of it stay apart from the build's work receipt (``context_timing.apart``)."""
     import contextvars
 
     from ouroboros.context_budget import LocalContextTooLargeError
@@ -239,9 +244,9 @@ def _instance_count(rows, schemas) -> int:
     from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
     from ouroboros.send_clock import MainSendClock
 
-    def count() -> int:
-        with MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
-            target, _candidate = LLMClient()._prepared_local_candidate(rows, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, "")
+    def count(sent) -> int:
+        with apart(), MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
+            target, _candidate = LLMClient()._prepared_local_candidate(sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, "")
         measured = target.get("local_input_measurement") or {}
         return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
 
@@ -251,7 +256,8 @@ def _instance_count(rows, schemas) -> int:
     if cap is not None and held is None:  # busy, or no queue at all: a generation may hold the server
         return 0
     try:
-        return contextvars.copy_context().run(count)
+        sent = rows() if callable(rows) else rows
+        return 0 if sent is None else contextvars.copy_context().run(count, sent)
     except LocalContextTooLargeError as refused:  # an uncut request over the window was still counted exactly
         return int((refused.refused_candidate or {}).get("input_tokens") or 0)
     finally:
@@ -259,16 +265,36 @@ def _instance_count(rows, schemas) -> int:
             held.close()
 
 
-def exact_view_fits(rows, schemas, usable: Optional[int], start: Any) -> bool:
+def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
     """Whether the serving instance's exact count of a minimum view an estimate refused (``rescued_start``) is within
-    ``usable``, before the round's own lines its send adds and counts. ``start`` (the start's request forms) holds the
-    one such count a start asks: the same rows again reuse it, other rows are not counted. Images, a busy slot or a
-    server that cannot count leave the refusal standing."""
-    asked = getattr(start, "exact_view", None)
-    if usable is None or messages_carry_native_images(rows) or (asked is not None and asked[0] != rows):
+    ``usable``, before the round's own lines its send adds and counts. ``view`` renders that view's request rows only
+    once its count can open: a busy slot or no queue walks nothing. ``start`` (the start's request forms) holds the one
+    such count a start asks: the same rows again reuse it, other rows are not counted. Images, a busy slot, a server
+    that cannot count, or a count that raises (advice, as ``cold_start_witness``'s) leave the refusal standing; the
+    view's own error is the start's, as before."""
+    asked, shown, failed = getattr(start, "exact_view", None), [], []
+    if usable is None:
         return False
-    start.exact_view = (rows, asked[1] if asked else _instance_count(rows, schemas))
-    return 0 < start.exact_view[1] <= usable
+    if asked is not None:  # the start's one count: the same rows again reuse it
+        return view() == asked[0] and 0 < asked[1] <= usable
+
+    def rows():
+        try:
+            shown.append(view())
+        except Exception as error:  # raised again below, outside the count's advice
+            failed.append(error)
+            return None
+        return None if messages_carry_native_images(shown[0]) else shown[0]
+
+    try:
+        counted = _instance_count(rows, schemas)
+    except Exception:  # a count is advice: the refusal stands
+        counted = 0
+    if failed:
+        raise failed[0]
+    if shown:
+        start.exact_view = (shown[0], counted)
+    return 0 < counted <= usable
 
 
 def estimate_context_prompt_tokens(

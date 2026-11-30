@@ -1175,10 +1175,10 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     # Step down on the frame's own price, without drawing it whole. Nano is the last physical rescue, even mid-run.
     last = stays = None
     while True:
-        # A held view stays where Nano can buy no room. Without heads this can be decided before drawing Nano (a cold Nano too).
+        # A held view stays where Nano can buy no room. Without heads this is decided before drawing Nano (a cold Nano too; the walk an exact count prices draws it).
         stays = (last is not None and not (held_heads or whole_core.development_required)
                  and window - reserve <= last[3] - last[2] and fixed >= last[1])
-        shown = floor.NO_VIEW if stays or (mode != "nano" or kept is None and not cold_resume and current_messages is None and not held_heads) and overflows() else running_shown or (recounted() if recount else render())
+        shown = floor.NO_VIEW if stays or (mode != "nano" or refuse_by_estimate and kept is None and not cold_resume and current_messages is None and not held_heads) and overflows() else running_shown or (recounted() if recount else render())
         if mode == "nano" or not overflows(shown):
             break
         # A live trial still has to reselect tools and measure its chosen wire reserve.

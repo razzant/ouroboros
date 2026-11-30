@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import pathlib
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.contracts.task_contract import normalize_bool
@@ -409,6 +410,25 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
                       + json.dumps(source, ensure_ascii=False, sort_keys=True), ensure_ascii=False)
 
 
+# A start view's receipt fact (``rescued_start``): the serving instance's exact count that admitted it whole.
+EXACT_VIEW_KEY = "exact_view_tokens"
+
+
+def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any]) -> Any:
+    """Owner-Nano's exact input pointer as the first user content (``loop_model_call._project_start_input``) for a
+    send its size refused, while ``message`` still carries the plan's whole input beside the minimum view a local
+    exact count admitted at the start (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines,
+    so no view of the known window holds the whole input beside them (#1527). ``None`` otherwise, or when the source
+    cannot be retained (``task_input_pointer``)."""
+    projection = plan.projection(mode) if drive_root and hasattr(plan, "projection") else None
+    facts = getattr(projection, "memory_facts", None)
+    if (not isinstance(facts, dict) or not facts.get(EXACT_VIEW_KEY) or projection.user_content_json is not None
+            or message.get("content") != json.loads(plan.user_content_json)):
+        return None
+    pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json)
+    return None if pointer is None else json.loads(pointer)
+
+
 def _wake_forms(wake: Dict[str, Any]) -> List[str]:
     """A wake's bound deliveries in rescue order (``consciousness_wake.bind_wake_observation``): the projection (my
     human's card answers and the standing sections whole beside the exact pointer), an older wake's middle step when
@@ -502,29 +522,47 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     Physical rescue only (owner 2026-10-13, #1527): an exact source replaces the whole input only when no view of the
     known window holds it; a room-only shortfall, the directly required handbook, an unusable source or an unfit
     rescue names the start (7A). On a local route (``local``: the start's request forms and usable input) the owner-Nano
-    minimum view the estimate refused is first counted once by the serving instance and, when that exact count fits,
-    sent with the whole input (owner 15.11, 28.11: the minimum Nano view is priced by an exact count on this computer).
-    An own-clock wake's bound deliveries come next, in every mode: its projection, then, after that too proves
-    physically unfit, its bare pointer (``wake_projection_inputs``); owner-Nano's exact input pointer stays the last
-    rescue (``task_input_pointer``).
+    minimum view the estimate refused is first counted once by the serving instance, drawn with its memory even where
+    the estimate found the frame alone over the window (identity or the knowledge index dense beside a cold witness),
+    and, when that exact count fits, sent with the whole input (owner 15.11, 28.11: the minimum Nano view is priced by
+    an exact count on this computer); its receipt keeps the count (``EXACT_VIEW_KEY``), and a send its size then
+    refuses delivers the exact input pointer before the passes (``exact_input_delivery``). An own-clock wake's bound
+    deliveries come next, in every mode: its projection, then, after that too proves physically unfit, its bare pointer
+    (``wake_projection_inputs``); owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``).
+    Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).
     """
     from ouroboros.context_fit import MinimumViewUnfit
+    from ouroboros.context_timing import another_pass
+
+    def again(text: str, **options: Any) -> Tuple[Any, str]:
+        with another_pass():  # a repeat by design, not work done again (``context_health`` names only the latter)
+            return fit(text, **options)
 
     if not unfit.physical or unfit.required_book_tokens:
         raise unfit
-    if local and preferred == "nano" and unfit.memory_measured:  # a view that drew memory, never the core alone
+    if local and preferred == "nano":
         from ouroboros.context_fit import _request_rows
-        from ouroboros.context_measurement import exact_view_fits
+        from ouroboros.context_measurement import exact_view_fits, messages_carry_native_images
 
-        (forms, usable), (contents, mode) = local, fit(user_content_json, refuse_by_estimate=False)
-        system, _facts, data = contents[mode]
-        rows = _request_rows(system, user_content_json, forms.core.supplementary_messages_json, room_data=data)
-        if exact_view_fits(rows, forms.schemas(mode), usable, forms):
-            return contents, mode, {}
+        (forms, usable), walked = local, []
+        supplementary = forms.core.supplementary_messages_json
+
+        def view():  # the minimum view the estimate refused, as its send carries it: walked once a count can open
+            contents, mode = again(user_content_json, refuse_by_estimate=False)
+            walked.append((contents, mode))
+            system, _facts, data = contents[mode]
+            return _request_rows(system, user_content_json, supplementary, room_data=data)
+
+        # Its images ride the input (a server counts their placeholders): such a view is never walked to be counted.
+        if (not messages_carry_native_images(_request_rows([], user_content_json, supplementary))
+                and exact_view_fits(view, forms.schemas("nano"), usable, forms)):
+            (contents, mode), counted = walked[-1], forms.exact_view[1]
+            system, facts, data = contents[mode]
+            return {**contents, mode: (system, {**facts, EXACT_VIEW_KEY: counted}, data)}, mode, {}
     refused = None
     for wake in wake_projection_inputs(task):
         try:
-            contents, mode = fit(wake)
+            contents, mode = again(wake)
         except MinimumViewUnfit as exc:
             refused = exc
             continue
@@ -537,7 +575,7 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     pointer = task_input_pointer(env, task, user_content_json) if preferred == "nano" else None
     if pointer is None:
         raise unfit
-    contents, mode = fit(pointer)
+    contents, mode = again(pointer)
     return contents, mode, {"nano": pointer}
 
 

@@ -102,14 +102,15 @@ def _exact(tokens, window=2_000_000):
     return measure
 
 
-def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL, provider="local"):
+def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL, provider="local", tools=()):
     evidence = SimpleNamespace(route_fp=route_fp, status="confirmed", stale=False, window_tokens=window,
                                source="published_server_arguments", source_id="local")
 
     def route(*_a, **_kw):
         return {"model": model, "provider": provider, "use_local": provider == "local"}, evidence
 
-    return lambda: build_context_fit_plan(env, core, task, preferred_mode=mode, route_resolver=route, tool_schemas=[])
+    return lambda: build_context_fit_plan(env, core, task, preferred_mode=mode, route_resolver=route,
+                                          tool_schemas=list(tools))
 
 
 def _cold_plan(tmp_path, route_fp, provider="local"):
@@ -119,13 +120,13 @@ def _cold_plan(tmp_path, route_fp, provider="local"):
     return _start(env, core, task, route_fp, provider=provider)
 
 
-def _seeded(tmp_path, *, mark_lines=0, notes=0):
+def _seeded(tmp_path, *, mark_lines=0, notes=0, work=2_000):
     """A captured English start whose memory is mostly an active mark and the room's chronicle notes, gibberish
     that is two-thirds Cyrillic and JSON; the last line of each, whose presence shows the whole text was sent."""
     from ouroboros.chronicle_store import ChronicleStore
 
     env, memory, _rooms = world(tmp_path / "world")
-    task = {"type": "task", "text": "Hello, world. " * 2_000, "id": "cold-local", "chat_id": 1}
+    task = {"type": "task", "text": "Hello, world. " * work, "id": "cold-local", "chat_id": 1}
     context._capture_context_core(env, memory, task, None, None)  # the first capture activates the chronicle
     store, lines = ChronicleStore(memory.drive_root), []
     author = {"kind": "mind", "task_id": "fixture", "focus": {"role": "root", "task_id": "fixture"}}
@@ -577,7 +578,7 @@ def _dense_first(counted, first, later):
     return tokens
 
 
-def _refused_by_its_estimate(monkeypatch, tmp_path):
+def _refused_by_its_estimate(monkeypatch, tmp_path, tools=()):
     """A seeded owner-Nano start whose minimum view the fit refuses by its estimate (a mark of 1 800 gibberish lines),
     every refusal it raises, that view's estimator tokens (a probe's: its cold witness refuses even the pointer) and
     the usable input."""
@@ -588,7 +589,8 @@ def _refused_by_its_estimate(monkeypatch, tmp_path):
     env, core, task, _lines = _seeded(tmp_path, mark_lines=1_800)
     _instance(monkeypatch, _exact(_dense_first([], 3.0, 9.0)))
     try:
-        _start(env, core, task, ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL))()
+        _start(env, core, task, ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL),
+               tools=tools)()
     except context_fit.MinimumViewUnfit:
         pass
     [unfit] = refusals
@@ -612,10 +614,23 @@ def test_an_estimate_refusing_the_minimum_nano_view_by_a_little_leaves_it_to_one
     assert "[Exact task input source]" not in _flat(plan.messages_for("nano"))
 
 
+def _walks(monkeypatch):
+    """Each fit walk's ``refuse_by_estimate``: False is the minimum view walked again for its exact count."""
+    walked, walk = [], context_fit._view_projections
+
+    def spy(*args, **kwargs):
+        walked.append(kwargs.get("refuse_by_estimate", True))
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(context_fit, "_view_projections", spy)
+    return walked
+
+
 @pytest.mark.parametrize("answer", ["over", "busy", "inexact"])
 def test_a_minimum_view_its_count_does_not_admit_keeps_the_pointer_rescue(routes, monkeypatch, tmp_path, answer):
     """Counted over the usable input, a busy slot, a server that cannot count it exactly: the refusal stands and the
-    exact input source replaces the work, as before; the view is never counted twice."""
+    exact input source replaces the work, as before; the view is never counted twice, and a busy slot walks no view
+    for a count it cannot open (Opus r11, 7: the walk came before the slot)."""
     from ouroboros import model_concurrency
 
     local, _remote, _foreign = routes
@@ -629,9 +644,188 @@ def test_a_minimum_view_its_count_does_not_admit_keeps_the_pointer_rescue(routes
                             lambda *args, **kw: None if counted else tried(*args, **kw))
     _instance(monkeypatch, measure if answer != "inexact" else
               lambda payload, **kw: {**measure(payload, **kw), "input_is_exact": len(counted) == 1})
+    walks = _walks(monkeypatch)
     plan = _start(env, core, task, local)()
     assert plan.projection("nano").user_content_json.startswith('"[Exact task input source]')
     assert len(counted) == (1 if answer == "busy" else 2)
+    assert walks.count(False) == (0 if answer == "busy" else 1)
+
+
+@pytest.mark.parametrize("admitted", [True, False], ids=["counted-whole", "pointer"])
+def test_the_rescue_walks_are_passes_of_their_own(routes, monkeypatch, tmp_path, admitted):
+    """Neon r11 (2): each rescue walks the refused start again by design; outside ``another_pass`` that read as host
+    work done again on the same input, and every later start's Health Invariants carried a false INFO: HOST WORK
+    BEYOND ONE PASS."""
+    from ouroboros import context_health
+    from ouroboros.context_timing import measured_sections, section_spans
+    from ouroboros.transcript_prefix import _running_code
+
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    density = (usable + 100) / view
+    _instance(monkeypatch, _exact(_dense_first([], density, density * (0.98 if admitted else 1.02))))
+    with measured_sections():
+        plan = _start(env, core, task, local)()
+        work = section_spans().get("work") or {}
+    assert (plan.projection("nano").user_content_json is None) == admitted
+    assert context_health._host_work_line([{"type": "context_memory_view", "code": _running_code(), "work": work}]) == ""
+
+
+def test_a_count_that_raises_leaves_the_refusal_standing(routes, monkeypatch, tmp_path):
+    """Opus r11 (2): the cold witness takes its count's error as advice; the view's count does too, so the start keeps
+    the exact input pointer instead of failing with the instance's error."""
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted, density = [], (usable + 100) / view
+    measure = _exact(_dense_first(counted, density, density * 0.98))
+
+    def flaky(payload, **kw):
+        if counted:  # the witness was counted; the instance's next answer fails
+            raise OSError("binding read failed")
+        return measure(payload, **kw)
+
+    _instance(monkeypatch, flaky)
+    plan = _start(env, core, task, local)()
+    assert plan.projection("nano").user_content_json.startswith('"[Exact task input source]')
+
+
+@pytest.mark.parametrize("mode", ["low", "max"])
+def test_a_local_low_or_max_start_asks_no_count_of_its_refused_view(routes, monkeypatch, tmp_path, mode):
+    """Opus r11 (4): the exact count prices owner-Nano's minimum view alone; my human's Low or Max on a local route
+    keeps its refusal as before, never a start counted and sent whole in their stead."""
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted, density = [], (usable + 100) / view
+    _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.9)))
+    walks = _walks(monkeypatch)
+    with pytest.raises(context_fit.MinimumViewUnfit):
+        _start(env, core, task, local, mode=mode)()
+    assert len(counted) == 1 and False not in walks  # the cold witness only
+
+
+def test_a_refusal_of_the_frame_alone_counts_the_view_with_its_memory(routes, monkeypatch, tmp_path):
+    """Neon r11 (3): a cold witness denser than the folded view can put the frame alone (identity, the knowledge index,
+    the work) over the window, a refusal that drew no memory; r11 then asked no count and moved the work to its source
+    inside the 20 000 / 15 000 guarantee. That view is now counted with its memory drawn, never without it (Opus r11, 4:
+    a start without memory), and when the count fits it goes whole, work and memory together."""
+    from ouroboros import context_input_selection as selection
+
+    local, _remote, _foreign = routes
+    env, core, task, lines = _seeded(tmp_path, mark_lines=50, work=12_000)
+    refusals, rescue = [], selection.rescued_start
+    monkeypatch.setattr(selection, "rescued_start", lambda *args, **kw: refusals.append(args[3]) or rescue(*args, **kw))
+    counted = []
+    _instance(monkeypatch, _exact(_dense_first(counted, 2.0, 1.2)))
+    plan = _start(env, core, task, local)()
+    assert not refusals[-1].memory_measured  # the frame alone was over the window by the witness's density
+    assert plan.projection("nano").user_content_json is None and len(counted) == 2
+    for request in (_flat(counted[1]["messages"]), _flat(plan.messages_for("nano"))):  # counted and sent alike
+        assert json.loads(core.user_content_json) in request and all(line in request for line in lines)
+
+
+def test_the_view_is_counted_with_the_nano_schemas_it_is_sent_with(routes, monkeypatch, tmp_path):
+    """Opus r11 (4): beside Nano's resident tools the view's count carries Nano's selection, never Max's full set."""
+    from ouroboros.tool_policy import NANO_RESIDENT_SCHEMA_NAMES
+
+    local, _remote, _foreign = routes
+
+    def schema(name):
+        return {"type": "function", "function": {"name": name, "description": f"The {name} fixture tool.",
+                                                 "parameters": {"type": "object", "properties": {}}}}
+
+    tools = [schema("read_file"), schema("fixture_extra_tool")]
+    assert "read_file" in NANO_RESIDENT_SCHEMA_NAMES and "fixture_extra_tool" not in NANO_RESIDENT_SCHEMA_NAMES
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path, tools=tools)
+    counted, density = [], (usable + 100) / view
+    _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.98)))
+    plan = _start(env, core, task, local, tools=tools)()
+    assert plan.projection("nano").user_content_json is None and len(counted) == 2
+    assert [tool["function"]["name"] for tool in counted[1]["tools"]] == ["read_file"]
+
+
+def _counted_just_under(counted, witness, usable):
+    """The cold witness at ``witness`` density over the estimator's characters; the planner's count of the refused view
+    just under ``usable``; every later request at that view's own density, so its send, which adds the round's own
+    lines (facts, notices, the clock line), is over ``usable``."""
+    density = []
+
+    def tokens(payload):
+        counted.append(payload)
+        chars = context.estimate_context_prompt_tokens(payload["messages"], payload.get("tools") or [],
+                                                       provider="local", chars=True)
+        if len(counted) == 2:
+            density.append((usable - 20) / chars)
+        return math.ceil(chars * density[0]) if density else math.ceil(chars / 4 * witness)
+    return tokens
+
+
+def _first_round(env, task, plan, monkeypatch):
+    """The plan's first Main round as the capacity lane runs the product's own (``first_round``): a stub server
+    answers whatever reaches it and generates nothing. Returns its answer, the passes' checkpoints and what was sent."""
+    from ouroboros import context_health
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from scripts.nano_reference_capacity import first_round
+
+    sent, llm = [], LLMClient(api_key="unused")
+    reply = {"choices": [{"message": {"role": "assistant", "content": "Reply."}}],
+             "usage": {"prompt_tokens": 1, "completion_tokens": 2}}
+    completions = SimpleNamespace(create=lambda **candidate: sent.append(candidate) or SimpleNamespace(
+        model_dump=lambda: json.loads(json.dumps(reply))))
+    monkeypatch.setattr(llm, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    monkeypatch.setattr(context_health, "_stray_server_note", lambda *_args: "")
+    registry = ToolRegistry(env.repo_dir, env.drive_root)
+    ctx = ToolContext(repo_dir=env.repo_dir, drive_root=env.drive_root, task_id=task["id"], current_chat_id=1,
+                      current_task_type="task", task_metadata={}, is_direct_chat=False)
+    registry.set_context(ctx)
+    _call, message, passes = first_round(llm, registry, ctx, plan, [], task, env.drive_root)
+    return message, passes, sent
+
+
+def test_a_view_its_count_admitted_whose_send_is_refused_goes_out_with_the_exact_input_pointer(
+        routes, monkeypatch, tmp_path):
+    """Astra, Grok and Opus r11: the start's exact count leaves out the round's own lines, so a minimum view counted
+    just under the usable input is refused by its first send, and the passes cannot fold it further: the start ended
+    in ``context_overflow`` with nothing sent. Before r11 it went out on the exact input pointer (#1527); now the
+    refused send delivers that pointer before the passes, and the start proceeds with its memory whole."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted = []
+    _instance(monkeypatch, _exact(_counted_just_under(counted, (usable + 100) / view, usable), window=80_000),
+              window=80_000)
+    plan = _start(env, core, task, local)()
+    assert plan.projection("nano").user_content_json is None and len(counted) == 2  # admitted whole by its count
+    message, passes, sent = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1, passes  # 6254f653: nothing sent after four context_reclaim_emergency passes
+    assert passes[0] == "task_input_by_source" and message["content"] == "Reply."  # it proceeds
+    assert counted[2]["messages"][1]["content"] == json.loads(core.user_content_json)  # the whole input was refused
+    request = _flat(sent[0]["messages"])
+    assert json.loads(core.user_content_json) not in request and "[Exact task input source]" in request
+    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
+    source = json.loads(pointer.rsplit("\n", 1)[1])
+    assert read_actor_source_bytes(env.drive_root, task["id"], source) == core.user_content_json.encode()
+    assert abracadabra("Nano mark", 1_800).splitlines()[-1] in request  # memory kept
+    assert plan.projection("nano").memory_facts["exact_view_tokens"] == usable - 20  # the receipt names its count
+
+
+def test_the_pairwise_start_fit_never_says_an_exactly_admitted_start_did_not_fit(routes, monkeypatch, tmp_path):
+    """Opus r11 (3): the chronicle's next-start read refits the start's own memory by the estimate alone. Of a start its
+    local exact count sent whole it said the whole input does not fit, the opposite of what was sent; it now names the
+    exact count as what decides, a count this read never asks."""
+    from ouroboros import memory_floor, memory_view as mv
+
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted, density = [], (usable + 100) / view
+    _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.98)))
+    plan = _start(env, core, task, local)()
+    assert plan.projection("nano").user_content_json is None and len(counted) == 2  # sent whole by its count
+    fit = memory_floor.counterfactual_starts(plan, {"now": mv.snapshot_from_json(plan.core.memory_view_json)})
+    assert fit["arms"]["now"] == {
+        "unmeasured": "a local route's exact count decides this view (rescued_start); this read asks no count"}
+    assert len(counted) == 2  # the read asked none
 
 
 def test_a_remote_route_keeps_its_estimates_refusal_without_asking_the_instance(routes, monkeypatch, tmp_path):
@@ -651,12 +845,30 @@ def test_a_remote_route_keeps_its_estimates_refusal_without_asking_the_instance(
 
 
 def test_a_start_asks_at_most_one_exact_count_of_a_refused_view(monkeypatch):
-    """The start's forms hold the one count: the same rows again reuse it, other rows and images are not counted."""
+    """The start's forms hold the one count: the same rows again reuse it, other rows and images are not counted; a
+    count that raises leaves the refusal standing (advice), while the view's own error stays the start's."""
     asked = []
-    monkeypatch.setattr(context_measurement, "_instance_count", lambda rows, schemas: asked.append(rows) or 70_000)
+
+    def count(rows, schemas):
+        sent = rows()
+        asked.extend([sent] if sent is not None else [])
+        if sent and sent[0]["content"] == "raises":
+            raise OSError("the instance's answer failed")
+        return 70_000 if sent is not None else 0
+
+    monkeypatch.setattr(context_measurement, "_instance_count", count)
     start, rows = SimpleNamespace(), [{"role": "user", "content": "work"}]
     image = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
-    assert not context_measurement.exact_view_fits(image, [], 71_808, start) and not asked
-    assert context_measurement.exact_view_fits(rows, [], 71_808, start) and len(asked) == 1
-    assert not context_measurement.exact_view_fits(rows, [], 69_999, start) and len(asked) == 1  # the same count
-    assert not context_measurement.exact_view_fits([*rows, *rows], [], 71_808, start) and len(asked) == 1
+    assert not context_measurement.exact_view_fits(lambda: image, [], 71_808, SimpleNamespace()) and not asked
+    assert context_measurement.exact_view_fits(lambda: rows, [], 71_808, start) and len(asked) == 1
+    assert not context_measurement.exact_view_fits(lambda: rows, [], 69_999, start) and len(asked) == 1  # the same count
+    assert not context_measurement.exact_view_fits(lambda: [*rows, *rows], [], 71_808, start) and len(asked) == 1
+    raised = SimpleNamespace()
+    assert not context_measurement.exact_view_fits(lambda: [{"role": "user", "content": "raises"}], [], 71_808, raised)
+    assert raised.exact_view[1] == 0  # its one count was asked: none follows
+
+    def broken():
+        raise KeyError("the view's own walk")
+
+    with pytest.raises(KeyError, match="the view's own walk"):
+        context_measurement.exact_view_fits(broken, [], 71_808, SimpleNamespace())
