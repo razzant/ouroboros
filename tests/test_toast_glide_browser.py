@@ -2291,3 +2291,67 @@ def test_page_notices_follow_an_open_search_that_moves_with_its_room(toast_ui, t
     assert facts['wide']['sheet']['width'] == pytest.approx(facts['narrow']['sheet']['width'], abs=0.5), facts
     assert facts['wide']['stack']['top'] >= facts['wide']['sheet']['bottom'], ('the notice stands below the moved sheet', facts)
     assert facts['narrow_again']['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('back at its corner', facts)
+
+
+def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):
+    """Main's open search holds the stack below it only while it is what is seen there: a Project laid over Main beside
+    it covers the search, and the notice stands at its own corner until the Project closes (toast.js)."""
+    page = _room(toast_ui, 1920, 900)
+    name = f'toast-search-covered-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        page.evaluate(SIDEBAR, '520px')
+        _notice(page, 'A page notice.')
+        page.evaluate(FRAMES)
+        facts['own'] = page.evaluate(PLACED)
+        _search(page)
+        facts['open'] = page.evaluate(PLACED)
+        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECTS[0])
+        page.wait_for_function("() => { const p = document.getElementById('project-panel'); return p.classList.contains('open')"
+                               " && !p.getAnimations().some((a) => a.playState === 'running'); }")
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['covered'] = page.evaluate(PLACED)
+        setup_browser.capture(page, f'{name}-covered')
+        page.keyboard.press('Escape')
+        page.wait_for_function("() => document.getElementById('project-panel').hidden")
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['uncovered'] = page.evaluate(PLACED)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    own, covered = facts['own']['stack'], facts['covered']
+    assert facts['open']['stack']['top'] >= facts['open']['sheet']['bottom'], ('the case: below the open search', facts)
+    assert covered['sheet'] and _crossing(covered['panel'], covered['sheet']), ("the case: Main's search under the Project", facts)
+    assert covered['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('a covered sheet holds nothing', facts)
+    assert facts['uncovered']['stack']['top'] >= facts['uncovered']['sheet']['bottom'], ('below it again once seen', facts)
+
+
+def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back(toast_ui, tmp_path):
+    """A notice that arrives while the phone's drawer makes the room inert stands at its corner; once Back returns the
+    room, it stands below the room's open search, whose close it never covers (toast.js re-reads a layer's inert)."""
+    page = _room(toast_ui, 390, 844)
+    name = f'toast-after-drawer-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        _search(page)
+        page.locator('[data-mobile-nav-toggle]:visible').first.click()
+        page.wait_for_function("() => window.__ouroLayers.top() === 'drawer'")
+        rest(page)
+        _notice(page, 'A page notice.')
+        page.evaluate(FRAMES)
+        facts['drawer'] = page.evaluate(PLACED)
+        page.keyboard.press('Escape')
+        page.wait_for_function("() => window.__ouroLayers.top() !== 'drawer' && !document.querySelector('#page-chat').closest('[inert]')")
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['back'] = page.evaluate(PLACED)
+        setup_browser.capture(page, f'{name}-back')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    back = facts['back']
+    assert back['sheet'], ('the search stays open behind the drawer', facts)
+    assert back['stack']['top'] >= back['sheet']['bottom'], ('below the search once the room is back', facts)
+    assert back['close']['hit'], ("the search's close takes its press", facts)
