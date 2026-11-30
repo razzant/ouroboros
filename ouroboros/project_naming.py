@@ -9,7 +9,7 @@ fallback; automatic room creation asks for a model-only result:
     head a late answer or card press starts (``late_input_names``: by what it answers);
   - ``spawn_turn_namer`` (a direct Main turn, named once it starts working:
     the first non-addressing tool call triggers one bounded Light call, none when
-    that call would share Main's local model slot).
+    that call would share the turn's local model slot).
 
 Doctrine:
   - P5 LLM-first: the model COINS the name; post-processing is purely lexical
@@ -324,16 +324,19 @@ def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
         log.debug("project naming cost refresh failed for %s", task_id, exc_info=True)
 
 
-def _light_shares_mains_slot() -> bool:
-    """Whether a Light naming call would queue on the model of the person's own that Main runs on: one address
-    (``llm_openai_compatible.local_endpoint``), so both on the built-in model or both on one own server. An empty
-    Light slot is Main's route, so under a local Main it always would. A route that cannot be read keeps the call."""
+def _light_shares_turn_slot(turn_lead: Optional[Dict[str, Any]]) -> bool:
+    """Whether a Light naming call would queue on the model of the person's own that the named turn runs on: one
+    address (``llm_openai_compatible.local_endpoint``), so both on the built-in model or both on one own server.
+
+    The turn runs on the model it carries (``turn_lead``, ``route_choice.task_lead``: a Main chat's own choice),
+    else on Main's route, which an empty Light slot follows too. A route that cannot be read keeps the call."""
     try:
         from ouroboros.llm_openai_compatible import local_endpoint
         from ouroboros.route_choice import following_route
 
         light = local_endpoint(_light_naming_model(), _light_use_local(None))
-        return bool(light) and light == local_endpoint(*following_route("main"))
+        turn = (str(turn_lead["model"]), bool(turn_lead["use_local"])) if turn_lead else following_route("main")
+        return bool(light) and light == local_endpoint(*turn)
     except Exception:
         log.debug("the naming slot check failed; the call is kept", exc_info=True)
         return False
@@ -341,7 +344,7 @@ def _light_shares_mains_slot() -> bool:
 
 def spawn_turn_namer(
     drive_root: Any, task_id: str, text: str, *, broadcast: Optional[Callable[[dict], None]] = None,
-    fallback_candidates: Sequence[object] = (),
+    fallback_candidates: Sequence[object] = (), turn_lead: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Coin an LLM title for a direct turn that started working, in a DAEMON thread.
 
@@ -361,10 +364,10 @@ def spawn_turn_namer(
     MagicMock drive must never materialise a stray path — chat_observed persists BEFORE the
     LLM call). Fail-soft.
 
-    Light is not asked when its call would wait in, then hold, the local model slot Main's next round needs
-    (``_light_shares_mains_slot``; council 28.11: a local 9B spent the name's whole budget reasoning and held the
-    slot 6.2 s). That is decided here, before any thread starts: a standing name stays, else the request's first
-    words name the turn (``fallback_project_name``)."""
+    Light is not asked when its call would wait in, then hold, the local model slot the turn's next round needs:
+    the model the turn carries (``turn_lead``), else Main's (``_light_shares_turn_slot``; council 28.11: a local 9B
+    spent the name's whole budget reasoning and held the slot 6.2 s). That is decided here, before any thread starts:
+    a standing name stays, else the request's first words name the turn (``fallback_project_name``)."""
     from ouroboros.settings_integrity import copy_task_settings_context
 
     body = " ".join(str(text or "").split())
@@ -377,7 +380,7 @@ def spawn_turn_namer(
         return
 
     deadline_ts = time.time() + _naming_timeout_sec()
-    asks_light = not _light_shares_mains_slot()
+    asks_light = not _light_shares_turn_slot(turn_lead)
     if not asks_light and any(fallback_candidates):
         return  # the admission display name already stands
 

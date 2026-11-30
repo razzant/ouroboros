@@ -299,3 +299,27 @@ def test_first_working_tool_call_names_a_main_turn_once(monkeypatch, tmp_path):
     workers.handle_chat_direct(1, "и в комнате проекта", task_metadata={"project_id": "room"})
     carry(workers, spare, Actor())
     assert calls == [], "a Project-room turn is named by its room"
+
+
+def test_the_namer_is_told_the_model_the_turn_itself_runs_on(monkeypatch, tmp_path):
+    """The namer judges a shared local slot by the turn's own route: the model the turn carries (a Main chat's own
+    choice, ``route_choice.task_lead``), read when the turn first works; a turn that follows Main carries none."""
+    from ouroboros import project_naming
+
+    lane = _lane(monkeypatch, tmp_path)
+    [spare] = lane.spares
+    leads = []
+    monkeypatch.setattr(project_naming, "spawn_turn_namer", lambda *a, **kw: leads.append(kw.get("turn_lead", "absent")))
+
+    class Actor:
+        def handle_task(self, task):
+            self._event_queue.put_nowait({"type": "log_event", "data": {
+                "type": "tool_call_started", "task_id": task["id"], "tool": "read_file"}})
+            return []
+
+    chosen = {"source": "room", "model": "qwen3.5-9b-q8", "use_local": True}
+    workers.handle_chat_direct(1, "Build the weekly totals report", task_metadata={"lead": dict(chosen)})
+    carry(workers, spare, Actor())
+    workers.handle_chat_direct(1, "and the monthly one")
+    carry(workers, spare, Actor())
+    assert leads == [chosen, None]

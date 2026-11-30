@@ -454,3 +454,28 @@ def test_a_light_model_on_another_server_keeps_its_call_without_reasoning(tmp_pa
     assert [(call["model"], call["use_local"], call["reasoning_effort"]) for call in light.calls] == [
         ("openai-compatible::qwen3.5-2b", False, "none")]
     assert results.load_task_result(tmp_path, "other")["model_coined_name"] == "Weekly totals"
+
+
+@pytest.mark.parametrize(("main", "turn", "asked"), [
+    ("cloud", ("qwen3.5-9b-q8", True), []),
+    ("built-in", ("openai/gpt-5.2", False), [(True, "none")]),
+], ids=["local-choice-under-a-cloud-main", "cloud-choice-under-a-local-main"])
+def test_the_slot_compared_is_the_one_the_turn_itself_runs_on(tmp_path, monkeypatch, main, turn, asked):
+    """A Main chat that chose a model of its own runs there whatever Main is configured to (its ``lead``). A turn on
+    the built-in model shares it with a Light that runs there too, even under a cloud Main; a turn that chose a cloud
+    model leaves the built-in model to Light, whose call stays, without reasoning."""
+    from ouroboros import project_naming
+    from ouroboros import task_results as results
+
+    _main_on(monkeypatch, main)
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "true")  # an empty Light on the built-in model, under either Main
+    light = _Light("Weekly totals")
+    _asked_through(monkeypatch, light)
+    results.write_task_result(tmp_path, "chosen", results.STATUS_RUNNING)
+    request = "Build the weekly totals report"
+    project_naming.spawn_turn_namer(tmp_path, "chosen", request,
+                                    turn_lead={"source": "room", "model": turn[0], "use_local": turn[1]})
+    _settled("chosen")
+    assert [(call["use_local"], call["reasoning_effort"]) for call in light.calls] == asked
+    stored = results.load_task_result(tmp_path, "chosen")
+    assert stored["suggested_name"] == ("Weekly totals" if asked else project_naming.fallback_project_name(request))

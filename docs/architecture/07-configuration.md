@@ -35,7 +35,7 @@ OpenRouter/Anthropic-compatible calls send `max_tokens`; direct OpenAI sends `ma
 
 Naming and translation share one pre-schedule deadline across preparation, slots and recovery (earliest wins; detached naming accounts cost without publishing).
 
-On the person's own model (`llm_openai_compatible.local_endpoint`: the built-in model, or a private or tailnet `openai-compatible` server, Ollama's included) naming, translation, semantic dedup and verdict extraction ask effort `none` (`service_call_effort`), elsewhere `low`; Safety and memory drafts keep `low`. `none` travels as `reasoning_effort` with `chat_template_kwargs.enable_thinking: false` beside it (`llm_local.carry_template_effort`: the built-in server hands it to its template and its count; wire recovery drops it once where refused), or as Ollama's `think: false`. A turn namer whose Light call would share Main's local slot asks none: a standing name stays, else `fallback_project_name`.
+On the person's own model (`llm_openai_compatible.local_endpoint`: the built-in model, or a private or tailnet `openai-compatible` server, Ollama's included) naming, translation, semantic dedup and verdict extraction ask effort `none` (`service_call_effort`), elsewhere `low`; Safety and memory drafts keep `low`. `none` travels as `reasoning_effort` with `chat_template_kwargs.enable_thinking: false` beside it (`llm_local.carry_template_effort`: the built-in server hands it to its template and its count; wire recovery drops it once where refused), or as Ollama's `think: false`. A turn namer whose Light call would share the turn's local slot (its own model choice, `route_choice.task_lead`, else Main's) asks none: a standing name stays, else `fallback_project_name`.
 
 ### Default settings
 
