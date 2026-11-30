@@ -36,13 +36,15 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
    its nearest out-of-flow box (a dialog in its backdrop, whose scrim takes its own presses) or is modal. A control is
    available when it is shown, enabled, takes the pointer and lies in no inert, hidden or transparent box; an input that
    shows nothing of its own (transparent or without size, as a switch's checkbox over its track) is pressed on a label
-   of it that shows, since a press there operates it. A layer lies on a control where a press at one of nine points
-   across their overlap lands on the layer and, under the box the layer floats in, on the control. A notice or a
-   floating command lying on another control warns with both, their boxes, the overlap, the points it takes and at how
-   many of nine points across the control a press still reaches it; what a menu or a sheet lies over is counted beside
-   it, never warned (a frame cannot tell how long it owns the interaction). A walk that met none of these layers
-   measured nothing (``not_run``), and a page that does not open leaves it incomplete, as it does the line's; so does a
-   page whose cover read fails, named with its error, while its line stays measured.
+   of it that shows, since a press there operates it. A box counts by the part of it that shows, inside the window and
+   every box whose overflow cuts it (up to a fixed box; a row scrolled wholly out of its feed is not shown). A layer
+   lies on a control where a press at one of nine points across the overlap of those parts lands on the layer and,
+   under the box the layer floats in, on the control. A notice or a floating command lying on another control warns
+   with both, their boxes, the overlap, the points it takes and at how many of nine points across the control a press
+   still reaches it; what a menu or a sheet lies over is counted beside it, never warned (a frame cannot tell how long
+   it owns the interaction). A walk that met none of these layers measured nothing (``not_run``), and a page that does
+   not open leaves it incomplete, as it does the line's; so does a page whose cover read fails, named with its error,
+   while its line stays measured.
 
     python devtools/ui_physical_checks.py [--url http://127.0.0.1:8765] [--engine chromium|webkit]
         [--viewport 1280x860 --viewport 390x844] [--window-chrome TOP,START[,MID]] [--out report.json]
@@ -380,8 +382,9 @@ def draw(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]
 # its outer one. A layer lies on a control at a point where the press lands on the layer and the first box under the one
 # the layer floats in is the control's: a notice's or a floating command's is itself, or the positioned box around it
 # that has its own size (a •••'s details); a carried menu's or sheet's is its carrier, so its backdrop's scrim, which
-# takes its own presses, is not what it lies on. Nine points across their overlap are read, and nine across the control
-# say where a press still reaches it.
+# takes its own presses, is not what it lies on. Every box counts by the part of it that shows (the window and each box
+# whose overflow cuts it, up to a fixed box); nine points across the overlap of those parts are read, and nine across
+# the control's part say where a press still reaches it.
 COVER_JS = r"""() => {
   const round = (v) => Math.round(v * 100) / 100, style = (n) => getComputedStyle(n);
   const CONTROLS = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], '
@@ -394,9 +397,22 @@ COVER_JS = r"""() => {
   const out = (n) => ['absolute', 'fixed'].includes(style(n).position);
   const clear = (n) => style(n).visibility !== 'hidden' && !n.closest('[hidden], [inert], [aria-hidden="true"]');
   const opaque = (n) => { for (let at = n; at; at = at.parentElement) if (style(at).opacity === '0') return false; return true; };
-  const seen = (n) => {  // the part of its box in the window, or null where nothing of it shows
+  // The box whose overflow can cut n: its parent, or for an absolute box its containing block (a static box between
+  // does not cut it); the page's own boxes are the window's.
+  const holder = (n) => {
+    let up = n.parentElement;
+    if (style(n).position === 'absolute') while (up && style(up).position === 'static') up = up.parentElement;
+    return up === document.body || up === document.documentElement ? null : up;
+  };
+  const seen = (n) => {  // the part of its box the window and every box that cuts it show, or null where nothing shows
     const b = n.getBoundingClientRect();
-    const r = [Math.max(b.left, 0), Math.max(b.top, 0), Math.min(b.right, innerWidth), Math.min(b.bottom, innerHeight)];
+    let r = [Math.max(b.left, 0), Math.max(b.top, 0), Math.min(b.right, innerWidth), Math.min(b.bottom, innerHeight)];
+    for (let at = n, up; style(at).position !== 'fixed' && (up = holder(at)); at = up) {  // up to a fixed box
+      const s = style(up), c = up.getBoundingClientRect(), x = c.left + up.clientLeft, y = c.top + up.clientTop;
+      if (['inline', 'contents'].includes(s.display)) continue;  // overflow cuts only a box that holds its content
+      if (s.overflowX !== 'visible') r = [Math.max(r[0], x), r[1], Math.min(r[2], x + up.clientWidth), r[3]];
+      if (s.overflowY !== 'visible') r = [r[0], Math.max(r[1], y), r[2], Math.min(r[3], y + up.clientHeight)];
+    }
     return r[2] > r[0] && r[3] > r[1] && clear(n) && opaque(n) ? r : null;
   };
   const box = (r) => [r[0], r[1], r[2] - r[0], r[3] - r[1]].map(round);

@@ -281,6 +281,36 @@ def test_a_dialog_its_backdrop_carries_is_a_sheet_over_what_lies_under_its_box(e
         inline = read("document.querySelector('.inline').setAttribute('aria-modal', 'true')")[1]
         assert layers(inline) == [("sheet", "Inline", 0), ("sheet", "New project", 1)], (engine, inline)
 
+# A feed's last row as the review's probe drew it: its control 40px tall with only its top 5px inside the scrolling feed,
+# a notice over that strip; another row's control scrolled wholly out of the feed; and a control an absolute box carries
+# out of a static clipping box, which only its containing block could cut.
+CLIP = """<!doctype html><html><head><style>
+  body { margin: 0; font: 14px sans-serif; }
+  .feed { position: absolute; top: 100px; left: 100px; width: 130px; height: 50px; overflow: hidden; }
+  .feed > button { position: absolute; left: 0; width: 100px; height: 40px; }
+  #reply { bottom: -35px; } #gone { bottom: -80px; }
+  .cut { overflow: hidden; height: 10px; } .cut > button { position: absolute; left: 400px; top: 300px; height: 30px; }
+  .toast-stack { position: absolute; top: 145px; left: 100px; pointer-events: none; }
+  .toast { width: 100px; height: 40px; background: #fff; pointer-events: auto; }
+  %s
+</style></head><body><div class="feed"><button id="reply">Reply</button><button id="gone">Copy</button></div>
+  <div class="cut"><button>Carried out</button></div>
+  <div class="toast-stack"><div class="toast" role="status">Saved</div></div></body></html>"""
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_control_counts_by_the_part_of_it_that_shows(engine):
+    with browser(engine) as instance:
+        # Reply's strip under the notice: a press there meets the notice, so it lies on Reply, reached at none of its
+        # points; Copy, scrolled out, is not available; the control carried out of the static box is.
+        view, found = reading(instance, CLIP)
+        assert lying(found) == [("notice", "Saved", "Reply", 0)] and view["available"] == 2, (engine, view, found)
+        row = next(row for row in found["observations"] if row.get("lies_on"))
+        assert (row["box"], found["status"]) == ([100.0, 145.0, 100.0, 5.0], "warn"), (engine, row, found)
+        # The notice beside the feed: the strip is Reply's own again, and nothing lies on it.
+        view, found = reading(instance, CLIP, ".toast-stack { left: 600px; }")
+        assert view["available"] == 2 and found["status"] == "clean" and lying(found) == [], (engine, found)
+
 # A page as the walk meets it (measure_pages): a sidebar row that opens it, its header's two controls on one line, and
 # a notice over the row's control; a script on the page may break the cover read, never the line's.
 WALK = """<!doctype html><html><head><style>
