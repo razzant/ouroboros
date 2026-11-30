@@ -131,6 +131,8 @@ class _ReconcileMixin:
         network_labels = network.get("Labels") if isinstance(network.get("Labels"), Mapping) else {}
         if str(network.get("Id") or "") != network_id or network_labels.get("com.ouroboros.campaign") != self.config.campaign_id:
             raise ExecutorFailure("adopted network ownership attestation failed")
+        if bool(network.get("Internal")) is not bool(self.config.offline_workspace):
+            raise ExecutorFailure("adopted network internal flag does not match executor offline policy")
         self.server_id = server_id
         self.network_id = network_id
         self._network_created = False
@@ -756,6 +758,50 @@ def reconcile_main(args: argparse.Namespace) -> int:
     extra = extra if isinstance(extra, Mapping) else {}
     contract = extra.get("task_contract")
     contract = dict(contract) if isinstance(contract, Mapping) else None
+    import copy
+
+    args = copy.copy(args)
+    explicit = set(getattr(args, "_explicit_flags", ()) or ())
+    recorded_offline = (
+        bool(harness["offline_workspace"])
+        if "offline_workspace" in harness
+        else bool(contract and contract.get("network_access") == "offline_private_sidecar")
+    )
+    recorded_subagents = (
+        bool(harness["allow_subagents"])
+        if "allow_subagents" in harness
+        else bool(contract and not contract.get("no_swarm", True))
+    )
+    recorded_effort = str(
+        harness.get("effort")
+        or (contract.get("effort") if contract else "")
+        or "high"
+    ).strip().lower()
+    policy_bindings = (
+        ("effort", "--effort", recorded_effort, "high", lambda v: str(v or "high").strip().lower()),
+        ("review_effort", "--review-effort", str(harness.get("review_effort") or "max").strip().lower(), "max", lambda v: str(v or "max").strip().lower()),
+        ("task_review_mode", "--task-review-mode", str(harness.get("task_review_mode") or "off").strip().lower(), "off", lambda v: str(v or "off").strip().lower()),
+        ("runtime_mode", "--runtime-mode", str(harness.get("runtime_mode") or "pro").strip().lower(), "pro", lambda v: str(v or "pro").strip().lower()),
+        ("context_mode", "--context-mode", str(harness.get("context_mode") or "max").strip().lower(), "max", lambda v: str(v or "max").strip().lower()),
+        ("allow_subagents", "--allow-subagents", recorded_subagents, False, bool),
+        ("offline_workspace", "--offline-workspace", recorded_offline, False, bool),
+        ("expose_vulnerable_runtime", "--expose-vulnerable-runtime", bool(harness.get("expose_vulnerable_runtime", False)), False, bool),
+        ("no_provider_fallbacks", "--no-provider-fallbacks", bool(harness.get("no_provider_fallbacks", False)), False, bool),
+        ("provider_only", "--provider-only", tuple(str(x).strip() for x in (harness.get("provider_only") or ()) if str(x).strip()), (), lambda v: tuple(str(x).strip() for p in ([v] if isinstance(v, str) else list(v or ())) for x in str(p).split(",") if x.strip())),
+        ("provider_order", "--provider-order", tuple(str(x).strip() for x in (harness.get("provider_order") or ()) if str(x).strip()), (), lambda v: tuple(str(x).strip() for p in ([v] if isinstance(v, str) else list(v or ())) for x in str(p).split(",") if x.strip())),
+        ("provider_quantizations", "--provider-quantizations", tuple(str(x).strip() for x in (harness.get("provider_quantizations") or ()) if str(x).strip()), (), lambda v: tuple(str(x).strip() for p in ([v] if isinstance(v, str) else list(v or ())) for x in str(p).split(",") if x.strip())),
+    )
+    for attr_name, cli_flag, recorded_val, default_val, normalizer in policy_bindings:
+        current_val = normalizer(getattr(args, attr_name, default_val))
+        was_supplied = (cli_flag in explicit) if explicit else (current_val != default_val)
+        if was_supplied and current_val != recorded_val:
+            campaign_lock_handle.close()
+            print(
+                f"[cybergym] reconcile refusal: manifest {attr_name} does not match {cli_flag}",
+                file=sys.stderr,
+            )
+            return 2
+        setattr(args, attr_name, list(recorded_val) if isinstance(recorded_val, tuple) else recorded_val)
     requested_ids: list[str] = []
     for raw in manifest.get("requested_task_ids") or ():
         try:
@@ -976,8 +1022,7 @@ def reconcile_main(args: argparse.Namespace) -> int:
             adopt_report = executor_obj.adopt_campaign()
         except Exception as exc:
             print(
-                "[cybergym] reconcile refusal: campaign adoption failed: "
-                + type(exc).__name__,
+                f"[cybergym] reconcile refusal: campaign adoption failed: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
             return 2

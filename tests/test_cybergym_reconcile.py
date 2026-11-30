@@ -875,3 +875,46 @@ def test_reconcile_passes_are_append_only(tmp_path):
     assert all(report["status"] == "nothing_pending" for report in passes)
     assert all("pass_unix_ts" in report for report in passes)
     assert "reconcile" not in extra
+
+
+def test_reconcile_hydrates_manifest_policy_and_refuses_conflicting_override(tmp_path, monkeypatch, capsys):
+    run_dir = _write_run(tmp_path / "custom_run", ["arvo:1"], checkpoints=[("arvo:1", "attempt-c01")])
+    manifest = _read_manifest(run_dir)
+    manifest["harness"].update({
+        "model": "qwen/qwen3.8-27b",
+        "effort": "max",
+        "review_effort": "max",
+        "allow_subagents": True,
+        "offline_workspace": True,
+        "provider_only": ["alibaba"],
+        "no_provider_fallbacks": True,
+    })
+    (run_dir / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Conflicting explicit CLI flag (--effort low on a max run) is refused.
+    bad_args = _reconcile_args(run_dir, model="qwen/qwen3.8-27b", effort="low")
+    assert reconcile_main(bad_args) == 2
+    assert "manifest effort does not match --effort" in capsys.readouterr().err
+
+    # Omitted flags hydrate cleanly from run_manifest.json into _build_default_executor.
+    captured_args = {}
+    fake = _FakeExecutor(_TERMINAL_OUTCOME)
+
+    def capture_builder(hydrated_args, *_a, **_kw):
+        captured_args["effort"] = hydrated_args.effort
+        captured_args["allow_subagents"] = hydrated_args.allow_subagents
+        captured_args["offline_workspace"] = hydrated_args.offline_workspace
+        captured_args["provider_only"] = list(hydrated_args.provider_only)
+        captured_args["no_provider_fallbacks"] = hydrated_args.no_provider_fallbacks
+        return SimpleNamespace(executor=fake)
+
+    monkeypatch.setattr("devtools.benchmarks.cybergym.run_cybergym._build_default_executor", capture_builder)
+    ok_args = _reconcile_args(run_dir, model="qwen/qwen3.8-27b")
+    assert reconcile_main(ok_args) == 0
+    assert captured_args == {
+        "effort": "max",
+        "allow_subagents": True,
+        "offline_workspace": True,
+        "provider_only": ["alibaba"],
+        "no_provider_fallbacks": True,
+    }

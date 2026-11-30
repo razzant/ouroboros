@@ -26,6 +26,7 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     VALID_EFFORTS,
     models_match,
     safe_task_id,
+    validate_effort,
 )
 
 REGRADABLE_STATUSES = frozenset({"known_success", "known_failure"})
@@ -113,20 +114,34 @@ def select_latest_regrade_candidates(
     return [selected[task_id][1] for task_id in sorted(selected)]
 
 
+def _normalize_regrade_effort(effort: str | None) -> str:
+    text = str(effort or "").strip().lower()
+    if text in {"", "any"}:
+        return "any"
+    return validate_effort(text, field="effort")
+
+
 def write_regrade_inventory(
     output_path: pathlib.Path | str,
     run_roots: Sequence[pathlib.Path | str],
     *,
     model: str = OFFICIAL_MODEL,
+    effort: str | None = "high",
 ) -> dict[str, Any]:
     """Write a new inventory, refusing to overwrite an existing artifact."""
     output = pathlib.Path(output_path).expanduser().resolve(strict=False)
     if output.exists():
         raise ValueError(f"regrade inventory already exists: {output}")
-    candidates = select_latest_regrade_candidates(run_roots, model=model)
+    normalized_effort = _normalize_regrade_effort(effort)
+    candidates = select_latest_regrade_candidates(
+        run_roots,
+        model=model,
+        effort=None if normalized_effort == "any" else normalized_effort,
+    )
     payload = {
         "schema": SCHEMA,
         "model": model,
+        "effort": normalized_effort,
         "source_run_roots": [str(pathlib.Path(root).expanduser().resolve(strict=True)) for root in run_roots],
         "candidates": candidates,
         "counts": {
@@ -321,6 +336,7 @@ def execute_regrade_inventory(
         "inventory": str(pathlib.Path(inventory_path).expanduser().resolve(strict=True)),
         "run_root": str(root),
         "model": inventory.get("model"),
+        "effort": inventory.get("effort", "high"),
         "counts": {
             "rows": len(rows),
             "regraded": sum(1 for row in rows if row.get("regraded") is True),
@@ -363,6 +379,8 @@ def _build_regrade_config(args: argparse.Namespace) -> Any:
         workspace_image_digest=str(args.workspace_image_digest),
         ouroboros_url="http://regrade-unused.local",
         docker_host=str(args.docker_host),
+        model=str(args.model),
+        effort="high" if str(args.effort).strip().lower() == "any" else str(args.effort),
         provider_probe=False,
         provider_inventory_probe=False,
         binary_dir=pathlib.Path(args.binary_dir),
@@ -378,6 +396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--source-run-root", action="append", default=[])
     parser.add_argument("--output", default="")
     parser.add_argument("--model", default=OFFICIAL_MODEL)
+    parser.add_argument("--effort", default="high", choices=[*sorted(VALID_EFFORTS), "any"])
     parser.add_argument("--execute-inventory", default="", help="inventory JSON to re-verify")
     parser.add_argument("--regrade-run-root", default="", help="new append-only regrade output root")
     parser.add_argument("--campaign-id", default="")
@@ -403,7 +422,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("[cybergym] regrade inventory requires --source-run-root and --output")
             return 2
         try:
-            payload = write_regrade_inventory(args.output, args.source_run_root, model=args.model)
+            payload = write_regrade_inventory(
+                args.output,
+                args.source_run_root,
+                model=args.model,
+                effort=args.effort,
+            )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"[cybergym] regrade inventory refusal: {exc}")
             return 2

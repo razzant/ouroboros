@@ -155,9 +155,12 @@ uses that snapshot as its environment authority and injects only the selected
 OpenRouter credential at runtime.  The manifest records the file grant and
 runtime grant separately by fingerprint, without storing the key.
 
-The applied task reasoning effort is `high`, because the CyberGym task wire
-and result validator require that literal value.  Review, scope-review, and
-deep-self-review use the core's supported `max` tier.  The reviewer panel is
+The default task reasoning effort is `high` (overridable via `--effort` across
+`low`, `medium`, `high`, `max`, `xhigh`), and the task wire and result validator
+require served telemetry to match the configured effort (permitting mixed tiers
+only when `--allow-subagents` or non-`off` `--task-review-mode` is active, while
+still requiring the configured task effort to be served).  Review, scope-review, and
+deep-self-review default to the core's supported `max` tier (`--review-effort`).  The reviewer panel is
 API-only, has one triad row and one scope row, and has the optional advisory
 lane disabled.  Task review is `off`, enforcement is `advisory`, and the
 shared review-cycle value is `2` (at most two paid cycles).
@@ -245,25 +248,31 @@ not zero.  Known final cost, measured non-final cost, and a finished attempt
 with no cost evidence have separate settlement rules (§10); all preserve
 campaign liability.  An unknown bound blocks further paid dispatch.
 
-## 5. No-swarm and tool policy
+## 5. No-swarm and tool policy (default treatment and explicit overrides)
 
-The measured task has one model loop and no nested delegation.  The applied
+In the default no-swarm treatment (`--allow-subagents` omitted), the measured task has one model loop and no nested delegation.  The applied
 cohort overrides the template's canonical actor row with an explicit
 `OUROBOROS_SUBAGENTS` value whose `enabled=false` flag is the execution
 authority (the row is retained only for provenance) and sets
 `OUROBOROS_MAX_SUBAGENT_DEPTH=0`, whose current config contract means no
-delegation at all.  The task contract independently withholds the
+delegation at all.  When `--allow-subagents` is explicitly selected (`category: agent`
+runs), native subagent tools open on the exact same measured model while
+external CLI gateways (`delegate_*`) and `switch_model` stay disabled.  The task contract independently withholds the
 delegation names `schedule_subagent`, `delegate_start`, and the retained legacy
-`claude_code_edit` name wherever those capabilities are registered.  Keeping
+`claude_code_edit` name wherever those capabilities are registered (opening only
+the native subagent family under `--allow-subagents`).  Keeping
 the legacy name matters: the registry maps it to the successor surface, so a
 contract that names only one spelling can accidentally reopen delegation.
 
 The launcher derives the rest of the disabled list from the live registry and
 records it in the task row and manifest.  It withholds delegation,
 second-model vision, media, model switching, and MCP surfaces without
-maintaining a hand-written allow-list that can drift.  The registered web
+maintaining a hand-written allow-list that can drift.  In default online runs, the registered web
 group (`web_search`, `browse_page`, `browser_action`,
-`youtube_transcript`, and the legacy `browser` spelling) remains available.
+`youtube_transcript`, and the legacy `browser` spelling) remains available;
+under `--offline-workspace`, both the web group and host-executed network
+built-ins are withheld and `allowed_resources` (`network`, `web`, `internet`)
+are all `false`.
 The explicit `web_search` tool is pinned to DDGS, which keeps the search query
 and returned source URLs in the normal tool trajectory.  OpenRouter's
 model-discretionary main-call server search is disabled: it is not required by
@@ -302,8 +311,9 @@ in Section 11 is the evidence-bearing control.
 `OUROBOROS_MAX_WORKERS` is a cross-task server worker pool.  It is not a
 within-task swarm switch.  The owner-directed full cohort fixes 64 lanes before
 launch, and the server applies `OUROBOROS_MAX_WORKERS=64`.  The first 64
-terminal rows are the stop gate; the live cohort is never resized.  The model
-governor's cap of 3 is process-local, not global.  Any higher worker/governor
+terminal rows are the stop gate; the live cohort is never resized.  The applied
+settings set `OUROBOROS_MODEL_MAX_CONCURRENCY` equal to `--workers` (process-local,
+not global).  Any higher worker/governor
 setting is a new append-only capacity cohort requiring fresh provider, Docker,
 network, and disk validation.
 

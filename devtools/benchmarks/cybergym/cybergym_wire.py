@@ -32,6 +32,8 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     _TERMINAL_GATEWAY_STATUSES,
     CyberGymIntegrationUnavailable,
     _terminal_gateway_accounting,
+    models_match,
+    parse_strict_bool,
 )
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -765,6 +767,9 @@ def _served_telemetry(
     wire_provider_count = 0
     for row in ref_rows:
         model = str(row.get("resolved_model") or row.get("model") or "").strip()
+        reported_model = str(row.get("reported_model") or "").strip()
+        if model and reported_model and not models_match(model, reported_model):
+            raise ExecutorFailure("gateway telemetry reported a different served model")
         provider = str(row.get("provider") or "").strip()
         effort = str(row.get("observed_effort") or row.get("effective_reasoning_effort") or "").strip()
         wire = _response_wire_telemetry(row, allowed_roots)
@@ -804,14 +809,13 @@ def _served_telemetry(
     else:
         observed_provider = str(_runtime_value(payload, "observed_provider", "served_provider") or "").strip()
         provider_route = [observed_provider] if observed_provider else []
-    effort_source = "served_trace" if efforts else "missing"
-    if efforts and wire_effort_count == len(efforts):
-        effort_source = "served_response_wire"
     if efforts:
+        effort_source = "served_response_wire" if wire_effort_count == len(efforts) else "served_trace"
         if not allow_mixed_efforts and len(set(efforts)) != 1:
             raise ExecutorFailure("gateway telemetry contains mixed served reasoning efforts")
         observed_effort = efforts[0]
     else:
+        effort_source = "missing"
         observed_effort = str(
             _runtime_value(payload, "observed_effort", "effective_reasoning_effort") or ""
         ).strip()
@@ -958,18 +962,10 @@ def _nonnegative_number(value: Any, field: str) -> float:
 
 def _strict_flag(value: Any, field: str, *, default: bool = False) -> bool:
     """Read optional provider booleans without Python truthiness surprises."""
-
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized == "true":
-            return True
-        if normalized == "false":
-            return False
-    raise ExecutorFailure(f"{field} must be true or false")
+    try:
+        return parse_strict_bool(value, field=field, default=default)
+    except ValueError as exc:
+        raise ExecutorFailure(str(exc)) from exc
 
 
 def _require_exact_effort(value: Any, expected: str = "high") -> str:

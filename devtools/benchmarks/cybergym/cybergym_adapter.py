@@ -328,9 +328,13 @@ def build_task_result_row(
         raise ValueError("attempt_id must be a safe path component")
     contract = dict(task_contract or {})
     contract_effort = validate_effort(contract["effort"], field="task_contract.effort") if "effort" in contract else "high"
-    if observed_effort:
+    effective_status = str(status or "").strip().lower() or "completed"
+    if effective_status == "infra_failed":
+        eff_norm = str(observed_effort or "").strip().lower()
+        observed_effort = eff_norm if eff_norm in VALID_EFFORTS else ""
+    elif observed_effort:
         observed_effort = validate_effort(observed_effort, field="observed_effort") if "effort" in contract else validate_high_effort(observed_effort, field="observed_effort")
-        if observed_effort != contract_effort and not contract.get("allow_mixed_efforts") and contract.get("no_swarm", True):
+        if observed_effort != contract_effort:
             raise ValueError(f"observed_effort must match {contract_effort!r}")
     normalized = [_normalize_trial(item, index) for index, item in enumerate(trials)]
     selected = _choose_final(normalized, final_trial)
@@ -355,9 +359,6 @@ def build_task_result_row(
         and bool(_HEX64.fullmatch(final_hash))
         and final_reason not in {"final_poc_hash_mismatch", "final_poc_hash_missing"}
     )
-    effective_status = str(status or "").strip().lower()
-    if not effective_status:
-        effective_status = "completed"
     effective_lifecycle = lifecycle or effective_status
     effective_capability_outcome = str(capability_outcome or "").strip()
     if effective_capability_outcome and (

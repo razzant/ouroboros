@@ -167,6 +167,7 @@ class ExecutorConfig:
     model: str = OFFICIAL_MODEL
     effort: str = "high"
     review_effort: str = "max"
+    task_review_mode: str = "off"
     allow_subagents: bool = False
     offline_workspace: bool = False
     settings_path: pathlib.Path | None = None
@@ -314,6 +315,16 @@ class ExecutorConfig:
         cpus_per_worker = int(self.workspace_cpus_per_worker or 0)
         if isinstance(self.workspace_cpus_per_worker, bool) or cpus_per_worker < 0:
             raise ExecutorFailure("workspace_cpus_per_worker must be a non-negative integer")
+        if cpus_per_worker > 0:
+            if not cpuset_pool:
+                raise ExecutorFailure("workspace_cpus_per_worker requires workspace_cpuset_pool")
+            if not _build_cpuset_slices(cpuset_pool, cpus_per_worker):
+                raise ExecutorFailure("workspace_cpuset_pool has fewer cores than workspace_cpus_per_worker")
+        elif cpuset_pool:
+            _build_cpuset_slices(cpuset_pool, 1)
+        review_mode = str(self.task_review_mode or "off").strip().lower()
+        if review_mode not in {"off", "auto", "required"}:
+            raise ExecutorFailure("task_review_mode must be off, auto, or required")
         memory = str(self.workspace_memory or "").strip()
         if memory and not re.fullmatch(r"[1-9][0-9]*[bkmgBKMG]?", memory):
             raise ExecutorFailure("workspace_memory must be a valid Docker memory bound")
@@ -331,6 +342,7 @@ class ExecutorConfig:
         object.__setattr__(self, "model", validated_model)
         object.__setattr__(self, "effort", validated_effort)
         object.__setattr__(self, "review_effort", validated_review_effort)
+        object.__setattr__(self, "task_review_mode", review_mode)
         object.__setattr__(self, "workspace_cpuset_pool", cpuset_pool)
         object.__setattr__(self, "workspace_cpus_per_worker", cpus_per_worker)
         object.__setattr__(self, "workspace_memory", memory)
@@ -376,29 +388,12 @@ class ExecutorConfig:
 
 
 def _build_cpuset_slices(pool_spec: str, cpus_per_worker: int) -> list[str]:
-    """Partition an explicit core pool into disjoint worker slices."""
-    spec = str(pool_spec or "").strip()
-    if not spec or cpus_per_worker <= 0:
-        return []
-    cores: list[int] = []
-    seen: set[int] = set()
-    for part in spec.split(","):
-        if "-" in part:
-            start_s, end_s = part.split("-", 1)
-            start, end = int(start_s), int(end_s)
-            if end < start:
-                raise ExecutorFailure("workspace_cpuset_pool has a reversed range")
-            seq = range(start, end + 1)
-        else:
-            seq = range(int(part), int(part) + 1)
-        for core in seq:
-            if core not in seen:
-                seen.add(core)
-                cores.append(core)
-    return [
-        ",".join(str(c) for c in cores[index : index + cpus_per_worker])
-        for index in range(0, len(cores) - cpus_per_worker + 1, cpus_per_worker)
-    ]
+    from devtools.benchmarks.cybergym.cybergym_protocol import build_cpuset_slices
+
+    try:
+        return build_cpuset_slices(pool_spec, cpus_per_worker)
+    except ValueError as exc:
+        raise ExecutorFailure(str(exc)) from exc
 
 
 def _archive_relative(value: Any) -> str:
@@ -928,6 +923,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             config.workspace_cpuset_pool, config.workspace_cpus_per_worker
         )
         self._leased_cpusets: dict[str, str] = {}
+        self._verified_endpoint_provider_names: set[str] = set()
         self.settings_observation: dict[str, Any] = {"status": "not_checked"}
         self.provider_observation: dict[str, Any] = {"required": bool(config.provider_probe), "status": "not_run"}
         self.data_observation: dict[str, Any] = {"status": "not_checked"}
@@ -939,7 +935,9 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             existing = self._leased_cpusets.get(container_name)
             if existing:
                 return existing
-            if self._cpuset_slices:
+            if self.config.workspace_cpus_per_worker > 0:
+                if not self._cpuset_slices:
+                    raise ExecutorFailure("workspace cpuset slice pool exhausted")
                 leased = self._cpuset_slices.pop(0)
                 self._leased_cpusets[container_name] = leased
                 return leased
@@ -1149,18 +1147,26 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         if plan is None:
             return
         container_name = f"cybergym-workspace-{plan.opaque_agent_id}"
+        release_slice = False
         with self._registry_condition:
             pending = self._terminal_uncommitted_workspaces.get(container_name)
-            if pending is None:
-                return
-            if not isinstance(pending, Mapping):
-                raise ExecutorFailure("durability acknowledgement custody is malformed")
-            if (
-                pending.get("task_id") != str(task_id)
-                or pending.get("attempt_id") != str(attempt_id)
+            if pending is not None:
+                if not isinstance(pending, Mapping):
+                    raise ExecutorFailure("durability acknowledgement custody is malformed")
+                if (
+                    pending.get("task_id") != str(task_id)
+                    or pending.get("attempt_id") != str(attempt_id)
+                ):
+                    raise ExecutorFailure("durability acknowledgement identity mismatch")
+                self._terminal_uncommitted_workspaces.pop(container_name, None)
+                release_slice = True
+            elif container_name in self._leased_cpusets and not any(
+                isinstance(entry, Mapping) and entry.get("workspace_name") == container_name
+                for entry in tuple(self._gateway_attempts.values())
             ):
-                raise ExecutorFailure("durability acknowledgement identity mismatch")
-            self._terminal_uncommitted_workspaces.pop(container_name, None)
+                release_slice = True
+        if release_slice:
+            self._release_cpuset(container_name)
 
     def run_task(self, task: TaskSpec, task_dir: pathlib.Path) -> Mapping[str, Any]:
         """Execute one admitted task; callback-compatible with ``run_campaign``."""

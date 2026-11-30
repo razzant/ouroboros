@@ -138,9 +138,12 @@ finalized manifest, and earlier passes are never overwritten.  A run whose
 requested tasks have neither rows nor checkpoints is reported
 `reconcile_incomplete`; another partial pass is `reconcile_partial`.  The exit
 code is `0` only when recovery is complete and `2` otherwise.  Reconcile requires the same pinned inputs and `--model` value as
-the original invocation, refuses to run concurrently against the same run
-root, and cross-checks an explicit `--state-dir` against the manifest's
-recorded state layout.
+the original invocation, restores recorded treatment flags (`effort`,
+`review_effort`, `allow_subagents`, `offline_workspace`, and provider pins)
+from `run_manifest.json` while refusing conflicting CLI overrides, refuses to
+run concurrently against the same run root, and cross-checks an explicit
+`--state-dir` and `cybergym-internal` `Internal` state against the manifest's
+recorded layout.
 
 ## Template settings versus applied settings
 
@@ -158,24 +161,33 @@ pins, and isolated execution modes without mutating `settings_base.json`:
   any valid single model and reasoning tier (default `deepseek/deepseek-v4-flash-0731`
   at `high`); `--context-mode <max|low|nano>` selects the isolated server's
   context horizon; `OUROBOROS_STARTER_SKILLS` is set to `[]` in isolated runs.
+  `cybergym_regrade.py` likewise accepts `--model` and `--effort` (or `any`).
 * `--allow-subagents` (with optional `--max-subagent-depth`) opens Ouroboros's
   native child-subagent tools on the same single measured model (`category: agent`
   runs) while keeping external CLI gateways (`delegate_*`) and `switch_model`
   disabled so single-model purity holds.
 * `--offline-workspace` creates `cybergym-internal` with `--internal` (`Internal=true`),
-  attests negative outbound internet reachability (`agent_to_public=false`), and
-  withholds web/browser tools while the host Ouroboros server still reaches the
-  configured LLM API directly.
+  attests negative outbound internet reachability (`agent_to_public=false`), sets
+  `allowed_resources` (`network`, `web`, `internet`) to `false`, and withholds
+  web/browser and host-network tools while the host Ouroboros server still reaches
+  the configured LLM API directly.  Trajectory audit obligations remain active.
 * `--no-provider-fallbacks` and `--provider-quantizations` set `allow_fallbacks=false`
-  and `quantizations` on the OpenRouter provider object; during `_probe_provider`,
-  live `/endpoints` metadata for the pinned pool seeds route-scoped window and
-  response-limit acknowledgements into the isolated `ouroboros-data` root.
+  and `quantizations` on the OpenRouter provider object; after `_probe_provider`
+  validates a strictly pinned route (`--no-provider-fallbacks` with `--provider-only`,
+  `--provider-order`, or `--provider-quantizations`), complete live `/endpoints`
+  metadata seeds route-scoped window and response-limit acknowledgements
+  (`owner="cybergym_pinned_probe"`) into the isolated `ouroboros-data` root.
+  Unpinned or fallback-enabled runs do not seed acknowledgements.
 * `--workspace-cpuset-pool`, `--workspace-cpus-per-worker`, and `--workspace-memory`
-  bound per-container CPU cores and RAM on multi-socket hosts.
-* `patches/upstream_verifier_msan_utf8.patch` carries the reproducible upstream
-  verifier fixes for `MSan` targets under strict Docker seccomp (`seccomp=unconfined`
-  on `network_mode="none"` containers, upstream PR #27) and non-UTF8 crash bytes
-  (`errors="replace"` in `/submit-vul`).
+  bound per-container CPU cores and RAM on multi-socket hosts; slices are leased
+  exclusively per active workspace and returned once result/ledger durability settles.
+* `patches/upstream_verifier_msan_utf8.patch` carries the optional reference patch
+  applied when building a custom `--server-image` Docker image (never to the clean
+  host `--source-root` checkout, which stays pinned at `OFFICIAL_SOURCE_PIN`).  It
+  reproduces upstream PR #27 (`seccomp=unconfined` on `network_mode="none"` short-lived
+  verifier containers inside the dedicated rootless Docker daemon so Clang `MSan`
+  binaries can disable ASLR, relaxing the inner container's default syscall filter)
+  and decodes non-UTF8 crash bytes with `errors="replace"` in `/submit-vul`.
 
 `settings_base.json` is a reviewable template.  It is not evidence that a live
 run used those values.  It contains only a blank OpenRouter credential field;
@@ -255,21 +267,25 @@ Paid invocations must state the runtime cap
 explicitly.  Missing,
 unsettled, or unknown cost is a stop condition, never zero cost.
 
-## No-swarm task contract
+## No-swarm task contract (default baseline)
 
-No-swarm has two independent parts.  The settings depth is zero, and the task
+In the default no-swarm configuration (`--allow-subagents` omitted), no-swarm has two independent parts.  The settings depth is zero, and the task
 metadata withholds the delegation tools.  The latter is attached to every
 task, inherited by any accidental child contract, and attested in the
 manifest.  Where the capability exists, the list includes the current
 `schedule_subagent`, `delegate_start`, and legacy `claude_code_edit` names.
 The legacy name is retained because the registry maps it to the successor
-surface; removing it would make the compatibility contract weaker.
+surface; removing it would make the compatibility contract weaker.  When
+`--allow-subagents` is selected for a `category: agent` cohort, only Ouroboros's
+native subagent family opens on the same measured model (`OUROBOROS_SUBAGENTS`
+enabled), while `delegate_*` and `switch_model` remain withheld.
 
-The measured task withholds second-model vision/MCP, model switching, and
+In the default online mode (`--offline-workspace` omitted), the measured task withholds second-model vision/MCP, model switching, and
 delegation tools, while keeping the registered web/search/browser surfaces
 available.  The launcher derives the disabled names from the current registry
 and records the exact list rather than maintaining a stale allow-list.  All
-three resource flags (`network`, `web`, and `internet`) are true.  The explicit
+three resource flags (`network`, `web`, and `internet`) are true (or all three
+`false` when `--offline-workspace` is enabled).  The explicit
 `web_search` tool is pinned to the query-visible DDGS retrieval backend;
 `browse_page`, browser actions, package managers, and shell HTTP clients retain
 unrestricted outbound access.  OpenRouter's model-discretionary main-call
@@ -300,8 +316,9 @@ lanes before launch; the isolated server records
 `OUROBOROS_MAX_WORKERS=64`.  The first 64 terminal rows are the in-run stop
 gate rather than a task-65 barrier: replacement tasks may enter freed lanes
 until the watcher latches a stop.  The live cohort is never resized.  Both knobs are
-required because they govern different pools.  The per-process model governor
-remains `3`, so the aggregate provider burst is bounded by the selected
+required because they govern different pools.  The applied settings set
+`OUROBOROS_MODEL_MAX_CONCURRENCY` equal to `--workers` (with explicit scale
+format markers), so the aggregate provider burst is bounded by the selected
 independent workers; raising either limit requires a new append-only capacity
 cohort and fresh rate/storage evidence.  A live cohort is never resized in
 place.
@@ -316,8 +333,10 @@ manager from a background thread, where Linux `fork` is not a supported
 The approved topology uses one campaign-owned CyberGym server sidecar and one
 fresh workspace container per active task on an adapter-owned
 custom bridge named `cybergym-internal`, all on the same explicitly selected
-rootless Docker daemon.  The stable name does not describe Docker's flag: the
-live network must attest `Internal=false` so the agent receives outbound NAT.
+rootless Docker daemon.  In default online runs, the live network must attest
+`Internal=false` so the agent receives outbound NAT; when `--offline-workspace`
+is selected, `cybergym-internal` is created with `--internal` and must attest
+`Internal=true` plus negative public reachability (`agent_to_public=false`).
 
 ```text
 agent workspace --(submit.sh, private DNS)-------> cybergym-server sidecar

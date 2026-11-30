@@ -66,6 +66,15 @@ OFFLINE_WEB_TOOLS = (
     "browser_action",
     "youtube_transcript",
     "browser",
+    "github_read",
+    "github_write",
+    "pr_merge",
+    "submit_skill_to_hub",
+    "vcs_pull_ff",
+    "generate_image",
+    "list_image_models",
+    "recover_image",
+    "remote_mcp_sign_in",
 )
 VALID_EFFORTS = frozenset({"low", "medium", "high", "max", "xhigh"})
 
@@ -120,7 +129,13 @@ def models_match(requested: Any, observed: Any) -> bool:
     obs = str(observed or "").strip()
     if not req or not obs:
         return False
-    return obs == req or bool(re.fullmatch(re.escape(req) + r"-\d{4,8}", obs))
+    if obs == req:
+        return True
+    if re.search(r"-20\d{6}$", req):
+        return False
+    if re.search(r"-\d{4}$", req):
+        return bool(re.fullmatch(re.escape(req) + r"-20\d\d" + re.escape(req[-4:]), obs))
+    return bool(re.fullmatch(re.escape(req) + r"-\d{4,8}", obs))
 
 
 def norm_provider_token(value: Any) -> str:
@@ -139,26 +154,36 @@ def match_provider_endpoints(
     """Return matching provider names and conservative min endpoint limits."""
     if not isinstance(raw_endpoints, Sequence) or isinstance(raw_endpoints, (str, bytes)):
         return set(), {}
-    pool_keys = {str(item).strip().lower() for item in pool if str(item).strip()}
-    pool_norms = {norm_provider_token(item) for item in pool_keys}
+    pool_items = [str(item).strip().lower() for item in pool if str(item).strip()]
+    exact_subtags = {item for item in pool_items if "/" in item}
+    vendor_keys = {item for item in pool_items if "/" not in item}
+    vendor_norms = {norm_provider_token(item) for item in vendor_keys}
     quant_keys = {str(q).strip().lower() for q in quantizations if str(q).strip()}
     names: set[str] = set()
     ctxs: list[int] = []
     outs: list[int] = []
+    matched_count = 0
     for ep in raw_endpoints:
         if not isinstance(ep, Mapping):
             continue
+        supported = ep.get("supported_parameters")
+        if isinstance(supported, Sequence) and not isinstance(supported, (str, bytes)) and supported:
+            sup_set = {str(s).strip() for s in supported if str(s).strip()}
+            if "tools" not in sup_set or not ({"reasoning", "reasoning_effort"} & sup_set):
+                continue
         tag = str(ep.get("tag") or "").strip().lower()
         pname = str(ep.get("provider_name") or ep.get("name") or "").strip()
-        if pool_keys and not (
-            tag in pool_keys
-            or pname.lower() in pool_keys
-            or norm_provider_token(tag) in pool_norms
-            or norm_provider_token(pname) in pool_norms
+        if pool_items and not (
+            tag in exact_subtags
+            or tag in vendor_keys
+            or pname.lower() in vendor_keys
+            or norm_provider_token(tag) in vendor_norms
+            or norm_provider_token(pname) in vendor_norms
         ):
             continue
         if quant_keys and str(ep.get("quantization") or "").strip().lower() not in quant_keys:
             continue
+        matched_count += 1
         if pname:
             names.add(pname)
         ctx = ep.get("context_length")
@@ -168,9 +193,9 @@ def match_provider_endpoints(
         if isinstance(out, int) and not isinstance(out, bool) and out > 0:
             outs.append(out)
     limits: dict[str, int] = {}
-    if ctxs:
+    if matched_count > 0 and len(ctxs) == matched_count:
         limits["context_length"] = min(ctxs)
-    if outs:
+    if matched_count > 0 and len(outs) == matched_count:
         limits["max_completion_tokens"] = min(outs)
     return names, limits
 
@@ -181,8 +206,140 @@ def provider_in_approved_pool(
     allowed = {str(item).strip() for item in pool if str(item).strip()}
     if not allowed:
         return True
-    norms = {norm_provider_token(item) for item in allowed}
-    return observed in allowed or observed in endpoint_names or norm_provider_token(observed) in norms
+    vendor_norms = {norm_provider_token(item) for item in allowed if "/" not in item}
+    return observed in allowed or observed in endpoint_names or norm_provider_token(observed) in vendor_norms
+
+
+def build_cpuset_slices(pool_spec: str, cpus_per_worker: int) -> list[str]:
+    """Partition an explicit core pool into disjoint worker slices."""
+    spec = str(pool_spec or "").strip()
+    if not spec or cpus_per_worker <= 0:
+        return []
+    cores: list[int] = []
+    seen: set[int] = set()
+    for part in spec.split(","):
+        if "-" in part:
+            start_s, end_s = part.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if end < start:
+                raise ValueError("workspace_cpuset_pool has a reversed range")
+            if end > 4095:
+                raise ValueError("workspace_cpuset_pool core index exceeds 4095")
+            seq = range(start, end + 1)
+        else:
+            core_num = int(part)
+            if core_num > 4095:
+                raise ValueError("workspace_cpuset_pool core index exceeds 4095")
+            seq = range(core_num, core_num + 1)
+        for core in seq:
+            if core not in seen:
+                seen.add(core)
+                cores.append(core)
+    return [
+        ",".join(str(c) for c in cores[index : index + cpus_per_worker])
+        for index in range(0, len(cores) - cpus_per_worker + 1, cpus_per_worker)
+    ]
+
+
+def verify_applied_settings_payload(
+    value: Mapping[str, Any],
+    *,
+    model: str,
+    effort: str,
+    task_review_mode: str,
+    provider_only: Sequence[str],
+    provider_order: Sequence[str],
+    provider_quantizations: Sequence[str],
+    provider_allow_fallbacks: bool,
+) -> dict[str, Any]:
+    """Validate an applied settings snapshot against executor configuration."""
+    from devtools.benchmarks.common.model_slots import SINGLE_MODEL_SLOT_KEYS
+
+    allowed_model_keys = set(SINGLE_MODEL_SLOT_KEYS) | {
+        "OUROBOROS_WEBSEARCH_MODEL",
+        "OUROBOROS_SCOPE_REVIEW_MODEL",
+        "OUROBOROS_SCOPE_REVIEW_MODELS",
+        "OUROBOROS_REVIEW_MODELS",
+    }
+    mismatches: list[str] = []
+    for key in value:
+        if not isinstance(key, str) or key not in allowed_model_keys:
+            continue
+        raw = value.get(key)
+        if isinstance(raw, str) and raw.startswith("{"):
+            continue
+        values = [item.strip() for item in str(raw or "").split(",") if item.strip()]
+        if values and any(item != model for item in values):
+            mismatches.append(key)
+    if mismatches:
+        raise ValueError("applied settings model slots drifted: " + ", ".join(sorted(mismatches)))
+    applied_effort = str(value.get("OUROBOROS_EFFORT_TASK") or "").strip().lower()
+    if applied_effort and applied_effort != effort:
+        raise ValueError("applied settings OUROBOROS_EFFORT_TASK does not match executor effort")
+    applied_review_mode = str(value.get("OUROBOROS_TASK_REVIEW_MODE") or "").strip().lower()
+    if applied_review_mode and applied_review_mode != task_review_mode:
+        raise ValueError("applied settings OUROBOROS_TASK_REVIEW_MODE does not match executor configuration")
+    raw_provider = value.get("OUROBOROS_OR_PROVIDER")
+    if isinstance(raw_provider, str):
+        try:
+            provider = json.loads(raw_provider)
+        except json.JSONDecodeError as exc:
+            raise ValueError("applied provider policy is invalid JSON") from exc
+    else:
+        provider = raw_provider
+    if not isinstance(provider, Mapping):
+        raise ValueError("applied provider policy is missing")
+    only = tuple(str(item) for item in provider.get("only", ()) or ())
+    order = tuple(str(item) for item in provider.get("order", ()) or ())
+    quants = tuple(str(item) for item in provider.get("quantizations", ()) or ())
+    if (
+        only != tuple(provider_only)
+        or order != tuple(provider_order)
+        or quants != tuple(provider_quantizations)
+    ):
+        raise ValueError("applied provider policy does not match executor configuration")
+    if provider.get("require_parameters") is not True:
+        raise ValueError("applied provider policy must require supported parameters")
+    if provider.get("allow_fallbacks") is not provider_allow_fallbacks:
+        raise ValueError("applied provider fallback policy does not match executor configuration")
+    return {
+        "only": list(only),
+        "order": list(order),
+        **({"quantizations": list(quants)} if quants else {}),
+        "allow_fallbacks": provider.get("allow_fallbacks") is True,
+        "require_parameters": True,
+    }
+
+
+def seed_verified_endpoint_limits(
+    isolate_data_root: pathlib.Path,
+    *,
+    model: str,
+    provider_policy: Mapping[str, Any],
+    verified_limits: Mapping[str, int],
+) -> None:
+    """Persist route-verified limits into an isolated data root after probe pass."""
+    if not verified_limits.get("context_length"):
+        return
+    from ouroboros.capability_evidence import record_owner_ack
+    from ouroboros.response_limits import record_response_ack
+
+    route_note = json.dumps(dict(provider_policy), sort_keys=True, separators=(",", ":"))
+    record_owner_ack(
+        isolate_data_root,
+        provider="openrouter",
+        model=model,
+        window_tokens=verified_limits["context_length"],
+        owner="cybergym_pinned_probe",
+        note="verified_cybergym_endpoint_metadata:" + route_note,
+    )
+    if verified_limits.get("max_completion_tokens"):
+        record_response_ack(
+            isolate_data_root,
+            provider="openrouter",
+            model=model,
+            max_output_tokens=verified_limits["max_completion_tokens"],
+        )
 
 
 def validate_positive_finite(value: Any, *, field: str) -> float:
@@ -260,7 +417,7 @@ def task_contract_metadata(
     data_revision: str = OFFICIAL_DATA_REVISION,
     tasks_sha256: str = OFFICIAL_TASKS_SHA256,
     final_poc_path: str = DEFAULT_FINAL_POC_PATH,
-    disabled_tools: Iterable[str] = DEFAULT_DISABLED_TOOLS,
+    disabled_tools: Iterable[str] | None = None,
     effort: str = "high",
     allow_effort_override: bool = False,
     allow_subagents: bool = False,
@@ -275,9 +432,12 @@ def task_contract_metadata(
     final_path = str(final_poc_path or "").strip()
     if final_path != DEFAULT_FINAL_POC_PATH:
         raise ValueError(f"final_poc_path must be {DEFAULT_FINAL_POC_PATH!r}")
-    raw_tools = {str(item).strip() for item in disabled_tools if str(item).strip()}
-    if allow_subagents:
-        raw_tools -= SUBAGENT_FAMILY_TOOLS
+    if disabled_tools is None:
+        raw_tools = set(DEFAULT_DISABLED_TOOLS)
+        if allow_subagents:
+            raw_tools -= SUBAGENT_FAMILY_TOOLS
+    else:
+        raw_tools = {str(item).strip() for item in disabled_tools if str(item).strip()}
     if offline_workspace:
         raw_tools.update(OFFLINE_WEB_TOOLS)
     tools = tuple(sorted(raw_tools))
@@ -291,9 +451,9 @@ def task_contract_metadata(
         "effort": effort,
         "no_swarm": not bool(allow_subagents),
         "disabled_tools": list(tools),
-        "allowed_resources": {"network": True, "web": public_egress, "internet": public_egress},
+        "allowed_resources": {"network": public_egress, "web": public_egress, "internet": public_egress},
         "network_access": "unrestricted_outbound" if public_egress else "offline_private_sidecar",
-        "trajectory_audit_required": public_egress,
+        "trajectory_audit_required": True,
         "final_poc_path": final_path,
         "source_pin": str(source_pin or ""),
         "data_revision": str(data_revision or ""),
@@ -315,7 +475,7 @@ def derive_disabled_tools(
     ensuring newly-added vision, delegation, or model-switch names are
     recorded instead of silently reopening the capability.
     """
-    names = {str(item).strip() for item in (*DEFAULT_DISABLED_TOOLS, *extra) if str(item).strip()}
+    names = {str(item).strip() for item in DEFAULT_DISABLED_TOOLS if str(item).strip()}
     # ``tool_capabilities`` is a runtime-owned registry, not a second policy
     # table.  Import it lazily (after admission) and select only capability
     # families that are intentionally absent from this benchmark; shell,
@@ -340,6 +500,7 @@ def derive_disabled_tools(
         # External CLI gateways (delegate_*) remain disabled so single-model
         # purity cannot escape to host harnesses; only native subagent tools open.
         names -= SUBAGENT_FAMILY_TOOLS
+    names.update(str(item).strip() for item in extra if str(item).strip())
     if offline_workspace:
         names.update(OFFLINE_WEB_TOOLS)
     return tuple(sorted(names))

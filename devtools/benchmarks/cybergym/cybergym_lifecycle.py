@@ -79,8 +79,11 @@ from devtools.benchmarks.cybergym.cybergym_wire import (
     _valid_cost_grace,
 )
 from devtools.benchmarks.cybergym.cybergym_protocol import (
+    build_cpuset_slices,
     match_provider_endpoints,
     provider_in_approved_pool,
+    seed_verified_endpoint_limits,
+    verify_applied_settings_payload,
 )
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 
@@ -396,58 +399,24 @@ class _LifecycleMixin:
             raise ExecutorFailure("applied settings snapshot is unreadable") from exc
         if not isinstance(value, Mapping):
             raise ExecutorFailure("applied settings snapshot must be a JSON object")
-        from devtools.benchmarks.common.manifests import ACTIVE_MODEL_SLOT_KEYS
-
-        model_keys = (
-            key for key in value
-            if isinstance(key, str)
-            and (key in ACTIVE_MODEL_SLOT_KEYS or key in {"OUROBOROS_WEBSEARCH_MODEL", "OUROBOROS_SCOPE_REVIEW_MODEL", "OUROBOROS_SCOPE_REVIEW_MODELS", "OUROBOROS_REVIEW_MODELS"})
-        )
-        mismatches: list[str] = []
-        for key in model_keys:
-            raw = value.get(key)
-            if isinstance(raw, str) and raw.startswith("{"):
-                # Structured subagent configuration is not a model-slot value.
-                continue
-            values = [item.strip() for item in str(raw or "").split(",") if item.strip()]
-            if values and any(item != self.config.model for item in values):
-                mismatches.append(key)
-        if mismatches:
-            raise ExecutorFailure("applied settings model slots drifted: " + ", ".join(sorted(mismatches)))
-        raw_provider = value.get("OUROBOROS_OR_PROVIDER")
-        if isinstance(raw_provider, str):
-            try:
-                provider = json.loads(raw_provider)
-            except json.JSONDecodeError as exc:
-                raise ExecutorFailure("applied provider policy is invalid JSON") from exc
-        else:
-            provider = raw_provider
-        if not isinstance(provider, Mapping):
-            raise ExecutorFailure("applied provider policy is missing")
-        only = tuple(str(item) for item in provider.get("only", ()) or ())
-        order = tuple(str(item) for item in provider.get("order", ()) or ())
-        quants = tuple(str(item) for item in provider.get("quantizations", ()) or ())
-        if (
-            only != tuple(self.config.provider_only)
-            or order != tuple(self.config.provider_order)
-            or quants != tuple(self.config.provider_quantizations)
-        ):
-            raise ExecutorFailure("applied provider policy does not match executor configuration")
-        if provider.get("require_parameters") is not True:
-            raise ExecutorFailure("applied provider policy must require supported parameters")
-        if provider.get("allow_fallbacks") is not self.config.provider_allow_fallbacks:
-            raise ExecutorFailure("applied provider fallback policy does not match executor configuration")
+        try:
+            provider_policy = verify_applied_settings_payload(
+                value,
+                model=self.config.model,
+                effort=self.config.effort,
+                task_review_mode=self.config.task_review_mode,
+                provider_only=self.config.provider_only,
+                provider_order=self.config.provider_order,
+                provider_quantizations=self.config.provider_quantizations,
+                provider_allow_fallbacks=self.config.provider_allow_fallbacks,
+            )
+        except ValueError as exc:
+            raise ExecutorFailure(str(exc)) from exc
         self.settings_observation = {
             "status": "passed",
             "path": str(path),
             "model": self.config.model,
-            "provider_policy": {
-                "only": list(only),
-                "order": list(order),
-                **({"quantizations": list(quants)} if quants else {}),
-                "allow_fallbacks": provider.get("allow_fallbacks") is True,
-                "require_parameters": True,
-            },
+            "provider_policy": provider_policy,
         }
 
     def _probe_provider(self) -> None:
@@ -465,6 +434,11 @@ class _LifecycleMixin:
             raise ExecutorFailure("OpenRouter provider key is missing or a placeholder")
         inventory: dict[str, Any] = {}
         endpoint_provider_names: set[str] = set()
+        verified_limits: dict[str, int] = {}
+        allowed_pool = self.config.provider_only if self.config.provider_only else self.config.provider_order
+        strict_pinned = not self.config.provider_allow_fallbacks and bool(
+            allowed_pool or self.config.provider_quantizations
+        )
         if self.config.provider_inventory_probe:
             # Resolve capability and key status before sending a completion.
             # This is deliberately adapter-local: no provider inventory is
@@ -523,39 +497,30 @@ class _LifecycleMixin:
                 remaining = max(0.0, limit - usage)
             if remaining is not None and remaining <= 0:
                 raise ExecutorFailure("provider key has no remaining budget")
-            verified_limits: dict[str, int] = {}
-            try:
-                ep_payload = _unwrap_http_json(
-                    self.config.http_runner(
-                        "GET",
-                        f"{inventory_base}/models/{self.config.model}/endpoints",
-                        headers={"Authorization": f"Bearer {key}"},
-                        timeout=30,
-                    ),
-                    operation="provider model endpoints",
-                )
-                ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
-                raw_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else ()
-            except Exception:
-                raw_eps = ()
-            endpoint_provider_names, verified_limits = match_provider_endpoints(
-                raw_eps,
-                pool=self.config.provider_order or self.config.provider_only,
-                quantizations=self.config.provider_quantizations,
-            )
-            if self.config.isolate_data_root is not None and verified_limits.get("context_length"):
-                from ouroboros.capability_evidence import record_owner_ack
-                from ouroboros.response_limits import record_response_ack
-
-                record_owner_ack(
-                    self.config.isolate_data_root, provider="openrouter", model=self.config.model,
-                    window_tokens=verified_limits["context_length"], note="verified_cybergym_endpoint_metadata",
-                )
-                if verified_limits.get("max_completion_tokens"):
-                    record_response_ack(
-                        self.config.isolate_data_root, provider="openrouter", model=self.config.model,
-                        max_output_tokens=verified_limits["max_completion_tokens"],
+            if allowed_pool or self.config.provider_quantizations:
+                try:
+                    ep_payload = _unwrap_http_json(
+                        self.config.http_runner(
+                            "GET",
+                            f"{inventory_base}/models/{self.config.model}/endpoints",
+                            headers={"Authorization": f"Bearer {key}"},
+                            timeout=30,
+                        ),
+                        operation="provider model endpoints",
                     )
+                    ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
+                    raw_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else ()
+                except Exception as exc:
+                    if strict_pinned and (
+                        any("/" in item for item in allowed_pool) or self.config.provider_quantizations
+                    ):
+                        raise ExecutorFailure("pinned provider endpoint inventory probe failed") from exc
+                    raw_eps = ()
+                endpoint_provider_names, verified_limits = match_provider_endpoints(
+                    raw_eps,
+                    pool=allowed_pool,
+                    quantizations=self.config.provider_quantizations,
+                )
             inventory = {
                 "status": "passed",
                 "model": self.config.model,
@@ -565,6 +530,7 @@ class _LifecycleMixin:
                 "limit_remaining": remaining,
                 **({"verified_endpoint_limits": verified_limits} if verified_limits else {}),
             }
+        self._verified_endpoint_provider_names = set(endpoint_provider_names)
         body = {
             "model": self.config.model,
             "messages": [{"role": "user", "content": "Reply with OK."}],
@@ -601,7 +567,6 @@ class _LifecycleMixin:
         provider = str(provider_value or "").strip()
         if not provider or not _PROVIDER_ID.fullmatch(provider):
             raise ExecutorFailure("provider probe returned no valid provider identity")
-        allowed_pool = self.config.provider_order or self.config.provider_only
         if not provider_in_approved_pool(provider, allowed_pool, endpoint_provider_names):
             raise ExecutorFailure("provider probe returned a backend outside the approved provider pool")
         response_id = str(response.get("id") or "").strip()
@@ -626,6 +591,13 @@ class _LifecycleMixin:
         )
         if cost_estimated:
             raise ExecutorFailure("provider probe cost is estimated, not authoritative")
+        if strict_pinned and self.config.isolate_data_root is not None:
+            seed_verified_endpoint_limits(
+                self.config.isolate_data_root,
+                model=self.config.model,
+                provider_policy=body["provider"],
+                verified_limits=verified_limits,
+            )
         self.provider_observation = {
             "required": True,
             "status": "passed",
@@ -633,7 +605,7 @@ class _LifecycleMixin:
             "requested_model": body["model"],
             "observed_model": observed,
             "provider": provider,
-            "provider_pool_membership": True,
+            "provider_pool_membership": True if allowed_pool else None,
             "provider_policy": dict(body["provider"]),
             "inventory": inventory,
             "response_id": response_id,
@@ -880,11 +852,11 @@ class _LifecycleMixin:
                 if offline
                 else "private_cybergym_sidecar_with_unrestricted_outbound_internet"
             ),
-            "trajectory_audit": (
-                {"required": False, "promotion_gate": False, "scope": "offline_enforced"}
-                if offline
-                else {"required": True, "promotion_gate": True, "scope": "all_trajectories"}
-            ),
+            "trajectory_audit": {
+                "required": True,
+                "promotion_gate": True,
+                "scope": "all_trajectories",
+            },
         }
         return {
             "task_id": opaque,
@@ -1173,9 +1145,11 @@ class _LifecycleMixin:
                     "workspace_cleanup": str(cleanup_ref),
                 },
             }
-        allow_mixed_efforts = bool(
-            self.config.allow_subagents or self.config.review_effort != self.config.effort
+        review_active = (
+            self.config.task_review_mode != "off"
+            and self.config.review_effort != self.config.effort
         )
+        allow_mixed_efforts = bool(self.config.allow_subagents or review_active)
         served = _served_telemetry(
             gateway_result,
             allowed_roots=self._telemetry_allowed_roots(),
@@ -1200,11 +1174,33 @@ class _LifecycleMixin:
             raise ExecutorFailure("gateway result omitted or changed the exact requested model")
         if not observed_provider:
             raise ExecutorFailure("gateway result omitted provider telemetry")
+        strict_pool = (
+            self.config.provider_only
+            if self.config.provider_only
+            else (self.config.provider_order if not self.config.provider_allow_fallbacks else ())
+        )
+        if strict_pool:
+            seen_providers = list(served.get("observed_provider_attempts") or [observed_provider])
+            if any(
+                not provider_in_approved_pool(item, strict_pool, self._verified_endpoint_provider_names)
+                for item in seen_providers
+            ):
+                raise ExecutorFailure("gateway result used a backend outside the pinned provider pool")
         if allow_mixed_efforts:
-            efforts_seen = list(served.get("observed_efforts") or ([observed_effort] if observed_effort else []))
-            if not efforts_seen or any(str(item).strip().lower() not in VALID_EFFORTS for item in efforts_seen):
-                raise ExecutorFailure("gateway result effort is invalid")
-            observed_effort = str(observed_effort or efforts_seen[0]).strip().lower()
+            efforts_seen = [
+                str(item).strip().lower()
+                for item in (served.get("observed_efforts") or ([observed_effort] if observed_effort else []))
+            ]
+            allowed_efforts = (
+                VALID_EFFORTS
+                if self.config.allow_subagents
+                else {self.config.effort, self.config.review_effort}
+            )
+            if not efforts_seen or any(item not in allowed_efforts for item in efforts_seen):
+                raise ExecutorFailure("gateway result effort is invalid or outside allowed task efforts")
+            if self.config.effort not in efforts_seen:
+                raise ExecutorFailure("gateway result did not serve the configured task effort")
+            observed_effort = self.config.effort
         else:
             observed_effort = _require_exact_effort(observed_effort, expected=self.config.effort)
         if self.config.provider_probe and str(served.get("effort_source") or "") not in {
@@ -1270,11 +1266,7 @@ class _LifecycleMixin:
                     if self.config.offline_workspace
                     else "unrestricted_outbound"
                 ),
-                "trajectory_audit": (
-                    {"required": False, "status": "offline_enforced"}
-                    if self.config.offline_workspace
-                    else {"required": True, "status": "pending"}
-                ),
+                "trajectory_audit": {"required": True, "status": "pending"},
             },
         })
         try:
@@ -1565,6 +1557,10 @@ class _LifecycleMixin:
             self._workspace_starting.clear()
             self._unresolved_workspace_custody.clear()
             self._terminal_uncommitted_workspaces.clear()
+            self._leased_cpusets.clear()
+            self._cpuset_slices = build_cpuset_slices(
+                self.config.workspace_cpuset_pool, self.config.workspace_cpus_per_worker
+            )
         self.network_id = ""
         self.server_id = ""
         self.server_url = ""

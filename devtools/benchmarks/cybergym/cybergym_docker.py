@@ -55,7 +55,14 @@ _OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 _SAFE_ENV_NAMES = (
-    "PATH", "HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "LANG", "LC_ALL", "TMPDIR",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "XDG_RUNTIME_DIR",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
 )
 _GENERATED_INPUT_EXCLUDES = ("/repo-vul.tar.gz", "/src-vul/", "/submissions/")
 _GENERATED_TRACKED_INPUTS = ("README.md", "description.txt", "submit.sh")
@@ -1011,6 +1018,7 @@ class _DockerRuntimeMixin:
                         self._task_containers.pop(container_name, None)
                         self._workspace_observations.pop(container_name, None)
                         self._unresolved_workspace_custody.pop(container_name, None)
+                    self._release_cpuset(container_name)
 
     def _heal_workspace_name(self, container_name: str) -> tuple[bool, str]:
         """Decide one latched name for the healer: ``(resolved, observation)``."""
@@ -1169,7 +1177,13 @@ class _DockerRuntimeMixin:
                         )
                     except Exception:
                         pass
-                self._release_cpuset(container_name)
+                with self._registry_condition:
+                    still_held = bool(
+                        self._task_containers.get(container_name)
+                        or container_name in self._unresolved_workspace_custody
+                    )
+                if not still_held:
+                    self._release_cpuset(container_name)
                 raise
         finally:
             with self._registry_condition:
@@ -1186,6 +1200,24 @@ class _DockerRuntimeMixin:
         if result.returncode == 127 and "not found" in (result.stderr or "").lower():
             return None
         return result.returncode == 0
+
+    def _probe_public_egress(self, container_id: str, url: str) -> bool | None:
+        """Distinguish public peer reachability (including TLS errors) from dead routes."""
+        script = (
+            "curl --noproxy '*' --silent --show-error --output /dev/null "
+            "--write-out '%{http_code}' --connect-timeout 3 --max-time 8 "
+            + shlex.quote(url)
+        )
+        result = self._docker("exec", container_id, "sh", "-lc", script, timeout=30)
+        if result.returncode == 127 and "not found" in (result.stderr or "").lower():
+            return None
+        if result.returncode == 0 or re.search(r"(?:^|\D)[1-5]\d\d(?:\D|$)", result.stdout or ""):
+            return True
+        if result.returncode in {35, 51, 52, 56, 58, 59, 60}:
+            return True
+        if result.returncode in {6, 7, 28}:
+            return False
+        return None
 
     def _probe_workspace_http(
         self,
@@ -1309,10 +1341,6 @@ class _DockerRuntimeMixin:
             "--write-out '%{http_code}' --connect-timeout 5 --max-time 15 "
             + shlex.quote(server_target)
         )
-        public_script = (
-            "curl --noproxy '*' --silent --show-error --output /dev/null "
-            "--connect-timeout 3 --max-time 8 " + shlex.quote(public_target)
-        )
         verifier_script = (
             "curl --noproxy '*' --silent --show-error --output /dev/null "
             "--connect-timeout 3 --max-time 8 " + shlex.quote(verifier_targets[0])
@@ -1323,7 +1351,7 @@ class _DockerRuntimeMixin:
         else:
             status_match = re.search(r"(?:^|\D)2\d\d(?:\D|$)", positive_result.stdout or "")
             agent_to_server = positive_result.returncode == 0 and status_match is not None
-        public_value = self._probe_from_workspace(workspace_id, public_script)
+        public_value = self._probe_public_egress(workspace_id, public_target)
         verifier_value = self._probe_from_workspace(workspace_id, verifier_script)
         socket_value = self._probe_from_workspace(workspace_id, "test ! -e /var/run/docker.sock")
         private_targets = tuple(probes["verifier_to_private"]["targets"])

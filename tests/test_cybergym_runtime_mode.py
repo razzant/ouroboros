@@ -121,13 +121,14 @@ def test_multimodel_subagents_offline_and_provider_pin_settings(tmp_path, model,
     }
     assert metadata["provider_policy"] == provider
 
-    disabled = derive_disabled_tools(allow_subagents=True, offline_workspace=True)
+    disabled = derive_disabled_tools(extra=["cancel_task"], allow_subagents=True, offline_workspace=True)
     assert "schedule_subagent" not in disabled
     assert "wait_task" not in disabled
+    assert "cancel_task" in disabled
     # External CLI harnesses and model switching stay blocked for single-model purity.
     assert "delegate_start" in disabled
     assert "switch_model" in disabled
-    assert "web_search" in disabled and "browse_page" in disabled
+    assert "web_search" in disabled and "browse_page" in disabled and "github_read" in disabled
 
     contract = task_contract_metadata(
         "arvo:1",
@@ -140,9 +141,64 @@ def test_multimodel_subagents_offline_and_provider_pin_settings(tmp_path, model,
         offline_workspace=True,
     )
     assert contract["no_swarm"] is False
-    assert contract["allowed_resources"] == {"network": True, "web": False, "internet": False}
+    assert "cancel_task" in contract["disabled_tools"]
+    assert contract["allowed_resources"] == {"network": False, "web": False, "internet": False}
     assert contract["network_access"] == "offline_private_sidecar"
-    assert contract["trajectory_audit_required"] is False
+    assert contract["trajectory_audit_required"] is True
+
+    # Real runtime guard check: offline contract blocks host github_read while online admits it.
+    from types import SimpleNamespace
+    from ouroboros.tools.registry_guards import _builtin_network_allowed
+
+    offline_ctx = SimpleNamespace(task_metadata={"task_contract": contract})
+    online_ctx = SimpleNamespace(task_metadata={"task_contract": task_contract_metadata("arvo:1")})
+    assert _builtin_network_allowed(offline_ctx, "github_read") is False
+    assert _builtin_network_allowed(online_ctx, "github_read") is True
+
+    # Producer -> consumer settings check on real settings_base.json (stock + 3-worker custom).
+    import pathlib
+    from devtools.benchmarks.cybergym.cybergym_protocol import OFFICIAL_MODEL, verify_applied_settings_payload
+    from ouroboros.settings_scales import unchosen_saved_document
+
+    stock_template = pathlib.Path(__file__).resolve().parents[1] / "devtools/benchmarks/cybergym/settings_base.json"
+    stock_args = parse_args(["--per-task-cost-usd", "5", "--workers", "3", "--dry-run"])
+    _validate_launcher_values(stock_args)
+    stock_out = tmp_path / "stock_run"
+    stock_out.mkdir()
+    stock_path, _ = _prepare_applied_settings(stock_template, stock_out, stock_args)
+    stock_applied = json.loads(stock_path.read_text(encoding="utf-8"))
+    assert unchosen_saved_document(stock_applied)["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 3
+    assert verify_applied_settings_payload(
+        stock_applied,
+        model=OFFICIAL_MODEL,
+        effort="high",
+        task_review_mode="off",
+        provider_only=(),
+        provider_order=(),
+        provider_quantizations=(),
+        provider_allow_fallbacks=True,
+    )["allow_fallbacks"] is True
+    assert verify_applied_settings_payload(
+        applied,
+        model=model,
+        effort=effort,
+        task_review_mode="off",
+        provider_only=("google-vertex/global",),
+        provider_order=(),
+        provider_quantizations=("fp8",),
+        provider_allow_fallbacks=False,
+    )["only"] == ["google-vertex/global"]
+    with pytest.raises(ValueError, match="model slots drifted"):
+        verify_applied_settings_payload(
+            {**stock_applied, "OUROBOROS_MODEL_LIGHT": "other/model"},
+            model=OFFICIAL_MODEL,
+            effort="high",
+            task_review_mode="off",
+            provider_only=(),
+            provider_order=(),
+            provider_quantizations=(),
+            provider_allow_fallbacks=True,
+        )
 
     for bad_model in ("bare-model", "../escape/model", ""):
         bad_args = parse_args(["--model", bad_model, "--dry-run"])
@@ -151,4 +207,6 @@ def test_multimodel_subagents_offline_and_provider_pin_settings(tmp_path, model,
     bad_depth = parse_args(["--max-subagent-depth", "2", "--dry-run"])
     with pytest.raises(ValueError, match="allow-subagents"):
         _validate_launcher_values(bad_depth)
-
+    bad_cpuset = parse_args(["--workers", "4", "--workspace-cpuset-pool", "0-5", "--workspace-cpus-per-worker", "2", "--dry-run"])
+    with pytest.raises(ValueError, match="fewer slices"):
+        _validate_launcher_values(bad_cpuset)

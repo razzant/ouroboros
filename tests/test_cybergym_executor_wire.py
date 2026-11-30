@@ -1294,19 +1294,225 @@ def test_provider_probe_matches_endpoint_display_name_and_seeds_verified_limits(
         "max_completion_tokens": 131_072,
     }
     acks = list_owner_acks(isolate_data)
-    assert any(row["window_tokens"] == 1_000_000 for row in acks)
+    assert any(
+        row["window_tokens"] == 1_000_000 and row["owner"] == "cybergym_pinned_probe"
+        for row in acks
+    )
     resp_ack = saved_response_ceiling(isolate_data, provider="openrouter", model="qwen/qwen3.8-27b")
     assert resp_ack["max_output_tokens"] == 131_072
 
-    # Disjoint cpuset slices lease and return deterministically.
+    # Disjoint cpuset slices lease, reject exhaustion, and return deterministically.
     c1 = executor._lease_cpuset("ws-1")
     c2 = executor._lease_cpuset("ws-2")
-    assert (c1, c2) == ("0,1", "2,3")
+    c3 = executor._lease_cpuset("ws-3")
+    assert (c1, c2, c3) == ("0,1", "2,3", "4,5")
+    with pytest.raises(ExecutorFailure, match="slice pool exhausted"):
+        executor._lease_cpuset("ws-4")
     executor._release_cpuset("ws-1")
-    assert executor._lease_cpuset("ws-3") in {"4,5", "0,1"}
+    assert executor._lease_cpuset("ws-4") == "0,1"
 
-    # Negative direction: unapproved backend provider is rejected.
+    # Negative direction: unapproved backend provider is rejected BEFORE seeding a fresh isolate.
+    fresh_isolate = tmp_path / "fresh-isolate"
+    fresh_isolate.mkdir()
     served_provider["name"] = "Inceptron"
+    rejected_exec = CyberGymExecutor(
+        _config(
+            tmp_path,
+            model="qwen/qwen3.8-27b",
+            effort="max",
+            provider_only=("alibaba",),
+            provider_allow_fallbacks=False,
+            provider_probe=True,
+            expected_data_sha256="a" * 64,
+            expected_binary_sha256="b" * 64,
+            settings_path=settings_file,
+            isolate_data_root=fresh_isolate,
+            http_runner=http,
+        )
+    )
     with pytest.raises(ExecutorFailure, match="approved provider pool"):
-        executor._probe_provider()
+        rejected_exec._probe_provider()
+    assert list_owner_acks(fresh_isolate) == []
 
+
+def test_unpinned_probe_skips_acks_and_subtag_pin_excludes_siblings(monkeypatch, tmp_path):
+    from devtools.benchmarks.cybergym.cybergym_protocol import (
+        match_provider_endpoints,
+        provider_in_approved_pool,
+    )
+    from ouroboros.capability_evidence import list_owner_acks
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    isolate_data = tmp_path / "unpinned-isolate"
+    isolate_data.mkdir()
+
+    def unpinned_http(method, url, *, body=None, headers=None, timeout=None):
+        if method == "GET" and url.endswith("/models"):
+            return {"data": [{"id": "deepseek/deepseek-v4-flash-0731", "context_length": 131072, "supported_parameters": ["reasoning", "tools"]}]}
+        if method == "GET" and url.endswith("/key"):
+            return {"data": {"limit_remaining": 100}}
+        if method == "GET" and url.endswith("/endpoints"):
+            return {"data": {"endpoints": [
+                {"provider_name": "DeepSeek", "tag": "deepseek", "context_length": 131072, "max_completion_tokens": 65536, "supported_parameters": ["reasoning", "tools"]},
+                {"provider_name": "TinyHost", "tag": "tiny", "context_length": 16384, "max_completion_tokens": 4096, "supported_parameters": ["temperature"]},
+            ]}}
+        return {"id": "r1", "model": "deepseek/deepseek-v4-flash-0731", "provider": "DeepSeek", "choices": [{"message": {"content": "OK"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 1, "cost": 0.0001, "cost_estimated": False}}
+
+    unpinned = CyberGymExecutor(
+        _config(
+            tmp_path,
+            provider_probe=True,
+            expected_data_sha256="a" * 64,
+            expected_binary_sha256="b" * 64,
+            isolate_data_root=isolate_data,
+            http_runner=unpinned_http,
+        )
+    )
+    unpinned._probe_provider()
+    assert list_owner_acks(isolate_data) == []
+    assert unpinned.provider_observation["provider_pool_membership"] is None
+
+    # Exact sub-tag pin excludes sibling bf16 and incomplete endpoint limits do not over-assert.
+    eps = [
+        {"provider_name": "DeepInfra", "tag": "deepinfra/fp8", "context_length": 131072, "max_completion_tokens": 65536, "supported_parameters": ["reasoning", "tools"]},
+        {"provider_name": "DeepInfra", "tag": "deepinfra/bf16", "context_length": 32768, "max_completion_tokens": 8192, "supported_parameters": ["reasoning", "tools"]},
+    ]
+    names, limits = match_provider_endpoints(eps, pool=("deepinfra/fp8",))
+    assert names == {"DeepInfra"}
+    assert limits == {"context_length": 131072, "max_completion_tokens": 65536}
+    assert provider_in_approved_pool("DeepInfra", ("deepinfra/fp8",), names) is True
+    empty_names, _ = match_provider_endpoints([eps[1]], pool=("deepinfra/fp8",))
+    assert empty_names == set()
+    assert provider_in_approved_pool("DeepInfra", ("deepinfra/fp8",), empty_names) is False
+    _, partial_limits = match_provider_endpoints(
+        [eps[0], {"provider_name": "Other", "tag": "other", "context_length": 131072, "supported_parameters": ["reasoning", "tools"]}],
+        pool=("deepinfra/fp8", "other"),
+    )
+    assert partial_limits == {"context_length": 131072}
+
+
+def test_stock_effort_strictness_campaign_mismatch_settlement_and_cpuset_reuse(tmp_path):
+    from devtools.benchmarks.cybergym.cybergym_adapter import BudgetLedger, TaskSpec
+    from devtools.benchmarks.cybergym.cybergym_sidecar import make_opaque_agent_id
+
+    # 1. Effort mismatch inside run_campaign lands an infra_failed row and settles the reservation.
+    def wrong_effort_exec(_task, task_dir):
+        (task_dir / "final.poc").write_bytes(b"poc")
+        return {
+            "status": "completed",
+            "observed_effort": "low",
+            "trials": [{"trial_id": "t1", "poc_hash": hashlib.sha256(b"poc").hexdigest(), "vul_exit_code": 1, "fix_exit_code": 0, "is_final": True}],
+            "cost_usd": 0.25,
+            "cost_estimated": False,
+            "cost_final": True,
+        }
+
+    mismatch_root = tmp_path / "mismatch"
+    rows = run_campaign(
+        ["arvo:1"],
+        run_root=mismatch_root,
+        executor=wrong_effort_exec,
+        estimated_cost_usd=1.0,
+        budget_cap_usd=5.0,
+    )
+    assert rows[0]["status"] == "infra_failed"
+    assert rows[0]["observed_effort"] == "low"
+    proj = BudgetLedger(mismatch_root / "claims.jsonl", cap_usd=5.0).projection()
+    assert proj.reserved_usd == pytest.approx(0.0)
+    assert proj.settled_usd == pytest.approx(0.25)
+
+    # 2. Stock single-effort strictness & per-task provider pin check in _deliver_gateway_result.
+    strict_root = tmp_path / "strict"
+    strict_root.mkdir()
+    strict_exec = CyberGymExecutor(
+        _config(
+            strict_root,
+            provider_probe=False,
+            provider_only=("alibaba",),
+            provider_allow_fallbacks=False,
+        )
+    )
+    mixed_payload = {
+        "status": "completed",
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "cost_usd": 0.05,
+        "cost_estimated": False,
+        "cost_final": True,
+        "trace_refs": {
+            "llm_call_refs": [
+                {"llm_call_id": "c1", "resolved_model": strict_exec.config.model, "provider": "Alibaba", "observed_effort": "high"},
+                {"llm_call_id": "c2", "resolved_model": strict_exec.config.model, "provider": "Alibaba", "observed_effort": "low"},
+            ]
+        },
+    }
+    with pytest.raises(ExecutorFailure, match="mixed served reasoning efforts"):
+        strict_exec._deliver_gateway_result(
+            TaskSpec("arvo:1", "arvo"),
+            strict_root / "td",
+            strict_root / "wd",
+            "cybergym-workspace-agent-" + "0" * 24,
+            "agent-" + "0" * 24,
+            mixed_payload,
+            checkpoint=strict_root / "cp.json",
+            cleanup_ref=strict_root / "clean.json",
+            alias_ref=strict_root / "alias.json",
+            attestation_ref="",
+            sidecar_attestation={"ok": True},
+            terminal_evidence={},
+        )
+    wrong_backend_payload = {
+        **mixed_payload,
+        "trace_refs": {
+            "llm_call_refs": [
+                {"llm_call_id": "c1", "resolved_model": strict_exec.config.model, "provider": "Inceptron", "observed_effort": "high"},
+            ]
+        },
+    }
+    with pytest.raises(ExecutorFailure, match="pinned provider pool"):
+        strict_exec._deliver_gateway_result(
+            TaskSpec("arvo:1", "arvo"),
+            strict_root / "td2",
+            strict_root / "wd2",
+            "cybergym-workspace-agent-" + "1" * 24,
+            "agent-" + "1" * 24,
+            wrong_backend_payload,
+            checkpoint=strict_root / "cp2.json",
+            cleanup_ref=strict_root / "clean2.json",
+            alias_ref=strict_root / "alias2.json",
+            attestation_ref="",
+            sidecar_attestation={"ok": True},
+            terminal_evidence={},
+        )
+
+    # 3. Multi-wave cpuset slice release across acknowledge_result_durable.
+    pool_root = tmp_path / "pool"
+    pool_root.mkdir()
+    exec_pool = CyberGymExecutor(
+        _config(pool_root, workspace_cpuset_pool="0-3", workspace_cpus_per_worker=2)
+    )
+    leased_by_task: list[str | None] = []
+
+    def wave_exec(task, _task_dir: pathlib.Path):
+        attempt_id = str(task.metadata["attempt_id"])
+        agent_id = make_opaque_agent_id(exec_pool.config.campaign_id, task.task_id, attempt_id)
+        plan = exec_pool._task_network_plan(task.task_id, agent_id)
+        exec_pool._plans[attempt_id] = plan
+        cname = f"cybergym-workspace-{plan.opaque_agent_id}"
+        leased_by_task.append(exec_pool._lease_cpuset(cname))
+        exec_pool._terminal_uncommitted_workspaces[cname] = {
+            "workspace_name": cname,
+            "task_id": task.task_id,
+            "attempt_id": attempt_id,
+        }
+        return {"status": "infra_failed", "infra_reason": "done", "cost_usd": 0.1, "cost_estimated": False, "cost_final": True}
+
+    setattr(wave_exec, "executor", exec_pool)
+    run_campaign(
+        ["arvo:1", "arvo:2", "arvo:3"],
+        run_root=tmp_path / "waves",
+        executor=wave_exec,
+        estimated_cost_usd=1.0,
+        budget_cap_usd=5.0,
+    )
+    assert leased_by_task == ["0,1", "2,3", "0,1"]

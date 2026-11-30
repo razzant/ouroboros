@@ -214,7 +214,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workspace-cpuset-pool", default="", help="host CPU pool for workspace containers (e.g. 0-95)")
     parser.add_argument("--workspace-cpus-per-worker", type=int, default=0, help="disjoint CPUs leased per active workspace container")
     parser.add_argument("--workspace-memory", default="", help="Docker --memory limit per workspace container (e.g. 12g)")
-    return parser.parse_args(argv)
+    raw_tokens = list(sys.argv[1:] if argv is None else argv)
+    parsed = parser.parse_args(argv)
+    parsed._explicit_flags = {tok.split("=", 1)[0] for tok in raw_tokens if tok.startswith("--")}
+    return parsed
 
 
 def _csv_values(values: Sequence[str] | str | None) -> tuple[str, ...]:
@@ -344,6 +347,19 @@ def _validate_launcher_values(args: argparse.Namespace) -> None:
         raise ValueError(
             f"workers may not exceed the CyberGym cross-task cap of {MAX_CROSS_TASK_WORKERS}"
         )
+    cpuset_pool = str(getattr(args, "workspace_cpuset_pool", "") or "").strip()
+    cpus_per_worker = int(getattr(args, "workspace_cpus_per_worker", 0) or 0)
+    if isinstance(getattr(args, "workspace_cpus_per_worker", 0), bool) or cpus_per_worker < 0:
+        raise ValueError("workspace_cpus_per_worker must be a non-negative integer")
+    if cpuset_pool and not re.fullmatch(r"[0-9]+(?:[-,][0-9]+)*", cpuset_pool):
+        raise ValueError("workspace_cpuset_pool contains an unsafe core specification")
+    if cpus_per_worker > 0:
+        from devtools.benchmarks.cybergym.cybergym_protocol import build_cpuset_slices
+
+        if not cpuset_pool:
+            raise ValueError("workspace_cpus_per_worker requires --workspace-cpuset-pool")
+        if len(build_cpuset_slices(cpuset_pool, cpus_per_worker)) < args.workers:
+            raise ValueError("workspace_cpuset_pool provides fewer slices than --workers")
     if args.per_task_estimate_usd is not None:
         args.per_task_estimate_usd = validate_positive_finite(
             args.per_task_estimate_usd, field="per_task_estimate_usd"
@@ -507,6 +523,7 @@ def _build_default_executor(
         model=str(args.model),
         effort=str(getattr(args, "effort", "high")),
         review_effort=str(getattr(args, "review_effort", "max")),
+        task_review_mode=str(getattr(args, "task_review_mode", "off") or "off"),
         allow_subagents=allow_sub,
         offline_workspace=offline,
         settings_path=out_root / "settings_applied.json",
@@ -935,6 +952,8 @@ def _prepare_applied_settings(
         "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
         "OUROBOROS_MAX_WORKERS": workers,
         "OUROBOROS_MODEL_MAX_CONCURRENCY": workers,
+        "_owner_cap_format": 1,
+        "_model_cap_format": 1,
         "OUROBOROS_STARTER_SKILLS": "[]",
         "OUROBOROS_STARTER_SKILLS_TURN_ON": "false",
         "OUROBOROS_MAX_ROUNDS": max_rounds,
@@ -1185,6 +1204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "model": str(args.model),
                 "effort": str(getattr(args, "effort", "high")),
                 "review_effort": str(getattr(args, "review_effort", "max")),
+                "task_review_mode": str(getattr(args, "task_review_mode", "off") or "off"),
                 "context_mode": str(getattr(args, "context_mode", "max")),
                 "allow_subagents": bool(getattr(args, "allow_subagents", False)),
                 "offline_workspace": bool(getattr(args, "offline_workspace", False)),
@@ -1228,11 +1248,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "network_name": "cybergym-internal",
                 "docker_network_internal": bool(getattr(args, "offline_workspace", False)),
                 "server_host_publish": False,
-                "trajectory_audit": (
-                    {"required": False, "status": "offline_enforced", "promotion_gate": False}
-                    if bool(getattr(args, "offline_workspace", False))
-                    else {"required": True, "status": "pending", "promotion_gate": True}
-                ),
+                "trajectory_audit": {"required": True, "status": "pending", "promotion_gate": True},
                 "final_poc_basename": "final.poc",
                 "budget_cap_usd": float(args.budget_usd),
                 "max_rounds": int(getattr(args, "max_rounds", DEFAULT_MAX_ROUNDS)),
