@@ -31,6 +31,8 @@ class ServedUiState(TypedDict):
 
     source: Literal["builtin", "directory", "none"]
     error: NotRequired[str]
+    # Builtin only: first 8 characters of the commit its files come from, "" when unknown; absent on older cores.
+    revision: NotRequired[str]
 
 
 class SetupStep(TypedDict):
