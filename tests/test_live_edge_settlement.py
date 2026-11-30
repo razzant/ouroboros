@@ -797,3 +797,25 @@ def test_only_an_adoptable_candidates_tail_is_measured(host_world, dead):
             assert await call.settle_stale_successor() is True
         assert lease.measured == int(not dead)
     asyncio.run(exercise())
+
+
+def test_the_peers_worker_does_not_announce_a_switch_consume_may_still_refuse(host_world):
+    """At the quiet commitment the peers worker hands the decision to consume, whose last check can still send it back
+    to the incumbent (EDGEREV2 Neon F6): it says nothing to the page; "reconnecting" comes from consume once the switch
+    is committed (tests/test_live_input_delivery.py observes that side)."""
+    from skills.live_conversation.call_setup import session_options
+    from ouroboros import call_protocol as cp
+    host = host_world.host
+
+    async def exercise():
+        call = _call(host)
+        call.session.renewal_ready = True
+        states = []
+        call.hub.send_state = lambda state, *a, **kw: states.append(state)
+        call.quiet = lambda: True
+        call.renewing = True
+        call.preparing = await _ready(_Lease(stale=False))
+        call.preparing_options = session_options(host, "")
+        await asyncio.wait_for(call.peers(), 5)
+        assert cp.STATE_RECONNECTING not in states, states
+    asyncio.run(exercise())

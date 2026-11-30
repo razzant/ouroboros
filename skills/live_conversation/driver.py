@@ -359,7 +359,7 @@ class _Call:
             return (self.host.state.get("resume_handle", "") if resumed else "") if self.renewing else None
         finally:
             self.connected.clear()
-            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING)
+            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING, "provider_renewal" if replacing else "")
             for child in children:
                 child.cancel()
             await joined(asyncio.gather(*children, return_exceptions=True))
@@ -1366,8 +1366,7 @@ class _Call:
                             continue  # adopt the fresh result-bearing fit before offering its pointer
                         if await self.settle_stale_successor():
                             continue
-                        self.hub.send_state(cp.STATE_RECONNECTING, "provider_renewal")
-                        return
+                        return  # consume says "reconnecting" once the switch is committed, not before its last check
                     if self.renewal_deadline is not None and time.monotonic() >= self.renewal_deadline:
                         if self.resume and not self.resume_allowed():
                             self.resume = False
