@@ -59,7 +59,7 @@ The rules for the setting itself:
 - **Saved value versus environment.** A value saved in settings, including an explicitly saved empty value, beats the `OUROBOROS_UI_DIR` environment variable. The environment applies only while the setting has never been saved. An unrelated settings save never copies the environment's value into the saved settings.
 - **Not the same as `--no-ui`.** The `--no-ui` command-line flag only means "open no desktop window". It does not change what the core serves.
 
-`GET /api/state` reports what this core actually serves as `served_ui: {source: "builtin"|"directory"|"none", error?}`. This is the applied choice, not the requested one, and it is not a fingerprint of anyone's asset files.
+`GET /api/state` reports what this core actually serves as `served_ui: {source: "builtin"|"directory"|"none", error?, revision?}`. This is the applied choice, not the requested one, and it is not a fingerprint of anyone's asset files. `revision` accompanies `builtin` only: the first 8 characters of the commit its files come from, or `""` when unknown (for example, a package outside Git).
 
 ### Complete setup and sign-in pages
 
@@ -91,7 +91,7 @@ For a personal version of the builtin application, change its ordinary source th
 The builtin page served by the core carries `<meta name="ouroboros-ui-owner" content="core">`. It is added to the response and is never part of `web/index.html`. Pages without it are owned by someone else. Apply these rules after reconnecting to a restarted core:
 
 1. If `GET /api/state` has no `served_ui`, the core is older than this contract. Keep comparing `sha` exactly as before: a changed `sha` means the page's files changed, so reload.
-2. If the page has the marker and `served_ui.source` is `builtin`, compare `sha` as above. Any other source means the core no longer serves this page, so navigate to `/` once.
+2. If the page has the marker and `served_ui.source` is `builtin`, compare `served_ui.revision` the same way; an empty value is unknown, never a reason to read `sha`. Compare `sha` only when the field is absent (an older core). Any other source means the core no longer serves this page, so navigate to `/` once.
 3. If the page has no marker (a directory interface or a separately hosted one), the interface owns its own refresh. A changed core `sha` means "resynchronize data", not "your files changed".
 
 Nobody tells an unmarked page to reload. A new choice reaches it when someone next loads `/`.
@@ -286,7 +286,7 @@ this endpoint or `/api/owner/chat-model` outside unrestricted agency.
 - **Observer views:** `observer=1` suppresses Main/Project read cursors and `shared_read`. Session storage keeps it until `observer=0`; without storage it lasts only for that document, so reload needs `observer=1` again (DESIGN "Unread"). The builtin browser adds it at this installation's `/`; scripts opt in. Whichever interface is served there must honor it, or those views read for the owner.
 - **Current decisions:** `current_questions` spans history pages (Main’s own are `native` identities without form fields). `main_attention` names Main and Project tasks with owner-required controls, including individually held helpers. `*_complete` and `*_gaps` qualify absence. Keep earlier content inert across gaps.
 - **Modes and budget:** the access and context modes, and money figures (`null` means unknown).
-- **Checkout:** `sha`, the first 8 characters of the commit on disk (the running core's start commit is `running_sha` in `GET /api/update/status`); `branch`, `null` for a detached HEAD or unknown branch.
+- **Checkout:** `sha`, the first 8 characters of the commit on disk (the last recorded one when the checkout names none; the running core's start commit is `running_sha` in `GET /api/update/status`); `branch`, `null` for a detached HEAD or unknown branch.
 - **`served_ui`.**
 
 Two informative response headers describe the body, never its shape: `X-Ouroboros-State-Generation` (the server process's publication it came from) and `X-Ouroboros-State-Age` (seconds since that publication was produced). A fact that changes by clock passage alone refreshes when the next change moves the publication. Clients may ignore both.
