@@ -73,7 +73,7 @@ def test_s2_resident_body_map_carries_design_pointer_for_external_folders():
     repo_root = Path(__file__).resolve().parent.parent
     rendered = body_map(load_reference_book(repo_root, "architecture"), load_reference_book(repo_root, "development"))[0].text
     assert "`docs/DESIGN.md`" in rendered
-    assert "widgets in my design" in rendered
+    assert "host-styled widgets" in rendered
     assert "context_requires_self_body_docs=True" in rendered
 
 

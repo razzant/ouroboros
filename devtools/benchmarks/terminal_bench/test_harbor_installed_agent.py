@@ -125,7 +125,7 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
     assert context.metadata["task_timeout_source"] == "task_dir"
     # Verify instruction carries both the single-model Keenable/ddgs guidance and anti-cheat rules
     written_instruction = (trial / "agent" / "instruction.txt").read_text(encoding="utf-8")
-    assert "ext_8_keenable_search_web_pages" in written_instruction
+    assert "ext_10_r_keenable_search_web_pages" in written_instruction
     assert "OpenRouter's server-side search plugin is disabled" in written_instruction
     assert "frontier-harness-eval" in written_instruction
 
@@ -145,7 +145,7 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
         if path == "/api/extensions":
             return {
                 "skills": [{"name": "keenable", "enabled": True, "executable_review": True}],
-                "live": {"tools": ["ext_8_keenable_search_web_pages", "ext_8_keenable_fetch_page_content"]},
+                "live": {"tools": ["ext_10_r_keenable_search_web_pages", "ext_10_r_keenable_fetch_page_content"]},
             }
         if method == "POST":
             posted.append(body)
