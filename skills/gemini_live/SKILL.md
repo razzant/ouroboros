@@ -34,8 +34,8 @@ feature can continue through a fresh fitted session. Provider refusals remain te
 A close 1007 read after setupComplete and before any model output, turn boundary
 (turnComplete, generationComplete) or usage (recognised owner words and voice
 activity are not output; a native resume carries what was generated) is the engine
-refusing the input it accepted at setup: the call ends typed `input_refused`, with no
-retry and no window learned (1007 is Google's generic invalid-argument code). A write
+refusing its setup's input: a reader types it `input_refused`; if that ends the call,
+no retry, no window learned (1007 is Google's generic invalid-argument code). A write
 meeting the close (setup image, prepared catch-up, serving write) raises the ordinary
 close. A replacement using
 that handle restores in-process caption, tool, held-context and usage state.
