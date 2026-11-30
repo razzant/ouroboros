@@ -540,9 +540,10 @@ def test_the_retry_latch_opens_for_what_a_fresh_fit_could_use_and_only_for_that(
     asyncio.run(failed_while_answering())
 
 
-@pytest.mark.parametrize("cause", ["candidate-429", "candidate-503", "shared-budget"])
+@pytest.mark.parametrize("cause", ["candidate-401", "candidate-429", "candidate-503", "shared-budget"])
 def test_a_refused_open_of_one_more_connection_is_settled_and_a_spent_budget_still_ends(host_world, monkeypatch, cause):
-    """HTTP 429 or 503 on the successor's handshake is about that open (EDGEREV1 Grok 2, Neon F5, Carbon F5b, Astra 2):
+    """HTTP 401, 429 or 503 on the successor's handshake is about that open (EDGEREV1 Grok 2, Neon F5, Carbon F5b,
+    Astra 2; the owner's option A of 30.11 for the key):
     the serving connection keeps the call, the mind is told once, and owed words reach it once. Exhaustion of the
     shared spending limit is the call's own and still ends it."""
     from contextlib import asynccontextmanager
@@ -582,4 +583,32 @@ def test_a_refused_open_of_one_more_connection_is_settled_and_a_spent_budget_sti
             assert (serving, reason) == (False, "budget_exhausted")
         else:
             assert (serving, copies, told, reason) == (True, 1, 1, "finished")
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("code", ["authentication", "rate_limit", "engine_unavailable"])
+def test_a_typed_refusal_of_another_open_is_settled_only_while_the_incumbent_can_serve(host_world, code):
+    """While the incumbent serves, the candidate's key, rate limit or outage is settled. Once it is lost or wedged, the
+    compulsory open would meet the same refusal: the typed refusal ends the call instead of buying another attempt."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host = host_world.host
+
+    async def exercise():
+        for lost in (False, True):
+            call = _call(host)
+            call.renewing = True
+            if lost:
+                call.lost_connection(resuming=False)
+
+            async def refuse():
+                raise RealtimeSetupError(code, "synthetic refusal of one more open")
+            call.preparing = asyncio.create_task(refuse())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            if lost:
+                with pytest.raises(RealtimeSetupError) as error:
+                    await call.check_preparation()
+                assert error.value.code == code
+            else:
+                await call.check_preparation()
+                assert call.preparing is None and not call.renewing
     asyncio.run(exercise())
