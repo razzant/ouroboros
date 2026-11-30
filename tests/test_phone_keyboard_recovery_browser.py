@@ -1347,6 +1347,72 @@ def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shel
     assert abs(typing['newest'] - typing['areaTop']) <= 1.5, ('the newest message rests just above the composer', typing)
 
 
+# A typing composer's staged files as a finger meets them: where the composer stands against the bar, every file's × once
+# the strip has been scrolled to it (as a finger scrolls the strip), and whether Send takes its press.
+STAGED = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), strip = area.querySelector('.chat-attachment-preview');
+    const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const bar = room.querySelector('.chat-page-header, .project-panel-bar'), send = area.querySelector('.chat-send-inline');
+    const box = el => el.getBoundingClientRect();
+    const reached = el => { const r = box(el), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        const hit = y < visualViewport.height ? document.elementFromPoint(x, y) : null; return Boolean(hit && el.contains(hit)); };
+    const removes = [...strip.querySelectorAll('.attach-remove')].map(button => {
+        let r = box(button), view = box(strip);
+        strip.scrollLeft += r.left < view.left ? r.left - view.left : Math.max(0, r.right - view.right);
+        strip.scrollTop += r.top < view.top ? r.top - view.top : Math.max(0, r.bottom - view.bottom);
+        r = box(button);
+        return {whole: r.left >= view.left - 0.5 && r.right <= view.right + 0.5 && r.top >= view.top - 0.5 && r.bottom <= view.bottom + 0.5,
+                reached: reached(button)};
+    });
+    strip.scrollLeft = 0;
+    strip.scrollTop = 0;
+    const rows = new Set([...strip.querySelectorAll('.attach-badge')].map(b => Math.round(box(b).top))).size;
+    const height = el => (el ? Math.round(box(el).height * 10) / 10 : null), style = getComputedStyle(area);
+    return {barBottom: box(bar).bottom, areaTop: box(area).top, viewport: visualViewport.height, rows, removes,
+            short: Boolean(area.closest('[data-short-room]')), send: reached(send), sendBottom: box(send).bottom,
+            keyboard: document.body.classList.contains('keyboard-open'),
+            parts: {area: height(area), pad: [style.paddingTop, style.paddingBottom], strip: height(strip),
+                    badge: height(strip.querySelector('.attach-badge')), row: height(area.querySelector('.chat-toolbar-row')),
+                    field: height(area.querySelector('.chat-field')), wrapGap: getComputedStyle(area.querySelector('.chat-input-wrap')).rowGap}};
+}"""
+
+
+@pytest.mark.parametrize('short', [True, False], ids=['landscape-180', 'portrait-508'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell_ui, project_room, short):
+    """While typing the composer never grows under the room's bar (owner 27.11, the keyboard's variant A; review A1): in
+    a short room its staged files lie in one row that scrolls sideways, every × whole and in reach, Send anchored and
+    every control in reach, and a press at the second ×'s centre removes that file. Four real files with long names, a
+    three-line draft, the page's own viewport handler. A taller room keeps its rows and the newest message's foot (the
+    passing control); a 180 px room sheds feed last, as it sheds air and the capsule row first (DESIGN "The composer
+    field"), so there the feed keeps what the row of files and one field line leave."""
+    width, height, visible = (667, 375, 180) if short else (390, 844, 508)
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    area.locator('input[type=file]').set_input_files([
+        {'name': f'project-design-review-attachment-{n}.txt', 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
+    name = f'staged-remove-{"landscape" if short else "portrait"}-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    shot(page, name, {'x': 0, 'y': 0, 'width': width, 'height': visible})
+    second = area.locator('.attach-remove').nth(1).bounding_box()
+    page.mouse.click(second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
+    remaining = area.locator('.attach-remove').count()
+    facts(name, {'staged': staged, 'fit': fit, 'remaining': remaining})
+    assert staged['keyboard'] and staged['short'] is short and len(staged['removes']) == 4, staged
+    assert staged['areaTop'] >= staged['barBottom'] - 0.5, ('the composer never grows under the bar', staged)
+    assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
+    assert staged['rows'] == 1 if short else staged['rows'] >= 2, ('one sideways row in a short room only', staged)
+    assert staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, ('Send anchored and in reach', staged)
+    assert not fit['unreached'] and fit['clearHeight'] >= 0, ('every control in reach, the feed above the composer', fit)
+    assert fit['foot'] or short, ("the newest message's foot in view", fit)
+    assert remaining == 3, ('the press removed its file', staged, remaining)
+
+
 CAP = """id => { const f = document.getElementById(id); return {height: f.getBoundingClientRect().height,
     cap: parseFloat(getComputedStyle(f).maxHeight), sizing: f.dataset.sizing,
     keyboard: document.body.classList.contains('keyboard-open')}; }"""

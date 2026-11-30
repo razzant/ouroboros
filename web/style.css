@@ -9301,12 +9301,14 @@ html[data-layout="stack"] #chat-messages::after {
    (1.45em + 10px: its line-height and padding). A room whose measured height below its bar cannot hold the unfolded
    composer and those 60px (composer_fold.js shortRoom; chat.js data-short-room) folds the capsule row (owner 9.11),
    drops its composer air, keeps one field line and leaves the rest to the feed. While typing the composer keeps only
-   its typing air, and the feed's end clears the measured composer: the newest line and its time rest just above it. */
+   its typing air, and the feed's end clears the measured composer: the newest line and its time rest just above it.
+   The composer never rises above the bar's reading band: its staged files give way first (their strip scrolls). */
 body.keyboard-open :is(#chat-input-area, .chat-input-area) {
     --composer-typing-pad: var(--space-2);
     --composer-air: var(--composer-typing-pad);
     padding-top: var(--composer-air);
     padding-bottom: var(--composer-typing-pad);
+    max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px));
     --message-field-max-height: clamp(calc(1.45em + 10px),
         calc(var(--vvh) - var(--chat-keyboard-chrome, 0px) - 60px),
         var(--chat-viewport-input-cap, 140px));
@@ -9365,6 +9367,7 @@ body.keyboard-open .chat-find {
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
     --composer-wrap-gap: var(--space-2);
     gap: var(--composer-wrap-gap);
+    min-height: 0;
 }
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
@@ -9379,6 +9382,16 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-text-row {
     padding-block: var(--space-1);
 }
+/* A short room's staged files lie in one row that scrolls sideways, each file whole with its ×; the strip's edge fades
+   where more files wait, as a sideways strip's does, with no scrollbar of its own. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview.visible {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+}
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
 
 /* ===========================================================================
    Multi-project sidebar + right thread panel (v6.32.0)
