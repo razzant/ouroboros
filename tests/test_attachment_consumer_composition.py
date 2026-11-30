@@ -5,6 +5,8 @@ Three paths the first file does not walk, each through the real candidate server
 
 * a phone's composer by touch: "+" → Attach file opens the file chooser, a finger removes a staged
   file, an IME's Enter never sends, a failed upload is retried and cleaned up, thumbnails are released;
+  and, in the real shell over routed reads (``card_room``), a staged file's × keeps its whole target when the
+  strip scrolls, in Main and a Project, both themes;
 * a Project room with a mixed message (photos, a playable video, audio, a document), live and in
   replay (reload, a new tab, a server restart), then at phone width;
 * the bundled Telegram adapter's real poller, real ``TelegramClient`` download logic and real
@@ -149,6 +151,7 @@ _COMPOSER_GEOMETRY = """() => {
                 const reach = { left: x - 22, right: x + 22, top: y - 22, bottom: y + 22 };
                 return { hits: [[x - 21, y], [x + 21, y], [x, y - 21], [x, y + 21]]
                     .map(([px, py]) => remove.contains(document.elementFromPoint(px, py))),
+                    box: Math.min(r.width, r.height),
                     covers: staged.filter(o => o !== n && meets(o.getBoundingClientRect(), reach)).length };
             }),
         send: box('#chat-send'), input: box('#chat-input'), view, height: window.innerHeight,
@@ -207,7 +210,7 @@ def test_phone_composer_touch_removal_ime_failed_upload_and_cleanup(direct_serve
             assert geometry["hint"] == "send", "the touch keyboard's Enter is labelled Send"
             if engine == "chromium":  # coarse-pointer emulation: a finger-sized remove target, whole inside the strip
                 reaches = geometry["reaches"]
-                assert reaches and all(all(r["hits"]) and not r["covers"] for r in reaches), reaches
+                assert reaches and all(all(r["hits"]) and r["box"] >= 44 and not r["covers"] for r in reaches), reaches
             _phone_fits(page, f"{engine} phone, six staged files")
             thumbs = page.eval_on_selector_all("#chat-attachment-preview .attach-thumb", "els => els.map(e => e.src)")
             assert len(thumbs) == 3 and all(src.startswith("blob:") for src in thumbs), thumbs
@@ -291,6 +294,58 @@ def test_phone_composer_touch_removal_ime_failed_upload_and_cleanup(direct_serve
             phone.close()
         finally:
             browser.close()
+
+
+# The strip scrolled until a whole interior capsule meets an edge of its scrollport, then its × as a finger meets it: the
+# button's own box is the touch minimum and lies inside its capsule (a target borrowed past the capsule is cut by the
+# strip that scrolls, DESIGN "Touch and containment"), and its centre and the points 21px out from it are the ×.
+_STAGED_AT_EDGE = """([index, edge]) => {
+    const strip = document.getElementById('chat-attachment-preview'), style = getComputedStyle(strip);
+    const badge = strip.querySelectorAll('.attach-badge')[index], remove = badge.querySelector('.attach-remove');
+    const port = () => { const s = strip.getBoundingClientRect();
+        return {top: s.top + parseFloat(style.borderTopWidth), bottom: s.bottom - parseFloat(style.borderBottomWidth)}; };
+    const start = badge.getBoundingClientRect(), from = port();
+    strip.scrollTop += edge === 'top' ? start.top - from.top : start.bottom - from.bottom;
+    const b = badge.getBoundingClientRect(), p = port(), r = remove.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    return {atEdge: Math.abs(edge === 'top' ? b.top - p.top : b.bottom - p.bottom) < 0.5,
+        whole: b.top >= p.top - 0.5 && b.bottom <= p.bottom + 0.5, box: Math.min(r.width, r.height),
+        inside: r.left >= b.left - 0.5 && r.right <= b.right + 0.5 && r.top >= b.top - 0.5 && r.bottom <= b.bottom + 0.5,
+        hits: [[x, y], [x - 21, y], [x + 21, y], [x, y - 21], [x, y + 21]]
+            .map(([px, py]) => remove.contains(document.elementFromPoint(px, py)))};
+}"""
+
+
+def _four_staged() -> list[dict]:
+    return [{"name": "ridge-morning.png", "mimeType": "image/png", "buffer": _png(64, 40, (230, 150, 90))},
+            {"name": "architecture-notes.md", "mimeType": "text/markdown", "buffer": b"# notes\n"},
+            {"name": "quarterly-site-survey-results-for-the-north-wing-2026.csv", "mimeType": "text/csv", "buffer": b"a,b\n"},
+            {"name": "budget.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n"}]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("chat_id,theme", [(1, "dark"), (1, "light"), (7, "dark"), (7, "light")],
+                         ids=["main-dark", "main-light", "project-dark", "project-light"])
+def test_a_scrolled_strip_cuts_no_whole_capsules_remove_target(engine, chat_id, theme):
+    """Under a finger a staged file's × is its own touch-minimum box inside its capsule, so scrolling the strip until a
+    whole interior capsule meets its top or bottom edge leaves the whole target to the finger (Main and a Project, the
+    real shell over routed reads)."""
+    from tests.test_task_card_b_browser import card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 390, 844, coarse=True, chat_id=chat_id) as room:
+        page = room["page"]
+        page.locator("#chat-file-input").set_input_files(_four_staged())
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 4")
+        _settle(page)
+        floor = page.evaluate("""() => matchMedia('(pointer: coarse)').matches
+            && parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'))""")
+        assert floor == 44, floor
+        cases = {(index, edge): page.evaluate(_STAGED_AT_EDGE, [index, edge]) for index in (1, 2) for edge in ("top", "bottom")}
+        for edge in ("top", "bottom"):
+            assert any(case["atEdge"] for (_, at), case in cases.items() if at == edge), (edge, cases)
+        for key, case in cases.items():
+            assert case["whole"] and case["inside"] and all(case["hits"]) and case["box"] >= floor, (key, case)
 
 
 # ---------------------------------------------------------------------------------------------

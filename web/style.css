@@ -11162,13 +11162,12 @@ html[data-layout="stack"] .project-panel {
 }
 
 /* Touch: actions are always visible (no hover), and big enough for a finger. The photo's ••• is a locked .btn, so it
-   takes the minimum through its height token (the lock, ui.css). A staged file's × keeps its look and gains the shared
-   reach (ui.css .ui-icon-button), which runs 5px past its capsule: the strip keeps more than that around its capsules
-   and more than twice that between their rows, so the scrolling strip clips no reach and no reach covers a neighbour. */
+   takes the minimum through its height token (the lock, ui.css). A staged file's × is the touch minimum itself (ui.css
+   .ui-icon-button, its plate in the middle) and the capsule wraps it end to end, so the whole target lies inside the
+   capsule and the strip, which scrolls, cuts none of it. */
 @media (pointer: coarse) {
     .chat-photo-actions summary { --control-h: var(--touch-target-min); min-width: var(--touch-target-min); }
-    .chat-attachment-preview { padding-block: var(--space-2); }
-    .chat-attachment-preview.visible { gap: var(--space-3) var(--space-2); }
+    .attach-badge { padding-block: 0; padding-inline-end: 0; }
 }
 
 @container chatcol (max-width: 620px) {

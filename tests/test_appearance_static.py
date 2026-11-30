@@ -148,7 +148,7 @@ def test_surface_sheets_carry_no_near_white_ink():
     assert not leftovers, "near-white literals outside the token sheet:\n" + "\n".join(leftovers)
 
 
-def _plate_faults(css: str, part: str = ".ui-icon-button") -> list[str]:
+def _plate_faults(css: str, part: str = ".ui-icon-button::before") -> list[str]:
     """The themes in which a part's resting plate is the paint of the objects it lies on (the float and object
     surfaces), so the plate, and the round button it draws, is not there."""
     plate = re.search(r"(?:^|[;\s])background\s*:\s*var\((--[\w-]+)\)", "".join(body for selector, body in _rules(css) if selector == part))
@@ -166,7 +166,7 @@ def test_a_round_icon_buttons_plate_reads_on_its_object_in_both_themes():
     plate in the capsule surface is the capsule's own white in the light theme. The specimen is that plate."""
     ui = _read("web/ui.css")
     assert _plate_faults(ui) == []
-    capsule = re.sub(r"(\.ui-icon-button\s*\{[^}]*?background\s*:\s*)var\(--[\w-]+\)", r"\1var(--surface-capsule)", ui, count=1)
+    capsule = re.sub(r"(\.ui-icon-button::before\s*\{[^}]*?background\s*:\s*)var\(--[\w-]+\)", r"\1var(--surface-capsule)", ui, count=1)
     assert _plate_faults(capsule) == ["light: --surface-capsule is #ffffff, as --surface-float is",
                                       "light: --surface-capsule is #ffffff, as --surface-object is"]
 
