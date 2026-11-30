@@ -798,13 +798,18 @@ export function createChatDecision({
             return true;
         });
         // A box growing back (its record grew while it closed) lengthens the feed frame by frame, where no write follows
-        // the newest message: a reader following it keeps following it (the room's reflow) until his own move ends that.
-        const rest = reading(), follow = block > held.block && rest?.stick && rest.nearBottom?.() && typeof ResizeObserver === 'function'
-            ? new ResizeObserver(() => { if (rest.stick && rest.resting) rest.reflow(); }) : null;
+        // the newest message: a reader following it keeps following it (the room's reflow) until his own move ends that,
+        // and once more as the motion ends (a stall across its end can end it before the box's last growth is heard).
+        const rest = reading(), followed = () => { if (rest.stick && rest.resting) rest.reflow(); };
+        const follow = block > held.block && rest?.stick && rest.nearBottom?.() && typeof ResizeObserver === 'function'
+            ? new ResizeObserver(followed) : null;
         follow?.observe(slot);
         held.block = block;
         held.motion = afterMotion(slot, { property: 'height', win: slot.ownerDocument?.defaultView || null });
-        held.motion.done.then(() => { follow?.disconnect(); held.motion = null; settle(run); });
+        held.motion.done.then((how) => {
+            if (follow && how !== 'cancel') followed();  // released or opened meanwhile, it has nothing left to follow
+            follow?.disconnect(); held.motion = null; settle(run);
+        });
         return true;
     }
     // The record's own run in its slot: from the slot's top to its last drawn part's margin edge, all of it however far

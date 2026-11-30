@@ -1874,7 +1874,7 @@ test('shown at rest, a held box closes to its record and opens once its own moti
         assert.equal(reflows, 1, 'followed while the reader follows, never after his own move');
         end(late, 'height');
         await turn();
-        assert.deepEqual(observers[0].nodes, [], 'its motion over, the watch ends');
+        assert.deepEqual([observers[0].nodes, reflows], [[], 1], 'its motion over, the watch ends; the reader who left stays away');
         owner.rest();
         owner.rest();
         assert.deepEqual([late.isConnected, late.style.props.get('--settle-slot-block'), writes.length], [true, '40px', 1],
@@ -1882,6 +1882,19 @@ test('shown at rest, a held box closes to its record and opens once its own moti
         owner.shown.delete(late);
         owner.rest();
         assert.equal(late.isConnected, false, 'unseen at rest it opens');
+        // A stall across the motion's end (a long task, a throttled frame) can end it before the observer hears the box's
+        // last growth: the motion's end follows the newest message once more while the reader still follows at rest.
+        owner.stick = true;
+        const [, stalled] = held('stalled', 'Words.', 324);
+        owner.rest();
+        layOut(stalled.querySelector('.chat-quiz-answer'), 300, 900, feed);
+        end(stalled, 'height');
+        await turn();
+        owner.rest();
+        assert.deepEqual([observers.length, observers[1].nodes, reflows], [2, [stalled], 1], 'growing back, it is watched');
+        end(stalled, 'height');
+        await turn();
+        assert.deepEqual([observers[1].nodes, reflows], [[], 2], 'its last growth unheard, the motion\'s end follows it');
     } finally { fx.restore(); globalThis.ResizeObserver = priorObserver; }
 });
 
