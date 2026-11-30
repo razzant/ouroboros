@@ -30,6 +30,7 @@ states its contract in its module docstring:
 `ui_physical_checks.py` is the advisory reporter of `docs/DESIGN.md` "How to build a screen". It measures the top
 band's line on every page the sidebar offers (given `--url` of a running UI), reads the shadows, blur, radii, weights
 and spacing of the first-party sheets against the recorded debt `ui_scale_debt.json` (`--write-debt` rewrites it,
-never from an empty reading), and keeps the cover check `not_run` until the book says what may cover what. Each check
-says `clean`, `warn` or `not_run` with its reason and its facts, and names what it did not measure; the run exits 0
-and gates nothing. Its contract is in its module docstring.
+never from an empty reading), and on the same pages measures whether a notice or a floating command lies on another
+available control (`docs/DESIGN.md` §10 "Layers and dismissal": a menu or sheet may cover what lies under it). Each
+check says `clean`, `warn` or `not_run` with its reason and its facts, and names what it did not measure; the run
+exits 0 and gates nothing. Its contract is in its module docstring.

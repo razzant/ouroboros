@@ -3,8 +3,11 @@ engines, on a page written for the case: a band's controls are its header's by s
 measured and warns, whether it moved a little or a whole row down, in the macOS window and in a browser; the sidebar's
 first row is Find a project and +, never Main's card under it. In Telegram's fullscreen a section's row holds what the
 layout keeps on it (the drawer picture, and the action where the row has room), so the action a narrow row puts under
-it is said and not compared, and either one moved off the row warns. WebKit is the engine of the desktop app's window,
-Chromium the bundled one; a missing engine skips unless OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
+it is said and not compared, and either one moved off the row warns. The cover check's browser side (COVER_JS; DESIGN §10
+"Layers and dismissal", owner decision 30.11.2026) reads what a press meets: a notice or a floating command lying on
+another control warns, also a stack that takes the pointer itself and a ••• lifted in its own box, while a held notice,
+a floating command on its own bar's pad and a sheet over what lies under it do not. WebKit is the engine of the desktop
+app's window, Chromium the bundled one; a missing engine skips unless OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
 from __future__ import annotations
 
 import os
@@ -60,6 +63,38 @@ TELEGRAM = """<!doctype html><html data-telegram-fullscreen="active"><head><styl
   <div class="app-page-title-block"><h2 class="app-page-title">Circles</h2></div>
   <div class="app-page-toolbar"><button id="action">New circle</button></div>
 </div></section></main></body></html>"""
+# A room as the product layers it: the page's notice at the top corner (a stack that lets presses through, its notice
+# taking them), ↓ latest on the composer's bar over a row the bar hides, a photo whose ••• floats in its own positioned
+# box over the photo's opener, and a sheet with its own close; the cases move or show the pieces. Every button has the
+# product's own body, as a capsule has (WebKit draws no author shadow on a native button).
+COVER = """<!doctype html><html><head><style>
+  :root { --elev-float: 0 2px 8px rgba(0, 0, 0, 0.45), 0 18px 44px rgba(0, 0, 0, 0.5); }
+  body { margin: 0; font: 14px sans-serif; }
+  button { position: absolute; width: 120px; height: 30px; border: 1px solid transparent; background: #ddd; }
+  #find { left: 20px; top: 20px; } #copy { left: 320px; top: 320px; }
+  #reply { right: 4px; bottom: 10px; width: 60px; height: 40px; }
+  .toast-stack { position: fixed; right: 18px; top: 76px; z-index: 120; display: flex; flex-direction: column;
+    pointer-events: none; }
+  .toast { position: relative; width: 300px; height: 48px; background: #fff; box-shadow: var(--elev-float); pointer-events: auto; }
+  .toast > button { right: 8px; top: 9px; width: 30px; }
+  .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 60px; background: #eee; z-index: 5; }
+  .float { right: 8px; top: 15px; width: 30px; box-shadow: var(--elev-float); }
+  .tile { display: none; position: absolute; left: 20px; top: 300px; width: 200px; height: 150px; }
+  .tile > button { left: 0; top: 0; width: 200px; height: 150px; }
+  .tile > details { position: absolute; top: 7px; right: 7px; }
+  .tile summary { display: block; width: 30px; height: 30px; list-style: none; box-shadow: var(--elev-float); }
+  .sheet { display: none; position: absolute; left: 300px; top: 300px; width: 300px; height: 120px; background: #fff;
+    box-shadow: var(--elev-float); }
+  .sheet > button { right: 8px; top: 8px; width: 30px; }
+  %s
+</style></head><body><main id="content">
+  <button id="find">Find</button><button id="copy">Copy</button><button id="reply">Reply</button>
+  <div class="tile"><button aria-label="Open photo"></button><details><summary aria-label="Photo actions">•••</summary>
+    <div role="menu" hidden><button>View</button></div></details></div>
+  <div class="sheet" role="dialog" aria-label="Search this chat"><button aria-label="Close search"></button></div>
+  <div class="bar"><button class="float" aria-label="Scroll to latest message">↓</button></div>
+</main><div id="toast-stack" class="toast-stack"><div class="toast" role="status"><span>Search failed</span>
+  <button aria-label="Dismiss notice"></button></div></div></body></html>"""
 
 
 @contextmanager
@@ -125,3 +160,49 @@ def test_a_telegram_sections_row_holds_what_the_layout_keeps_on_it(engine):
             assert off(picture) == [("page header", "Open navigation")], (engine, width, picture)
         action = measure(instance, "#action { transform: translateY(8px); }", page_html=TELEGRAM, width=500)
         assert off(action) == [("page header", "New circle")], (engine, action)
+
+
+def cover(instance, css=""):
+    page = instance.new_page(viewport={"width": 1000, "height": 600}, device_scale_factor=2)
+    page.set_content(COVER.replace("%s", css))
+    view = {"page": "chat", "viewport": "fixture", **page.evaluate(checks.COVER_JS)}
+    page.close()
+    return checks.judge_cover([view])
+
+
+def lying(found):
+    return sorted((row["kind"], row["cover"], row["control"], row["reachable"]) for row in found["observations"]
+                  if row.get("lies_on"))
+
+
+def layers(found):
+    return [(row["kind"], row["cover"], row["over"]) for row in found["observations"] if "over" in row]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_notice_or_a_floating_command_on_a_control_warns_and_a_sheet_may_cover_what_lies_under_it(engine):
+    notice, latest = ("notice", "Search failed"), ("floating command", "Scroll to latest message")
+    with browser(engine) as instance:
+        # Clear of every control, and ↓ on its own bar over a row the bar already hides: both measured, neither warns.
+        calm = cover(instance)
+        assert calm["status"] == "clean" and layers(calm) == [(*notice, 0), (*latest, 0)], (engine, calm)
+        # A control under the notice: warned with both boxes, reached at none of its points.
+        under = cover(instance, "#find { left: 760px; top: 85px; }")
+        assert under["status"] == "warn" and lying(under) == [(*notice, "Find", 0)], (engine, under)
+        row = next(row for row in under["observations"] if row.get("lies_on"))
+        assert (row["box"], row["cover_box"]) == ([760.0, 85.0, 120.0, 30.0], [682.0, 76.0, 300.0, 48.0]), (engine, row)
+        # Held out of sight (a modal above it) the notice covers nothing; cut to scroll, its stack takes the press itself.
+        held = cover(instance, "#find { left: 760px; top: 85px; } .toast-stack { visibility: hidden; }")
+        assert held["status"] == "clean" and layers(held) == [(*latest, 0)], (engine, held)
+        cut = cover(instance, "#find { left: 700px; top: 140px; } .toast-stack { pointer-events: auto; padding: 0 0 62px 44px; }")
+        assert lying(cut) == [(*notice, "Find", 0)], (engine, cut)
+        # ••• floats in its own positioned box over a corner of the photo's opener, which a press still reaches elsewhere.
+        photo = cover(instance, ".tile { display: block; }")
+        assert lying(photo) == [("floating command", "Photo actions", "Open photo", 8)], (engine, photo)
+        # ↓ off its bar, over a row: it lies on the row's control.
+        off_bar = cover(instance, ".float { top: -45px; } #reply { bottom: 70px; }")
+        assert lying(off_bar) == [(*latest, "Reply", 3)], (engine, off_bar)
+        # A sheet over what lies under it is said, never warned; its own close is its own.
+        sheet = cover(instance, ".sheet { display: block; }")
+        assert sheet["status"] == "clean" and layers(sheet) == [(*notice, 0), (*latest, 0), ("sheet", "Search this chat", 1)], (
+            engine, sheet)

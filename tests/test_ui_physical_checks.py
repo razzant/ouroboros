@@ -1,8 +1,10 @@
 """The advisory checks of physical facts on the finished screen (devtools/ui_physical_checks.py; #4383, owner decision
 27.11.2026): each check says clean, warn or not_run with its reason and its facts, an unavailable page is not_run and
 never clean, what was not measured is said, and the run exits 0 whatever it finds. No browser starts here: the line
-check is judged from measurements in the shape the page's script returns (its browser side is
-test_ui_physical_checks_browser.py), and the scale check reads sheets written for the case."""
+and cover checks are judged from measurements in the shape the page's scripts return (their browser side is
+test_ui_physical_checks_browser.py), and the scale check reads sheets written for the case. The cover check follows
+DESIGN §10 "Layers and dismissal" (owner decision 30.11.2026): a notice or a floating command leaves other available
+controls reachable, and a menu or sheet may cover what lies under it while it owns the interaction."""
 from __future__ import annotations
 
 import builtins
@@ -245,8 +247,13 @@ def test_what_was_not_measured_is_said_and_never_reads_clean():
 
 
 def test_nothing_to_draw_is_not_run_with_its_reason(monkeypatch):
-    no_page = checks.run_top_band("")
-    assert no_page["status"] == "not_run" and "--url" in no_page["reason"], no_page
+    def judged(url):
+        measured, why = checks.draw(url)
+        assert measured == [] and why, (measured, why)
+        return checks.judge_band(measured, why), checks.judge_cover(measured, why)
+
+    for found in judged(""):
+        assert found["status"] == "not_run" and "--url" in found["reason"], found
     real_import = builtins.__import__
 
     def without_playwright(name, *args, **kwargs):
@@ -255,14 +262,72 @@ def test_nothing_to_draw_is_not_run_with_its_reason(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", without_playwright)
-    no_browser = checks.run_top_band("http://127.0.0.1:9")
-    assert no_browser["status"] == "not_run" and "Playwright is not installed" in no_browser["reason"], no_browser
+    for found in judged("http://127.0.0.1:9"):
+        assert found["status"] == "not_run" and "Playwright is not installed" in found["reason"], found
 
 
-def test_the_cover_check_waits_for_the_books_line_on_what_may_cover_what():
-    found = checks.check_floating_cover()
-    assert (found["check"], found["status"], found["observations"]) == ("floating_cover", "not_run", [])
-    assert "docs/DESIGN.md" in found["reason"]
+# ---- what covers what: measurements in the shape COVER_JS returns -----------------------------------------------------
+
+def _over(control, taken=9, reachable=0, box=(1180.0, 84.0, 30.0, 30.0)):
+    return {"control": control, "box": list(box), "overlap": list(box), "taken": taken, "reachable": reachable}
+
+
+def _layer(kind, cover, *over, box=(900.0, 76.0, 360.0, 48.0)):
+    return {"kind": kind, "cover": cover, "box": list(box), "over": list(over)}
+
+
+def _screen(*layers, page="chat"):
+    return {"page": page, "viewport": "v", "available": 40, "layers": list(layers)}
+
+
+def _lying(found):
+    return [(row["kind"], row["cover"], row["control"], row["reachable"]) for row in found["observations"] if row.get("lies_on")]
+
+
+def test_a_notice_or_a_floating_command_on_another_control_warns_with_both_and_their_boxes():
+    found = checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Close search (Esc)")))])
+    assert found["status"] == "warn" and found["reason"].startswith(
+        "1 available control(s) lie under a notice or a floating command, 1 of them reached at none of the points read; "
+        "1 notice(s) on 1 page view(s), against 40 available control(s)"), found
+    assert found["observations"][0] == {
+        "page": "chat", "viewport": "v", "kind": "notice", "cover": "Search failed", "cover_box": [900.0, 76.0, 360.0, 48.0],
+        "control": "Close search (Esc)", "box": [1180.0, 84.0, 30.0, 30.0], "overlap": [1180.0, 84.0, 30.0, 30.0],
+        "taken": 9, "reachable": 0, "lies_on": True}
+    # On a corner of a larger control it still lies on it: the reach the control keeps elsewhere is said beside it.
+    photo = _layer("floating command", "Photo actions", _over("Open photo", reachable=8), box=(183.0, 307.0, 30.0, 30.0))
+    corner = checks.judge_cover([_screen(photo)])
+    assert corner["status"] == "warn" and _lying(corner) == [("floating command", "Photo actions", "Open photo", 8)], corner
+    assert "0 of them reached at none" in corner["reason"], corner
+
+
+def test_a_notice_clear_of_controls_and_a_sheet_over_what_lies_under_it_read_clean():
+    clear = _screen(_layer("notice", "Saved"))
+    sheet = _screen(_layer("sheet", "Search this chat", _over("Copy"), _over("Reply")), _layer("menu", "Photo actions"))
+    found = checks.judge_cover([clear, sheet])
+    assert found["status"] == "clean" and found["reason"].startswith(
+        "no notice or floating command lies on another available control; 1 notice(s), 1 menu(s), 1 sheet(s) on 2 page "
+        "view(s), against 80 available control(s); 2 control(s) lie under a menu or a sheet"), found
+    assert [(row["kind"], row["cover"], row["over"]) for row in found["observations"]] == [
+        ("notice", "Saved", 0), ("sheet", "Search this chat", 2), ("menu", "Photo actions", 0)]
+    # What the sheet lies over is allowed for a menu or a sheet alone: the same place under a notice warns.
+    assert _lying(checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Copy")))])) == [
+        ("notice", "Search failed", "Copy", 0)]
+
+
+def test_nothing_measured_is_not_run_and_never_clean():
+    shut = {"page": "settings", "viewport": "v", "bands": [], "missing": "TimeoutError: Timeout 15000ms exceeded."}
+    door = {"page": "skills", "viewport": "v", "bands": [], "not_walked": "no sidebar row opens it"}
+    for views in ([], [_screen()], [shut], [_screen(), door]):
+        nothing = checks.judge_cover(views)
+        assert nothing["status"] == "not_run" and "nothing to measure" in nothing["reason"], nothing
+    assert checks.judge_cover(None, "no page to draw")["reason"] == "no page to draw"
+    # A page that did not open leaves the walk incomplete, not clean; a notice already on a control still warns.
+    clear = _screen(_layer("notice", "Saved"))
+    incomplete = checks.judge_cover([clear, shut])
+    assert incomplete["status"] == "not_run" and incomplete["reason"].startswith("incomplete:"), incomplete
+    assert {"page": "settings", "viewport": "v", "missing": shut["missing"]} in incomplete["observations"]
+    assert checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Close"))), shut])["status"] == "warn"
+    assert "not walked: skills" in checks.judge_cover([clear, door])["reason"]
 
 
 def test_the_run_reports_every_check_and_exits_zero_on_warn_and_not_run(tmp_path, capsys):
