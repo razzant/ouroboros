@@ -481,7 +481,7 @@ def test_the_wizard_presets_and_the_factory_window_start_a_fresh_install():
     from ouroboros.settings_setup_contract import _LOCAL_PRESETS
 
     window = SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"]
-    assert window == 65536
+    assert window == 80000  # the memory guard's 20,000 beside work and the reply (owner, 29.11.2026)
     assert {preset["contextLength"] for preset in _LOCAL_PRESETS.values()} == {window}
     assert all(preset["source"].startswith("unsloth/Qwen3.") and preset["filename"].endswith(".gguf")
                for preset in _LOCAL_PRESETS.values())

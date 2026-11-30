@@ -25,12 +25,33 @@ export function applyLocalModelPolicy(root, fixed) {
     if (note) note.hidden = !fixed;
 }
 
+/** Where a model computes, from the status's `gpu` (`layers` it was started with, `note` on why -1 runs on the
+ *  processor; no `layers` when the server's CONFIG_FILE sets them, and nothing is claimed). An owner's number is a
+ *  launch parameter, not a measured placement. */
+function gpuWords(gpu) {
+    if (gpu && gpu.layers == null) return '';
+    const layers = Number(gpu?.layers);
+    if (!gpu || !Number.isInteger(layers)) return '';
+    if (layers < 0) return ' · on the GPU';
+    if (layers > 0) return ` · started with ${layers} GPU layer${layers === 1 ? '' : 's'}`;
+    return ` · on the processor${gpu.note ? `: ${gpu.note}` : ''}`;
+}
+
+/** The GPU layers Start sends for the field's text: a cleared or malformed field is -1, the default (every layer where
+ *  the runtime finds a GPU), never `null`. */
+export function launchGpuLayers(text) {
+    const layers = parseInt(text, 10);
+    return Number.isNaN(layers) ? -1 : layers;
+}
+
 /** The local model's state in words: `{ text, tone }` from one status answer. */
 export function localModelStatusWords(d = {}) {
     const status = String(d.status || 'offline');
     const installing = d.runtime_status === 'installing';
     let text = status.charAt(0).toUpperCase() + status.slice(1);
     if (status === 'ready' && d.context_length) text += ` · context ${d.context_length}`;
+    // Why the processor: while it loads, once ready, and beside an error that followed it.
+    if (status === 'ready' || (['loading', 'error'].includes(status) && d.gpu?.note)) text += gpuWords(d.gpu);
     if (status === 'downloading' && d.download_progress != null) text += ` · ${Math.round(d.download_progress * 100)}%`;
     if (installing) text = 'Installing the local runtime…';
     if (d.runtime_status === 'install_ok') text += ' · runtime installed';
@@ -72,6 +93,7 @@ function mountLocalModel(container, { path, ctx }) {
     let alive = true;
     let stopPending = false;
     let ready = false;
+    let running = false;  // loading or ready: Stop ends either
     let startAfterInstall = false;
     let sequence = 0;
     const onScreen = () => alive && ctx.state?.activePage === 'settings' && ctx.state?.settingsPath === path && !globalThis.document?.hidden;
@@ -79,7 +101,7 @@ function mountLocalModel(container, { path, ctx }) {
     const typed = (key) => String(container.querySelector(`[data-setting-row="${key}"] [data-setting-control]`)?.value ?? '').trim();
     const launchBody = () => ({
         source: typed('LOCAL_MODEL_SOURCE'), filename: typed('LOCAL_MODEL_FILENAME'), port: parseInt(typed('LOCAL_MODEL_PORT'), 10) || 8766,
-        n_gpu_layers: parseInt(typed('LOCAL_MODEL_N_GPU_LAYERS'), 10), n_ctx: parseInt(typed('LOCAL_MODEL_CONTEXT_LENGTH'), 10) || 65536,
+        n_gpu_layers: launchGpuLayers(typed('LOCAL_MODEL_N_GPU_LAYERS')), n_ctx: parseInt(typed('LOCAL_MODEL_CONTEXT_LENGTH'), 10) || 80000,
         chat_format: typed('LOCAL_MODEL_CHAT_FORMAT'),
     });
 
@@ -92,6 +114,7 @@ function mountLocalModel(container, { path, ctx }) {
         const installing = d.runtime_status === 'installing';
         const downloading = d.status === 'downloading';
         ready = d.status === 'ready';
+        running = ready || d.status === 'loading';
         const words = localModelStatusWords(d);
         Object.assign(el('local-model-status'), { textContent: words.text }).dataset.tone = words.tone;
         // Saved settings the running model does not have yet, and facts it did not report: the server's own sentence.
@@ -104,7 +127,7 @@ function mountLocalModel(container, { path, ctx }) {
             el('local-model-progress-bar').style.width = `${share}%`;
             wrap.setAttribute('aria-valuenow', String(share));
         }
-        stop.disabled = stopPending || !ready;
+        stop.disabled = stopPending || !running;
         test.disabled = !ready;
         start.disabled = installing || downloading;
         install.hidden = !(d.runtime_status === 'missing' || d.runtime_status === 'install_error');
@@ -144,7 +167,7 @@ function mountLocalModel(container, { path, ctx }) {
             await readStatus();
         } catch (e) { if (alive) action(`Stop failed: ${e.message}. You can press Stop again.`, 'danger'); }
         stopPending = false;
-        if (alive) { setButtonBusy(stop, false); stop.disabled = !ready; }
+        if (alive) { setButtonBusy(stop, false); stop.disabled = !running; }
     });
     test.addEventListener('click', async () => {
         action('Testing…');
