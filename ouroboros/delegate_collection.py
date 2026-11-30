@@ -23,7 +23,7 @@ from ouroboros import delegate_custody as c
 from ouroboros import delegate_custody_current as current
 from ouroboros.delegate_custody_current import collection_pending
 from ouroboros.delegate_capture_attempt import (collection_due, record_attempt, GENERATION, failure_retry, output_owed,
-                                                capture_required, legacy_cap)
+                                                capture_required, legacy_cap, record_fact_snapshot)
 from ouroboros.delegate_directory import is_in_place_run
 from ouroboros.delegate_named_evidence import saved_named_evidence
 from ouroboros.delegate_containment import granted_shape as _shape, hold_to_grant
@@ -156,6 +156,28 @@ def observe_run(root, entry, detail: dict) -> bool:
     return c.emit(root, c.INTERACTIONS_OBSERVED, {
         "run_id": fresh.run_id, "task_id": fresh.task_id, "observation_seq": seq,
         "source_ref": source, "interaction_ids": ids})
+
+
+def complete_terminal_facts(gateway, run_id: str, detail: dict) -> dict:
+    """An existing terminal collector may complete its own remote snapshot, not re-poll status."""
+    summary = c.summary_of(detail)
+    if (not c.is_terminal(detail) or _content_withheld(detail) or "remoteArtifacts" not in summary
+            or "remoteRunDir" not in summary or c.names_another_run(detail, run_id)):
+        return detail
+    from ouroboros.remote_deadline import note_run_end
+    from ouroboros.remote_engines import RemoteEngineGateway
+
+    if not isinstance(gateway, RemoteEngineGateway):
+        return detail
+    note_run_end(run_id, summary, engine_ref=gateway.engine_ref)
+    if "runDir" in summary:
+        return detail
+    from ouroboros.delegate_custody_usage import run_names
+
+    folder, facts = gateway.mirror_run_facts(run_id, str(summary.get("state") or ""),
+                                             str(summary["remoteRunDir"] or ""), names=run_names(detail))
+    return {**detail, "summary": {**summary, "remoteArtifacts": facts,
+                                  **({"runDir": str(folder)} if folder is not None else {})}}
 
 
 def _collection_failure(entry, step, exc, failures) -> bool:
@@ -322,7 +344,7 @@ def earlier_answer_owed(entry, full):
 
 
 def _retain_output(root, entry, detail, gateway, staging_task_id="", output_authority=None, *,
-                   retained=None, staging_allowed=None):
+                   retained=None, staging_allowed=None, fact_snapshot=None):
     from ouroboros.delegate_output import refresh_terminal_primary, retain_terminal_bytes
     from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
     from ouroboros.store import StoreError
@@ -372,10 +394,13 @@ def _retain_output(root, entry, detail, gateway, staging_task_id="", output_auth
             and entry.output_complete == complete
             and entry.output_terminal_sha == entry.terminal_source.get("sha256")):
         return {"artifact": artifact, "complete": complete, "published": True, "retry": retry}
+    # The folder this read mirrored of that observation's remote facts is published with its answer, in the one row
+    # that lands or does not (``apply_output_spilled``); a later refused write of the attempt cannot lose it.
     published = c.emit(root, c.OUTPUT_SPILLED, {"run_id": entry.run_id, "task_id": entry.task_id,
         "artifact": artifact["source"]["path"], "source": artifact["source"], "bytes": artifact["bytes"],
         "sha256": artifact["sha256"], "terminal_sha": entry.terminal_source.get("sha256", ""),
-        "total_chars": len(text), "staged": True, "full_content": complete})
+        "total_chars": len(text), "staged": True, "full_content": complete,
+        **({"fact_snapshot": fact_snapshot} if fact_snapshot else {})})
     return {"artifact": artifact, "complete": complete, "published": published,
             "retry": retry if published else "transient"}
 
@@ -405,6 +430,10 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     same publication owed or retained on the physical starter's shelf.
     ``read_custody`` lets an explicit successor classify failed keyed reads. The best-effort head refresh during
     retention still falls back to the pre-I/O row so it cannot discard output already acquired.
+    The folder a remote run's facts were mirrored into (``fact_snapshot``, bound to its observation by the SHA) is
+    published in the row of the answer it was read with (``_retain_output``); a pass whose custody does not hold what
+    it mirrored (every write that carried it refused) is ``pending`` with ``reason: fact_snapshot_unrecorded``, and so is
+    one whose own answer row came back refused (``output_retention.published`` False); bytes it left as they were are not.
     """
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.delegate_continuation import disposition_refusal
@@ -476,8 +505,8 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             retry_output = earlier_gateway is not None
         retry_capture = recapture or legacy_cap(entry) or (entry.collection_attempt.get("generation") != generation
             and (entry.named_evidence.get("retry") == "transient" or entry.capture_job.get("retry") == "transient"))
-        if (background and retry_final and gateway is not None and entry.collection_attempt
-                and entry.collection_attempt.get("generation") != generation):
+        if (background and retry_final and gateway is not None and entry.collection_attempt.get("inputs")
+                and entry.collection_attempt.get("generation") != generation):  # an attempt made, not just a pinned folder
             # One new body may refresh owed output. Money alone never needs engine I/O.
             from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC
             try:
@@ -511,11 +540,24 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                         detail = _read_source(root, entry, entry.terminal_source)
                     except Exception as exc:
                         _collection_failure(entry, "observation", exc, failures)
+        fact_snapshot = None
         if retry_output:
+            if not (stopped is not None and stopped()):
+                try:
+                    observed_detail = detail
+                    detail = complete_terminal_facts(gateway, run_id, detail)
+                except OSError as exc:
+                    _collection_failure(entry, "remote_facts", exc, failures)
+                else:
+                    summary = c.summary_of(detail)
+                    artifacts = summary.get("remoteArtifacts")
+                    if (detail is not observed_detail and isinstance(artifacts, dict)
+                            and artifacts.get("state") == "mirrored" and summary.get("runDir")):
+                        fact_snapshot = {"terminal_sha": entry.terminal_source["sha256"], "run_dir": summary["runDir"]}
             try:
                 retention = _retain_output(root, entry, detail, gateway if gateway is not None else earlier_gateway,
                                            staging_task_id, output_authority, retained=retained if earlier_only else None,
-                                           staging_allowed=staging_allowed)
+                                           staging_allowed=staging_allowed, fact_snapshot=fact_snapshot)
             except Exception as exc:
                 errors.append(f"output:{type(exc).__name__}")
                 retention = {"retry": failure_retry(exc)}
@@ -587,7 +629,15 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             retry = ("transient" if closing or transient or not fresh.settled
                      or named.get("retry") == "transient" else "changed_input" if output_owed(fresh) else "")
             if due or retry_final:
-                record_attempt(root, fresh, generation=generation, retry=retry, errors=errors, output=output_attempt)
+                record_attempt(root, fresh, generation=generation, retry=retry, errors=errors,
+                               output=output_attempt, fact_snapshot=fact_snapshot)
+            elif fact_snapshot is not None:  # an earlier answer's pass: its address joins the attempt already made
+                record_fact_snapshot(root, fresh, fact_snapshot)
+            # What this pass mirrored is owed until custody holds it, with the answer's row or the attempt's, and so is
+            # the answer row it published and custody refused (``published`` is False only then): no row can remember
+            # either, so the return says it is not collected, whatever else the attempt recorded.
+            unrecorded = fact_snapshot is not None and (
+                (read_run(root, run_id) or fresh).collection_attempt.get("fact_snapshot") != fact_snapshot)
             shown = capture
             if capture and not is_in_place_run(fresh) and fresh.resource_ref.get("workspace_kind") != "directory":
                 # With its recorded decision, as capture_projection shows it. A decided run's capture still owed
@@ -597,8 +647,10 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                          if fresh.patch_result_lost or (capture.get("status") == "pending"
                                                        and fresh.patch_disposed in ("applied", "rejected"))
                          else _decided(fresh, capture))
-            return {"status": "collected" if not collection_pending(fresh) else "pending",
-                    "settlement": money, "workspace_capture": shown, "output_retention": retention, "errors": errors}
+            return {"status": ("pending" if unrecorded or retention.get("published") is False
+                               or collection_pending(fresh) else "collected"),
+                    "settlement": money, "workspace_capture": shown, "output_retention": retention, "errors": errors,
+                    **({"reason": "fact_snapshot_unrecorded"} if unrecorded else {})}
         return {"status": "unavailable", "reason": "custody_missing"}
     finally:
         release_exclusive_file_lock(lock, fd)
@@ -697,7 +749,8 @@ def capture_projection(root, entry, *, reader_task_id="") -> dict | None:
 
 def capture_readers(block, entry, task_id):
     """Another admitted reader (retry successor, orphan) gets the starter's exact capture files by absolute
-    artifact path, even before publication: the patch, the manifest and the named-evidence summary. Only a
+    artifact path, even before publication: the patch, the manifest, the named-evidence summary and the run's kept
+    ignored outputs (``returned_outputs``). Only a
     summary the starter's own capture folder holds is addressed; the reader still validates every path."""
     if not block or not task_id or task_id == entry.task_id:
         return block
@@ -710,6 +763,12 @@ def capture_readers(block, entry, task_id):
             and relative.parts[2].startswith("evidence")):
         shown["named_evidence"] = {**named, "summary_read": {
             "root": "artifact_store", "path": str(home / relative.parts[2] / "summary.json")}}
+    outputs = block.get("returned_outputs")
+    if isinstance(outputs, dict):  # the run's kept ignored outputs too, each by the absolute path its block names
+        shown["returned_outputs"] = {**outputs, "files": [
+            {**row, "read": {"root": "artifact_store", "path": row["artifact"]}} for row in outputs.get("files") or ()]}
+        if outputs.get("manifest_artifact"):
+            shown["returned_outputs"]["manifest_read"] = {"root": "artifact_store", "path": outputs["manifest_artifact"]}
     return shown
 
 
