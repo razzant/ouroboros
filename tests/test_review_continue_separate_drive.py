@@ -16,6 +16,7 @@ from ouroboros.review_state import load_state, update_state
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import patch_document
 from ouroboros.tools.preflight_review import _handle_review_status
+from tests._git_review_pipeline_shared import forbid_review_effects, read_seats, record_continue, review_status_json
 from tests._review_session_route_shared import FakeGateway, _terminal_detail
 from tests.test_receptive_commit_review import _produce, until
 from tests.test_review_explicit_continuation import (  # noqa: F401 -- shared fixtures
@@ -43,15 +44,7 @@ def _start(a, placement):
 
 
 def _successor(a, canonical, predecessor, root, *, separate=True, link="valid", successor=SUCCESSOR):
-    write_task_result(canonical, predecessor, "completed", chat_id=7)
-    write_task_result(canonical, successor, "running", chat_id=7)
-    binding = {"successor_task_id": successor}
-    patch_document(canonical, successor, lambda row: {**row, "metadata": {**(row.get("metadata") or {}),
-        "continuation": {"predecessor_task_id": predecessor}}})
-    if link != "missing":
-        patch_document(canonical, predecessor, lambda row: {**row, "continued_by": {
-            "successor_task_id": successor, "binding": binding,
-            "binding_sha256": binding_sha(binding) if link == "valid" else "tampered", "state": "admitted"}})
+    record_continue(canonical, predecessor, successor, link=link)
     a.ctx.task_id = successor
     a.ctx.drive_root = _child(canonical, successor) if separate else root
     return a.ctx.drive_root
@@ -72,6 +65,155 @@ def test_collect_separate_drive_without_dispatch(stopped_wave, placement):  # no
     assert json.loads(_handle_review_status(a.ctx))["attempts"] == status["attempts"]
     assert len(a.engine.posts) == 1 and _git(a.repo, "rev-parse", "HEAD") == head
     assert not load_state(successor_root).attempts
+
+
+class _ProcessEnded(BaseException):
+    """The serving process ending (a Restart) once the wave's seats wrote their receipts, before the gate merged them
+    into its attempt row and wrote the wave's review record."""
+
+
+def _commit_until_restart(a, monkeypatch):
+    """The real gate up to that Restart; the ended process's memory of its custody goes with it."""
+    from ouroboros import delegate_custody, review_custody
+
+    ended = []
+
+    def end(_ctx):
+        raise _ProcessEnded()
+
+    def run():
+        with _scope(a, a.ctx.task_id):
+            try:
+                a.git._commit_reviewed(a.ctx, "Change value", paths=["change.py"], skip_advisory_review=True)
+            except _ProcessEnded:
+                ended.append(True)
+    with monkeypatch.context() as patched:
+        patched.setattr(a.git, "_reconcile_and_clear_review_roster", end)
+        producer = _produce(a, run)
+        producer.join(60)
+    assert not producer.is_alive() and ended, "the commit reached its roster merge"
+    for name in ("_review_settled_attempts", "_review_pending_invocations"):
+        setattr(a.ctx, name, {})
+    with review_custody._ACTIVE_LOCK:
+        review_custody._ACTIVE.clear()
+        review_custody._NO_RESEND.clear()
+    delegate_custody._CUSTODY.clear()
+
+
+def _read_as_received(read, address):
+    """The real wave read back: the native API seat's own PASS from its producer's receipt although the owner's death
+    settled its row, beside the episode's transcript that receipt kept, and the delegated run's stop from its own
+    receipt, beside the partial text it kept and the output that text came from; neither is a record or a
+    review_reference."""
+    assert read["read_attempt"] == address and "review_reference" not in read, read
+    assert read["attempt"]["review_record_id"] is None and read["attempt"]["paid"] is True
+    seats = read_seats(read)
+    assert set(seats) == {"first", "second"} and (read["unknown_seats"], read["unavailable_seats"]) == (0, 0), read
+    answered, stopped = seats["first"], seats["second"]
+    assert answered["verdict"] == "PASS" and not {"answer", "failure_code"} & set(answered), answered
+    words = answered["saved_words"]  # the reviewer's own words beside the canonical text read from them
+    assert "change_clean" in words["native_transcript"] and words["verdict_method"] == answered["verdict_method"]
+    assert stopped["failure_details"]["resumable"]["cause"] == "pool_exhausted", stopped
+    assert not {"verdict", "answer", "verdict_text"} & set(stopped), stopped
+    assert stopped["saved_words"]["partial"] is True and stopped["saved_words"]["session_transcript"], stopped
+    assert stopped["saved_words"]["session_transcript_source"] in {"primary_output", "final_summary"}, stopped
+    for seat in (answered, stopped):
+        assert seat["read_from"] != "attempt_row" and not seat["unknown"] and seat["response_ref"], seat
+
+
+@pytest.mark.parametrize("placement", ["pooled", "child"])
+def test_a_restart_before_the_record_and_its_owner_loss_leave_seats_a_fresh_copy_and_a_continue_read(
+        stopped_wave, monkeypatch, tmp_path, placement):  # noqa: F811 -- pytest fixture
+    """The real gate's seats wrote their receipts (an API answer, a delegated run's stop) and its process ended before
+    the record; the confirmed death of its owner then settled the tokenless API row as lost on the attempt's drive (a
+    root task's, or a child task's retained one). That row is no outcome: the same task in a fresh copy, and its
+    verified Continue on its own drive and copy, list the attempt, are pointed to read it first, and read both seats
+    from their producers' receipts at $0, twice alike, and so does a new interpreter holding none of this process's
+    memory. The Continue's own unreadable drive is named while the predecessor's attempt stays listed. Nothing is
+    sent, run, published, settled, recorded or committed."""
+    import pathlib
+    import subprocess
+    import sys
+
+    from ouroboros.review_ledger import recent_records
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.review_state import _STATE_RELPATH, make_repo_key
+    from ouroboros.tools.review_collection import resolve_reference
+
+    a = stopped_wave
+    canonical, predecessor = a.data, a.ctx.task_id
+    root = _child(canonical, predecessor) if placement == "child" else canonical
+    a.ctx.budget_drive_root, a.ctx.drive_root = canonical, root
+    write_task_result(root, predecessor, "running", chat_id=7)
+    _commit_until_restart(a, monkeypatch)
+    [paid] = [row for row in load_state(root).attempts if row.paid]
+    assert not paid.review_record_id and paid.status == "reviewing" and paid.review_owner_pid > 0, paid
+    assert not recent_records(canonical, predecessor)
+    reconciled = reconcile_review_custody_after_confirmed_process_deaths(root, {paid.review_owner_pid})
+    [lost] = [row for row in load_state(root).attempts if row.paid]
+    rows = {row["slot_id"]: row for row in lost.triad_raw_results}
+    assert reconciled["reconciled"] and rows["first"]["failure_code"] == "process_local_review_worker_lost", rows
+    assert rows["second"]["pending_invocation_id"] and lost.status == "reviewing"  # a bound run may still be read
+    head, posts, asked = _git(a.repo, "rev-parse", "HEAD"), len(a.engine.posts), list(a.reviewer.rounds)
+    address = {"task_id": predecessor, "tool_name": "commit_reviewed", "attempt": lost.attempt,
+               "repo_key": make_repo_key(a.repo), "pre_review_fingerprint": lost.pre_review_fingerprint,
+               "review_retry_key": lost.review_retry_key, "operations": sorted(row["operation_id"] for row in rows.values())}
+    state = root / _STATE_RELPATH
+    kept = state.read_bytes()
+    fresh, other = (tmp_path / name for name in ("copy-after-restart", "successor-copy"))
+    for copy_dir in (fresh, other):
+        _git(tmp_path, "clone", "-q", str(a.repo), str(copy_dir))
+    forbid_review_effects(monkeypatch)
+
+    # The same task, resumed in a fresh copy: the status names the attempt and reads it first; no old path is guessed.
+    a.ctx.repo_dir = fresh
+    status = review_status_json(a.ctx)
+    [listed] = status["unrecorded_attempts"]
+    assert listed["read_attempt"] == address and (listed["paid"], listed["this_checkout"]) == (True, False), listed
+    assert "review_status(read_attempt=" in status["next_step"] and "read_attempt" in status["status_summary"], status
+    own = review_status_json(a.ctx, read_attempt=address)
+    _read_as_received(own, address)
+
+    # Its recorded Continue, on its own drive and in its own copy, finds and reads the same attempt.
+    successor_root = _successor(a, canonical, predecessor, root)
+    a.ctx.repo_dir = other
+    status = review_status_json(a.ctx)
+    [listed] = status["unrecorded_attempts"]
+    assert listed["read_attempt"] == address and "review_status(read_attempt=" in status["next_step"], status
+    read = review_status_json(a.ctx, read_attempt=address)
+    _read_as_received(read, address)
+    assert review_status_json(a.ctx, read_attempt=address)["seats"] == read["seats"] == own["seats"]
+    own_state = successor_root / _STATE_RELPATH  # this drive's own rows unreadable now: a named gap, not "none"
+    assert not own_state.exists(), "the reads wrote no state on the Continue's drive"
+    own_state.parent.mkdir(parents=True, exist_ok=True)
+    own_state.write_text("{", encoding="utf-8")
+    status = review_status_json(a.ctx)
+    assert "JSONDecodeError" in status["attempts_unreadable"], status
+    assert [row["read_attempt"] for row in status["unrecorded_attempts"]] == [address], status
+    own_state.unlink()
+
+    # A new interpreter keeps nothing of this process: the same public reader, over what the drives hold alone.
+    fresh_read = tmp_path / "fresh-interpreter-read.json"
+    program = ("import json, pathlib, sys\n"
+               "from ouroboros.tools import preflight_review\n"
+               "from ouroboros.tools.registry import ToolContext\n"
+               "repo, drive, canonical, task, address, out = sys.argv[1:]\n"
+               "ctx = ToolContext(repo_dir=pathlib.Path(repo), drive_root=pathlib.Path(drive), task_id=task)\n"
+               "ctx.budget_drive_root = pathlib.Path(canonical)\n"
+               "tool = next(entry for entry in preflight_review.get_tools() if entry.name == 'review_status')\n"
+               "pathlib.Path(out).write_text(tool.handler(ctx, read_attempt=json.loads(address)), encoding='utf-8')\n")
+    ran = subprocess.run([sys.executable, "-c", program, str(a.ctx.repo_dir), str(a.ctx.drive_root), str(canonical),
+                          a.ctx.task_id, json.dumps(address), str(fresh_read)],
+                         cwd=pathlib.Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=300)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert json.loads(fresh_read.read_text(encoding="utf-8"))["seats"] == read["seats"], ran.stderr
+
+    assert len(a.engine.posts) == posts and a.reviewer.rounds == asked and _git(a.repo, "rev-parse", "HEAD") == head
+    assert state.read_bytes() == kept, "the attempt row and its paid fact stay as reconciled"
+    assert not load_state(successor_root).attempts
+    assert not recent_records(canonical, predecessor) and not recent_records(canonical, SUCCESSOR)
+    with pytest.raises(ValueError):  # the read's address is no review reference an author decision could cite
+        resolve_reference(a.ctx, address, commit=True)
 
 
 def test_short_notice_reference_and_status_after_two_continues(stopped_wave, tmp_path):  # noqa: F811
