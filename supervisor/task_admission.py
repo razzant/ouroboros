@@ -758,7 +758,8 @@ def revalidate_project_holds() -> None:
     from supervisor.queue_snapshot import _descends_from, _interrupted_ancestors, _fence_snapshot_running_rows, _exact_pause_row
     from supervisor.schedule_occurrence import first_dispatch_unsent, restore_allowed
     from supervisor.update_merge import assisted_resume_authorizes
-    from ouroboros.projects_registry import _load_bindings, project_binding_for_task
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store_bindings import projection
     from ouroboros.project_placement import pending_placement, refresh_pending_placement
     from ouroboros.owner_wait import restore_owner_wait_allowed
     from ouroboros.delegate_recovery import planned_handoff_resume_allowed
@@ -878,7 +879,7 @@ def revalidate_project_holds() -> None:
                 raise ValueError("Project information is unreadable; recovery will be checked automatically when it is readable.") from read_error
             if bindings is None and bindings_error is None:
                 try:
-                    bindings = _load_bindings(queue.DRIVE_ROOT, strict=True)["bindings"]
+                    bindings = projection(queue.DRIVE_ROOT)
                 except (OSError, ValueError, TypeError, RuntimeError) as exc:
                     bindings_error = exc
             if bindings_error is not None:

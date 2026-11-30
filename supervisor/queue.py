@@ -459,9 +459,9 @@ def enqueue_task(
             if task_id not in RUNNING:
                 from ouroboros.project_placement import pending_placement, refresh_pending_placement
 
-                from ouroboros.projects_registry import _load_bindings
+                from ouroboros.store_bindings import projection
 
-                bindings_snapshot = _load_bindings(DRIVE_ROOT, strict=True)["bindings"]
+                bindings_snapshot = projection(DRIVE_ROOT)  # the current map, or the store's typed error
                 binding = pending_placement(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
                 t.pop("_placement_folder", None)  # a saved lane projection is dropped: the chooser decides it again
                 if binding:

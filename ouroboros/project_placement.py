@@ -73,6 +73,9 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
     from ouroboros.project_lease import mark_task_project
     from supervisor.queue import _queue_lock, persist_queue_snapshot
 
+    from ouroboros.store_bindings import prepare
+
+    prepare(drive_root)  # the bindings' schema and any first-touch import, before Q and the registry lock
     with origin_claim_lock():
         episodes = ()
         if adopt_work_room and not _work_binding(drive_root, task_id):

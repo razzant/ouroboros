@@ -77,7 +77,7 @@ def test_a_fresh_store_holds_the_tables_and_an_epoch_and_a_schema_fourteen_store
 def test_the_bind_inserts_once_enriches_one_way_and_refuses_another_project(root):
     stored, outcome, start, end = _bind(root, _row("t1", origin_absent="system"))
     epoch = _meta(root, sb.EPOCH)
-    assert outcome == "inserted" and start == [epoch, 0] and end == [epoch, 1]
+    assert outcome == "inserted" and start == ["", 0] and end == [epoch, 1]
     assert _bind(root, _row("t1", origin_absent="system"))[1:] == ("unchanged", [epoch, 1], [epoch, 1])
     with pytest.raises(ValueError, match="immutable"):
         _bind(root, _row("t1", project="room-b"))
@@ -241,13 +241,12 @@ def test_a_missing_expected_return_stays_unavailable_and_is_told_once(root):
     assert sb.import_legacy(root)["state"] == "done" and list(sb.projection(root)) == ["t1"], "the file put back"
 
 
-def test_a_damaged_copy_is_named_by_the_export_and_refused_only_by_a_strict_read(root):
+def test_a_damaged_copy_is_named_by_the_export_and_never_fatal(root):
     _bind(root, _row("t1", ref=_ref(), text="kept words"))
     with store.open_store(root, write=True) as txn:
         txn.conn.execute("DELETE FROM binding_texts")
-    with pytest.raises(ValueError):
-        sb.task_row(root, "t1", strict=True)
-    assert "source_text" not in sb.task_row(root, "t1")
+    row = sb.task_row(root, "t1")
+    assert "source_text" not in row and row["project_id"] == "room-a", "the binding stands without its copy"
     receipt = sb.export_for_older_body(root)
     assert receipt["texts_missing"] == ["t1"] and "source_text" not in json.loads(
         sb.legacy_path(root).read_text())["bindings"]["t1"]

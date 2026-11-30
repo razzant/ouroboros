@@ -67,8 +67,6 @@ _STATEMENTS = (
 SCHEMA = "".join(statement + ";\n" for statement in _STATEMENTS)
 _COLUMNS = ("project_id", "project_chat_id", "bound_at", "origin_chat_id", "origin_client", "origin_ts", "text_digest")
 _SLIM = ("task_id", "first_seq", "seq", "facts")
-_TEXT_SELECT = (f"SELECT digest, typeof(text) AS kind, CASE WHEN typeof(text)='blob' THEN hex(text) ELSE text END "
-                f"AS value FROM {TEXTS} WHERE digest IN (SELECT value FROM json_each(?))")
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _HELD: Dict[str, Tuple[str, int, Dict[str, Any]]] = {}  # root -> (epoch, seq, the slim map at that revision)
 _HELD_LOCK = threading.Lock()
@@ -155,6 +153,12 @@ def _state(txn: Any) -> Dict[str, Any]:
             "import": txn.meta(IMPORT) or {}, "export": txn.meta(EXPORT)}
 
 
+def _point(epoch: str, seq: int) -> list:
+    """A revision as its witnesses hold it: ``[epoch, seq]``; no binding yet is one point whatever the store (a
+    store created meanwhile mints its epoch without changing what the bindings say)."""
+    return [epoch, seq] if seq else ["", 0]
+
+
 def _require_readable(state: Dict[str, Any]) -> None:
     """An import recorded failed or owed makes every bindings reader typed-unavailable, never empty."""
     from ouroboros import store
@@ -178,53 +182,48 @@ def _require_writable(txn: Any, state: Dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------------------------------------- reads
 
-def _texts(txn: Any, digests: Iterable[str]) -> Dict[str, str]:
-    """``{digest: text}`` of the copies that exist and match their key: a damaged copy is absent here."""
-    from ouroboros.store_capture import capture
+class _Rows:
+    """The rows one read captured in ONE aggregate step (``store_capture``), each with its copy joined when asked;
+    decoded only after the transaction ended. No table: no rows."""
 
-    wanted = sorted({digest for digest in digests if digest})
-    if not wanted or not _present(txn):
-        return {}
-    records = capture(txn.conn, _TEXT_SELECT, (json.dumps(wanted),), ("digest", "kind", "value")).tuples()
-    found = {}
-    for digest, kind, value in records:
-        text = _decoded(kind, value)
-        if text_digest(text) == digest:
-            found[digest] = text
-    return found
+    __slots__ = ("captured", "texts")
 
+    def __init__(self, txn: Any, where: str = "", params: Tuple[Any, ...] = (), *, texts: bool = False) -> None:
+        from ouroboros.store_capture import capture
 
-def _rows(txn: Any, where: str, params: Tuple[Any, ...] = ()) -> List[tuple]:
-    from ouroboros.store_capture import capture
+        self.texts, self.captured = texts, None
+        if _present(txn):
+            joined = (", typeof(t.text) AS kind, CASE WHEN typeof(t.text)='blob' THEN hex(t.text) ELSE t.text END AS value"
+                      f" FROM {TABLE} b LEFT JOIN {TEXTS} t ON t.digest = b.text_digest") if texts else f" FROM {TABLE} b"
+            sql = ("SELECT b.task_id AS task_id, b.first_seq AS first_seq, b.seq AS seq, b.facts AS facts, "
+                   "b.text_digest AS text_digest" + joined + (f" {where}" if where else ""))
+            self.captured = capture(txn.conn, sql, params, (*_SLIM, "text_digest", *(("kind", "value") if texts else ())))
 
-    if not _present(txn):
-        return []
-    sql = f"SELECT task_id, first_seq, seq, facts, text_digest FROM {TABLE} {where}"
-    return capture(txn.conn, sql, params, (*_SLIM, "text_digest")).tuples()
+    def tuples(self) -> List[tuple]:
+        return [] if self.captured is None else sorted(self.captured.tuples(), key=lambda record: record[1])
 
-
-def _full(records: List[tuple], texts: Dict[str, str]) -> List[Tuple[str, Any, bool]]:
-    """``(task id, row, intact)`` in insertion order; a row whose copy is missing or damaged is not intact."""
-    out = []
-    for task_id, _first, _seq, facts, digest in sorted(records, key=lambda record: record[1]):
-        value = json.loads(facts)
-        intact = not digest or digest in texts
-        out.append((str(task_id), _joined(value, texts[digest]) if digest and intact else value, intact))
-    return out
+    def full(self) -> List[Tuple[str, Any, bool]]:
+        """``(task id, row, intact)`` in insertion order; a row whose copy is missing or damaged is not intact."""
+        out = []
+        for record in self.tuples():
+            task_id, value, digest = str(record[0]), json.loads(record[3]), record[4]
+            text = _decoded(record[5], record[6]) if digest and record[5] in ("text", "blob") else None
+            intact = not digest or (text is not None and text_digest(text) == digest)
+            out.append((task_id, _joined(value, text) if digest and intact else value, intact))
+        return out
 
 
-def task_row(root: Any, task_id: str, *, strict: bool = False) -> Optional[Any]:
-    """One task's binding as written (its copy joined), ``None`` when it has none. Typed store errors propagate;
-    a missing or damaged copy is a ``ValueError`` for a strict reader, the row without it for any other."""
+def task_row(root: Any, task_id: str) -> Optional[Any]:
+    """One task's binding as written (its copy joined), ``None`` when it has none. Typed store errors propagate; a
+    copy that is missing or damaged leaves the row without it (named in the log: the export names it too)."""
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
         _require_readable(_state(txn))
-        records = _rows(txn, "WHERE task_id=?", (str(task_id),))
-        texts = _texts(txn, [record[4] for record in records])
-    for _tid, row, intact in _full(records, texts):
-        if not intact and strict:
-            raise ValueError("Project binding is unavailable: its retained opening is missing or damaged")
+        rows = _Rows(txn, "WHERE b.task_id=?", (str(task_id),), texts=True)
+    for tid, row, intact in rows.full():
+        if not intact:
+            log.warning("The retained opening of task %s's binding is missing or damaged", tid)
         return row
     return None
 
@@ -236,9 +235,8 @@ def room_rows(root: Any, chat_id: int) -> List[Dict[str, Any]]:
 
     with store.open_store(root, write=False) as txn:
         _require_readable(_state(txn))
-        records = _rows(txn, "WHERE project_chat_id=?", (int(chat_id),))
-        texts = _texts(txn, [record[4] for record in records])
-    return [row for _tid, row, _intact in _full(records, texts) if isinstance(row, dict)]
+        rows = _Rows(txn, "WHERE b.project_chat_id=?", (int(chat_id),), texts=True)
+    return [row for _tid, row, _intact in rows.full() if isinstance(row, dict)]
 
 
 def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
@@ -252,10 +250,9 @@ def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
         return rows
     with store.open_store(root, write=False) as txn:
         _require_readable(_state(txn))
-        records = _rows(txn, "WHERE task_id IN (SELECT value FROM json_each(?)) AND text_digest IS NOT NULL",
-                        (json.dumps(wanted),))
-        texts = _texts(txn, [record[4] for record in records])
-    copies = {record[0]: texts[record[4]] for record in records if record[4] in texts}
+        found = _Rows(txn, "WHERE b.task_id IN (SELECT value FROM json_each(?)) AND b.text_digest IS NOT NULL",
+                      (json.dumps(wanted),), texts=True)
+    copies = {tid: row["source_text"] for tid, row, intact in found.full() if intact and isinstance(row, dict)}
     return [_joined(row, copies[row["task_id"]]) if isinstance(row, dict) and "source_text" not in row
             and row.get("task_id") in copies else row for row in rows]
 
@@ -267,7 +264,22 @@ def revision(root: Any) -> Tuple[str, int]:
     with store.open_store(root, write=False) as txn:
         state = _state(txn)
     _require_readable(state)
-    return state["epoch"], state["seq"]
+    return tuple(_point(state["epoch"], state["seq"]))
+
+
+def rooms_since(root: Any, seq: Optional[int]) -> Tuple[set, list]:
+    """The Project rooms of the bindings written after ``seq`` (every bound room for ``None``) and the current
+    revision ``[epoch, seq]``, in one read (the sequence index); typed errors when they cannot be read now."""
+    from ouroboros import store
+    from ouroboros.store_capture import capture
+
+    with store.open_store(root, write=False) as txn:
+        state = _state(txn)
+        _require_readable(state)
+        captured = capture(txn.conn, f"SELECT DISTINCT project_chat_id AS chat FROM {TABLE} WHERE seq > ? AND "
+                           "project_chat_id IS NOT NULL", (-1 if seq is None else int(seq),),
+                           ("chat",)) if _present(txn) else None
+    return {int(record[0]) for record in (captured.tuples() if captured else [])}, _point(state["epoch"], state["seq"])
 
 
 def projection(root: Any, *, last_known: bool = False) -> Dict[str, Any]:
@@ -286,13 +298,13 @@ def projection(root: Any, *, last_known: bool = False) -> Dict[str, Any]:
             if held is not None and held[:2] == (state["epoch"], state["seq"]):
                 return held[2]
             delta = held is not None and held[0] == state["epoch"] and held[1] < state["seq"]
-            records = _rows(txn, "WHERE seq > ?", (held[1],)) if delta else _rows(txn, "")
+            records = _Rows(txn, "WHERE b.seq > ?", (held[1],)) if delta else _Rows(txn)
     except store.StoreError:
         if last_known and held is not None:
             return held[2]
         raise
     rows: Dict[str, Any] = dict(held[2]) if delta else {}
-    for task_id, _first, _seq, facts, _digest in sorted(records, key=lambda record: record[1]):
+    for task_id, _first, _seq, facts, _digest in records.tuples():
         rows[str(task_id)] = json.loads(facts)
     with _HELD_LOCK:
         current = _HELD.get(key)
@@ -339,10 +351,9 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
     with store.open_store(root, write=True) as txn:
         state = _state(txn)
         _require_writable(txn, state)
-        records = _rows(txn, "WHERE task_id=?", (tid,))
-        texts = _texts(txn, [record[4] for record in records])
-        existing = _full(records, texts)[0][1] if records else None
-        start = [state["epoch"], state["seq"]]
+        found = _Rows(txn, "WHERE b.task_id=?", (tid,), texts=True).full()  # a write: decided inside it
+        existing = found[0][1] if found else None
+        start = _point(state["epoch"], state["seq"])
         outcome = "inserted"
         if isinstance(existing, dict):
             bound = str(existing.get("project_id") or "")
@@ -359,7 +370,7 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
         if text is not None:
             txn.conn.execute(f"INSERT OR IGNORE INTO {TEXTS} (digest, text) VALUES (?, ?)", (digest, _stored(text)))
         columns = _columns(row, digest)
-        if records:  # in place: the insertion ordinal stays
+        if found:  # in place: the insertion ordinal stays
             txn.conn.execute(f"UPDATE {TABLE} SET seq=?, {', '.join(f'{name}=?' for name in _COLUMNS)}, facts=? "
                              "WHERE task_id=?", (seq, *columns, facts, tid))
         else:
@@ -368,7 +379,7 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
         if not state["epoch"]:
             txn.set_meta(EPOCH, epoch)
         txn.set_meta(SEQ, seq)
-    return dict(row), outcome, [epoch, start[1]], [epoch, seq]
+    return dict(row), outcome, start, [epoch, seq]
 
 
 # ---------------------------------------------------------------------------------------------- the import
@@ -410,11 +421,11 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
     epoch = state["epoch"] or uuid.uuid4().hex
     for tid, value in bindings.items():
         tid = str(tid)
-        records = _rows(txn, "WHERE task_id=?", (tid,))
-        existing = _full(records, _texts(txn, [record[4] for record in records]))[0][1] if records else None
-        if records and existing == value:
+        found = _Rows(txn, "WHERE b.task_id=?", (tid,), texts=True).full()
+        existing = found[0][1] if found else None
+        if found and existing == value:
             continue
-        if records:
+        if found:
             if not (isinstance(existing, dict) and isinstance(value, dict)):
                 continue  # a malformed value on either side: the table's stays
             if str(existing.get("project_id") or "") != str(value.get("project_id") or ""):
@@ -435,7 +446,7 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
             counts["texts"] += txn.conn.execute(f"INSERT OR IGNORE INTO {TEXTS} (digest, text) VALUES (?, ?)",
                                                 (digest, _stored(text))).rowcount
         columns = _columns(value, digest)
-        if records:
+        if found:
             txn.conn.execute(f"UPDATE {TABLE} SET seq=?, {', '.join(f'{name}=?' for name in _COLUMNS)}, facts=? "
                              "WHERE task_id=?", (seq, *columns, facts, tid))
         else:
@@ -594,16 +605,16 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
             receipt = state["import"] if isinstance(state["import"], dict) else {}
             if receipt.get("state") in ("failed", "owed") and source.exists():
                 raise store.StoreMigrating("the legacy bindings file is not merged yet; it is never overwritten")
-            records = _rows(txn, "")
-            texts = _texts(txn, [record[4] for record in records])
+            captured = _Rows(txn, texts=True)
+            records = captured.captured is not None and txn.conn.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]
             genuine = bool(receipt.get("legacy"))  # a genuine legacy file was imported here, an empty one included
-            fence = {"at": utc_now_iso(), "door": str(door), "rows": len(records), "path": str(LEGACY_REL)}
+            fence = {"at": utc_now_iso(), "door": str(door), "rows": int(records or 0), "path": str(LEGACY_REL)}
             if not records and not genuine:
                 fence.update(nothing_to_export=True, path="")
             txn.set_meta(EXPORT, fence)  # the snapshot and the fence commit together
         if fence.get("nothing_to_export"):
             return {"status": "nothing_to_export", **fence}
-        rows = _full(records, texts)
+        rows = captured.full()  # decoded after the fence committed
         missing = [tid for tid, _row, intact in rows if not intact]
         payload = {"bindings": {tid: row for tid, row, _intact in rows}, "_schema_version": LEGACY_SCHEMA_VERSION}
         data = _encoded(payload)
@@ -611,8 +622,7 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
 
         write_bytes_atomic(source, data, fsync=True)
         store.fsync_directory(source.parent)
-        check = source.read_bytes()
-        if check != data or len(_parse_legacy(check)) != len(rows):
+        if source.read_bytes() != data:  # the bytes written from the rows, read back whole
             raise OSError("the exported bindings file did not read back as written")
         fence.update(status="completed", sha256=hashlib.sha256(data).hexdigest(), size=len(data),
                      **({"texts_missing": missing} if missing else {}))
