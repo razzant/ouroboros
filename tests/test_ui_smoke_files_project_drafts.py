@@ -1009,6 +1009,33 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     assert asked[-2:] == [("Projects", "pro"), ("Projects", "")], asked
     assert seen["names"] == ["app.py", "plan.txt", "readme.md"] and opening.is_visible("#files-list .files-entry.parent-link"), seen
 
+    # The other way round: a read that a file's opening superseded holds nothing back. In a folder longer than its list,
+    # Refresh pressed, aa.txt opened while that read is out, `zz` typed once its preview shows: the filter is read at once,
+    # the dropped read's answer paints nothing, zz.txt is listed and aa.txt stays open (the second review pass found the
+    # filter never sent and aa, bb, cc kept for good).
+    superseded = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(superseded)
+    asked, held, answer = _held_folders(superseded, {".": ["aa.txt", "bb.txt", "cc.txt", "zz.txt"]})
+    superseded.goto(ui["url"] + "/")
+    superseded.wait_for_selector("#page-chat")
+    superseded.click('[data-nav-page="files"]')
+    answer()
+    superseded.wait_for_selector("#page-files.active .files-entry")
+    superseded.click("#files-refresh")
+    superseded.click('#files-list .files-entry[data-path="aa.txt"]')
+    superseded.wait_for_function("() => document.querySelector('#files-preview-path').textContent.includes('aa.txt')")
+    superseded.fill("#files-search", "zz")
+    answer()  # the Refresh read, dropped since the file opened
+    for _ in range(200):
+        if (".", "zz") in asked:
+            break
+        superseded.wait_for_timeout(25)
+    assert asked[-2:] == [(".", ""), (".", "zz")], ("the filter is read, not held back by the dropped read", asked)
+    answer()
+    seen = superseded.evaluate(LIST_STATE)
+    assert seen["names"] == ["zz.txt"] and seen["note"] is None, seen
+    assert "aa.txt" in superseded.inner_text("#files-preview-path"), "the file opened stays open"
+
 
 def test_a_filter_typed_in_a_folder_longer_than_its_list_keeps_the_status(files_ui):
     """A filter asks the host again in a folder longer than its list (the Files order, owner decision 27.11.2026, #4372

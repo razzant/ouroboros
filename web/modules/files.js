@@ -152,7 +152,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     };
     let viewRequest = 0;
     let draftRevision = 0;
-    let reading = 0;  // the folder read out now (its request): its answer, not a new read, meets a filter typed meanwhile
+    let reading = 0;  // the folder read out now (its request): while still the current one, its answer meets a filter typed
 
     // A page too narrow for both (style.css, the `files` container) shows the folder's list first and the chosen file
     // once one is chosen, never both: `data-files-view` says which. Back to folder returns to the list and keeps an
@@ -836,12 +836,13 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('file', previewContentEl.querySelector('.files-editor-name'));
     }
 
-    // A list the host cut at its cap or filtered itself holds part of the folder: the host filters it again (a read already
-    // out does so when it answers, so a folder being opened stays the one opened); a whole list is filtered here.
+    // A list the host cut at its cap or filtered itself holds part of the folder: the host filters it again (the current read,
+    // if out, does so when it answers, so a folder being opened stays the one opened; one a file opened since was dropped,
+    // so the filter is read now); a whole list is filtered here.
     searchEl.addEventListener('input', () => {
         state.filter = searchEl.value || '';
         if (!state.listing?.cut && !state.listing?.filter) renderList();
-        else if (!reading) loadDirectory(state.path, { keepStatus: true }).catch(showError);
+        else if (reading !== viewRequest) loadDirectory(state.path, { keepStatus: true }).catch(showError);
     });
     page.querySelector('#files-hidden').addEventListener('change', (event) => {
         state.showHidden = event.target.checked;
