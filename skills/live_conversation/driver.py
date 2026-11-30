@@ -311,7 +311,7 @@ class _Call:
                 # have started since the peer loop observed its boundary; retain
                 # its reader and receipt instead of cancelling a newly busy turn.
                 quiet = self.refit_ready() if self.tool_refit.is_set() else self.quiet()
-                if (self.renewing and not self.provider_closed and not quiet
+                if (self.renewing and not self.provider_closed and not (quiet and self.handoff_proven())
                         and not (self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros)):
                     if peers in done:
                         children.remove(peers)
@@ -417,9 +417,9 @@ class _Call:
         fit_due = self.host.renewal_due() or self.renewing or self.host.state.get("refit")
         if fit_due or self.pending_context_rows or not self.connected.is_set():
             self.pending_context_rows.extend(rows)  # behind older mail, for the worker or the coming fit
-            if self.connected.is_set() and (
-                    not fit_due or not self.language_switch and self.request_renewal() is False):
-                self.delivery_due.set()
+            if self.connected.is_set() and (not fit_due or not self.language_switch and (
+                    self.request_renewal() is False or not self.preparation_ready())):
+                self.delivery_due.set()  # while a fit is still being made, what fits goes to the serving one now
             return
         # Typed words go at once and only this write holds them. A failed or cancelled one returns them, the pointer still
         # call-owned, before consume can start another connection; the native reader classifies a closed socket.
@@ -575,7 +575,10 @@ class _Call:
         serves what is owed. True when the candidate was stale."""
         task = self.preparing
         lease = task.result() if task is not None and task.done() and not task.cancelled() and task.exception() is None else None
-        if lease is None or not getattr(lease, 'stale', lambda: False)():
+        if lease is not None and getattr(lease, 'catch_up', lambda: True)() is None:
+            await lease.measure_catch_up()  # the tail it would write, measured while this connection serves
+            return True  # re-read everything at the next quiet boundary
+        if lease is None or not (self.preparing_options != session_options(self.host, '') or getattr(lease, 'stale', lambda: False)()):
             return False
         failed = getattr(lease, 'reader', None) is not None and lease.reader.task.done()
         await self.close_preparation()
@@ -588,6 +591,16 @@ class _Call:
             self.tool_refit.clear()
             self.delivery_due.set()
         return True
+
+    def handoff_proven(self):
+        """No yield follows this before the incumbent retires: a ready candidate adoption would refuse, or whose tail
+        is unmeasured since the peers worker's last check, sends the decision back to it."""
+        task = self.preparing
+        if self.resume or task is None or not task.done() or task.cancelled() or task.exception() is not None:
+            return True
+        lease = task.result()
+        return (getattr(lease, 'catch_up', lambda: True)() is True and not getattr(lease, 'stale', lambda: False)()
+                and self.preparing_options == session_options(self.host, ''))
 
     def settle_candidate(self):
         """A candidate that failed to open, or that its engine refused before any generation, while this connection

@@ -252,6 +252,9 @@ def test_changed_live_option_discards_preparation_once(host_world, monkeypatch, 
             actual = getattr(run.call.session.options, field)
             assert (actual.endswith(value) if field == 'instructions' else actual == value)
             assert len(run.provider.connections) == 3 and run.provider.connections[1].closed
+            # Decided while the incumbent owned its socket: the discarded candidate is replaced by another prepared
+            # ahead, never by a sequential fit after the serving connection is gone (#4555).
+            assert [c['prepared_ahead'] for c in run.host.timing['connections']] == [False, True, True]
     asyncio.run(scenario())
 
 
