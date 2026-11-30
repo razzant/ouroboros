@@ -295,7 +295,7 @@ def test_an_incomplete_openai_answer_closes_its_partial_caption_and_frees_the_co
 def test_a_failed_openai_answer_writes_nothing_more_on_its_connection(providers):
     """A failed answer ends the connection: its receipt and safe reason reach the host before any further write, and
     an offer that was waiting asks no new response (EDGEREV1 Astra 5)."""
-    from ouroboros.contracts.live_conversation import Respond
+    from ouroboros.contracts.live_conversation import Audio, Respond
     session, wire = make(providers, "openai")
 
     async def exercise():
@@ -309,8 +309,11 @@ def test_a_failed_openai_answer_writes_nothing_more_on_its_connection(providers)
             "error": {"code": "synthetic_failed"}}, "output": [], "usage": {"input_tokens": 77}}})
         ended = await session.receive()
         after = sum(e.get("type") == "response.create" for e in wire.sent)
+        written = len(wire.sent)
+        await session.send(Audio(bytes(960), 24000))  # the microphone still runs until the host ends the call
         await session.close()
         assert after == before and [e.kind for e in ended] == ["response_done", "closed"]
+        assert len(wire.sent) == written, "nothing more is written on a connection whose answer failed (EDGEREV2 3.7)"
     asyncio.run(exercise())
 
 

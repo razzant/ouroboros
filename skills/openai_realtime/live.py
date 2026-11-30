@@ -480,6 +480,8 @@ class OpenAISession(JsonSession):
         return []
 
     async def send(self, command):
+        if self.answer_failed:
+            return  # a failed answer ended this connection: no microphone, frame or command is written on it
         if isinstance(command, Audio):
             if command.rate != 24000 or len(command.pcm) % 2:
                 raise RealtimeSetupError("audio_format", "OpenAI expects PCM16 mono at 24000 Hz")
