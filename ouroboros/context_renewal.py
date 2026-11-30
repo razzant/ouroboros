@@ -232,7 +232,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
                                 density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
     if capacity is not None and measure(seed) - book + reserve > capacity:
         seed, cut = physical_window_cut(seed, drive_root=root, task_id=limit_ctx.task_id,
-                                        measure=lambda rows: measure(rows) - book, usable=usable, density=density)
+                                        measure=lambda rows: measure(rows) - book, usable=usable, density=density,
+                                        readers=actor_readers(tools._ctx))
         if cut:
             record = {**(record or {}), "physical_cut": cut}
     if measure(seed) >= measure(messages):
@@ -496,14 +497,31 @@ def physical_cut_record(positions, prior, source, *, listed=()):
         f"Read the exact original rows in this checkpoint JSON array: {json.dumps(source, sort_keys=True)}."))
 
 
-def physical_window_cut(messages, *, drive_root, task_id, measure, usable, density=1.0):
+def actor_readers(ctx):
+    """The readers this actor's own calls are admitted to (``arg_feedback.repair_call_available``) among those that
+    bring a listed review's words back: ``read_file`` (the cut's checkpoint, a retained answer), ``query_data`` (the
+    ledger record), ``memory_read`` (a Continue predecessor's answer). An actor whose readers cannot be told has none."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
+    try:
+        return frozenset(tool for tool in ('read_file', 'query_data', 'memory_read') if repair_call_available(ctx, tool))
+    except Exception:  # noqa: BLE001 -- an unreadable actor reads nothing a list would point to
+        return frozenset()
+
+
+def physical_window_cut(messages, *, drive_root, task_id, measure, usable, density=1.0, readers=None):
     """Cut whole units in ``_cut_units`` order under physical pressure, never protected judgment; a concluded record's
     review part is not cut but shown in its place as its decision list (``review_resident_rows.decision_list_row``),
-    offered only where that list is smaller than the part.
+    offered only where that list is smaller than the part and this actor (``readers``: ``actor_readers``; ``None`` for
+    a call with no actor to ask) can open its words again: the checkpoint or the ledger record, else every listed
+    answer's own reader.
 
     Search prefixes in order, bisecting only intervals with unchanged images.
     Batched image floors can raise the price when an image leaves. An expensive
-    last prefix proves nothing about an earlier interval. Publish one exact cut.
+    last prefix proves nothing about an earlier interval. The lists are priced one
+    by one after every earlier unit (the first adds its words to the cut record): a
+    cheaper fitting prefix is never passed over, and a list that does not pay for
+    itself is not spent. Publish one exact cut.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
     from ouroboros.review_resident_rows import decision_list_row
@@ -516,14 +534,22 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
     args = dict(category='context_checkpoints', source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension='json')
     source = actor_source_reference(**args)
+
+    def readable(row):
+        if readers is None or readers & {'read_file', 'query_data'}:
+            return True
+        view = json.loads(row['content'].partition('\n')[2])['current']
+        return all(((view['addresses'].get(entry['text']) or {}).get('read') or {}).get('tool') in readers
+                   for entry in view['decision_rows'] if 'text' in entry)
     lists = {i: row for i, (_record, ended) in listable.items()
              if (row := decision_list_row(messages[i], source=source, position=i, concluded=ended)) is not None
-             and len(row['content']) < len(messages[i]['content'])}
+             and len(row['content']) < len(messages[i]['content']) and readable(row)}
     groups = [group for group in groups if group[0] not in listable or group[0] in lists]
     if not groups:
         return messages, None
-    def candidate(count):
-        spent = sorted(i for group in groups[:count] for i in group)
+
+    def candidate(chosen):
+        spent = sorted(i for group in chosen for i in group)
         listed = [i for i in spent if i in lists]
         positions = [i for i in spent if i not in lists]
         gone, shown = set(positions) | prior, set(listed)
@@ -539,22 +565,43 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
         return rows, positions, listed, measure(rows)
     from ouroboros.context_images import image_positions
     image_rows = {i for i, _ in image_positions(messages)}
-    starts = sorted({1, len(groups) + 1, *(n for n, group in enumerate(groups, 1) if image_rows.intersection(group))})
-    best = None
-    for start, end in zip(starts, starts[1:]):
-        low, high = start, end - 1
-        trial = candidate(high)
-        if trial[-1] > usable:
-            continue
-        best = trial
-        while low < high:
-            middle = (low + high) // 2
-            trial = candidate(middle)
-            if trial[-1] <= usable:
-                high, best = middle, trial
-            else:
-                low = middle + 1
-        break
+
+    def first_fit(fixed, units):
+        starts = sorted({1, len(units) + 1, *(n for n, group in enumerate(units, 1) if image_rows.intersection(group))})
+        for start, end in zip(starts, starts[1:]):
+            low, high = start, end - 1
+            trial = candidate([*fixed, *units[:high]])
+            if trial[-1] > usable:
+                continue
+            best = trial
+            while low < high:
+                middle = (low + high) // 2
+                trial = candidate([*fixed, *units[:middle]])
+                if trial[-1] <= usable:
+                    high, best = middle, trial
+                else:
+                    low = middle + 1
+            return best
+        return None
+    run = [n for n, group in enumerate(groups) if group[0] in lists]
+    if not run:
+        best = first_fit([], groups)
+    else:  # the units before the lists, then each list that pays for itself, then the units after them
+        head, tail = groups[:run[0]], groups[run[-1] + 1:]
+        best = first_fit([], head) if head else None
+        if best is None:
+            spent, size = list(head), (candidate(head)[-1] if head else before)
+            for _again in range(2):  # once a list paid the record's words, one skipped before may pay its own share
+                for unit in [groups[n] for n in run if groups[n] not in spent]:
+                    trial = candidate([*spent, unit])
+                    if trial[-1] < size:
+                        spent, size, best = [*spent, unit], trial[-1], trial
+                        if size <= usable:
+                            break
+                if size <= usable or best is None:
+                    break
+            if size > usable:
+                best = first_fit(spent, tail) if tail else None
     if best is None:
         return messages, None
     try:

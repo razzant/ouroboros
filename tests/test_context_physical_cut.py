@@ -693,16 +693,17 @@ def test_an_earlier_facts_row_and_a_consumed_clock_pay_before_an_owner_direction
     assert receipt['positions'] == [3, 4, 5] and direction in kept
 
 
-def _with_reviews(*, concluded=True, scale=300):
+def _with_reviews(*, ended=('rec-1',), scale=300):
     """A work whose window holds the owner's earlier instruction, an old tool exchange, the change dispute's rows
-    (``test_review_index_row.concluded_history``: rec-1's change ended when ``concluded``, rec-2 still in work, the
+    (``test_review_index_row.concluded_history``: the records in ``ended`` concluded, the others still in work, the
     task accounts), a little of the mind's prose, the newest owner turn and the current exchange."""
     from ouroboros import review_history_view as view
-    from tests.test_review_index_row import concluded_history
+    from tests.test_review_index_row import ENDED, concluded_history
 
     _history, mandatory = concluded_history(scale=scale)
-    if not concluded:
-        mandatory = {key: value for key, value in mandatory.items() if key != 'concluded'}
+    mandatory = {key: value for key, value in mandatory.items() if key != 'concluded'}
+    if ended:
+        mandatory['concluded'] = {rid: dict(ENDED) for rid in ended}
     return [{'role': 'system', 'content': 'Required core.'}, {'role': 'user', 'content': 'Assignment.'},
             bound_host_row('owner_words', 'Keep the staging database and ship the parser fix first. ' * 200),
             {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'r', 'type': 'function', 'function': {
@@ -744,7 +745,7 @@ def test_a_concluded_reviews_decisions_show_as_their_list_before_the_owners_word
     words = kept[3]['content']
     assert kept[3]['_host_context_kind'] == 'context_physical_cut' and 'zero-based positions 3-4.' in words
     assert f'show as their decision list at positions {rec1}:' in words and 'still in work stay whole' in words
-    plain = _with_reviews(concluded=False)
+    plain = _with_reviews(ended=())
     kept, receipt = physical_window_cut(plain, drive_root=tmp_path, task_id='plain', measure=price,
                                        usable=price(plain) - need)
     assert owner in receipt['positions'] and 'listed_positions' not in receipt, 'before 1A the owner pays'
@@ -780,3 +781,92 @@ def test_a_list_never_leaves_and_a_list_that_saves_nothing_is_never_offered(tmp_
                                        usable=price(rows) - need)
     assert 'listed_positions' not in receipt and not any(_listed_envelope(r.get(REVIEW_CONTEXT_INDEX_KEY)) for r in kept)
     assert all(row in kept for row in rows if REVIEW_CONTEXT_INDEX_KEY in row)
+
+
+def _priced_cut(rows, positions, listed=(), *, lists=None):
+    """The view a cut spending exactly ``positions`` and listing ``listed`` publishes, as the cut writes it (``lists``:
+    the writer of each list, else the real one with the accounts' own fact)."""
+    import hashlib
+
+    from ouroboros.artifacts import actor_source_reference
+    from ouroboros.context_renewal import physical_cut_record
+    from ouroboros.review_resident_rows import concluded_parts, decision_list_row
+    raw = json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
+    source = actor_source_reference(category='context_checkpoints', source_id=hashlib.sha256(raw).hexdigest(), data=raw,
+                                    extension='json')
+    ended, write, out = concluded_parts(rows), lists or decision_list_row, []
+    for i, row in enumerate(rows):
+        if i == min([*positions, *listed]):
+            out.append(physical_cut_record(list(positions), set(), source, listed=list(listed)))
+        if i in listed:
+            out.append(write(row, source=source, position=i, concluded=ended[i][1]))
+        elif i not in positions:
+            out.append(row)
+    return out
+
+
+def test_a_list_that_cannot_pay_its_words_never_costs_a_cheaper_fitting_cut(tmp_path):
+    """Carbon F1 / Astra F1 (RQ1), both directions on the product's estimator: a concluded record whose list saves
+    fewer characters than the cut record's added sentence costs. Wherever dropping the tool exchange alone fits, that
+    cut is taken and the owner's earlier words stay (before the fix bisection jumped over it and took them), also
+    with nothing but the tool exchange and the list to spend (before: no cut at all). A list that does pay is still
+    spent before the mind's prose and the owner's words (the test above)."""
+    price = estimate_context_prompt_tokens
+    rows = _with_reviews(scale=24)
+    rows[-3]['content'] = 'ok'  # the mind's prose is too small to pay for anything
+    cheap, listed = price(_priced_cut(rows, [3, 4])), price(_priced_cut(rows, [3, 4], [5]))
+    assert cheap < listed < price(rows), 'the fixture: the list costs more than it saves'
+    for usable in (cheap, (cheap + listed) // 2, listed - 1, listed):
+        kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='cheap', measure=price, usable=usable)
+        assert receipt['positions'] == [3, 4] and 'listed_positions' not in receipt and rows[2] in kept, usable
+    two = [row for i, row in enumerate(rows) if i not in (2, 8)]  # the tool exchange and the list alone can pay
+    kept, receipt = physical_window_cut(two, drive_root=tmp_path, task_id='two', measure=price,
+                                       usable=price(_priced_cut(two, [2, 3])))
+    assert receipt and receipt['positions'] == [2, 3] and 'listed_positions' not in receipt
+
+
+def test_a_list_skipped_before_the_first_paid_the_record_pays_its_own_share_after(tmp_path, monkeypatch):
+    """Two concluded records, the older list saving too little to pay the cut record's sentence alone, the newer a
+    lot: the newer is listed, then the older pays its own share, so the window fits with both and the owner's earlier
+    words stay (with each list priced only once, in order, the older is skipped and the owner's words are spent)."""
+    from ouroboros import review_resident_rows as resident
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _review_index_identity
+
+    def measure(rows):
+        return sum(len(row['content']) for row in rows if isinstance(row.get('content'), str))
+    rows = _with_reviews(ended=('rec-1', 'rec-2'))
+    del rows[3:5]  # no tool exchange: the lists are the first units
+    rows[-3]['content'] = 'ok'
+    at = {_review_index_identity(row): i for i, row in enumerate(rows) if REVIEW_CONTEXT_INDEX_KEY in row}
+    older, newer, original = at[('commit', 'record:rec-1')], at[('commit', 'record:rec-2')], resident.decision_list_row
+    saving = {older: 40, newer: 3000}
+
+    def sized(row, **kw):  # the real list, padded so it saves exactly ``saving`` characters of its part
+        listed = original(row, **kw)
+        return {**listed, 'content': listed['content'] + ' ' * (len(row['content']) - saving[kw['position']]
+                                                                  - len(listed['content']))}
+    monkeypatch.setattr(resident, 'decision_list_row', sized)
+    usable = measure(_priced_cut(rows, [], [older, newer], lists=sized))
+    assert usable < measure(_priced_cut(rows, [], [newer], lists=sized)), 'the fixture: the newer list alone is short'
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='two-lists', measure=measure, usable=usable)
+    assert receipt['positions'] == [] and receipt['listed_positions'] == [older, newer] and rows[2] in kept
+
+
+def test_a_list_is_offered_only_where_this_actor_can_read_its_words_again(tmp_path):
+    """Astra F8 (RQ1), both directions: an actor admitted to the checkpoint's or the ledger's reader, or to every listed
+    answer's own reader (here a Continue root's answers, ``memory_read``), is shown the list; one whose task contract
+    withholds them gets no list, and the cut goes on in the old order (here, the owner's earlier words pay)."""
+    from ouroboros.context_renewal import actor_readers
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _listed_envelope
+    price = estimate_context_prompt_tokens
+    rows = _with_reviews()
+    need = price(rows[3:5]) + price([rows[-3]]) + 100
+    for readers, listed in ((frozenset({'read_file'}), True), (frozenset({'query_data'}), True),
+                            (frozenset({'memory_read'}), True), (frozenset(), False),
+                            (frozenset({'search_files'}), False)):
+        kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='readers', measure=price,
+                                           usable=price(rows) - need, readers=readers)
+        assert any(_listed_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY)) for row in kept) is listed, readers
+        assert (rows[2] in kept) is listed, readers
+    whole = SimpleNamespace(task_id='t', drive_root=tmp_path, task_constraint={})
+    assert {'read_file', 'query_data'} <= actor_readers(whole)
