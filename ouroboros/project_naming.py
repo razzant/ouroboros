@@ -8,7 +8,8 @@ fallback; automatic room creation asks for a model-only result:
   - ``admission_names`` (headless runs and chat promotion, no model call), also for the
     head a late answer or card press starts (``late_input_names``: by what it answers);
   - ``spawn_turn_namer`` (a direct Main turn, named once it starts working:
-    the first non-addressing tool call triggers one bounded Light call).
+    the first non-addressing tool call triggers one bounded Light call, none when
+    that call would share Main's local model slot).
 
 Doctrine:
   - P5 LLM-first: the model COINS the name; post-processing is purely lexical
@@ -323,6 +324,21 @@ def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
         log.debug("project naming cost refresh failed for %s", task_id, exc_info=True)
 
 
+def _light_shares_mains_slot() -> bool:
+    """Whether a Light naming call would queue on the model of the person's own that Main runs on: one address
+    (``llm_openai_compatible.local_endpoint``), so both on the built-in model or both on one own server. An empty
+    Light slot is Main's route, so under a local Main it always would. A route that cannot be read keeps the call."""
+    try:
+        from ouroboros.llm_openai_compatible import local_endpoint
+        from ouroboros.route_choice import following_route
+
+        light = local_endpoint(_light_naming_model(), _light_use_local(None))
+        return bool(light) and light == local_endpoint(*following_route("main"))
+    except Exception:
+        log.debug("the naming slot check failed; the call is kept", exc_info=True)
+        return False
+
+
 def spawn_turn_namer(
     drive_root: Any, task_id: str, text: str, *, broadcast: Optional[Callable[[dict], None]] = None,
     fallback_candidates: Sequence[object] = (),
@@ -343,7 +359,12 @@ def spawn_turn_namer(
     context switch (or a test that swaps the supervisor drive) can't redirect this thread's
     write. Skips cleanly unless ``drive_root`` is a real directory (test safety: a stub /
     MagicMock drive must never materialise a stray path — chat_observed persists BEFORE the
-    LLM call). Fail-soft."""
+    LLM call). Fail-soft.
+
+    Light is not asked when its call would wait in, then hold, the local model slot Main's next round needs
+    (``_light_shares_mains_slot``; council 28.11: a local 9B spent the name's whole budget reasoning and held the
+    slot 6.2 s). That is decided here, before any thread starts: a standing name stays, else the request's first
+    words name the turn (``fallback_project_name``)."""
     from ouroboros.settings_integrity import copy_task_settings_context
 
     body = " ".join(str(text or "").split())
@@ -356,55 +377,64 @@ def spawn_turn_namer(
         return
 
     deadline_ts = time.time() + _naming_timeout_sec()
+    asks_light = not _light_shares_mains_slot()
+    if not asks_light and any(fallback_candidates):
+        return  # the admission display name already stands
+
+    def _coined() -> Optional[str]:
+        """Light's title ("" when it gave none), or None when the call outlived the naming window."""
+        # Stop publishing after the naming window plus the existing settlement
+        # slack. A physical call may outlive that wait; keep its late cost refresh.
+        _result: list[str] = []
+        _detached = threading.Event()
+        _finished = threading.Event()
+        _refresh_lock = threading.Lock()
+        _refreshed = False
+
+        def _refresh_detached_once() -> None:
+            nonlocal _refreshed
+            with _refresh_lock:
+                if _refreshed:
+                    return
+                _refreshed = True
+            _refresh_root_cost_after_naming(drive_root, task_id)
+
+        def _call() -> None:
+            try:
+                _result.append(llm_project_name(
+                    body, drive_root=drive_root, task_id=task_id,
+                    caller_deadline_ts=deadline_ts,
+                ))
+            except Exception:
+                log.debug("turn namer inner call failed for %s", task_id, exc_info=True)
+            finally:
+                _finished.set()
+                if _detached.is_set():
+                    _refresh_detached_once()
+
+        settings_context = contextvars.Context()
+        copy_task_settings_context(settings_context)
+        inner = threading.Thread(target=settings_context.run, args=(_call,), name=f"namer-call-{task_id}", daemon=True)
+        inner.start()
+        if not _finished.wait(timeout=max(0.0, deadline_ts + 30.0 - time.time())):
+            _detached.set()
+            # Close the race where settlement lands between wait() and
+            # the detached marker. The once-guard covers both interleavings.
+            if _finished.is_set():
+                _refresh_detached_once()
+            log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
+            return None
+        inner.join()
+        if not _result:
+            log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
+            return None
+        return _result[0]
 
     def _work() -> None:
         try:
-            # Stop publishing after the naming window plus the existing settlement
-            # slack. A physical call may outlive that wait; keep its late cost refresh.
-            _result: list[str] = []
-            _detached = threading.Event()
-            _finished = threading.Event()
-            _refresh_lock = threading.Lock()
-            _refreshed = False
-
-            def _refresh_detached_once() -> None:
-                nonlocal _refreshed
-                with _refresh_lock:
-                    if _refreshed:
-                        return
-                    _refreshed = True
-                _refresh_root_cost_after_naming(drive_root, task_id)
-
-            def _call() -> None:
-                try:
-                    _result.append(llm_project_name(
-                        body, drive_root=drive_root, task_id=task_id,
-                        caller_deadline_ts=deadline_ts,
-                    ))
-                except Exception:
-                    log.debug("turn namer inner call failed for %s", task_id, exc_info=True)
-                finally:
-                    _finished.set()
-                    if _detached.is_set():
-                        _refresh_detached_once()
-
-            settings_context = contextvars.Context()
-            copy_task_settings_context(settings_context)
-            inner = threading.Thread(target=settings_context.run, args=(_call,), name=f"namer-call-{task_id}", daemon=True)
-            inner.start()
-            if not _finished.wait(timeout=max(0.0, deadline_ts + 30.0 - time.time())):
-                _detached.set()
-                # Close the race where settlement lands between wait() and
-                # the detached marker. The once-guard covers both interleavings.
-                if _finished.is_set():
-                    _refresh_detached_once()
-                log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
+            coined = _coined() if asks_light else ""
+            if coined is None:
                 return
-            inner.join()
-            if not _result:
-                log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
-                return
-            coined = _result[0]
             if not coined and any(fallback_candidates):
                 _refresh_root_cost_after_naming(drive_root, task_id)
                 return  # the admission display name already stands

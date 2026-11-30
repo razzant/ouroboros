@@ -10,6 +10,8 @@ the memory draft are not changed here.
 ``chat_template_kwargs.enable_thinking: false`` beside it (vLLM and SGLang with a Qwen template), native Ollama's
 ``think: false`` (``tests/test_llm_ollama_wire.py``), and the built-in server's template, counted and sent alike. A
 server that refuses the template field loses it once and the attempt records what was sent; a timeout never resends.
+A project name that would wait in Main's own local slot is not asked of the model: a standing name stays, else the
+request's first words name the turn (``fallback_project_name``).
 
 The refusal bodies are SYNTHETIC (the OpenAI unknown-argument wording and a FastAPI validation body); nothing here
 reaches a model, a server or a socket.
@@ -20,6 +22,8 @@ from __future__ import annotations
 import copy
 import json
 import sys
+import threading
+import time
 import types
 from types import SimpleNamespace
 
@@ -375,3 +379,78 @@ def test_the_qwen_template_closes_its_think_block_on_the_carried_switch():
     messages = [{"role": "user", "content": "Name this project"}]
     assert call(None, messages=messages, **SWITCH).endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     assert call(None, messages=messages).endswith("<|im_start|>assistant\n<think>\n")
+
+
+# ---------------------------------------------------------------------------
+# A project name that would wait in Main's own local slot is not asked of the model
+# ---------------------------------------------------------------------------
+
+def _settled(task_id):
+    for _ in range(500):
+        if not any(thread.name in (f"namer-{task_id}", f"namer-call-{task_id}") for thread in threading.enumerate()):
+            return
+        time.sleep(0.01)
+    pytest.fail(f"the namer of {task_id} did not settle")
+
+
+def _asked_through(monkeypatch, light):
+    """Every naming call reaches ``light`` as its client (never by rebinding ``ouroboros.llm.LLMClient``)."""
+    from ouroboros import project_naming
+
+    namer = project_naming.llm_project_name
+    monkeypatch.setattr(project_naming, "llm_project_name",
+                        lambda *args, **kwargs: namer(*args, **{**kwargs, "llm_client": light}))
+
+
+@pytest.mark.parametrize("kind", ["built-in", "own server"])
+def test_a_turn_whose_light_shares_mains_local_slot_is_named_without_a_model_call(tmp_path, monkeypatch, kind):
+    from ouroboros import project_naming
+    from ouroboros import task_results as results
+
+    _main_on(monkeypatch, kind)  # an empty Light follows Main onto its slot
+    light = _Light("Coined title")
+    _asked_through(monkeypatch, light)
+    results.write_task_result(tmp_path, "turn", results.STATUS_RUNNING)
+    named, request = [], "Build the weekly totals report from the shop exports"
+    project_naming.spawn_turn_namer(tmp_path, "turn", request, broadcast=named.append)
+    _settled("turn")
+    stored = results.load_task_result(tmp_path, "turn")
+    assert light.calls == []
+    assert stored["suggested_name"] == project_naming.fallback_project_name(request)
+    assert not stored.get("model_coined_name")
+    assert named == [{"type": "task_named", "task_id": "turn", "suggested_name": stored["suggested_name"]}]
+
+
+def test_a_standing_name_stays_and_no_thread_starts(tmp_path, monkeypatch):
+    from ouroboros import project_naming
+    from ouroboros import task_results as results
+
+    _main_on(monkeypatch, "built-in")
+    light = _Light("Coined title")
+    _asked_through(monkeypatch, light)
+    results.write_task_result(tmp_path, "named", results.STATUS_RUNNING, suggested_name="Weekly totals")
+    named = []
+    project_naming.spawn_turn_namer(tmp_path, "named", "Build the weekly totals report", broadcast=named.append,
+                                    fallback_candidates=("Weekly totals",))
+    assert not any(thread.name.startswith("namer-") and thread.name.endswith("-named")
+                   for thread in threading.enumerate())  # decided before any thread
+    _settled("named")
+    assert (light.calls, named) == ([], [])
+    assert results.load_task_result(tmp_path, "named")["suggested_name"] == "Weekly totals"
+
+
+def test_a_light_model_on_another_server_keeps_its_call_without_reasoning(tmp_path, monkeypatch):
+    from ouroboros import project_naming
+    from ouroboros import task_results as results
+
+    _main_on(monkeypatch, "built-in")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai-compatible::qwen3.5-2b")  # its own box unchecked
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "http://192.168.1.30:8080/v1")
+    light = _Light("Weekly totals")
+    _asked_through(monkeypatch, light)
+    results.write_task_result(tmp_path, "other", results.STATUS_RUNNING)
+    project_naming.spawn_turn_namer(tmp_path, "other", "Build the weekly totals report")
+    _settled("other")
+    assert [(call["model"], call["use_local"], call["reasoning_effort"]) for call in light.calls] == [
+        ("openai-compatible::qwen3.5-2b", False, "none")]
+    assert results.load_task_result(tmp_path, "other")["model_coined_name"] == "Weekly totals"
