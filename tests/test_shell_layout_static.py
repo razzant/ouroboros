@@ -213,3 +213,64 @@ def test_a_touch_window_keeps_a_sections_two_columns_in_one_header_row_and_an_em
     assert 'display: none' not in dashboard and 'position: absolute;' in dashboard and 'clip-path: inset(50%);' in dashboard, \
         "an empty two-pane band keeps the page's heading for readers"
     assert '#page-settings > .app-page-header .app-page-lead { display: flex;' in _read('web/settings.css')
+
+
+_RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+
+
+def _bodies(css: str, part: str, *, last: bool = False) -> list[str]:
+    """The bodies of the plain rules in `css` whose selector names `part` (with `last`, ends with it)."""
+    return [m.group(2) for m in _RULE.finditer(css) if (m.group(1).strip().endswith(part) if last else part in m.group(1))]
+
+
+def _declarations(body: str) -> set[str]:
+    """A rule body's declarations as `name: value`, its comments out and its white space collapsed."""
+    items = re.sub(r"/\*.*?\*/", "", body, flags=re.S).split(";")
+    return {f"{name.strip()}: {' '.join(value.split())}" for name, _, value in (item.partition(":") for item in items) if value.strip()}
+
+
+def _declares(css: str, part: str, declaration: str) -> bool:
+    """Whether a plain rule whose selector ends with `part` declares `declaration`, whatever its order or layout."""
+    return any(declaration in _declarations(body) for body in _bodies(css, part, last=True))
+
+
+def _answer_takes_two_lines(two_panes: str) -> bool:
+    """Beside a page a row's answer wraps and stops at its second line: a two-line clamp, and no rule keeps one line."""
+    rules = [_declarations(body) for body in _bodies(two_panes, ".section-row-answer")]
+    return (any("-webkit-line-clamp: 2" in rule for rule in rules)
+            and not any(item.endswith(": nowrap") for rule in rules for item in rule))
+
+
+def _end_is_one_column(sheet: str) -> bool:
+    """A row's end stacks its mark over its chevron or ↗, and no rule lays it out as a row."""
+    rules = [_declarations(body) for body in _bodies(sheet, ".section-row-end", last=True)]
+    return any("flex-direction: column" in rule for rule in rules) and not any("flex-direction: row" in rule for rule in rules)
+
+
+# The rules this replaced, as the broken cases the guards refuse: an answer kept to one line with an ellipsis, and an end
+# that lays its mark beside its chevron.
+_ONE_LINE_ANSWER = ('.section-shell:is([data-section-view="page"], [data-section-view="auto"]) .section-row-answer '
+                    '{ overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }')
+_END_IN_A_ROW = ".section-row-end { display: flex; align-items: center; gap: var(--space-2); color: var(--text-disabled); }"
+
+
+def test_a_sections_answer_takes_a_second_line_and_its_two_columns_start_on_one_line():
+    """Owner 27.11.2026: beside a page a section row's answer takes a second line instead of an ellipsis, never a third;
+    its end is one column, a mark over the chevron or ↗, at every width; and the rail's first row and the open page's
+    first card start on one line, the shared --section-top (Settings and Extensions in settings.css, the Dashboard in
+    style.css). The geometry itself: tests/test_header_question_a_browser.py."""
+    ui = _read("web/ui.css")
+    two = _block(ui, "@container sectionplace (min-width: 40rem) {")
+    assert _answer_takes_two_lines(two)
+    assert not _answer_takes_two_lines(_ONE_LINE_ANSWER), "the one-line ellipsis this replaced fails the guard"
+    assert not _answer_takes_two_lines(two + _ONE_LINE_ANSWER), "so does any rule that keeps an answer on one line"
+    assert _end_is_one_column(ui)
+    assert not _end_is_one_column(_END_IN_A_ROW), "the end this replaced, a mark beside its chevron, fails the guard"
+    assert _declares(ui, ".section-place", "--section-top: var(--space-3)")
+    assert _declares(ui, ".section-rail", "padding: var(--section-top) var(--page-header-padding-x) 56px")
+    assert _declares(two, ".section-rail .section-rows", "border: 0"), "no card edge moves the rail's first row off the line"
+    settings = _block(_read("web/settings.css"), "@container sectionplace (min-width: 40rem) {")
+    assert _declares(settings, ".settings-shell .settings-page", "padding-top: calc(var(--page-header-row-h) + var(--section-top))")
+    assert _declares(settings, '.settings-shell[data-section-view="page"] .settings-page', "padding-top: var(--section-top)")
+    style = _block(_read("web/style.css"), "@container sectionplace (min-width: 40rem) {")
+    assert _declares(style, ".dashboard-shell .dashboard-body", "padding-top: var(--section-top)")

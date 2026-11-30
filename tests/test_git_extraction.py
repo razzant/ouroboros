@@ -134,8 +134,10 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # the original reviewed subject. That one property's text is the only change from f2341717….
     # #4275: both aliases' tool and preflight_reviewer descriptions reserve a new panel's wave
     # before buying an early look. Only those four strings changed from 263fd1d7….
+    # #4511: the reviewed-commit contract both aliases share ends with one sentence naming code_review_allowance on
+    # review outcomes and read-only readbacks. That sentence is the only change from a5f5cf95….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "a5f5cf9538c7dc4b3cc850964ba02ab086e46ba423e44b34b742ae2abf46580e"
+        "5b92334488a87d98847454b56c47a10be36680038f2e81bffeeffd56f24decf3"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

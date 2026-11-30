@@ -373,7 +373,7 @@ export function notifyStatusText({ enabled, supported, permission, storageAvaila
     if (!storageAvailable) {
         return 'This device blocks storage, so these choices apply until the window reloads.';
     }
-    if (!enabled) return 'Notifications are off; nothing is requested from this system.';
+    if (!enabled) return 'Off. Turn it on to get alerts on this device.';
     if (!supported) {
         return 'This client exposes no system notifications, so alerts appear in the app instead.';
     }

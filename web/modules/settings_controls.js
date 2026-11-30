@@ -4,7 +4,7 @@ import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './conscio
 import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
-import { API_CHOICE_PREFIX, connectionParts, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
+import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -200,7 +200,7 @@ function contractOf(from) {
 }
 const controlOf = (row) => ({ ...contractOf(row.control?.from), ...row.control });
 const isTyped = (row) => ['number', 'text', 'secret', 'pair'].includes(row.control?.kind);
-const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
+export const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 const isUnlimited = (value) => String(value ?? '').trim().toLowerCase() === 'unlimited';
 
 function currentValue(row, settings = lastSettings) {
@@ -695,7 +695,7 @@ function controlHtml(row, control, ctx) {
     // Options that each need a line of meaning: one under another, a radio group; the chosen one is `aria-checked`.
     case 'choices': return `<div class="settings-choices" role="radiogroup" ${named}>${options.map((option) =>
         `<button type="button" class="settings-choice" role="radio" aria-checked="false" data-setting-value="${escapeHtmlAttr(option.value)}">`
-        + `<span class="settings-choice-name">${escapeHtmlAttr(option.label ?? option.value)}<span class="settings-choice-mark" data-setting-mark></span></span>`
+        + `<span class="settings-choice-name"><span class="settings-choice-label">${escapeHtmlAttr(option.label ?? option.value)}</span><span class="settings-choice-mark" data-setting-mark></span></span>`
         + `<span class="settings-choice-note">${escapeHtmlAttr(option.note || '')}</span></button>`).join('')}</div>`;
     case 'door': return `${ctx.doorValue?.(row) || ''}${doorSign(control.to)}`;  // a door may say its value before its sign
     default: return ctx.custom?.(row) || '';
@@ -709,14 +709,15 @@ export function settingsRow(row, ctx = {}) {
     const id = rowDomId(row);
     const name = escapeHtmlAttr(row.name);
     const meta = `<span id="${id}-meta" data-setting-meta>${escapeHtmlAttr(row.meta || '')}</span>`;
+    const more = row.more ? `<details class="ui-disclosure settings-row-more"><summary>More</summary><p class="settings-row-copy">${escapeHtmlAttr(row.more)}</p></details>` : '';
     // A wide control (a strip, a list, a longer field, a number that names "No limit", a row's own buttons) goes under
     // the words sooner than a door, a switch, a key's state or a short number (settings.css `[data-wide]`).
     const kind = control.as || control.kind || 'custom';
     const wide = !['door', 'switch', 'secret', 'choices'].includes(kind) && (kind !== 'number' || control.noLimit);
     const attrs = `class="ui-row settings-row" data-setting-row="${escapeHtmlAttr(row.id)}" data-kind="${escapeHtmlAttr(kind)}"${control.noLimit ? ' data-no-limit' : ''}${wide ? ' data-wide' : ''}${row.meta ? '' : ' data-no-meta'}`;
-    if (control.kind === 'door') {  // the whole row is the press: phrasing content only
+    if (control.kind === 'door') {  // the whole row is the press: phrasing content only, so its More stands under it
         return `<button type="button" ${attrs} data-setting-door${isDoorId(control.to) ? ` aria-label="${escapeHtmlAttr(settingsDoorName(row.name, control.to))}"` : ''}><span class="ui-row-title">${name}</span>`
-            + `<span class="ui-row-meta">${meta}</span><span class="ui-row-actions">${controlHtml(row, control, ctx)}</span></button>`;
+            + `<span class="ui-row-meta">${meta}</span><span class="ui-row-actions">${controlHtml(row, control, ctx)}</span></button>${more}`;
     }
     const labelled = ['number', 'text', 'secret', 'select'].includes(control.kind);
     return `<div ${attrs}>
@@ -724,7 +725,7 @@ export function settingsRow(row, ctx = {}) {
         <div class="ui-row-meta">${meta}</div>
         <div class="ui-row-actions">${controlHtml(row, control, ctx)}</div>
         <span class="ui-result settings-row-result" id="${id}-result" data-setting-result role="status" aria-live="polite"></span>
-        ${row.more ? `<details class="ui-disclosure settings-row-more"><summary>More</summary><p class="settings-row-copy">${escapeHtmlAttr(row.more)}</p></details>` : ''}
+        ${more}
     </div>`;
 }
 
@@ -1008,8 +1009,7 @@ export function syncSearchKey(source, field, select, keys = {}) {
     const [group] = routeChoiceGroups({ ...keys, currentChoice: key ? choice : '', includeSessions: false,
         includeSubscriptions: false, providers: (keys.providers || []).filter(({ id }) => connectionParts(id).kind === 'deepseek') });
     if (!key) group.options.unshift({ value: 'saved', label: 'Saved choice (not readable)' });
-    const html = selectHtml('', [group], choice);
-    const options = html.slice(html.indexOf('>') + 1, html.lastIndexOf('</select>'));
+    const options = optionsOf(selectHtml('', [group], choice));
     if (searchKeyOptionsShown.get(select) !== options) {
         searchKeyOptionsShown.set(select, options);
         select.innerHTML = options;

@@ -133,7 +133,7 @@ Nobody tells an unmarked page to reload. A new choice reaches it when someone ne
 2. **Check whether setup is needed.** `GET /api/onboarding` answers `204` when a usable model provider is configured (nothing to set up), otherwise `200` with the builtin wizard page.
 3. **Load or show setup.** Frame or open `/onboarding` (the selected complete page when present, otherwise builtin), or render your own setup from `GET /api/onboarding/bootstrap`. Force the builtin wizard with `/onboarding?builtin=1`. The readiness probe's 200 HTML body remains builtin for existing clients.
 
-An interrupted Reset redirects `/onboarding` to the selected main interface. `/api/onboarding/bootstrap` and onboarding's model/preview calls answer `409` `reset_interrupted`; settings writers add `saved: false` and start nothing. Finish Reset through Settings › This computer › About first.
+An interrupted Reset redirects `/onboarding` to the selected main interface. `/api/onboarding/bootstrap` and onboarding's model/preview calls answer `409` `reset_interrupted`; settings writers add `saved: false` and start nothing. Finish Reset through Settings › Host computer › About first.
 
 `GET /api/onboarding/bootstrap` returns `{ready, bootstrap}` and writes nothing. `bootstrap` is exactly what the builtin wizard renders. It contains:
 

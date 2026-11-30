@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { applyPayload, CODE_PREFIX } from '../modules/i18n.js';
 import { initActivity } from '../modules/activity.js';
 import { initLogs } from '../modules/logs.js';
+import { summarizeLogEvent } from '../modules/log_events.js';
 import { initCosts } from '../modules/costs.js';
 import { initDashboard } from '../modules/dashboard.js';
 import { initStorage } from '../modules/storage.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
@@ -53,6 +56,58 @@ test('Activity task list waits for migration and refreshes itself after publicat
     assert.equal(calls.filter(url => url === queueUrl).length, 4, 'destroy cancels migration retries');
 });
 
+test('Activity, the Dashboard\'s first page, reads once it is in view after a navigation settles, and only then', async (t) => {
+    const { mount, routes, ws, window, calls } = setup(t);
+    emptyActivity(routes);
+    const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'activity' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-activity');
+    // Its panel has a box while the Dashboard is the page shown on it, beside the list (two panes) or opened as a level.
+    let twoPanes = true;
+    panel.getClientRects = () => (state.activePage === 'dashboard' && !panel.hidden
+        && (twoPanes || dashboard.page.dataset.sectionView === 'page') ? [{ width: 1 }] : []);
+    const activity = initActivity({ mount: panel, ws, state });  // the app's context, as app.js passes it
+    const reads = () => calls.filter((url) => url === queueUrl).length;
+    const settled = async () => { for (let i = 0; i < 8; i += 1) await settle(); };
+    // One navigation as the shell commits it (app.js commitPage): the place is announced, then a jump names its page.
+    const go = async (page, tab = '') => {
+        state.activePage = page;
+        window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } }));
+        if (tab) dashboard.activateTab(tab);
+        await settled();
+    };
+    await go('dashboard', 'activity');
+    assert.equal(reads(), 1, 'a jump to Activity, already the page it opens on, reads once for its two events');
+    assert.match(section(panel, 'queue').textContent, /Nothing running or queued/);
+    await go('settings');
+    await go('dashboard');
+    assert.equal(reads(), 2, 'a visit with no tab event (the Dashboard pressed, or returned to) reads the page in front');
+    await go('settings');
+    await go('dashboard', 'costs');
+    assert.equal(reads(), 2, 'a jump to Costs reads nothing for the Activity it passed on the way');
+    await go('settings');
+    await go('dashboard');
+    window.dispatchEvent(new CustomEvent('ouro:page-shown'));  // an event with no detail says nothing either
+    await settled();
+    assert.equal(reads(), 2, 'Costs chosen earlier: a visit reads nothing for Activity');
+    // One column: the list stands alone, and a page has a box only once its row is pressed.
+    twoPanes = false;
+    const strip = dashboard.page.querySelector('[role="tablist"]');
+    await strip.fire('keydown', { target: dashboard.page.querySelector('#dashboard-tab-costs'), key: 'Home', preventDefault() {} });
+    await settled();
+    assert.equal(state.dashboardActiveSubtab, 'activity');
+    assert.equal(reads(), 2, 'Home selects Activity on one column\'s list without drawing it: nothing is read');
+    await strip.fire('click', { target: dashboard.page.querySelector('#dashboard-tab-activity') });
+    await settled();
+    assert.equal(reads(), 3, 'pressed, its page opens and reads once');
+    activity.destroy();
+    await go('settings');
+    await go('dashboard', 'activity');
+    assert.equal(reads(), 3, 'a destroyed page hears nothing');
+    dashboard.destroy();
+});
+
 test('Activity names known non-Project scope waits without implying a Project', async (t) => {
     const { mount, routes, ws } = setup(t);
     emptyActivity(routes);
@@ -89,6 +144,40 @@ test('Activity names a run as its card does, keeps the whole order behind Detail
     assert.equal(message(section(mount, 'queue')), '');
     await again;
     assert.equal(section(mount, 'queue').querySelector('.activity-row').querySelector('details').hasAttribute('open'), true, 'an open Details stays open');
+});
+
+test('Activity names a continued run by its work and a nameless one as such, by typed facts; days read as days; the word task goes', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    // A continuation's typed facts (its admission's stamp); a work nobody named carries its own id as its name.
+    const continued = (id, workId, workName) => ({ id, root_task_id: id, title: `Continue: ${workName}`, suggested_name: `Continue: ${workName}`,
+        metadata: { continuation: { predecessor_task_id: `${workId}-p`, work_id: workId, work_name: workName } } });
+    routes.set(queueUrl, response({ queue: {
+        running: [{ id: 'cont-named', type: 'task', runtime_sec: 325680, task: continued('cont-named', 'w1', 'Release notes') }],
+        pending: [{ id: 'cont-unnamed', type: 'task', task: continued('cont-unnamed', 'aa5649a9', 'aa5649a9') },
+            // An older row without the stamp: its census work (a later episode named by its work's id) says so.
+            { id: 'cont-census', type: 'task', task: { id: 'cont-census', root_task_id: 'cont-census', title: 'Continue: bb11cc22' } },
+            // A name that merely looks like an id is an author's name and stays.
+            { id: 'hex-named', type: 'task', task: { id: 'hex-named', root_task_id: 'hex-named', suggested_name: 'a3f9c2d1' } },
+            // Ordinary work an author named with the word themselves, beside the continuations: their words, as written.
+            { id: 'authored', type: 'task', task: { id: 'authored', root_task_id: 'authored', suggested_name: 'Continue: French practice' } },
+            { id: 'bare', type: 'task', task: { id: 'bare', root_task_id: 'bare', title: 'Continue:' } },
+            { id: 'review-1', type: 'review', task: { id: 'review-1', root_task_id: 'review-1', suggested_name: 'Review the change' } }] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...projectedWork('bb11cc22', 'queued'), name: 'bb11cc22', episode: { task_id: 'cont-census', live: true } },
+            { ...projectedWork('hex-named', 'queued'), name: 'a3f9c2d1' }, { ...projectedWork('authored', 'queued'), name: 'French practice' }] }));
+    await initActivity({ mount, ws }).refresh();
+    const name = (id) => rowOf(mount, id).querySelector('.activity-name').textContent;
+    const sub = (id) => rowOf(mount, id).querySelector('.activity-sub').textContent;
+    assert.deepEqual(['cont-named', 'cont-unnamed', 'cont-census', 'hex-named', 'authored', 'bare', 'review-1'].map(name),
+        ['Release notes', 'Continued task, not named yet', 'Continued task, not named yet', 'a3f9c2d1', 'Continue: French practice',
+            'Continue:', 'Review the change']);
+    for (const id of ['cont-named', 'cont-unnamed', 'cont-census']) {
+        assert.doesNotMatch(rowOf(mount, id).textContent, /Continue:/, `${id}: the mechanism's prefix is never a continuation's name`);
+    }
+    assert.match(sub('cont-named'), / · 3 d 18 h$/, 'a run of days reads in days and hours');
+    assert.doesNotMatch(section(mount, 'queue').textContent, /· task\b/, 'the generic type says nothing');
+    assert.match(sub('review-1'), / · review$/, 'a type that says something stays');
 });
 
 test('Activity failed reads stay unknown; independent successful empty state stays empty', async (t) => {
@@ -424,7 +513,7 @@ test('Activity unites live direct turns with queue identities and preserves queu
     const rows = queue.querySelectorAll('.activity-row');
     assert.equal(rows.length, 3, 'partial positive census adds exactly the missing direct identity');
     // The list reads by state: what works now first, then paused work collapsed under its count.
-    assert.match(rows[0].textContent, /Queue title[\s\S]*Working · task · 9s/);
+    assert.match(rows[0].textContent, /Queue title[\s\S]*Working · 9s/);
     const paused = queue.querySelector('details[data-open-key="paused"]');
     assert.equal(paused.querySelector('summary').textContent, 'Paused (1)');
     assert.equal(paused.hasAttribute('open'), true, 'open until the owner folds it: Resume stays one press away');
@@ -584,6 +673,8 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     const chips = mount.querySelectorAll('.filter-chip');
     const label = (chip) => chip.textContent.slice(0, chip.textContent.length - chip.lastChild.textContent.length);
     assert.deepEqual(chips.map(label), ['All', 'Tools', 'LLM', 'Errors', 'Tasks', 'System', 'Consciousness']);
+    // A kind's words are its label, its count beside them (forced colours underline the chosen one's words alone).
+    assert.deepEqual(chips.map((chip) => chip.querySelector('.filter-chip-label').textContent), chips.map(label));
     // Skills' strip whole (owner 14.11: every rule reused, not duplicated): its chip and its count, and no chip size,
     // padding or touch rule of Logs' own. Each kind says how many entries the list holds of it, as "All 82" does on
     // Skills, and one it holds none of is hidden until chosen: at rest the strip says what the list holds, a failure too.
@@ -676,7 +767,7 @@ for (const [name, stored, lit, shown] of [
     });
 }
 
-test('Logs prints an event\'s name once and names a task card by its short id without repeating its lineage', async (t) => {
+test('Logs prints an event\'s name once; a task\'s whole id is a fact of its opened fold, never its head', async (t) => {
     const { mount, routes, ws } = setup(t);
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
     initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
@@ -686,19 +777,20 @@ test('Logs prints an event\'s name once and names a task card by its short id wi
     const plain = entries.children.find((node) => !node.dataset.taskGroup);
     assert.equal(plain.querySelector('.log-name').textContent, 'Worker ready', 'its name is what the event is, in words');
     assert.equal(plain.querySelector('.log-words').textContent, '', 'and is not printed again as its words (U028)');
-    // An event of a task with no card of its own says its task after its name, as a card does; never alone at the
-    // line's end, where it read as the event's own number.
+    // An event of a task with no card of its own says what happened; the task it is about is named after it where the
+    // state read holds the task's name (none here), and its id is a fact of the fold (owner 27.11.2026).
     ws.emit('log', { data: { type: 'storage_pack', task_id: '26e6d6ba00112233', ts: '2026-09-16T12:00:01Z' } });
     const own = entries.children.find((node) => node.dataset.category === 'system' && node !== plain);
-    assert.deepEqual(['.log-name', '.log-task', '.log-count'].map((part) => own.querySelector(part).textContent), ['Storage pack', '26e6d6ba', '']);
+    assert.deepEqual(['.log-name', '.log-task', '.log-count'].map((part) => own.querySelector(part).textContent), ['Storage pack', '', '']);
     assert.equal(own.querySelector('.log-title').children.map((part) => part.className).join(' '), 'log-name log-task log-count');
+    assert.match(own.querySelector('.log-facts').textContent, / · task 26e6d6ba00112233$/, 'its whole id, where it opens');
     ws.emit('log', { data: { type: 'task_heartbeat', task_id: '55d180783850458f', phase: 'running', ts: '2026-09-16T12:00:02Z',
         runtime_sec: 61 } });
     const card = entries.children.find((node) => node.dataset.taskGroup === '55d180783850458f');
     assert.equal(card.querySelector('.log-name').textContent, 'Task');
-    assert.equal(card.querySelector('.log-task').textContent, '55d18078', 'eight characters, as every row');
+    assert.equal(card.querySelector('.log-task').textContent, '', 'no id on its head');
     assert.equal(card.querySelector('.log-count').textContent, '1 event', 'a task\'s count is its events');
-    assert.equal(card.querySelector('.log-facts').hidden, true, 'its facts say no id and no repeated type');
+    assert.equal(card.querySelector('.log-facts').textContent, 'task 55d180783850458f', 'its whole id is its fold\'s one fact');
     // A Timeline's rows exist while it is open (logs.js): opened the way the browser does, its `toggle` reaching the list.
     card.open = true;
     entries.dispatchEvent({ type: 'toggle', target: card });
@@ -717,6 +809,219 @@ test('Logs prints an event\'s name once and names a task card by its short id wi
     ws.emit('log', { data: { type: 'task_heartbeat', task_id: '55d180783850458f', phase: 'running', ts: '2026-09-16T11:59:00Z' } });
     assert.equal(card.querySelector('.log-ts').textContent, shownAt);
     assert.equal(card.dataset.logTime, String(Date.parse('2026-09-16T12:00:02Z')));
+});
+
+test('Logs says what became of a stop in its own words and names a task by the name the state read holds; ids stay in the fold', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    // The newest state read: a named work, a helper of it (a member, never named by its root's name), a work named
+    // only by its own id (nobody named it yet).
+    const works = [{ work_id: 'root-1', name: 'Release notes', episode: { task_id: 'root-1', live: true }, members: { ids: ['helper-1'] } },
+        { work_id: 'aa5649a9', name: 'aa5649a9', episode: { task_id: 'aa5649a9-c1', live: true } }];
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: { latest: () => ({ works }) } });
+    await settle();
+    const emit = (data, index) => ws.emit('log', { data: { ts: `2026-11-26T13:26:${String(index).padStart(2, '0')}Z`, ...data } });
+    const head = (node) => ['.log-name', '.log-task'].map((part) => node.querySelector(part).textContent);
+    const stops = [
+        [{ type: 'cancel_intent', event: 'requested', task_id: 'root-1' }, ['Stop requested', 'Release notes']],
+        [{ type: 'cancel_intent', event: 'claimed', task_id: 'helper-1' }, ['Stop picked up', '']],
+        [{ type: 'cancel_intent', event: 'cascade_settle_deferred', task_id: 'aa5649a9-c1' }, ['Stop pending until everything it covers has stopped', '']],
+        [{ type: 'cancel_intent', event: 'settled', outcome: 'cancelled', task_id: 'x1' }, ['Stop completed', '']],
+        [{ type: 'cancel_intent', event: 'settle_refused', task_id: 'x2' }, ['Stop not completed: refused', '']],
+        [{ type: 'cancel_intent', event: 'stop_policy_hardened', task_id: 'x3' }, ['Wrap up turned into Stop now', '']],
+        [{ type: 'cancel_intent', event: 'scope_recorded', scope: 'cascade', task_id: 'x4' }, ['Stop covers its subagents too', '']],
+        [{ type: 'cancel_intent', event: 'some_later_event', task_id: 'x5' }, ['Stop record: Some later event', '']],
+        [{ type: 'task_cancel_subtree_snapshot', root_task_id: 'root-1', descendant_task_ids: ['helper-1', 'h2'], descendant_count: 2,
+            resweep: true }, ['Stop recorded for a task and its 2 subagents', 'Release notes']],
+    ];
+    stops.forEach(([data], index) => emit(data, index));
+    await settle();
+    const rows = mount.querySelector('#log-entries').children;
+    for (const [data, expected] of stops) {
+        const row = rows.find((node) => node.querySelector('.log-name').textContent === expected[0]);
+        assert.ok(row, expected[0]);
+        assert.deepEqual(head(row), expected, data.event || data.type);
+        // The id the record is about is a fact of the fold alone: the head never shows it.
+        const id = data.task_id || data.root_task_id;
+        assert.match(row.querySelector('.log-facts').textContent, new RegExp(`task ${id}$`), id);
+        assert.ok(!row.querySelector('.log-head').textContent.includes(id), `${id} stays off the head`);
+    }
+    // Never one label for all: as many rows as records, each drawn with its own words.
+    assert.equal(rows.length, stops.length);
+    assert.equal(new Set(rows.map((node) => node.querySelector('.log-name').textContent)).size, rows.length);
+    const snapshot = rows.find((node) => node.querySelector('.log-name').textContent.startsWith('Stop recorded'));
+    assert.match(snapshot.querySelector('.log-facts').textContent, /some were already stopping/);
+});
+
+test('Logs calls a stop completed only when it cancelled its task: a settled record says its outcome, a failed read is no refused stop', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    // The records as ouroboros/cancel_intents.py writes them: settle_intent's outcomes, withdraw_intent's own (a Resume
+    // dispatched the worker first: the closure is withdrawn and the task keeps running), the watchdog's failed read.
+    const settled = (outcome, task) => ({ type: 'cancel_intent', event: 'settled', outcome, task_id: task, request_id: 'r', generation: 2 });
+    const records = [
+        [settled('cancelled', 'c1'), 'Stop completed', 'ok'],
+        [settled('already_settled', 'c2'), 'Stop closed: the task had already ended', 'info'],
+        [settled('not_found', 'c3'), 'Stop closed: nothing to stop was found', 'info'],
+        [{ ...settled('withdrawn', 'c4'), detail: 'no longer parked' }, 'Stop withdrawn: the task was not stopped', 'info'],
+        [settled('a_later_outcome', 'c5'), 'Stop closed: A later outcome', 'info'],
+        [{ type: 'cancel_intent', event: 'projection_corrupt_refused', op: 'active_intents_row',
+            error: 'malformed intent row(s): 940150a7aa11, 243eff70bb22' }, 'The stop records could not be read', 'warn'],
+        [{ type: 'cancel_intent', event: 'projection_corrupt_refused', op: 'claim_intent', task_id: 'c6',
+            error: 'projection file is malformed or is not an object' }, 'Stop refused: the stop records could not be read', 'warn'],
+        [{ type: 'cancel_intent', event: 'claim_released', task_id: 'c7', error: 'worker survived kill escalation' }, 'Stop handed back', 'warn'],
+    ];
+    assert.deepEqual(records.map(([evt]) => [summarizeLogEvent(evt).headline, summarizeLogEvent(evt).phase]),
+        records.map(([, words, phase]) => [words, phase]), 'only a cancellation is a completed stop');
+    records.forEach(([evt], index) => ws.emit('log', { data: { ts: `2026-11-26T13:27:${String(index).padStart(2, '0')}Z`, ...evt } }));
+    await settle();
+    const rows = mount.querySelector('#log-entries').children;
+    const row = (words) => rows.find((node) => node.querySelector('.log-name').textContent === words);
+    assert.equal(rows.filter((node) => node.querySelector('.log-name').textContent === 'Stop completed').length, 1);
+    // A refusal's diagnostic (its ids inside) waits for the opened row; a release's reason is its line.
+    const read = row('The stop records could not be read');
+    assert.equal(read.querySelector('.log-line').hidden, true, 'closed, the diagnostic is not on the line');
+    assert.ok(!read.querySelector('.log-head').textContent.includes('940150a7aa11'), 'its ids stay off the closed head');
+    read.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: read });
+    assert.deepEqual([read.querySelector('.log-line').hidden, read.querySelector('.log-words').textContent],
+        [false, 'malformed intent row(s): 940150a7aa11, 243eff70bb22'], 'opened, it reads whole');
+    assert.equal(row('Stop handed back').querySelector('.log-words').textContent, 'worker survived kill escalation');
+});
+
+test('Logs keeps the other task\'s id off a closed card: a message sent, a message received; the opened row says it', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    ws.emit('log', { data: { type: 'task_message_routed', task_id: 'author-1', target_task_id: 'recipient-0123', status: 'written', ts: '2026-11-26T13:00:00Z' } });
+    ws.emit('log', { data: { type: 'task_message_injected', task_id: 'receiver-1', source_task_id: 'sender-4567', provenance: 'independent_task',
+        text_preview: 'the notes are ready', ts: '2026-11-26T13:00:01Z' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    for (const [card, other, words, fact] of [['author-1', 'recipient-0123', 'Message sent to another task', 'to task recipient-0123'],
+        ['receiver-1', 'sender-4567', 'Message from another task', 'from task sender-4567']]) {
+        const node = entries.children.find((each) => each.dataset.taskGroup === card);
+        assert.equal(node.querySelector('.log-words').textContent, words, card);
+        assert.ok(!node.querySelector('.log-head').textContent.includes(other), `${other} stays off the closed card`);
+        node.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: node });
+        const row = node.querySelector('.log-task-timeline').children[0];
+        assert.ok(row.querySelector('.log-facts').textContent.includes(fact), fact);
+    }
+});
+
+test('Logs keeps a subagent\'s id off its closed card: its role, model and event lead, its id is a fact of the opened card', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    ws.emit('log', { data: { type: 'send_message', is_progress: true, task_id: 'abcd1234-child', subagent_task_id: 'abcd1234-child',
+        subagent_event: 'running', subagent_role: 'Reviewer', model: 'example-model', text: 'Checking the notes', ts: '2026-11-26T13:00:00Z' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const card = entries.children.find((node) => node.dataset.taskGroup === 'abcd1234-child');
+    assert.equal(card.querySelector('.log-words').textContent, 'Reviewer · agent model example-model — running');
+    assert.ok(!card.querySelector('.log-head').textContent.includes('abcd1234'), 'the closed card says no id');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    assert.equal(card.querySelector('.log-facts').textContent, 'task abcd1234-child', 'the opened card says it whole');
+    const row = card.querySelector('.log-task-timeline').children[0];
+    assert.equal(row.querySelector('.log-name').textContent, 'Reviewer · agent model example-model — running');
+});
+
+test('Logs says a place\'s event came from a place and names the task that sent it, never the unknown sentinel', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    // A peer's answer to a letter as the mailbox delivers it (gateway/peer_letters_api.py writes it with place_event
+    // provenance and no sending task, owner_mailbox.deliver_task_message says "unknown") and the supervisor logs it.
+    const reply = { type: 'task_message_injected', task_id: 'asking-task', source_task_id: 'unknown', provenance: 'place_event',
+        relayed_from_task_id: '', text_preview: 'A peer reply', ts: '2026-11-26T13:00:00Z' };
+    ws.emit('log', { data: reply });
+    // An ordinary place arrival (place_intake.py): the same provenance, its source the task that took the arrival.
+    ws.emit('log', { data: { ...reply, task_id: 'arrival-reader', source_task_id: 'arrival-task-17', text_preview: 'A place arrival',
+        ts: '2026-11-26T13:00:01Z' } });
+    ws.emit('log', { data: { ...reply, task_id: 'peer-reader', source_task_id: 'sender-9', provenance: 'peer_task', ts: '2026-11-26T13:00:02Z' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const opened = (id) => {
+        const card = entries.children.find((node) => node.dataset.taskGroup === id);
+        card.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: card });
+        const row = card.querySelector('.log-task-timeline').children[0];
+        return [card.querySelector('.log-words').textContent, row.querySelector('.log-facts').textContent];
+    };
+    const [placeWords, placeFacts] = opened('asking-task');
+    assert.equal(placeWords, 'Message received from a place');
+    assert.doesNotMatch(placeFacts, /from task|unknown/, 'no task sent it: no task is named');
+    assert.match(placeFacts, /provenance place_event$/);
+    const [arrivalWords, arrivalFacts] = opened('arrival-reader');
+    assert.equal(arrivalWords, 'Message received from a place');
+    assert.match(arrivalFacts, / · from task arrival-task-17 · provenance place_event$/, 'the task that handed it on, by value');
+    const [peerWords, peerFacts] = opened('peer-reader');
+    assert.equal(peerWords, 'Message from another task');
+    assert.match(peerFacts, / · from task sender-9 · provenance peer_task$/, 'a task that sent it is named by value');
+});
+
+test('Logs shows an executor\'s problem as it wrote it: on the closed card and in its opened row', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const envelope = '{"type":"TOOL_ERROR","message":"cannot open `foo.py` or *bar* [docs](http://example.com)"}';
+    ws.emit('log', { data: { type: 'send_message', is_progress: true, task_id: 'run-1', ts: '2026-11-26T13:00:01Z', delegated_activity: {
+        run_id: 'r1', after_seq: 0, through_seq: 2, source: { kind: 'run_events', read_through: 2 },
+        parts: [{ kind: 'problem', actor: 'claude/a01', label: 'Read', text: envelope, seq: 2 }], technical: { count: 0, labels: [], seqs: [] }, gaps: [] } } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const card = entries.children.find((node) => node.dataset.taskGroup === 'run-1');
+    assert.equal(card.querySelector('.log-words').textContent, 'cannot open `foo.py` or *bar* [docs](http://example.com)');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const row = card.querySelector('.log-task-timeline').children[0];
+    row.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: row });
+    assert.ok(row.querySelector('.log-words').textContent.includes(envelope), 'opened, the envelope as written');
+});
+
+test('Logs says its rows again in a language chosen, or a translation that arrives, after they were drawn', async (t) => {
+    const { mount, routes, ws, window } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    // The dictionary alone, as the shell's own language event follows it (the stub DOM has no overlay walker).
+    const load = (payload) => {
+        const doc = globalThis.document;
+        if (!doc) return applyPayload(payload);
+        const { body } = doc;
+        doc.body = null;
+        try { return applyPayload(payload); } finally { doc.body = body; }
+    };
+    t.after(() => load({ language: '', english: true, entries: {} }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    ws.emit('log', { data: { type: 'cancel_intent', event: 'claimed', task_id: 'c1', ts: '2026-11-26T13:00:00Z' } });
+    ws.emit('log', { data: { type: 'send_message', is_progress: true, task_id: 'run-1', ts: '2026-11-26T13:00:01Z', delegated_activity: {
+        run_id: 'r1', after_seq: 0, through_seq: 2, source: { kind: 'run_events', read_through: 2 }, parts: [],
+        technical: { count: 2, labels: [['Read', 2]], seqs: [[1, 2]] }, gaps: [] } } });
+    await settle();
+    const rows = mount.querySelector('#log-entries').children;
+    const stop = rows.find((node) => !node.dataset.taskGroup), card = rows.find((node) => node.dataset.taskGroup === 'run-1');
+    stop.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: stop });
+    const said = () => [stop.querySelector('.log-name').textContent, stop.querySelector('.log-facts').textContent.split(' · ').at(-1),
+        card.querySelector('.log-words').textContent];
+    assert.deepEqual(said(), ['Stop picked up', 'task c1', '2 technical events']);
+    load({ language: 'de', english: false, revision: 7, entries: { [`${CODE_PREFIX}logs.stop.claimed`]: { text: 'Stopp übernommen' },
+        '{count} technical events': { text: '{count} technische Ereignisse' }, 'task {id}': { text: 'Aufgabe {id}' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.deepEqual(said(), ['Stopp übernommen', 'Aufgabe c1', '2 technische Ereignisse'], 'the rows drawn before say it again');
+    assert.deepEqual([stop.open, rows.find((node) => !node.dataset.taskGroup)], [true, stop], 'in place, still open');
+    load({ language: '', english: true, entries: {} });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.deepEqual(said(), ['Stop picked up', 'task c1', '2 technical events'], 'and back');
 });
 
 test('Logs catches unavailable and malformed sources while retaining later live events', async (t) => {
@@ -846,18 +1151,19 @@ test('Dashboard binds stored, keyboard and programmatic selection to the same na
     assertSelected('updates');
     assert.equal(document.activeElement.id, 'dashboard-tab-updates');
     assert.deepEqual(changes, ['costs', 'updates'], 'one key gesture causes one domain load');
-    dashboard.activateTab('activity');
+    dashboard.activateTab('evolution');
+    assertSelected('evolution');
+    const evolution = dashboard.page.querySelector('#dashboard-tab-evolution');
+    // Home goes to the list's first row, Activity (owner 27.11.2026).
+    await strip.fire('keydown', { target: evolution, key: 'Home', preventDefault() {} });
     assertSelected('activity');
-    const activity = dashboard.page.querySelector('#dashboard-tab-activity');
-    await strip.fire('keydown', { target: activity, key: 'Home', preventDefault() {} });
-    assertSelected('logs');
     const count = changes.length;
     dashboard.activateTab('not-a-tab');
-    assertSelected('logs');
+    assertSelected('activity');
     assert.equal(changes.length, count);
     dashboard.destroy();
     await strip.fire('click', { target: costs });
-    assertSelected('logs');
+    assertSelected('activity');
 });
 
 test('Logs files a wake-up group under Consciousness with its label, from the origin fact on its frames', async (t) => {
@@ -878,7 +1184,58 @@ test('Logs files a wake-up group under Consciousness with its label, from the or
     assert.equal(card('wake-1').querySelector('.log-name').textContent, 'Consciousness');
     assert.equal(card('turn-2').dataset.category, 'tasks');
     assert.equal(card('turn-2').querySelector('.log-name').textContent, 'Task');
-    assert.equal(card('turn-2').querySelector('.log-task').textContent, 'turn-2');
+    assert.deepEqual([card('turn-2').querySelector('.log-task').textContent, card('turn-2').querySelector('.log-facts').textContent], ['', 'task turn-2']);
+});
+
+test('Logs names a card by its work and keeps a wake\'s or a typed run\'s origin beside the name', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    const named = (id, name) => ({ work_id: id, name, episode: { task_id: id, live: true } });
+    const works = [named('wake-1', 'Morning review of open work'), named('rev-1', 'Check the release'), named('turn-2', 'Release notes')];
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: { latest: () => ({ works }) } });
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'wake-1', initiator: 'consciousness', phase: 'running', ts: '2026-09-16T12:00:00Z' } });
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'rev-1', task_type: 'review', phase: 'running', ts: '2026-09-16T12:00:01Z' } });
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'turn-2', task_type: 'task', phase: 'running', ts: '2026-09-16T12:00:02Z' } });
+    await settle();
+    const head = (id) => ['.log-name', '.log-task'].map((part) => mount.querySelector('#log-entries').children
+        .find((node) => node.dataset.taskGroup === id).querySelector(part).textContent);
+    // Under All a wake still says it is one, a review that it is one; the generic Task gives its place to the name.
+    assert.deepEqual(head('wake-1'), ['Consciousness', 'Morning review of open work']);
+    assert.deepEqual(head('rev-1'), ['Review', 'Check the release']);
+    assert.deepEqual(head('turn-2'), ['Release notes', '']);
+});
+
+test('Logs heads follow the state read: a name that comes after the events, a rename, never lost to a retired read', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    // The history arrives before the first state read has applied (a cold load, a reconnect).
+    routes.set(logUrl('events'), response({ entries: [{ type: 'task_heartbeat', task_id: 'root-1', phase: 'running', ts: '2026-11-26T13:00:00Z' }] }));
+    for (const name of ['tools', 'progress']) routes.set(logUrl(name), response({ entries: [] }));
+    routes.set(logUrl('supervisor'), response({ entries: [{ type: 'cancel_intent', event: 'requested', task_id: 'root-1', ts: '2026-11-26T13:00:01Z' }] }));
+    const reads = createStateSnapshotSequencer(() => {});
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: reads });
+    for (let turn = 0; turn < 6; turn += 1) await settle();
+    const rows = () => mount.querySelector('#log-entries').children;
+    const card = () => rows().find((node) => node.dataset.taskGroup === 'root-1');
+    const stop = () => rows().find((node) => !node.dataset.taskGroup);
+    const heads = () => [card().querySelector('.log-name').textContent, stop().querySelector('.log-task').textContent];
+    assert.deepEqual(heads(), ['Task', ''], 'no read has named the task yet');
+    const opened = card();
+    opened.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: opened });
+    opened.querySelector('summary').focus();
+    const read = (name) => reads.apply(reads.begin(), { works: [{ work_id: 'root-1', name, episode: { task_id: 'root-1', live: true } }] });
+    read('Release notes');
+    assert.deepEqual(heads(), ['Release notes', 'Release notes'], 'the read names both heads in place');
+    assert.equal(card(), opened, 'the same card');
+    assert.equal(opened.open, true, 'still open');
+    assert.equal(globalThis.document.activeElement, opened.querySelector('summary'), 'the focus stays');
+    read('Release notes for 7.13');
+    assert.deepEqual(heads(), ['Release notes for 7.13', 'Release notes for 7.13'], 'a rename is said');
+    // A reconnect retires the read; an event meanwhile keeps the name it had.
+    reads.retire();
+    ws.emit('log', { data: { type: 'task_heartbeat', task_id: 'root-1', phase: 'running', ts: '2026-11-26T13:00:05Z' } });
+    await settle();
+    assert.deepEqual(heads(), ['Release notes for 7.13', 'Release notes for 7.13'], 'a retired read takes no name away');
 });
 
 test('Logs keeps the executor chip quiet and prints its detail sentence as text (#360 A)', async (t) => {
@@ -1066,13 +1423,13 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     assert.deepEqual(chip(rowOf(mount, 'failed-root')), { text: 'Failed', phase: 'error',
         label: 'Task status: Failed, Finalizing…', secondary: 'Finalizing…' });
     assert.doesNotMatch(rowOf(mount, 'failed-root').textContent, /running/, 'the outcome replaces the occupancy word');
-    assert.match(rowOf(mount, 'failed-root').textContent, /· task · 9s/);
+    assert.match(rowOf(mount, 'failed-root').textContent, / · 9s/);
     assert.deepEqual(chip(rowOf(mount, 'done-root')).text + chip(rowOf(mount, 'done-root')).secondary, 'DoneFinalizing…');
     assert.deepEqual(chip(rowOf(mount, 'warn-root')), { text: 'Done with warnings', phase: 'warn',
         label: 'Task status: Done with warnings', secondary: '' });
     assert.equal(chip(rowOf(mount, 'cancelled-root')).text, 'Stopped');
     // No known outcome: the queue's own words, exactly as before.
-    for (const [id, word] of [['live-root', /Working · task · 9s/], ['queued-root', /Queued work[\s\S]*Queued · task/]]) {
+    for (const [id, word] of [['live-root', /Working · 9s/], ['queued-root', /Queued work[\s\S]*Queued/]]) {
         assert.equal(chip(rowOf(mount, id)), null, id);
         assert.match(rowOf(mount, id).textContent, word);
     }
@@ -1254,19 +1611,19 @@ test('A retried row says only what the read of its current attempt says, and kee
     // Done · Finalizing… nor that Paused is the running attempt's state. Each row says it is unconfirmed beside the
     // running attempt's own time and ranks by the queue, so no Paused group forms.
     for (const id of ['old-thinking', 'old-ending', 'old-paused']) {
-        assert.equal(sub(id), 'Activity unconfirmed · task · 9s', id);
+        assert.equal(sub(id), 'Activity unconfirmed · 9s', id);
         assert.equal(chip(rowOf(mount, id)), null, id);
     }
     assert.equal(section(mount, 'queue').querySelector('details[data-open-key="paused"]'), null);
     // Both reads name one attempt: the census's word or outcome and the queue's time stand together.
-    assert.equal(sub('agreed'), 'Thinking · task · 9s');
+    assert.equal(sub('agreed'), 'Thinking · 9s');
     const kept = chip(rowOf(mount, 'kept-ending'));
     assert.deepEqual([kept.text, kept.secondary], ['Done', 'Finalizing…']);
-    assert.match(sub('kept-ending'), / · task · 9s/);
+    assert.match(sub('kept-ending'), / · 9s/);
     // The census already speaks for attempt 2 while the queue still times attempt 1: the word stays, the time goes.
-    assert.equal(sub('ahead'), 'Thinking · task');
+    assert.equal(sub('ahead'), 'Thinking');
     // A legacy member has no attempt witness: keep its own phase without joining a clock or borrowing the root's attempt.
-    assert.equal(sub('helper'), 'Thinking · task');
+    assert.equal(sub('helper'), 'Thinking');
     assert.deepEqual(control('helper'), [undefined, undefined, undefined, 'Stop…']);
     // Every control keeps its target and rights: each running root's Stop, the paused row's Resume.
     for (const id of ['old-thinking', 'old-ending', 'kept-ending', 'ahead']) assert.deepEqual(control(id), control('agreed'), id);
