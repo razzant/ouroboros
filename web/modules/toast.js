@@ -257,11 +257,14 @@ function fadeCutWords(stack, scrolls) {
 }
 
 // The page's stack ends above the screen's bottom and scrolls past it (style.css); cut there, it is reached by
-// keyboard too, as a wide table is (docs/DESIGN.md). Measured when a notice comes or goes, when the column's box
-// changes size and while it scrolls; room stacks keep their place.
+// keyboard too, as a wide table is (docs/DESIGN.md). Cut means a notice lies beyond the column's window, above it once
+// read down or below its end: the padding under the last notice is its shadow's room, not words to scroll to.
+// Measured when a notice comes or goes, when the column's box changes size and while it scrolls; room stacks keep
+// their place.
 function markCut(stack) {
     if (stack.id !== 'toast-stack') return;
-    const cut = stack.scrollHeight > stack.clientHeight;
+    const last = [...(stack.children || [])].reverse().find((toast) => !toast.classList?.contains('is-hiding'));
+    const cut = stack.scrollTop > 0.5 || (Boolean(last) && last.offsetTop + last.offsetHeight > stack.clientHeight + 0.5);
     fadeCutWords(stack, cut);
     if (cut === stack.hasAttribute('tabindex')) return;
     if (cut) {

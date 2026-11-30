@@ -2378,6 +2378,43 @@ def test_a_notice_held_by_a_modal_over_search_is_placed_as_the_modal_closes(toas
     assert closed['close']['hit'], ("the search's close keeps its press", facts)
 
 
+# The page's stack as a scroll region (toast.js `markCut`) and whether its empty shadow room takes a press: beside the
+# notice in the column's inline padding, and just below it.
+REGION = """() => { const stack = document.getElementById('toast-stack'), toast = stack.querySelector('.toast');
+    const s = stack.getBoundingClientRect(), t = toast.getBoundingClientRect();
+    const takes = (x, y) => { const at = document.elementFromPoint(x, y); return Boolean(at) && stack.contains(at); };
+    const side = document.documentElement.dir === 'rtl' ? t.right + (s.right - t.right) / 2 : s.left + (t.left - s.left) / 2;
+    return { tabindex: stack.getAttribute('tabindex'), role: stack.getAttribute('role'), beside: takes(side, t.top + t.height / 2),
+        below: t.bottom + 6 < s.bottom ? takes(t.left + t.width / 2, t.bottom + 6) : null, stack: s.toJSON(), toast: t.toJSON() }; }"""
+
+
+def test_one_whole_notice_below_a_sheet_is_no_scroll_region(toast_ui, tmp_path):
+    """A column whose notices all stand whole on the screen is no scroll region: no Tab stop, and its empty shadow room
+    takes no press, also where the room below an open sheet is only a little taller than its one notice (toast.js
+    `markCut`: the padding below the last notice is its shadow's room, not words to scroll to)."""
+    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
+    name = f'toast-no-region-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        _search(page, 'reeds')
+        _notice(page, 'A page notice.')
+        page.evaluate(FRAMES)
+        facts['room'] = page.evaluate(PLACED)
+        top, height = facts['room']['stack']['top'], facts['room']['notices'][0]['box']['height']
+        # A keyboard that leaves the notice 24 px more than its own height below the sheet: less than its shadow's room.
+        _screen(page, int(top + height + 18 + 24))
+        facts['tight'] = {**page.evaluate(PLACED), 'region': page.evaluate(REGION), 'waits': page.evaluate(WAITS)}
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    tight = facts['tight']
+    assert not tight['waits'] and tight['stack']['top'] >= tight['sheet']['bottom'], ('the case: whole below the sheet', facts)
+    _whole_on_screen(tight)
+    region = tight['region']
+    assert region['tabindex'] is None and region['role'] is None, ('one whole notice is no Tab stop', facts)
+    assert not region['beside'] and not region['below'], ('its shadow room takes no press', facts)
+
+
 def test_an_arriving_notice_keeps_the_readers_place_in_a_lowered_column(toast_ui, tmp_path):
     """A reader scrolled down the page's column of notices, lowered below an open search, keeps their place when
     another notice arrives (toast.js measures the stack's own place without losing the column's scroll)."""
