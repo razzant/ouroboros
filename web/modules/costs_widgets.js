@@ -16,7 +16,7 @@
 // absent card proves neither that its skill is off nor that it exists. The card a changed widget leaves behind stays in
 // view while its frame stops, saying Stopping and taking no input; nothing on it reaches the fresh card of its key.
 import { apiClient } from './api_client.js';
-import { openSkillWidgets } from './contributions.js';
+import { isPlaceChange, openSkillWidgets } from './contributions.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad } from './holds.js';
 import { controlIcon } from './page_icons.js';
 import { errorWords, escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
@@ -366,7 +366,7 @@ export function mountCostsWidgets(host, { ws = null, client = apiClient, holds =
     });
     const offs = ws?.on ? [
         ws.on('message', (msg) => messageHandlers.forEach((handler) => handler(msg))),
-        ws.on('extension_lifecycle', () => { read(); }),
+        ws.on('extension_lifecycle', (frame) => { if (!isPlaceChange(frame)) read(); }),
         ws.on('open', () => { read(); }),
     ] : [];
 

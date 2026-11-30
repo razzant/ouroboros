@@ -838,12 +838,12 @@ def edit_place(drive_root: Any, place_id: str, action: str, *, author: str,
         raise PlaceError("place_owner_confirmation_required", "owner_accounts",
                          "Confirm this account from the owner's door or the place sheet.")
 
-    was: list[str] = []
+    was: list[tuple[str, str, str]] = []
 
     def change(old: Place | None) -> Place | None:
         if old is None:
             raise PlaceError("place_not_found", "place_id")
-        was[:] = [old.state]
+        was[:] = [(old.state, old.connector, old.conversation_id)]
         for name, args in changes:
             if name not in _CHOICE_ACTIONS:
                 old = _change_place(old, name, author, args)
@@ -862,10 +862,17 @@ def edit_place(drive_root: Any, place_id: str, action: str, *, author: str,
         return choice
     place = _write(drive_root, place_id, change, expected_revision, choose, author, by)
     if (author == AUTHOR_OWNER and place is not None and place.connector == "ouroboros" and was
-            and was[0] != STATE_ACTIVE and place.state == STATE_ACTIVE):  # my human made a link's place Active again
+            and was[0][0] != STATE_ACTIVE and place.state == STATE_ACTIVE):  # my human made a link's place Active again
         from ouroboros.peer_replies import resume_returned
 
         resume_returned(drive_root, link_id=place.conversation_id)  # what that link is still owed goes now
+    if was and was[0][1] == "ouroboros" and (place is None or place.state != was[0][0]):
+        try:
+            from ouroboros import peer_ssh_manager
+
+            peer_ssh_manager.sync_place(drive_root, place_id, link_id=was[0][2])
+        except Exception:  # noqa: BLE001 - place edit already landed; holder reconciles on next sync
+            pass
     return place
 
 

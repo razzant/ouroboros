@@ -2474,7 +2474,13 @@ Only me permits its work requests here, Other people too permits messages only. 
 the other side’s choice at introduction is not live permission. Its suggested rule is Ouroboros’s until edited;
 the later switch changes work requests without gating messages. A linked Ouroboros also appears in its assigned
 circle; the rule edit keeps the draft and shows the saved rule if it changed elsewhere. Open work opens the room the
-latest accepted work’s record names. Then one
+latest accepted work’s record names. Introduce has one optional SSH name: filled, it connects over
+the owner's own ssh and shows both computers' codes, They match confirming both only while they agree (a code it
+cannot read there holds They match); I have an invitation asks for it when the invitation comes from
+another computer. A cross-machine row adds Channel above Link, with Reconnect when the channel is not up or its
+last check failed. Channel reports transport, not permission or a Stop receipt; a receiver
+says its letters door is listening. Pause holds letters and new work; a confirmed channel stays, opening at
+launch or by Reconnect unless Panic holds, for Stop of accepted work and its state-only read-back. Then one
 card: circles in the owner's order, one open, then “Not in a circle” (open while
 no circle exists). An open circle shows its words whole in their author's voice (owner tint for
 the owner's only), Edit (name, words, model, Delete), Add a place and its rows; Delete names how many
