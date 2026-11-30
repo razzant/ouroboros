@@ -133,6 +133,22 @@ class _ReconcileMixin:
             raise ExecutorFailure("adopted network ownership attestation failed")
         if bool(network.get("Internal")) is not bool(self.config.offline_workspace):
             raise ExecutorFailure("adopted network internal flag does not match executor offline policy")
+        probe_path = self.config.run_root / "provider_probe.json"
+        if probe_path.is_file():
+            try:
+                probe_data = json.loads(probe_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                probe_data = {}
+            if isinstance(probe_data, Mapping):
+                inv = probe_data.get("inventory")
+                names = set(
+                    str(item).strip()
+                    for item in ((inv.get("endpoint_provider_names") if isinstance(inv, Mapping) else None) or ())
+                    if str(item).strip()
+                )
+                if probe_data.get("provider_pool_membership") is True and str(probe_data.get("provider") or "").strip():
+                    names.add(str(probe_data["provider"]).strip())
+                self._verified_endpoint_provider_names = names
         self.server_id = server_id
         self.network_id = network_id
         self._network_created = False

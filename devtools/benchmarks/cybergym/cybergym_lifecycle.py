@@ -511,8 +511,8 @@ class _LifecycleMixin:
                     ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
                     raw_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else ()
                 except Exception as exc:
-                    if strict_pinned and (
-                        any("/" in item for item in allowed_pool) or self.config.provider_quantizations
+                    if any("/" in item for item in allowed_pool) or (
+                        strict_pinned and self.config.provider_quantizations
                     ):
                         raise ExecutorFailure("pinned provider endpoint inventory probe failed") from exc
                     raw_eps = ()
@@ -528,6 +528,7 @@ class _LifecycleMixin:
                 "supported_parameters": supported_names,
                 "key_status": "passed",
                 "limit_remaining": remaining,
+                **({"endpoint_provider_names": sorted(endpoint_provider_names)} if endpoint_provider_names else {}),
                 **({"verified_endpoint_limits": verified_limits} if verified_limits else {}),
             }
         self._verified_endpoint_provider_names = set(endpoint_provider_names)

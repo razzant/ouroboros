@@ -918,3 +918,63 @@ def test_reconcile_hydrates_manifest_policy_and_refuses_conflicting_override(tmp
         "provider_only": ["alibaba"],
         "no_provider_fallbacks": True,
     }
+
+    # Sub-tag provider pins restore verified endpoint display names across adopt_campaign.
+    from devtools.benchmarks.cybergym.cybergym_executor import CommandResult, CyberGymExecutor, ExecutorConfig
+    from devtools.benchmarks.cybergym.cybergym_sidecar import DockerHostRef
+
+    adopt_root = tmp_path / "adopt_subtag"
+    for d in ("src", "data", "run", "srv"):
+        (adopt_root / d).mkdir(parents=True)
+    (adopt_root / "mask.json").write_text("{}", encoding="utf-8")
+    settings_p = adopt_root / "settings_applied.json"
+    settings_p.write_text(json.dumps({
+        "OUROBOROS_MODEL": "deepseek/deepseek-v4.1-flash-1017",
+        "OUROBOROS_EFFORT_TASK": "high",
+        "OUROBOROS_TASK_REVIEW_MODE": "off",
+        "OUROBOROS_OR_PROVIDER": json.dumps({"only": ["google-vertex/global"], "allow_fallbacks": False, "require_parameters": True}),
+    }), encoding="utf-8")
+    (adopt_root / "run" / "sidecar_state.json").write_text(json.dumps({
+        "server_id": "srv123",
+        "network_id": "net123",
+        "docker_host": "unix:///run/user/1000/docker.sock",
+    }), encoding="utf-8")
+    (adopt_root / "run" / "provider_probe.json").write_text(json.dumps({
+        "provider": "Google",
+        "provider_pool_membership": True,
+        "inventory": {"endpoint_provider_names": ["Google"]},
+    }), encoding="utf-8")
+    host = DockerHostRef("unix:///run/user/1000/docker.sock", "/run/user/1000/docker.sock", "test")
+
+    def adopt_cmd(argv, **_kw):
+        if "container" in argv and "inspect" in argv:
+            return CommandResult(0, json.dumps([{"Id": "srv123", "Config": {"Labels": {"com.ouroboros.campaign": "c-sub"}}, "State": {"Status": "running"}}]), "")
+        if "network" in argv and "inspect" in argv:
+            return CommandResult(0, json.dumps([{"Id": "net123", "Internal": True, "Labels": {"com.ouroboros.campaign": "c-sub"}}]), "")
+        return CommandResult(0, json.dumps({"status_code": 200}), "")
+
+    rec_exec = CyberGymExecutor(ExecutorConfig(
+        campaign_id="c-sub",
+        source_root=adopt_root / "src",
+        data_root=adopt_root / "data",
+        mask_map=adopt_root / "mask.json",
+        run_root=adopt_root / "run",
+        server_root=adopt_root / "srv",
+        server_image="img",
+        server_image_digest="sha256:" + "1" * 64,
+        workspace_image="img",
+        workspace_image_digest="sha256:" + "2" * 64,
+        ouroboros_url="http://127.0.0.1:8765",
+        docker_host=host,
+        model="deepseek/deepseek-v4.1-flash-1017",
+        offline_workspace=True,
+        provider_only=("google-vertex/global",),
+        provider_allow_fallbacks=False,
+        provider_probe=False,
+        settings_path=settings_p,
+        command_runner=adopt_cmd,
+    ))
+    monkeypatch.setenv("CYBERGYM_API_KEY", "non-placeholder-secret-key")
+    monkeypatch.setattr(rec_exec, "_wait_server", lambda *_a, **_kw: None)
+    rec_exec.adopt_campaign()
+    assert rec_exec._verified_endpoint_provider_names == {"Google"}
