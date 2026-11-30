@@ -173,6 +173,26 @@ def test_only_this_machines_disk_numbers_stand_in_any_other_storage_fact_is_comp
     assert short["bytes"] == 4_096 and short["disk_read_at"] == "now"
 
 
+def test_the_sqlite_gate_and_the_content_hashes_stand_in_so_two_machines_frames_compare():
+    """r11 (CI run 46296967029): its frame was 185 characters longer than this Mac's, by the runtime facts' ``wal_gate``
+    (that SQLite lacks the WAL-reset fix), and the checkpoint and WORLD hashes that the repository path, OS, user and
+    date feed differed. Requests that differ only there normalize to the same text; any other fact stays compared."""
+    def request(gate, digest, boot="ok"):
+        vitals = {"runtime": "python 3.10.22, sqlite 3.45.1", **({"wal_gate": gate} if gate else {}), "boot": boot}
+        facts = {"context_captured_at": "2026-01-01T00:00:00+00:00", "repo_dir": "/r", "drive_root": "/d/data",
+                 "git_head": "ab" * 20, "git_branch": "feat/x", "runtime_env": {"platform": "linux"}, "vitals": vitals}
+        system = (f"Head.\n{json.dumps(facts, ensure_ascii=False, separators=(',', ':'))}\nread_file(root='artifact_store', "
+                  f"path='source_handles/context_checkpoints/host-world-{digest}.md')\n"
+                  f"memory_read(source='world', version='{digest[::-1]}')")
+        return [{"role": "system", "content": system}, {"role": "user", "content": "Work."}]
+
+    mac = reference.machine_free(request("", "c2" * 32))
+    ci = reference.machine_free(request("WAL needs a SQLite with the WAL-reset fix (3.51.3+)", "8f" * 32))
+    assert mac == ci and "wal_gate" not in mac[0]["content"] and mac[0]["content"].count("0" * 64) == 2
+    assert json.loads(mac[0]["content"].split("\n")[1])["vitals"] == {"runtime": "python, sqlite", "boot": "ok"}
+    assert reference.machine_free(request("", "c2" * 32, boot="late")) != mac  # any other runtime fact stays compared
+
+
 def test_a_frame_over_36808_is_said_with_its_memory_limit_never_failed():
     assert reference.limit_note("mature", "gemma4", {"M_test": 20_000}) is None
     assert reference.limit_note("mature", "gemma4", {"M_test": 19_858}) == \
@@ -593,11 +613,14 @@ def _profiles(overflow):
                                                                 "window": 80_000, "deficit": 3_893}}, (0, 1)),
     ({"refused": "provider_unavailable", "W": None}, (2, 2)),  # Astra r2: 0 and 1, the codes of a working lane
     ({"refused": "context_overflow", "W": 60_000}, (2, 2)),  # the word without the numbers that show it
-    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": []}, (1, 1)),  # it started: not refused
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": []}, (0, 1)),  # r11: its work moved
+    ({"W": 70_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline"}, (1, 0)),  # it fit
 ])
-def test_an_overflow_is_confirmed_only_by_a_refusal_for_its_size(monkeypatch, tmp_path, capsys, overflow, codes):
-    """(г) r6: memory over M(W) passes the ordinary run only refused for its size, by its numbers, and fails the
-    negative control the same way; a refusal for anything else measured nothing: exit 2 in both."""
+def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(monkeypatch, tmp_path, capsys, overflow,
+                                                                              codes):
+    """(г) r6, r11: memory over M(W) passes the ordinary run refused for its size, by its numbers, or with its work moved
+    to a source, and fails the negative control the same way; a start that fits fails the ordinary run; a refusal for
+    anything else measured nothing: exit 2 in both."""
     monkeypatch.setattr(reference, "MODELS", {"qwen35": reference.MODELS["qwen35"]})
     monkeypatch.setattr(reference, "read_pin", lambda *_args, **_kwargs: b"")
     monkeypatch.setattr(reference, "reference_counter", lambda _assets, _bos: (None, lambda text: len(text) // 3))
@@ -609,4 +632,4 @@ def test_an_overflow_is_confirmed_only_by_a_refusal_for_its_size(monkeypatch, tm
         result, err = reference.main(), capsys.readouterr().err
         assert result == code, err
         assert code != 2 or f"other than its size: {overflow['refused']}" in err
-        assert (code, mode) != (1, []) or "memory over M(W) was not refused for its size" in err
+        assert (code, mode) != (1, []) or "memory over M(W) fit; the lane cannot see an overflow" in err

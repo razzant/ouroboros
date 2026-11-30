@@ -17,7 +17,7 @@ tools they register stand in the start. A second start on the same installation 
 cold recount, a request read as the first's. Profiles: fresh memory; mature gibberish (Cyrillic, Latin, JSON) just
 under M_test = min(20 000, M(W) of its measured frame) (less beside a frame over 36 808: said, not failed), where
 the knowledge index must yield to its outline; the same memory in an active mark beside the room's chronicle; and
-memory over this frame's measured M(W), a negative control whose start must be refused for its size, by its numbers.
+memory over this frame's measured M(W), a negative control refused for its size, by its numbers, or its work moved.
 It neither connects to a model nor qualifies any serving tokenizer or window; the report holds numbers and hashes,
 never prompt text. The pinned public anti-slop text is installed as an enabled, reviewed Hub skill of the synthetic
 profile, so the product draws its card and body: never run.
@@ -37,6 +37,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -94,15 +95,15 @@ def memory_limit(window: int, frame: int, extra: int = 0) -> int:
 
 FRAME_LIMIT = WINDOW - REPLY_FLOOR - work_floor(WINDOW) - MEMORY_CHOICE  # 36 808: the frame that leaves 20 000
 PROMISED_M = memory_limit(WINDOW, FRAME_LIMIT)  # 20 000: the memory promised beside a frame at its allowance
-# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r9: 29.11.2026,
-# ouroboros 1697e038, three runs. It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150); a
-# change growing it more takes the tokens from M(W) and re-measures these numbers, date and commit, in its PR.
+# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r11: 30.11.2026,
+# ouroboros 199720c3, three runs (spread 0). It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most
+# 150); a change growing it more takes the tokens from M(W) and re-measures these numbers, date and commit, in its PR.
 FRAME_PARTS = ("governance", "round_facts", "notices", "extension_tools", "rest")
 FRAME_REFERENCE = {
-    "qwen35": {"F": 35_267, "governance": 17_990, "round_facts": 554, "notices": 54, "extension_tools": 323,
-               "rest": 16_346},
-    "gemma4": {"F": 36_121, "governance": 18_339, "round_facts": 591, "notices": 60, "extension_tools": 450,
-               "rest": 16_681},
+    "qwen35": {"F": 35_356, "governance": 17_989, "round_facts": 554, "notices": 54, "extension_tools": 323,
+               "rest": 16_436},
+    "gemma4": {"F": 36_203, "governance": 18_338, "round_facts": 591, "notices": 60, "extension_tools": 450,
+               "rest": 16_764},
 }
 FRAME_TOLERANCE = 50
 
@@ -236,8 +237,7 @@ def install_instruction(drive, raw):
     return found[0]
 
 
-_CYRILLIC = "абвгдежзийклмнопрстуфхцчшщыьэюя"
-_LATIN = "abcdefghijklmnopqrstuvwxyz"
+_CYRILLIC, _LATIN = "абвгдежзийклмнопрстуфхцчшщыьэюя", "abcdefghijklmnopqrstuvwxyz"
 
 
 def _letters(seed: bytes, alphabet: str, count: int) -> list:
@@ -389,8 +389,7 @@ def memory_spans(observed):
         if len(rules) != 1:
             raise ValueError("the owner rules section was not captured exactly once")
         spans["owner_rules"] = rules[0].full_text
-    shown = [span for span in marks if span and span in observed["room"]]  # the planner renders several levels
-    if shown:
+    if shown := [span for span in marks if span and span in observed["room"]]:  # the planner renders several levels
         if len(shown) != 1 or observed["room"].count(shown[0]) != 1:
             raise ValueError("ambiguous marks in the selected room")
         spans["marks"] = shown[0]
@@ -530,6 +529,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
                "extension_tools": extension_tools}
     with (patch.object(config, "DATA_DIR", drive), patch.object(context, "utc_now_iso", return_value=WHEN.isoformat()),
           patch("ouroboros.memory.utc_now_iso", return_value=WHEN.isoformat()),
+          patch("ouroboros.context_view_facts.utc_now_iso", return_value=WHEN.isoformat()),  # r11: "measured … UTC"
           patch.object(send_clock, "_now", return_value=WHEN),
           patch.object(local_model, "local_dispatch_port", return_value=PORT),
           patch.object(local_model, "get_manager", return_value=manager),
@@ -555,7 +555,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         rows = plan.messages_for("nano")
         if plan.initial_mode != "nano" or system_text(rows) not in projections:
             raise ValueError(f"the start did not select and render Nano ({plan.initial_mode!r})")
-        cold = counted[before_plan:]  # the cold start's count of its uncut request, when the route had no witness
+        cold = counted[before_plan:]  # the plan's: a cold route's uncut request, then a refused minimum view (r11)
         call, message, passes = first_round(llm, registry, ctx, plan, tools, task, drive)
         from ouroboros.capability_breakage import START_KIND
         from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY as KIND
@@ -564,7 +564,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         results["host_rows"] = {name: [row["content"] for row in call.messages if row.get(KIND) == kind]  # by maker
                                 for name, kind in (("notices", START_KIND), ("round_facts", CONTEXT_FACTS_NAME))}
         round_facts = {"cold_count": cold[0] if cold else None, "counts": counted[len(cold) + before_plan:],
-                       "sent": len(sent), "passes": passes}
+                       "sent": len(sent), "passes": passes, "plan_counts": len(cold)}
         results.update(plan=call.context_fit_plan, round=round_facts, prepared={})
         if not sent:
             usage = call.accumulated_usage
@@ -629,7 +629,7 @@ def measure_governance(count, rows, tools, governance, grow=False):
 
 def machine_free(rows):
     """The request with this machine's own strings (paths, git head and branch, platform, disk numbers, runtime
-    versions: these known runtime facts, any other stays compared, r6) as stand-ins: frames compare across machines."""
+    versions, SQLite gate, hashes: known facts, any other stays compared, r6) as stand-ins: frames compare across machines."""
     index = next(i for i, row in enumerate(rows) if row["role"] == "system")
     lines = rows[index]["content"].split("\n")
     at = next((i for i, line in enumerate(lines) if line.startswith('{"context_captured_at"')), None)
@@ -643,12 +643,13 @@ def machine_free(rows):
     disk = facts["storage"] if isinstance(facts.get("storage"), dict) else {}  # its other facts stay compared (r6)
     disk.update({key: 0 for key in ("free_bytes", "free_gb", "volume_total_bytes", "volume_total_gb") if key in disk})
     facts["git_branch"], facts["runtime_env"]["platform"] = "main", "linux"
-    if "runtime" in (facts.get("vitals") or {}):
-        facts["vitals"]["runtime"] = "python, sqlite"
+    if isinstance(facts.get("vitals"), dict):  # r11: no SQLite gate (whether its WAL-reset fix is there; CI's lacks it)
+        facts["vitals"] = {k: "python, sqlite" if k == "runtime" else v for k, v in facts["vitals"].items() if k != "wal_gate"}
     lines[at] = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
     text = "\n".join(lines)
     for value, stand_in in sorted(found, key=lambda pair: -len(pair[0])):
         text = text.replace(value, stand_in) if value else text
+    text = re.sub(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", "0" * 64, text)  # r11: hashes of paths, OS, user, date
     return [*rows[:index], {**rows[index], "content": text}, *rows[index + 1:]]
 
 
@@ -926,11 +927,11 @@ def main():
                        f"https://raw.githubusercontent.com/razzant/OuroborosHub/{HUB_REVISION}/skills/anti-slop/SKILL.md",
                        args.fetch)
         from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS, _reply_floor
+        from ouroboros.utils import get_git_info
 
         if NANO_MIN_HEADROOM_TOKENS != REPLY_FLOOR or _reply_floor(65_536, True)[1] != REPLY_FLOOR:
             raise ValueError("the shipped Nano reply floor differs from this lane's R")
-        instruction = reference_instruction(raw)
-        text = working_text(counters, work_floor(WINDOW))
+        instruction, text = reference_instruction(raw), working_text(counters, work_floor(WINDOW))
         grow = args.negative_control == "growth"
         report = {"window": WINDOW, "reply_floor": REPLY_FLOOR, "work_floor": work_floor(WINDOW),
                   "memory_choice": MEMORY_CHOICE, "frame_limit": FRAME_LIMIT, "promised_memory": PROMISED_M,
@@ -940,7 +941,7 @@ def main():
                                     "asset_sha256": {asset: pin[1] for asset, pin in pins.items()}}
                              for name, (repo, revision, _, pins) in MODELS.items()},
                   "anti_slop_hub_revision": HUB_REVISION, "reference_dependencies": REFERENCE_DEPS,
-                  "work_sha256": sha(text.encode()), "profiles": {}}
+                  "commit": get_git_info(ROOT)[1], "work_sha256": sha(text.encode()), "profiles": {}}
         errors = []
         fresh = report["profiles"]["fresh"] = run_profile("fresh", counters, text, instruction, sizes={}, again=True,
                                                           dump=args.dump)
@@ -968,15 +969,14 @@ def main():
                     mature["growth_control"] = {key: framed.get(key) for key in ("F", "governance", "governance_parts")}
                 if framed.get("governance") is not None:
                     errors += [f"mature/{model}: {e}" for e in frame_problems(framed, model)]
-                # (г) The same profile with its memory over this frame's M(W): its start is refused for its size, with
-                # the numbers that show it (r6); a refusal for anything else stops the lane in either mode (exit 2).
+                # (г) The same profile with its memory over this frame's M(W) loses the guarantee: refused for its size, by
+                # its numbers (r6), or its work moved to a source (r11); any other refusal stops the lane (exit 2).
                 overflow = at_limit("overflow", model, over=OVERFLOW_MARGIN, probe=probe)[0]
                 problems = fit_problems(overflow)
                 if args.negative_control == "overflow":
                     errors += [f"overflow/{model}: {e}" for e in problems]
-                elif not overflow.get("refused"):
-                    errors.append(f"overflow/{model}: memory over M(W) was not refused for its size "
-                                  f"({'; '.join(problems) or 'it fit'}); the lane cannot see an overflow")
+                elif not problems:
+                    errors.append(f"overflow/{model}: memory over M(W) fit; the lane cannot see an overflow")
             # (д) The promised memory in an active mark beside the room's chronicle: a cold count must see the room.
             # Its frame holds the chronicle, so the governance ratchet stays the mature profile's.
             marked, lines, _probe = at_limit("marked", model, sizes=marked_sizes, part="mark")
