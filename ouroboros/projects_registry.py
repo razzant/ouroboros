@@ -35,9 +35,6 @@ from ouroboros.utils import atomic_write_json, json_snapshot, read_json_dict, ut
 log = logging.getLogger(__name__)
 
 _BINDINGS_NAME = "project_task_bindings.json"
-# Additive schema: unstamped rows are version 0; reconstructed rows may lack
-# optional provenance fields, whose defaults must remain compatible.
-_REGISTRY_SCHEMA_VERSION = 2
 # Bindings optionally retain source_text, source_projectable, measured source_attachments, source_channel,
 # source_text_placeholder and a card answer's typed source_input. origin_absent records an explicitly absent opening.
 _BINDINGS_SCHEMA_VERSION = 1
@@ -1113,14 +1110,14 @@ def create_project(
 
 
 def update_project(
-    drive_root: Any, project_id: str, *, only_if_empty: tuple = (),
-    admission_basis: Optional[dict] = None, return_changed: bool = False, **updates: Any,
+    drive_root: Any, project_id: str, *, only_if_empty: tuple = (), admission_basis: Optional[dict] = None,
+    return_changed: bool = False, lock_wait_sec: float = 4.0, **updates: Any,
 ) -> Optional[Dict[str, Any] | tuple[Dict[str, Any], bool]]:
     """Update metadata, including ``closed={at, by, note}`` or None to reopen.
     Provenance/clone_url/trusted_at are historical attach facts, not live Git data.
-    ``only_if_empty`` compares under the writer lock (a recorded ``no_folder`` is a set folder choice);
-    ``return_changed`` also returns whether it wrote. The folder's own rules (a temporary copy, an
-    unchosen folder over ``no_folder``) raise from ``apply_folder``, writing nothing."""
+    ``only_if_empty`` compares under the writer lock (a recorded ``no_folder`` is a set folder choice), which
+    ``lock_wait_sec`` waits for; ``return_changed`` also returns whether it wrote. The folder's own rules (a
+    temporary copy, an unchosen folder over ``no_folder``) raise from ``apply_folder``, writing nothing."""
     pid = sanitize_project_id(project_id)
     if not pid:
         return None
@@ -1133,7 +1130,7 @@ def update_project(
         # server._latest_project_task_result before its bounded scan).
         "last_task_result_id",
     }
-    with _file_write_lock(_registry_path(drive_root)):
+    with _file_write_lock(_registry_path(drive_root), timeout_sec=lock_wait_sec):
         if admission_basis is not None:
             with project_admission_guard(drive_root, admission_basis):
                 pass  # the writer lock keeps this comparison valid through _save
@@ -1219,13 +1216,9 @@ def complete_project_deletion(drive_root: Any, project_id: str) -> Optional[Dict
             entry["tombstoned_at"] = utc_now_iso()
             entry["delete_error"] = ""
             _save(drive_root, data)
-            try:
-                # Older bodies can discover a room through this marker. Retire it
-                # with its row while preserving the owner's store.
-                (pathlib.Path(drive_root) / "projects" / pid / _PROJECT_MARKER_NAME).unlink(
-                    missing_ok=True)
-            except OSError:
-                log.warning("could not remove %s marker of tombstoned %s", _PROJECT_MARKER_NAME, pid)
+            # Older bodies can discover a room through this marker. Retire it
+            # with its row while preserving the owner's store.
+            _store_marker_due(pathlib.Path(drive_root) / "projects" / pid, entry, repair=True)
             log.info(
                 "Project tombstoned: %s (history, bindings, folder and memory preserved)",
                 pid,
@@ -1264,18 +1257,24 @@ def _read_store_marker(store_dir: pathlib.Path) -> Dict[str, Any]:
     return marker if isinstance(marker, dict) and isinstance(marker.get("id"), str) else {}
 
 
-def _maintain_store_marker(store: pathlib.Path, row: dict) -> None:
+def _store_marker_due(store: pathlib.Path, row: dict, *, repair: bool = False) -> bool:
+    """Is the store's marker stale for its row (absent for a tombstone)? ``repair`` fixes it, writer lock held."""
     marker = store / _PROJECT_MARKER_NAME
     utils.assert_test_data_path(marker)
+    tombstoned = row["lifecycle"] == PROJECT_TOMBSTONED
+    echo = {key: row.get(key) for key in ("id", "name", "origin", "created_at", "cognition")}
     try:
-        if row["lifecycle"] == PROJECT_TOMBSTONED:
+        due = (marker.is_symlink() or marker.exists()) if tombstoned else (
+            row["lifecycle"] == PROJECT_ACTIVE and row.get("origin") != "reconcile" and store.is_dir()
+            and _read_store_marker(store) != echo)
+        if due and repair and tombstoned:
             marker.unlink(missing_ok=True)
-        elif row["lifecycle"] == PROJECT_ACTIVE and row.get("origin") != "reconcile" and store.is_dir():
-            echo = {key: row.get(key) for key in ("id", "name", "origin", "created_at", "cognition")}
-            if _read_store_marker(store) != echo:
-                atomic_write_json(marker, echo)
+        elif due and repair:
+            atomic_write_json(marker, echo)
+        return due
     except OSError:
         log.warning("Project store marker unavailable for %s", row["id"], exc_info=True)
+        return False
 
 
 def unregistered_project_stores(drive_root, rows):
@@ -1355,36 +1354,44 @@ def reconcile_projects(drive_root: Any) -> int:
                 recovery.reconcile(drive_root)
             return 0
         cognition = main_cognition()  # settings writers take their lock before the registry's
-        with _file_write_lock(path):
-            snapshot = recovery.read_primary(path)
-            data = recovery.read_bytes(snapshot[1])
-            recovery.validated_registry(data, identity_only=True, preserve_raw=True)
-            rows, editable = [], []
-            for raw in data["projects"]:
-                try:
-                    rows.append(_routing_row(raw))
-                except ValueError:
-                    continue
-                editable.append(raw)
-            complete = len(rows) == len(data["projects"])
-            if complete and recovery.reconcile(drive_root, snapshot=snapshot):
-                return 0
-            original = utils.file_identity(snapshot[0])
-            if original != utils.file_identity(path.lstat()):
-                return 0
-            # Valid neighbours keep their own maintenance. Only a fully readable
-            # registry authorizes importing another store or certifying recovery.
-            seeded = _seed_cognition_rows({"projects": editable}, cognition)
-            stores = pathlib.Path(drive_root) / "projects"
-            for row, raw in zip(rows, editable):
-                row["cognition"] = raw["cognition"]
-                _maintain_store_marker(stores / row["id"], row)
-            added = _register_legacy_stores(drive_root, data, rows, cognition) if complete else 0
-            if added or seeded:
+        stores, due, legacy = pathlib.Path(drive_root) / "projects", None, False
+        while due is None or due or legacy:  # hold 1 certifies and seeds; hold 2 repairs what the reads found due
+            with _file_write_lock(path):
+                snapshot = recovery.read_primary(path)
+                data = recovery.read_bytes(snapshot[1])
+                recovery.validated_registry(data, identity_only=True, preserve_raw=True)
+                rows, editable = [], []
+                for raw in data["projects"]:
+                    try:
+                        rows.append(_routing_row(raw))
+                    except ValueError:
+                        continue
+                    editable.append(raw)
+                complete = len(rows) == len(data["projects"])
+                if complete and recovery.reconcile(drive_root, snapshot=snapshot):
+                    return 0
+                original = utils.file_identity(snapshot[0])
                 if original != utils.file_identity(path.lstat()):
                     return 0
-                _save(drive_root, data)
-            return added
+                # Valid neighbours keep their own maintenance. Only a fully readable
+                # registry authorizes importing another store or certifying recovery.
+                seeded = _seed_cognition_rows({"projects": editable}, cognition)
+                for row, raw in zip(rows, editable):
+                    row["cognition"] = raw["cognition"]
+                    if row["id"] in (due or ()):
+                        _store_marker_due(stores / row["id"], row, repair=True)
+                added = _register_legacy_stores(drive_root, data, rows, cognition) if complete and legacy else 0
+                if added or seeded:
+                    if original != utils.file_identity(path.lstat()):
+                        return 0
+                    _save(drive_root, data)
+                if due is not None:
+                    return added
+            # Every room's store is read outside the lock: an owner's edit never waits behind this look.
+            due = {row["id"] for row in rows if _store_marker_due(stores / row["id"], row)}
+            taken = {row["chat_id"] for row in rows}  # a shelf whose chat is reserved never registers: no second hold
+            legacy = complete and any(project_chat_id(pid) not in taken
+                                      for pid, *_ in unregistered_project_stores(drive_root, rows))
     except Exception:
         log.warning("Project registry reconcile failed", exc_info=True)
     return 0
