@@ -9,6 +9,7 @@ import { normalizeConnector, normalizePlace, normalizePlacesResponse, normalizeP
 import { SILENT_CARD, WAKE_FACT_WORDS } from '../modules/consciousness_words.js';
 import { inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { buttonsIn } from './helpers/button_html.js';
 
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
@@ -46,6 +47,16 @@ test('readiness on and off use the projection; notes and account names stay auth
     assert.doesNotMatch(placeSheetBodyHtml({ ...slack, readiness: null }), /Connector on|Off in Skills/);
     assert.match(placeSheetBodyHtml(slack), /data-i18n-authored>@anton.r</);
     assert.match(placeSheetBodyHtml(slack), /data-i18n-authored>U01ANTON</);
+});
+
+test('a place\'s Save wears the save tone and its Remove the danger tone, as Settings\' do; adding stays neutral', () => {
+    // DESIGN principle 4: green for save, red for danger; one verb, one tone wherever it stands (owner decision of 27.11.2026).
+    const html = placeSheetBodyHtml(slack);
+    const tones = (act) => buttonsIn(html, `data-place-act="${act}"`).map(({ tone }) => tone);
+    for (const act of ['save-description', 'save-folder', 'save-model']) assert.deepEqual(tones(act), ['btn-save'], act);
+    assert.deepEqual(tones('remove-note'), ['btn-danger', 'btn-danger'], 'each note\'s Remove');
+    assert.deepEqual(tones('revoke'), ['btn-danger'], 'a confirmed account\'s Remove');
+    assert.deepEqual(tones('add-note'), ['btn-default']);
 });
 
 test('a confirmation saved without a name shows the provider name its senders here carry, else the id; a saved name stays', () => {

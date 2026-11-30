@@ -46,10 +46,10 @@ export function pagesInZone(zone) {
 }
 
 /** One navigation row: the place's icon and its label. Main's place is this Ouroboros's own card (owner 12.11, the
- * fifth round, "Карточка и тихие разделы"): its picture with the dot that says the owner's move in Main or a Project
- * (owner 15.11, 6A), its name with the quiet words of the place it opens, Main's count and its room's status mark in
- * the Project rows' mark column, and under them what Main is doing now (app.js paints the dot, the count, the mark,
- * its words for readers and that line). */
+ * fifth round, "The card and quiet sections"): its picture with the dot that says a Project's wait for the owner
+ * (owner 15.11, 6A; Main's own wait is its room's mark), its name with the quiet words of the place it opens, Main's
+ * count and its room's status mark in the Project rows' mark column, and under them what Main is doing now (app.js
+ * paints the dot, the count, the mark, its words for readers and that line). */
 export function renderNavRow(page) {
     const main = page.zone === 'head';
     if (main) {

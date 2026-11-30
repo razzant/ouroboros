@@ -510,6 +510,81 @@ def test_mcp_header_stored_by_one_save_is_kept_by_the_next(subscription_ui):
     page.close()
 
 
+def test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again(subscription_ui):
+    """A header added and saved while its value is typed again: once read back it is stored, so its button says Remove
+    (the next Save deletes it), never Discard row, whose words promise nothing saved is lost; the newer value stays."""
+    from playwright.sync_api import expect
+    from ouroboros.gateway.secret_rows import mask_mcp_servers
+
+    page, server = _page(subscription_ui, MCP_SERVERS=[{"id": "notes", "name": "Notes", "url": "https://notes.example.test/mcp", "headers": {}}])
+    pending = []
+
+    def settings(route):
+        if route.request.method == "POST" and not server.posts and not pending:
+            pending.append(route)  # the first Save waits until the value is typed again
+        elif route.request.method == "POST":
+            server.answer(route)
+        else:
+            document = server.document()
+            document["MCP_SERVERS"] = mask_mcp_servers(document["MCP_SERVERS"])
+            route.fulfill(json=document)
+
+    page.route("**/api/settings", settings)
+    editor = open_settings(page, "tools/notes")
+    page.wait_for_load_state("networkidle")
+    editor.locator("[data-mcp-more] > summary").click()
+    editor.locator("[data-mcp-header-add]").click()
+    editor.locator('[data-mcp-header-field="name"]').fill("X-Example")
+    value = editor.locator('[data-mcp-header-field="value"]')
+    value.fill("first-fixture")
+    remove = editor.locator("[data-mcp-header-remove]")
+    expect(remove).to_have_text("Discard row")
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
+        editor.locator("[data-editor-save]").click()
+    value.fill("second-fixture")
+    server.answer(pending.pop())
+    expect(editor.locator("[data-editor-result]")).to_contain_text("latest edits are unsaved")
+    expect(value).to_have_value("second-fixture")
+    assert server.values["MCP_SERVERS"][0]["headers"] == {"X-Example": "first-fixture"}
+    expect(remove).to_have_text("Remove")
+    expect(remove).to_have_attribute("aria-label", "Remove header 1")
+    # The press does what its words say: the next Save deletes the stored header.
+    remove.click()
+    editor.locator("[data-editor-save]").click()
+    expect(editor.locator("[data-editor-result]")).to_have_text("Saved")
+    assert "X-Example" not in (server.values["MCP_SERVERS"][0].get("headers") or {})
+    page.close()
+
+
+def test_mcp_header_rows_keep_their_columns_whatever_their_action_says(subscription_ui):
+    """A saved header says Remove, a row added below it the wider Discard row: the rows share their columns, so each
+    field stands under the same field of the row above, as wide as it."""
+    page, _server = _page(subscription_ui, MCP_SERVERS=[{"id": "notes", "name": "Notes", "url": "https://notes.example.test/mcp",
+                                                          "headers": {"Authorization": "stored-fixture"}}])
+    editor = open_settings(page, "tools/notes")
+    editor.locator("[data-mcp-more] > summary").click()
+    editor.locator("[data-mcp-header-add]").click()
+    rows = editor.locator("[data-mcp-header-row]")
+    assert [rows.nth(0).locator("[data-mcp-header-remove]").inner_text(), rows.nth(1).locator("[data-mcp-header-remove]").inner_text()] \
+        == ["Remove", "Discard row"]
+    fields = rows.evaluate_all("""rows => rows.map((row) => ['name', 'value'].map((field) => {
+        const box = row.querySelector(`[data-mcp-header-field="${field}"]`).getBoundingClientRect();
+        return [Math.round(box.left), Math.round(box.width)];
+    }))""")
+    assert fields[0] == fields[1], fields
+    # A narrow pane stacks each row's fields inside the card, the shared columns included.
+    page.set_viewport_size({"width": 320, "height": 640})
+    narrow = rows.evaluate_all("""rows => rows.map((row) => {
+        const card = row.closest('.settings-card, .settings-page-body').getBoundingClientRect();
+        const [name, value, action] = ['[data-mcp-header-field="name"]', '[data-mcp-header-field="value"]', '[data-mcp-header-remove]']
+            .map((selector) => row.querySelector(selector).getBoundingClientRect());
+        return { stacked: value.top >= name.bottom && action.top >= value.bottom,
+                 inside: [name, value, action].every((box) => box.left >= card.left - 0.5 && box.right <= card.right + 0.5) };
+    })""")
+    assert narrow == [{"stacked": True, "inside": True}] * 2, narrow
+    page.close()
+
+
 # Who asked for each catalogue read, recorded as it starts: its stack names the module that read (the home's own reads
 # start in settings_home.js), since another page may read the catalogue for itself.
 _RECORD_CATALOGUE_READERS = """() => {

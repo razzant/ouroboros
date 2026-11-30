@@ -111,11 +111,14 @@ def test_observed_executor_role_activity_and_project_pointer_live_replay(subscri
     note = page.locator('#executor-proof .chat-load-older .chat-load-older-note')
     assert note.inner_text() == 'Some saved history is not loaded. Shown messages may have gaps.'
     assert page.locator('#executor-proof .chat-load-older-note').count() == 1
+    # The feed opens at its newest row, so a history taller than the room (a narrower column, wider fonts) scrolls the
+    # note up out of view: it is read at the feed's top, where it stands below the bar's control.
     geometry = page.locator('#executor-proof').evaluate('''panel => {
         const box = selector => panel.querySelector(selector).getBoundingClientRect();
-        return {control: box('.rw-trigger'), note: box('.chat-load-older-note'), bar: box('.chat-panel-statusbar')};
+        return {control: box('.rw-trigger'), note: box('.chat-load-older-note'), bar: box('.chat-panel-statusbar'),
+                scrolled: panel.querySelector('.chat-messages').scrollTop};
     }''')
-    assert geometry['note']['y'] >= geometry['control']['bottom']
+    assert geometry['note']['y'] + geometry['scrolled'] >= geometry['control']['bottom'], geometry
     assert geometry['note']['x'] >= geometry['bar']['x']
     assert geometry['note']['right'] <= geometry['bar']['right'] + 1
     input_box=page.locator('#proof-input')

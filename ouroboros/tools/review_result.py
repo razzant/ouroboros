@@ -92,6 +92,7 @@ def result_contract_words() -> Tuple[list, list, list]:
     the packet's and a retrieving seat's composition). The rubric (a guide), the request, the reply, the produced
     material and the receipts are data."""
     from ouroboros.owner_words import reviewer_words_material
+    from ouroboros.review_evidence_sections import readings_words_material
     from ouroboros.review_words import words_material
     from ouroboros.tools.review_multi_model import triad_stable_head
 
@@ -100,7 +101,8 @@ def result_contract_words() -> Tuple[list, list, list]:
                     {"retained": "⟨copy⟩"}, {"retained_gap": "⟨why⟩"}, {"link": "⟨link text⟩"})],
                 "issues": ["⟨issue⟩"], "effects": [{"tool": "⟨tool⟩", "receipt": "⟨receipt⟩", "host_notes": ["⟨note⟩"]}],
                 "words_section": "⟨source words⟩", "contents_section": "⟨excerpts⟩"}
-    own = [RESULT_CHECKLIST_SECTION, *heads, _SUBJECT_HEAD, *_ASK_WORDS.values(), *reviewer_words_material(),
+    own = [RESULT_CHECKLIST_SECTION, *heads, _SUBJECT_HEAD, *_ASK_WORDS.values(), *readings_words_material(),
+           *reviewer_words_material(),
            *words_material(RESULT_WORDS_SOURCE), *(answer_text(reply=reply, produced=material, verification="⟨verification⟩")
              for reply, material in (("⟨reply⟩", produced), ("", {})))]
     return (own, [RESULT_USER_TURN, triad_stable_head(RESULT_LAYER, ""), _packet_prompt("⟨head⟩", "⟨subject⟩")],
@@ -117,19 +119,17 @@ _ASK_WORDS = {"objective": "The objective above: {author}.", "claims": "claims t
               "support": " (support: {support})", "unavailable": "claims: unavailable ({error})",
               "none": "(the task states no request beyond its reply)",
               "no_receipts": "(no host-attested verification receipts)",
-              "unreadable": "(verification receipts unreadable: {error})",
-              "readings": "Readings: the marks in force at this ask (the work's room and the global ones), each with its author and date.",
-              "reading": "- [mark {id} by {who}, {date}; {scope}{own}] {text}", "own": "; set by the work under review",
-              "readings_unreadable": "Readings: the marks in force could not be read here ({error}); memory_read reads a mark."}
+              "unreadable": "(verification receipts unreadable: {error})"}
 
 
 def _ask(ctx: Any) -> str:
     """What was asked, host-attested: the task's own request fields (the objective with its author,
     ``owner_words.objective_author_line``), the claims it is held to (an ingress contract's, else the latest plan
-    revision's), its owner's words and, beside them, the marks in force at this ask with author and date (a mark
-    the work under review set itself says so; an unreadable store is one line; ``marks_in_force``)."""
+    revision's), its owner's words and, beside them, the marks in force at this ask with author, the day each was
+    marked and its target (a mark the work under review set itself says so; the room's late reviews follow as
+    advice; an unreadable store is one line; ``review_evidence_sections.readings_lines``)."""
     from ouroboros.owner_words import objective_author_text, owner_words_text
-    from ouroboros.review_evidence_sections import _accept_effective_claims, _accept_task_contract, marks_in_force
+    from ouroboros.review_evidence_sections import _accept_effective_claims, _accept_task_contract, readings_lines
 
     contract = _accept_task_contract(ctx)
     lines: List[str] = []
@@ -153,14 +153,7 @@ def _ask(ctx: Any) -> str:
     words = owner_words_text(ctx, audience="reviewer")
     if words.strip():
         lines.append(words.strip())
-    try:
-        readings = marks_in_force(ctx, str(getattr(ctx, "task_id", "") or "")) if getattr(ctx, "drive_root", None) else []
-    except Exception as exc:  # an unreadable store hides nothing else of what was asked
-        lines.append(_ASK_WORDS["readings_unreadable"].format(error=f"{type(exc).__name__}: {exc}"))
-    else:  # a mark's further lines are indented under its own, as a row's words are (``words_block``)
-        lines += [_ASK_WORDS["readings"], *(_ASK_WORDS["reading"].format(**{**item, "own": _ASK_WORDS["own"] if item["own"] else ""})
-                                            .replace("\n", "\n  ")
-                                            for item in readings)] if readings else []
+    lines += readings_lines(ctx, str(getattr(ctx, "task_id", "") or ""))
     return "\n".join(lines) or _ASK_WORDS["none"]
 
 
@@ -241,7 +234,8 @@ def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = F
     lines = [f"[Result review] This exact result was reviewed (record {record.get('record_id')}: {aggregate}) before "
              "what was asked last changed; its reviewers did not see these words of your human:"]
     lines += [f"- {text}".replace("\n", "\n  ") for text in words] or [  # each whole and dated, every one
-        "- (the request changed: its claims, contract or readings; no row of your human is new to that review)"]
+        "- (the request changed: its claims, contract, readings or the room's late reviews; no row of your human is new "
+        "to that review)"]
     found = _outcome_lines(record) if outcome else []
     if found:
         lines += ["What that review found:", *found]

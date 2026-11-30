@@ -748,18 +748,67 @@ def test_the_finish_door_returns_an_unexamined_result_and_a_red_last_check_once_
         objective.get("verification_red") or {}), "the task row keeps the fact, the receipt keeps the command"
 
 
+@pytest.mark.parametrize("case", ["found", "changed", "command_between", "scratch_between", "red_check"])
+def test_after_a_passed_check_registering_bytes_found_unchanged_is_no_change(tmp_path, monkeypatch, case):
+    """Owner 29.11 (Q10 = A), through the real loop: after a passed check, a command that registers a file it found and
+    left unchanged changes nothing, so the door accepts the first finish. One that changed the file, and one after
+    another command or a scratch write since the check (either may have written what it captures; the first is the
+    host's own advice for an undeclared change), is a change after the check and gets the notice once. After a red
+    check the same registration counts as before: the owner's class is a check that passed."""
+    import sys
+
+    from tests._fake_home_registry import _registry_under_fake_home
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    registry, _repo, data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    registry._ctx.is_direct_chat = True
+    (desktop / "report.md").write_text("Report", encoding="utf-8")
+    rewrite = "from pathlib import Path; Path('report.md').write_text('Report 2')"
+    cwd, between, code = str(desktop), [], "print('kept')"
+    if case == "changed":
+        code = rewrite
+    elif case == "command_between":
+        between = [act("run_command", cmd=[sys.executable, "-c", rewrite], cwd=cwd)]
+    elif case == "scratch_between":
+        cwd, between = "task_drive", [act("write_file", root="task_drive", path="report.md", content="Report 2")]
+    held = [] if case == "found" else ["pre_delivery_notice"]
+    script = [_check(1 if case == "red_check" else 0), *between,
+              act("run_command", cmd=[sys.executable, "-c", code], cwd=cwd, outputs=["report.md"]),
+              finish("Answer"), *([finish("Answer")] if held else [])]
+    responses, calls = iter(script), []
+
+    def respond(_llm, messages, *_a, **_kw):
+        calls.append(messages)
+        return next(responses), 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", respond)
+    text, _usage, trace = loop.run_llm_loop([{"role": "user", "content": "Please help"}], registry,
+                                            SimpleNamespace(default_model=lambda: "test-model"), data / "logs",
+                                            lambda _text, **_kw: None, queue.Queue(), task_id="author-task",
+                                            drive_root=data)
+
+    registration = [call for call in trace["tool_calls"] if call["tool"] == "run_command"][-1]
+    assert registration["tool_result_meta"].get("artifact_registered") is True, registration["result"]
+    assert ("captured_as_found" in registration["tool_result_meta"]) == (case != "changed")
+    assert text == "Answer" and len(calls) == len(script), "every scripted round ran, and the last one delivered"
+    assert [(row["reason"], row["subreason"]) for row in holds(data)] == [
+        ("finalization_nudge", cause) for cause in held]
+
+
 def test_a_root_under_required_is_told_its_red_last_check_before_the_review(tmp_path, monkeypatch):
     """Required reviews a root's result at delivery, so the door leaves the unexamined result to that review; the
     red last check is told there too, before the paid wave: the review cannot pass a check for its author."""
-    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
 
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "required")
     monkeypatch.setattr("ouroboros.tools.review_result.required_root_wave", lambda _ctx: True)
     red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
 
-    assert _pre_delivery_notice(tools, tmp_path, "t", trace, []) == "", "the unexamined result is the review's"
-    notice = _pre_delivery_notice(tools, tmp_path, "t", trace, red)
+    assert _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0] == "", "the unexamined result is the review's"
+    notice = _pre_delivery_facts(tools, tmp_path, "t", trace, red)[0]
     assert "the last recorded check did not pass" in notice and "`pytest -q` — exit code 1" in notice
     assert "has examined this result" not in notice and "review_change" not in notice
 
@@ -787,6 +836,53 @@ def test_only_a_current_bound_result_review_examines_the_result():
     assert result_unexamined(trace) is False, "the exact subject it reviewed is delivered again"
     trace["review_runs"] = [{"surface": "result", "aggregate": "NOT_DISPATCHED"}]
     assert result_unexamined(trace) is True, "a refusal dispatched no reviewer"
+
+
+def test_a_registration_of_bytes_found_unchanged_after_a_check_changes_nothing():
+    """Owner 29.11 (Q10 = A): a registration whose records all hold the bytes its own command found and left unchanged
+    is no change when only inert reads lie between a passed check and it, so nothing is left unexamined. One that
+    changed its bytes, one with no check or only a failed one before it, and one after any other call since the check
+    (a write, a scratch write, a command, a read that can keep a file, another registration) each still leave the
+    result unexamined. The notice's Changed line counts what the door counts, and only a registration with the fact
+    carries it on its effect (every other trace keeps its evidence fingerprint)."""
+    from ouroboros.loop_nudges import _changed_fact
+    from ouroboros.outcomes import result_unexamined, reviewable_effect_projection
+
+    write = {"tool": "write_file", "status": "ok", "args": {"path": "report.md"}}
+    scratch = {"tool": "write_file", "status": "ok", "args": {"path": "report.md", "root": "task_drive"}}
+    command = {"tool": "run_command", "status": "ok", "is_error": False, "args": {}, "tool_result_meta": {}}
+    read = {"tool": "read_file", "status": "ok", "args": {"path": "report.md"}}
+    download = {"tool": "browse_page", "status": "ok", "args": {"url": "https://example.org/report.pdf"}}
+    check = {"tool": "verify_and_record", "status": "ok", "is_error": False,
+             "args": {"contract_kind": "explicit_command"}, "tool_result_meta": {"verification": {"status": "pass"}}}
+    red = dict(check, tool_result_meta={"verification": {"status": "fail"}})
+
+    def register(found):
+        meta = {"artifact_registered": True, **({"captured_as_found": True} if found else {})}
+        return {"tool": "run_command", "status": "ok", "is_error": False, "args": {}, "tool_result_meta": meta}
+
+    def unexamined(*calls):
+        return result_unexamined({"tool_calls": [dict(call) for call in calls], "review_runs": []})
+
+    assert unexamined(write, check, register(True)) is False, "the bytes it registered stood when the check ran"
+    assert unexamined(check, register(True)) is False, "after the check nothing changed at all"
+    assert unexamined(write, check, read, register(True)) is False, "a pure read between them changes nothing"
+    assert unexamined(write, check, register(False)) is True, "the command changed what it registered"
+    assert unexamined(write, register(True)) is True, "no check before it: the registration counts as a change"
+    assert unexamined(write, red, register(True)) is True, "after a failed check it counts as before"
+    assert unexamined(write, check, red, register(True)) is True, "a failed check since the pass ends it"
+    assert unexamined(write, check, dict(write), register(True)) is True, "the write after the check is unexamined"
+    assert unexamined(write, check, scratch, register(True)) is True, "registering makes the scratch bytes the result"
+    assert unexamined(write, check, command, register(True)) is True, "a command since the check may have written them"
+    assert unexamined(write, check, download, register(True)) is True, "a browser download is kept as a new file"
+    assert unexamined(check, register(True), register(True)) is True, "the first registering command ran in between"
+    assert unexamined(write, check, scratch, dict(check), register(True)) is False, "a later check saw those bytes"
+    assert _changed_fact({"tool_calls": [dict(check), register(True), dict(write)]}) == "written to active_workspace x1"
+    assert "artifact registered by run_command outputs x1" in _changed_fact(
+        {"tool_calls": [dict(write), register(True)]}), "with no check before it the registration is a change"
+    [plain] = reviewable_effect_projection({"tool_calls": [register(False)]})
+    [found] = reviewable_effect_projection({"tool_calls": [register(True)]})
+    assert "captured_as_found" not in plain and found["captured_as_found"] is True, (plain, found)
 
 
 def test_a_result_review_call_proved_refused_or_superseded_does_not_count():
@@ -900,13 +996,13 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     """Task review Off refuses every result review (``review_result.refuse_when_off``), and an actor whose tools
     lack ``review_change`` cannot call it: there the notice offers the check and the honest delivery only; under
     Auto, with the tool, it also offers the review call."""
-    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
 
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: mode.split("_")[0])
     if mode == "auto_without_review_tool":
         tools.callable_rows = lambda namespace="": [{"name": n} for n in ("write_file", "verify_and_record", "finish_task")]
-    notice = _pre_delivery_notice(tools, tmp_path, "t", trace, [])
+    notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
     assert notice.startswith("Before delivery: no recorded check (verify_and_record) or result review has examined")
     assert ('review_change with subject="result"' in notice) is (mode == "auto")
     assert ("off on this install" in notice) is (mode == "off")
@@ -918,7 +1014,7 @@ def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path,
     """An Observe wake is shown verify_and_record (an owner turn's schemas, В31=B) and refused the call: the notice
     reads what this actor can call, so it offers the check under Full and not under Observe."""
     from ouroboros import consciousness_authority as ca
-    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
     _tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
@@ -929,7 +1025,7 @@ def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path,
     registry = ToolRegistry(repo_dir=repo, drive_root=drive)
     registry.set_context(ToolContext(repo_dir=repo, drive_root=drive, task_id="w", task_metadata=metadata))
     assert "verify_and_record" in registry.available_tools(), "shown at every level"
-    notice = _pre_delivery_notice(registry, tmp_path, "w", trace, [])
+    notice = _pre_delivery_facts(registry, tmp_path, "w", trace, [])[0]
     assert notice.startswith("Before delivery:")
     assert ("verify_and_record runs the check" in notice) is (level == "full")
 

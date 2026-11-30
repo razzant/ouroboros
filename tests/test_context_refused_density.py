@@ -25,6 +25,7 @@ from ouroboros.context_anchor import measured_units, refused_request_density
 from ouroboros.llm_attempt import _attempt_request
 from ouroboros.loop_transport import provider_terminal_fallback_text, stamp_owner_provider_message
 from ouroboros.physical_attempt_context import PhysicalAttemptContext
+from tests._context_fit_fixtures import _round
 from tests.test_context_fit_integration import _plan
 
 LIMIT, REPLY, DENSITY = 240_000, 65_536, 1.31
@@ -60,21 +61,6 @@ def _real_plan(*, preferred="low", window=LIMIT, book_chars=0):
     core = context_fit.ContextCore("", "", "", "x" * book_chars, "", "", plan.user_content_json,
                                    development_required=bool(book_chars))
     return replace(plan, core=core)
-
-
-def _round(tmp_path, plan, *, mode="low", words=0):
-    """A real round-call context on ``plan``: its own measurement, usage and transcript (``words`` of owner text)."""
-    tool_ctx = SimpleNamespace(messages=None, active_context_mode=mode, context_fit_plan=plan, task_metadata={},
-                               _context_overflow_retries=set(), _execution_trace={})
-    messages = [*plan.messages_for(mode), *([{"role": "user", "content": "word " * words}] if words else [])]
-    ctx = loop._RoundModelCallContext(
-        llm=SimpleNamespace(), messages=messages, tools=SimpleNamespace(_ctx=tool_ctx), context_fit_plan=plan,
-        active_model=plan.model, tool_schemas=[], active_effort="high", max_retries=1, drive_logs=tmp_path / "logs",
-        task_id="t", round_idx=1, event_queue=None, accumulated_usage={"execution_id": "e"}, task_type="task",
-        active_use_local=False, active_context_mode=mode, drive_root=tmp_path)
-    tool_ctx.messages = ctx.messages
-    (tmp_path / "logs").mkdir(exist_ok=True)
-    return ctx
 
 
 def _refused_capture(estimate, *, route="route-a"):
