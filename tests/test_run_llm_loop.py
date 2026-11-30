@@ -598,7 +598,7 @@ def test_a_parent_finishing_beside_a_running_child_is_told_once_inside_the_one_h
     """Audit 11.11, item 18: a parent finishing while a direct child still runs is told so once, at the door where
     the subagent handoff fires, inside that one message (one return, not two); its second finish is accepted, and
     the record keeps what an unfinished stop already wrote: the orphan note and a degraded execution."""
-    from ouroboros.loop import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
     from ouroboros.outcomes import derive_loop_outcome
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
     from ouroboros.tools.registry import ToolRegistry
@@ -621,7 +621,7 @@ def test_a_parent_finishing_beside_a_running_child_is_told_once_inside_the_one_h
         emit_progress=lambda *_a, **_k: None, incoming_messages=queue.Queue(), task_id="parent1",
         drive_root=tmp_path)
 
-    notice = _pre_delivery_notice(tools, tmp_path, "parent1", trace, [])
+    notice = _pre_delivery_facts(tools, tmp_path, "parent1", trace, [])[0]
     assert sum("child1" in line for line in notice.splitlines()) == 1, "one line names the running child"
     assert result == "Partial: child1 is still running." and len(requests) == 2, "the second finish is accepted"
     [door] = [row for row in requests[1] if "[SUBAGENT_RESULTS" in str(row.get("content") or "")]

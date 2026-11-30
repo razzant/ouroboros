@@ -910,7 +910,6 @@ from ouroboros.loop_nudges import (  # noqa: E402, F401 -- intentional public re
     _forced_delegation_note,
     _maybe_inject_finalization_nudges,
     _claim_pre_delivery_notice,
-    _pre_delivery_notice,
     _answer_protocol_active,
 )
 from ouroboros.loop_model_call import (  # noqa: E402, F401 -- intentional public re-exports
