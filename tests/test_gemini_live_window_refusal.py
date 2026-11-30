@@ -601,6 +601,15 @@ def _two_sockets(host_world, gemini, monkeypatch, action, *, serving_lost=True):
                     50 if action == "learned" else 1500)},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]})
             port._context_changed()
+            if not serving_lost:  # the handoff waits until the successor's reader has read its refusal (no adoption race)
+                quiet = call.quiet
+
+                def classified():
+                    task = call.preparing
+                    lease = task.result() if task is not None and task.done() and not task.cancelled() and (
+                        task.exception() is None) else None
+                    return lease is None or lease.reader is None or lease.reader.task.done()
+                call.quiet = lambda: classified() and quiet()
             assert call.request_renewal() is not False
             await until(lambda: "image_write" in progress or running.done())
             if action == "end_first":
