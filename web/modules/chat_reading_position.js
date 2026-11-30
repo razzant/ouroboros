@@ -187,6 +187,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         get target() { return intent; },
         get approximate() { return approximate; },
         get resting() { return resting(); },
+        /** Whether the feed's box is the one the last reflow laid out; if not, the room owes it a reflow, also for a box no
+         * ResizeObserver hears: a scrollbar come or gone whose lane the rows give back (chat.js updateMessagesPadding). */
+        get settled() { return feedBox() === settledBox; },
         /** `task` runs at the feed's next rest while the room shows and no place is pending; one answering false waits
          * for the rest after. Nothing else (a write, a press, a navigation) waits on it. */
         whenResting(task) { restTasks.add(task); settleRest(); return () => restTasks.delete(task); },
