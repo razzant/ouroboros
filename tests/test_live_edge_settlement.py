@@ -419,3 +419,51 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
             told = sum(needle in str(row.get("content")) for row in run.host.messages)
             assert len(attempts) == 2 and "read_file" in held and told == 1, (len(attempts), held, told)
     asyncio.run(exercise())
+
+
+def test_the_public_range_fallback_still_promises_a_fitting_range(host_world):
+    """LiveHost.tool_result_fallback's public contract is a fitting range (EDGEREV1 Opus F-B, Astra 7): an external
+    feature gets none when the range does not fit; only the bundled driver's serving policy takes it past the estimate."""
+    from ouroboros.live_context_view import fallback_call_tool_results
+    host = host_world.host
+    result = {"tool_call_id": "result", "fn_name": "list_available_tools", "result": "whole-source-" * 200}
+    view = {"result_source_ref": {"path": "state/tool_result_sources/example.txt"},
+            "result_source_view": {"omitted_ranges": [[20, 2000]], "facts": {}}, "result_partial": True}
+    host._tool_delivery_fallbacks = {"result": (result, view)}
+    host._held_input = 10 ** 8
+    rows = [{"role": "tool", "tool_call_id": "result", "content": result["result"]}]
+    assert fallback_call_tool_results(host, rows, host.schemas) is None
+    host.state["serving_policy"] = True
+    assert fallback_call_tool_results(host, rows, host.schemas) is not None
+
+
+@pytest.mark.parametrize("source_saved", [True, False], ids=["source-saved", "source-unavailable"])
+def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_delivery(host_world, monkeypatch,
+                                                                                        source_saved):
+    """A chosen read and a large unasked result in one batch past the serving estimate (EDGEREV1 Neon F10b, Astra 7):
+    the chosen read stays whole; the unasked one gets a range only when its whole text has a saved address, and is
+    otherwise delivered whole."""
+    from dataclasses import replace
+    from ouroboros import tool_result_delivery
+    from ouroboros.live_context_view import _call_tool_row, fallback_call_tool_results, project_call_tool_results
+    from tests.test_tool_result_delivery import _row
+    host = host_world.host
+    host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=50000,
+                                                 working_reserve_tokens=10000, basis="provider"))
+    host.state["serving_policy"] = True
+    host._held_input = 49900
+    host._history_at_receipt = host._history_estimate()
+    host._serving_history_at_receipt = host._serving_history_estimate()
+    if not source_saved:
+        monkeypatch.setattr(tool_result_delivery, "persist_result_source", lambda *a, **k: {})
+    chosen = _row("asked", "read_file", "EXACT CHOSEN READ " * 350, args={"path": "selected", "max_lines": 256})
+    unasked = _row("unasked", "run_command", "LARGE UNASKED SOURCE " * 8500, args={"cmd": ["tool"]})
+
+    def full_fit(rows, tools):
+        return {"measurement_density": 1., "measurement_basis": "provider", "response_reserve_tokens": 10000,
+                "target_total_tokens": 50000, "capacity_total_tokens": 50000, "estimated_input_tokens": 49900}
+    out = project_call_tool_results(host, host.ctx, [chosen, unasked], host.messages, host.schemas, full_fit, {})
+    rows = [_call_tool_row(r, r) for r in out]
+    sent = fallback_call_tool_results(host, rows, host.schemas) or rows
+    assert out == [chosen, unasked] and chosen["result"] in sent[0]["content"]
+    assert (unasked["result"] in sent[1]["content"]) is not source_saved

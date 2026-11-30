@@ -311,7 +311,8 @@ def project_call_tool_results(host, ctx, results, messages, schemas, fit_candida
         saved = host._tool_delivery_fallbacks = {}
     projected = False
     for result, view in zip(results, views):
-        if view.get('result_partial'):
+        # Only a range whose omitted text has an exact saved address: without one the whole body is the only deliverable.
+        if view.get('result_partial') and view.get('result_source_status') == 'ready':
             saved[result['tool_call_id']] = result, view
             projected = True
     if projected:  # a saved range waits for a fresh fit to hold the whole; nothing projected asks for none
@@ -348,5 +349,9 @@ def fallback_call_tool_results(host, rows, schemas):
         replacements[row['tool_call_id']] = _call_tool_row(result, {**view, 'result':text}, reader_available=reader_available)
     if not replacements:
         return None
-    # Only when no fit is coming: the saved range goes to the serving connection whatever the estimate says.
-    return [copy.deepcopy(replacements.get(row.get('tool_call_id'), row)) for row in rows]
+    candidate = [copy.deepcopy(replacements.get(row.get('tool_call_id'), row)) for row in rows]
+    if host.state.get('serving_policy'):
+        return candidate  # the bundled driver: with no fit coming, the saved range goes whatever the estimate says
+    view = copy.copy(host)  # the public contract: a fitting range, else none
+    view.messages = [replacements.get(row.get('tool_call_id'), row) for row in host.messages]
+    return candidate if serving_delivery_fits(view, candidate, schemas) else None
