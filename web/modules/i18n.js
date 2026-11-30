@@ -700,6 +700,12 @@ export function applyPayload(payload) {
     return state;
 }
 
+/** Chrome put under <body> and measured at once (a menu placed against its row): the overlay translates it now
+ *  instead of at its next frame, and keeps it as its own, so another language or dictionary rewrites it in place. */
+export function translateNow(root) {
+    if (!state.english && translator && root) translator.applyTo(root);
+}
+
 /** Last tag this browser painted; the gateway is the SSOT when it answers. */
 export function storedLanguage() {
     try {
