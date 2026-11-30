@@ -1140,8 +1140,8 @@ def test_the_hand_off_waits_for_the_custody_owners_records_not_for_an_empty_cens
     def attach_only():
         pytest.fail("no engine is asked directly once no pending start is left")
 
-    def sweep(drive_root, live, *, gateway_factory, observe_pending):
-        sweeps.append((live, gateway_factory, observe_pending()))
+    def sweep(drive_root, live, *, gateway_factory, observe_pending, attach_remote):
+        sweeps.append((live, gateway_factory, observe_pending(), attach_remote))
         starts.clear()  # what the engine had accepted is bound: it is an open run now
         open_now.append(run)
         return []
@@ -1187,9 +1187,9 @@ def test_the_hand_off_waits_for_the_custody_owners_records_not_for_an_empty_cens
     state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
     assert _hand_off(root) == "reset_requested"
     assert state_initialization.read_witness(root)[1]["reset_handed_off"] is True
-    # Every engine contact was attach-only, with no task counted as running; the installation's own daemon was
-    # never judged as this profile's work.
-    assert sweeps == [(set(), attach_only, True)] and stops == [("invented-root", attach_only)] * 2
+    # Every engine contact was attach-only (the sweep opens no remote connection either), with no task counted as
+    # running; the installation's own daemon was never judged as this profile's work.
+    assert sweeps == [(set(), attach_only, True, False)] and stops == [("invented-root", attach_only)] * 2
     assert judged == [["worker:1", "companion:demo:bridge"]] * 2 and state.STATE_PATH.read_bytes() == before
 
 
@@ -1243,10 +1243,12 @@ def test_a_delegated_start_its_own_custody_has_not_settled_holds_the_reset(root,
     monkeypatch.setattr(runs, "open_runs", lambda drive_root: [])
     monkeypatch.setattr(runs, "stop_tree_runs", lambda *a, **kw: pytest.fail("no run of this profile is open"))
     monkeypatch.setattr(runs, "reconcile_orphaned_runs", lambda drive_root, live, **how: sweeps.append(
-        (live, how["gateway_factory"], how["observe_pending"](), sorted(how))) or [])
+        (live, how["gateway_factory"], how["observe_pending"](), how["attach_remote"], sorted(how))) or [])
     assert state_initialization._delegated_run_blockers(root, cleared=cleared) == ["delegated_starts_unknown:1"]
-    # The one read was the custody owner's, attach-only, with reads admitted and no replay admitted.
-    assert sweeps == [(set(), attach_only, True, ["gateway_factory", "observe_pending"])]
+    # The one read was the custody owner's, attach-only (no remote connection opened), with reads admitted and no
+    # replay admitted.
+    assert sweeps == [(set(), attach_only, True, False,
+                       ["attach_remote", "gateway_factory", "observe_pending"])]
 
 
 def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, monkeypatch):

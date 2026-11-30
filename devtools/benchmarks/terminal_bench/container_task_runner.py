@@ -169,7 +169,10 @@ def _skill_is_ready(skill: str, ext: dict[str, Any]) -> bool:
     if not row_ok:
         return False
     if skill == "keenable":
-        return {"ext_8_keenable_search_web_pages", "ext_8_keenable_fetch_page_content"} <= live_tools
+        return (
+            any(str(t).endswith("_keenable_search_web_pages") for t in live_tools)
+            and any(str(t).endswith("_keenable_fetch_page_content") for t in live_tools)
+        )
     return True
 
 

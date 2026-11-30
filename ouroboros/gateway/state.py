@@ -373,6 +373,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         "subagents_mode": main_cognition(settings)["subagents_mode"],
         "subagents_availability": subagents_availability(settings),
         "main_route": configured_references()["main"],
+        "computers": _computers(),
         "processing_tiers": processing_tiers(settings),
         # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
         "main_chat": {key: value for key, value in main_chat_choice(settings, withheld=True).items()
@@ -396,6 +397,17 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         **decisions,
         **works,
     }
+
+
+def _computers() -> Optional[Dict[str, Any]]:
+    """Where new sessions start (``remote_placement.state_view``); None when unreadable, never "this computer"."""
+    from ouroboros.remote_placement import state_view
+
+    try:
+        return state_view()
+    except Exception:
+        log.warning("Computers projection unavailable", exc_info=True)
+        return None
 
 
 def _direct_turns_snapshot_safe(*, availability=None, lane_rows=None) -> list:

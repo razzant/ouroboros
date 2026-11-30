@@ -54,10 +54,12 @@ def head_references(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def request_shape(body):
-    """Bounded no-write evidence, never an envelope that could authorize replay."""
+    """Bounded no-write evidence, never a replay envelope. A staged copy's return reads its producer's binding here."""
     body = body if isinstance(body, dict) else {}
+    bound = body.get("_prepared_copy")
     return {"access": str(body.get("access") or ""), "mode": str(body.get("mode") or ""),
-            "execution": bool(body.get("execution"))}
+            "execution": bool(body.get("execution")),
+            **({"prepared_copy": copy.deepcopy(bound)} if isinstance(bound, dict) else {})}
 
 
 def store_facts(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -142,6 +144,8 @@ def pending_invocations(
             found[invocation_id].setdefault("resume_decisions", {})[row["resuming_task_id"]] = row["decision"]
         elif kind == c.STARTED:
             state[invocation_id] = "started"
+        elif invocation_id in found and kind in OPEN_FACT_TYPES and not row.get("run_id"):
+            found[invocation_id] = open_facts(found[invocation_id], row)
         elif (
             kind in (c.START_UNSENT, c.START_FAILED)
             and row.get("definite") is True
@@ -167,6 +171,68 @@ def pending_invocations(
     return pending
 
 
+_PHASES = ("staging", "posting")
+# The rows an open invocation keeps as its own facts (``open_facts``); the custody vocabulary names each.
+OPEN_FACT_TYPES = ("delegate_run_containment_fault", "delegate_run_containment_resolved", "delegate_run_remote_start_phase")
+
+
+def open_facts(record: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
+    """An open invocation's record after one of its own rows (``OPEN_FACT_TYPES``, no run id yet): a start's incident
+    (``_invocation_fault``, ``remote_stops``) or how far its remote start got (``_advance_phase``, ``remote_engines``).
+    The pending reader, the live store and the fold all apply it, so the three agree."""
+    from ouroboros import delegate_custody as c
+
+    updated = dict(record)
+    if row.get("type") == c.REMOTE_START_PHASE:
+        _advance_phase(updated, row)
+    else:
+        _invocation_fault(updated, row)
+    return updated
+
+
+def _advance_phase(record: Dict[str, Any], row: Dict[str, Any]) -> None:
+    """A remote start's phase only moves forward: once ``posting``, never back to ``staging``."""
+    phase = str(row.get("phase") or "")
+    if phase in _PHASES and _PHASES.index(phase) >= _PHASES.index(record.get("remote_start_phase") or "staging"):
+        record["remote_start_phase"] = phase
+
+
+def _invocation_fault(record: Dict[str, Any], row: Dict[str, Any]) -> None:
+    """Apply one invocation-keyed incident row to ``record`` as the run reducer does to a run's row."""
+    from ouroboros import delegate_custody as c
+
+    if row.get("type") == c.CONTAINMENT_FAULT:
+        from ouroboros.remote_stops import incident_after
+
+        record["containment_fault"] = incident_after(record.get("containment_fault") or {}, row)
+    elif not row.get("expected_reason") or row["expected_reason"] == (record.get("containment_fault") or {}).get("reason"):
+        record.pop("containment_fault", None)
+
+
+def remote_phase_admits(txn: Any, event: Dict[str, Any]) -> bool:
+    """Whether one end of a remote start's ``staging`` may still be written, decided in the write that records it: its
+    ``posting`` fact (``RemoteEngineGateway._record_phase``) or a closure an earlier read of ``staging`` decided
+    (``expected_phase``, ``remote_stops.resolve_unsent_start``). Either needs its indexed request still pending, open,
+    unbound and in that phase (a ``posting`` also no Resume decision or containment fault): the first to commit wins
+    and the other is refused, changing nothing. An unreadable or erased request admits neither. A ``posting`` of a
+    start no START_REQUESTED indexed here (a direct call without ``expected_phase``) is its caller's own; others pass."""
+    from ouroboros import delegate_custody as c
+    from ouroboros.delegate_invocation import INVOCATIONS, _read, bound_runs
+
+    iid = str(event.get("invocation_id") or "")
+    posting = event.get("type") == c.REMOTE_START_PHASE and event.get("phase") == "posting"
+    if not iid or not (posting or (event.get("type") == c.START_FAILED and event.get("expected_phase"))):
+        return True
+    record = _read(txn, iid)
+    if posting and record is None and not event.get("expected_phase") and txn.get_row(INVOCATIONS, iid) is None:
+        return True  # truly unindexed (a fresh direct call); a raw or once-found indexed row grants nothing
+    opened = txn.get_row("custody_open", f"invocation:{iid}") or {}
+    return (bool(opened) and (record or {}).get("state") == "pending" and not bound_runs(txn, iid)
+            and str(opened.get("remote_start_phase") or "") == str(event.get("expected_phase") or "staging")
+            and not (posting and (record.get("resume_decisions") or opened.get("resume_decisions")
+                                  or opened.get("containment_fault"))))
+
+
 def current_rows(root, rows):
     """Typed open facts only. Legacy gaps keep their identity until the child backfills them."""
     from ouroboros.delegate_invocation import decision_facts
@@ -179,6 +245,10 @@ def current_rows(root, rows):
         for record in projected:
             record.update(decision_facts(facts))
             record.update(store_facts(source), **head_references(source))  # a cached projection may predate a fact its row holds
+            if isinstance(facts.get("containment_fault"), dict):  # the open row's own incident (``remote_stops``)
+                record["containment_fault"] = copy.deepcopy(facts["containment_fault"])
+            if facts.get("remote_start_phase"):  # how far its remote start got (``remote_engines``)
+                record["remote_start_phase"] = str(facts["remote_start_phase"])
             for key in ("processing", "row_processing"):
                 if key in source:
                     record[key] = copy.deepcopy(source[key])
@@ -313,4 +383,4 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
     return body if isinstance(body, dict) and body else None
 
 
-__all__ = ["pending_invocations", "replay_store_unproven", "request_body"]
+__all__ = ["pending_invocations", "remote_phase_admits", "replay_store_unproven", "request_body"]

@@ -30,7 +30,10 @@ from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-e
     ClaudexorReadState, ClaudexorStatusReads, ClaudexorPassiveReadError, ClaudexorQuotaResponse,
     ClaudexorStatusResponse,
 )
-from ouroboros.gateway.work_contracts import MainChatChoice, ProcessingTiers, TaskCancelRequest, WorkLeadFields, WorkStateFields  # noqa: F401
+from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
+    ComputersFields, MainChatChoice, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
+    WorkStateFields,
+)
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
@@ -780,7 +783,7 @@ class OwnerSubagentsModeResponse(TypedDict):
     cognition: ProjectCognition
 
 
-class StateResponse(WorkStateFields):
+class StateResponse(WorkStateFields, ComputersFields):
     """Shape of ``GET /api/state`` (happy path); work and recovery fields come from ``WorkStateFields``."""
 
     uptime: int
@@ -1407,19 +1410,9 @@ class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding
     starter_skills: List[str]  # catalog ids installed once after completion; absent: the default starter list
     skill_source_trust: Dict[str, str]  # {hub row id: trusted|review}; marks those rows confirmed
     attempt_id: str  # client-made per save (16-128 of A-Z a-z 0-9 _ -); read back by GET with ?attempt=
+    assignments_if_unchanged: Dict[str, str]  # a preview's read of saved agents and engines; moved: 409, nothing saved
     consciousness: bool  # setup's Consciousness switch: true turns it on (owner's start); false and absent change nothing
-
-
-class OnboardingSubagentsPreviewResponse(TypedDict):
-    """Read-only canonical actor draft returned to Settings/onboarding."""
-
-    ok: bool
-    model_settings: Dict[str, Any]  # the model setting keys the draft would save
-    available_subagents: Dict[str, Any]
-    known_spend_gaps: List[str]  # what the draft's limits cannot count, as GET /api/settings names it after a save
-    partly_counted_spend: List[Dict[str, str]]  # what they count only under a price condition, the same way: {name, condition}, as SettingsMeta
-    source: str
-    diagnostics: list[Dict[str, Any]]
+    recipient_confirmation: RecipientConfirmation  # Start: the owner's answer about a server engine, not a setting
 
 
 class OnboardingPresetProjection(TypedDict):
@@ -1486,7 +1479,8 @@ class OnboardingPresetFailureResponse(TypedDict):
 # Human/test-visible contract index; routers own executable Route objects.
 from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, ServedUiState, SettingsPolicyState,
+    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, ServedUiState,
+    SettingsPolicyState,
 )
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (

@@ -395,7 +395,7 @@ test('API and session rows render different controls; account belongs only to se
             profiles: {
                 harnessAccounts: [],
                 profiles: [{
-                    profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true },
+                    profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true },
                     status: { verification: 'passed' },
                 }],
             },
@@ -408,7 +408,7 @@ test('API and session rows render different controls; account belongs only to se
     const sessionHtml = availableSubagentRowMarkup(sessionRow(), state);
     assert.match(sessionHtml, /aria-label="Agent session model for Subagent 1"/);
     assert.match(sessionHtml, /data-subagent-field="account"/);
-    assert.match(sessionHtml, />Account <select[^>]*data-subagent-field="account"[\s\S]*>koshak \(pinned\)</);
+    assert.match(sessionHtml, />Account <select[^>]*data-subagent-field="account"[\s\S]*>lagoon \(pinned\)</);
 });
 
 test('saved unavailable session route and account remain selectable', () => {
@@ -423,7 +423,7 @@ test('saved unavailable session route and account remain selectable', () => {
     assert.match(html, />Codex \(agent\) · not in discovery</);
     assert.doesNotMatch(html, />codex \(/);
     assert.match(html, /gpt-5.6-sol-high \(not in discovery\)/);
-    assert.match(html, />koshak \(not in discovery\)</);
+    assert.match(html, />lagoon \(not in discovery\)</);
     assert.match(html, /currently unavailable/);
 });
 
@@ -439,7 +439,7 @@ test('session status never calls a missing model or failed pin available', () =>
                 models: [{ id: 'different-model' }],
             }],
             profiles: { harnessAccounts: [], profiles: [{
-                profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true },
+                profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true },
                 status: { verification: 'passed' },
             }] },
             quota: [],
@@ -450,11 +450,11 @@ test('session status never calls a missing model or failed pin available', () =>
     assert.doesNotMatch(missingModel, /available now/);
 
     state.snapshot.profiles.profiles[0].status.verification = 'failed';
-    assert.match(availableSubagentRowMarkup(sessionRow(), state), /pinned account koshak currently unavailable/,
+    assert.match(availableSubagentRowMarkup(sessionRow(), state), /pinned account lagoon currently unavailable/,
         'a failed pin is the named cause even when the model is absent too');
     state.snapshot.harnesses[0].models = [{ id: 'gpt-5.6-sol-high' }];
     const failedPin = availableSubagentRowMarkup(sessionRow(), state);
-    assert.match(failedPin, /pinned account koshak currently unavailable/);
+    assert.match(failedPin, /pinned account lagoon currently unavailable/);
     assert.doesNotMatch(failedPin, /available now/);
 });
 
@@ -470,7 +470,7 @@ test('session status uses model-scoped quota and keeps missing quota as not prov
                 models: [{ id: 'gpt-5.6-sol-high' }],
             }],
             profiles: { harnessAccounts: [], profiles: [{
-                profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true },
+                profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true },
                 status: { verification: 'passed' },
             }] },
             quota: [],
@@ -482,7 +482,7 @@ test('session status uses model-scoped quota and keeps missing quota as not prov
     state.quotaKnown = true;
     state.snapshot.availability_scope = { model: 'gpt-5.6-sol-high', requestKind: 'text', basis: 'quota_block' };
     state.snapshot.quota = [{
-        subject: { harness: 'codex', subject_id: 'koshak' },
+        subject: { harness: 'codex', subject_id: 'lagoon' },
         freshness: 'fresh',
         availability: { state: 'exhausted', resets_at: '2099-01-01T00:00:00Z' },
         constraints: [{
@@ -490,11 +490,11 @@ test('session status uses model-scoped quota and keeps missing quota as not prov
         }],
     }];
     const exhausted = availableSubagentRowMarkup(sessionRow(), state);
-    assert.match(exhausted, /pinned account koshak limit reached/);
+    assert.match(exhausted, /pinned account lagoon limit reached/);
     assert.doesNotMatch(exhausted, /available now/);
 
     state.snapshot.quota[0].constraints[0].applies_to_models = ['other-model'];
-    assert.match(availableSubagentRowMarkup(sessionRow(), state), /pinned account koshak limit reached/);
+    assert.match(availableSubagentRowMarkup(sessionRow(), state), /pinned account lagoon limit reached/);
     state.snapshot.quota[0].availability = { state: 'available', resets_at: null };
     // A model-scoped window alone witnesses no measurement of this request (OB1851).
     assert.match(availableSubagentRowMarkup(sessionRow(), state), /quota availability not proven/);
@@ -546,11 +546,11 @@ test('session render signature waits for an engine verdict instead of inferring 
                 models: [{ id: 'gpt-5.6-sol-high' }],
             }],
             profiles: { profiles: [{
-                profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true },
+                profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true },
                 status: { verification: 'passed' },
             }] },
             quota: [{
-                subject: { harness: 'codex', subject_id: 'koshak' },
+                subject: { harness: 'codex', subject_id: 'lagoon' },
                 freshness: 'fresh', constraints: [{
                     cooldown_until: '2030-01-01T00:00:00Z', applies_to_models: ['gpt-5.6-sol'],
                 }],
@@ -578,8 +578,8 @@ test('last actual execution uses the one typed receipt and only its exact actor 
                 route: 'codex',
                 requested_model: 'gpt-5.6-sol-high',
                 applied_model: 'GPT-5.6 Sol High',
-                requested_profile: 'koshak',
-                applied_profile: 'koshak',
+                requested_profile: 'lagoon',
+                applied_profile: 'lagoon',
                 run_id: 'run-1',
                 ts: new Date().toISOString(),
             },
@@ -588,7 +588,7 @@ test('last actual execution uses the one typed receipt and only its exact actor 
     const matching = availableSubagentRowMarkup(sessionRow(), state);
     assert.match(matching, /<dt>Last task run<\/dt><dd>Settings not reported · codex session/);
     assert.match(matching, /GPT-5\.6 Sol High/);
-    assert.match(matching, /account koshak/);
+    assert.match(matching, /account lagoon/);
 
     const other = availableSubagentRowMarkup(sessionRow({ subagent_id: 'other' }), state);
     assert.match(other, /<div hidden data-subagent-last-task><dt>Last task run<\/dt><dd><\/dd>/);
@@ -598,7 +598,7 @@ test('last actual execution uses the one typed receipt and only its exact actor 
     const oldReceipt = availableSubagentRowMarkup(sessionRow(), state);
     assert.match(oldReceipt, /<dd>Settings not reported · codex session · model not disclosed/);
     assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd>[^<]*gpt-5\.6-sol-high/);
-    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd>[^<]*account koshak/);
+    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd>[^<]*account lagoon/);
 });
 
 test('preview replaces only a clean generated baseline', () => {
@@ -808,18 +808,18 @@ test('the verdict reads a reviewer row pin, spelled profile_id, not only the ros
             availability_scope: { model: 'gpt-5.6-sol-high', requestKind: 'text', basis: 'quota_block' },
             harnesses: [{ id: 'codex', status: 'ok', enabled: true, models: [{ id: 'gpt-5.6-sol-high' }] }],
             profiles: { harnessAccounts: [], profiles: [{
-                profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true },
+                profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true },
                 status: { verification: 'failed' },
             }] },
             quota: [],
         },
     };
     const reviewerRow = { route: {
-        kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-5.6-sol-high', profile_id: 'koshak',
+        kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-5.6-sol-high', profile_id: 'lagoon',
     } };
     const live = sessionRouteVerdict(reviewerRow, state);
     assert.equal(live.label, 'Unavailable');
-    assert.match(live.text, /pinned account koshak currently unavailable/);
+    assert.match(live.text, /pinned account lagoon currently unavailable/);
 });
 
 function pinnedAccountState(verification) {
@@ -829,14 +829,14 @@ function pinnedAccountState(verification) {
             availability_scope: { model: 'gpt-5.6-sol-high', requestKind: 'text', basis: 'quota_block' },
             harnesses: [{ id: 'codex', status: 'ok', enabled: true, models: [{ id: 'gpt-5.6-sol-high' }] }],
             profiles: { harnessAccounts: [], profiles: [{
-                profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true }, status: { verification },
+                profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true }, status: { verification },
             }] },
-            quota: [{ subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'fresh',
+            quota: [{ subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'fresh',
                 availability: { state: 'available' }, constraints: [{ id: 'primary', used_ratio: 0.2 }] }],
         },
     };
 }
-const PINNED_UNAVAILABLE = 'codex · pinned account koshak currently unavailable';
+const PINNED_UNAVAILABLE = 'codex · pinned account lagoon currently unavailable';
 
 test('a row that will not run says why in a visible line and keeps its title', () => {
     // A phone, the Telegram mini app or a touch screen has no hover: the title alone hid the reason.
@@ -880,9 +880,9 @@ test('an unpinned verdict intersects the usable accounts with the accounts carry
         harnesses: [{ id: 'codex', status: 'ok', enabled: true, models }],
         profiles: { harnessAccounts: [], profiles: [
             { profile: { harness_id: 'codex', profile_id: 'guest', enabled: true }, status: { verification: '' } },
-            { profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true }, status: { verification: 'passed' } },
+            { profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true }, status: { verification: 'passed' } },
         ] },
-        quota: [{ subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'fresh',
+        quota: [{ subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'fresh',
                 availability: { state: 'available' }, constraints: [{ id: 'primary', used_ratio: 0.2 }] }],
     });
     const facets = { catalogKnown: true, accountsKnown: true, quotaKnown: true, statusError: '' };
@@ -895,7 +895,7 @@ test('an unpinned verdict intersects the usable accounts with the accounts carry
         reason: 'codex · no usable account currently carries gpt-5.4' });
     // The verified account carries it: the verdict is the one it always was.
     const carried = sessionRouteVerdict(row, {
-        ...facets, snapshot: snapshot([{ id: 'gpt-5.4', credential_profile_id: 'koshak' }]),
+        ...facets, snapshot: snapshot([{ id: 'gpt-5.4', credential_profile_id: 'lagoon' }]),
     });
     assert.equal(carried.label, 'Available');
     // A legacy engine stamps no account on its catalog entries, so it proves no
@@ -922,10 +922,10 @@ test('the card status is availability alone; saved/draft intent never repeats pe
             availability_scope: { model: 'gpt-5.6-sol-high', requestKind: 'text', basis: 'quota_block' },
             harnesses: [{ id: 'codex', status: 'ok', enabled: true, models: [{ id: 'gpt-5.6-sol-high' }] }],
             profiles: { harnessAccounts: [], profiles: [{
-                profile: { harness_id: 'codex', profile_id: 'koshak', enabled: true },
+                profile: { harness_id: 'codex', profile_id: 'lagoon', enabled: true },
                 status: { verification: 'passed' },
             }] },
-            quota: [{ subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'fresh',
+            quota: [{ subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'fresh',
                 availability: { state: 'available' }, constraints: [{ id: 'primary', used_ratio: 0.2 }] }],
         },
     };
@@ -1670,8 +1670,8 @@ test('Last review names what actually ran and the review record it wrote', () =>
     assert.equal(lastReviewRunText({}), '');
     assert.equal(lastReviewRunText({ observed_model: 'openai/gpt-5.6-sol', record_id: 'rev_42', status: 'ok' }),
         'openai/gpt-5.6-sol · record rev_42');
-    assert.equal(lastReviewRunText({ effective: { route: 'agent_session:codex', model: 'gpt-5.6-sol-high', credential_profile_id: 'koshak' } }),
-        'codex session · gpt-5.6-sol-high · account koshak');
+    assert.equal(lastReviewRunText({ effective: { route: 'agent_session:codex', model: 'gpt-5.6-sol-high', credential_profile_id: 'lagoon' } }),
+        'codex session · gpt-5.6-sol-high · account lagoon');
 });
 
 test('review-pool facts price saved rows by their loaded route; an edited route waits for its save', () => {

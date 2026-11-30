@@ -32,7 +32,7 @@ from ouroboros.configured_subagents import (
     roster_handles,
 )
 from ouroboros.delegate_shared import delegate_payload
-from ouroboros.route_spec import ROUTE_KIND_API_MODEL, RouteSpec, model_named_effort, route_spec_dict
+from ouroboros.route_spec import ROUTE_KIND_API_MODEL, RouteSpec, model_named_effort, route_spec_dict, session_location
 from ouroboros.runtime_mode_policy import effort_range_binds
 from ouroboros.settings_integrity import SETTINGS_ENV_LOCK, TaskSettingsSnapshot, live_effort_range, runtime_setting
 from ouroboros.settings_scales import choose_effort, effort_fact, effort_range
@@ -147,6 +147,8 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any
     ):
         return {}
 
+    from ouroboros.remote_placement import catalog_facts, row_runs_on
+
     handles = roster_handles(config, settings)
     rows: list[dict[str, Any]] = []
     for row in config.items:
@@ -167,22 +169,23 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any
         }
         if row.route.target_id != handle:  # a bare handle already IS the target
             projected["requested_target" if session else "requested_model"] = row.route.target_id
+        start = row_runs_on(row.subagent_id, row.route, settings, review=row.review_eligible)  # with no request
         if session:
             projected["mutating_access"] = row.access
-            if row.route.credential_profile_id:
+            if row.route.credential_profile_id and "row_account" not in start:  # the pin where it is an account
                 projected["credential_profile_id"] = row.route.credential_profile_id
-        # The review pool is a mark on catalog rows: whether THIS row also
-        # reviews my changes, and — for an api row — how it receives the subject
-        # (``native``: reads with its own tools; ``packet``: the assembled brief).
+        # The review pool is a mark on catalog rows: whether THIS row also reviews my changes, and, for an api row,
+        # how it receives the subject (``native``: reads with its own tools; ``packet``: the assembled brief).
         projected["review_eligible"] = row.review_eligible
         if row.review_eligible and not session:
             projected["delivery"] = row.delivery or "native"
+        projected.update(start)  # another computer, the account it asks there, where a review seat sits
         # The row's guidance, verbatim and last; authorship is not recorded here.
         projected["recommended_use"] = row.recommended_use
         rows.append(projected)
     if not rows:
         return {}
-    return {"rows": rows}
+    return {"rows": rows, **catalog_facts(rows)}
 
 
 def subagents_availability(settings: Mapping[str, Any]) -> str:
@@ -979,7 +982,7 @@ def resolve_configured_actor_dispatch(
     else:
         # The LEAF runs the decided level; the nanny below keeps the parent's.
         exact_route = dataclass_replace(
-            parsed, effort=derived_effort,
+            parsed, effort=derived_effort, **session_location(route_spec),
             profile_id=str(route_spec.get("credential_profile_id") or ""),
         )
         if not saved_supervision:
@@ -996,7 +999,7 @@ def resolve_configured_actor_dispatch(
             try:
                 from ouroboros.execution_domain import native_gateway
 
-                gateway = native_gateway()  # the engine a new native run uses: the domain's work engine, else owned
+                gateway = native_gateway(engine=exact_route.engine)  # the run's engine: remote, the domain's, else owned
                 unavailable, reset_at = route_health(
                     gateway, exact_route.route_id, shape, route_model=exact_route.model,
                     pinned_profile=exact_route.profile_id,
@@ -1106,7 +1109,7 @@ def exact_session_binding(raw_snapshot: Any, leaf_effort: Optional[str] = None) 
     return snapshot, dataclass_replace(
         route,
         effort=str(snapshot.get("effort") or route.effort) if leaf_effort is None else str(leaf_effort),
-        profile_id=str(route_spec.get("credential_profile_id") or ""),
+        profile_id=str(route_spec.get("credential_profile_id") or ""), **session_location(route_spec),
     )
 
 
@@ -1124,6 +1127,7 @@ def prepare_delegate_start_actor(
 
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_shared import _fail
+    from ouroboros.delegate_start_claims import computer_start_facts as _computer_start_facts
     selection = dict(_EXACT_START_SELECTION.get() or {})
     selected_snapshot = selection.get("snapshot")
     if recovering:
@@ -1176,6 +1180,7 @@ def prepare_delegate_start_actor(
         "row_effort": str(snapshot.get("effort") or ""),
         "row_processing": str(snapshot.get("processing_preference") or ""),
         "effort_fact": dict(fact),
+        **_computer_start_facts(snapshot, selection),
     }, None
 
 
@@ -1250,9 +1255,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
     effort_request = options.pop("effort", None)
     effort_choice = options.pop("effort_fact", None)
     compiled_work_order = bool(options.pop("compiled_work_order", False))
-    canonical_work_order_fingerprint = str(
-        options.pop("work_order_fingerprint", "") or ""
-    ).strip()
+    canonical_work_order_fingerprint = str(options.pop("work_order_fingerprint", "") or "").strip()
     coordination_context = str(options.pop("_coordination_context", "") or "")
     work_order_source_request = options.pop("work_order_source_request", None)
     access = options.pop("access", None)
@@ -1265,16 +1268,16 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
             selected_id or selected_snapshot is not None or access is not None
             or options.get("mode") is not None or options.get("override_plan_readiness") is not None
             or any(options.get(key) is not None for key in (
-                "workspace", "attachment_paths", "attachment_import", "input_files", "knowledge_notes"))
+                "workspace", "attachment_paths", "attachment_import", "input_files", "knowledge_notes", "computer", "computer_confirmation"))
         ):
             raise SubagentSelectionError(
                 "retry_selector_conflict",
                 "retry_of replays its already-bound immutable route and cannot accept a new "
                 "subagent selector or access choice.",
             )
-        if selected_id and selected_snapshot is not None:
+        if selected_snapshot is not None and (selected_id or any(options.get(key) is not None for key in ("computer", "computer_confirmation"))):
             raise SubagentSelectionError(
-                "subagent_selector_conflict", "subagent_id cannot be combined with a snapshot."
+                "subagent_selector_conflict", "A captured snapshot does not take a new subagent_id or computer."
             )
         if not str(options.get("retry_of") or "").strip() and not selected_id and selected_snapshot is None:
             raise SubagentSelectionError(
@@ -1296,6 +1299,10 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
                 captured = inherited_processing(ctx, options["continue_from"])
                 if captured is not None:
                     selected_snapshot = {**selected_snapshot, "work_processing": captured}
+            from ouroboros.delegate_start_claims import place_start  # where it runs; a continuation, its predecessor
+            selected_snapshot, refused = place_start(ctx, selected_snapshot, options, request={**(spec or {}), "prompt": prompt})
+            if refused is not None:
+                return refused
         if selected_snapshot is not None:
             from ouroboros.delegate_plan import inherited_mode
 
@@ -1367,7 +1374,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
                                     meta_updates={"operation_outcome": "completed_no_effect"})
 
     token = _EXACT_START_SELECTION.set({
-        "snapshot": selected_snapshot,
+        "snapshot": selected_snapshot, "computer_choice": options.pop("_computer_choice", None),
         "compiled_work_order": compiled_work_order,
         "effort_fact": effort_choice,
     })
