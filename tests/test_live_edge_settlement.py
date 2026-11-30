@@ -599,7 +599,7 @@ def test_a_refused_open_of_one_more_connection_is_settled_and_a_spent_budget_sti
 
 @pytest.mark.parametrize("code", ["authentication", "rate_limit", "engine_unavailable", "input_refused",
                                   "provider_truncation", "session_mismatch", "item_mismatch", "item_order",
-                                  "setup_mutated", "setup_response", "wire"])
+                                  "setup_mutated", "setup_response", "wire", "tool_identity", "audio_format"])
 def test_a_typed_refusal_of_another_open_is_settled_only_while_the_incumbent_can_serve(host_world, code):
     """While the incumbent serves, the candidate's key, rate limit or outage is settled. Once it is lost or wedged, the
     compulsory open would meet the same refusal: the typed refusal ends the call instead of buying another attempt."""

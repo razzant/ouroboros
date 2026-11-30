@@ -31,12 +31,12 @@ UNPROVEN_RESUMES = 3
 # leaving is `peers_left` (a transport bound, not a judgment).
 EMPTY_CALL_GRACE_S = 15
 # A candidate's own failures, settled while a connection serves: its route or transport, its engine refusing its setup
-# before any generation (a closed or refused input, an echo or item that differs from what it was sent, a truncation,
-# an event that is not one) and its key, a limit on one more open or an outage (the owner's option A, 30.11). Budget
-# and policy keep their call-wide ending; with no incumbent able to serve, every typed refusal ends the call.
+# before any generation (a refused input; an echo, item or call differing from what it was sent or said; a truncation;
+# audio or an event that is not what it should be), its key, a limit on one more open or an outage (owner's A, 30.11).
+# Budget and policy keep their call-wide ending; with no incumbent able to serve, every typed refusal ends the call.
 CANDIDATE_CODES = ('prepared_stale', 'provider_closed', 'provider_error', 'rate_limit', 'engine_unavailable',
                    'authentication', 'input_refused', 'provider_truncation', 'session_mismatch', 'item_mismatch',
-                   'item_order', 'setup_mutated', 'setup_response', 'wire')
+                   'item_order', 'setup_mutated', 'setup_response', 'wire', 'tool_identity', 'audio_format')
 TOLD_REFUSALS = {'authentication': 'its engine refused the key for another connection',
                  'rate_limit': 'its engine limited opening another connection',
                  'engine_unavailable': 'its engine was unavailable'}
