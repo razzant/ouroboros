@@ -500,9 +500,13 @@ def test_unpacker_script_restores_a_task_and_the_v760_reader_reads_it(root):
     _run(root)
     script = root / "observability" / "packs" / packs.UNPACKER_NAME
     assert script.exists() and (root / "observability" / "packs" / packs.README_NAME).exists()
-    done = subprocess.run([sys.executable, str(script), "task-a"], capture_output=True, text=True, cwd=str(root), check=True)
+    done = subprocess.run([sys.executable, "-I", "-S", str(script), "task-a"],
+                          capture_output=True, text=True, cwd=str(root), check=True)
     assert "restored 3 file" in done.stdout
     assert all(_loose(ref) for ref in refs) and _handle_path(root, "task-a", handle).exists()
+    again = subprocess.run([sys.executable, "-I", "-S", str(script), "--all"],
+                           capture_output=True, text=True, cwd=str(root), check=True)
+    assert "restored 0 file" in again.stdout  # idempotent, even when the old Git tag is unavailable
     v760 = subprocess.run(["git", "show", "v7.6.0:ouroboros/observability.py"], capture_output=True, text=True, cwd=str(REPO))
     if v760.returncode != 0:
         pytest.skip("v7.6.0 is not reachable from this checkout")
@@ -513,8 +517,6 @@ def test_unpacker_script_restores_a_task_and_the_v760_reader_reads_it(root):
                  "_blob_ref_path": obs._blob_ref_path, "OBSERVABILITY_DIR": "observability"}
     exec(compile("from __future__ import annotations\n" + body, "v7.6.0", "exec"), namespace)
     assert namespace["read_blob_ref"](root, refs[1])["message"]["content"].startswith("answer task-a 1")
-    again = subprocess.run([sys.executable, str(script), "--all"], capture_output=True, text=True, cwd=str(root), check=True)
-    assert "restored 0 file" in again.stdout  # idempotent
 
 
 def test_usage_archive_segments_become_xz_and_attempt_ids_stay_findable(root):
@@ -534,7 +536,7 @@ def test_usage_archive_segments_become_xz_and_attempt_ids_stay_findable(root):
     archived = directory / "segment_ep0001.jsonl.xz"
     archived.write_bytes(archived.read_bytes()[:-9])  # truncated: unknown, never absence
     assert _retained_attempt_ids(root, {"att-999"}) is None
-    done = subprocess.run([sys.executable, str(root / "observability" / "packs" / packs.UNPACKER_NAME), "--usage-archive"],
+    done = subprocess.run([sys.executable, "-I", "-S", str(packs.packs_dir(root) / packs.UNPACKER_NAME), "--usage-archive"],
                           capture_output=True, text=True, cwd=str(root))
     assert done.returncode != 0 and "EOFError" in done.stderr
 
@@ -546,7 +548,7 @@ def test_unpacker_restores_usage_archive(root):
     _task(root, "task-a", blobs=1)
     _run(root)
     assert not (directory / "segment_ep0002.jsonl").exists()
-    done = subprocess.run([sys.executable, str(root / "observability" / "packs" / packs.UNPACKER_NAME), "--usage-archive"],
+    done = subprocess.run([sys.executable, "-I", "-S", str(packs.packs_dir(root) / packs.UNPACKER_NAME), "--usage-archive"],
                           capture_output=True, text=True, cwd=str(root), check=True)
     assert (directory / "segment_ep0002.jsonl").read_text(encoding="utf-8") == '{"attempt_id": "a"}\n', done.stdout
 
