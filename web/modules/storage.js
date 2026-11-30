@@ -441,8 +441,8 @@ export function initStorage({ state, mount } = {}) {
             <div class="dashboard-hero">
                 <div class="storage-summary-text" data-storage-summary></div>
                 <div class="dashboard-hero-actions storage-summary-actions">
-                    <button type="button" class="btn btn-default btn-sm" data-storage-action="measure">Measure sizes</button>
-                    <button type="button" class="btn btn-default btn-sm" data-storage-action="stop" hidden>Stop</button>
+                    <button type="button" class="btn btn-default" data-storage-action="measure">Measure sizes</button>
+                    <button type="button" class="btn btn-default" data-storage-action="stop" hidden>Stop</button>
                 </div>
             </div>
             <details class="ui-disclosure storage-count-details" data-storage-details hidden><summary>Details</summary><div data-storage-facts></div></details>
@@ -452,7 +452,7 @@ export function initStorage({ state, mount } = {}) {
             <h3 class="storage-card-title">Cleanup</h3>
             <div class="storage-retention dashboard-settings" data-storage-settings></div>
             <div class="storage-tray" data-storage-tray></div>
-            <div class="storage-actions storage-cleanup-door"><button type="button" class="btn btn-primary btn-sm" data-free-preview data-key="data-free-preview" data-storage-door hidden>Check for files to remove</button></div>
+            <div class="storage-actions storage-cleanup-door"><button type="button" class="btn btn-primary" data-free-preview data-key="data-free-preview" data-storage-door hidden>Check for files to remove</button></div>
         </section>
         <section class="storage-panel ui-card" aria-label="Folders" data-storage-panel hidden>
             <div class="storage-tray-head"><h3 class="storage-card-title">Folders</h3></div>
