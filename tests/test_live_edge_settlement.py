@@ -538,3 +538,48 @@ def test_the_retry_latch_opens_for_what_a_fresh_fit_could_use_and_only_for_that(
         call.release_first = False
         assert call.request_renewal() is False, "latched on the structure at settlement, not at the request"
     asyncio.run(failed_while_answering())
+
+
+@pytest.mark.parametrize("cause", ["candidate-429", "candidate-503", "shared-budget"])
+def test_a_refused_open_of_one_more_connection_is_settled_and_a_spent_budget_still_ends(host_world, monkeypatch, cause):
+    """HTTP 429 or 503 on the successor's handshake is about that open (EDGEREV1 Grok 2, Neon F5, Carbon F5b, Astra 2):
+    the serving connection keeps the call, the mind is told once, and owed words reach it once. Exhaustion of the
+    shared spending limit is the call's own and still ends it."""
+    from contextlib import asynccontextmanager
+    from ouroboros import live_usage, realtime_session
+    from ouroboros.usage_accounting import BudgetExceeded
+
+    async def exercise():
+        async with stack(host_world, monkeypatch, "openai") as run:
+            incumbent = run.wire
+            if cause == "shared-budget":
+                def exhausted(**kwargs):
+                    raise BudgetExceeded("synthetic shared spending limit")
+                monkeypatch.setattr(live_usage, "check_live_budget", exhausted)
+            else:
+                status = int(cause.split("-")[1])
+
+                class OpenerRefused(Exception):
+                    status_code = status
+
+                @asynccontextmanager
+                async def refused_new_open(uri, *, headers):
+                    raise OpenerRefused("synthetic new-connection handshake")
+                    yield
+                monkeypatch.setattr(realtime_session, "connect_provider", refused_new_open)
+                await request(run)
+            await run.wait(lambda: run.running.done() or run.call.failed_preparation_revision is not None, 40)
+            serving = not run.running.done()
+            marker = "A different open was declined. Can you hear me?"
+            if serving:
+                run.mail.put({"text": marker, "msg_id": "after-declined-open"})
+                await run.wait(lambda: any(marker in str(row) for row in incumbent.sent) or run.running.done(), 25)
+            copies = sum(marker in str(row) for row in incumbent.sent)
+            told = sum("A fresh connection for this call could not open" in str(row.get("content"))
+                       for row in run.host.messages)
+        reason = run.result[1].get("reason_code")
+        if cause == "shared-budget":
+            assert (serving, reason) == (False, "budget_exhausted")
+        else:
+            assert (serving, copies, told, reason) == (True, 1, 1, "finished")
+    asyncio.run(exercise())

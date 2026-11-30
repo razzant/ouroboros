@@ -30,9 +30,12 @@ UNPROVEN_RESUMES = 3
 # How long a call waits for its peers before ending: nobody joining is `not_connected`, everyone
 # leaving is `peers_left` (a transport bound, not a judgment).
 EMPTY_CALL_GRACE_S = 15
-# A candidate's own failures (its route, transport, or its engine refusing it before any generation): settled while a
-# connection serves. Credentials, budget and policy keep their call-wide terminal contract.
-CANDIDATE_CODES = ('prepared_stale', 'provider_closed', 'provider_error')
+# A candidate's own failures (its route, transport, or its engine refusing it before any generation, a limit on opening
+# one more connection or an outage included): settled while a connection serves. Credentials, budget and policy keep
+# their call-wide terminal contract; a refused open is told to the mind once.
+CANDIDATE_CODES = ('prepared_stale', 'provider_closed', 'provider_error', 'rate_limit', 'engine_unavailable')
+TOLD_REFUSALS = {'rate_limit': 'its engine limited opening another connection',
+                 'engine_unavailable': 'its engine was unavailable'}
 
 
 def candidate_failed(exc):
@@ -118,6 +121,7 @@ class _Call:
         self.release_first = False
         self.told_beyond = None  # the conversation already told it serves past its declared window
         self.told_waiting = None  # the conversation and settings already told they wait for a fresh connection
+        self.told_refusals = set()  # (conversation, code) of a refused open already told
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
         self.pending_context_rows = []
@@ -511,7 +515,7 @@ class _Call:
             if getattr(exc, 'code', None) != 'context_capacity':
                 self.preparing = None
                 if candidate_failed(exc):  # even a raw close: its socket, never the serving one's
-                    return await self.settle_candidate()
+                    return await self.settle_candidate(getattr(exc, 'code', None))
                 raise  # credentials, quota and policy keep their terminal contract
             revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
             measured = getattr(exc, 'source_snapshot', None)  # what the refused fit actually saw, not the request
@@ -610,7 +614,7 @@ class _Call:
         """Only a switch helps an incumbent that is lost, or wedged behind a language update its engine never answered."""
         return self.provider_closed or bool(getattr(self.session, "language_update_unanswered", False))
 
-    async def settle_candidate(self):
+    async def settle_candidate(self, code=None):
         """A candidate that failed to open, or that its engine refused before any generation, while this connection
         serves: the incumbent serves what is owed (natively: it issued it); another candidate is asked only when the
         structure changes (the latch), so a dead network opens nothing more. A loss of the incumbent itself keeps the
@@ -625,6 +629,13 @@ class _Call:
         self.renewal_deadline = None
         self.host.state.pop('refit', None)
         self.tool_refit.clear()
+        if code in TOLD_REFUSALS and (self.conversation, code) not in self.told_refusals:
+            self.told_refusals.add((self.conversation, code))
+            text = (f"A fresh connection for this call could not open: {TOLD_REFUSALS[code]}. This connection keeps "
+                    "serving; the call ends only when it does.")
+            await self.host.record_fact(text)
+            self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
+                                              "_canonical": True})
         waiting = [what for what, pending in (
             ("the tool catalog I asked for", self.session is not None and list(self.host.schemas) != list(self.serving_catalog())),
             ("the recorded recognition languages", self.host.state.get("recognition", ()) != self.host.state.get("languages", ())))
