@@ -1,0 +1,178 @@
+# .github/workflows/qual-4485.yml — add only on qual/4485-state-combined, only the stated checks of its exact product parent.
+name: Remote Claudexor targeted recheck
+on:
+  push:
+    branches: [qual/4485-state-combined]
+permissions:
+  contents: read
+
+env:
+  PRODUCT_SHA: 1aa89969dd73c40c1e5f1849b747a3c91aff728b
+  PYTHON_WINDOWS: '3.10.11'
+  OURO_SIZE_RATCHET_BASE_REF: '448cdb0b803951fdd8dabd712d0dde00c41b7871'
+
+jobs:
+  qualify:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY: ${{ matrix.os == 'windows-latest' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
+      NODEIDS: >-
+        tests/test_state_publication.py::test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production
+        tests/test_api_state_runtime_identity.py::test_one_tree_moves_sha_and_revision_together_past_a_fixed_supervisor_stamp
+        tests/test_api_state_runtime_identity.py::test_a_publication_carries_the_one_observation_its_key_was_made_of
+        tests/test_api_state_runtime_identity.py::test_a_packages_revision_and_the_checkouts_sha_move_apart
+        tests/test_owner_wait_model_context.py::test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on
+        tests/test_remote_readonly_folder.py::test_a_starting_folders_result_comes_home_at_once_and_what_its_project_ignores_follows_when_there_is_room
+        tests/test_owner_settings_write_seam.py::test_a_decision_leaves_a_gpu_number_nobody_chose_unchosen
+        tests/test_owner_settings_write_seam.py::test_subagent_computers_legacy_clear_malformed_and_dict_read_across_writers
+        tests/test_owner_settings_write_seam.py::test_owner_safety_model_remote_computer_reaches_remote_delegate_start
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 4, persist-credentials: false}
+      - name: Verify wrapper and detach to its sole parent
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/qual/4485-state-combined ]] || fail 'wrong branch'
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]] || fail 'wrong wrapper or product parent'
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" == $'A\t.github/workflows/qual-4485.yml' ]] || fail 'not a workflow-only addition'
+          git switch --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]] || fail 'wrong product checkout'
+          [[ "$(git rev-parse HEAD^)" == "1c7e5083d3c6e2c658edccec78485a251abd954c" ]] || fail 'wrong product parent'
+          git merge-base --is-ancestor "$OURO_SIZE_RATCHET_BASE_REF" HEAD || fail 'wrong comparison base'
+          [[ "$(git rev-parse HEAD^{tree})" == 'e91630891c438b1742e001233eebbef193be5f5b' ]] || fail 'wrong product tree'
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-python-env
+        with: {interpreter: shipped, install-project: 'false'}
+      - id: py
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '${{ env.PYTHON_WINDOWS }}'}
+      - if: runner.os == 'Windows'
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with: {version: '0.12.1'}
+      - if: runner.os == 'Windows'
+        env:
+          WINDOWS_PY: ${{ steps.py.outputs.python-path }}
+        run: |
+          uv sync --locked --extra browser --group dev --no-install-project --python "$WINDOWS_PY"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Check and record the interpreter before pytest
+        id: preflight
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os, platform, re, sys, tarfile
+          from pathlib import Path
+          e, real = os.environ, os.path.realpath
+          linux = e['RUNNER_OS'] == 'Linux'
+          text = Path('scripts/download_python_standalone.sh').read_text(encoding='utf-8')
+          pin = re.search(r'^PY_VERSION="(\d+\.\d+\.\d+)"', text, re.M)
+          shipped = e.get('OUROBOROS_CI_INTERPRETER', '')
+          got = dict(system=platform.system(), implementation=platform.python_implementation(),
+                     python=platform.python_version(), data_filter=hasattr(tarfile, 'data_filter'),
+                     venv_from_shipped=bool(shipped) and real(sys.base_prefix) == real(os.path.dirname(os.path.dirname(shipped))))
+          want = dict(system=e['RUNNER_OS'], implementation='CPython', python=(pin and pin[1]) if linux else e['PYTHON_WINDOWS'],
+                      data_filter=linux, venv_from_shipped=linux)
+          Path(e['RUNNER_TEMP'], 'environment.json').write_text(json.dumps({**got, 'product_sha': e['PRODUCT_SHA'],
+              'wrapper_sha': e['GITHUB_SHA']}) + '\n', encoding='utf-8')
+          if got != want:
+              sys.exit(f'interpreter mismatch: got {got}, expected {want}')
+          PY
+      - name: Run only the listed functions
+        id: producer
+        run: |
+          read -r -a ids <<< "$NODEIDS"
+          (( ${#ids[@]} > 0 )) || { echo '::error::empty test selection'; exit 1; }
+          for node in "${ids[@]}"; do
+            [[ "$node" =~ ^tests/test_[a-z0-9_]+\.py::test_[a-z0-9_]+$ ]] || { echo '::error::expected a test function'; exit 1; }
+          done
+          set +e
+          "$PY" -B -m pytest -o addopts= -q "${ids[@]}" --ci-evidence-dir "$RUNNER_TEMP/qual"
+          rc=$?
+          echo "code=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+      - name: Verify collection and each reported call
+        if: ${{ !cancelled() && steps.producer.outcome != 'skipped' }}
+        env:
+          PRODUCER_EXIT: ${{ steps.producer.outputs.code }}
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          e = os.environ
+          data = json.loads(Path(e['RUNNER_TEMP'], 'qual', 'results.json').read_text(encoding='utf-8'))
+          assert data['github'] == {k: e['GITHUB_' + k.upper()] for k in ('sha', 'run_id', 'run_attempt')}, 'wrong run'
+          assert str(data['session_exit_code']) == e['PRODUCER_EXIT'], 'pytest and process exits disagree'
+          chosen, rows = data['selected_nodeids'], data['reports']
+          assert {n.split('[', 1)[0] for n in chosen} == set(e['NODEIDS'].split()), 'wrong selection'
+          assert data['tests_collected'] == 30 == len(chosen) == len(set(chosen)), 'missing or duplicate collection'
+          assert not data['collection_failures'] and not data['collection_skips'], 'incomplete collection'
+          once = sorted((n, phase, 'passed') for n in chosen for phase in ('setup', 'call', 'teardown'))
+          assert not any(r.get('is_subtest') for r in rows)
+          assert sorted((r['nodeid'], r['phase'], r['outcome']) for r in rows) == once, 'a phase did not pass exactly once'
+          assert not any('wasxfail' in r for r in rows), 'xfail or xpass is not a qualification pass'
+          PY
+      - name: Lint the changed Python sources
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.preflight.outcome == 'success' }}
+        run: |
+          git diff --diff-filter=ACMR --name-only -z "$OURO_SIZE_RATCHET_BASE_REF" "$PRODUCT_SHA" -- '*.py' | xargs -0 -r "$PY" -m ruff check --no-cache --select F --
+      - name: Measure the body map, constitution and prompts across the explicit product range
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.preflight.outcome == 'success' }}
+        run: |
+          "$PY" -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tests import test_reference_book_budgets as policy
+          base, head = os.environ['OURO_SIZE_RATCHET_BASE_REF'], os.environ['PRODUCT_SHA']
+          sizes = {policy.BODY_MAP_TEXT: [policy.body_map_bytes(policy.REPO, ref) for ref in (base, '')]}
+          sizes.update({k: [policy.ruled_text_bytes(policy.REPO, k, ref) for ref in (base,'')] for k in policy.RULED_TEXTS})
+          observations = []
+          for k, (before, after) in sizes.items():
+              assert type(before) == type(after) == int
+              passes, message = policy.book_growth_verdict(k, before, after, 'block')
+              observations.append(dict(text=k, base_bytes=before, tip_bytes=after, passes=passes, detail=message))
+          evidence = dict(base=base, head=head, measurements=observations)
+          Path(os.environ['RUNNER_TEMP'], 'books.json').write_text(json.dumps(evidence)+'\n',encoding='utf-8')
+          print(json.dumps(evidence))
+          assert all(o['passes'] for o in observations)
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: ${{ !cancelled() && steps.preflight.outcome == 'success' }}
+        id: node
+        with: {node-version: '24.22.3'}
+      - name: Check the shared parts register and the two model pickers
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          cases = ['setup says why the built-in model runs on the processor, offers Stop while it loads, and takes an 80,000 window', 'ui.css lists every shared part once, and the list and the sheet agree both ways', 'a role alone on its page says why its catalogue could not be read, and its Read again reads that again with the typed model kept', "Read again reads again only what failed: the sources, the row's own catalogue, neither when both answered", "the Models step takes a Main on a remote engine with no account or key here; this computer's routes without access are refused"]
+          files = ['web/tests/ui_primitives.test.js', 'web/tests/model_roles.test.js', 'web/tests/onboarding_wizard_render.test.js']
+          pat = '^(?:' + '|'.join(re.escape(n) for n in cases) + ')$'
+          version = subprocess.check_output(['node', '--version'], text=True).strip()
+          assert version == 'v24.22.3'
+          run = subprocess.run(['node', '--test', '--test-concurrency=1', '--test-reporter=tap', '--test-name-pattern', pat, *files], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8', errors='replace')
+          seen = [m[1] for l in run.stdout.splitlines() if (m := re.fullmatch(r'ok \d+ - (.*)', l)) and m[1] in cases]
+          Path(os.environ['RUNNER_TEMP'], 'node.json').write_text(json.dumps({'node':version,'expected':cases,'passed':seen,'exit':run.returncode})+'\n', encoding='utf-8')
+          print(run.stdout)
+          if run.returncode or sorted(seen) != sorted(cases): raise SystemExit('Node producer failed or did not pass all named tests')
+          PY
+      - name: Save normalized evidence only
+        if: ${{ !cancelled() && steps.preflight.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-4485-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual/results.json
+            ${{ runner.temp }}/environment.json
+            ${{ runner.temp }}/books.json
+            ${{ runner.temp }}/node.json
+          if-no-files-found: error
