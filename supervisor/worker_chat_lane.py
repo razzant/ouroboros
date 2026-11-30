@@ -986,12 +986,14 @@ class CarrierTurn:
         if (not task.get("project_id") and not wake_cause(metadata) and not task.get("_presence_turn")
                 and not (task.get("admission_author") or {}).get("late_report_ref")):
             from ouroboros.project_naming import spawn_turn_namer
+            from ouroboros.route_choice import task_lead
 
             naming = _late_input_naming(drive_root, task)  # a late input's head: what it answers, never its frame
             if naming is None or naming[1]:  # an authored title needs no namer; Light's failure keeps a standing name
                 self._namer = lambda: spawn_turn_namer(  # noqa: E731
                     drive_root, self.task_id, naming[1] if naming else str(task.get("text") or ""),
                     broadcast=lambda msg: out_q.put(dict(msg)), fallback_candidates=(task.get("suggested_name") or "",),
+                    turn_lead=task_lead(task.get("metadata")),  # at first work: the carrier's first step may stamp it
                 )
 
     def observe(self, kind: str, data: Dict[str, Any]) -> None:
