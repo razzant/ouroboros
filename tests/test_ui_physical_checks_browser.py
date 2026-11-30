@@ -248,6 +248,39 @@ def test_a_switch_is_pressed_on_its_label_and_counts_only_while_it_is_available(
             available, gone = read(css, script)
             assert available == 0 and gone["status"] == "clean" and lying(gone) == [], (engine, css, script, gone)
 
+# The product's dialog as New project opens it (project_create.js on web/ui.css): a fixed backdrop, its scrim, carrying a
+# dialog that stays in flow. Under it a page with one control under the dialog's box and one under the scrim alone, and a
+# positioned panel holding a dialog in flow beside its words, so carried by nothing.
+MODAL = """<!doctype html><html><head><style>%s</style></head><body><main id="content">
+  <button id="under">Open</button><button id="aside">Files</button>
+  <div class="panel"><p>Words beside it</p><div class="inline" role="dialog" aria-label="Inline">Inline</div></div></main>
+  <div class="ui-modal-backdrop new-project-backdrop"><div class="ui-modal new-project-dialog" role="dialog" aria-modal="true"
+    aria-labelledby="new-project-title"><div class="ui-modal-head"><h3 id="new-project-title">New project</h3></div>
+    <div class="ui-modal-actions"><button type="button" class="btn btn-default">Cancel</button></div></div></div>
+</body></html>"""
+MODAL_CSS = """body { margin: 0; font: 14px sans-serif; } #content > button { position: absolute; width: 120px; height: 30px; }
+  #content > #under { left: 100px; top: 200px; width: 800px; height: 200px; } #aside { left: 20px; top: 550px; }
+  .panel { position: absolute; left: 600px; top: 20px; width: 200px; }"""
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_dialog_its_backdrop_carries_is_a_sheet_over_what_lies_under_its_box(engine):
+    sheet = (checks.WEB / "ui.css").read_text(encoding="utf-8")
+    with browser(engine) as instance:
+        def read(script=""):
+            return reading(instance, MODAL, f"{sheet}\n{MODAL_CSS}", script)
+        # The walk meets a sheet: the page's control under its box lies under it, the one under the scrim alone does
+        # not (the scrim takes its own presses), and Cancel is its own.
+        view, found = read()
+        assert found["status"] == "clean" and layers(found) == [("sheet", "New project", 1)], (engine, found)
+        assert [row["control"] for row in view["layers"][0]["over"]] == ["Open"], (engine, view)
+        # Carried alone by its backdrop it is a sheet without saying it is modal; a dialog in flow beside other content
+        # is one only while it says it is modal.
+        carried = read("document.querySelector('.new-project-dialog').removeAttribute('aria-modal')")[1]
+        assert layers(carried) == [("sheet", "New project", 1)], (engine, carried)
+        inline = read("document.querySelector('.inline').setAttribute('aria-modal', 'true')")[1]
+        assert layers(inline) == [("sheet", "Inline", 0), ("sheet", "New project", 1)], (engine, inline)
+
 # A page as the walk meets it (measure_pages): a sidebar row that opens it, its header's two controls on one line, and
 # a notice over the row's control; a script on the page may break the cover read, never the line's.
 WALK = """<!doctype html><html><head><style>

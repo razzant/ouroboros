@@ -32,16 +32,17 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
    menu or sheet may cover what lies under it while it owns the interaction; a notice or a floating command leaves other
    available controls reachable). The layers are the product's: a notice is a toast stack's (a stack cut to scroll
    takes the pointer itself and counts whole), a floating command a control standing on the float shadow (DESIGN
-   principle 4), a menu or a sheet an out-of-flow popup, dialog or the room's search sheet. A control is available when
-   it is shown, enabled, takes the pointer and lies in no inert, hidden or transparent box; an input that shows nothing
-   of its own (transparent or without size, as a switch's checkbox over its track) is pressed on a label of it that
-   shows, since a press there operates it. A layer lies on a control
-   where a press at one of nine points across their overlap lands on the layer and, under the box the layer floats in,
-   on the control. A notice or a floating command lying on another control warns with both, their boxes, the overlap,
-   the points it takes and at how many of nine points across the control a press still reaches it; what a menu or a
-   sheet lies over is counted beside it, never warned (a frame cannot tell how long it owns the interaction). A walk
-   that met none of these layers measured nothing (``not_run``), and a page that does not open leaves it incomplete, as
-   it does the line's; so does a page whose cover read fails, named with its error, while its line stays measured.
+   principle 4), a menu or a sheet a popup, dialog or the room's search sheet that floats by itself, is carried alone by
+   its nearest out-of-flow box (a dialog in its backdrop, whose scrim takes its own presses) or is modal. A control is
+   available when it is shown, enabled, takes the pointer and lies in no inert, hidden or transparent box; an input that
+   shows nothing of its own (transparent or without size, as a switch's checkbox over its track) is pressed on a label
+   of it that shows, since a press there operates it. A layer lies on a control where a press at one of nine points
+   across their overlap lands on the layer and, under the box the layer floats in, on the control. A notice or a
+   floating command lying on another control warns with both, their boxes, the overlap, the points it takes and at how
+   many of nine points across the control a press still reaches it; what a menu or a sheet lies over is counted beside
+   it, never warned (a frame cannot tell how long it owns the interaction). A walk that met none of these layers
+   measured nothing (``not_run``), and a page that does not open leaves it incomplete, as it does the line's; so does a
+   page whose cover read fails, named with its error, while its line stays measured.
 
     python devtools/ui_physical_checks.py [--url http://127.0.0.1:8765] [--engine chromium|webkit]
         [--viewport 1280x860 --viewport 390x844] [--window-chrome TOP,START[,MID]] [--out report.json]
@@ -373,11 +374,14 @@ def draw(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]
 # own, as a switch's transparent checkbox, pressed on its label that shows), then every layer of the four kinds
 # DESIGN §10 names, each with the controls it lies on. A notice is a toast stack's, unless its stack takes the pointer
 # itself (cut to scroll: toast.js, style.css), when the stack counts whole; a floating command stands on the float shadow
-# (DESIGN principle 4: ↓ latest, Back to reading, a photo's •••); a menu or a sheet is an out-of-flow popup, dialog or
-# the room's search sheet (chat_search.js), a nested one belonging to its outer one. A layer lies on a control at a point
-# where the press lands on the layer and the first box under the one the layer floats in (the layer itself, or the
-# positioned box around it that has the layer's own size, as a •••'s details) is the control's; nine points across their
-# overlap are read, and nine across the control say where a press still reaches it.
+# (DESIGN principle 4: ↓ latest, Back to reading, a photo's •••); a menu or a sheet is a popup, dialog or the room's
+# search sheet (chat_search.js) that floats by itself, is carried alone by its nearest out-of-flow box (every box between
+# holds nothing else: a dialog in its backdrop) or is modal (aria-modal, an open modal dialog), a nested one belonging to
+# its outer one. A layer lies on a control at a point where the press lands on the layer and the first box under the one
+# the layer floats in is the control's: a notice's or a floating command's is itself, or the positioned box around it
+# that has its own size (a •••'s details); a carried menu's or sheet's is its carrier, so its backdrop's scrim, which
+# takes its own presses, is not what it lies on. Nine points across their overlap are read, and nine across the control
+# say where a press still reaches it.
 COVER_JS = r"""() => {
   const round = (v) => Math.round(v * 100) / 100, style = (n) => getComputedStyle(n);
   const CONTROLS = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], '
@@ -409,18 +413,26 @@ COVER_JS = r"""() => {
   document.documentElement.append(probe);
   const float = style(probe).boxShadow;
   probe.remove();
+  const carrier = (n) => { let at = n; while (at && !out(at)) at = at.parentElement; return at; };  // itself, or above it
+  const alone = (up, n) => {  // every box from the carrier down to the layer holds nothing else
+    for (let at = n; at !== up; at = at.parentElement) if (at.parentElement.children.length > 1) return false;
+    return true;
+  };
+  const same = (a, b) => { const p = a.getBoundingClientRect(), q = b.getBoundingClientRect();
+    return Math.max(Math.abs(p.left - q.left), Math.abs(p.top - q.top), Math.abs(p.right - q.right), Math.abs(p.bottom - q.bottom)) <= 1; };
+  const lifted = (n) => { const up = carrier(n); return up && same(up, n) ? up : n; };
   const layers = [
     ...[...document.querySelectorAll('.toast-stack')].flatMap((stack) => (style(stack).pointerEvents === 'none'
-      ? [...stack.querySelectorAll(':scope > .toast:not(.is-hiding)')] : [stack]).map((n) => ['notice', n])),
-    ...(float === 'none' ? [] : controls.filter(([n]) => style(n).boxShadow.includes(float)).map(([n]) => ['floating command', n])),
-    ...[...document.querySelectorAll(LAYERS)].filter((n) => out(n) && !n.parentElement.closest(LAYERS))
-      .map((n) => [n.matches('[role="menu"], [role="listbox"]') ? 'menu' : 'sheet', n]),
-  ].map(([kind, n]) => [kind, n, seen(n)]).filter(([, , r]) => r);
-  return { available: controls.length, layers: layers.map(([kind, layer, edge]) => {
-    let lift = layer;
-    while (lift.parentElement && !out(lift)) lift = lift.parentElement;
-    const a = lift.getBoundingClientRect(), b = layer.getBoundingClientRect();
-    if (Math.max(Math.abs(a.left - b.left), Math.abs(a.top - b.top), Math.abs(a.right - b.right), Math.abs(a.bottom - b.bottom)) > 1) lift = layer;
+      ? [...stack.querySelectorAll(':scope > .toast:not(.is-hiding)')] : [stack]).map((n) => ['notice', n, lifted(n)])),
+    ...(float === 'none' ? [] : controls.filter(([n]) => style(n).boxShadow.includes(float))
+      .map(([n]) => ['floating command', n, lifted(n)])),
+    ...[...document.querySelectorAll(LAYERS)].filter((n) => !n.parentElement.closest(LAYERS)).flatMap((n) => {
+      const up = carrier(n), carried = up && alone(up, n);
+      return carried || n.matches('[aria-modal="true"], dialog:modal')
+        ? [[n.matches('[role="menu"], [role="listbox"]') ? 'menu' : 'sheet', n, carried ? up : n]] : [];
+    }),
+  ].map(([kind, n, lift]) => [kind, n, lift, seen(n)]).filter(([, , , r]) => r);
+  return { available: controls.length, layers: layers.map(([kind, layer, lift, edge]) => {
     const over = [];
     for (const [control, press, own] of controls) {
       const r = [Math.max(edge[0], own[0]), Math.max(edge[1], own[1]), Math.min(edge[2], own[2]), Math.min(edge[3], own[3])];
