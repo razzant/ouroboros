@@ -1149,7 +1149,7 @@ class _Call:
                     self.hub.send_turn(cp.TURN_ANSWERING)
                 elif event.kind == "response_done":
                     response = data["response_id"]
-                    if data['status'] in {'completed', 'interrupted', 'incomplete'}:  # the engine answered, partly or not
+                    if data['status'] in {'completed', 'interrupted'}:
                         self.unproven_resumes = 0
                         if not data.get('continues'):
                             self.answered(response)
