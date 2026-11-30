@@ -180,22 +180,25 @@ def outcome_identity(record: Mapping[str, Any]) -> List[str]:
     return sorted(identity)
 
 
-def retain_collected_outcome(root, request, slot, actor, *, transcript="", transcript_gap="", earlier_assistant_output=None):
+def retain_collected_outcome(root, request, slot, actor, *, session_transcript="", session_transcript_gap="",
+                             session_transcript_source="", earlier_assistant_output=None):
     """Cold observation uses the saved contract and the same durable producer receipt (an unreadable
-    output's named ``session_transcript_gap`` included)."""
+    output's named ``session_transcript_gap``, which output the text is, ``session_transcript_source``,
+    and the earlier assistant output beside it included)."""
     from ouroboros.observability import persist_call
     from ouroboros.triad_review import emit_review_run_errors
 
     finalize_seat_outcome(request, slot, actor)
     emit_review_run_errors(None, request, [actor], drive_root=root)
     suffix = "error" if actor.status == "error" else "response"
+    beside = {"earlier_assistant_output": earlier_assistant_output, "session_transcript_gap": session_transcript_gap,
+              "session_transcript_source": session_transcript_source}
     try:
         actor.response_ref = persist_call(
             root, task_id=request.task_id or "review", call_id=f"{actor.operation_id}_{suffix}",
             call_type=f"{request.surface}_review_collected",
-            payload={"message": {"content": actor.raw_text, "session_transcript": transcript,
-                                 **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output else {}),
-                                 **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}, "usage": actor.usage,
+            payload={"message": {"content": actor.raw_text, "session_transcript": session_transcript,
+                                 **{key: value for key, value in beside.items() if value}}, "usage": actor.usage,
                      "error": actor.error, "producer_outcome": {k: v for k, v in asdict(actor).items()
                          if k not in {"raw_text", "usage", "prompt_ref", "response_ref"}}},
             manifest={"surface": request.surface, "slot_id": slot.slot_id, "collection": "attach_only_observation",
@@ -204,6 +207,83 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
         log.warning("Collected review outcome could not be retained: %s", actor.operation_id, exc_info=True)
         return None  # Remain deferred: collection never advertises undurable readiness.
     return actor
+
+
+def owed_cold_receipt(payload: Any, run_id: str, token: str) -> tuple[Any, dict, list]:
+    """What a producer receipt's ``payload`` names of its run's earlier answer (``earlier_assistant_output``, as saved)
+    and, for a verified receipt this module wrote for a cold collection (``review_operation._attach_only_run``, which
+    reads ``run_id`` as invoked by ``token``; an older collector's receipt has the same fields) while that answer is
+    still owed (``retry: transient``), the identity of its whole primary-output final as that collector measured it
+    before any masking (``verdict_provenance``'s ``raw_transcript_chars``/``raw_transcript_sha256``; ``same_final``)
+    and the attempts it read, each named (``attempt_ids``); ``{}`` and ``[]`` for any other receipt, for one that knew
+    no attempt or kept no such identity: none is inferred from their absence, nor from the kept words, which one store
+    masks and another keeps raw. A collector that read the final from its answer checkpoint measured that masked copy
+    there, never the delivery; its receipt keeps the delivery the checkpoint bound (``verified_answer``, in
+    ``answer_identity``'s form), and that identity is the final's here. An older such receipt keeps none: its masked
+    measure matches no final its masking changed, so its saved words and gap stand."""
+    message = (payload or {}).get("message") or {}
+    usage = (payload or {}).get("usage") or {}
+    owed, provenance = message.get("earlier_assistant_output"), usage.get("verdict_provenance")
+    provenance = provenance if isinstance(provenance, dict) else {}
+    final = {key: provenance.get(key) for key in ("raw_transcript_chars", "raw_transcript_sha256")}
+    attempts = attempt_ids(usage.get("attempt_execution"))
+    delivered = usage.get("verified_answer", {})
+    if (not isinstance(owed, dict) or owed.get("retry") != "transient" or not message.get("session_transcript")
+            or message.get("session_transcript_source") != "primary_output" or provenance.get("raw_transcript_gap")
+            or type(final["raw_transcript_chars"]) is not int or final["raw_transcript_chars"] <= 0
+            or not isinstance(final["raw_transcript_sha256"], str) or len(final["raw_transcript_sha256"]) != 64
+            or not attempts or not run_id or not token or usage.get("collection") != "attach_only_observation"
+            or (usage.get("delegated_run_id"), usage.get("invocation_id")) != (run_id, token)
+            or not isinstance(delivered, dict) or delivered and not _delivery_identity(delivered)):
+        return owed, {}, []
+    return owed, _delivery_identity(delivered) or final, attempts
+
+
+def _delivery_identity(delivered: dict) -> dict:
+    """A recorded delivery's ``answer_identity`` (``sha256``/``chars``) when it is whole and bound to a check, else
+    ``{}``."""
+    identity = {key: delivered.get(key) for key in ("sha256", "chars")}
+    whole = (type(identity["chars"]) is int and identity["chars"] > 0 and isinstance(identity["sha256"], str)
+             and len(identity["sha256"]) == 64 and isinstance(delivered.get("checked_by"), str)
+             and bool(delivered["checked_by"]))
+    return identity if whole else {}
+
+
+def same_final(primary: Any, final: dict) -> bool:
+    """Is ``primary``'s whole text, as the engine serves it and before any masking, the final whose identity a cold
+    receipt recorded (``owed_cold_receipt``), measured as that identity was measured: a bound delivery as
+    ``answer_identity`` (strict UTF-8; a text it cannot encode was never one), a collector's own reading as
+    ``transcript_provenance`` (UTF-8 with replacement). Both are the text's characters and its UTF-8 bytes' sha256,
+    neither normalizes spacing, and they agree on every text the strict one measures."""
+    from ouroboros.review_session_custody import answer_identity, complete_session_primary_text
+    from ouroboros.review_verdict_extraction import transcript_provenance
+
+    text = complete_session_primary_text(primary)
+    if not (text and final):
+        return False
+    if "sha256" in final:
+        try:
+            return answer_identity(text) == final
+        except UnicodeEncodeError:
+            return False
+    return transcript_provenance(text) == final
+
+
+def owed_run(gateway: Any, run_id: str, attempts: list, timeout_sec: Any = None) -> dict:
+    """``run_id`` as its one GET (``gateway.get_run``) answers now, while that answer names it positively and shows the
+    named ``attempts`` the run's cold receipt read (``owed_cold_receipt``); ``{}`` for an answer that names no run,
+    another run or other attempts. Read only: nothing is sent, started or kept, and no earlier answer is asked."""
+    from ouroboros.delegate_custody_usage import run_names
+
+    detail = gateway.get_run(run_id, timeout_sec=timeout_sec)
+    named = isinstance(detail, dict) and run_id in run_names(detail)
+    return detail if named and attempts and attempt_ids(detail.get("attemptExecution")) == attempts else {}
+
+
+def attempt_ids(rows: Any) -> list:
+    """The attempt ids of a run's ``attemptExecution``, in order; ``[]`` where it names none or a row names no id."""
+    ids = [row.get("attemptId") if isinstance(row, dict) else None for row in rows] if isinstance(rows, list) else []
+    return ids if all(isinstance(i, str) and i.strip() for i in ids) else []
 
 
 def ensure_producer_prompt(root, request, slot, actor):
