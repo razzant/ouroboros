@@ -1,0 +1,123 @@
+# Temporary QA workflow for PR #4573. Keep it on the QA branch only.
+name: G46 archive publication oracle
+
+'on':
+  push:
+    branches: [qa/g46-archive-oracle-8db3591]
+
+permissions:
+  contents: read
+
+jobs:
+  archive-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PRODUCT_SHA: '8db3591d15b8ce04c2346bc81e13880981b1d725'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          persist-credentials: false
+
+      - name: Verify the product checkout
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          printf 'branch=%s workflow=%s product=%s\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" "$actual"
+          test "$actual" = "$PRODUCT_SHA"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+
+      - name: Check both archive cases with original and swapped resources
+        shell: bash
+        env:
+          PYTEST_ADDOPTS: ''
+        run: |
+          for mode in positive negative; do
+            python - "$mode" <<'PY'
+          import sys
+          import traceback
+          from pathlib import Path
+
+          import pytest
+
+          if sys.version_info[:2] != (3, 10):
+              raise SystemExit(f"Expected Python 3.10, got {sys.version.split()[0]}")
+
+          mode = sys.argv[1]
+          negative = mode == "negative"
+          path = "tests/test_evidence_pack_fixes.py"
+          source = Path(path).resolve()
+          test = "test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose"
+          swaps = {
+              "README.md": ("_README_SOURCE", "unpack_evidence.py"),
+              "unpack_evidence.py": ("_UNPACKER_SOURCE", "unpack_evidence.README.md"),
+          }
+          cases = {f"{path}::{test}[{name}-archive]": name for name in swaps}
+          reports, archive_errors, call_errors = {}, {}, {}
+
+          def site(tb):
+              frame = traceback.extract_tb(tb)[-1]
+              return f"{Path(frame.filename).resolve()}:{frame.lineno} ({frame.name})"
+
+          class Oracle:
+              @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+              def pytest_runtest_call(self, item):
+                  if not negative:
+                      yield
+                      return
+
+                  from ouroboros import evidence_packs as packs
+
+                  archive = packs.archive_usage_segments
+
+                  # run_pass records only the exception class. Observe it on
+                  # the real archive call and rethrow it unchanged.
+                  def observe(root):
+                      try:
+                          return archive(root)
+                      except AssertionError as exc:
+                          archive_errors.setdefault(item.nodeid, []).append(
+                              (site(exc.__traceback__), str(exc).partition("\n")[0])
+                          )
+                          raise
+
+                  attr, resource = swaps[cases[item.nodeid]]
+                  with pytest.MonkeyPatch.context() as patch:
+                      patch.setattr(packs, attr, resource)
+                      patch.setattr(packs, "archive_usage_segments", observe)
+                      outcome = yield
+                  if outcome.excinfo and outcome.excinfo[0] is AssertionError:
+                      call_errors[item.nodeid] = site(outcome.excinfo[2])
+
+              def pytest_runtest_logreport(self, report):
+                  status = "xfail/xpass" if hasattr(report, "wasxfail") else report.outcome
+                  reports.setdefault(report.nodeid, []).append((report.when, status))
+
+          status = pytest.main(
+              ["-o", "addopts=", "-q", "--tb=no", "--timeout=300", *cases],
+              plugins=[Oracle()],
+          )
+          phases = [
+              ("setup", "passed"),
+              ("call", "failed" if negative else "passed"),
+              ("teardown", "passed"),
+          ]
+          expected_exit = pytest.ExitCode.TESTS_FAILED if negative else pytest.ExitCode.OK
+          ok = status == expected_exit and reports == {node: phases for node in cases}
+          for node, name in cases.items():
+              print(f"{mode} [{name}-archive]: {reports.get(node, 'NOT_RUN')}")
+              if negative:
+                  inner = archive_errors.get(node, [])
+                  outer = call_errors.get(node)
+                  print(f"  archive assertion: {inner}; test assertion: {outer}")
+                  expected = [(f"{source}:183 (check_publication)", f"wrong bytes published to {name}")]
+                  if inner != expected or outer != f"{source}:197 ({test})":
+                      ok = False
+          if not ok:
+              raise SystemExit(f"{mode}: unexpected outcome (pytest exit {int(status)})")
+          PY
+          done
