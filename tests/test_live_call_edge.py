@@ -156,13 +156,15 @@ def full_serving_window(run):
     host = run.host
     window, reserve = serving_frame(host)
     line = window - reserve
-    if host.model.facts.basis == 'estimator':
-        host._selected_raw_estimate += max(0, line - host._held_input)
     for wire in run.provider.connections:
         wire.prompt = line
-    host._held_input = line
-    host._history_at_receipt = host._history_estimate()
-    host._serving_history_at_receipt = host._serving_history_estimate()
+    # The connection's own view too: an estimator route republishes it to the host on every completed answer.
+    for target in {id(host): host, id(host._connection_view): host._connection_view}.values():
+        if host.model.facts.basis == 'estimator':
+            target._selected_raw_estimate += max(0, line - target._held_input)
+        target._held_input = line
+        target._history_at_receipt = target._history_estimate()
+        target._serving_history_at_receipt = target._serving_history_estimate()
 
 
 @pytest.mark.parametrize('engine', ['openai', 'grok', 'gemini'])
