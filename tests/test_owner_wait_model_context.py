@@ -237,23 +237,6 @@ def test_agent_restores_once_before_runtime_and_cold_dispatch_keeps_role_and_pin
 _WHOLE_EDGE: dict = {}  # the searched window by its exact capture; every case proves it again in its own world
 
 
-def _restore_window(repo_dir, drive_root, state, model, ideal, edge):
-    """A window whose running line (the window less the reply floor) lies between the restored request's two effort
-    shapes. A restore sends the live tool catalog, so the line is sized from that catalog and not from the start's
-    edge, where any schema growth in the registry would decide the verdict instead of the effort."""
-    from ouroboros import context_fit as cf
-    from ouroboros.continuation_tools import reconcile_restored_tools
-    from ouroboros.provider_models import tool_schema_limit
-
-    catalog = reconcile_restored_tools(
-        ToolRegistry(repo_dir=repo_dir, drive_root=drive_root), state, state["messages"], "max", saved_mode="max",
-        model=model, limit=tool_schema_limit(model)).fitted.schemas
-    none, high = (cf.estimate_context_prompt_tokens(ideal.messages_for("max"), list(catalog), provider="openai",
-                                                    reasoning_effort=effort) for effort in ("none", "high"))
-    floor = edge - cf.resolve_window(ideal, ideal.output_reserve_tokens, bound=ideal.window_witness_bound).admitted
-    return (none + high) // 2 + floor
-
-
 @pytest.mark.parametrize("carrier,acting,pending", [
     (carrier, acting, pending)
     for carrier in ("owner", "exact_tool", "exact_no_tool", "working_post_batch", "working_ready",
@@ -359,8 +342,6 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
         task["_working_recovery"] = {"source_ref": source, "source_task_id": "t-wait", "from_attempt": 1,
                                      "source_kind": wc.SOURCE_WORKING, "boundary": boundary,
                                      "started_at": before.task_started_at}
-    if carrier != "fresh":  # the restored send's own line; the start above keeps its edge
-        window[0] = _restore_window(env.repo_dir, tmp_path, state, sol, ideal, edge)
     agent = object.__new__(agent_module.OuroborosAgent)
     agent.__dict__.update(env=env, tools=registry, memory=None, _event_queue=None, _current_chat_id=1,
                           _current_task_type="task", _pending_events=[], _task_started_ts=before.task_started_at,

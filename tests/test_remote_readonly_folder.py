@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import json
-import shutil
 import subprocess
 import tarfile
 from hashlib import sha1, sha256
@@ -205,7 +204,8 @@ def test_a_starting_folders_result_comes_home_at_once_and_what_its_project_ignor
         "root": "artifact_store", "path": f"delegated_runs/{cap.name}/{returns.RETURNED_MANIFEST}"}
     assert json.loads((cap / returns.RETURNED_MANIFEST).read_text())["files"] == []
     patch = (cap / remote_workspace.RESULT_PATCH_NAME).read_bytes()
-    shutil.rmtree(root)  # the local copy goes: what follows needs only the capture and the host copy
+    root.rename(tmp_path / "project-gone")  # the original location is no longer available to the collector
+    assert not root.exists()
     free[0] = 2 << 20
     row = SimpleNamespace(run_id="run-scope", task_id="child", invocation_id="inv-scope", capture_id="",
                           snapshot_task_id="", snapshot_id="snap", engine_ref={"kind": "remote", "connection": "vps"},
