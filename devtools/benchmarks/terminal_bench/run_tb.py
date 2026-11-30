@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import re
@@ -301,11 +302,12 @@ def validate_methodology(
 ) -> None:
     if int(k) < 1:
         raise ValueError(f"k must be >= 1 (got {k!r})")
-    if float(timeout_multiplier) <= 0 or float(setup_timeout_multiplier) <= 0 or float(build_timeout_multiplier) <= 0:
-        raise ValueError(
-            "Timeout multipliers must be > 0 "
-            f"(got timeout={timeout_multiplier}, setup={setup_timeout_multiplier}, build={build_timeout_multiplier})"
-        )
+    for m_val in (float(timeout_multiplier), float(setup_timeout_multiplier), float(build_timeout_multiplier)):
+        if not (m_val > 0.0 and math.isfinite(m_val)):
+            raise ValueError(
+                "Timeout multipliers must be finite and > 0 "
+                f"(got timeout={timeout_multiplier}, setup={setup_timeout_multiplier}, build={build_timeout_multiplier})"
+            )
     if int(k) < 5 and not allow_low_k:
         raise ValueError(
             "Terminal-Bench leaderboard mode requires k >= 5. Pass --allow-low-k for a LOCAL, "

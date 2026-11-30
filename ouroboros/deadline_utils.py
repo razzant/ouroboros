@@ -70,7 +70,8 @@ def physical_dispatch_timeout(explicit: Any = None) -> Any:
     from ouroboros.llm_attempt import require_physical_dispatch_window
     from ouroboros.model_wait import accepted_operation_scope, dispatch_deadline_remaining_sec
 
-    remaining = require_physical_dispatch_window()
+    send_remaining = require_physical_dispatch_window()
+    remaining = send_remaining
     if _ACCEPTED_READ_CLOCK.get():
         with accepted_operation_scope():
             remaining = dispatch_deadline_remaining_sec()
@@ -79,8 +80,12 @@ def physical_dispatch_timeout(explicit: Any = None) -> Any:
     import httpx
 
     if isinstance(explicit, httpx.Timeout):
+        def _bound_phase(phase: str, value: Any) -> Any:
+            cap = remaining if phase == "read" or send_remaining is None else send_remaining
+            return cap if value is None else min(value, cap)
+
         return httpx.Timeout(**{
-            phase: remaining if value is None else min(value, remaining)
+            phase: _bound_phase(phase, value)
             for phase, value in explicit.as_dict().items()
         })
     return min(llm_transport_timeout_sec(explicit), remaining)

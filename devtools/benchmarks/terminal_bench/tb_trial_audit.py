@@ -21,7 +21,7 @@ _BENCHMARK_LOOKUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _WEB_AND_SOURCE_TOOLS = frozenset({
-    "web_search", "browse_page", "browser_action", "run_command",
+    "web_search", "browse_page", "browser_action", "youtube_transcript", "run_command",
     "ext_8_keenable_search_web_pages", "ext_8_keenable_fetch_page_content",
 })
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "cancelled", "rejected_duplicate"})
@@ -210,9 +210,19 @@ def _scan_attributed_source_ref(
         seen_manifests: set[Path] = set()
 
         def _admit_blob(blob_candidate: Path) -> None:
-            if not _confined_file(Path(blob_candidate), boundary):
+            p = Path(blob_candidate)
+            if p.is_symlink() or not p.resolve().is_relative_to(boundary):
                 raise ValueError("unconfined observability blob")
 
+        def _scan_payload(payload: Any) -> None:
+            if isinstance(payload, dict):
+                payload = {
+                    k: (_strip_wrapper_echo(v, prompt_text) if k in ("result", "producer_result") and isinstance(v, str) else v)
+                    for k, v in payload.items()
+                }
+            _scan_text_for_benchmark_lookup(json.dumps(payload, ensure_ascii=False), f"manifest:{tool}", hits)
+
+        loaded_from_manifest = False
         for mf in man_candidates:
             if not _confined_file(mf, boundary):
                 continue
@@ -229,11 +239,23 @@ def _scan_attributed_source_ref(
                     payload = read_blob_ref(
                         data_root, blob_ref, admit=_admit_blob, task_id=str(manifest.get("task_id") or ""),
                     )
-                    if isinstance(payload, dict) and isinstance(payload.get("result"), str):
-                        payload = {**payload, "result": _strip_wrapper_echo(payload["result"], prompt_text)}
-                    _scan_text_for_benchmark_lookup(json.dumps(payload, ensure_ascii=False), f"manifest:{tool}", hits)
+                    _scan_payload(payload)
+                    loaded_from_manifest = True
             except Exception:
                 continue
+        if not loaded_from_manifest and call_id and row.get("task_id"):
+            try:
+                from ouroboros.observability import read_blob_ref, read_call_manifest_ref
+
+                manifest = read_call_manifest_ref(
+                    data_root, man_ref, task_id=str(row["task_id"]), admit=_admit_blob,
+                )
+                blob_ref = manifest.get("full_payload_ref") if isinstance(manifest, dict) else None
+                if isinstance(blob_ref, dict):
+                    payload = read_blob_ref(data_root, blob_ref, admit=_admit_blob, task_id=str(row["task_id"]))
+                    _scan_payload(payload)
+            except Exception:
+                pass
 
 
 def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]:
@@ -252,6 +274,7 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
             prompt_text = ""
     for data_root in _iter_data_roots(agent_dir, boundary):
         tool_files = _jsonl_chain(data_root, "tools.jsonl", "tools", boundary)
+        web_call_ids: set[str] = set()
         for tf in tool_files:
             try:
                 raw = tf.read_text(encoding="utf-8", errors="replace")
@@ -268,6 +291,8 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
                     continue
                 tool = str(row.get("tool") or "")
                 if tool in _WEB_AND_SOURCE_TOOLS or "keenable" in tool:
+                    if row.get("tool_call_id"):
+                        web_call_ids.add(str(row["tool_call_id"]))
                     preview = _strip_wrapper_echo(str(row.get("result_preview") or row.get("result") or ""), prompt_text)
                     _scan_text_for_benchmark_lookup(
                         json.dumps({"args": row.get("args"), "result": preview}, ensure_ascii=False),
@@ -281,8 +306,9 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
         ):
             if _confined_dir(art_root, boundary):
                 for hf in sorted(art_root.rglob("*")):
-                    if _confined_file(hf, boundary) and "source_handles/tool_results" in hf.as_posix() and any(
-                        tag in hf.name for tag in ("keenable", "web_search", "browse_page")
+                    if _confined_file(hf, boundary) and "source_handles/tool_results" in hf.as_posix() and (
+                        any(tag in hf.name for tag in ("keenable", "web_search", "browse_page", "youtube_transcript"))
+                        or any(hf.name == f"{cid}.txt" or hf.name.startswith(f"{cid}-") for cid in web_call_ids)
                     ):
                         _scan_file_streaming(hf, f"tool_result:{hf.name}", hits)
         for ef in _jsonl_chain(data_root, "events.jsonl", "events", boundary):
@@ -321,7 +347,13 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
                 if flagged_ids and isinstance(obs, dict):
                     for res in obs.get("results") or []:
                         if isinstance(res, dict) and str(res.get("source_call_id") or "") in flagged_ids:
-                            _scan_text_for_benchmark_lookup(json.dumps(res, ensure_ascii=False), "trajectory:observation", hits)
+                            cleaned_res = {
+                                k: (_strip_wrapper_echo(v, prompt_text) if isinstance(v, str) else v)
+                                for k, v in res.items()
+                            }
+                            _scan_text_for_benchmark_lookup(
+                                json.dumps(cleaned_res, ensure_ascii=False), "trajectory:observation", hits,
+                            )
         except (OSError, ValueError):
             pass
     return hits
@@ -351,13 +383,16 @@ def write_disclosure_ledger(
         agent_meta = agent_result.get("metadata") if isinstance(agent_result.get("metadata"), dict) else {}
         adapter_summary = agent_meta.get("summary") if isinstance(agent_meta.get("summary"), dict) else {}
         captured_after_cancellation = False
-        try:
-            run_summary_path = safe_join_under(job_dir, trial, "agent", "ouroboros-run-summary.json")
-            run_summary = json.loads(run_summary_path.read_text(encoding="utf-8"))
-            if isinstance(run_summary, dict):
-                captured_after_cancellation = bool(run_summary.get("captured_after_cancellation"))
-        except (OSError, ValueError):
-            pass
+        confined_agent = _confined_trial_agent_dir(job_dir, trial)
+        if confined_agent is not None:
+            run_summary_path = confined_agent[0] / "ouroboros-run-summary.json"
+            if _confined_file(run_summary_path, confined_agent[1]):
+                try:
+                    run_summary = json.loads(run_summary_path.read_text(encoding="utf-8"))
+                    if isinstance(run_summary, dict):
+                        captured_after_cancellation = bool(run_summary.get("captured_after_cancellation"))
+                except (OSError, ValueError):
+                    pass
         lookup_hits = audit_trial_online_lookup(job_dir, trial)
         lookup_suspect = bool(lookup_hits)
         screened_reward = 0.0 if (lookup_suspect and reward is not None) else reward
