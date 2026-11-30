@@ -878,6 +878,35 @@ test('Logs keeps a subagent\'s id off its closed card: its role, model and event
     assert.equal(row.querySelector('.log-name').textContent, 'Reviewer · agent model example-model — running');
 });
 
+test('Logs says a place\'s event came from a place and names no task; a task\'s message keeps its sender in the opened row', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    // A peer's answer to a letter as the mailbox delivers it (gateway/peer_letters_api.py writes it with place_event
+    // provenance and no sending task, owner_mailbox.deliver_task_message says "unknown") and the supervisor logs it.
+    const reply = { type: 'task_message_injected', task_id: 'asking-task', source_task_id: 'unknown', provenance: 'place_event',
+        relayed_from_task_id: '', text_preview: 'A peer reply', ts: '2026-11-26T13:00:00Z' };
+    ws.emit('log', { data: reply });
+    ws.emit('log', { data: { ...reply, task_id: 'peer-reader', source_task_id: 'sender-9', provenance: 'peer_task', ts: '2026-11-26T13:00:01Z' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const opened = (id) => {
+        const card = entries.children.find((node) => node.dataset.taskGroup === id);
+        card.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: card });
+        const row = card.querySelector('.log-task-timeline').children[0];
+        return [card.querySelector('.log-words').textContent, row.querySelector('.log-facts').textContent];
+    };
+    const [placeWords, placeFacts] = opened('asking-task');
+    assert.equal(placeWords, 'Message received from a place');
+    assert.doesNotMatch(placeFacts, /from task|unknown/, 'no task sent it: no task is named');
+    assert.match(placeFacts, /provenance place_event$/);
+    const [peerWords, peerFacts] = opened('peer-reader');
+    assert.equal(peerWords, 'Message from another task');
+    assert.match(peerFacts, / · from task sender-9 · provenance peer_task$/, 'a task that sent it is named by value');
+});
+
 test('Logs shows an executor\'s problem as it wrote it: on the closed card and in its opened row', async (t) => {
     const { mount, routes, ws } = setup(t);
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));

@@ -126,9 +126,13 @@ export function hostSentenceText(text) {
     return fmt(`${head}{words}${source.slice(end)}`, { words: source.slice(head.length, end) });
 }
 
+// The task that sent a mailbox message, '' when none did: the mailbox writes "unknown" for a message without a sending
+// task (owner_mailbox.deliver_task_message), never a task's id.
+const sendingTask = (evt) => (evt?.source_task_id && evt.source_task_id !== 'unknown' ? String(evt.source_task_id) : '');
+
 /** A task-mailbox message the host wrote (a silence fact, a control receipt): system provenance and no sending
  *  task, so its row says who wrote it instead of «Message from task unknown». */
-export const hostTaskMessage = (evt) => evt?.provenance === 'system' && (!evt.source_task_id || evt.source_task_id === 'unknown');
+export const hostTaskMessage = (evt) => evt?.provenance === 'system' && !sendingTask(evt);
 
 // owner_mailbox stamps agent_note={author,row_address}. The program's signature is data, never the owner's words.
 export function agentNoteSignature(evt) {
@@ -140,16 +144,19 @@ export function agentNoteSignature(evt) {
 }
 
 /** The receiver's mailbox delivery names its program, host or task source. The live block names a task source by
- * value and localizes its labels; the Logs tab says "another task" and leaves the task's id (`task`) to its opened
- * row (owner 27.11.2026: ids leave the collapsed line). */
+ * value and localizes its labels; the Logs tab says "another task" and leaves the sending task's id (`task`) to its
+ * opened row (owner 27.11.2026: ids leave the collapsed line), and says a place's event (a peer's answer to a letter,
+ * `place_event` provenance, no sending task) came from a place. */
 export function taskMessagePresentation(evt, { localized = false } = {}) {
     const source = evt.source_task_id ? String(evt.source_task_id)
         : localized ? tr('task.progress.another_task', 'another task') : 'another task';
-    const note = agentNoteSignature(evt), host = hostTaskMessage(evt);
+    const note = agentNoteSignature(evt), host = hostTaskMessage(evt), place = evt?.provenance === 'place_event';
     const headline = note || (host
         ? (localized ? tr('task.progress.system_message', 'System message') : 'System message')
-        : (localized ? fmt('Message from task {source}', { source }) : tr('logs.message.from_another_task', 'Message from another task')));
-    return { headline, senderKey: note || source, task: note || host ? '' : String(evt.source_task_id || '') };
+        : localized ? fmt('Message from task {source}', { source })
+            : place ? tr('logs.message.from_place', 'Message received from a place')
+                : tr('logs.message.from_another_task', 'Message from another task'));
+    return { headline, senderKey: note || source, task: note || host || place ? '' : sendingTask(evt) };
 }
 
 /** A host notice's line, the one its server assembled for every reader (`notice.line`); '' for any other row. */
