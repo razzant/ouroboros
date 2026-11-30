@@ -119,7 +119,7 @@ def _call(host, *, wedged=False):
     from skills.live_conversation.driver import _Call
     call = _Call(host)
     call.session = SimpleNamespace(language_update_unanswered=wedged, selected=None)
-    call.wedged = call.session if wedged else None  # its language wait expired unanswered
+    call.wedged = (call.session, None) if wedged else None  # its language wait expired unanswered
     call.delivered_catalog = tuple(host.schemas)
     return call
 
@@ -758,7 +758,7 @@ def test_a_language_answer_still_within_its_wait_is_not_a_wedge(host_world):
         for expired in (False, True):
             call = _call(host)
             call.session = SimpleNamespace(language_update_unanswered=True, selected=None)
-            call.wedged = call.session if expired else None
+            call.wedged = (call.session, None) if expired else None
             call.renewing = True
 
             async def refuse():
@@ -864,3 +864,34 @@ def test_a_settled_candidates_code_reaches_its_cleanup_row(error, code):
     lease._cleanup_result(task)
     row = _json.loads(rows[0])
     assert row.get("code") == code and "engine words" not in rows[0], row
+
+
+def test_a_wedge_belongs_to_the_update_whose_wait_expired(host_world):
+    """A language update whose wait expired keeps the incumbent's switch compulsory; once its late echo arrived, a
+    second, ordinary update still within its wait is not a wedge (EDGEREV3 Astra 3.2): a candidate's key refusal is
+    settled then, and while the expired update is still outstanding it ends the call."""
+    from types import SimpleNamespace
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host = host_world.host
+
+    async def exercise():
+        for second in (False, True):
+            call = _call(host)
+            expired = ("languages_1",)
+            call.session = SimpleNamespace(language_update_unanswered=True, language_update=expired, selected=None)
+            call.wedged = (call.session, expired)  # what take_languages records when its wait expires
+            if second:  # the late echo arrived and a new update is pending within its own wait
+                call.session.language_update = ("languages_2",)
+            call.renewing = True
+
+            async def refuse():
+                raise RealtimeSetupError("authentication", "synthetic refusal of one more open")
+            call.preparing = asyncio.create_task(refuse())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            if second:
+                await call.check_preparation()
+                assert not call.renewing and call.preparing is None
+            else:
+                with pytest.raises(RealtimeSetupError):
+                    await call.check_preparation()
+    asyncio.run(exercise())

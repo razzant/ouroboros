@@ -109,7 +109,7 @@ class _Call:
         self.share_kinds = self.attention.kinds
         # A language call's unanswered update armed the switch: its batch's end requests it; poll, mail, offers wait.
         self.renewing = self.resume = self.provider_closed = self.language_switch = False
-        self.connection_resumed, self.wedged = False, None  # the session whose language update outlived its wait
+        self.connection_resumed, self.wedged = False, None  # (session, update) whose language update outlived its wait
         self.renewal_deadline = None
         self.input_rate = self.output_rate = 0
         self.unproven_resumes = 0  # provider drops since the last completed/interrupted answer
@@ -514,7 +514,7 @@ class _Call:
                 # connection, so the withheld-result refit switches now and the old socket retires with its late echo.
                 # Its batch's end requests the switch: a later language call in it may still change the list.
                 self.host.state["refit"] = self.language_switch = True
-                self.wedged = session
+                self.wedged = session, getattr(session, "language_update", None)  # that update, not a later one
                 return RECONNECTING
             return None  # unsent, refused or replaced: the list goes the renewal way
         return asked.result()
@@ -642,8 +642,8 @@ class _Call:
 
     def cannot_serve(self):
         """Only a switch helps an incumbent that is lost, or whose language update outlived its wait unanswered."""
-        return self.provider_closed or self.session is not None and self.wedged is self.session and bool(
-            getattr(self.session, "language_update_unanswered", False))
+        return self.provider_closed or bool(getattr(self.session, "language_update_unanswered", False)) and (
+            self.wedged == (self.session, getattr(self.session, "language_update", None)))
 
     async def settle_candidate(self, code=None):
         """A failed candidate while this connection serves: it serves what is owed; another candidate is asked only when

@@ -365,7 +365,7 @@ def test_a_failed_candidate_is_settled_unless_the_incumbent_cannot_serve(host_wo
         for wedged, lost in ((False, False), (True, False), (False, True)):
             call = _Call(host_world.host)
             call.session = SimpleNamespace(language_update_unanswered=wedged, selected=None)
-            call.wedged = call.session if wedged else None  # its language wait expired unanswered
+            call.wedged = (call.session, None) if wedged else None  # its language wait expired unanswered
             call.provider_closed = lost
             call.delivered_catalog = tuple(host_world.host.schemas)
             async def no_route():
