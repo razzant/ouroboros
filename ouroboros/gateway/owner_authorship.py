@@ -73,13 +73,14 @@ def landed_document(proposed: Mapping[str, Any], *, view: Mapping[str, Any], sav
     ``propose_unauthored_model_slots`` and read seam). A key ``proposed`` drops is gone."""
     from ouroboros.review_pool_migration import environment_overridable_keys
     from ouroboros.server_runtime import MODEL_SLOT_KEYS
-    from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS
+    from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS, LOCAL_GPU_FORMAT_KEY, LOCAL_GPU_KEY
 
     decided = set(decided)
     landed = {key: value if key in decided else saved[key]
               for key, value in proposed.items() if key in decided or key in saved}
-    if decided & set(EFFORT_RANGE_KEYS) and EFFORT_FORMAT_KEY in proposed:
-        landed[EFFORT_FORMAT_KEY] = proposed[EFFORT_FORMAT_KEY]
+    for keys, marker in ((set(EFFORT_RANGE_KEYS), EFFORT_FORMAT_KEY), ({LOCAL_GPU_KEY}, LOCAL_GPU_FORMAT_KEY)):
+        if decided & keys and marker in proposed:  # a decided value lands with the format it is written in
+            landed[marker] = proposed[marker]
     after, follows = in_force(landed, environ=environ), {*MODEL_SLOT_KEYS, *environment_overridable_keys(landed)}
     landed.update({key: value for key, value in proposed.items()
                    if key not in landed and key not in follows and after.get(key) != view.get(key)})
