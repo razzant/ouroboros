@@ -81,8 +81,7 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    segment, a filter, an option), the faint wash for a menu's chosen row and for the thumb of a composer
    capsule's open strip; a switch that is on is green because it reports a state, a settled answer and a
    level with its own colour keep theirs, and hover or open is never drawn as chosen. Where you are is
-   its fill alone, with no stripe, rule or mark at its edge; under system colours, which drop fills, a chosen
-   label is underlined. A
+   its fill alone, with no stripe, rule or mark at its edge. A
    *quiet* control (a link, a filter, an icon, a navigation row) has no body and never
    stands. A state changes colour, never height: hover deepens the fill, a press
    deepens it again, a chosen or switched-on capsule takes its tone and keeps standing.
@@ -768,7 +767,8 @@ selected state of a control must use the foreground: a selected control takes a 
 with its own ink that each theme defines (a chosen option the soft crimson, `--tone-crimson-soft`
 with its `-soft-ink`); a status colour reaches a control only through the `--status-*-fg` / `-bg` /
 `-border` triple, also defined per theme, and never through the raw hue token, which is not. A
-setting value carries no status tone at all (Status marks).
+setting value carries no status tone at all (Status marks). Under system colours, which drop fills,
+a chosen label is underlined.
 
 The same reasoning covers images. A colour baked into a `data:` URI cannot be
 themed, because a custom property cannot be interpolated into the URI string —
