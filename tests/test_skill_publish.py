@@ -267,3 +267,18 @@ def test_missing_token_names_settings_in_one_plain_sentence(monkeypatch):
         skill_publish._validate_local_skill(types.SimpleNamespace(), "demo")
     assert caught.value.reason_code == "github_token_missing"
     assert caught.value.repair_hint == "Add a GitHub token in Settings to publish"
+
+
+@pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
+def test_only_a_missing_token_names_the_setting_a_client_may_open(monkeypatch, mode):
+    """``needs_key`` is the typed remedy behind the menu's Open Settings: a missing token names GITHUB_TOKEN, and every
+    other verdict (admitted, refused for review work, hidden) names none, so no client reads a remedy out of ``reason``."""
+    from ouroboros.skill_publish_eligibility import submit_hub_eligibility
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    missing = submit_hub_eligibility(source="external", review_status="clean", github_token_configured=False)
+    assert (missing["task_start_allowed"], missing["needs_key"]) == (False, "GITHUB_TOKEN")
+    for verdict in (submit_hub_eligibility(source="external", review_status="clean", github_token_configured=True),
+                    submit_hub_eligibility(source="external", review_status="blockers", github_token_configured=True),
+                    submit_hub_eligibility(source="native", review_status="clean", github_token_configured=True)):
+        assert verdict["needs_key"] == "", verdict

@@ -24,3 +24,12 @@ states its contract in its module docstring:
 - `protected_tests.py` regenerates `tests/protected_tests.json`, the set the census subtracts.
 - `coverage_census.py` measures per-test coverage on a runner, reduces it there to a small digest,
   and answers locally which deletion candidates cover a live product line no survivor covers.
+
+## Physical checks of the finished screen
+
+`ui_physical_checks.py` is the advisory reporter of `docs/DESIGN.md` "How to build a screen". It measures the top
+band's line on every page the sidebar offers (given `--url` of a running UI), reads the shadows, blur, radii, weights
+and spacing of the first-party sheets against the recorded debt `ui_scale_debt.json` (`--write-debt` rewrites it,
+never from an empty reading), and keeps the cover check `not_run` until the book says what may cover what. Each check
+says `clean`, `warn` or `not_run` with its reason and its facts, and names what it did not measure; the run exits 0
+and gates nothing. Its contract is in its module docstring.

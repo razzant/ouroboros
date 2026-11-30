@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadState, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from '../modules/settings_catalog.js';
+import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, catalogReadState, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from '../modules/settings_catalog.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
 
 const first = {
@@ -50,6 +50,37 @@ test('a client on an older core uses only previously requested evidence for unsu
     assert.deepEqual(calls, []);
     await catalog.read('source_id=opaque&credential_profile_id=personal');
     assert.deepEqual(calls, ['/api/model-catalog?source_id=opaque&credential_profile_id=personal']);
+    catalog.dispose();
+});
+
+test('a read of what is unanswered keeps a scope\'s own answered or pending read and draws a view of the general list anew', async () => {
+    // The general list of a core that lists all models together came back: what it backs is drawn from it again, while an
+    // account's own list that answered stays, one already out is joined, and one that came short is read again.
+    const OWN = 'source_id=codex&credential_profile_id=work', SHORT = 'source_id=codex&credential_profile_id=home';
+    const calls = [], held = [], down = new Set([SHORT]);
+    let general = { items: [{ provider_id: 'openai', id: 'one', value: 'openai::one' }], model_sources: [] };
+    const catalog = createScopedModelCatalog({ supportsScopes: () => false, legacyCatalog: () => general,
+        fetchCatalog: (url) => { calls.push(url); return down.has(url.split('?')[1]) ? Promise.reject(new Error('quota reached'))
+            : held.length ? held.shift() : Promise.resolve({ items: [{ value: 'claudexor::codex=gpt-a' }] }); } });
+    await catalog.read(SHORT);
+    await catalog.read(OWN);
+    await catalog.read('provider_id=openai');
+    calls.length = 0;
+    down.clear();
+    general = { items: [{ provider_id: 'openai', id: 'two', value: 'openai::two' }], model_sources: [] };
+    assert.deepEqual((await catalog.read('provider_id=openai', { force: 'unanswered' })).items.map((item) => item.value), ['openai::two'],
+        'a view of the general list is drawn anew');
+    assert.equal((await catalog.read(OWN, { force: 'unanswered' })).read_state, 'ok');
+    assert.deepEqual(calls, [], 'an own list that answered is not asked again');
+    assert.equal((await catalog.read(SHORT, { force: 'unanswered' })).read_state, 'ok');
+    assert.deepEqual(calls, [`/api/model-catalog?${SHORT}`], 'one that came short is read again');
+    let answer;
+    held.push(new Promise((resolve) => { answer = resolve; }));
+    const out = catalog.read(OWN, { force: true });
+    assert.equal(catalog.read(OWN, { force: 'unanswered' }), out, 'one already out is joined');
+    answer({ items: [] });
+    await out;
+    assert.equal(calls.length, 2, 'a forced read still asks again');
     catalog.dispose();
 });
 
@@ -282,6 +313,21 @@ test('read errors drop the httpx documentation pointer and rows get the compact 
     assert.equal(catalogReadNote({ errors: [{ error: 'boom' }] }, { compact: true }),
         'Model catalog could not be read. Existing suggestions and your selection are kept.');
     assert.equal(catalogReadNote({ items: [] }, { compact: true }), '');
+});
+
+test('a note beside its own Read again keeps its cause and sends nobody to Models; a read that answered offers none', () => {
+    const failed = { items: [], errors: [{ error: 'engine offline' }] };
+    assert.equal(catalogReadNote(failed, { retryHere: true }),
+        'Model catalog could not be read: engine offline. Existing suggestions and your selection are kept.');
+    assert.match(catalogReadNote(failed), /To retry, press Read again in Models\.$/, 'elsewhere the note still names the button that exists');
+    assert.equal(catalogReadNote(failed, { compact: true, retryHere: true }),
+        'Model catalog could not be read. Existing suggestions and your selection are kept.');
+    // What Read again may answer anew: a failure, a part, a last-known list; never an answer or a read still out.
+    for (const data of [failed, { read_state: 'transport' }, { items: [{ value: 'openai::x' }], errors: [{ error: 'one source down' }] },
+        { items: [], stale: true }]) assert.equal(catalogReadRetryable(data), true, JSON.stringify(data));
+    for (const data of [{ items: [] }, { items: [{ value: 'openai::x' }] }, {}, { read_state: 'not_read' }]) {
+        assert.equal(catalogReadRetryable(data), false, JSON.stringify(data));
+    }
 });
 
 const QUOTA_LIMIT = 'The account has an active quota limit';

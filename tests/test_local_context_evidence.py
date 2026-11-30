@@ -278,6 +278,27 @@ def test_local_main_forecast_keeps_real_pressure_and_nano_headroom(manager, main
     assert pressured.predicted_capacity_miss and pressured.measurement.capacity_deficit_tokens > 0
 
 
+@pytest.mark.parametrize(("window", "raised"), [(196_608, False), (1_048_576, True)])
+def test_a_local_raise_keeps_the_quarter_window_its_send_applies(manager, main_plan, monkeypatch, window, raised):
+    """#4522 review (Opus A3, Carbon A3, Astra): an owner's maximum raises a local lane's planned reply only as far as
+    its send's quarter-window cap (``local_context_limits``), so the reply its facts state is the reply it sends."""
+    from dataclasses import replace
+
+    from ouroboros.context_fit import measure_main_fit
+    from ouroboros.context_window import WindowLimit
+
+    manager._serving_context_length = window
+    monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, "fresh_route_usage"))
+    plan = main_plan("max")
+    assert plan.provider == "local" and plan.window_record.total is not None
+    plan = replace(plan, window_record=replace(plan.window_record, output=WindowLimit(131_072, "output", "owner_ack")))
+    fit = measure_main_fit(plan, plan.messages_for("max"), None, profile="owner_max", rendered_mode="max",
+                           round_id="local-fit:round:2")
+    reply = fit.measurement.reply_allowance_tokens
+    assert local_context_limits(reply)[1] == reply  # what the plan names is what the local send keeps
+    assert (reply > 65_536) is raised and (raised or reply == plan.output_reserve_tokens)
+
+
 @pytest.mark.parametrize("mode", ["max", "low", "nano"])
 def test_main_forecast_rebinds_remote_local_restart_and_unknown(manager, main_plan, monkeypatch, tmp_path, mode):
     from ouroboros import context, context_fit, loop

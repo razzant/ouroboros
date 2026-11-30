@@ -389,6 +389,13 @@ class MainFitMeasurement:
             object.__setattr__(self, "window_record", window_record)
 
     @property
+    def raised_reply_tokens(self) -> int:
+        """The planned reply when a proven ceiling raised it past the reserve (the round asks for it there), else 0."""
+        from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+
+        return self.reply_allowance_tokens if self.reply_allowance_tokens > MAIN_REPLY_RESERVE_TOKENS else 0
+
+    @property
     def probes_reply_reservation(self) -> bool:
         """This request goes out inside the reply reservation of a stated total nothing has proved, measured on a
         request this route answered: only the favourable reading (``WindowRecord.admitted``) admits it, so the
@@ -481,7 +488,8 @@ def measure_main_fit(
     """
     from ouroboros.capability_evidence import canonical_evidence_root, is_known, resolve_main_token_density
     from ouroboros.context_budget import (
-        OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, reply_allowance_tokens,
+        OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, main_reply_ceiling, main_reply_may_grow,
+        reply_allowance_tokens,
     )
 
     raw_input = int(estimate_context_prompt_tokens(messages, tools, provider=plan.provider, reasoning_effort=reasoning_effort))
@@ -516,8 +524,17 @@ def measure_main_fit(
     book = math.ceil(raw_book * density)
     # A directly required handbook keeps the reply the same candidate without it gets (Nano's is the only elastic one):
     # a known window holds both or its deficit says so; nothing here shrinks for the book (owner 1.11.2026).
-    reply = reply_allowance_tokens(caller_max_tokens=ceiling, nano=nano, owner_nano=profile == "owner_nano",
-        input_tokens=estimated_input - book, raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current)
+    # Past the reserve the reply is planned only on the plan's own proof (``main_reply_ceiling``), as the send asks.
+    hinted = bool(getattr(plan, "first_contact", "") and getattr(plan, "first_contact_normal", None) is not None)
+    proof = current.output.tokens if current.output is not None and current.output.source != "legacy_owner_ceiling" and (
+        main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis)) else 0
+    raised = main_reply_ceiling(ceiling, proof, current.total is not None)
+    if raised > ceiling and plan.provider == "local":  # the local send keeps a quarter of its serving window
+        from ouroboros.llm_local import local_context_limits
+        raised = max(ceiling, local_context_limits(raised)[1])
+    reply = reply_allowance_tokens(caller_max_tokens=raised,
+        nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
+        raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current)
     target_deficit = max(0, total - target) if target is not None else None
     physical_input = current.input_room(reply if book else 0, under_way=True)
     capacity_deficit = max(0, estimated_input - physical_input) if physical_input is not None else None

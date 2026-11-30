@@ -69,6 +69,7 @@ def _passive_submit_hub(
             "disabled": True,
             "state": "hard_block",
             "reason": "",
+            "needs_key": "",
         }
     source = str(getattr(loaded, "source", "") or "")
     if source.lower() in PUBLISHABLE_SOURCES and github_token_configured is None:

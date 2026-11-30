@@ -345,12 +345,13 @@ QUESTION = '**The line is up.**\n\nOne step is `yours`: switch the local test on
 QUESTION_WORDS = 'The line is up. One step is yours: switch the local test on in Circles, then I run the trial and finish the merge.'
 
 
-def test_the_picture_on_ouroboross_card_says_the_owners_move_for_main_and_the_projects(nav_ui, tmp_path):
+def test_the_picture_on_ouroboross_card_says_a_projects_wait_and_main_keeps_its_own_mark(nav_ui, tmp_path):
     """Ouroboros's picture on his card stands for the rooms the list may hold out of sight (owner 15.11, 6A): while a
     Project asks, the 7px amber fact dot stands on the picture's top-right rim, ringed in the card's own fill, and the
     card's words for readers say a Project waits and its tooltip that something does; work or new messages alone
-    never light it; Main's own question lights it beside Main's own mark. The waiting Project's row says its
-    question in the question's own opening words. Docked and in the phone's open drawer alike."""
+    never light it. Main's own question is Main's own mark alone, one mark for one request (owner 27.11.2026); with a
+    Project asking too, both marks stand. The waiting Project's row says its question in the question's own opening
+    words. Docked and in the phone's open drawer alike."""
     ui = nav_ui
     facts = {'engine': ui['engine']}
     asking = PROJECTS[2]['id']
@@ -395,6 +396,8 @@ def test_the_picture_on_ouroboross_card_says_the_owners_move_for_main_and_the_pr
             sync({**snapshot(main_asking=True), **answered})
             facts[width]['mainAsks'] = {'picture': mark_of(page, picture), 'main': mark_of(page, own),
                                         'words': words.text_content(), 'title': main.get_attribute('title')}
+            sync({**snapshot(asking=[asking], main_asking=True), **answered})
+            facts[width]['bothAsk'] = {'picture': mark_of(page, picture), 'main': mark_of(page, own)}
             sync({**snapshot(), **answered})
             facts[width]['rest'] = {'picture': mark_of(page, picture), 'title': main.get_attribute('title')}
         finally:
@@ -420,8 +423,11 @@ def test_the_picture_on_ouroboross_card_says_the_owners_move_for_main_and_the_pr
         assert not seen['unread']['drawn'] and seen['unreadWords'] == '', facts
         assert seen['unreadTitle'] == 'Main Ouroboros chat', facts
         mine = seen['mainAsks']
-        assert (mine['picture']['shape'], mine['picture']['hue'], mine['picture']['drawn']) == ('dot', 'owner', True), facts
+        assert not mine['picture']['drawn'], facts  # Main's own request: its own mark, not a second identical dot
         assert mine['main']['hue'] == 'owner' and mine['main']['drawn'], facts
+        both = seen['bothAsk']
+        assert (both['picture']['shape'], both['picture']['hue'], both['picture']['drawn']) == ('dot', 'owner', True), facts
+        assert both['main']['hue'] == 'owner' and both['main']['drawn'], facts
         assert 'in a project' not in mine['words'] and mine['title'] == 'Main Ouroboros chat · something waits for you', facts
         assert not seen['rest']['picture']['drawn'] and seen['rest']['title'] == 'Main Ouroboros chat', facts
 

@@ -233,7 +233,7 @@ test('search has a door to the list, by the names it had: Extension Settings, un
         const hit = searchSettings(words, entries).find((entry) => entry.id === 'door:skill');
         assert.deepEqual([hit?.to, hit?.row], ['skills:skill', ''], words);
     }
-    // "Advanced" also names what moved to This computer: both are offered, neither guessed.
+    // "Advanced" also names what moved to Host computer: both are offered, neither guessed.
     assert.ok(searchSettings('advanced', entries).some((entry) => entry.id === 'home:computer'));
     assert.ok(!searchSettings('extension settings', searchEntries({ forms: [], doors: [] })).length, 'the door is what answers');
 });

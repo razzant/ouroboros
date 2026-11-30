@@ -45,11 +45,13 @@ export function createOnboardingCatalog({ draftSettings, providerFields, support
             const data = await read.promise;
             if (read !== pendingFull) return;
             pendingFull = null;
+            let adopted;  // the host's own reads of what this answer backs: a caller that waits on this read waits on them too
             if (access === identity(draftSettings())) {
                 if (!supportsScopes() && revision === sourceRevision) onSources(data);
-                onFull(data);
+                adopted = onFull(data);
             }
             changed();
+            return adopted;
         },
         get pending() { return Boolean(pendingFull || pendingSources); },
         dispose() {
