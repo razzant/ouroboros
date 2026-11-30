@@ -67,12 +67,13 @@ _SHEET = """(scope) => {
     };
 }"""
 
-# Loud content under the sheet: every bubble and the feed itself in colours no neutral sheet can be mistaken for.
+# Loud content under the sheet: the whole feed (Main's by its id, a Project's by its class) and everything in it, its
+# bubbles, cards and the gaps between them, in colours no neutral sheet can be mistaken for, so the strip read under the
+# sheet changes wherever the sheet's length puts it.
 _LOUD = """() => {
     const style = document.createElement('style'); style.id = 'loud-under-the-list';
-    style.textContent = `.chat-bubble, .chat-bubble * { background: #ff00ff !important; color: #00ff00 !important; }
-        .chat-messages, .chat-messages * { color: #00ff00 !important; }
-        .chat-messages { background: #ffff00 !important; }`;
+    style.textContent = `:is(#chat-messages, .chat-messages) * { background: #ff00ff !important; color: #00ff00 !important; }
+        :is(#chat-messages, .chat-messages) { background: #ffff00 !important; }`;
     document.head.appendChild(style);
 }"""
 _CALM = "() => document.getElementById('loud-under-the-list')?.remove()"

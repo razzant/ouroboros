@@ -53,6 +53,7 @@ owner | web/model_wait.css | .model-wait-row[data-owner="1"] | background, borde
 owner | web/room_work.css | .rw-row .rw-pill-question | background, color
 owner | web/room_work.css | .rw-row[data-tone="wait"] .rw-state | color
 owner | web/room_work.css | .rw-trigger[data-tone="wait"] | color
+owner | web/room_work.css | .rw-question | color
 owner | web/room_work.css | .rw-row .rw-pill-question:not(:disabled):hover | background
 # A warning worth reading: warn sentences and chips, toasts, notes, warnings inside timelines, reviews, delegated
 # work, Logs events, widget tones, account quota and spent windows, unsaved settings and file drafts, and a work that

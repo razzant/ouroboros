@@ -1066,16 +1066,23 @@ def test_controls_follow_the_exact_attempt_partial_census_disconnect_and_finish(
     assert other["name"] == "Index the archived notes" and other["word"] == "No longer listed as active", other
     assert other["open"] and "no longer listed as active; its outcome is not known here" in other["detail"].lower(), other
     assert not any(item["more"] or item["resume"] or item["question"] for item in done["rows"]), done
-    # Closed by Escape from inside, Main keeps no finished list, and the keyboard reader keeps a focus.
+    # Closed by Escape from inside, Main keeps no finished list, and the keyboard reader keeps a focus: the status,
+    # which still opens the list for the room's commands (Search this chat), never for those rows.
     row_main(page, "rw-live").focus()
     page.keyboard.press("Escape")
-    gone = wait_facts(page, "main", lambda f: f["surfaceHidden"] and f["disabled"], "no finished list in Main")
+    gone = wait_facts(page, "main", lambda f: f["surfaceHidden"], "no finished list in Main")
+    assert not gone["disabled"] and gone["active"]["isTrigger"], gone
     assert gone["rows"] == [] or all(item["settled"] for item in gone["rows"])
     assert transport.decision_posts() == []
     focus = page.evaluate("() => document.activeElement === document.body || !document.activeElement ? 'body'"
                           " : `${document.activeElement.tagName}.${document.activeElement.className}`")
     evidence("focus-after-escape-on-finished-list", focus)
     assert focus != "body", "Escape on a list of finished work dropped focus to the document"
+    trigger(page).click()
+    again = wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the list for its commands")
+    assert again["rows"] == [] and again["note"] == "Nothing running or queued.", again
+    assert again["groups"] == ["Room commands"], again
+    page.keyboard.press("Escape")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1417,7 +1424,7 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
                              project_admission_hold={"label": "Waiting for Project access"})])
     page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
     main = wait_facts(page, "main", lambda f: f["exists"], "Main's control")
-    assert main["disabled"] and main["rows"] == [], "Main never lists a Project's work"
+    assert main["rows"] == [] and not main["disabled"], "Main never lists a Project's work; its status opens for its commands"
     open_project(page, PROJECT)
     closed = wait_facts(page, "project", lambda f: f["tone"] == "held" and not f["disabled"], "the Project's control")
     capture(page, "project-closed")
@@ -1453,7 +1460,7 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     open_project(page, PROJECT)
     transport.refresh()
     trigger(page, "project").click()
-    latest = wait_facts(page, "project", lambda f: f["groups"] == ["Latest task"] and len(f["rows"]) == 1,
+    latest = wait_facts(page, "project", lambda f: f["groups"] == ["Latest task", "Room commands"] and len(f["rows"]) == 1,
                         "the latest root", timeout=30)
     evidence("project-latest", latest)
     capture(page, "project-latest")
@@ -1480,7 +1487,7 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     wait_facts(page, "project", lambda f: f["surfaceHidden"], "the empty list closed")
     page.locator("#project-panel-close").click()
     main = wait_facts(page, "main", lambda f: f["exists"], "Main's control")
-    assert main["disabled"], "Main keeps no finished list"
+    assert main["rows"] == [] and not main["disabled"], "Main keeps no finished list; its status opens for its commands"
     assert transport.decision_posts() == [] and transport.posts == []
 
 
@@ -1543,6 +1550,128 @@ def test_keyboard_focus_escape_and_independent_controls(room_ui):
         page.locator(".chat-plus-menu:not([data-leaving]) [data-plus-item='attach']").click()
     wait_facts(page, "main", lambda f: f["surfaceHidden"], "Attach file dismissed the list")
     assert transport.posts == []
+
+
+# The room's status as drawn: the question glyph and the mark beside its word, and whether its caret is the shell's ⋯;
+# the commands its list shows; colours compared with the token they resolve to.
+_BAR_SIGNS = """(root) => {
+    const trigger = document.querySelector(`${root} .rw-trigger:not([hidden])`);
+    const shown = (el) => Boolean(el) && el.getClientRects().length > 0 && getComputedStyle(el).display !== 'none';
+    const [glyph, mark, caret] = ['.rw-question', '.status-mark', '.rw-caret'].map((s) => trigger.querySelector(s));
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--mark-owner)';
+    const owner = getComputedStyle(probe).color;
+    probe.remove();
+    const shade = document.getElementById(trigger.getAttribute('aria-controls').split(' ')[0]);
+    return { layout: document.documentElement.dataset.layout, word: trigger.querySelector('.status-badge').textContent.trim(),
+        glyph: shown(glyph), glyphColor: shown(glyph) ? getComputedStyle(glyph).color : '', owner,
+        glyphWidth: shown(glyph) ? glyph.getBoundingClientRect().width : 0,
+        mark: shown(mark) ? `${mark.dataset.shape} ${mark.dataset.hue}` : '',
+        more: shown(caret) && caret.dataset.more === '1' && Boolean(caret.querySelector('svg[data-glyph="fluent"]')),
+        caret: shown(caret),
+        // The list's commands whether or not it is open: each one its own display says is there.
+        commands: [...(shade?.querySelectorAll('.rw-extras > *') || [])].filter((el) => getComputedStyle(el).display !== 'none')
+            .map((el) => el.dataset.roomCommand || el.dataset.chatCommand || el.textContent.trim().split(/\\s/)[0]) };
+}"""
+
+
+def bar_signs(page, root="#page-chat"):
+    return page.evaluate(_BAR_SIGNS, root)
+
+
+def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_question_glyph(room_ui):
+    """One status button (DESIGN "Room work status", owner 27.11.2026): a room at rest opens its list for Room
+    commands, whose first is Search this chat in Main and in a Project, at every width. It closes the list and opens
+    that room's own search; the search's Escape gives the keyboard back to the room's status, and the next Escape is
+    the room's own again (it closes a Project). A narrow bar ends its status in ⋯ and draws a question waiting for the
+    owner as the question glyph in the owner's hue, the dot's width kept; moving work keeps its amber dots, and a wide
+    bar keeps its caret and the owner's dot."""
+    transport = Transport(room_ui["page"], history={1: reading(6), 42: reading(4, 0, "Project")}, projects=[PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    control = trigger(page)
+    idle = wait_facts(page, "main", lambda f: f["tone"] == "online", "an idle Main")
+    assert not idle["disabled"] and idle["rows"] == [], idle
+    wide = bar_signs(page)
+    assert (wide["caret"], wide["more"], wide["glyph"], wide["commands"]) == (True, False, False, ["search"]), wide
+    # A keyboard reader opens the idle list onto its first command, takes it, and lands in Main's search.
+    control.focus()
+    page.keyboard.press("Enter")
+    opened = wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["active"]["inSurface"], "a keyboard open")
+    assert opened["groups"] == ["Room commands"] and opened["note"] == "Nothing running or queued.", opened
+    assert page.evaluate("() => document.activeElement.dataset.roomCommand") == "search"
+    capture(page, "room-commands-idle-wide")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    assert facts(page)["expanded"] == "false", "taking Search this chat ends the list"
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the list folded away")
+    assert page.evaluate("() => Boolean(document.activeElement?.closest('#page-chat .chat-find'))"), "the keyboard is in the search"
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#page-chat .chat-find", state="hidden")
+    back = wait_facts(page, "main", lambda f: f["active"]["isTrigger"], "Escape back to the status")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    after = facts(page)
+    assert after["surfaceHidden"] and after["active"]["isTrigger"], (back, after)
+    assert page.locator("#page-chat .chat-find:not([hidden])").count() == 0
+    # Work comes and goes: the list keeps one Search this chat.
+    transport.activities = [activity("rw-live")]
+    transport.refresh()
+    control.click()
+    wait_facts(page, "main", lambda f: [item["id"] for item in f["rows"]] == ["rw-live"], "the work's row")
+    assert bar_signs(page)["commands"] == ["search"]
+    page.keyboard.press("Escape")
+    transport.activities = []
+    transport.refresh()
+    control.click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["note"] == "Nothing running or queued.", "idle again")
+    assert bar_signs(page)["commands"] == ["search"]
+    page.keyboard.press("Escape")
+    # A Project's list has its own Search, for that room's search only; its next Escape closes the Project.
+    open_project(page, PROJECT)
+    trigger(page, "project").click()
+    wait_facts(page, "project", lambda f: not f["surfaceHidden"], "the Project's list")
+    assert bar_signs(page, "#project-panel")["commands"] == ["search"]
+    page.locator("#project-panel .rw-extras [data-room-command='search']").click()
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    assert page.locator("#page-chat .chat-find:not([hidden])").count() == 0, "never Main's search"
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#project-panel .chat-find", state="hidden")
+    wait_facts(page, "project", lambda f: f["active"]["isTrigger"], "Escape back to the Project's status")
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => document.getElementById('project-panel').hidden")
+    # A narrow bar: ⋯, the bar's own commands after Search, and the question glyph for a question waiting.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
+    states = dict(header_states("main"))
+    transport.activities = states["answer"]
+    transport.refresh()
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    settle_frames(page)
+    asks = bar_signs(page)
+    assert (asks["layout"], asks["more"], asks["glyph"], asks["mark"]) == ("stack", True, True, ""), asks
+    assert asks["glyphColor"] == asks["owner"] and asks["glyphWidth"] == 18, asks
+    assert asks["commands"] == ["search", "restart", "Budget"], asks
+    capture(page, "room-question-glyph-narrow")
+    control.click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the narrow list")
+    settle_unfold(page, "main")
+    capture(page, "room-commands-narrow-open")
+    page.keyboard.press("Escape")
+    transport.activities = states["live+answer"]
+    transport.refresh()
+    page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
+    moving = bar_signs(page)
+    assert (moving["glyph"], moving["mark"]) == (False, "moving owner"), moving
+    # Wide again: the caret and the owner's dot.
+    transport.activities = states["answer"]
+    transport.refresh()
+    page.set_viewport_size({"width": 1240, "height": 800})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+    page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
+    settle_frames(page)
+    dotted = bar_signs(page)
+    assert (dotted["more"], dotted["glyph"], dotted["mark"], dotted["commands"]) == (False, False, "dot owner", ["search"]), dotted
+    assert transport.posts == [] and transport.decision_posts() == []
 
 
 # ------------------------------------------------------------------------------------------------

@@ -1646,13 +1646,14 @@ Reviews in their actual nodes.
 
 ### Room work status
 
-The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens. A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
+The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens (on a narrow bar the shell's ⋯, §10). A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
 A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
 working, then queued, waiting, paused, and its mark is the server's status mark
 (Status marks): moving dots while anything in it runs (a paused work's finishing review too), still dots while it queues or waits on
 something that ends by itself, two bars while paused, a faint ring when
 unconfirmed. While something waits for the owner the mark is amber (Status marks)
-beside the room's word; a Pause is not the owner's turn. What waits is the server's `turn`: a question
+beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
+the question glyph in the amber dot's place, in the same hue; moving dots keep their shape and an action keeps the dot. What waits is the server's `turn`: a question
 a task stands on (`question`), one still unanswered while its work goes on or after it ended
 (`open_question`: the set Main's pill counts, kept across a read that does not vouch against it), an owner
 action. At rest `Online` keeps its green dot, a status sentence's own, or shows the amber one. Only what the
@@ -1668,9 +1669,9 @@ Pressing the status, or ↓/↑ on it, opens that
 room's work and only that room's as one floating list under the bar's capsules, the same in every
 room (an opaque sheet of its own from the status capsule to the bar's last control): one row per work, the owner's unconfirmed sends, and unfinished cards an
 incomplete read has not confirmed (shown unknown, without controls). A Project
-with nothing else keeps its latest represented root card. Main's list opens when there is work or a start to show; a
-Project's starts with the room's whole name, wrapped (its title in the bar keeps one line, §10), so its title
-opens it even when nothing is listed, and the list then says `Nothing running or queued.` A row names its work (its
+with nothing else keeps its latest represented root card. Every room's list ends with `Room commands` (§10), so its
+status opens it even when nothing is listed, and the list then says `Nothing running or queued.` above them; a
+Project's starts with the room's whole name, wrapped (its title in the bar keeps one line, §10). A row names its work (its
 coined name or the request's title, never `Continue: …`, else the owner's
 message) in two lines that keyboard focus or open details show whole, with the
 state under the name and its quiet line beside it, the row's mark before it (an
@@ -1702,8 +1703,8 @@ owner message, else the room reads history around the work's first message and
 lands there with the list open. Until then a row claims nothing
 about where its message is; when the room's history holds none (`No message yet.`,
 or `No message saved in this chat.` once ended), belongs to another room, or cannot
-be checked, its details say so. `View question`
-goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
+be checked, its details say so. `View question`,
+at its row's end or under its words in a narrow list, goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
 row links one, and each further one, one whose work is unconfirmed, or one no listed work holds, has its own row,
 named by the question's first words (`Question` when its row carries none, as Main's own does) under its card's status word; that row's name goes to the question too. A row offers exactly the
 controls the server lists for its work, each at its exact task, on the shared
@@ -2292,7 +2293,7 @@ Room closure, Escape, Back and Panic close the sheet (`message_share.js`).
 
 Cmd+F on a Mac (Ctrl+F stays the field's), Ctrl+F elsewhere, searches the saved messages of the room in front: Main, or
 the Project over it; elsewhere, and in a dialog or menu, the key stays the page's. A finger opens it from "+" → Search
-this chat. One sheet floats under the room's bar at its trailing edge, the column's edge in a wide room (the bar's
+this chat, or from `Search this chat` in the room's list, whose status then takes the focus back. One sheet floats under the room's bar at its trailing edge, the column's edge in a wide room (the bar's
 width on a phone), in the menus' material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest
 first, each its author, time and a
 snippet with the words in the crimson word. Its corner is the composer field's sheet radius: half its height around the
@@ -3930,10 +3931,11 @@ ink over a light veil, still glass beside its neighbours.
 ### A room's bar is the law of places
 
 A room's bar is the law of places (owner 24.10): it holds what has a state and the emergency exit, and a
-command lives under the capsule of the state it changes; there is no ⋯ and no More. Main's bar holds its status,
-the consciousness chip, Restart, Panic and the budget; whenever the bar itself is narrow, on a phone or in a
-narrow window, Restart and the budget are the work list's last rows `Restart` and `Budget` — the same controls,
-placed by the bar's width. In Telegram's shared row the consciousness chip joins them as the row `Consciousness`, its
+command lives under the capsule of the state it changes; there is no separate ⋯ or More: the status opens the room's
+list, whose last group, `Room commands`, starts with `Search this chat` in every room, and a narrow bar's status ends
+in ⋯ instead of its caret. Main's bar holds its status, the consciousness chip, Restart, Panic and the budget;
+whenever the bar itself is narrow, on a phone or in a narrow window, Restart and the budget follow in that group as
+`Restart` and `Budget` — the same controls, placed by the bar's width. In Telegram's shared row the consciousness chip joins them as the row `Consciousness`, its
 next wake and mark beside the name, before Restart and the budget (owner 17.11, 2A).
 A Project's bar holds its name and status, the same chip and Panic
 (`web/modules/chat_header.js`); the chip leads the end group, so a status word never moves it. The chip is
@@ -3960,7 +3962,7 @@ and, during a campaign, `Evolution ›`
 (`web/modules/consciousness_status.js`). Evolve and Review live in Dashboard › Evolution (`Run review…` opens
 `/review`'s picker). In Main and Project, the bar has no continuous backing strip:
 the title and status share one floating capsule (`--chip-float`, non-shrinking
-mark and caret with inline inset), and each command is its own floating capsule
+mark and caret, or ⋯, with inline inset), and each command is its own floating capsule
 (owner 21.10). No band, mask or clip is drawn under or between them, so the capsules float over the transcript
 (owner 2026-11-01); at the edge the transcript under them is darkened and blurred ("A room's edges"). Nothing hangs under the bar but its lists and search; a page
 has no caption line, its sidebar row and its tabs name it.

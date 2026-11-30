@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createRoomWork } from '../modules/room_work.js';
 import { emptyWorkState, reconcileWorkState } from '../modules/work_status.js';
@@ -134,6 +135,40 @@ test('in the shared row Main\'s title shows whole or not at all; elsewhere it ke
         assert.equal(titleRow.dataset.title, undefined, 'outside the shared row the title keeps its ellipsis');
     } finally {
         globalThis.window.addEventListener = realAdd;
+        work?.destroy?.();
+        restoreDom(prior);
+    }
+});
+
+// DESIGN "A room's bar is the law of places" (owner 17.11 2A; 27.11.2026, #4369 item 3): under Room commands Search
+// this chat comes first, and the consciousness row keeps its place before Restart and the budget. The capsule draws no
+// caret in this row, not even the narrow bar's ⋯: Telegram's own ⌄ ··· stand beside it (style.css).
+test('in Telegram\'s shared row Search this chat leads Room commands and the consciousness row follows it', () => {
+    const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    assert.ok(css.includes('html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar)'
+        + ' .app-page-title-row > .rw-trigger > .rw-caret { display: none; }'), 'no caret and no ⋯ in Telegram\'s row');
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work = null;
+    try {
+        const doc = globalThis.document;
+        const { page, header, chip, badge, messages } = mountMain(doc, mount);
+        Object.assign(doc.documentElement.dataset, { telegramFullscreen: 'active', layout: 'stack' });
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
+            reading: { stick: true, cancel() {}, scroll() {} }, search: { open() {} },
+            works: () => reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(1, [], room('online')) }, 1),
+            liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        // page_header.js moves Main's Restart and budget in after the room mounts, as chat_header.js binds them.
+        const restart = doc.createElement('button');
+        restart.dataset.chatCommand = 'restart';
+        const budget = doc.createElement('button');
+        budget.className = 'chat-budget-pill';
+        const extras = header.querySelector('.rw-extras');
+        extras.append(restart, budget);
+        work.update();
+        const search = extras.children[0];
+        assert.equal(search.dataset.roomCommand, 'search');
+        assert.deepEqual(extras.children, [search, chip, restart, budget]);
+    } finally {
         work?.destroy?.();
         restoreDom(prior);
     }
