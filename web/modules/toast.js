@@ -264,7 +264,7 @@ function fadeCutWords(stack, scrolls) {
 function markCut(stack) {
     if (stack.id !== 'toast-stack') return;
     const last = [...(stack.children || [])].reverse().find((toast) => !toast.classList?.contains('is-hiding'));
-    const cut = stack.scrollTop > 0.5 || (Boolean(last) && last.offsetTop + last.offsetHeight > stack.clientHeight + 0.5);
+    const cut = Boolean(last) && (stack.scrollTop > 0.5 || last.offsetTop + last.offsetHeight > stack.clientHeight + 0.5);
     fadeCutWords(stack, cut);
     if (cut === stack.hasAttribute('tabindex')) return;
     if (cut) {
