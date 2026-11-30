@@ -529,13 +529,14 @@ def test_the_readers_own_screen_write_drains_what_it_received_before_the_close(h
     asyncio.run(run())
 
 
-def _two_sockets(host_world, gemini, monkeypatch, action):
+def _two_sockets(host_world, gemini, monkeypatch, action, *, serving_lost=True):
     """A healthy serving socket and a preparing successor whose engine answers its setup image with 1007, read by the
     successor's waiting reader (GWREV5/6 Astra, Sol 3.3; GWREV7: no write classifies).
     ``action``: 'refusal' (the serving socket first answers with a receipt that teaches no density, no owner input),
     'learned' (the serving socket first answers with a usable text receipt),
     'end_first' / 'stop_first' (the owner's End or the task's Stop while the successor's image write is still
-    pending). Returns the ending, both fits (raw estimate, basis) and the Details."""
+    pending). ``serving_lost``: the serving socket is lost just before the successor's image write (#4555). Returns the
+    ending, both fits (raw estimate, basis) and the Details."""
     import threading
     import time
     from contextlib import asynccontextmanager
@@ -556,9 +557,10 @@ def _two_sockets(host_world, gemini, monkeypatch, action):
                 progress["both_open"] = len(opened) == 2 and not any(wire.closed for wire in opened)
                 if action in ("end_first", "stop_first"):
                     await asyncio.Future()  # the owner acts while the successor's image write is pending
-                # A refused candidate is settled while its incumbent serves; its refusal ends the call only once the
-                # incumbent itself is gone and the compulsory handoff adopts it (#4555): the serving socket drops first.
-                serving.put(ConnectionClosedError(None, None))
+                # The driver settles a candidate's refusal while its incumbent serves (the call goes on); only with the
+                # incumbent gone is the refusal the call's ending. ``serving_lost`` drops the serving socket first.
+                if serving_lost:
+                    serving.put(ConnectionClosedError(None, None))
                 await send(raw)
                 preparing.put(refused())  # the image write succeeds; the close is read, before any generation
                 return
@@ -606,6 +608,10 @@ def _two_sockets(host_world, gemini, monkeypatch, action):
                 progress["owner_end"] = port.hub.ended_by_owner
             elif action == "stop_first":
                 stop.set()
+            elif not serving_lost:  # settled at the next quiet boundary; the call goes on until the owner's End
+                await until(lambda: running.done() or call.preparing is None and not call.renewing and opened[1].closed)
+                progress["serving_after_refusal"] = not running.done() and not serving.closed and len(opened) == 2
+                port.hub.receive_control("owner", {"type": "bye", "reason": "left"})
             return await asyncio.wait_for(asyncio.shield(running), 5)
         finally:
             running.cancel()
@@ -626,6 +632,8 @@ def _two_sockets(host_world, gemini, monkeypatch, action):
     assert progress["both_open"] and all(wire.closed for wire in opened) and len(fits) == 2, (progress, fits)
     if action == "end_first":
         assert progress["owner_end"]
+    if not serving_lost:
+        assert progress["serving_after_refusal"], progress
     return metadata["reason_code"], fits, details
 
 
@@ -641,6 +649,17 @@ def test_a_refused_successor_ends_the_call_at_once_and_names_its_own_fit(host_wo
     (serving, _), (successor, basis) = fits
     assert reason == "input_refused" and basis == "cold_estimate" and successor != serving, fits
     assert f"the start was {successor:,} estimated tokens" in details and f"{serving:,} estimated" not in details, details
+
+
+def test_a_refused_successor_while_the_incumbent_serves_is_settled_and_the_call_goes_on(host_world, gemini, monkeypatch):
+    """The same 1007 read by the successor's waiting reader while the serving socket is healthy (#4515's original
+    schedule) is the candidate's own refusal: it is settled, no third socket opens, the serving connection keeps the
+    call and the owner's End ends it ``finished`` (EDGEREV2 5/5: Opus N1, Neon F1, Carbon F1, Grok 1, Astra 3.3)."""
+    from ouroboros import live_usage
+    monkeypatch.setattr(live_usage, "reserve_live_response", lambda **kw: object())
+    monkeypatch.setattr(live_usage, "settle_live_response", lambda reservation, **kw: None)
+    reason, fits, _ = _two_sockets(host_world, gemini, monkeypatch, "refusal", serving_lost=False)
+    assert reason == "finished" and len(fits) == 2, (reason, fits)
 
 
 def test_a_refused_successor_on_a_calibrated_route_gets_no_cold_advice(host_world, gemini, monkeypatch):
