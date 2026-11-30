@@ -268,7 +268,10 @@ def test_the_kept_column_follows_the_window_and_scrolls_from_its_margin(toast_ui
         page.close()
 
 
-def test_padding_the_column_scrolls_into_cuts_no_word_and_shows_no_edge(toast_ui, tmp_path):
+def test_padding_alone_is_no_scroll_region_cuts_no_word_and_shows_no_edge(toast_ui, tmp_path):
+    """Only the shadow's room (the column's bottom padding) running past its end cuts no word: the column is no scroll
+    region (no Tab stop, no press taken in its padding; a notice leaves other available controls reachable, owner
+    30.11.2026) and wears no edge. Shrunk past the last line of words, it is a region whose words wear the edge."""
     page = _open(toast_ui, *PHONE)
     facts = {}
     try:
@@ -283,12 +286,12 @@ def test_padding_the_column_scrolls_into_cuts_no_word_and_shows_no_edge(toast_ui
         content = initial['bottom'] - initial['top'] + initial['scroll_end']
         padded_height = round(PHONE[1] + content - initial['limit'] - 6)
         page.set_viewport_size({'width': PHONE[0], 'height': padded_height})
-        page.locator(f'{STACK}[role="region"]').wait_for(state='attached')
-        for edge, y in (('start', 0), ('end', 1e5)):
-            _scroll(page, y)
-            facts[edge] = padded = _read(page)
-            assert 0 < padded['scroll_end'] <= 11 and _shown(padded['toasts'][0]['words'], padded), padded
-            _assert_edges(padded, CLEAR)
+        page.locator(f'{STACK}:not([role])').wait_for(state='attached')
+        settle(page)
+        facts['padded'] = padded = _read(page)
+        assert 0 < padded['scroll_end'] <= 11 and _shown(padded['toasts'][0]['words'], padded), padded
+        assert padded['role'] is None and padded['scroll_top'] == 0, ('only the shadow overflows: no scroll region', padded)
+        _assert_edges(padded, CLEAR)
         # Shrink the window just past the bottom text line, without changing or replacing the warning.
         word_bottom = initial['toasts'][0]['words']['bottom'] - initial['top']
         page.set_viewport_size({'width': PHONE[0], 'height': round(PHONE[1] + word_bottom - initial['limit'] - 20)})
