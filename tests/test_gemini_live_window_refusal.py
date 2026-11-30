@@ -769,3 +769,79 @@ def test_a_catch_up_cannot_flip_the_calibration_advice(host_world, gemini, monke
     opened, bound, details = _refused_after_catchup(host_world, gemini, monkeypatch, 18_000, witness)
     assert bound == opened and opened[1] == ("fresh_route_usage" if witness == 5_100 else "cold_estimate"), opened
     assert ("no comparable measurement" in details) is (witness == 22_000), details
+
+
+@pytest.mark.parametrize("error_kind", ["terminal", "network"])
+def test_a_preparing_successors_own_close_never_waits_on_the_serving_socket(host_world, gemini, monkeypatch, error_kind):
+    """GWREV8 Astra 3.1/3.2: while the incumbent serves (the owner is speaking), a prepared successor's setup-image write
+    meets the engine's 1007. That is the candidate's own close: it crosses the preparation boundary at once as the
+    engine's ordinary provider close (code and detail), never as a raw close the incumbent's peer worker would take for
+    its own and then wait on the healthy serving reader. A no-frame network failure keeps the fallback: a replacement
+    opens and the owner's End ends the call."""
+    from contextlib import asynccontextmanager
+    from ouroboros import call_peers, call_protocol as cp
+    from skills.live_conversation.driver import _Call
+    from tests._live_wire import Wire
+    serving, pending, fallback = Wire(), Wire(), Wire()
+    opened, state = [], {}
+
+    @asynccontextmanager
+    async def connect(model):
+        wire = (serving, pending, fallback)[len(opened)]
+        opened.append(wire)
+        async with wire.connect(model) as live:
+            yield live
+    send = pending.send
+
+    async def send_image(raw):
+        if "clientContent" in json.loads(raw):
+            state["image_write_failed"] = True
+            raise ConnectionClosedError(Close(1007, "successor-image"), None) if error_kind == "terminal" else (
+                ConnectionClosedError(None, None))
+        return await send(raw)
+    pending.send = send_image
+
+    async def until(condition, timeout=20):
+        async def poll():
+            while not condition():
+                await asyncio.sleep(.005)
+        await asyncio.wait_for(poll(), timeout)
+
+    async def handler(port):
+        port.model = gemini.CATALOG.model("")
+        port.turn.native_model = port.model.id
+        call = _Call(port)
+        task = asyncio.create_task(call.run())
+        try:
+            await until(lambda: call.connected.is_set() or task.done())
+            if task.done():
+                return await task
+            serving.put({"voiceActivity": {"type": "ACTIVITY_START"}})  # the incumbent is hearing the owner
+            await until(lambda: call.input_open)
+            await port.observe_context({"role": "user", "content": [
+                {"type": "text", "text": "A synthetic image for the call."},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]})
+            call.request_renewal()
+            if error_kind == "network":
+                await until(lambda: task.done() or (pending.closed and len(opened) == 3 and not serving.closed))
+                state["fallback_opened"] = len(opened) == 3 and not serving.closed and not task.done()
+                port.hub.receive_control("owner", {"type": "bye", "reason": "left"})
+            return await asyncio.wait_for(asyncio.shield(task), 8)  # at once: nothing waits on the healthy incumbent
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    host = host_world.host
+    monkeypatch.setattr(call_peers, "get_hub", lambda _: host.hub)
+    monkeypatch.setattr(call_peers, "close_hub", lambda *a, **kw: None)
+    monkeypatch.setitem(host_world.provider, "session", lambda choice, options, *, observe: gemini.GeminiSession(
+        choice, options, connect=connect, observe=observe))
+    monkeypatch.setitem(host.turn.feature, "handler", handler)
+    host.hub.join(cp.PeerInfo("owner", cp.PEER_OWNER, True, True), 16000)
+    words, metadata, _ = host.turn.run(host.ctx, host.messages, host.tools, task=host.task, initial_effort="")
+    print("SUCCESSOR_CLOSE", error_kind, metadata["reason_code"], repr(words), flush=True)
+    assert state["image_write_failed"] and all(wire.closed for wire in opened), (state, [w.closed for w in opened])
+    if error_kind == "terminal":
+        assert metadata["reason_code"] == "provider_closed" and "1007 successor-image" in words, (metadata, words)
+    else:
+        assert state["fallback_opened"] and metadata["reason_code"] == "finished", (state, metadata)

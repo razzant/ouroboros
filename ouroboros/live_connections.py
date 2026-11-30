@@ -333,7 +333,18 @@ class PreparedConnection:
                 view._connection_accounting = True
                 self.credentials = credentials
                 with credentials.activate():
-                    await self.session.open()
+                    try:
+                        await self.session.open()
+                    except ConnectionClosed as exc:
+                        from ouroboros.realtime_session import transport_loss
+                        if not self.ahead or transport_loss(exc):
+                            raise
+                        # A candidate's own close is its own ending, never a write failure the serving worker would
+                        # take for the incumbent's: the engine's ordinary provider close, with its code and words.
+                        rcvd = exc.rcvd
+                        raise RealtimeSetupError('provider_closed', ' '.join(filter(None, (
+                            str(rcvd.code) if rcvd else '', (rcvd.reason or '') if rcvd else ''))) or
+                            'provider closed the prepared connection') from exc
                 self.connection['open_at'] = time.time()
                 host.timing.setdefault('session_open_at', self.connection['open_at'])
                 if self.ahead:
