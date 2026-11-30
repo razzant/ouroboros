@@ -471,7 +471,7 @@ def test_initial_handshake_is_read_bounded_by_the_admission_window(monkeypatch):
 def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
     """The server tick opts OUT of the admission wait at its own call site.
 
-    EXECUTED, not text-matched (proton0 review, both panels): the call rides
+    EXECUTED, not text-matched (pool-0 review, both panels): the call rides
     inside a broad try/except on the supervisor path, so dead wiring would
     silently disable orphan reconciliation on every tick. Run the real
     ``_reconcile_delegated_runs``, capture the factory it passes, invoke it,

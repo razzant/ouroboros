@@ -528,6 +528,24 @@ test('the API section is badged by what is entered: a key or a local model reads
     assert.match(html, /data-collapse="api-access"\s+open>/);
 });
 
+test('setup says why the built-in model runs on the processor, offers Stop while it loads, and takes an 80,000 window', async () => {
+    const note = 'the GPU ran out of memory or failed to load it. To skip the GPU attempt, set Layers on the GPU to 0';
+    const status = { status: 'loading', gpu: { layers: 0, note } };
+    const fetch = async (url) => {
+        const body = String(url).includes('/api/local-model/status') ? status : {};
+        return { ok: true, status: 200, json: async () => structuredClone(body), text: async () => JSON.stringify(body) };
+    };
+    let html = '';
+    await withWizard({ ...BOOTSTRAP, supportsLocalRuntimeControls: true,
+        initialState: { ...BOOTSTRAP.initialState, localSource: '/models/local-test.gguf' } }, 'local=processor-reason', async ({ doc }) => {
+        await settle();
+        html = doc.getElementById('root').innerHTML;
+        assert.equal(doc.getElementById('wizard-local-status').textContent, `Status: Loading · on the processor: ${note}`);
+        assert.equal(doc.getElementById('wizard-local-stop').disabled, false, 'Stop ends a model that is still loading');
+    }, { fetch });
+    assert.match(html, /id="local-context"[^>]*step="1"/, 'any whole window, 80,000 included, is a valid step');
+});
+
 test('an answer that never arrives is unknown, and a failure recorded for the attempt reads like its reply', async () => {
     const lost = completionServer({ posted: new TypeError('Failed to fetch') });
     await withWizard(SUMMARY_FIRST, 'save=reply-lost', async ({ doc }) => {

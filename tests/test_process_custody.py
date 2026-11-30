@@ -180,7 +180,7 @@ _PROCESS_KINDS = {
     "ouroboros/claudexor_daemon.py::OwnedClaudexorDaemon._spawn": "engine",
     "ouroboros/extension_companion.py::CompanionSupervisor.start": "companion",
     "ouroboros/gateway/history_reader.py::HistoryReader._run": "room history reader",
-    "ouroboros/local_model.py::LocalModelManager.start_server": "local model",
+    "ouroboros/local_model.py::LocalModelManager._spawn": "local model",  # a start and its one processor start
     "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap
     "ouroboros/maintenance.py::MaintenanceChild._recover_dialogue": "maintenance child",
     "ouroboros/maintenance.py::MaintenanceChild._run": "maintenance child",
