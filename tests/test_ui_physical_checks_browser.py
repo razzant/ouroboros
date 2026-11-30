@@ -8,8 +8,8 @@ it is said and not compared, and either one moved off the row warns. The cover c
 a press reaches at none of the nine points read warns (also a stack that takes the pointer itself, a switch pressed on
 its label, the strip a scrolling feed leaves of a row), while one over part of a control a press still reaches (a •••
 lifted in its own box over its photo's opener, ↓ over a corner of a row's control) is said with that reach, and a held
-notice, a floating command on its own bar's pad and a sheet over what lies under it (a dialog its backdrop carries
-among them) warn of nothing; a disabled, inert or transparent-boxed control is not available, and a cover read that
+notice, a floating command on its own bar's pad and a menu or a sheet over what lies under it (a dialog its backdrop
+carries among them) warn of nothing; a disabled, inert or transparent-boxed control is not available, and a cover read that
 fails on a page leaves that page's line measured and the cover not_run with the error. WebKit is the engine of the
 desktop app's window, Chromium the bundled one; a missing engine skips unless OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
 from __future__ import annotations
@@ -69,8 +69,8 @@ TELEGRAM = """<!doctype html><html data-telegram-fullscreen="active"><head><styl
 </div></section></main></body></html>"""
 # A room as the product layers it: the page's notice at the top corner (a stack that lets presses through, its notice
 # taking them), ↓ latest on the composer's bar over a row the bar hides, a photo whose ••• floats in its own positioned
-# box over the photo's opener, and a sheet with its own close; the cases move or show the pieces. Every button has the
-# product's own body, as a capsule has (WebKit draws no author shadow on a native button).
+# box over the photo's opener, a sheet with its own close and a menu that opens over Copy; the cases move or show the
+# pieces. Every button has the product's own body, as a capsule has (WebKit draws no author shadow on a native button).
 COVER = """<!doctype html><html><head><style>
   :root { --elev-float: 0 2px 8px rgba(0, 0, 0, 0.45), 0 18px 44px rgba(0, 0, 0, 0.5); }
   body { margin: 0; font: 14px sans-serif; }
@@ -90,12 +90,16 @@ COVER = """<!doctype html><html><head><style>
   .sheet { display: none; position: absolute; left: 300px; top: 300px; width: 300px; height: 120px; background: #fff;
     box-shadow: var(--elev-float); }
   .sheet > button { right: 8px; top: 8px; width: 30px; }
+  .menu { display: none; position: absolute; left: 300px; top: 300px; width: 180px; height: 80px; background: #fff;
+    box-shadow: var(--elev-float); }
+  .menu > button { position: static; display: block; width: 100%; }
   %s
 </style></head><body><main id="content">
   <button id="find">Find</button><button id="copy">Copy</button><button id="reply">Reply</button>
   <div class="tile"><button aria-label="Open photo"></button><details><summary aria-label="Photo actions">•••</summary>
     <div role="menu" hidden><button>View</button></div></details></div>
   <div class="sheet" role="dialog" aria-label="Search this chat"><button aria-label="Close search"></button></div>
+  <div class="menu" role="menu" aria-label="Message actions"><button>Quote</button><button>Delete</button></div>
   <div class="bar"><button class="float" aria-label="Scroll to latest message">↓</button></div>
 </main><div id="toast-stack" class="toast-stack"><div class="toast" role="status"><span>Search failed</span>
   <button aria-label="Dismiss notice"></button></div></div></body></html>"""
@@ -222,6 +226,10 @@ def test_a_control_left_unreachable_under_a_notice_or_a_floating_command_warns_a
             engine, sheet)
         assert [sorted(row) for layer in view["layers"] if layer["kind"] == "sheet" for row in layer["over"]] == [
             ["box", "control", "overlap", "taken"]], (engine, view)
+        # An open menu over Copy, beside what opened it, is counted the same way, never warned; its items are its own.
+        menu = cover(instance, ".menu { display: block; }")
+        assert menu["status"] == "clean" and layers(menu) == [(*notice, 0), (*latest, 0), ("menu", "Message actions", 1)], (
+            engine, menu)
 
 
 # The product's switch as Settings draws it (settings_controls.js: a label holding a transparent checkbox over its track,

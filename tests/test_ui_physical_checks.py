@@ -330,6 +330,16 @@ def test_a_notice_clear_of_controls_and_a_sheet_over_what_lies_under_it_read_cle
         ("notice", "Search failed", "Copy", 0)]
 
 
+def test_a_menu_over_a_control_is_counted_and_never_warned():
+    # An open menu lies over what lies beside its opener while it owns the interaction (DESIGN §10): an overlap the
+    # reason counts, never a warning, and no reach is read under it.
+    found = checks.judge_cover([_screen(_layer("menu", "Message actions", _over("Copy", reachable=None)))])
+    assert found["status"] == "clean" and found["reason"].endswith(
+        "; 1 menu(s) on 1 page view(s), against 40 available control(s); 1 overlap(s) with a menu or a sheet, which may "
+        "cover what lies under it while it owns the interaction"), found
+    assert [(row["kind"], row["cover"], row["over"]) for row in found["observations"]] == [("menu", "Message actions", 1)]
+
+
 def test_nothing_measured_is_not_run_and_never_clean():
     shut = {"page": "settings", "viewport": "v", "bands": [], "missing": "TimeoutError: Timeout 15000ms exceeded."}
     door = {"page": "skills", "viewport": "v", "bands": [], "not_walked": "no sidebar row opens it"}
