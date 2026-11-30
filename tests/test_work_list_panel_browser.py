@@ -503,6 +503,50 @@ def test_both_sheets_hang_under_the_capsules_either_way_and_page_notices_stand_b
                            arg=own["stack"]["top"])
 
 
+# The list's return after a jump (Back to reading) beside ↓ Scroll to latest above a narrow room's composer, both shown
+# as their owners show them (room_work.js showBack unhides it, chat.js marks ↓ visible): their places are under test,
+# not the jump or the reading position that calls them.
+_RETURNS = """() => {
+    const back = document.querySelector('#page-chat .rw-back'), latest = document.querySelector('#page-chat .chat-scroll-bottom-btn');
+    const was = latest.classList.contains('visible');
+    back.hidden = false;
+    latest.classList.add('visible');
+    const out = { back: back.getBoundingClientRect().toJSON(), latest: latest.getBoundingClientRect().toJSON() };
+    back.hidden = true;
+    latest.classList.toggle('visible', was);
+    return out;
+}"""
+# A Project list's title and its first row's name, their words' boxes: both start on one text edge.
+_TEXT_EDGE = """() => {
+    const sheet = document.querySelector('#project-panel .rw-shade:not(.cx-shade)');
+    const words = (el) => { const range = document.createRange(); range.selectNodeContents(el); return range.getBoundingClientRect().toJSON(); };
+    const rtl = getComputedStyle(sheet).direction === 'rtl';
+    const title = words(sheet.querySelector('.rw-title')), name = words(sheet.querySelector('.rw-row .rw-name'));
+    return { rtl, title, name, start: rtl ? [title.right, name.right] : [title.left, name.left] };
+}"""
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_the_lists_own_parts_keep_their_sides_either_way_in_a_narrow_room(room_ui, direction):
+    """In a narrow room, in either writing direction (owner 27.11, right-to-left variant A): Back to reading stands at
+    the composer's start and ↓ Scroll to latest at its end, so neither covers the other; a Project list's rows start on
+    its title's text edge (room_work.css)."""
+    page, _transport = _open(room_ui, width=390, height=844, theme="dark", room="main", has_touch=True)
+    for _ in range(2):  # twice: the app may re-apply its language's direction once
+        page.evaluate("dir => { document.documentElement.dir = dir; }", direction)
+        settle_frames(page)
+    returns = page.evaluate(_RETURNS)
+    open_project(page, PROJECT)
+    _open_list(page, "project")
+    edge = page.evaluate(_TEXT_EDGE)
+    capture(page, f"list-parts-{direction}-{room_ui['engine']}")
+    evidence(f"list-parts-{direction}-{room_ui['engine']}", {"returns": returns, "edge": edge})
+    assert all(returns[part]["width"] > 0 for part in ("back", "latest")), ("the case: both laid out", returns)
+    assert not _crosses(returns["back"], returns["latest"]), ("Back to reading and ↓ stand apart", direction, returns)
+    assert edge["rtl"] == (direction == "rtl"), edge
+    assert abs(edge["start"][0] - edge["start"][1]) <= 1, ("the rows start on the title's text edge", direction, edge)
+
+
 @pytest.mark.parametrize("room", ["main", "project"])
 @pytest.mark.parametrize("reduced", [True, False])
 def test_escape_outside_press_and_reduced_motion(room_ui, room, reduced):

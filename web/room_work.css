@@ -251,7 +251,8 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     row-gap: 2px;
     align-items: center;
     min-width: 0;
-    padding: 9px var(--space-1) 9px var(--space-2);
+    padding-block: 9px;
+    padding-inline: var(--space-2) var(--space-1);
     border-radius: var(--radius-inner);
     cursor: default;
     -webkit-user-select: text;
@@ -409,10 +410,11 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .rw-failure:not([hidden]) ~ .rw-extras > [data-chat-command="restart"] { display: none; }
 
 /* ---- Back to reading: the same baseline as ↓ "Scroll to latest message", both quiet navigation -------- */
+/* It stands at the composer's start, ↓ at its end, in either writing direction. */
 .rw-back {
     position: absolute;
     z-index: 6;
-    left: 0;
+    inset-inline-start: 0;
     bottom: calc(100% + var(--space-2));
     display: inline-flex;
     align-items: center;
