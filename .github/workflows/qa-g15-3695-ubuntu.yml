@@ -1,0 +1,82 @@
+# One bounded check of the G15 composition; this workflow is not part of the product.
+name: G15 focused Ubuntu QA
+on:
+  push:
+    branches: ["qa/g15-3695-56986c953a-ubuntu"]
+permissions:
+  contents: read
+jobs:
+  focused-ubuntu:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      VERIFIED_HEAD: "47a4877d4e061ef5a9476f969f84416e953639bf"
+      VERIFIED_TREE: "a7316c262d59eef8d6b300b593499e3d9bcd8805"
+      PRODUCT_BASE: "0909c611f8add2bcd50ff3989d604bb1a7bf6388"
+      PRODUCT_CHANGE: "56986c953abd612e0882235342fe8743fa74a9ab"
+      MANIFEST_DIGEST: "ebbee7fb1ef7ae9332063a165fa6f7ad45d11932bebdce54d0b019f63f4ed425"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Enter the exact composition and retain the execution identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$VERIFIED_HEAD"
+          proof="$RUNNER_TEMP/g15-proof"
+          mkdir "$proof"
+          git show "$GITHUB_SHA:qa/g15/complement.py" > "$RUNNER_TEMP/g15-complement.py"
+          git show "$GITHUB_SHA:qa/g15/manifest.json" > "$RUNNER_TEMP/g15-manifest.json"
+          printf '%s  %s\n' "$MANIFEST_DIGEST" "$RUNNER_TEMP/g15-manifest.json" | sha256sum -c -
+          git switch --detach "$VERIFIED_HEAD"
+          test "$(git rev-parse HEAD)" = "$VERIFIED_HEAD"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$VERIFIED_TREE"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_BASE"
+          test "$(git rev-parse HEAD^2)" = "$PRODUCT_CHANGE"
+          test -z "$(git status --porcelain)"
+          printf 'workflow=%s\nproduct_composition=%s\nproduct_tree=%s\nbase=%s\nreviewed_change=%s\nmanifest=%s\nrun=%s\nattempt=%s\n' \
+            "$GITHUB_SHA" "$VERIFIED_HEAD" "$VERIFIED_TREE" "$PRODUCT_BASE" "$PRODUCT_CHANGE" "$MANIFEST_DIGEST" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | tee "$proof/subject.txt"
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Run the remainder and the changed controls
+        shell: bash
+        timeout-minutes: 24
+        run: |
+          set -euo pipefail
+          export GIT_NO_LAZY_FETCH=1
+          env -u GITHUB_SHA -u GITHUB_RUN_ID -u GITHUB_RUN_ATTEMPT -u GITHUB_EVENT_NAME -u GITHUB_REF \
+            python "$RUNNER_TEMP/g15-complement.py" "$RUNNER_TEMP/g15-manifest.json" "$RUNNER_TEMP/g15-proof/results.json"
+      - name: Check the pairwise size and book lanes
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.PRODUCT_BASE }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: |
+          set -euo pipefail
+          env -u GITHUB_EVENT_NAME -u GITHUB_REF python -m pytest -o addopts='' -m size_ratchet -q -rs --tb=short \
+            tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py tests/test_smoke.py
+          ruff check --select F scripts/post_merge_check.py scripts/post_merge_routing.py \
+            tests/test_post_merge_{check,routing,browser}.py
+          git diff --check "$PRODUCT_BASE" HEAD
+          printf 'size, Ruff F, diff check: passed\n' > "$RUNNER_TEMP/g15-proof/checks.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: g15-3695-ubuntu-proof
+          path: ${{ runner.temp }}/g15-proof/
+          retention-days: 14
+          if-no-files-found: error
