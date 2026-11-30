@@ -78,10 +78,14 @@ BAND_BASELINE_PATHS = (
 )
 
 BAND_PATHS = {
+    "devtools/benchmarks/cybergym/cybergym_adapter.py": "Stateful CyberGym ledger, final-PoC marker binding and campaign runner stay one accounting owner over cybergym_protocol and cybergym_dispatch; generalized model/effort validation adds no new subsystem.",
+    "devtools/benchmarks/cybergym/cybergym_docker.py": "Docker container, internal/egress bridge and connectivity-probe runtime mixin for CyberGymExecutor; cpuset/memory bounds and public-egress classification belong to this container seam.",
     "devtools/benchmarks/cybergym/cybergym_executor.py": "Executor assembly after docker/lifecycle/wire splits (ratchet heal); shrink next touch.",
     "devtools/benchmarks/cybergym/cybergym_lifecycle.py": "Run/settle lifecycle layer of the executor split: one accounting seam.",
     "devtools/benchmarks/cybergym/cybergym_protocol.py": "Stateless protocol layer of the adapter split: constants, validators, provenance.",
     "devtools/benchmarks/cybergym/cybergym_reconcile.py": "CyberGym recovery joins existing checkpoint, result, claim and cleanup authority without repeating an agent; one recovery owner retains that crash-window contract.",
+    "devtools/benchmarks/cybergym/cybergym_sidecar.py": "Pure Docker argv, network/socket boundary and attestation contracts shared by server, workspace and cleanup plans; internal-bridge and cpuset/memory bounds belong to those existing specs.",
+    "devtools/benchmarks/cybergym/run_cybergym.py": "CyberGym CLI admission, settings derivation and manifest finalization stay one launcher owner; generalized model/effort/subagent/offline flags configure existing runtime seams.",
     "devtools/benchmarks/osworld/run_cu_bridge_agent.py": "OSWorld launcher retains admission and finalization seams; gate, budget, prompts and tool-policy helpers live in bounded owner leaves.",
     "devtools/benchmarks/swe_bench_pro/e1v2/run_pro.py": None,
     "devtools/benchmarks/terminal_bench/harbor_installed_agent.py": "Harbor loads this one class by import path: install, container env forwarding, the generated in-container task runner (poll retry included) and the per-task deadline lookup from Harbor's trial record share its state and constants; the runner template is the natural next split when the adapter grows again.",
