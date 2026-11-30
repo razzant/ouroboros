@@ -601,7 +601,8 @@ def test_decision_comment_limit_and_optional_index_pinned_across_python_and_js()
         if (getattr(annotation, "__forward_arg__", None) or str(annotation)).startswith("NotRequired[")
     }
     assert optional == {"option_index", "comment", "reason", "revision", "action", "auto_continue",
-                        "model", "credential_profile_id", "use_local", "persist_role", "values"}
+                        "model", "credential_profile_id", "use_local", "persist_role", "recipient_confirmation",
+                        "values"}
 
     # The settled quiz card replayed from history carries the recorded answer:
     # the chosen index when there was one, and the owner's verbatim words —

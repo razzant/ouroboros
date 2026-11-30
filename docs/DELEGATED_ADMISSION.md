@@ -306,9 +306,11 @@ possibly-sent mark precedes the first full declaration. Every later attempt, ano
 included, replays lookup-only first, before any source read; the answer's `storeId`, bound
 digest, kind, MIME and name must equal the recorded ones. An answer naming another store or
 other bytes refuses as such; one too malformed to compare leaves the outcome unknown, so a
-later start replays the same key. A default start never changes
-store: an intent or inherited receipt bound to another store refuses typed
-(`document_import_store_mismatch`) before any source read or import call, keeping its key.
+later start replays the same key. A default start never changes store or remote recipient:
+reuse and managed release require the recorded connection, SSH address, engine home,
+principal and store. Legacy receipts without a reference keep their non-remote store path;
+a missing or incomplete remote binding does not authorize reuse on a remote connection.
+Store or recipient mismatch refuses before reading the source or calling import, keeping its key.
 A lookup 404 is a retained-binding gap and a cancelled, conflicting or content-rejected key
 is finished: all refuse typed and never mint a key on their own. `attachment_import='new'`
 is the explicit decision to begin another import in the serving store (another resource may
@@ -608,7 +610,11 @@ The initial leaf-first bootstrap alone uses the saved assignment and row. Its
 identity is persisted under the actor decision lock before transport, so restarting
 cannot bootstrap a second leaf. Omitted selectors retain the assigned-row behavior;
 an explicit later selector and prompt describe independent work. Empty-prompt
-replacement requires verified settlement. Zero-run race checks and unreadable
+replacement requires verified settlement. Agents and Settings placements need no extra question.
+For a fresh job on another computer, `computer` opens a Run once card bound to that job and trusted engine.
+Repeat the same call with `computer_confirmation` from the card. The choice is used at most once; an
+unconfirmed admission is not a new start instruction. A session on a different engine is a separate job.
+Zero-run race checks and unreadable
 custody/billing refusals remain. A continuation inside the same snapshot still
 requires an unambiguous predecessor disposition and a single writer; in-place
 writers have no such floor, and two in one folder mix their edits.
