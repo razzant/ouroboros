@@ -1625,27 +1625,38 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
         assert ("does not fit this seat's input limit" if window == "unfit" else "window is not evidenced") in text
 
 
-@pytest.mark.parametrize("left_out,history,final", [(12_000, "whole", 75_000), (0, "short", 48_000)],
-                         ids=["settlement fills past the seat", "nothing left out"])
-def test_a_history_cut_kept_for_a_seat_is_undone_when_the_settlement_fills_past_it(monkeypatch, left_out, history,
-                                                                                  final):
-    """Fable seat RA6D NF4, both directions: 200K/200K/128K packet seats (limits 90,909 / 90,909 / 58,181); other
-    checkouts' rounds go short so the 128K seat holds the packet, then the governance settlement fills it to the
-    quorum with a unit the share left out. Past that seat, the cut serves nobody: the whole reading goes and the
-    settlement fills beside it (the seat named). With nothing left out the short reading stays and every seat holds."""
+@pytest.mark.parametrize("layer,case,history", [
+    (None, "settlement fills past the seat", "whole"), (None, "nothing left out", "short"),
+    ("body", "the short request exceeds the seat", "whole"), ("body", "the settled request exceeds the seat", "whole"),
+    ("core", "nothing left out", "short"),
+], ids=lambda value: str(value))
+def test_a_history_cut_kept_for_a_seat_is_undone_when_the_settlement_fills_past_it(monkeypatch, layer, case, history):
+    """Fable seat RA6D NF4 and RA7F N1 (Carbon RA7F-F1b, Astra RA7F R2), both directions: 200K/200K/128K packet seats
+    (limits 90,909 / 90,909 / 58,181); other checkouts' rounds go short so the 128K seat holds the packet, then the
+    governance settlement fills it to the quorum with a unit the share left out. Past that seat, the cut serves nobody:
+    the whole reading goes and the settlement fills beside it (the seat named). A seat holds the request it is handed
+    (``packet_request_tokens``: on a body review the constitutional head and the user turn beside the packet), so a
+    cut whose short request, or settled request, still exceeds the seat is undone too. With nothing left out the short
+    reading stays and every seat holds (a core review's head is a few tokens)."""
     from types import SimpleNamespace
 
     from ouroboros.review_records import ReviewSlot
     from ouroboros.tools import governance_context, review as review_tool
-    from ouroboros.tools.review_admission import fit_triad_prompt
+    from ouroboros.tools.review_admission import fit_triad_prompt, packet_request_tokens
 
     windows = (200_000, 200_000, 128_000)
     models = [f"fake/m{i}" for i in range(3)]
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda model, **_k: windows[models.index(model)])
+    head = packet_request_tokens("", 0, layer) if layer else 0  # what a seat is handed beside the packet
+    whole, short, left_out = {"settlement fills past the seat": (63_000, 48_000, 12_000),
+                              "nothing left out": (63_000, 48_000, 0),
+                              "the short request exceeds the seat": (63_000, 58_181 - head + 1_000, 0),
+                              "the settled request exceeds the seat": (60_000, 58_181 - head - 1_000, 2_000)}[case]
+    final = (whole if history == "whole" else short) + (left_out if whole + left_out <= 90_909 else 0)
     state = {"history": "whole", "extra": 0}
 
     def assemble(files, diff):
-        return ("x" * (4 * ((63_000 if state["history"] == "whole" else 48_000) + state["extra"])), 0)
+        return ("x" * (4 * ((whole if state["history"] == "whole" else short) + state["extra"])), 0)
 
     def shorten(reason):
         state["history"], assemble.shorten_history = "short", None
@@ -1659,7 +1670,7 @@ def test_a_history_cut_kept_for_a_seat_is_undone_when_the_settlement_fills_past_
     assemble.settle = lambda extra: state.update(extra=extra)
     ctx = SimpleNamespace(_review_degraded_reasons=[])
     prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", ctx=ctx, slots=[
-        ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)], compact_diff=lambda: "")
+        ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)], compact_diff=lambda: "", layer=layer)
     assert not error and state["history"] == history and len(prompt) == 4 * final
     assert ("s2 (" in " ".join(ctx._review_degraded_reasons)) is (history == "whole")
 
@@ -1973,8 +1984,13 @@ ROOMY, SMALL = 1_000_000, 60_000  # input limits 566,341 and 27,272 tokens by th
      (["s0", "s1"], 2)),  # s2 an adviser: the two voters' packet (Astra RA6D D7)
     ((ROOMY, 5_000), 20_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s1"],
      (["s0", "s1"], 1)),  # a counted retrieving seat supplies one vote; the zero-input voter degrades alone (D8)
+    ((ROOMY, ROOMY, SMALL), 20_000, 0, [], 200_000, ["s2"], (["s0", "s1"], 2)),  # RA7F: nor shortens the voters' reading
+    ((ROOMY, 5_000), 20_000, 0, [], 200_000, ["s1"], ([], 0)),  # RA7F: advisers only, sized to the roomiest
+    ((5_000, ROOMY, ROOMY), 20_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s0"],
+     (["s0"], 0)),  # RA7F R6: the retrieving voters make the quorum, so the roomy advisers still receive the packet
 ], ids=["roomy", "mixed", "small", "subject rungs at the quorum", "fits nobody", "zero limit", "middle tier",
-        "an adviser sizes nothing", "a zero voter beside a retrieving voter"])
+        "an adviser sizes nothing", "a zero voter beside a retrieving voter", "an adviser shortens nothing",
+        "advisers only", "no vote owed"])
 def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smallest_seat(monkeypatch, windows, short,
                                                                                           cut, named, final, exceeded,
                                                                                           votes):

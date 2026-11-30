@@ -147,9 +147,10 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     whole review to a deterministic prompt-too-long 400), with sub-1M windows
     scaling their reserves so a small-window slot gets a fit-sized pack, not a
     zero limit. Only the history rung is sized to the seats: other checkouts'
-    rounds go short when that lets a seat hold the packet the whole reading does
-    not fit, or when the quorum needs it, never for nobody's gain (Fable ND1/NF3,
-    the lead's RA5F decision); every subject rung, the settlement and the admission
+    rounds go short when that lets a voting seat hold the request the whole
+    reading does not fit (``votes``, ``layer``: RA7F), or when the quorum needs
+    it, never for nobody's gain (Fable ND1/NF3, the lead's RA5F decision); every
+    subject rung, the settlement and the admission
     keep the review QUORUM rule — the same SSOT plan review uses — so one small
     slot degrades its OWN seat rather than shrinking the panel's evidence or
     blocking the gate, and the degraded reasons name every seat the request it is
@@ -200,14 +201,20 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     rung = (current_files_section, diff_text)  # the rendering the ladder is on: what a settled selection is measured in
     prompt, stable_prefix_len = assemble(*rung)
     # Other checkouts' rounds go short first, before any subject evidence (the owner's words, task evidence, files,
-    # diff): kept when the quorum needs it or a seat then holds what the whole reading did not, else undone.
+    # diff): kept when the quorum needs it or a voting seat then holds what the whole reading did not, else undone. An
+    # adviser never shortens the voters' reading (Carbon RA7F-F1a, Astra RA7F R7), and a seat "holds" the request it
+    # is handed, the disclosure's own ruler (Fable RA7F N1, Astra RA7F R2).
+    def request(text: str, stable: int) -> int:
+        return packet_request_tokens(text, stable, layer) if layer else estimate_tokens(text)
+    seats = [caps[key] for key in keys if key in caps and (not votes or key in votes[0])] if seat_history else []
     whole, kept_for = estimate_tokens(prompt), []
-    if input_limit and whole > min([*caps.values(), input_limit] if seat_history else [input_limit]) and getattr(
+    whole_sent = request(prompt, stable_prefix_len) if seats else whole
+    if input_limit and (whole > input_limit or (seats and whole_sent > min(seats))) and getattr(
             assemble, "shorten_history", None):
         assemble.shorten_history("shortened_unfit" if len(api_models) == 1 else "shortened_packet")
         short_prompt, short_prefix = assemble(*rung)
-        short = estimate_tokens(short_prompt)
-        kept_for = [] if whole > input_limit else [cap for cap in caps.values() if short <= cap < whole]
+        short_sent = request(short_prompt, short_prefix)
+        kept_for = [] if whole > input_limit else [cap for cap in seats if short_sent <= cap < whole_sent]
         if whole > input_limit or kept_for or not getattr(assemble, "reset", None):
             prompt, stable_prefix_len = short_prompt, short_prefix
         else:  # no seat gains: the whole reading stays
@@ -291,14 +298,14 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.settle(settled_by_fit(assemble.governance(), prompt_tokens, input_limit, measure))
         prompt, stable_prefix_len = assemble(*rung)
         prompt_tokens = estimate_tokens(prompt)
-    if kept_for and not any(prompt_tokens <= cap for cap in kept_for) and getattr(assemble, "reset", None):
-        # The settlement filled the packet past every seat the history cut was kept for: that cut serves nobody, so the
+    sent = request(prompt, stable_prefix_len)  # what each seat is handed (Astra RA6D D6)
+    if kept_for and not any(sent <= cap for cap in kept_for) and getattr(assemble, "reset", None):
+        # The settlement filled the request past every seat the history cut was kept for: that cut serves nobody, so the
         # whole reading goes and the settlement fills beside it (Fable seat RA6D NF4).
         assemble.reset()
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
                                 subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit,
                                 limits=caps, seat_history=False, votes=votes, layer=layer)
-    sent = packet_request_tokens(prompt, stable_prefix_len, layer) if layer else prompt_tokens  # Astra RA6D D6
     below = [f"{key} ({cap} tokens)" for key, cap in caps.items() if cap < sent]
     if below and input_limit and prompt_tokens <= input_limit and isinstance(getattr(ctx, "_review_degraded_reasons", None), list):
         ctx._review_degraded_reasons.append(
@@ -427,12 +434,16 @@ def packet_seats(row_plan: dict, api_indices: Sequence[int]) -> tuple:
 def packet_quorum_limit(keys: Sequence[str], limits: dict, votes=None) -> int:
     """The input limit ONE packet is sized to: the largest cap that still leaves the review quorum callable
     (``quorum_input_token_limit``), counted over the packet rows that vote when ``votes`` (``packet_seats``) says
-    which they are and how many votes the packet owes after the counted retrieving seats."""
+    which they are and how many votes the packet owes after the counted retrieving seats. A packet that owes no vote
+    (the retrieving voters make the quorum, or only advisers receive it) is sized to its roomiest row, so every row
+    that can receive it does and each other one degrades on its own limit (Astra RA7F R6, Carbon RA7F-F1a)."""
     from ouroboros.tools import review as _rv
 
-    voters, need = votes or ((), 0)
-    caps = sorted((int(limits.get(key, 0) or 0) for key in keys if key in voters), reverse=True)
-    return caps[min(max(need, 1), len(caps)) - 1] if caps else _rv._quorum_input_token_limit(keys, limits)
+    if not votes:
+        return _rv._quorum_input_token_limit(keys, limits)
+    voters, need = votes
+    owed = sorted((int(limits.get(key, 0) or 0) for key in keys if key in voters), reverse=True) if need > 0 else []
+    return owed[min(need, len(owed)) - 1] if owed else max((int(limits.get(key, 0) or 0) for key in keys), default=0)
 
 
 def counted_retrieving_seats(row_plan: dict, api_indices: Sequence[int]) -> Tuple[int, int]:

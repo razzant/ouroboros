@@ -777,14 +777,18 @@ def test_drop_api_rows_keeps_the_added_seat_bit_aligned_with_the_surviving_rows(
      {"slot_0": 566_341, "slot_1": 21_818, "slot_2": 900_000}, 21_818, 566_341),
     (["api", "api", "session"], [False, False, False], (["slot_0", "slot_1"], 1),
      {"slot_0": 566_341, "slot_1": 0}, 566_341, 0),
-], ids=["an adviser sizes nothing", "a zero voter beside a counted retrieving seat"])
+    (["session", "session", "api", "api", "api"], [False, False, False, True, True], (["slot_2"], 0),
+     {"slot_2": 0, "slot_3": 566_341, "slot_4": 566_341}, 566_341, 566_341),
+], ids=["an adviser sizes nothing", "a zero voter beside a counted retrieving seat", "no vote owed (RA7F R6)"])
 def test_the_gate_sizes_the_packet_and_its_governance_for_the_votes_it_owes(tmp_path, monkeypatch, routes, additional,
                                                                            votes, limits, sized, unsized):
     """Astra RA6D D7, D8, both directions: the gate hands the fit ladder and the governance share the same votes — the
     packet rows that vote and the votes left after the counted retrieving seats — so a roomy adviser never raises the
     packet past a voter (566,341 against a 21,818 voter: QUORUM_FAILED) and a zero-input voter never takes the
     packet's limit to zero (a $0 refusal of a panel whose other two seats make the quorum); without them the old
-    all-seat rule returns exactly those numbers."""
+    all-seat rule returns exactly those numbers. When the retrieving voters already make the quorum the packet owes no
+    vote and is sized to its roomiest row, so two requested advisers still receive it beside a zero-input voter (Astra
+    RA7F R6: round 6 sized it to that voter, 0, and dropped all three packet rows)."""
     from ouroboros.tools.review_admission import packet_quorum_limit
 
     plan = {**_row_plan(routes), "additional": additional}
