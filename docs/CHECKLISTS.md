@@ -91,18 +91,21 @@ explicit work-order review obligations.
   result review's findings, only findings actually shown to it count; a queued
   outcome is not proof of exposure.
 **Earlier review rounds:**
-- The next wave of the same task on the same checkout receives that task's
-  earlier review records as written — each seat's answer, the author's
-  decisions and rebuttal — under the shared rules of
+- The next wave of the same work — the task, every copy of its code and the
+  tasks it continues — receives the work's earlier review records as written
+  — each seat's answer, the author's decisions and rebuttal — under the shared rules of
   `review_prompt_text.build_anti_thrashing_rules_section`: the JSON `"verdict"`
   field is authoritative; history verifies and never alone grounds a new FAIL.
   The round number restricts nothing: a defect evidenced in the current subject
   may be raised on any round. One
   renderer serves both deliveries (packet prompts via
   `review.py::_review_history_brief`, retrieving briefs via
-  `review_brief_coupling.build_retrieving_brief`).
+  `review_brief_coupling.build_retrieving_brief`). Rounds of another checkout
+  come whole when the seat's own window holds them; otherwise as their record,
+  standing and the author's answer, every decision verbatim in the index and
+  the whole text behind an exact reader that seat can open.
 - The host merges no finding into another and carries none into another
-  task's brief; each stays in its review record as written.
+  work's brief; each stays in its review record as written.
 
 ---
 
