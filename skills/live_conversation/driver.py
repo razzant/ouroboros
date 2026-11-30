@@ -117,6 +117,7 @@ class _Call:
         self.failed_preparation_snapshot = self.preparing_snapshot = None
         self.release_first = False
         self.told_beyond = None  # the conversation already told it serves past its declared window
+        self.told_waiting = None  # the conversation and settings already told they wait for a fresh connection
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
         self.pending_context_rows = []
@@ -509,7 +510,7 @@ class _Call:
             if getattr(exc, 'code', None) != 'context_capacity':
                 self.preparing = None
                 if candidate_failed(exc):  # even a raw close: its socket, never the serving one's
-                    return self.settle_candidate()
+                    return await self.settle_candidate()
                 raise  # credentials, quota and policy keep their terminal contract
             revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
             measured = getattr(exc, 'source_snapshot', None)  # what the refused fit actually saw, not the request
@@ -585,7 +586,7 @@ class _Call:
         if self.provider_closed or self.hub.closed or self.hub.ended_by_owner:
             return True  # a real loss or End took the transition during the close
         if failed:  # its own transport or engine refused it while waiting: settled like a failed open
-            self.settle_candidate()
+            await self.settle_candidate()
             return True
         self.renewing = False
         if self.request_renewal() is False:
@@ -608,12 +609,13 @@ class _Call:
         """Only a switch helps an incumbent that is lost, or wedged behind a language update its engine never answered."""
         return self.provider_closed or bool(getattr(self.session, "language_update_unanswered", False))
 
-    def settle_candidate(self):
+    async def settle_candidate(self):
         """A candidate that failed to open, or that its engine refused before any generation, while this connection
         serves: the incumbent serves what is owed (natively: it issued it); another candidate is asked only when the
         structure changes (the latch), so a dead network opens nothing more. A loss of the incumbent itself keeps the
         compulsory replacement path, and so does an incumbent that cannot serve: an unanswered language update holds
-        every write behind it. The mind hears once if a promised catalogue or language list waits for it."""
+        every write behind it. A promised catalogue or language list stays armed: the next completed answer asks a fresh
+        connection for it again, and the mind is told so once, in the room's record."""
         if self.cannot_serve():
             return
         self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
@@ -627,9 +629,14 @@ class _Call:
             ("the recorded recognition languages", self.host.state.get("recognition", ()) != self.host.state.get("languages", ())))
             if pending]
         if waiting:
-            self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words] "
-                f"The fresh connection that would carry {' and '.join(waiting)} could not open; this connection keeps its "
-                "earlier setting, and the next fresh connection carries them."})
+            self.host.state["refit_after_answer"] = True
+            if self.told_waiting != (self.conversation, tuple(waiting)):
+                self.told_waiting = (self.conversation, tuple(waiting))
+                text = (f"The fresh connection that would carry {' and '.join(waiting)} could not open; this connection "
+                        "keeps its earlier setting, and after the next completed answer the host asks a fresh one again.")
+                await self.host.record_fact(text)
+                self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
+                                                  "_canonical": True})
         self.release_first = bool(self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
 
