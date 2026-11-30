@@ -207,13 +207,13 @@ def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool) -> 
     return int(reserve)
 
 
-def main_reply_may_grow(*, required_book_tokens: int, hinted_start: bool, measurement_basis: str = "") -> bool:
+def main_reply_may_grow(*, required_book_tokens: int, hinted_start: bool, measurement_basis: str = "",
+                        nano: bool = False) -> bool:
     """Whether a Main request may use a proven ceiling above its reserve. A directly required handbook keeps the reply
     its candidate had without the book (Nano admission charges both); a fresh chat's hinted start keeps the reply its
-    start scope was learned with (``context_window.first_contact_scope``); cold estimates are conservatively priced via
-    ``COLD_START_TOKEN_DENSITY`` inside ``reply_allowance_tokens``."""
-    _ = measurement_basis
-    return not required_book_tokens and not hinted_start
+    start scope was learned with (``context_window.first_contact_scope``); outside Nano, cold estimates are
+    conservatively priced via ``COLD_START_TOKEN_DENSITY`` inside ``reply_allowance_tokens``."""
+    return not required_book_tokens and not hinted_start and (not nano or measurement_basis != "cold_estimate")
 
 
 def exact_reply_shortfall(*, caller_max_tokens: int, nano: bool, input_tokens: int, window_tokens: Optional[int]) -> bool:

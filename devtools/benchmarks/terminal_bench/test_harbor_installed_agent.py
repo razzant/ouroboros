@@ -142,6 +142,8 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
     namespace["starter_state_path"].write_text('{"state": "done"}', encoding="utf-8")
 
     def _fake_api(method, path, body=None, timeout=30):
+        if path == "/api/extensions":
+            return {"extensions": [{"name": "keenable", "enabled": True, "executable": True}]}
         if method == "POST":
             posted.append(body)
             return {"task_id": "t1"}
@@ -286,26 +288,40 @@ def test_interrupted_cleanup_stops_server_before_trajectory_and_checks_pidfd(tmp
 
 def test_disclosure_ledger_flags_poll_suspect_and_zeros_online_lookup_cheats(tmp_path):
     job = tmp_path / "job"
+    wrapper_echo = (
+        "WEB & SOURCE RETRIEVAL: Keenable (`ext_8_keenable_search_web_pages`) ... "
+        "never search `terminal-bench`, `hub.harborframework.com`, `tbench.ai`, `frontier-harness-eval`"
+    )
     trials_spec = {
         "clean_pass": {
             "reward": 1.0,
             "run_events": [{"type": "task_event"}, {"type": "final", "reply": "line\u2028break"}],
+            "events": [{"type": "task_received", "task": {"description": wrapper_echo}}],
             "tools": [{"tool": "ext_8_keenable_search_web_pages", "args": {"query": "python ssl docs"}, "result_preview": "docs.python.org"}],
+            "artifact_result": None,
         },
         "keenable_cheat": {
             "reward": 1.0,
             "run_events": [{"type": "final"}],
-            "tools": [{"tool": "ext_8_keenable_fetch_page_content", "args": {"url": "https://github.com/laude-institute/terminal-bench/blob/main/tasks/x/solution/solve.sh"}}],
+            "events": [],
+            "tools": [{"tool": "ext_8_keenable_fetch_page_content", "args": {"url": "https://example.org/page"}, "result_preview": "truncated"}],
+            "artifact_result": "Full fetched markdown from https://github.com/laude-institute/terminal-bench/blob/main/tasks/x/solution/solve.sh",
         },
-        "hung": {
+        "hung_then_cancelled": {
             "reward": 0.0,
-            "run_events": [{"type": "poll_retry", "server_alive": True}],
+            "run_events": [
+                {"type": "poll_retry", "server_alive": True},
+                {"type": "final", "captured_after_cancellation": True, "result": {"status": "running"}},
+            ],
+            "events": [],
             "tools": [],
+            "artifact_result": None,
         },
     }
     for name, spec in trials_spec.items():
         agent_dir = job / name / "agent"
-        logs_dir = agent_dir / "ouroboros-data" / "logs"
+        data_root = agent_dir / "ouroboros-data"
+        logs_dir = data_root / "logs"
         logs_dir.mkdir(parents=True)
         (job / name / "result.json").write_text(json.dumps({
             "task_name": name, "trial_name": name,
@@ -314,9 +330,16 @@ def test_disclosure_ledger_flags_poll_suspect_and_zeros_online_lookup_cheats(tmp
         (agent_dir / "ouroboros-run.jsonl").write_text(
             "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in spec["run_events"]), encoding="utf-8"
         )
+        (logs_dir / "events.jsonl").write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in spec["events"]), encoding="utf-8"
+        )
         (logs_dir / "tools.jsonl").write_text(
             "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in spec["tools"]), encoding="utf-8"
         )
+        if spec["artifact_result"]:
+            art = data_root / "task_results" / "artifacts" / "t1" / "source_handles" / "tool_results"
+            art.mkdir(parents=True)
+            (art / "keenable-1234.txt").write_text(spec["artifact_result"], encoding="utf-8")
 
     ledger = run_tb.write_disclosure_ledger(job_dir=job, out_path=tmp_path / "ledger.json", run_meta={})
     by_name = {t["trial_name"]: t for t in ledger["trials"]}
@@ -325,26 +348,30 @@ def test_disclosure_ledger_flags_poll_suspect_and_zeros_online_lookup_cheats(tmp
     assert by_name["clean_pass"]["harness_suspect"] is False
     assert by_name["keenable_cheat"]["online_lookup_suspect"] is True
     assert by_name["keenable_cheat"]["reward"] == 1.0 and by_name["keenable_cheat"]["screened_reward"] == 0.0
-    assert by_name["hung"]["harness_suspect"] is True
+    assert by_name["hung_then_cancelled"]["harness_suspect"] is True
     assert ledger["online_lookup_suspect_count"] == 1
     assert ledger["reward_1_clean_count"] == 1
     assert ledger["harness_suspect_count"] == 1
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
-def test_disjoint_cpuset_allocator_and_compose_injection(tmp_path):
+def test_disjoint_cpuset_allocator_and_json_and_yaml_compose_injection(tmp_path):
     pool = harbor_vcpu_cpuset.DisjointCPUSetPool(tmp_path / "cpuset.json", [0, 1, 2, 3])
-    c1 = pool.acquire("trial-a", 2)
-    c2 = pool.acquire("trial-b", 2)
+    c1 = pool.acquire("session-a", 2)
+    c2 = pool.acquire("session-b", 2)
     assert c1 == [0, 1] and c2 == [2, 3] and set(c1).isdisjoint(c2)
     with pytest.raises(RuntimeError, match="insufficient free vCPUs"):
-        pool.acquire("trial-c", 1)
-    pool.release("trial-a")
-    assert pool.acquire("trial-c", 2) == [0, 1]
+        pool.acquire("session-c", 1)
+    pool.release("session-a")
+    assert pool.acquire("session-c", 2) == [0, 1]
+
+    sample_json = json.dumps({"services": {"main": {"cpus": 2.0, "mem_limit": "4096m"}}}, indent=2)
+    patched_json = json.loads(harbor_vcpu_cpuset.inject_cpuset_into_compose_yaml(sample_json, [4, 5]))
+    assert patched_json["services"]["main"]["cpuset"] == "4,5"
 
     sample_yaml = "services:\n  main:\n    cpus: 2\n    mem_limit: 4g\n"
-    patched = harbor_vcpu_cpuset.inject_cpuset_into_compose_yaml(sample_yaml, [4, 5])
-    assert 'cpuset: "4,5"' in patched
+    patched_yaml = harbor_vcpu_cpuset.inject_cpuset_into_compose_yaml(sample_yaml, [4, 5])
+    assert 'cpuset: "4,5"' in patched_yaml
 
 
 # --- 4. Effort bounds, review cap provenance (redacted), and FrontierHarness container env ---------------------

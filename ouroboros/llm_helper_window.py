@@ -95,7 +95,8 @@ def main_wire_ceiling(requested: int, limit, context, target=None, payload=None)
     may_grow = main_reply_may_grow(
         required_book_tokens=int(getattr(context, "required_book_tokens", 0) or 0),
         hinted_start=bool((getattr(context, "first_contact_plan", None) or ("", False))[1]),
-        measurement_basis=str(getattr(context, "measurement_basis", "") or ""))
+        measurement_basis=str(getattr(context, "measurement_basis", "") or ""),
+        nano=getattr(context, "rendered_mode", "") == "nano")
     proven_max = (limit.proven_output_tokens(target, routing)
                   if hasattr(limit, "proven_output_tokens") else (limit.max_output_tokens if limit.proven(target, routing) else 0))
     cap_fn = limit.route_ceiling if hasattr(limit, "route_ceiling") else lambda req, *_a: limit.ceiling(req)

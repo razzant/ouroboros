@@ -88,7 +88,7 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None) -> tup
         return None
     model = str((target.get("capability_route") or {}).get("model") or target.get("model")
                 or target.get("resolved_model") or "")
-    catalog = _read_endpoint_catalog(model) if model else {}
+    catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
     if not catalog or isinstance(catalog, PartialEndpointCatalog):
         return None
     matched = {}
@@ -435,14 +435,30 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
                          read: dict | None = None, target: dict | None = None) -> ResponseLimit:
     """The output fact beside a window probe, bound to the endpoint its send reaches: that probe's own catalog read
     answers it (``read``), or is named as failed (``read_failed``), instead of a second read."""
+    from dataclasses import replace
+    from ouroboros.utils import utc_now_iso
+
     provider, base_url, api_key = _dispatch_route(route, target=target)
     options = dict(route.get("options") or {})
     if provider == "claudexor" and evidence.account_fingerprint:
         options.update(source_id=evidence.source_id, credential_profile_id=evidence.credential_profile_id,
                        account_fingerprint=evidence.account_fingerprint)
-    return resolve_response_limit(drive_root, provider=provider, model=route["model"], base_url=base_url,
-        options=options or None, allow_fetch=route.get("allow_fetch", True), api_key=api_key, read_failed=read_failed,
+    allow_fetch = route.get("allow_fetch", True)
+    eff_target = target or {"provider": provider, "model": route["model"], "base_url": base_url}
+    if provider == "openrouter" and allow_fetch and eff_target.get("provider_routing"):
+        from ouroboros.pricing import _read_endpoint_catalog
+
+        _read_endpoint_catalog(route["model"], allow_live_fetch=True)
+    res = resolve_response_limit(drive_root, provider=provider, model=route["model"], base_url=base_url,
+        options=options or None, allow_fetch=allow_fetch, api_key=api_key, read_failed=read_failed,
         observed=read or None)
+    if provider == "openrouter" and res.source not in {"owner_ack", "legacy_owner_ceiling"}:
+        pinned = _pinned_openrouter_endpoint_limits(eff_target)
+        if pinned is not None:
+            res = replace(res, max_output_tokens=pinned[0], status="confirmed",
+                          source=res.source if res.source != "none" else "openrouter_endpoints",
+                          observed_at=res.observed_at or utc_now_iso(), stale=False)
+    return res
 
 
 def response_limit_preview(drive_root, route: dict, *, account="", settings=None, role="main", window=None) -> dict:
@@ -531,14 +547,23 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
 
     try:
         if capability_route and not use_local:
+            full = {}
+            try:
+                full = dispatch_target(model)
+            except (ValueError, ConnectionUnavailable):
+                full = {}
             model = capability_route["model"]
-            target = {"provider": capability_route["provider"], "model": model,
+            target = {**full, "provider": capability_route["provider"], "model": model,
                       "base_url": capability_route["dispatch_base_url"]}
         else:
             target = {"provider": "local", "model": model, "base_url": ""} if use_local else dispatch_target(model)
     except (ValueError, ConnectionUnavailable):
         return requested  # A malformed identity or a refused connection has no known maximum.
     provider = target.get("provider", "")
+    if provider == "openrouter" and allow_fetch and target.get("provider_routing"):
+        from ouroboros.pricing import _read_endpoint_catalog
+
+        _read_endpoint_catalog(model, allow_live_fetch=True)
     options = model_account_options(model, role=model_role, credential_profile_id=credential_profile_id,
         model_route=model_route) if provider == "claudexor" else None
     limit = resolve_response_limit(canonical_evidence_root(), provider=provider, model=model,

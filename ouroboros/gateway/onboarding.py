@@ -526,9 +526,7 @@ def _fresh_settings_file() -> bool:
     return wizard_authors_safety_light()
 
 
-def _write_precondition(
-    expect_preset: bool, expect_safety_light: bool, read_fingerprint: str, *, expect_context_low: bool = False,
-):
+def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fingerprint: str):
     """Re-prove eligibility INSIDE the settings lock, against the state this
     write is about to overwrite.
 
@@ -556,7 +554,7 @@ def _write_precondition(
             return ("The settings file changed while onboarding was being saved, "
                     "so this save would have overwritten it; nothing was written. "
                     "Try finishing again.")
-        if (expect_safety_light or expect_context_low) and SETTINGS_PATH.exists():
+        if expect_safety_light and SETTINGS_PATH.exists():
             return ("A settings file appeared while onboarding was being saved; "
                     "refusing to author the first-install safety default over it.")
         if expect_preset and not preset_eligible(skill_settings(load_settings_lock_held)):
@@ -777,7 +775,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
 
 
 def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, Any],
-             pending_mode: str, safety_light: bool, context_low: bool, install_preset_applied: bool,
+             pending_mode: str, safety_light: bool, install_preset_applied: bool,
              boundary: CommitBoundary, read_fingerprint: str) -> None:
     """The ONE write, plus the established post-save seams.
 
@@ -792,9 +790,7 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
     )
 
     to_save = {**current, "OUROBOROS_RUNTIME_MODE": pending_mode}
-    authored: Tuple[str, ...] = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
-    if context_low:
-        authored = (*authored, "OUROBOROS_CONTEXT_MODE")
+    authored = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
     # Under the seam-wide document lock: the fingerprint precondition protects
     # THIS write from a stale merge, but not a generic save whose (locked)
     # read happened before this write — without the lock that save would land
@@ -806,11 +802,9 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
         _owner_write_settings(
             to_save,
             authored_keys=authored,
-            allow_context_lowering=context_low,
             allow_safety_lowering=True,
             precondition=_write_precondition(
                 install_preset_applied, safety_light, read_fingerprint,
-                expect_context_low=context_low,
             ),
             boundary=boundary,
         )
@@ -869,21 +863,14 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     eligible = preset_eligible(old_settings)
     from ouroboros.deployment_policy import choice_refusal
 
-    # The new-install Light and Low defaults are proposals: under a deployment's coverage floor they are never authored.
+    # The new-install Light default is a proposal: under a deployment's coverage floor it is never authored.
     safety_light = _fresh_settings_file() and not choice_refusal("OUROBOROS_SAFETY_MODE", "light")
-    context_low = (
-        _fresh_settings_file()
-        and "OUROBOROS_CONTEXT_MODE" not in body
-        and not choice_refusal("OUROBOROS_CONTEXT_MODE", "low")
-    )
     if safety_light:
         current["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] = "full"
         # Rev.3-2 desktop-wizard parity: a genuinely FRESH install authors the new-install ``light``
         # safety here (the shared validator must not: web/Docker reach it through the generic path);
         # the persist seam re-proves "no settings file yet" under the lock.
         current["OUROBOROS_SAFETY_MODE"] = "light"
-    if context_low:
-        current["OUROBOROS_CONTEXT_MODE"] = "low"
     preset: Optional[SubscriptionInstallPreset] = None
     preset_reason = "not_requested"
     install_preset_applied = False
@@ -946,7 +933,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         # this endpoint used to map itself (issue #464's second half).
         try:
             _persist(
-                request, old_settings, current, pending_mode, safety_light, context_low,
+                request, old_settings, current, pending_mode, safety_light,
                 install_preset_applied, boundary, read_fingerprint,
             )
         except SettingsDocumentBusy:

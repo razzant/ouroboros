@@ -260,7 +260,7 @@ async def _query_model(
                 policy["native_data_root"] = evidence["data_root"]
         from ouroboros.reviewer_window import reviewer_window_binding
 
-        _out_budget = (_review_output_budget() if retrieves else review_output_allowance(
+        _out_budget = (_review_output_budget() if delegated else review_output_allowance(
             model, **reviewer_window_binding({"slot_id": slot_id, "session_profile": session_profile,
                                               "use_local": use_local})))
         request = ReviewRequest(

@@ -852,8 +852,10 @@ PY
             "disabled_tools": self._disabled_tools(),
             "task_timeout": int(self._effective_task_timeout_sec()),
             "harbor_left": round(self._harbor_phase_left_sec(), 3),
+            "poll_grace_sec": float(self._PAST_HARBOR_KILL_SEC),
             "truncation_reason_codes": sorted(RUNTIME_TRUNCATION_REASON_CODES),
             "wait_starter_skills_sec": wait_starter,
+            "expected_starter_skills": ["keenable"] if "keenable" in starter_raw else [],
         }
         cfg_file = self.logs_dir / "runner-config.json"
         cfg_file.write_text(json.dumps(runner_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -972,7 +974,7 @@ PY
     _PAST_HARBOR_KILL_SEC = 60
     # Forwarded settings that can differ between runs of one commit (operator env, else host settings), recorded
     # per trial in the agent metadata so a comparison can be checked from its artifacts.
-    _RECORDED_FORWARDS = ("OUROBOROS_EFFORT_TASK", "OUROBOROS_EFFORT_MAX", "OUROBOROS_REVIEW_MAX_CYCLES")
+    _RECORDED_FORWARDS = ("OUROBOROS_EFFORT_TASK", "OUROBOROS_EFFORT_MIN", "OUROBOROS_EFFORT_MAX")
 
     # Mirror of ouroboros/tools/registry.py::_WEB_TOOLS (the adapter must stay
     # importable without the runtime package on the harbor host; a sync test in

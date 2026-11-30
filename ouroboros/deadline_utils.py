@@ -76,6 +76,21 @@ def physical_dispatch_timeout(explicit: Any = None) -> Any:
     return min(llm_transport_timeout_sec(explicit), remaining)
 
 
+def main_deadline_kwargs(deadline_ts: Any, reserve_sec: Any, letter: Any = None) -> dict:
+    """Two-clock Main LLM kwargs: ``caller_deadline_ts`` = hard deadline, ``caller_dispatch_deadline_ts`` = send gate."""
+    out: dict[str, Any] = {"caller_deadline_ts": None if deadline_ts is None else float(deadline_ts)}
+    bounds = []
+    if deadline_ts is not None:
+        bounds.append(float(deadline_ts) - float(reserve_sec or 0.0))
+    if letter is not None:
+        ld = letter.dispatch_deadline()
+        if ld is not None:
+            bounds.append(float(ld))
+    if bounds:
+        out["caller_dispatch_deadline_ts"] = min(bounds)
+    return out
+
+
 def caller_deadline_arguments(deadline_at: Any, execution_deadline: Any, *, reserve_sec: float = 0.0,
                               dispatch_only: bool = False) -> dict:
     """Project an existing caller's two clocks into the optional LLM arguments (a send window if ``dispatch_only``)."""
@@ -582,10 +597,17 @@ def accepted_stream_window() -> tuple[Optional[float], Optional[str]]:
 def review_deadline_reserve_exhausted(ctx: Any) -> Optional[dict]:
     """Non-None when the task's remaining calendar/execution window is inside ``FINALIZATION_GRACE_SEC``."""
     from ouroboros.config import get_finalization_grace_sec
-    from ouroboros.model_wait import explicit_execution_window_remaining
+    from ouroboros.model_wait import current_model_wait, explicit_execution_window_remaining
 
+    owner = current_model_wait()
     meta = getattr(ctx, "task_metadata", None)
-    cal = seconds_until(meta.get("deadline_at")) if isinstance(meta, dict) and meta.get("deadline_at") else None
+    contract = getattr(ctx, "task_contract", None)
+    raw_cal = (
+        (meta.get("deadline_at") if isinstance(meta, dict) else None)
+        or (contract.get("deadline_at") if isinstance(contract, dict) else None)
+        or (owner.task.get("deadline_at") if owner is not None else None)
+    )
+    cal = seconds_until(raw_cal) if raw_cal else None
     exe = explicit_execution_window_remaining(ctx)
     bounds = [val for val in (cal, exe) if val is not None]
     if not bounds:
@@ -595,3 +617,70 @@ def review_deadline_reserve_exhausted(ctx: Any) -> Optional[dict]:
     if remaining > reserve:
         return None
     return {"remaining_sec": round(max(0.0, remaining), 3), "reserve_sec": reserve}
+
+
+def arm_stream_watchdog(close_fn: Any) -> tuple[list[str], Any, Optional[str]]:
+    """Arm a context-preserving sync stream timer; returns ``(interrupted_reasons, cancel_all, initial_reason)``."""
+    import contextvars
+    import threading
+
+    interrupted: list[str] = []
+    timers: list[threading.Timer] = []
+    ctx = contextvars.copy_context()
+    remaining, reason = accepted_stream_window()
+
+    def _arm(wait_sec: float) -> None:
+        def _cut() -> None:
+            rem, why = ctx.run(accepted_stream_window)
+            if not why and rem is not None and rem > 0:
+                _arm(rem)
+                return
+            interrupted.append(why or "deadline")
+            with contextlib.suppress(BaseException):
+                close_fn()
+        t = threading.Timer(max(0.001, wait_sec), _cut)
+        t.daemon = True
+        timers.append(t)
+        t.start()
+
+    if remaining is not None and not reason:
+        _arm(remaining)
+    return interrupted, (lambda: [t.cancel() for t in timers]), reason
+
+
+async def next_stream_chunk_async(aiter: Any) -> tuple[bool, bytes]:
+    """Read one async byte chunk under ``accepted_stream_window`` without cancelling on paused logical clocks."""
+    import asyncio
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    remaining, reason = accepted_stream_window()
+    if reason:
+        raise PhysicalDispatchInterrupted(reason)
+    if remaining is None:
+        try:
+            chunk = await aiter.__anext__()
+        except StopAsyncIteration:
+            return False, b""
+    else:
+        fut = asyncio.ensure_future(aiter.__anext__())
+        while True:
+            done_set, _ = await asyncio.wait({fut}, timeout=max(0.001, remaining))
+            if done_set:
+                break
+            remaining, reason = accepted_stream_window()
+            if reason:
+                fut.cancel()
+                with contextlib.suppress(BaseException):
+                    await fut
+                raise PhysicalDispatchInterrupted(reason)
+            if remaining is None:
+                await asyncio.wait({fut})
+                break
+        try:
+            chunk = fut.result()
+        except StopAsyncIteration:
+            return False, b""
+    _rem, reason = accepted_stream_window()
+    if reason:
+        raise PhysicalDispatchInterrupted(reason)
+    return True, chunk

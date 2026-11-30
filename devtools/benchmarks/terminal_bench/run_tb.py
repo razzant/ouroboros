@@ -581,7 +581,9 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
             }
         ]
     }
-    if config.override_storage_mb > 0 and config.harbor_env == "runta":
+    if config.override_storage_mb > 0 and effective_harbor_env(config.harbor_env, (
+        _load_job_config(config.base_job_config) if config.base_job_config is not None else None
+    )) == "runta":
         job_config["environment"] = {"override_storage_mb": int(config.override_storage_mb)}
     if config.base_job_config is not None:
         # A leaderboard/dataset may publish its own JobConfig (env allowlists, verifier
@@ -926,7 +928,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dataset", default="")
     parser.add_argument("--model", default="", help="measured/declared model; or use --all-model to set every slot")
-    parser.add_argument("--k", type=int, default=0)
+    parser.add_argument("--k", type=int, default=None)
     parser.add_argument("--low-k-floor", type=int, default=5, help="k below this is graded local/low-confidence (debug_only at k=1) in report_grade (default 5).")
     parser.add_argument("--n-concurrent", "--n", type=int, default=1)
     parser.add_argument("--task", action="append", default=[], help="optional include-task-name; repeatable")
@@ -950,7 +952,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--execute", action="store_true")
     add_force_build_option(parser)
     parser.add_argument("--setup-timeout-multiplier", type=float, default=1.0)
-    parser.add_argument("--build-timeout-multiplier", type=float, default=0.0)
+    parser.add_argument("--build-timeout-multiplier", type=float, default=None)
     parser.add_argument(
         "--allow-setup-build-multipliers",
         action="store_true",
@@ -1052,9 +1054,9 @@ def main(argv: list[str] | None = None) -> int:
     fh = args.methodology == "frontier-harness-v1.1"
     if not args.dataset:
         args.dataset = FRONTIER_HARNESS_DATASET if fh else DEFAULT_DATASET
-    if not args.k:
+    if args.k is None:
         args.k = 4 if fh else 5
-    if args.build_timeout_multiplier <= 0.0:
+    if args.build_timeout_multiplier is None:
         args.build_timeout_multiplier = 2.0 if fh else 1.0
     if args.disable_agent_web is None:
         args.disable_agent_web = not fh
@@ -1268,7 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
             build_timeout_multiplier=args.build_timeout_multiplier,
             disable_agent_web=bool(args.disable_agent_web),
             allow_subagents=bool(args.allow_subagents),
-            override_storage_mb=32768 if fh and args.harbor_env == "runta" else 0,
+            override_storage_mb=32768 if fh else 0,
             base_job_config=pathlib.Path(args.base_job_config).expanduser() if args.base_job_config else None,
             agent_env=tuple(args.agent_env or []),
             verifier_env=tuple(args.verifier_env or []),

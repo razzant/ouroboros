@@ -707,15 +707,13 @@ def _fresh_density_pairs(
 
 
 _SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
-_SUBAGENT_FALLBACK_VIEWS = frozenset({"child", "nanny", "owner_turn"})
 
 
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
                             view_kind: str, *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
-    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of one view kind, of any size: ``(this exact route's, its model
-    bucket's)``. Only a Claudexor model has a bucket: its accounts share one engine, serializer and tokenizer."""
+    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``)."""
     route = str(route_fp or "").strip()
-    allowed = _SUBAGENT_FALLBACK_VIEWS if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
+    allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
     def same_view(item):
         return str(item[0].get("view_kind") or "") in allowed
@@ -728,12 +726,7 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
 
 
 def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
-    """The lowest fresh witness of this route and view (and of a Claudexor model's bucket), whatever its size, capped
-    at 1.0; 1.0 without one; None when the store cannot be read.
-
-    A lower bound of every density a fit of this route applies: ``resolve_main_token_density`` takes one of these
-    witnesses, or a cold estimate of at least 1.0. The start bound (``context_start_bound``) multiplies by it.
-    """
+    """The lowest fresh witness of this route and view (and of a Claudexor model's bucket), capped at 1.0."""
     try:
         store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
         witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
@@ -747,13 +740,7 @@ def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
     view_kind: str = "",
 ) -> Tuple[float, str]:
-    """Newest comparable witness of this exact route and view (or parent owner_turn for child/nanny), else cold estimate.
-
-    Primary consciousness/owner views (``owner_turn``, ``own_wake``, ``focus``) stay isolated from each other and from
-    unclassified legacy rows (THESIS I-8). Delegated ``child`` and ``nanny`` turns may fall back to comparable parent
-    ``owner_turn`` witnesses on the same route when they have none of their own yet. Compare raw input (``prompt_chars / 4``)
-    within a factor of two.
-    """
+    """Newest comparable witness of this exact route and view (or parent owner_turn for child/nanny), else cold estimate."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
 
@@ -770,7 +757,7 @@ def resolve_main_token_density(
         if view_kind in _SUBAGENT_TREE_VIEWS:
             parent_route, parent_model = (
                 [item for item in pairs if comparable(item)]
-                for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
+                for pairs in _main_density_witnesses(store, route_fp, model_id, "owner_turn")
             )
             if parent_route:
                 return newest(parent_route), "fresh_route_usage"

@@ -39,6 +39,8 @@ def in_force(document: Optional[Mapping[str, Any]], *, present: bool = True,
         raw = document.get(key) if isinstance(document, Mapping) else None
         if (raw := environ.get(key) if raw is None else raw) is not None:
             view[key] = deployment_policy.effective_value(key, "true" if config.flag_value(raw) else "false")
+    if (not isinstance(document, Mapping) or "OUROBOROS_CONTEXT_MODE" not in document) and environ.get("OUROBOROS_CONTEXT_MODE"):
+        view["OUROBOROS_CONTEXT_MODE"] = config.normalize_context_mode(environ["OUROBOROS_CONTEXT_MODE"])
     return view
 
 

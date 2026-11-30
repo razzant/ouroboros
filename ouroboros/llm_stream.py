@@ -898,59 +898,42 @@ def retain_stream(raw, partial, facts, error=None):
 
 def consume_stream(stream: Any, *, native: bool = False, expected_choices: int = 1,
                    responses: bool = False, opencode_go: bool = False) -> AssembledResponse:
-    import threading
-    from ouroboros.deadline_utils import accepted_stream_window
+    from ouroboros.deadline_utils import accepted_stream_window, arm_stream_watchdog
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 
     response = stream if native else getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go)
-    interrupted: list[str] = []
-    remaining, reason = accepted_stream_window()
-    timer: threading.Timer | None = None
-    if remaining is not None and not reason:
-        def _cut() -> None:
-            interrupted.append(accepted_stream_window()[1] or "deadline")
-            try:
-                response.close()
-            except BaseException:
-                pass
-        timer = threading.Timer(max(0.001, remaining), _cut)
-        timer.daemon = True
-        timer.start()
+    interrupted, cancel_timers, reason = arm_stream_watchdog(response.close)
     try:
         if reason:
             raise PhysicalDispatchInterrupted(reason)
         chunks = response.iter_content(chunk_size=8192) if native else response.iter_bytes()
         for chunk in chunks:
-            if assembly.feed(chunk):
-                break
             _rem, reason = accepted_stream_window()
             if reason:
                 raise PhysicalDispatchInterrupted(reason)
+            if assembly.feed(chunk):
+                break
         body = assembly.result()
         response.close()
     except BaseException as exc:
         if interrupted and not assembly.accumulator.done and not isinstance(exc, PhysicalDispatchInterrupted):
             exc = PhysicalDispatchInterrupted(interrupted[0])
-        # A rejected body that reached its terminal frame is complete wire.
         assembly.retain(complete=assembly.accumulator.done, error=exc)
         try:
             response.close()
         except BaseException:
-            pass  # Cleanup cannot replace the original stream/cancellation cause.
+            pass
         raise exc
     finally:
-        if timer is not None:
-            timer.cancel()
+        cancel_timers()
     return assembly.completed_response(body)
 
 
 async def consume_stream_async(stream: Any, *, expected_choices: int = 1, responses: bool = False,
                                opencode_go: bool = False) -> AssembledResponse:
-    import asyncio
     from ouroboros._usage_wait import presend_off_loop
-    from ouroboros.deadline_utils import accepted_stream_window
-    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.deadline_utils import next_stream_chunk_async
 
     response = getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
@@ -960,16 +943,9 @@ async def consume_stream_async(stream: Any, *, expected_choices: int = 1, respon
             await presend_off_loop(assembly.bind_pending_generations)
         aiter = response.aiter_bytes().__aiter__()
         while True:
-            remaining, reason = accepted_stream_window()
-            if reason:
-                raise PhysicalDispatchInterrupted(reason)
-            try:
-                chunk = (await aiter.__anext__() if remaining is None
-                         else await asyncio.wait_for(aiter.__anext__(), timeout=max(0.001, remaining)))
-            except StopAsyncIteration:
+            ok, chunk = await next_stream_chunk_async(aiter)
+            if not ok:
                 break
-            except asyncio.TimeoutError:
-                raise PhysicalDispatchInterrupted(accepted_stream_window()[1] or "deadline") from None
             done = assembly.feed(chunk)
             if assembly.pending_generations:
                 await presend_off_loop(assembly.bind_pending_generations)

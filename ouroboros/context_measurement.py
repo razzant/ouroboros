@@ -383,7 +383,7 @@ def measure_main_fit(
     # Past the reserve the reply is planned only on the plan's own proof (``main_reply_ceiling``), as the send asks.
     hinted = bool(getattr(plan, "first_contact", "") and getattr(plan, "first_contact_normal", None) is not None)
     proof = current.output.tokens if current.output is not None and current.output.source != "legacy_owner_ceiling" and (
-        main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis)) else 0
+        main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis, nano=nano)) else 0
     raised = main_reply_ceiling(ceiling, proof, current.total is not None)
     if raised > ceiling and plan.provider == "local":  # the local send keeps a quarter of its serving window
         from ouroboros.llm_local import local_context_limits

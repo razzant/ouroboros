@@ -8,6 +8,8 @@ Can be imported directly or invoked as a Harbor CLI wrapper:
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import json
 import os
 import re
@@ -47,7 +49,7 @@ def available_host_cpus(pool_spec: str = "") -> list[int]:
 
 
 class DisjointCPUSetPool:
-    """Process-safe ``flock`` allocator mapping trial directory keys to disjoint CPU lists."""
+    """Process-safe ``flock`` allocator mapping trial session keys to disjoint CPU lists."""
 
     def __init__(self, state_path: Path, cpus: list[int]) -> None:
         self.state_path = Path(state_path)
@@ -55,42 +57,48 @@ class DisjointCPUSetPool:
         if not self.cpus:
             raise ValueError("CPU pool cannot be empty")
 
-    def _with_state(self, fn: Any) -> Any:
-        import fcntl
+    @contextlib.contextmanager
+    def _file_lock(self, lock_file: Any):
+        if sys.platform != "win32":
+            import fcntl
 
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.state_path.with_suffix(self.state_path.suffix + ".lock")
-        with lock_path.open("a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                raw: dict[str, Any] = {}
-                if self.state_path.is_file():
-                    try:
-                        loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict):
-                            raw = loaded
-                    except ValueError:
-                        raw = {}
-                allocations: dict[str, dict[str, Any]] = raw.get("allocations") if isinstance(raw.get("allocations"), dict) else {}
-                # Reap allocations held by dead host PIDs so a crashed runner never leaks cores.
-                live: dict[str, dict[str, Any]] = {}
-                for key, entry in allocations.items():
-                    pid = int((entry or {}).get("pid") or 0)
-                    if pid > 0 and pid != os.getpid():
-                        try:
-                            os.kill(pid, 0)
-                        except ProcessLookupError:
-                            continue
-                        except PermissionError:
-                            pass
-                    live[key] = entry
-                result = fn(live)
-                tmp = self.state_path.with_suffix(f".tmp.{os.getpid()}")
-                tmp.write_text(json.dumps({"allocations": live}, sort_keys=True), encoding="utf-8")
-                tmp.replace(self.state_path)
-                return result
+                yield
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        else:
+            yield
+
+    def _with_state(self, fn: Any) -> Any:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.state_path.with_suffix(self.state_path.suffix + ".lock")
+        with lock_path.open("a+", encoding="utf-8") as lock_file, self._file_lock(lock_file):
+            raw: dict[str, Any] = {}
+            if self.state_path.is_file():
+                try:
+                    loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        raw = loaded
+                except ValueError:
+                    raw = {}
+            allocations: dict[str, dict[str, Any]] = raw.get("allocations") if isinstance(raw.get("allocations"), dict) else {}
+            live: dict[str, dict[str, Any]] = {}
+            for key, entry in allocations.items():
+                pid = int((entry or {}).get("pid") or 0)
+                if sys.platform != "win32" and pid > 0 and pid != os.getpid():
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    except PermissionError:
+                        pass
+                live[key] = entry
+            result = fn(live)
+            tmp = self.state_path.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps({"allocations": live}, sort_keys=True), encoding="utf-8")
+            tmp.replace(self.state_path)
+            return result
 
     def acquire(self, key: str, count: int) -> list[int]:
         needed = max(1, int(count))
@@ -112,22 +120,41 @@ class DisjointCPUSetPool:
         return self._with_state(_op)
 
     def release(self, key: str) -> None:
-        self._with_state(lambda live: live.pop(key, None))
+        if key:
+            self._with_state(lambda live: live.pop(key, None))
 
 
-_CPUS_LINE_RE = re.compile(r"^([ \t]+)cpus:\s*([0-9.]+)\s*$", re.M)
+_CPUS_LINE_RE = re.compile(r"^([ \t]+)cpus:\s*[\"']?([0-9.]+)[\"']?\s*$", re.M)
 
 
-def inject_cpuset_into_compose_yaml(yaml_text: str, cpus: list[int]) -> str:
-    """Add ``cpuset: "a,b,..."`` beside every service ``cpus:`` line in Harbor's resources compose file."""
-    if not cpus or "cpuset:" in yaml_text:
-        return yaml_text
+def inject_cpuset_into_compose_yaml(compose_text: str, cpus: list[int]) -> str:
+    """Inject ``cpuset`` into Harbor's JSON (0.18/0.24) or YAML compose override."""
+    if not cpus:
+        return compose_text
     cpuset_str = ",".join(str(c) for c in cpus)
-    return _CPUS_LINE_RE.sub(lambda m: f'{m.group(0)}\n{m.group(1)}cpuset: "{cpuset_str}"', yaml_text)
+    try:
+        doc = json.loads(compose_text)
+        if isinstance(doc, dict) and isinstance(doc.get("services"), dict):
+            for svc in doc["services"].values():
+                if isinstance(svc, dict):
+                    svc["cpuset"] = cpuset_str
+            return json.dumps(doc, indent=2)
+    except ValueError:
+        pass
+    if "cpuset:" in compose_text:
+        return compose_text
+    return _CPUS_LINE_RE.sub(lambda m: f'{m.group(0)}\n{m.group(1)}cpuset: "{cpuset_str}"', compose_text)
+
+
+def _session_key_from_compose_path(path: Path, resources_suffix: str) -> str:
+    name = Path(path).name
+    if resources_suffix and name.endswith("-" + resources_suffix):
+        return name[: -(len(resources_suffix) + 1)]
+    return str(Path(path).resolve())
 
 
 def install_harbor_cpuset_patch(state_path: Path | None = None, pool_spec: str | None = None) -> DisjointCPUSetPool:
-    """Patch Harbor's Docker environment compose writer (0.18.0 and 0.24.0 ``gpus`` kwarg) and ``stop``."""
+    """Patch Harbor's Docker environment compose writer (0.18.0 and 0.24.0) and cleanup/stop."""
     from harbor.environments.docker import docker as harbor_docker
 
     resolved_state = state_path or Path(
@@ -139,38 +166,35 @@ def install_harbor_cpuset_patch(state_path: Path | None = None, pool_spec: str |
     if getattr(harbor_docker, "_ouroboros_cpuset_patched", False):
         return pool
 
-    def _trial_key_from_compose_path(path: Path) -> str:
-        # Harbor writes resource compose files under <trial_dir>/environment/ or <session_dir>/
-        resolved = Path(path).resolve()
-        return str(resolved.parent)
+    suffix = str(getattr(harbor_docker, "RESOURCES_COMPOSE_NAME", "docker-compose-resources.yaml") or "")
 
     if hasattr(harbor_docker, "write_resources_compose_file"):
         orig_write = harbor_docker.write_resources_compose_file
 
         def _patched_module_write(path: Path, *args: Any, **kwargs: Any) -> Any:
-            cpus_val = kwargs.get("cpus", args[0] if args else 1)
+            cpus_val = kwargs.get("cpu_limit") or kwargs.get("cpu_request") or kwargs.get("cpus") or (args[0] if args else 1)
             needed = max(1, int(round(float(cpus_val or 1))))
             out = orig_write(path, *args, **kwargs)
             target = Path(out) if isinstance(out, (str, Path)) else Path(path)
-            chosen = pool.acquire(_trial_key_from_compose_path(target), needed)
+            key = _session_key_from_compose_path(target, suffix)
+            chosen = pool.acquire(key, needed)
             target.write_text(inject_cpuset_into_compose_yaml(target.read_text(encoding="utf-8"), chosen), encoding="utf-8")
             return out
 
         harbor_docker.write_resources_compose_file = _patched_module_write
-    elif hasattr(harbor_docker.DockerEnvironment, "_write_resources_compose_file"):
-        orig_method = harbor_docker.DockerEnvironment._write_resources_compose_file
 
-        def _patched_method(self: Any, *args: Any, **kwargs: Any) -> Any:
-            out = orig_method(self, *args, **kwargs)
-            cpus_val = getattr(getattr(self, "task_env_config", None), "cpus", None) or 1
-            needed = max(1, int(round(float(cpus_val))))
-            target = Path(out) if isinstance(out, (str, Path)) else None
-            if target is not None and target.is_file():
-                chosen = pool.acquire(str(getattr(self, "trial_dir", target.parent)), needed)
-                target.write_text(inject_cpuset_into_compose_yaml(target.read_text(encoding="utf-8"), chosen), encoding="utf-8")
-            return out
+    if hasattr(harbor_docker.DockerEnvironment, "_cleanup_resources_compose_file"):
+        orig_cleanup = harbor_docker.DockerEnvironment._cleanup_resources_compose_file
 
-        harbor_docker.DockerEnvironment._write_resources_compose_file = _patched_method
+        def _patched_cleanup(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return orig_cleanup(self, *args, **kwargs)
+            finally:
+                sid = str(getattr(self, "session_id", "") or "")
+                if sid:
+                    pool.release(sid)
+
+        harbor_docker.DockerEnvironment._cleanup_resources_compose_file = _patched_cleanup
 
     orig_stop = harbor_docker.DockerEnvironment.stop
 
@@ -178,24 +202,29 @@ def install_harbor_cpuset_patch(state_path: Path | None = None, pool_spec: str |
         try:
             return await orig_stop(self, *args, **kwargs)
         finally:
-            for candidate in (getattr(self, "_env_session_dir", None), getattr(self, "environment_dir", None),
-                              getattr(self, "trial_dir", None)):
-                if candidate:
-                    pool.release(str(Path(candidate).resolve()))
+            sid = str(getattr(self, "session_id", "") or "")
+            if sid:
+                pool.release(sid)
 
     harbor_docker.DockerEnvironment.stop = _patched_stop
     harbor_docker._ouroboros_cpuset_patched = True
     return pool
 
 
-def main(argv: list[str] | None = None) -> None:
-    if os.name == "posix" and os.environ.get("OUROBOROS_HARBOR_CPUSET", "1") not in ("0", "false", "off"):
+def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else list(argv)
+    if args_in in (["-h"], ["--help"]):
+        p = argparse.ArgumentParser(description="Harbor CLI wrapper with disjoint vCPU cpuset pinning")
+        p.parse_args(args_in)
+        return 0
+    if sys.platform != "win32" and os.environ.get("OUROBOROS_HARBOR_CPUSET", "1") not in ("0", "false", "off"):
         install_harbor_cpuset_patch()
     from harbor.cli.main import app
 
-    sys.argv = ["harbor", *(sys.argv[1:] if argv is None else argv)]
+    sys.argv = ["harbor", *args_in]
     app()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -157,18 +157,45 @@ def poll_task(
     return {}, reason, error
 
 
-def wait_for_starter_skills(max_wait_sec: float, *, sleep: Any = time.sleep, clock: Any = time.time) -> None:
-    """Wait briefly for background starter skills (e.g. ``ouroboros/keenable``) before Round 1."""
-    if max_wait_sec <= 0:
-        return
-    end = clock() + max_wait_sec
-    while clock() < end:
+def wait_for_starter_skills(
+    max_wait_sec: float,
+    expected_skills: list[str] | None = None,
+    *,
+    sleep: Any = time.sleep,
+    clock: Any = time.time,
+) -> list[str]:
+    """Wait briefly for starter skills and return any expected skills that failed to become executable."""
+    expected = [s for s in (expected_skills or []) if s]
+    if max_wait_sec <= 0 and not expected:
+        return []
+    end = clock() + max(0.0, max_wait_sec)
+    while True:
+        starter_done = False
         try:
             data = json.loads(starter_state_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("state") in ("done", "skipped", "error"):
-                return
+            starter_done = isinstance(data, dict) and data.get("state") in ("done", "skipped", "error")
         except (OSError, ValueError):
             pass
+        if not expected:
+            if starter_done or clock() >= end:
+                return []
+        else:
+            missing = []
+            try:
+                ext = api("GET", "/api/extensions", timeout=5)
+                items = ext.get("extensions") or ext.get("items") or []
+                ready = {
+                    str(it.get("name") or "")
+                    for it in items
+                    if isinstance(it, dict) and it.get("enabled") and it.get("executable", True)
+                }
+                missing = [s for s in expected if s not in ready]
+            except Exception:
+                missing = list(expected)
+            if not missing:
+                return []
+            if clock() >= end:
+                return missing
         sleep(0.5)
 
 
@@ -180,9 +207,13 @@ def run_task(cfg: dict[str, Any] | None = None) -> int:
         runner_identity_path.write_text(f"{os.getpid()} {birth}\n", encoding="utf-8")
     if runner_stop_path.exists():
         raise SystemExit(1)
-    wait_for_starter_skills(float(cfg.get("wait_starter_skills_sec") or 0.0))
+    phase_started = time.time()
+    missing_skills = wait_for_starter_skills(
+        float(cfg.get("wait_starter_skills_sec") or 0.0),
+        list(cfg.get("expected_starter_skills") or []),
+    )
+    starter_elapsed = max(0.0, time.time() - phase_started)
     instruction = instruction_path.read_text(encoding="utf-8")
-    started = time.time()
     task_body: dict[str, Any] = {
         "description": instruction,
         "workspace_root": cfg["workspace_dir"],
@@ -194,25 +225,27 @@ def run_task(cfg: dict[str, Any] | None = None) -> int:
         "metadata": {"source": "terminal-bench", "delegation_role": "root"},
         "disabled_tools": list(cfg.get("disabled_tools") or []),
     }
-    task_timeout = int(cfg.get("task_timeout") or 0)
+    raw_timeout = int(cfg.get("task_timeout") or 0)
     harbor_left = float(cfg.get("harbor_left") or 0.0)
+    poll_grace = float(cfg.get("poll_grace_sec") or 60.0)
+    task_timeout = max(1, raw_timeout - int(starter_elapsed)) if raw_timeout > 0 else 0
     if task_timeout > 0:
         task_body["timeout_sec"] = task_timeout
     created = api("POST", "/api/tasks", task_body)
     task_id = str(created.get("task_id") or "").strip()
     if not task_id:
         stderr_log.write_text(f"task creation did not return task_id: {created!r}\n", encoding="utf-8")
-        print(json.dumps({"return_code": 1, "elapsed_sec": round(time.time() - started, 3), "status": "create_failed"}))
+        print(json.dumps({"return_code": 1, "elapsed_sec": round(time.time() - phase_started, 3), "status": "create_failed"}))
         return 1
     task_id_path.write_text(task_id, encoding="utf-8")
     emit({"type": "task_created", "task_id": task_id, "data": created})
 
-    poll_deadline = started + harbor_left if task_timeout > 0 else None
+    poll_deadline = phase_started + harbor_left + poll_grace if raw_timeout > 0 else None
     latest, gave_up, last_error = poll_task(task_id, poll_deadline)
     if gave_up:
         with stderr_log.open("a", encoding="utf-8") as handle:
             handle.write(f"task poll gave up ({gave_up}): {last_error}\n")
-        print(json.dumps({"return_code": 1, "elapsed_sec": round(time.time() - started, 3), "task_id": task_id,
+        print(json.dumps({"return_code": 1, "elapsed_sec": round(time.time() - phase_started, 3), "task_id": task_id,
                           "status": "poll_failed", "reason_code": gave_up, "error": last_error}, ensure_ascii=False))
         return 1
     task_result_path.write_text(json.dumps(latest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -235,15 +268,20 @@ def run_task(cfg: dict[str, Any] | None = None) -> int:
     summary = {
         "return_code": 2 if infra_failed else 0,
         "task_status_code": 0 if status == "completed" else 1,
-        "elapsed_sec": round(time.time() - started, 3),
+        "elapsed_sec": round(time.time() - phase_started, 3),
         "task_id": latest.get("task_id") or latest.get("id"),
         "status": status,
         "reason_code": reason_code,
         "infra_failed": infra_failed,
         "truncated": reason_code in truncation_codes,
         "resource_limit": resource_limit if isinstance(resource_limit, dict) else {},
-        "degraded": bool(latest.get("degraded") or loop_outcome.get("degraded")),
-        "degraded_reason": str(latest.get("degraded_reason") or loop_outcome.get("degraded_reason") or ""),
+        "degraded": bool(latest.get("degraded") or loop_outcome.get("degraded") or missing_skills),
+        "degraded_reason": str(
+            latest.get("degraded_reason")
+            or loop_outcome.get("degraded_reason")
+            or (f"starter_skills_unavailable:{','.join(missing_skills)}" if missing_skills else "")
+        ),
+        **({"missing_starter_skills": missing_skills} if missing_skills else {}),
         "cost_usd": latest.get("cost_usd"),
         "prompt_tokens": latest.get("prompt_tokens"),
         "completion_tokens": latest.get("completion_tokens"),
@@ -262,7 +300,7 @@ def capture_task_summary(*, interrupted: bool, logs_dir: pathlib.Path | None = N
         try:
             pid_str, birth = (logs / "ouroboros-runner.pid").read_text(encoding="utf-8").split()
             pid = int(pid_str)
-            if pid > 1 and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            if sys.platform != "win32" and pid > 1 and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
                 fd = os.pidfd_open(pid)
                 try:
                     proc = proc_dir / str(pid)
@@ -339,12 +377,13 @@ def seed_capabilities(*, data_dir: str, src_dir: str, model: str, window_tokens:
     cap_route = target.get("capability_route") or {}
     provider = str(cap_route.get("provider") or target.get("provider") or "")
     route_model = str(cap_route.get("model") or model)
-    base_url = str(cap_route.get("dispatch_base_url") or cap_route.get("base_url") or target.get("base_url") or "")
+    win_base_url = str(cap_route.get("base_url") or "")
+    out_base_url = str(cap_route.get("dispatch_base_url") or target.get("base_url") or "")
     root = pathlib.Path(data_dir)
     if window_tokens > 0:
-        record_owner_ack(root, window_tokens, provider=provider, model=route_model, base_url=base_url)
+        record_owner_ack(root, provider=provider, model=route_model, base_url=win_base_url, window_tokens=window_tokens)
     if max_output_tokens > 0:
-        record_response_ack(root, max_output_tokens, provider=provider, model=route_model, base_url=base_url)
+        record_response_ack(root, provider=provider, model=route_model, base_url=out_base_url, max_output_tokens=max_output_tokens)
     return 0
 
 
