@@ -10,8 +10,8 @@ const stackObservers = new WeakMap();
 // closes a sheet), and it would run out unread. Such a stack is held (hidden, no time running out) and shown, its time
 // started again, once nothing is above it. One watch, only while a notice is mounted: the attributes that make a surface
 // (`open`, `aria-modal`) anywhere, and what enters or leaves <body>, where every portal mounts: the feed's own rows are
-// never watched. A portal removed without a close says nothing else: the notices it hosted leave with it. What it sees
-// (a layer's `inert` too) may also change which room sheet is seen beside the page's corner (`noticesBelow`).
+// never watched. A portal removed without a close says nothing else: the notices it hosted leave with it. It also sees
+// a layer's `inert` come or go, which changes whether a room sheet is seen beside the page's corner (`noticesBelow`).
 let modalWatch = null;
 
 function syncHeld() {
@@ -43,11 +43,11 @@ function syncHeld() {
     }
     if (modalWatch) return;
     modalWatch = new MutationObserver((records) => {
-        let sync = false;
+        let sync = false, place = false;
         for (const record of records) {
             for (const node of record.removedNodes) if (!node.isConnected) disposeNotices(node);
             if (record.type === 'childList') { sync = true; continue; }
-            if (record.attributeName === 'inert') continue;
+            if (record.attributeName === 'inert') { place = true; continue; }
             if (record.attributeName !== 'hidden') { sync = true; continue; }
             const target = record.target;
             const blocker = '[aria-modal="true"],dialog[open]';
@@ -55,7 +55,7 @@ function syncHeld() {
             if (target?.matches?.(blocker) || target?.querySelector?.(blocker)) sync = true;
         }
         if (sync) syncHeld();
-        placeSoon();
+        if (place) placeSoon();
     });
     modalWatch.observe(doc.documentElement, { subtree: true, attributes: true,
         attributeFilter: ['open', 'aria-modal', 'hidden', 'inert'] });
