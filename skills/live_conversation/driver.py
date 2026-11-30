@@ -30,6 +30,15 @@ UNPROVEN_RESUMES = 3
 # How long a call waits for its peers before ending: nobody joining is `not_connected`, everyone
 # leaving is `peers_left` (a transport bound, not a judgment).
 EMPTY_CALL_GRACE_S = 15
+# A candidate's own failures (its route, transport, or its engine refusing it before any generation): settled while a
+# connection serves. Credentials, budget and policy keep their call-wide terminal contract.
+CANDIDATE_CODES = ('prepared_stale', 'provider_closed', 'provider_error')
+
+
+def candidate_failed(exc):
+    if isinstance(exc, RealtimeSetupError):
+        return exc.code in CANDIDATE_CODES
+    return isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
 # How long a recognition-language change waits for its engine's acknowledgement before the list goes the renewal way
 # (a transport bound on one echo, not a judgment).
 LANGUAGE_ECHO_S = 10
@@ -439,7 +448,7 @@ class _Call:
             record(phase)
 
     def request_renewal(self, *, resuming=False, within=None):
-        if not resuming and self.failed_preparation_revision is not None and (
+        if not resuming and not self.cannot_serve() and self.failed_preparation_revision is not None and (
                 self.failed_preparation_revision == getattr(self.host, '_history_version', 0) or self.release_first
                 or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()
                 or self.settling()):
@@ -501,26 +510,19 @@ class _Call:
             return
         try:
             await task
-        except RealtimeSetupError as exc:
-            if exc.code != 'context_capacity':
+        except BaseException as exc:
+            if getattr(exc, 'code', None) != 'context_capacity':
                 self.preparing = None
-                if exc.code in ('prepared_stale', 'provider_closed', 'provider_error'):  # its transport, or its engine refused it
+                if candidate_failed(exc):  # even a raw close: its socket, never the serving one's
                     return self.settle_candidate()
                 raise  # credentials, quota and policy keep their terminal contract
             revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
             measured = getattr(exc, 'source_snapshot', None)  # what the refused fit actually saw, not the request
-        except BaseException as exc:
-            from ouroboros.realtime_session import transport_loss
-            self.preparing = None
-            # A candidate's own open failing (lost route, a handshake timing out) is its transport, not the serving one's.
-            if isinstance(exc, (OSError, ConnectionClosed)) and transport_loss(exc) or isinstance(exc, asyncio.TimeoutError):
-                return self.settle_candidate()
-            raise
         # The failed preparation stays visible until the rollback is recorded: "no preparation" must not read as a
         # ready successor and retire the serving socket meanwhile.
         self.failed_preparation_revision = revision if revision is not None else self.preparing_revision
         self.failed_preparation_snapshot = measured if measured is not None else self.preparing_snapshot
-        owned = self.provider_closed  # a transport loss owns the transition: the refusal settles only its candidate
+        owned = self.cannot_serve()  # a loss, or a wedged writer, keeps its compulsory switch
         if not owned:
             self.renewing = self.resume = False
             self.renewal_deadline = None
@@ -580,8 +582,12 @@ class _Call:
             return True  # re-read everything at the next quiet boundary
         if lease is None or not (self.preparing_options != session_options(self.host, '') or getattr(lease, 'stale', lambda: False)()):
             return False
-        failed = getattr(lease, 'reader', None) is not None and lease.reader.task.done()
+        reader = getattr(lease, 'reader', None)
+        failed = reader is not None and reader.task.done()
+        error = reader.task.exception() if failed and not reader.task.cancelled() else None
         await self.close_preparation()
+        if error is not None and not candidate_failed(error):
+            raise error  # a call-wide refusal its waiting reader read keeps its terminal contract
         if failed:  # its own transport or engine refused it while waiting: settled like a failed open
             self.settle_candidate()
             return True
@@ -602,13 +608,17 @@ class _Call:
         return (getattr(lease, 'catch_up', lambda: True)() is True and not getattr(lease, 'stale', lambda: False)()
                 and self.preparing_options == session_options(self.host, ''))
 
+    def cannot_serve(self):
+        """Only a switch helps an incumbent that is lost, or wedged behind a language update its engine never answered."""
+        return self.provider_closed or bool(getattr(self.session, "language_update_unanswered", False))
+
     def settle_candidate(self):
         """A candidate that failed to open, or that its engine refused before any generation, while this connection
         serves: the incumbent serves what is owed (natively: it issued it); another candidate is asked only when the
         structure changes (the latch), so a dead network opens nothing more. A loss of the incumbent itself keeps the
         compulsory replacement path, and so does an incumbent that cannot serve: an unanswered language update holds
         every write behind it. The mind hears once if a promised catalogue or language list waits for it."""
-        if self.provider_closed or getattr(self.session, "language_update_unanswered", False):
+        if self.cannot_serve():
             return
         self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
         self.failed_preparation_snapshot = self.preparing_snapshot

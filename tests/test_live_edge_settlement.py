@@ -81,3 +81,112 @@ def test_owner_words_reach_the_serving_connection_while_a_candidate_prepares(hos
             await run.quiet()
             assert sum(marker in str(e) for e in first.sent) == 1
     asyncio.run(exercise())
+
+
+class _Lease:
+    """A ready candidate as the driver reads it: stale or not, its waiting reader's outcome, a close that may yield to
+    an event the test injects."""
+    def __init__(self, *, stale=True, reader_error=None, on_close=None):
+        self._stale, self._on_close = stale, on_close
+        self.reader = None
+        if reader_error is not None:
+            async def failed():
+                raise reader_error
+            self.reader = type("Reader", (), {"task": asyncio.ensure_future(failed())})()
+
+    def catch_up(self):
+        return True
+
+    def stale(self):
+        return self._stale
+
+    async def close(self):
+        if self._on_close is not None:
+            self._on_close()
+
+
+async def _ready(lease):
+    if lease.reader is not None:
+        await asyncio.gather(lease.reader.task, return_exceptions=True)
+    future = asyncio.get_running_loop().create_future()
+    future.set_result(lease)
+    return future
+
+
+def _call(host, *, wedged=False):
+    from types import SimpleNamespace
+    from skills.live_conversation.driver import _Call
+    call = _Call(host)
+    call.session = SimpleNamespace(language_update_unanswered=wedged, selected=None)
+    call.delivered_catalog = tuple(host.schemas)
+    return call
+
+
+def test_one_predicate_keeps_a_wedged_incumbents_switch_on_every_settlement_path(host_world):
+    """An incumbent wedged behind an unanswered language update cannot serve (EDGEREV1 Carbon F1, Neon F6, Opus F-D,
+    Astra 3): a capacity refusal, a stale successor and the retry latch all keep its switch compulsory, while a
+    healthy incumbent's are settled and latched."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host = host_world.host
+
+    async def exercise():
+        for wedged in (False, True):
+            call = _call(host, wedged=wedged)
+            call.renewing = True
+            call.tool_refit.set()
+
+            async def refused():
+                error = RealtimeSetupError("context_capacity", "synthetic refusal")
+                error.source_revision = host._history_version
+                raise error
+            call.preparing = asyncio.create_task(refused())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            await call.check_preparation()
+            assert (call.renewing, call.tool_refit.is_set()) == (wedged, wedged), wedged
+            assert (call.request_renewal() is False) is not wedged, "the latch holds only a writable incumbent"
+
+            call = _call(host, wedged=wedged)
+            call.failed_preparation_revision, call.release_first, call.renewing = host._history_version, True, True
+            call.preparing = await _ready(_Lease())
+            assert await call.settle_stale_successor() is True
+            assert call.renewing is wedged, wedged
+    asyncio.run(exercise())
+
+
+def test_a_candidates_own_close_is_settled_and_a_call_wide_refusal_is_not(host_world):
+    """A raw close (1007) of the candidate's socket is the candidate's, never a reason to wait on the serving reader
+    (EDGEREV1 Neon F1, Astra 2); a call-wide refusal, from its open or read by its waiting reader, still ends the call
+    (Neon F5)."""
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host = host_world.host
+
+    async def exercise():
+        for error, settled in ((ConnectionClosedError(Close(1007, "oversized setup"), None), True),
+                               (RealtimeSetupError("budget_exhausted", "shared limit"), False)):
+            call = _call(host)
+            call.renewing = True
+
+            async def fail():
+                raise error
+            call.preparing = asyncio.create_task(fail())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            if settled:
+                await call.check_preparation()
+                assert call.preparing is None and not call.renewing
+            else:
+                with pytest.raises(RealtimeSetupError):
+                    await call.check_preparation()
+        for error, settled in ((RealtimeSetupError("prepared_stale", "its transport"), True),
+                               (RealtimeSetupError("budget_exhausted", "shared limit"), False)):
+            call = _call(host)
+            call.renewing = True
+            call.preparing = await _ready(_Lease(reader_error=error))
+            if settled:
+                assert await call.settle_stale_successor() is True and not call.renewing
+            else:
+                with pytest.raises(RealtimeSetupError):
+                    await call.settle_stale_successor()
+    asyncio.run(exercise())
+
