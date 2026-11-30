@@ -1197,8 +1197,8 @@ PY
                 "\n\nWEB & SOURCE RETRIEVAL (single-model benchmark route): "
                 "OpenRouter's server-side search plugin is disabled on this route. "
                 "For external documentation, libraries, RFCs, or primary datasets, use: "
-                "(1) Keenable (`ext_8_keenable_search_web_pages` with query/site/date filters and "
-                "`ext_8_keenable_fetch_page_content` WITHOUT `prompt` so no external vendor model is invoked), "
+                "(1) Keenable (`ext_10_r_keenable_search_web_pages` with query/site/date filters and "
+                "`ext_10_r_keenable_fetch_page_content` WITHOUT `prompt` so no external vendor model is invoked), "
                 "(2) `web_search` (local DuckDuckGo snippets), "
                 "(3) `browse_page` (headless Chromium), or shell `curl`/`git`."
             )

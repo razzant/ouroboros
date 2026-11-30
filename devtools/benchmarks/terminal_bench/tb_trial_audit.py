@@ -23,6 +23,7 @@ _BENCHMARK_LOOKUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _WEB_AND_SOURCE_TOOLS = frozenset({
     "web_search", "browse_page", "browser_action", "youtube_transcript", "run_command",
     "ext_8_keenable_search_web_pages", "ext_8_keenable_fetch_page_content",
+    "ext_10_r_keenable_search_web_pages", "ext_10_r_keenable_fetch_page_content",
 })
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "cancelled", "rejected_duplicate"})
 
