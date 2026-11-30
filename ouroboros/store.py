@@ -27,7 +27,7 @@ import weakref
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso  # one compact JSON text: key order kept, facts round-trip
-from ouroboros import store_checkpoint, store_empty, store_hot_facts, store_task_cards, store_timing
+from ouroboros import store_bindings, store_checkpoint, store_empty, store_hot_facts, store_task_cards, store_timing
 from ouroboros.swarm_rollup import retain_swarm_basis
 
 STORE_REL = pathlib.Path("state/current.sqlite")
@@ -35,7 +35,7 @@ LOCK_NAME = "current.lock"  # the name-tier lock around every access
 IMPORT_LOCK_NAME = "current_import.lock"
 GENERATION = 8  # the lifecycle generation that owns the store
 GENERATION_KEY = "current_store_generation"  # in state/migrations.json
-SCHEMA_VERSION = 14  # 6–11: hot facts, cards, root windows, list selection, origin, chat; 12: payloads; 13–14: workspace lookup/start order
+SCHEMA_VERSION = 15  # 6–11: hot facts, cards, root windows, list selection, origin, chat; 12: payloads; 13–14: workspace lookup/start order; 15: task bindings
 STORE_WAIT_SEC = 10.0
 TIER_ENFORCED, TIER_NAME = "enforced", "name"
 PUBLISHED, EXPORTING, RETIRED = "published", "exporting", "retired"
@@ -90,7 +90,7 @@ CREATE INDEX custody_invocation ON custody_runs(invocation_id) WHERE invocation_
 CREATE TABLE custody_outbox (event_id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, event TEXT NOT NULL, created_at TEXT);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """ + REVIEW_COLLECTION_INDEX + PLAN_COLLECTION_INDEX + TERMINAL_SEQ_INDEX + "".join(f"CREATE INDEX tasks_{column} ON tasks({column}) WHERE {column}=1;\n"
-    for column in FLAG_COLUMNS.values()) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_hot_facts.SCHEMA
+    for column in FLAG_COLUMNS.values()) + "".join(ROOT_WINDOWS) + store_task_cards.SCHEMA + store_hot_facts.SCHEMA + store_bindings.SCHEMA
 
 
 class StoreError(RuntimeError):
@@ -1370,8 +1370,8 @@ class Txn:
         if key == "schema_version":
             held = int(self.meta(key) or 1)
             store_hot_facts.upgrade(self, held, int(value))
-            if int(value) >= store_task_cards.VERSION > held:
-                store_task_cards.upgrade(self)
+            store_task_cards.upgrade(self, held, int(value))
+            store_bindings.upgrade(self, held, int(value))
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, machine_json(value)))
         if (key == "phase" and value in (EXPORTING, RETIRED)) or key == "export_manifest":
             self._handoff = self._seam = True

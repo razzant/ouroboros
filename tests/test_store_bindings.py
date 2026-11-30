@@ -1,0 +1,291 @@
+"""Task-to-Project bindings as rows of ``state/current.sqlite`` (``ouroboros.store_bindings``): schema, exact-bytes
+copies, the bind transaction, the whole-map projection, the boot import of the legacy file, the export for an
+older body with its fence, and the non-creating evidence probe."""
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from ouroboros import store, store_bindings as sb
+from ouroboros.store import StoreMigrating, StoreRetired
+
+
+def _row(task_id, project="room-a", chat=101, *, text=None, ref=None, **extra):
+    row = {"task_id": task_id, "project_id": project, "project_chat_id": chat, "bound_at": f"2026-11-30T10:00:{len(task_id):02d}Z"}
+    if ref is not None:
+        row["source_ref"] = ref
+    if text is not None:
+        row["source_text"] = text
+    return {**row, **extra}
+
+
+def _ref(ts="2026-11-30T09:00:00Z", client="c-1", chat=1):
+    return {"chat_id": chat, "client_message_id": client, "ts": ts, "text_sha256": "0" * 64}
+
+
+def _origin(row):
+    return {key: value for key, value in row.items() if key.startswith("source_") or key == "origin_absent"}
+
+
+def _bind(root, row):
+    return sb.bind(root, row, _origin(row))
+
+
+def _legacy(root, bindings, **extra):
+    path = sb.legacy_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"bindings": bindings, "_schema_version": 1, **extra}, ensure_ascii=False).encode("utf-8")
+    path.write_bytes(raw)
+    return raw
+
+
+def _meta(root, key):
+    with store.open_store(root, write=False) as txn:
+        return txn.meta(key)
+
+
+@pytest.fixture
+def root(tmp_path):
+    sb.prepare(tmp_path)  # the first write: the store, its tables and the import receipt
+    yield tmp_path
+    sb.forget(tmp_path)
+
+
+def test_a_fresh_store_holds_the_tables_and_an_epoch_and_a_schema_fourteen_store_upgrades(tmp_path, monkeypatch):
+    sb.prepare(tmp_path)
+    assert _meta(tmp_path, "schema_version") == store.SCHEMA_VERSION == sb.VERSION
+    assert _meta(tmp_path, sb.EPOCH) and _meta(tmp_path, sb.IMPORT)["state"] == "none"
+    old = tmp_path / "old"
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_SCHEMA", store._SCHEMA.replace(sb.SCHEMA, ""))
+        patch.setattr(store, "SCHEMA_VERSION", 14)
+        with store.open_store(old, write=True) as txn:
+            txn.set_meta("probe", 1)
+    store.close_connections(store.store_path(old))
+    with store.open_store(old, write=False) as txn:
+        assert not sb._present(txn) and txn.meta(sb.EPOCH) is None
+    assert sb.projection(old) == {}, "a store that predates the table holds no binding"
+    with pytest.raises(StoreMigrating):
+        _bind(old, _row("t1"))  # a bind never writes past an unprepared store
+    sb.prepare(old)
+    assert _meta(old, "schema_version") == store.SCHEMA_VERSION and _meta(old, sb.EPOCH)
+    assert _bind(old, _row("t1"))[1] == "inserted"
+
+
+def test_the_bind_inserts_once_enriches_one_way_and_refuses_another_project(root):
+    stored, outcome, start, end = _bind(root, _row("t1", origin_absent="system"))
+    epoch = _meta(root, sb.EPOCH)
+    assert outcome == "inserted" and start == [epoch, 0] and end == [epoch, 1]
+    assert _bind(root, _row("t1", origin_absent="system"))[1:] == ("unchanged", [epoch, 1], [epoch, 1])
+    with pytest.raises(ValueError, match="immutable"):
+        _bind(root, _row("t1", project="room-b"))
+    enriched, outcome, start, end = _bind(root, _row("t1", ref=_ref(), text="opening words"))
+    assert outcome == "enriched" and (start, end) == ([epoch, 1], [epoch, 2])
+    assert "origin_absent" not in enriched and enriched["bound_at"] == _row("t1")["bound_at"]
+    assert _bind(root, _row("t1", ref=_ref(ts="2026-11-30T09:59:00Z"), text="other"))[1] == "unchanged", \
+        "an existing ref is never changed"
+    assert sb.task_row(root, "t1")["source_text"] == "opening words"
+    with store.open_store(root, write=False) as txn:
+        assert txn.conn.execute("SELECT first_seq, seq FROM task_bindings WHERE task_id='t1'").fetchone()[:] == (1, 2)
+
+
+def test_copies_are_kept_once_per_exact_byte_sequence(root):
+    words = ["Do it\nnow", "Do it\r\nnow", "Do it now", "Do it  now", "Do it now"]
+    for index, text in enumerate(words):
+        _bind(root, _row(f"t{index}", ref=_ref(client=f"c{index}"), text=text))
+    with store.open_store(root, write=False) as txn:
+        assert txn.conn.execute("SELECT count(*) FROM binding_texts").fetchone()[0] == 4, "whitespace is not identity"
+    assert [sb.task_row(root, f"t{index}")["source_text"] for index in range(5)] == words
+    posix = "file \udcff name"  # a POSIX name byte kept as its surrogate
+    _bind(root, _row("t-bytes", ref=_ref(client="cb"), text=posix))
+    with store.open_store(root, write=False) as txn:
+        kind = txn.conn.execute("SELECT typeof(text) FROM binding_texts WHERE digest=?",
+                                (sb.text_digest(posix),)).fetchone()[0]
+    assert kind == "blob" and sb.task_row(root, "t-bytes")["source_text"] == posix
+    assert sb.text_digest(posix) == hashlib.sha256(posix.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def test_the_map_is_one_object_per_revision_and_a_cold_read_after_enrichment_keeps_the_order(root):
+    _bind(root, _row("a", origin_absent="system"))
+    _bind(root, _row("b", origin_absent="system"))
+    warm = sb.projection(root)
+    assert list(warm) == ["a", "b"] and sb.projection(root) is warm
+    _bind(root, _row("a", ref=_ref(), text="words"))
+    refreshed = sb.projection(root)
+    assert refreshed is not warm and list(refreshed) == ["a", "b"] and "source_text" not in refreshed["a"]
+    sb.forget(root)
+    cold = sb.projection(root)
+    assert json.dumps(cold, sort_keys=False) == json.dumps(refreshed, sort_keys=False), "warm and cold bytes agree"
+
+
+def test_a_failed_refresh_is_never_remembered_and_only_a_display_takes_the_last_map(root, monkeypatch):
+    _bind(root, _row("a", origin_absent="system"))
+    held = sb.projection(root)
+    _bind(root, _row("b", origin_absent="system"))  # another writer committed a new task id
+    real = store.open_store
+
+    def busy(*args, **kwargs):
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(store, "open_store", busy)
+    with pytest.raises(store.StoreBusy):
+        sb.projection(root)  # cannot answer now: never "b is unbound"
+    assert sb.projection(root, last_known=True) is held, "a display may show the last map it read"
+    monkeypatch.setattr(store, "open_store", real)
+    assert list(sb.projection(root)) == ["a", "b"]
+
+
+def test_room_rows_and_supplied_rows_carry_their_copies(root):
+    _bind(root, _row("a", chat=101, ref=_ref(client="ca"), text="for room a"))
+    _bind(root, _row("b", chat=202, ref=_ref(client="cb"), text="for room b"))
+    _bind(root, _row("c", chat=101, origin_absent="system"))
+    assert [(row["task_id"], row.get("source_text")) for row in sb.room_rows(root, 101)] == [
+        ("a", "for room a"), ("c", None)]
+    slim = sb.projection(root)
+    assert [row.get("source_text") for row in sb.with_texts(root, [slim["b"], slim["c"]])] == ["for room b", None]
+
+
+def test_the_boot_import_merges_archives_and_removes_the_older_lock(tmp_path):
+    raw = _legacy(tmp_path, {"t1": _row("t1", ref=_ref(), text="first words"), "t2": _row("t2", origin_absent="system"),
+                             "bad": "not a row"})
+    lock = sb.legacy_path(tmp_path).with_name("project_task_bindings.json.lock")
+    lock.write_text("")
+    sb.prepare(tmp_path)  # the first write that creates the table imports the file
+    receipt = _meta(tmp_path, sb.IMPORT)
+    sha = hashlib.sha256(raw).hexdigest()
+    assert receipt["state"] == "done" and receipt["legacy"] and receipt["file_sha256"] == sha and receipt["inserted"] == 3
+    assert not sb.legacy_path(tmp_path).exists() and not lock.exists()
+    assert (tmp_path / "archive" / f"project_task_bindings_{sha}.json").read_bytes() == raw
+    assert list(sb.projection(tmp_path)) == ["t1", "t2", "bad"] and sb.projection(tmp_path)["bad"] == "not a row"
+    assert sb.task_row(tmp_path, "t1")["source_text"] == "first words"
+    _legacy(tmp_path, {"t1": _row("t1", ref=_ref(), text="first words")})  # the same rows again: nothing moves
+    seq = _meta(tmp_path, sb.SEQ)
+    assert sb.import_legacy(tmp_path)["inserted"] == 0 and _meta(tmp_path, sb.SEQ) == seq
+
+
+def test_a_malformed_legacy_file_fails_typed_stays_and_never_reads_as_no_bindings(tmp_path):
+    _legacy(tmp_path, {})
+    sb.legacy_path(tmp_path).write_text("{not json", encoding="utf-8")
+    sb.prepare(tmp_path)
+    assert _meta(tmp_path, sb.IMPORT)["state"] == "failed" and sb.legacy_path(tmp_path).exists()
+    with pytest.raises(StoreMigrating):
+        sb.projection(tmp_path)
+    with pytest.raises(StoreMigrating):
+        sb.task_row(tmp_path, "t1")
+    assert sb.evidence(tmp_path) is True
+    _legacy(tmp_path, {"t1": _row("t1", origin_absent="system")})  # repaired: the next boot imports it
+    assert sb.import_legacy(tmp_path)["state"] == "done" and list(sb.projection(tmp_path)) == ["t1"]
+
+
+def test_an_import_conflict_keeps_the_table_row_and_names_both_values(root):
+    _bind(root, _row("t1", project="room-a", chat=101, origin_absent="system"))
+    _legacy(root, {"t1": _row("t1", project="room-b", chat=202, origin_absent="system")})
+    outcome = sb.import_legacy(root)
+    assert outcome["conflicts"] == 1
+    row = sb.task_row(root, "t1")
+    assert row["project_id"] == "room-a" and row["import_conflict"]["project_id"] == "room-b"
+    events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
+    assert [event["kept"]["project_id"] for event in events if event["type"] == "binding_import_conflict"] == ["room-a"]
+
+
+def test_the_export_writes_every_copy_inline_in_insertion_order_and_fences_binds(root):
+    _bind(root, _row("b", ref=_ref(client="cb"), text="words of b"))
+    _bind(root, _row("a", origin_absent="system"))
+    _bind(root, _row("a", ref=_ref(client="ca"), text="words of a"))  # enrichment moves seq, not the order
+    receipt = sb.export_for_older_body(root, door="ui_rollback")
+    raw = sb.legacy_path(root).read_bytes()
+    data = json.loads(raw)
+    assert list(data["bindings"]) == ["b", "a"] and data["_schema_version"] == 1
+    assert data["bindings"]["a"]["source_text"] == "words of a" and list(data["bindings"]["a"]).index("source_text") == \
+        list(data["bindings"]["a"]).index("source_ref") + 1
+    assert receipt["status"] == "completed" and receipt["sha256"] == hashlib.sha256(raw).hexdigest() and receipt["rows"] == 2
+    with pytest.raises(StoreRetired):
+        _bind(root, _row("c", origin_absent="system"))
+    assert sb.abandon_export(root) is True and not sb.legacy_path(root).exists(), "the door removes its own file"
+    assert _bind(root, _row("c", origin_absent="system"))[1] == "inserted", "a bind succeeds after the abandoned switch"
+    assert list(sb.projection(root)) == ["b", "a", "c"], "the running body's bindings stay readable"
+
+
+def test_an_unchanged_return_is_removed_and_an_extended_one_merges(root):
+    _bind(root, _row("t1", origin_absent="system"))
+    sb.export_for_older_body(root)
+    sb.import_legacy(root)  # the next boot finds this store's own export unchanged
+    assert not sb.legacy_path(root).exists() and not list((root / "archive").glob("*.json"))
+    assert _meta(root, sb.EXPORT) is None and _bind(root, _row("t2", origin_absent="system"))[1] == "inserted"
+    sb.export_for_older_body(root)
+    data = json.loads(sb.legacy_path(root).read_text(encoding="utf-8"))
+    data["bindings"]["old-body"] = _row("old-body", ref=_ref(client="co"), text="the older body's bind")
+    sb.legacy_path(root).write_text(json.dumps(data), encoding="utf-8")  # an older body extended it
+    outcome = sb.import_legacy(root)
+    assert outcome["inserted"] == 1 and outcome["archived"] and _meta(root, sb.EXPORT) is None
+    assert list(sb.projection(root)) == ["t1", "t2", "old-body"]
+    assert sb.task_row(root, "old-body")["source_text"] == "the older body's bind"
+
+
+def test_a_missing_expected_return_stays_unavailable_and_is_told_once(root):
+    _bind(root, _row("t1", origin_absent="system"))
+    sb.export_for_older_body(root)
+    sb.legacy_path(root).unlink()  # gone while the older body ran
+    assert sb.import_legacy(root)["state"] == "owed"
+    with pytest.raises(StoreMigrating):
+        sb.projection(root)
+    sb.import_legacy(root)
+    events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
+    assert [event["type"] for event in events].count("bindings_export_missing") == 1, "told once"
+    progress = json.loads((root / "state" / "switch_progress.json").read_text())
+    assert [outcome["phase"] for outcome in progress["outcomes"]] == ["bindings_missing"]
+    sb.legacy_path(root).write_text(json.dumps({"bindings": {"t1": _row("t1", origin_absent="system")},
+                                                "_schema_version": 1}), encoding="utf-8")
+    assert sb.import_legacy(root)["state"] == "done" and list(sb.projection(root)) == ["t1"], "the file put back"
+
+
+def test_a_damaged_copy_is_named_by_the_export_and_refused_only_by_a_strict_read(root):
+    _bind(root, _row("t1", ref=_ref(), text="kept words"))
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("DELETE FROM binding_texts")
+    with pytest.raises(ValueError):
+        sb.task_row(root, "t1", strict=True)
+    assert "source_text" not in sb.task_row(root, "t1")
+    receipt = sb.export_for_older_body(root)
+    assert receipt["texts_missing"] == ["t1"] and "source_text" not in json.loads(
+        sb.legacy_path(root).read_text())["bindings"]["t1"]
+
+
+def test_nothing_to_export_writes_no_file_but_an_imported_empty_legacy_file_comes_back(tmp_path):
+    fresh = tmp_path / "fresh"
+    sb.prepare(fresh)
+    assert sb.export_for_older_body(fresh)["status"] == "nothing_to_export" and not sb.legacy_path(fresh).exists()
+    assert sb.evidence(fresh) is False, "a never-used root proves nothing"
+    used = tmp_path / "used"
+    _legacy(used, {})
+    sb.prepare(used)
+    assert sb.evidence(used) is True, "an imported empty legacy file is history"
+    receipt = sb.export_for_older_body(used)
+    assert receipt["status"] == "completed" and json.loads(sb.legacy_path(used).read_text())["bindings"] == {}
+
+
+def test_the_export_never_overwrites_an_unmerged_legacy_file(tmp_path):
+    _legacy(tmp_path, {})
+    sb.legacy_path(tmp_path).write_text("{torn", encoding="utf-8")
+    sb.prepare(tmp_path)
+    with pytest.raises(StoreMigrating):
+        sb.export_for_older_body(tmp_path)
+    assert sb.legacy_path(tmp_path).read_text(encoding="utf-8") == "{torn"
+
+
+def test_the_evidence_probe_creates_nothing_and_counts_a_row(tmp_path):
+    absent = tmp_path / "absent"
+    assert sb.evidence(absent) is False and not store.store_path(absent).exists()
+    sb.prepare(tmp_path)
+    assert sb.evidence(tmp_path) is False
+    _bind(tmp_path, _row("t1", origin_absent="system"))
+    assert sb.evidence(tmp_path) is True
+
+
+def test_the_offline_entry_exports(root, capsys):
+    _bind(root, _row("t1", origin_absent="system"))
+    assert sb.main(["export", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "completed" and sb.legacy_path(root).is_file()
+    assert sb.main(["export"]) == 2
