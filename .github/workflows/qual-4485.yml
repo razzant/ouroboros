@@ -1,0 +1,171 @@
+# .github/workflows/qual-4485.yml — add only on qual/4485-answer-folders, only the stated checks of its exact product parent.
+name: Remote Claudexor targeted recheck
+on:
+  push:
+    branches: [qual/4485-answer-folders]
+permissions:
+  contents: read
+
+env:
+  PRODUCT_SHA: 831ff543a72ac02af822a3f814e1f1400c5f5ee6
+  PYTHON_WINDOWS: '3.10.11'
+  OURO_SIZE_RATCHET_BASE_REF: '70cc86a00d23f36fe310626eefac1d3c63e539d7'
+
+jobs:
+  qualify:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY: ${{ matrix.os == 'windows-latest' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
+      NODEIDS: >-
+        tests/test_delegate_body_collection.py::test_late_remote_fact_mirror_reaches_receipt_without_resettling
+        tests/test_delegate_body_collection.py::test_a_finished_tasks_stored_result_names_the_late_local_folder_beside_the_retained_answer
+        tests/test_delegate_body_collection.py::test_a_fact_snapshot_joins_only_the_attempt_made_for_its_own_observation
+        tests/test_delegate_body_collection.py::test_a_refused_late_journal_cannot_lose_the_folder_the_answer_was_published_with
+        tests/test_delegate_body_collection.py::test_a_refused_answer_row_is_not_collected_and_its_retry_publishes_answer_and_folder_once
+        tests/test_delegate_body_collection.py::test_an_answer_kept_from_an_earlier_observation_keeps_its_own_folder_when_a_newer_attempt_replaces_it
+        tests/test_delegate_body_collection.py::test_a_settlement_folder_is_shown_neither_for_its_own_read_nor_beside_a_newer_observation
+        tests/test_delegate_body_collection.py::test_a_first_answer_mirrored_by_the_ordinary_read_keeps_its_folder_past_a_newer_observation
+        tests/test_delegate_body_collection.py::test_an_answer_takes_its_own_folder_into_history_when_the_next_one_is_published_whole
+        tests/test_delegate_body_collection.py::test_one_answer_of_two_observations_keeps_the_folder_of_each
+        tests/test_delegate_body_collection.py::test_a_folder_the_mirror_did_not_make_for_this_run_is_never_published
+        tests/test_delegate_body_collection.py::test_an_older_receipts_unnamed_folder_leaves_with_the_next_refresh
+        tests/test_delegate_body_collection.py::test_an_answer_row_holds_a_folder_only_for_the_observation_it_was_read_for
+        tests/test_delegate_body_collection.py::test_an_audit_read_before_the_folder_was_recorded_cannot_take_it_out_of_the_stored_result
+        tests/test_delegate_terminal_receipt_merge.py::test_a_missing_locator_never_rewrites_and_a_carried_one_wins
+        tests/test_delegate_terminal_receipt_merge.py::test_a_later_audit_keeps_the_run_folder_published_beside_the_same_observation_only
+        tests/test_delegate_terminal_receipt_merge.py::test_the_result_writer_floor_keeps_every_published_digest
+        tests/test_delegate_terminal_receipt_merge.py::test_a_newer_observation_never_takes_the_folder_of_the_answer_kept_from_an_earlier_one
+        tests/test_delegate_terminal_receipt_merge.py::test_a_published_answers_folder_moves_with_it_and_a_delayed_audit_returns_it
+        tests/test_delegate_terminal_receipt_merge.py::test_an_old_receipt_that_never_named_its_answers_observation_stays_unknown
+        tests/test_delegate_terminal_receipt_merge.py::test_a_delayed_audit_keeps_a_stored_folder_only_where_it_is_proven
+        tests/test_delegate_terminal_receipt_merge.py::test_an_older_receipts_unnamed_folder_on_an_answer_is_evidence_until_its_own_is_read
+        tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree
+        tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 4, persist-credentials: false}
+      - name: Verify wrapper and detach to its sole parent
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/qual/4485-answer-folders ]] || fail 'wrong branch'
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]] || fail 'wrong wrapper or product parent'
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" == $'A\t.github/workflows/qual-4485.yml' ]] || fail 'not a workflow-only addition'
+          git switch --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]] || fail 'wrong product checkout'
+          [[ "$(git rev-parse HEAD^)" == "70cc86a00d23f36fe310626eefac1d3c63e539d7" ]] || fail 'wrong product parent'
+          git merge-base --is-ancestor "$OURO_SIZE_RATCHET_BASE_REF" HEAD || fail 'wrong comparison base'
+          [[ "$(git rev-parse HEAD^{tree})" == '99982198f0d0380ccb22197f23f2452bcdc152e7' ]] || fail 'wrong product tree'
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-python-env
+        with: {interpreter: shipped, install-project: 'false'}
+      - id: py
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '${{ env.PYTHON_WINDOWS }}'}
+      - if: runner.os == 'Windows'
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with: {version: '0.12.1'}
+      - if: runner.os == 'Windows'
+        env:
+          WINDOWS_PY: ${{ steps.py.outputs.python-path }}
+        run: |
+          uv sync --locked --extra browser --group dev --no-install-project --python "$WINDOWS_PY"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Check and record the interpreter before pytest
+        id: preflight
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os, platform, re, sys, tarfile
+          from pathlib import Path
+          e, real = os.environ, os.path.realpath
+          linux = e['RUNNER_OS'] == 'Linux'
+          text = Path('scripts/download_python_standalone.sh').read_text(encoding='utf-8')
+          pin = re.search(r'^PY_VERSION="(\d+\.\d+\.\d+)"', text, re.M)
+          shipped = e.get('OUROBOROS_CI_INTERPRETER', '')
+          got = dict(system=platform.system(), implementation=platform.python_implementation(),
+                     python=platform.python_version(), data_filter=hasattr(tarfile, 'data_filter'),
+                     venv_from_shipped=bool(shipped) and real(sys.base_prefix) == real(os.path.dirname(os.path.dirname(shipped))))
+          want = dict(system=e['RUNNER_OS'], implementation='CPython', python=(pin and pin[1]) if linux else e['PYTHON_WINDOWS'],
+                      data_filter=linux, venv_from_shipped=linux)
+          Path(e['RUNNER_TEMP'], 'environment.json').write_text(json.dumps({**got, 'product_sha': e['PRODUCT_SHA'],
+              'wrapper_sha': e['GITHUB_SHA']}) + '\n', encoding='utf-8')
+          if got != want:
+              sys.exit(f'interpreter mismatch: got {got}, expected {want}')
+          PY
+      - name: Run only the listed functions
+        id: producer
+        run: |
+          read -r -a ids <<< "$NODEIDS"
+          (( ${#ids[@]} > 0 )) || { echo '::error::empty test selection'; exit 1; }
+          for node in "${ids[@]}"; do
+            [[ "$node" =~ ^tests/test_[a-z0-9_]+\.py::test_[a-z0-9_]+$ ]] || { echo '::error::expected a test function'; exit 1; }
+          done
+          set +e
+          "$PY" -B -m pytest -o addopts= -q "${ids[@]}" --ci-evidence-dir "$RUNNER_TEMP/qual"
+          rc=$?
+          echo "code=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+      - name: Verify collection and each reported call
+        if: ${{ !cancelled() && steps.producer.outcome != 'skipped' }}
+        env:
+          PRODUCER_EXIT: ${{ steps.producer.outputs.code }}
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          e = os.environ
+          data = json.loads(Path(e['RUNNER_TEMP'], 'qual', 'results.json').read_text(encoding='utf-8'))
+          assert data['github'] == {k: e['GITHUB_' + k.upper()] for k in ('sha', 'run_id', 'run_attempt')}, 'wrong run'
+          assert str(data['session_exit_code']) == e['PRODUCER_EXIT'], 'pytest and process exits disagree'
+          chosen, rows = data['selected_nodeids'], data['reports']
+          assert {n.split('[', 1)[0] for n in chosen} == set(e['NODEIDS'].split()), 'wrong selection'
+          assert data['tests_collected'] == 40 == len(chosen) == len(set(chosen)), 'missing or duplicate collection'
+          assert not data['collection_failures'] and not data['collection_skips'], 'incomplete collection'
+          once = sorted((n, phase, 'passed') for n in chosen for phase in ('setup', 'call', 'teardown'))
+          assert not any(r.get('is_subtest') for r in rows)
+          assert sorted((r['nodeid'], r['phase'], r['outcome']) for r in rows) == once, 'a phase did not pass exactly once'
+          assert not any('wasxfail' in r for r in rows), 'xfail or xpass is not a qualification pass'
+          PY
+      - name: Lint the changed Python sources
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.preflight.outcome == 'success' }}
+        run: |
+          git diff --diff-filter=ACMR --name-only -z "$OURO_SIZE_RATCHET_BASE_REF" "$PRODUCT_SHA" -- '*.py' | xargs -0 -r "$PY" -m ruff check --no-cache --select F --
+      - name: Measure the body map, constitution and prompts across the explicit product range
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.preflight.outcome == 'success' }}
+        run: |
+          "$PY" -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          from tests import test_reference_book_budgets as policy
+          base, head = os.environ['OURO_SIZE_RATCHET_BASE_REF'], os.environ['PRODUCT_SHA']
+          sizes = {policy.BODY_MAP_TEXT: [policy.body_map_bytes(policy.REPO, ref) for ref in (base, '')]}
+          sizes.update({k: [policy.ruled_text_bytes(policy.REPO, k, ref) for ref in (base,'')] for k in policy.RULED_TEXTS})
+          observations = []
+          for k, (before, after) in sizes.items():
+              assert type(before) == type(after) == int
+              passes, message = policy.book_growth_verdict(k, before, after, 'block')
+              observations.append(dict(text=k, base_bytes=before, tip_bytes=after, passes=passes, detail=message))
+          evidence = dict(base=base, head=head, measurements=observations)
+          Path(os.environ['RUNNER_TEMP'], 'books.json').write_text(json.dumps(evidence)+'\n',encoding='utf-8')
+          print(json.dumps(evidence))
+          assert all(o['passes'] for o in observations)
+          PY
+      - name: Save normalized evidence only
+        if: ${{ !cancelled() && steps.preflight.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-4485-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual/results.json
+            ${{ runner.temp }}/environment.json
+            ${{ runner.temp }}/books.json
+          if-no-files-found: error
