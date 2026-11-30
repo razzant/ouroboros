@@ -454,8 +454,8 @@ class OpenAISession(JsonSession):
                     self.output_transcripts.discard(owned)
                     del self.item_responses[owned]
                     if response.get("status") == "incomplete" and self.text.get(owned):
-                        partial.append(LiveEvent("caption", {"speaker": "ouroboros", "item_id": owned,
-                                                             "text": self.text.pop(owned), "final": True}))
+                        partial.append(LiveEvent("caption", {"speaker": "ouroboros", "item_id": owned,  # as final_captions
+                            "text": self.text.pop(owned), "final": True, "replace": True, "incomplete": True}))
             self.capture_response_context(rid)
             events = [*partial, LiveEvent("response_done", {"usage": _usage(response), "raw_usage": response.get("usage") or {},
                 "response_id": rid, "status": status, "continues": False})]

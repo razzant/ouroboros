@@ -284,6 +284,8 @@ def test_an_incomplete_openai_answer_closes_its_partial_caption_and_frees_the_co
             wire.put(event)
         batches = [await session.receive() for _ in events]
         finals = [e.data["text"] for batch in batches for e in batch if e.kind == "caption" and e.data["final"]]
+        cut = [bool(e.data.get("incomplete")) for batch in batches for e in batch if e.kind == "caption" and e.data["final"]]
+        assert cut == [not transcript_done], cut  # a synthesized partial keeps its incomplete mark (EDGEREV2 Astra 3.7)
         receipts = [e for batch in batches for e in batch if e.kind == "response_done"]
         assert finals == ["A sentence cut"] and len(receipts) == 1 and session.renewal_ready, (finals, receipts)
         await session.close()
