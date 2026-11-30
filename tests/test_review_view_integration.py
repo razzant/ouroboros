@@ -21,7 +21,7 @@ from tests import _legacy_plan_shared as legacy
 from tests.test_plan_dispute_history import (
     _first_two_rounds, _state, harness as _plan_harness, LATE_FEEDBACK, RATIONALE, OWNER_CHOICES, RAW_REASON,
 )
-from tests.test_review_history_view import same_decisions
+from tests.test_review_history_view import commit_view, record_view, same_decisions
 
 harness = _plan_harness
 from tests.test_main_authored_context import call
@@ -240,7 +240,7 @@ def test_commit_and_change_use_same_authored_selection_and_cold_packet(staged_bo
     after, receipt, _ = _apply(ctx, _capture(ctx))
     assert receipt["status"] == "applied", receipt
     assert view.SELECTED_VIEW_FIELD in load_task_result(drive, ctx.task_id, strict=True)
-    assert same_decisions(_index(after)[-1], history)
+    assert same_decisions(commit_view(after), history)  # one contribution per record, verbatim
     cold = _capture(context())
     assert NOTE in str(cold) and RATIONALE in str(cold)
     assert not [row for row in cold if view.REVIEW_HISTORY_MESSAGE_KEY in row]
@@ -323,7 +323,7 @@ def test_first_commit_gate_wave_reaches_the_next_request_after_the_authors_fold(
         assert GATE_FINDING in str(cold)
     # The producer's typed notification was consumed once at the tool boundary.
     assert getattr(ctx, "_pending_review_context", None) == {}
-    for index in (_index(messages)[-1], _index(after)[-1]):
+    for index in (record_view(messages, record["record_id"]), record_view(after, record["record_id"])):
         # The record itself is behind its one address; the entry names the recorded verdict, never an invented one.
         (entry,) = [e for e in index["addresses"].values() if e["read"].get("tool") == "query_data"]
         assert entry["read"]["arguments"] == {"op": "json", "kind": "review_ledger", "ids": [record["record_id"]]}

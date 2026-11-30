@@ -181,7 +181,7 @@ def emit_review_cycles_exhausted(
 CODE_REVIEW_TOOLS = frozenset({"review_change", "commit_reviewed", "vcs_commit_reviewed"})
 # What a canonical paid-wave row keeps of its attempt row: whose pool it is and which wave it was.
 _PAID_WAVE_FIELDS = ("root_task_id", "review_budget_repo_key", "repo_key", "tool_name", "task_id", "attempt",
-                     "review_retry_key", "started_ts")
+                     "review_retry_key", "started_ts", "review_record_id")
 
 
 def note_paid_code_wave(ctx: Any, drive: Any, *, repo_key: str, tool_name: str, task_id: str, attempt: int) -> None:
@@ -203,12 +203,18 @@ def note_paid_code_wave(ctx: Any, drive: Any, *, repo_key: str, tool_name: str, 
         if row is None or not row.paid:
             return
         wave = {name: getattr(row, name) for name in _PAID_WAVE_FIELDS}
+        same = lambda other: all(other.get(name) == wave[name] for name in _PAID_WAVE_FIELDS  # noqa: E731
+                                 if name != "review_record_id")
 
-        def keep(state: Any) -> Any:
-            known = wave in state.paid_code_waves
-            if not known:
+        def keep(state: Any) -> Any:  # one receipt per send; a later call names the record the send's row now names
+            known = next((other for other in state.paid_code_waves if isinstance(other, dict) and same(other)), None)
+            if known is None:
                 state.paid_code_waves.append(wave)
-            return ReviewStateMutation(None, changed=not known)
+            elif wave["review_record_id"] and known.get("review_record_id") != wave["review_record_id"]:
+                known["review_record_id"] = wave["review_record_id"]
+            else:
+                return ReviewStateMutation(None, changed=False)
+            return ReviewStateMutation(None, changed=True)
 
         update_state(canonical, keep, lock_timeout_sec=SEAT_LAUNCH_LOCK_WAIT_SEC)
     except Exception:
