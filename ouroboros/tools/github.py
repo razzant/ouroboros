@@ -678,11 +678,11 @@ def _note_merge(ctx: ToolContext, record_id: str, receipt: Dict[str, Any]) -> No
     fact = {"task_id": str(ctx.task_id or ""), "receipt_id": str(receipt.get("receipt_id") or ""),
             "pr": receipt.get("number"), "merged_at": (receipt.get("outcome") or {}).get("merged_at")}
 
-    def note(record: Dict[str, Any]) -> Dict[str, Any]:
+    def note(record: Dict[str, Any]) -> Dict[str, Any]:  # the revision it writes is named: no later review
         kept = [row for row in record.get(MERGED_UNDER_KEY) or [] if isinstance(row, dict)]
         if any(row.get("receipt_id") == fact["receipt_id"] for row in kept):
             raise RecordUnchanged
-        return {**record, MERGED_UNDER_KEY: [*kept, fact]}
+        return {**record, MERGED_UNDER_KEY: [*kept, {**fact, "revision": int(record.get("revision") or 1) + 1}]}
     try:
         revise_record(ledger_root(ctx), record_id, note)
     except (OSError, ValueError):

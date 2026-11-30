@@ -115,6 +115,7 @@ def test_the_authors_conclusion_by_reference_is_a_free_word_apart_from_every_dec
     assert payload["dispatched"] is False and payload["cost"] == {"usd": 0.0, "unknown": False}
     assert [word["state"] for word in after["author_conclusions"]] == ["abandoned"]
     assert after["author_conclusions"][0]["rationale"] == "The variant was dropped for the simpler design."
+    assert after["author_conclusions"][0]["revision"] == after["revision"]  # a merge card reads no later review
     assert after["author_decision"] == record["author_decision"] and after["verdict"] == record["verdict"]
     assert after["rows"] == record["rows"] and len(load_state(tmp_path).attempts) == attempts
     assert ctx._pending_review_context == {"commit": ""}

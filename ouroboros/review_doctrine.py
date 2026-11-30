@@ -593,6 +593,10 @@ CONCLUSION_STATES = ("abandoned", "merged", "in_work")
 MERGED_UNDER_KEY = "merged_under"
 
 
+def _without_revision(fact: Dict[str, Any]) -> Dict[str, Any]:  # the ledger revision a note wrote is custody
+    return {key: value for key, value in fact.items() if key != "revision"}
+
+
 def _when(text: Any) -> Optional[Any]:
     """An ISO time as an aware UTC moment (a naive one read as UTC), else ``None``: unknown."""
     from datetime import datetime, timezone
@@ -645,8 +649,8 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
             "receipt_id"), "merged_at": outcome.get("merged_at")}) for receipt in receipts
             if ((receipt.get("review") or {}).get("record") or {}).get("record_id") == rid
             and (outcome := receipt.get("outcome") or {}).get("status") == "merged"]
-        facts += [(fact.get("merged_at"), {"by": "merge_receipt", **fact}) for fact in record.get(MERGED_UNDER_KEY) or []
-                  if isinstance(fact, dict)]
+        facts += [(fact.get("merged_at"), {"by": "merge_receipt", **_without_revision(fact)})
+                  for fact in record.get(MERGED_UNDER_KEY) or [] if isinstance(fact, dict)]
         facts += [(row.get("recorded_at"), {"by": "commit_landing", "commit_sha": row["commit_sha"], "recorded_at": row.get(
             "recorded_at")}) for row in record.get(COMMIT_LANDINGS_KEY) or [] if isinstance(row, dict)
             and _OBJECT_NAME.fullmatch(str(row.get("commit_sha") or "")) and (not row.get("candidate_branch")
@@ -654,7 +658,7 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
         words, work, since = reopened(rid)
         if work >= 0:  # after the author's latest word of work another fact counts only when shown to be later
             facts = [(at, fact) for at, fact in facts if since is not None and (_when(at) or since) > since]
-        facts += [(word.get("recorded_at"), {"by": "author", **word}) for word in words[work + 1:]]
+        facts += [(word.get("recorded_at"), {"by": "author", **_without_revision(word)}) for word in words[work + 1:]]
         dated = sorted(((_when(at), n, fact) for n, (at, fact) in enumerate(facts)),
                        key=lambda item: (item[0] is not None, item[0] or 0, item[1]))
         return (dated[-1][0], dated[-1][2]) if dated else None

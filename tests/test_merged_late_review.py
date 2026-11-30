@@ -299,8 +299,9 @@ def test_a_merge_naming_another_works_record_is_noted_on_it_alone_and_changes_no
     """1A RQ1 (Fable F1/F2, Astra F7/F10): a merge naming a record another task reviewed (a parent merging its child's
     change) keeps that merge on the record (``merged_under``), so the owning work's own reading concludes it; the
     merging task's accounts are told by the family alone, so the foreign record enters none of its rows and no gap,
-    and no body returns as news. The note, and the author's later word, change nothing the merge bound: its card
-    reads no later review, while a real later verdict still does. A repeated readback of the receipt notes nothing."""
+    and no body returns as news. The note, and the author's later word, each name the revision they wrote: the card
+    reads no later review from them (RQ1D, Astra D12), while a real later seat settlement still is one, an adviser's
+    own verdict beside an unchanged counted verdict included. A repeated readback of the receipt notes nothing."""
     from ouroboros import review_history_view as view
     from ouroboros.review_doctrine import MERGED_UNDER_KEY
     from ouroboros.review_history import review_dispute_history
@@ -314,18 +315,24 @@ def test_a_merge_naming_another_works_record_is_noted_on_it_alone_and_changes_no
     receipt, = merges._receipts(world)
     noted = review_ledger.load_record(world.root, rid)
     assert noted[MERGED_UNDER_KEY] == [{"task_id": "merge-task", "receipt_id": receipt["receipt_id"], "pr": 7,
-                                        "merged_at": receipt["outcome"].get("merged_at")}]
+                                        "merged_at": receipt["outcome"].get("merged_at"), "revision": noted["revision"]}]
     assert world.ctx._pending_review_context == {"commit": ""}
     rows = view.review_context_updates(world.ctx, families=world.ctx._pending_review_context, messages=[])
     assert [view._review_index_identity(row) for row in rows] == [("commit", "accounts")] and rid not in rows[0]["content"]
     assert not view._resident_view(rows[0]).get("gaps")
     child = review_dispute_history(drive_root=world.root, repo_root=None, task_id="child-task", discover=True)
-    assert child["concluded"][rid] == {"by": "merge_receipt", **noted[MERGED_UNDER_KEY][0]}
+    assert child["concluded"][rid] == {"by": "merge_receipt", **{k: v for k, v in noted[MERGED_UNDER_KEY][0].items()
+                                                                 if k != "revision"}}
     assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"] == {}
-    review_ledger.revise_record(world.root, rid, lambda now: {**now, "author_conclusions": [{
-        "state": "in_work", "rationale": "One more delivery.", "recorded_at": "2099-01-01T00:00:00+00:00"}]})
+    review_ledger.revise_record(world.root, rid, lambda now: {**now, "author_conclusions": [{  # as the writer keeps it
+        "state": "in_work", "rationale": "One more delivery.", "recorded_at": "2099-01-01T00:00:00+00:00",
+        "revision": now["revision"] + 1}]})
     assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"] == {}
     merges._merge(world, review_record_id=rid)
     assert review_ledger.load_record(world.root, rid)["revision"] == noted["revision"] + 1  # the word only
+    review_ledger.revise_record(world.root, rid, lambda now: {**now, "rows": [{"seat_id": "adviser", "status": "responded",
+        "additional": True}], "verdict": {**now["verdict"], "per_row": {"critic": "PASS", "adviser": "FAIL"}}})
+    late = merge_receipts.card_row_projection(world.root, receipt)["late_evidence"]  # the counted verdict still PASS
+    assert late["kind"] == "merge_review" and late["verdict"] == "PASS" and late["revision"] == noted["revision"] + 2
     review_ledger.revise_record(world.root, rid, lambda now: {**now, "verdict": {"aggregate": "FAIL"}})
     assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"]["verdict"] == "FAIL"

@@ -1024,8 +1024,9 @@ def conclude_change(ctx, reference, value):
         raise ValueError("author_conclusion is {state: " + " | ".join(CONCLUSION_STATES) + ", rationale: why}")
     word = {"state": state, "rationale": " ".join(reason.split()), "recorded_at": utc_now_iso(),
             **({"decided_by_task": str(ctx.task_id)} if task != str(ctx.task_id) else {})}
-    try:
-        kept = revise_record(ledger_root(ctx), rid, lambda now: {**now, CONCLUSIONS_KEY: [*(now.get(CONCLUSIONS_KEY) or []), word]})
+    try:  # the revision it writes is named, so a merge card reads no later review from it
+        kept = revise_record(ledger_root(ctx), rid, lambda now: {**now, CONCLUSIONS_KEY: [
+            *(now.get(CONCLUSIONS_KEY) or []), {**word, "revision": int(now.get("revision") or 1) + 1}]})
     except OSError:
         kept = None
     if kept is None:
