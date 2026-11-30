@@ -116,8 +116,11 @@ class PreparedConnection:
             error = self.host._connection_ledger.failures.get(str(self.view.connection_number))
         if error is not None and hasattr(self, 'connection'):
             self.connection['cleanup_failure'] = type(error).__name__
+            # A settled candidate's only record: the host's own code, or the engine's numeric close code, never its text.
+            code = error.code if isinstance(error, RealtimeSetupError) else getattr(getattr(error, 'rcvd', None), 'code', None)
             (getattr(self, 'view', None) or self._fit_source).observe('host', canonical_json({
-                'type': 'call.connection_cleanup_failed', 'error_class': type(error).__name__}))
+                'type': 'call.connection_cleanup_failed', 'error_class': type(error).__name__,
+                **({'code': str(code)} if code is not None else {})}))
 
     async def run(self, consume):
         # The adopted consumer polls before this connection declares its rates. Capture stays in the hub from

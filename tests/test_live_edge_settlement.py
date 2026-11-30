@@ -839,3 +839,26 @@ def test_the_refused_open_fact_promises_no_ending(host_world):
         told = str(host.messages[-1].get("content"))
         assert "opens another as usual" in told and "the call ends only when" not in told, told
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("error,code", [("typed", "rate_limit"), ("close", "1007"), ("route", None)])
+def test_a_settled_candidates_code_reaches_its_cleanup_row(error, code):
+    """The call goes on after a settled candidate, so its row is the only record of why the fresh connection failed
+    (EDGEREV2 Opus N6): the host's own code or the engine's numeric close code, never the engine's text."""
+    import json as _json
+    from types import SimpleNamespace
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.live_connections import PreparedConnection
+    failure = {"typed": RealtimeSetupError("rate_limit", "engine words that stay out"),
+               "close": ConnectionClosedError(Close(1007, "engine words that stay out"), None),
+               "route": OSError(65, "No route to host")}[error]
+    rows = []
+    lease = object.__new__(PreparedConnection)
+    lease.host = SimpleNamespace(_connection_ledger=SimpleNamespace(failures={}))
+    lease.connection, lease.view = {}, SimpleNamespace(connection_number=2, observe=lambda kind, raw: rows.append(raw))
+    task = SimpleNamespace(cancelled=lambda: False, exception=lambda: failure)
+    lease._cleanup_result(task)
+    row = _json.loads(rows[0])
+    assert row.get("code") == code and "engine words" not in rows[0], row
