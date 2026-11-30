@@ -1,0 +1,77 @@
+# One hosted Ubuntu check for #3742 items 5–6. This file lives only on the QA ref.
+# The workflow commit is the generator, never the checkout under test.
+name: G36 focused Ubuntu source navigation
+
+'on':
+  push:
+    branches: [qa/g36-3742-49261a6d-ubuntu]
+
+permissions:
+  contents: read
+
+jobs:
+  focused-ubuntu:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PRODUCT_HEAD: 49261a6d74647e6ef567e9dcd529c8d106a6cccf
+      PRODUCT_BASE: d64a8c3ca7d66850649f8412a1799123209bed40
+      PRODUCT_TREE: 4fe382b0acb25a2d7aa9e795b2512bc6c2850556
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_HEAD }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify product checkout and record the generator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/qa/g36-3742-49261a6d-ubuntu
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_HEAD"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/ci-evidence"
+          printf '%s\n' '{"tier":"selected"}' > "$RUNNER_TEMP/ci-evidence/selection.json"
+          printf 'workflow_sha=%s\npush_sha=%s\nevent=%s\nref=%s\nrun=%s\nattempt=%s\nproduct_head=%s\nproduct_base=%s\nproduct_tree=%s\n' \
+            "$GITHUB_WORKFLOW_SHA" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$PRODUCT_HEAD" "$PRODUCT_BASE" "$PRODUCT_TREE" | tee "$RUNNER_TEMP/ci-evidence/subject.txt"
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Test TypeScript impact, navigation languages, and text search
+        id: navigation
+        timeout-minutes: 12
+        shell: bash
+        run: >-
+          python -m pytest -o addopts='' -q --tb=short --timeout=120
+          -m 'not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet'
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/navigation"
+          tests/test_code_navigation_evidence.py
+          tests/test_code_navigation_languages.py
+          tests/test_polyglot_inventory.py
+          tests/test_code_search_rg.py
+      - name: Check size against the verified product parent
+        id: size
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: bash
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.PRODUCT_BASE }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: >-
+          env -u GITHUB_EVENT_NAME -u GITHUB_REF
+          python -m pytest -o addopts='' -m size_ratchet -q -rs --tb=short
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/size"
+          tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py tests/test_smoke.py
+      - uses: ./.github/actions/test-evidence
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        with:
+          name: g36-3742-ubuntu
+          passes: navigation=${{ steps.navigation.outcome }} size=${{ steps.size.outcome }}
