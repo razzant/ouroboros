@@ -259,6 +259,18 @@ def _instance_count(rows, schemas) -> int:
             held.close()
 
 
+def exact_view_fits(rows, schemas, usable: Optional[int], start: Any) -> bool:
+    """Whether the serving instance's exact count of a minimum view an estimate refused (``rescued_start``) is within
+    ``usable``, before the round's own lines its send adds and counts. ``start`` (the start's request forms) holds the
+    one such count a start asks: the same rows again reuse it, other rows are not counted. Images, a busy slot or a
+    server that cannot count leave the refusal standing."""
+    asked = getattr(start, "exact_view", None)
+    if usable is None or messages_carry_native_images(rows) or (asked is not None and asked[0] != rows):
+        return False
+    start.exact_view = (rows, asked[1] if asked else _instance_count(rows, schemas))
+    return 0 < start.exact_view[1] <= usable
+
+
 def estimate_context_prompt_tokens(
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]] = None,

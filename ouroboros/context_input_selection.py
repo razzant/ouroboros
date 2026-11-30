@@ -496,19 +496,31 @@ def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
 
 
 def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit: Any, preferred: str,
-                  fit: Callable[[str], Tuple[Any, str]]) -> Tuple[Any, str, Dict[str, str]]:
+                  fit: Callable[..., Tuple[Any, str]], local: Any = None) -> Tuple[Any, str, Dict[str, str]]:
     """The start a physical refusal of the whole input leaves: ``(contents, mode, {mode: delivered input JSON})``.
 
     Physical rescue only (owner 2026-10-13, #1527): an exact source replaces the whole input only when no view of the
     known window holds it; a room-only shortfall, the directly required handbook, an unusable source or an unfit
-    rescue names the start (7A). An own-clock wake's bound deliveries come first, in every mode: its projection, then,
-    after that too proves physically unfit, its bare pointer (``wake_projection_inputs``); owner-Nano's exact input
-    pointer stays the last rescue (``task_input_pointer``).
+    rescue names the start (7A). On a local route (``local``: the start's request forms and usable input) the owner-Nano
+    minimum view the estimate refused is first counted once by the serving instance and, when that exact count fits,
+    sent with the whole input (owner 15.11, 28.11: the minimum Nano view is priced by an exact count on this computer).
+    An own-clock wake's bound deliveries come next, in every mode: its projection, then, after that too proves
+    physically unfit, its bare pointer (``wake_projection_inputs``); owner-Nano's exact input pointer stays the last
+    rescue (``task_input_pointer``).
     """
     from ouroboros.context_fit import MinimumViewUnfit
 
     if not unfit.physical or unfit.required_book_tokens:
         raise unfit
+    if local and preferred == "nano" and unfit.memory_measured:  # a view that drew memory, never the core alone
+        from ouroboros.context_fit import _request_rows
+        from ouroboros.context_measurement import exact_view_fits
+
+        (forms, usable), (contents, mode) = local, fit(user_content_json, refuse_by_estimate=False)
+        system, _facts, data = contents[mode]
+        rows = _request_rows(system, user_content_json, forms.core.supplementary_messages_json, room_data=data)
+        if exact_view_fits(rows, forms.schemas(mode), usable, forms):
+            return contents, mode, {}
     refused = None
     for wake in wake_projection_inputs(task):
         try:

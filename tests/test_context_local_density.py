@@ -565,3 +565,98 @@ def test_a_cold_start_count_keeps_the_first_settled_send_beside_it(routes, tmp_p
     ratio, basis = ce.resolve_main_token_density(tmp_path, local, "local-model", estimate_tokens=52_252,
                                                  view_kind="owner_turn")
     assert basis == "fresh_route_usage" and ratio == pytest.approx(70_105 / 52_252)
+
+
+def _dense_first(counted, first, later):
+    """A tokenizer at ``first`` density over the estimator's characters for its first count, ``later`` after it."""
+    def tokens(payload):
+        counted.append(payload)
+        chars = context.estimate_context_prompt_tokens(payload["messages"], payload.get("tools") or [],
+                                                       provider="local", chars=True)
+        return math.ceil(chars / 4 * (first if len(counted) == 1 else later))
+    return tokens
+
+
+def _refused_by_its_estimate(monkeypatch, tmp_path):
+    """A seeded owner-Nano start whose minimum view the fit refuses by its estimate (a mark of 1 800 gibberish lines),
+    every refusal it raises, that view's estimator tokens (a probe's: its cold witness refuses even the pointer) and
+    the usable input."""
+    from ouroboros import context_input_selection as selection
+
+    refusals, rescue = [], selection.rescued_start
+    monkeypatch.setattr(selection, "rescued_start", lambda *args, **kw: refusals.append(args[3]) or rescue(*args, **kw))
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=1_800)
+    _instance(monkeypatch, _exact(_dense_first([], 3.0, 9.0)))
+    try:
+        _start(env, core, task, ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL))()
+    except context_fit.MinimumViewUnfit:
+        pass
+    [unfit] = refusals
+    assert unfit.memory_measured and unfit.deficit_tokens > 0
+    return env, core, task, refusals, unfit.raw_input_tokens, unfit.window_tokens - unfit.response_reserve_tokens
+
+
+def test_an_estimate_refusing_the_minimum_nano_view_by_a_little_leaves_it_to_one_exact_count(
+        routes, monkeypatch, tmp_path):
+    """Owner 15.11 and 28.11: the minimum Nano view is priced by an exact count on this computer. A cold witness denser
+    than the folded view refuses it by about a hundred tokens; the instance counts that view once, it fits, and the work
+    goes whole (r10: marked/gemma4 moved it to a source instead, its 15 096 tokens and the outline gone from the send)."""
+    local, _remote, _foreign = routes
+    env, core, task, refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted, density = [], (usable + 100) / view
+    _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.98)))
+    plan = _start(env, core, task, local)()
+    assert 0 < refusals[-1].deficit_tokens <= 200  # the estimate refused it, by about a hundred tokens
+    assert plan.projection("nano").user_content_json is None and len(counted) == 2
+    assert json.loads(core.user_content_json) in _flat(counted[1]["messages"])  # the count saw the whole work
+    assert "[Exact task input source]" not in _flat(plan.messages_for("nano"))
+
+
+@pytest.mark.parametrize("answer", ["over", "busy", "inexact"])
+def test_a_minimum_view_its_count_does_not_admit_keeps_the_pointer_rescue(routes, monkeypatch, tmp_path, answer):
+    """Counted over the usable input, a busy slot, a server that cannot count it exactly: the refusal stands and the
+    exact input source replaces the work, as before; the view is never counted twice."""
+    from ouroboros import model_concurrency
+
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted, density = [], (usable + 100) / view
+    measure = _exact(_dense_first(counted, density, density * (1.02 if answer == "over" else 0.98)))
+    if answer == "busy":  # a generation holds the owner's one slot by the time the view is counted
+        tried = model_concurrency._attempt_measurement_slot
+        monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+        monkeypatch.setattr(model_concurrency, "_attempt_measurement_slot",
+                            lambda *args, **kw: None if counted else tried(*args, **kw))
+    _instance(monkeypatch, measure if answer != "inexact" else
+              lambda payload, **kw: {**measure(payload, **kw), "input_is_exact": len(counted) == 1})
+    plan = _start(env, core, task, local)()
+    assert plan.projection("nano").user_content_json.startswith('"[Exact task input source]')
+    assert len(counted) == (1 if answer == "busy" else 2)
+
+
+def test_a_remote_route_keeps_its_estimates_refusal_without_asking_the_instance(routes, monkeypatch, tmp_path):
+    """Only the local route's serving instance counts what it sends: a remote route's refused minimum view keeps the
+    pointer rescue, and no local count is asked."""
+    _local, remote, _foreign = routes
+    env, core, task, refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    asked = []
+    _instance(monkeypatch, _exact(_dense_first(asked, 1.0, 1.0)))
+    rows, memory_chars = context_fit._whole_request(core, None, "nano")
+    size = context.estimate_context_prompt_tokens(rows, [], provider="openai", chars=True) // 4 + memory_chars // 4
+    ce.record_token_density(tmp_path, MODEL, prompt_chars=size * 4, prompt_tokens=math.ceil(size * (usable + 100) / view),
+                            route_fp=remote, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    plan = _start(env, core, task, remote, provider="openai")()
+    assert len(refusals) == 2 and refusals[-1].deficit_tokens > 0 and not asked
+    assert plan.projection("nano").user_content_json.startswith('"[Exact task input source]')
+
+
+def test_a_start_asks_at_most_one_exact_count_of_a_refused_view(monkeypatch):
+    """The start's forms hold the one count: the same rows again reuse it, other rows and images are not counted."""
+    asked = []
+    monkeypatch.setattr(context_measurement, "_instance_count", lambda rows, schemas: asked.append(rows) or 70_000)
+    start, rows = SimpleNamespace(), [{"role": "user", "content": "work"}]
+    image = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+    assert not context_measurement.exact_view_fits(image, [], 71_808, start) and not asked
+    assert context_measurement.exact_view_fits(rows, [], 71_808, start) and len(asked) == 1
+    assert not context_measurement.exact_view_fits(rows, [], 69_999, start) and len(asked) == 1  # the same count
+    assert not context_measurement.exact_view_fits([*rows, *rows], [], 71_808, start) and len(asked) == 1

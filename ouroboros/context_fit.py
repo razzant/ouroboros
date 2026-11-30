@@ -928,7 +928,7 @@ def _mode_host_receipts(selected: str, form_mode: str, rows: Iterable[Mapping[st
 def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...]], user_content_json: str, *, preferred: str,
                       tool_schemas: Optional[List[Dict[str, Any]]], window_tokens: int, known_window: bool, output_reserve: int,
                       ratio: float, start: Optional[str] = None, resident: bool = False,
-                      current_messages: Optional[List[Dict[str, Any]]] = None,
+                      current_messages: Optional[List[Dict[str, Any]]] = None, refuse_by_estimate: bool = True,
                       kept: Optional[Mapping[str, Any]] = None, saving: Optional[Mapping[str, int]] = None,
                       select: Optional[str] = None, kept_sections: Optional[Mapping[str, Iterable[Mapping]]] = None,
                       working_reserve_tokens: Optional[int] = None, window_record: Optional[WindowRecord] = None, work_room_levels: int = 1,
@@ -1198,7 +1198,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     compare_wire = held_heads or running or whole_core.development_required or nano_tools is not None or tool_frames is not None
     if last is not None and (stays or compare_wire and wire_room(shown) <= last[-2]):
         sent, fixed, reserve, window, boundary, allowances, receipts, shown, _, mode = last
-    if kept is None and not cold_resume and current_messages is None and overflows(shown):  # a cold restore still reconciles its saved tools
+    if refuse_by_estimate and kept is None and not cold_resume and current_messages is None and overflows(shown):  # a cold restore still reconciles its saved tools
         core_alone = overflows()  # then a Nano frame without held heads rendered no memory (the loop's cold skip)
         from ouroboros.context_view_facts import refusal_parts  # names what the refused request holds
         raise MinimumViewUnfit("Core, assignment, resident control tools and work room cannot fit" if core_alone
@@ -1449,7 +1449,8 @@ def build_context_fit_plan(
             # Physical rescue only (owner 2026-10-13, #1527): an exact source replaces the whole input only when no view
             # of the known window holds it, a wake's bound projection first (``context_input_selection.rescued_start``).
             from ouroboros.context_input_selection import rescued_start
-            return rescued_start(env, task, core.user_content_json, unfit, preferred, lambda text: project(state, text))
+            return rescued_start(env, task, core.user_content_json, unfit, preferred, lambda text, **kw: project(state, text, **kw),
+                                 local=(forms, state.window_record.usable) if state.route.get("provider") == "local" else None)
 
     early = isinstance(route_resolver, RouteQuestion)  # it times its own wait (``fit.route_wait``) and read
     state = frame(*answer(lambda: route_resolver(task, allow_fetch=True) if early else timed(
