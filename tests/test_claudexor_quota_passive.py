@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 import logging
+import os
 import re
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -873,9 +874,11 @@ def test_mid_flight_account_change_fences_every_joined_passive_caller_and_error_
         return shared, owner
 
     monkeypatch.setattr(claudexor_passive, "_acquire_in_flight", spy_acquire)
+    quota_calls = []
 
     def hold_quota(_request):
-        if not release.is_set():
+        quota_calls.append(1)
+        if len(quota_calls) == 1:
             quota_entered.set()
             assert release.wait(10)
 
@@ -891,9 +894,25 @@ def test_mid_flight_account_change_fences_every_joined_passive_caller_and_error_
             "profiles": [{**_NAMED, "profile": {**_NAMED["profile"], "enabled": False}}],
             "harnessAccounts": [], "accountPools": [],
         }
-        release.set()
+        # Both sync and HTTP post-write callers must use the new revision key BEFORE the pre-write read finishes.
         post_write = pool.submit(claudexor_passive._quota_payload)
-        fenced_a, fenced_b, fresh = first.result(5), second.result(5), post_write.result(5)
+        fresh = post_write.result(5)
+        import asyncio
+        from starlette.requests import Request
+
+        async def _http_after_write():
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            req = Request({"type": "http", "method": "GET", "path": "/api/claudexor/status",
+                           "query_string": b"view=quota", "headers": []}, receive)
+            return json.loads((await api_claudexor_status(req)).body)
+
+        fresh_http = asyncio.run(_http_after_write())
+        assert fresh_http["reads"] == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
+        assert fresh_http["profiles"]["profiles"][0]["profile"]["enabled"] is False
+        release.set()
+        fenced_a, fenced_b = first.result(5), second.result(5)
 
     for fenced in (fenced_a, fenced_b):
         assert fenced["reads"] == {"catalog": "not_read", "accounts": "not_read", "quota": "ok"}
@@ -1011,7 +1030,7 @@ def test_simultaneous_http_quota_requests_coalesce_on_loop_before_thread_dispatc
 
 
 def test_cancelling_an_async_http_waiter_never_cancels_the_shared_passive_read(passive_engine):
-    """An HTTP ?view=quota follower joining an in-flight Future via asyncio.shield cannot cancel the shared read."""
+    """Cancelling the HTTP leader or an HTTP follower never cancels the shared physical read for surviving waiters."""
     import asyncio
     from starlette.requests import Request
 
@@ -1039,17 +1058,74 @@ def test_cancelling_an_async_http_waiter_never_cancels_the_shared_passive_read(p
         cancelled_follower = asyncio.create_task(api_claudexor_status(req()))
         surviving_follower = asyncio.create_task(api_claudexor_status(req()))
         await asyncio.sleep(0.02)
+        leader_task.cancel()
         cancelled_follower.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader_task
         with pytest.raises(asyncio.CancelledError):
             await cancelled_follower
         release.set()
-        r1, r2 = await asyncio.gather(leader_task, surviving_follower)
-        return json.loads(r1.body), json.loads(r2.body)
+        r2 = await surviving_follower
+        return json.loads(r2.body)
 
     def assert_wait(ev):
         assert ev.wait(5)
 
-    b1, b2 = asyncio.run(scenario())
-    assert b1["reads"]["quota"] == "ok" and b2["reads"]["quota"] == "ok"
-    assert b1["quota"] == ENGINE_FRESHNESS_QUOTA["snapshots"] == b2["quota"]
+    b2 = asyncio.run(scenario())
+    assert b2["reads"]["quota"] == "ok"
+    assert b2["quota"] == ENGINE_FRESHNESS_QUOTA["snapshots"]
     assert [path for _, path, _ in engine.calls if path == "/v2/quota"] == ["/v2/quota"]
+
+
+def _fork_child_passive_probe(conn) -> None:
+    """Top-level picklable entry for the fork-reset test."""
+    in_flight_after_fork = len(claudexor_passive._PASSIVE_IN_FLIGHT)
+    payload = claudexor_passive._quota_payload()
+    conn.send((in_flight_after_fork, payload["reads"]))
+    conn.close()
+
+
+@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="POSIX fork reset only applies where os.fork exists")
+def test_forked_worker_resets_inherited_passive_in_flight_registry(passive_engine):
+    """A worker started under OUROBOROS_WORKER_START_METHOD=fork while a parent passive quota read is in flight
+    starts with an empty _PASSIVE_IN_FLIGHT registry and fresh lock instead of hanging on the parent's Future."""
+    import multiprocessing as mp
+
+    engine = passive_engine
+    engine.provision()
+    engine.state["responses"]["/v2/quota"] = deepcopy(ENGINE_FRESHNESS_QUOTA)
+    quota_entered, release = Event(), Event()
+    parent_pid = os.getpid()
+
+    def hold_parent_only(_request):
+        if os.getpid() == parent_pid and not release.is_set():
+            quota_entered.set()
+            assert release.wait(10)
+
+    engine.state["hooks"]["/v2/quota"] = hold_parent_only
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        parent_call = pool.submit(claudexor_passive._quota_payload)
+        assert quota_entered.wait(5)
+        assert len(claudexor_passive._PASSIVE_IN_FLIGHT) == 1
+        ctx = mp.get_context("fork")
+        recv_conn, send_conn = ctx.Pipe(duplex=False)
+        proc = ctx.Process(target=_fork_child_passive_probe, args=(send_conn,))
+        proc.start()
+        send_conn.close()
+        try:
+            assert recv_conn.poll(5), "forked child hung waiting on inherited parent Future"
+            child_in_flight, child_reads = recv_conn.recv()
+            proc.join(timeout=5)
+            assert proc.exitcode == 0
+        finally:
+            release.set()
+            recv_conn.close()
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=2)
+        parent_payload = parent_call.result(5)
+
+    assert child_in_flight == 0
+    assert child_reads == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
+    assert parent_payload["reads"] == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
+    assert claudexor_passive._PASSIVE_IN_FLIGHT == {}

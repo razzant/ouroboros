@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import os
 import sys
 import threading
 import time
@@ -34,6 +35,17 @@ _SAMPLE_SEC = 60.0
 _last_sample: tuple[float, str] | None = None
 _PASSIVE_LOCK = threading.Lock()
 _PASSIVE_IN_FLIGHT: dict[tuple[str, str | None, str, int], Future] = {}
+
+
+def _after_fork_in_child() -> None:
+    """Only the forking thread survives a fork (``OUROBOROS_WORKER_START_METHOD=fork``): a lock or Future
+    from the parent has no producer here, so the child starts with a fresh lock and empty registry."""
+    global _PASSIVE_LOCK, _PASSIVE_IN_FLIGHT
+    _PASSIVE_LOCK, _PASSIVE_IN_FLIGHT = threading.Lock(), {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _account_revision() -> int:
