@@ -9,6 +9,7 @@ import re
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._phone_room_shared import VIEWPORT
 from tests.settings_browser_helpers import open_settings
 from tests.test_design_system_gate_browser import PROJECTS, rest, save_evidence, seed_page, settle
 from tests.ui_clipboard_sink import INSTALL, recorded
@@ -2130,3 +2131,97 @@ def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_
             and sheet['top'] < own['bottom']), ('at its own place the stack would cross the sheet', facts)
     assert facts['open']['stack']['top'] >= sheet['bottom'] and facts['open']['notices'] == ['A page notice.'], facts
     assert facts['closed']['stack']['top'] == pytest.approx(own['top'], abs=1), facts
+
+
+# Twenty saved messages that hold "reeds" (GET /api/chat/search, a page as chat_search.py answers it): the sheet's list
+# fills to its own bound.
+REEDS = {'candidates': [{'history_id': f'reeds-{i}', 'row_address': f'reeds-{i}', 'ts': f'2026-11-01T10:{i:02d}:00+00:00',
+                         'role': 'assistant', 'text': f'Reeds by the water, note {i}.'} for i in range(20)],
+         'next_cursor': None, 'has_more': False, 'searched': {'beginning': True}}
+
+# The page's stack with its notices (each one's action and close: on the screen the room reads, and taking a press at
+# its centre) and the room's open search with its close, as laid out.
+PLACED = """() => {
+    const box = (el) => (el && el.getClientRects().length ? el.getBoundingClientRect().toJSON() : null);
+    const hit = (el) => { const r = box(el); if (!r) return false;
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return Boolean(at) && el.contains(at); };
+    const stack = document.getElementById('toast-stack'), sheet = document.querySelector('#page-chat .chat-find:not([hidden])');
+    const close = sheet?.querySelector('.chat-find-close');
+    return { screen: visualViewport.height, stack: stack.firstElementChild ? box(stack) : null, scroll: stack.scrollTop,
+        sheet: box(sheet), close: { box: box(close), hit: hit(close) }, panel: box(document.getElementById('project-panel')),
+        notices: [...stack.querySelectorAll('.toast:not(.is-hiding)')].map((toast) => ({ box: box(toast),
+            parts: [...toast.querySelectorAll('.toast-action, .toast-dismiss')].map((el) => ({ box: box(el), hit: hit(el) })) })) };
+}"""
+FRAMES = '() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))'
+
+
+def _room(toast_ui, width, height, *scripts, search=None):
+    page = seed_page(toast_ui, width, height)
+    for script in scripts:
+        page.add_init_script(script)
+    if search:
+        page.route('**/api/chat/search?*', lambda route: route.fulfill(json=search))
+    page.goto(toast_ui['url'] + '/')
+    page.wait_for_selector('#chat-input', state='attached')
+    settle(page)
+    _settle_room(page)
+    return page
+
+
+def _notice(page, text, action=False):
+    page.evaluate("""async ([text, action]) => { const { showToast } = await import('/static/modules/toast.js');
+        showToast(text, 'info', { ttl: 0, haptic: false, ...(action ? { action: { label: 'Open', run() {} } } : {}) }); }""",
+                  [text, action])
+
+
+def _search(page, words=''):
+    page.keyboard.press('ControlOrMeta+f')
+    page.wait_for_selector('#page-chat .chat-find:not([hidden])')
+    if words:
+        page.locator('#page-chat .chat-find-input').fill(words)
+        page.wait_for_function("() => document.querySelectorAll('#page-chat .chat-find-results [data-find-index]').length === 20")
+    page.evaluate(FRAMES)
+
+
+def _whole_on_screen(facts):
+    """Every notice, its action and its close lie on the screen the room reads and take a press; nothing hangs below."""
+    for notice in facts['notices']:
+        assert notice['box']['top'] >= -0.5 and notice['box']['bottom'] <= facts['screen'] + 0.5, ('the notice on screen', facts)
+        for part in notice['parts']:
+            assert part['hit'] and part['box']['bottom'] <= facts['screen'] + 0.5, ('its action and close reached', facts)
+    assert facts['stack']['bottom'] <= facts['screen'] + 0.5, ('the column ends on the screen', facts)
+
+
+def test_a_lowered_stack_keeps_its_notice_whole_on_screen(toast_ui, tmp_path):
+    """Below an open room sheet the page's notices stand only as far as the screen leaves room for a whole notice
+    (toast.js): with a phone's keyboard up beside a search full of matches, the notice, its action and its close stay
+    on the screen and take presses, and the search's own close is not covered; with the screen whole again the notice
+    stands below the sheet."""
+    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
+    name = f'toast-lowered-whole-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        _notice(page, 'A page notice with a way on.', action=True)
+        page.evaluate(FRAMES)
+        facts['own'] = page.evaluate(PLACED)
+        _search(page, 'reeds')
+        facts['room'] = page.evaluate(PLACED)
+        page.evaluate('window.__viewport(295)')  # the keyboard up: the room reads 295 px of the screen
+        page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim() === '295px'")
+        page.evaluate(FRAMES)
+        facts['keyboard'] = page.evaluate(PLACED)
+        setup_browser.capture(page, f'{name}-keyboard')
+        page.evaluate('window.__viewport(667)')
+        page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim() === '667px'")
+        page.evaluate(FRAMES)
+        facts['down'] = page.evaluate(PLACED)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    own, keyboard = facts['own'], facts['keyboard']
+    for phase in ('room', 'down'):
+        assert facts[phase]['stack']['top'] >= facts[phase]['sheet']['bottom'], ('with room, below the sheet', phase, facts)
+    assert keyboard['sheet']['bottom'] > keyboard['screen'], ('the case: the sheet reaches past the screen', facts)
+    _whole_on_screen(keyboard)
+    assert keyboard['close']['hit'], ("the search's own close is not covered", facts)
+    assert keyboard['stack']['top'] >= own['stack']['top'] - 0.5, ('never above its own corner', facts)

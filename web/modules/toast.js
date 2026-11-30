@@ -94,11 +94,11 @@ export function modalNotice(origin, page = showToast) {
 }
 
 // A room's own sheet under its bar (its search, its work list, its consciousness sheet: `noticesBelow`) is the room's
-// layer over the page's corner: while the page's stack would cross an open one, the stack stands below it, and back at
-// its own place once the sheet closes, shrinks or moves away; the column's own bound (style.css) makes it scroll when
-// the screen left below is short. Measured where the stack stands of itself, so no placement feeds on its own result.
-// One watch over every such sheet: its box changes as it opens, closes, grows with its contents or follows the window;
-// a sheet that arrives sliding is read again where its arrival ends.
+// layer over the page's corner: while the page's stack would cross an open one, the stack stands below it, as far as
+// the screen leaves room for a whole notice, and back at its own place once the sheet closes, shrinks or moves away.
+// Measured where the stack stands of itself, so no placement feeds on its own result. One watch over every such sheet:
+// its box changes as it opens, closes, grows with its contents or follows the window; a sheet that arrives sliding is
+// read again where its arrival ends.
 const sheets = new Set();
 let sheetWatch = null, placing = false, lowered = false;
 
@@ -113,7 +113,14 @@ function placeStack() {
         .filter((box) => box.left < at.right && at.left < box.right && box.top < at.bottom && at.top < box.bottom)
         .map((box) => box.bottom);
     lowered = below.length > 0;
-    if (lowered) stack.style.setProperty('--toast-top', `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`);
+    if (!lowered) return;
+    // The column's own bound (style.css) ends it above the screen's bottom: below the sheet the stack goes only as far
+    // as that leaves its tallest notice whole, so a short screen (a phone's keyboard up) keeps every notice, its action
+    // and its close on it, over the sheet's far end, and the column scrolls the rest.
+    const shown = [...stack.children].filter((toast) => !toast.classList.contains('is-hiding'));
+    const room = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight) - Math.max(0, ...shown.map((t) => t.offsetHeight));
+    const under = `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`;
+    stack.style.setProperty('--toast-top', Number.isFinite(room) ? `clamp(${at.top}px, ${under}, ${Math.floor(room)}px)` : under);
 }
 
 // Watches answer in the next frame, never inside their own delivery (a stack resized there is a resize loop).
