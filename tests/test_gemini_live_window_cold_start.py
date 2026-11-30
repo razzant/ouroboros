@@ -160,7 +160,7 @@ def test_the_adapter_states_its_window_and_wire_numbers(host_world, packages):
     assert session.engine_input_tokens == 131_072 and not hasattr(session, 'cold_token_density')
 
 
-def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None):
+def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None, offset=0):
     """A new install's real call start (its memory can fold) with the call instructions padded to ``size`` units,
     through the adapter's own session candidate; returns the evidence and what the floor rung was asked."""
     from dataclasses import replace
@@ -173,16 +173,17 @@ def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None):
         return real_view(*args, **kwargs)
 
     def candidate(host, factory, options, **kwargs):
+        options = replace(options, instructions=(options.instructions or '') + 'y' * offset)
         real_candidate(host, factory, options, **kwargs)  # the first send's own view, then the padded start
+        if density:  # calibrate against the wire the candidate will send: its density and its regenerated room fact
+            monkeypatch.setattr(realtime_setup, '_session_density', lambda *a: (density, 'fresh_route_usage'))
         for _ in range(12):
             delta = size - realtime_setup.measure_session_wire(host, host.plan, host.messages, host.schemas, factory,
-                options, _room_fact=False)[2]['fit']['measurement']['raw_input_tokens']
+                options, _room_fact=True)[2]['fit']['measurement']['raw_input_tokens']
             if not delta:
                 break
             text = options.instructions or ''
             options = replace(options, instructions=text + ' x' * (delta * 2) if delta > 0 else text[:delta * 4])
-        if density:
-            monkeypatch.setattr(realtime_setup, '_session_density', lambda *a: (density, 'fresh_route_usage'))
         asked.clear()
         return real_candidate(host, factory, options, **kwargs)
     monkeypatch.setattr(context_fit, '_view_projections', view)
@@ -193,10 +194,12 @@ def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None):
     return evidence, [row for row in asked if row[0]]
 
 
-def test_a_measured_refusal_keeps_its_slack(tmp_path, monkeypatch, host_world):
+@pytest.mark.parametrize('offset', [0, 1, 2, 3])
+def test_a_measured_refusal_keeps_its_slack(tmp_path, monkeypatch, host_world, offset):
     """The owner's rule (L33): after a refusal at a measured density the floor is asked for the excess plus the slack
     (one eighth of the window, 14,750), both at that density."""
-    evidence, asked = _memory_shaped_start(tmp_path, monkeypatch, host_world, 95_000, density=1.17)
+    evidence, asked = _memory_shaped_start(tmp_path, monkeypatch, host_world, 95_000, density=1.17, offset=offset)
+    assert evidence['recovery'][0]['before_tokens'] == math.ceil(95_000 * 1.17), evidence['recovery']  # exactly 95,000
     saving, slack, ratio = asked[0]
     print('L33_ASKED', asked, evidence.get('recovery'), flush=True)
     assert ratio == 1.17 and abs(slack * 1.17 - 14_750) <= 1.17, asked
