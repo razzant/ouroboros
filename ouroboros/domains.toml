@@ -643,6 +643,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/source_retention.py" = "D16"
 "ouroboros/evidence_packs.py" = "D16"
 "ouroboros/evidence_packer.py" = "D16"
+"ouroboros/unpack_evidence.py" = "D16"  # the standalone restore script written beside the packs
 "ouroboros/onboarding_wizard.py" = "D12"
 "ouroboros/openai_chat_custom.py" = "D02"
 "ouroboros/openai_chat_dispatch.py" = "D02"

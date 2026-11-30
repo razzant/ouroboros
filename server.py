@@ -88,7 +88,6 @@ from ouroboros.server_liveness import (  # noqa: F401
 from ouroboros.server_liveness import BOOT, start_boot_coordinator, wait_event
 from ouroboros.server_maintenance import (  # noqa: F401
     bind_body_lifespan,
-    _migrate_startup_cancel_latches,
     _startup_worker_pids,
     _installed_skill_names,
     _periodic_supervisor_maintenance,
