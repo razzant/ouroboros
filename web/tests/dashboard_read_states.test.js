@@ -878,7 +878,7 @@ test('Logs keeps a subagent\'s id off its closed card: its role, model and event
     assert.equal(row.querySelector('.log-name').textContent, 'Reviewer · agent model example-model — running');
 });
 
-test('Logs says a place\'s event came from a place and names no task; a task\'s message keeps its sender in the opened row', async (t) => {
+test('Logs says a place\'s event came from a place and names the task that sent it, never the unknown sentinel', async (t) => {
     const { mount, routes, ws } = setup(t);
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
     initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
@@ -888,7 +888,10 @@ test('Logs says a place\'s event came from a place and names no task; a task\'s 
     const reply = { type: 'task_message_injected', task_id: 'asking-task', source_task_id: 'unknown', provenance: 'place_event',
         relayed_from_task_id: '', text_preview: 'A peer reply', ts: '2026-11-26T13:00:00Z' };
     ws.emit('log', { data: reply });
-    ws.emit('log', { data: { ...reply, task_id: 'peer-reader', source_task_id: 'sender-9', provenance: 'peer_task', ts: '2026-11-26T13:00:01Z' } });
+    // An ordinary place arrival (place_intake.py): the same provenance, its source the task that took the arrival.
+    ws.emit('log', { data: { ...reply, task_id: 'arrival-reader', source_task_id: 'arrival-task-17', text_preview: 'A place arrival',
+        ts: '2026-11-26T13:00:01Z' } });
+    ws.emit('log', { data: { ...reply, task_id: 'peer-reader', source_task_id: 'sender-9', provenance: 'peer_task', ts: '2026-11-26T13:00:02Z' } });
     await settle();
     const entries = mount.querySelector('#log-entries');
     const opened = (id) => {
@@ -902,6 +905,9 @@ test('Logs says a place\'s event came from a place and names no task; a task\'s 
     assert.equal(placeWords, 'Message received from a place');
     assert.doesNotMatch(placeFacts, /from task|unknown/, 'no task sent it: no task is named');
     assert.match(placeFacts, /provenance place_event$/);
+    const [arrivalWords, arrivalFacts] = opened('arrival-reader');
+    assert.equal(arrivalWords, 'Message received from a place');
+    assert.match(arrivalFacts, / · from task arrival-task-17 · provenance place_event$/, 'the task that handed it on, by value');
     const [peerWords, peerFacts] = opened('peer-reader');
     assert.equal(peerWords, 'Message from another task');
     assert.match(peerFacts, / · from task sender-9 · provenance peer_task$/, 'a task that sent it is named by value');

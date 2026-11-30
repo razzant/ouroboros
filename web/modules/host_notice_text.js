@@ -145,8 +145,8 @@ export function agentNoteSignature(evt) {
 
 /** The receiver's mailbox delivery names its program, host or task source. The live block names a task source by
  * value and localizes its labels; the Logs tab says "another task" and leaves the sending task's id (`task`) to its
- * opened row (owner 27.11.2026: ids leave the collapsed line), and says a place's event (a peer's answer to a letter,
- * `place_event` provenance, no sending task) came from a place. */
+ * opened row (owner 27.11.2026: ids leave the collapsed line), and says a place's event (`place_event` provenance: an
+ * arrival the task that took it hands on, or a peer's answer to a letter, which no task sent) came from a place. */
 export function taskMessagePresentation(evt, { localized = false } = {}) {
     const source = evt.source_task_id ? String(evt.source_task_id)
         : localized ? tr('task.progress.another_task', 'another task') : 'another task';
@@ -156,7 +156,7 @@ export function taskMessagePresentation(evt, { localized = false } = {}) {
         : localized ? fmt('Message from task {source}', { source })
             : place ? tr('logs.message.from_place', 'Message received from a place')
                 : tr('logs.message.from_another_task', 'Message from another task'));
-    return { headline, senderKey: note || source, task: note || host || place ? '' : sendingTask(evt) };
+    return { headline, senderKey: note || source, task: note || host ? '' : sendingTask(evt) };
 }
 
 /** A host notice's line, the one its server assembled for every reader (`notice.line`); '' for any other row. */

@@ -41,13 +41,17 @@ test('a refused task-authored message carries the host reason and warns', () => 
 });
 
 
-test('a place\'s event names no sending task in Logs: an unknown sender is no task\'s id, a real one is kept', () => {
+test('a place\'s event in Logs names the task that sent it, never the unknown sentinel: a real sender is kept', () => {
     // A peer's answer to a letter as the supervisor logs it (gateway/peer_letters_api.py: place_event provenance, no
     // sending task; owner_mailbox.deliver_task_message: the "unknown" sentinel; supervisor/telemetry_events.py: the row).
     const reply = { type: 'task_message_injected', task_id: 'asking-task', source_task_id: 'unknown', provenance: 'place_event',
         relayed_from_task_id: '', text_preview: 'A peer reply' };
     const place = summarizeLogEvent(reply);
     assert.deepEqual([place.headline, place.meta], ['Message received from a place', ['provenance place_event']]);
+    // An ordinary place arrival: place_intake.py writes the same provenance with the task that took the arrival and hands
+    // it on as its source; the opened row keeps that task by value beside the place's words.
+    const arrival = summarizeLogEvent({ ...reply, source_task_id: 'arrival-task-17', text_preview: 'A place arrival' });
+    assert.deepEqual([arrival.headline, arrival.meta], ['Message received from a place', ['from task arrival-task-17', 'provenance place_event']]);
     // Any other provenance with the sentinel: "another task", and no fact that reads the sentinel as an id.
     const unnamed = summarizeLogEvent({ ...reply, provenance: 'ancestor_task' });
     assert.deepEqual([unnamed.headline, unnamed.meta], ['Message from another task', ['provenance ancestor_task']]);
