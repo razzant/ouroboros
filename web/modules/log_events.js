@@ -101,16 +101,16 @@ function isSubagentEvent(evt) {
 
 // The child card's headline is its identity, not its status: `role · model`
 // (or `Subagent · model` when the role is unknown). The status lives in the
-// card's chip, so no ` — Done` suffix, and the short task id is never part of
-// the compact form — chat.js appends it for twins at render time. Logs keep
-// the full diagnostic form (`role · model (id) — status`).
-function subagentHeadline(sid = '', role = '', label = '', model = '', { full = false } = {}) {
-    const shortId = String(sid || '').slice(0, 8);
+// card's chip, so no ` — Done` suffix, and the task id is never part of the
+// compact form — chat.js appends it for twins at render time. Logs keep the
+// full form (`role · agent model … — status`); there too the task's id is a fact
+// of the opened card, never on a line (owner 27.11.2026).
+function subagentHeadline(role = '', label = '', model = '', { full = false } = {}) {
     const cleanRole = String(role || '').trim() || 'Subagent';
     const suffix = full && label ? ` — ${label}` : '';
     // Show the resolved model compactly NEXT TO the role (e.g. "planning-scout · gemini-3.5-flash").
     const modelPart = full && compactModel(model) ? ` · agent model ${compactModel(model)}` : '';
-    return `${cleanRole}${modelPart}${shortId && full ? ` (${shortId})` : ''}${suffix}`;
+    return `${cleanRole}${modelPart}${suffix}`;
 }
 
 const SUBAGENT_CARD_LABEL = { scheduled: 'Working', running: 'Working', interrupted: 'Working' };
@@ -593,11 +593,10 @@ export function summarizeLogEvent(evt) {
             240, { markdown: true });
         const words = { body: narration.preview || 'Progress update', full: narration.full === narration.preview ? '' : narration.full, markdown: true };
         if (isSubagentEvent(evt)) {
-            const sid = subagentId(evt);
             const event = String(evt.subagent_event || 'update').toLowerCase();
             const role = String(evt.subagent_role || '').trim();
             return view(event === 'completed' ? 'done' : event === 'failed' || event === 'rejected' ? 'warn' : 'progress',
-                subagentHeadline(sid, role, event, evt.model, { full: true }), { ...words, body: narration.preview,
+                subagentHeadline(role, event, evt.model, { full: true }), { ...words, body: narration.preview,
                     meta: [evt.write_surface ? `write surface ${evt.write_surface}` : ''] });  // its role and model: its name
         }
         return view('progress', '', words);
@@ -1157,7 +1156,7 @@ function summarizeChatLiveEventView(evt, known) {
                 : [resultText, errorText, traceText].find(text => text.full) || (terminal ? note : traceText);
         return Object.assign(chatView({
             phase,
-            headline: subagentHeadline(sid, role, label, evt.model),
+            headline: subagentHeadline(role, label, evt.model),
             body: terminalCause || activity.preview || '',
             fullBody: [fullOutput, detail, noticeBody(evt).fullBody].filter(Boolean).join('\n\n'),  // a notice's details too
             activityPreview: terminalCause || activity.preview || '',

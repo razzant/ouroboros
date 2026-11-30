@@ -859,6 +859,25 @@ test('Logs keeps the other task\'s id off a closed card: a message sent, a messa
     }
 });
 
+test('Logs keeps a subagent\'s id off its closed card: its role, model and event lead, its id is a fact of the opened card', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    ws.emit('log', { data: { type: 'send_message', is_progress: true, task_id: 'abcd1234-child', subagent_task_id: 'abcd1234-child',
+        subagent_event: 'running', subagent_role: 'Reviewer', model: 'example-model', text: 'Checking the notes', ts: '2026-11-26T13:00:00Z' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const card = entries.children.find((node) => node.dataset.taskGroup === 'abcd1234-child');
+    assert.equal(card.querySelector('.log-words').textContent, 'Reviewer · agent model example-model — running');
+    assert.ok(!card.querySelector('.log-head').textContent.includes('abcd1234'), 'the closed card says no id');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    assert.equal(card.querySelector('.log-facts').textContent, 'task abcd1234-child', 'the opened card says it whole');
+    const row = card.querySelector('.log-task-timeline').children[0];
+    assert.equal(row.querySelector('.log-name').textContent, 'Reviewer · agent model example-model — running');
+});
+
 test('Logs shows an executor\'s problem as it wrote it: on the closed card and in its opened row', async (t) => {
     const { mount, routes, ws } = setup(t);
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
