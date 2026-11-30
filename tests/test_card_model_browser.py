@@ -416,6 +416,9 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     shoot("4-fallback")
     page.keyboard.press("Escape")
     page.wait_for_function(_GONE)
+    # shoot() put the dark theme back: the fact's ink is read once that change's colour transition has ended.
+    page.wait_for_function(f"""() => !document.querySelector('{_fact("t-fallback")}').getAnimations()
+        .some((a) => a.playState === 'running')""")
     assert page.evaluate(_CARDS)["cards"]["t-fallback"]["amber"], "amber stays until the server's fact says otherwise"
     if not stack:
         # The floating sheet is not modal: Shift+Tab out of it to the page closes it, and the page keeps that focus.
