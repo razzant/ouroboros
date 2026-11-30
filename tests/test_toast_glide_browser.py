@@ -2225,3 +2225,29 @@ def test_a_lowered_stack_keeps_its_notice_whole_on_screen(toast_ui, tmp_path):
     _whole_on_screen(keyboard)
     assert keyboard['close']['hit'], ("the search's own close is not covered", facts)
     assert keyboard['stack']['top'] >= own['stack']['top'] - 0.5, ('never above its own corner', facts)
+
+
+def test_an_arriving_notice_keeps_the_readers_place_in_a_lowered_column(toast_ui, tmp_path):
+    """A reader scrolled down the page's column of notices, lowered below an open search, keeps their place when
+    another notice arrives (toast.js measures the stack's own place without losing the column's scroll)."""
+    page = _room(toast_ui, 375, 667, search=REEDS)
+    name = f'toast-arrival-keeps-place-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        _search(page, 'reeds')
+        for i in range(8):
+            _notice(page, f'Kept notice {i + 1} of the column, a line long enough to wrap once on a phone.')
+        page.evaluate(FRAMES)
+        facts['read'] = page.evaluate("() => { const s = document.getElementById('toast-stack'); s.scrollTop = s.scrollHeight;"
+                                      " return { scroll: s.scrollTop, cut: s.scrollHeight > s.clientHeight }; }")
+        facts['before'] = page.evaluate(PLACED)
+        _notice(page, 'One more notice arrives while the reader reads.')
+        page.evaluate(FRAMES)
+        facts['arrived'] = page.evaluate(PLACED)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    before = facts['before']
+    assert before['stack']['top'] >= before['sheet']['bottom'], ('the case: the column stands below the search', facts)
+    assert facts['read']['cut'] and facts['read']['scroll'] > 0, ('the case: the column is read past its start', facts)
+    assert abs(facts['arrived']['scroll'] - facts['read']['scroll']) <= 1, ("an arrival keeps the reader's place", facts)

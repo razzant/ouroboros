@@ -106,6 +106,9 @@ function placeStack() {
     placing = false;
     const stack = globalThis.document?.getElementById?.('toast-stack');
     if (!stack?.style || !(sheets.size || lowered)) return;
+    // The reader's place in a cut column: the column measured at its own place is a larger window, whose shorter
+    // scroll would clamp it; it is given back once the column stands where it goes.
+    const read = stack.scrollTop;
     stack.style.setProperty('--toast-top', '');
     const at = stack.firstElementChild ? stack.getBoundingClientRect() : null;
     const below = !at ? [] : [...sheets].filter((sheet) => sheet.getClientRects().length && !sheet.closest('[inert]'))
@@ -113,14 +116,16 @@ function placeStack() {
         .filter((box) => box.left < at.right && at.left < box.right && box.top < at.bottom && at.top < box.bottom)
         .map((box) => box.bottom);
     lowered = below.length > 0;
-    if (!lowered) return;
-    // The column's own bound (style.css) ends it above the screen's bottom: below the sheet the stack goes only as far
-    // as that leaves its tallest notice whole, so a short screen (a phone's keyboard up) keeps every notice, its action
-    // and its close on it, over the sheet's far end, and the column scrolls the rest.
-    const shown = [...stack.children].filter((toast) => !toast.classList.contains('is-hiding'));
-    const room = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight) - Math.max(0, ...shown.map((t) => t.offsetHeight));
-    const under = `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`;
-    stack.style.setProperty('--toast-top', Number.isFinite(room) ? `clamp(${at.top}px, ${under}, ${Math.floor(room)}px)` : under);
+    if (lowered) {
+        // The column's own bound (style.css) ends it above the screen's bottom: below the sheet the stack goes only as
+        // far as that leaves its tallest notice whole, so a short screen (a phone's keyboard up) keeps every notice, its
+        // action and its close on it, over the sheet's far end, and the column scrolls the rest.
+        const shown = [...stack.children].filter((toast) => !toast.classList.contains('is-hiding'));
+        const room = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight) - Math.max(0, ...shown.map((t) => t.offsetHeight));
+        const under = `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`;
+        stack.style.setProperty('--toast-top', Number.isFinite(room) ? `clamp(${at.top}px, ${under}, ${Math.floor(room)}px)` : under);
+    }
+    if (stack.scrollTop !== read) stack.scrollTop = read;
 }
 
 // Watches answer in the next frame, never inside their own delivery (a stack resized there is a resize loop).
