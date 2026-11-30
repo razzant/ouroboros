@@ -71,7 +71,6 @@ def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list, records: di
     dispatched record of the same checkout, task and retry key no other receipt took (Carbon RA6D-F1). A preview with
     no store, and a work without receipts, get none."""
     from ouroboros.review_cycles import _PAID_WAVE_FIELDS
-    from ouroboros.review_ledger import VERDICT_NOT_DISPATCHED, row_verdict
     from ouroboros.review_state import CommitAttemptRecord, _load_state_unlocked, make_repo_key
     from ouroboros.review_state_records import _attempt_identity_tuple
 
@@ -83,9 +82,12 @@ def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list, records: di
         return [_gap(f"this work's paid-wave accounting could not be read ({type(exc).__name__})")]
     send = lambda item: (*_attempt_identity_tuple(item), item.review_retry_key, item.started_ts)  # noqa: E731
     sends = {send(row) for row in attempts if row.paid}
-    dispatched = {rid: record for rid, record in records.items() if record.get("dispatch_refusal") is None and any(
-        row_verdict(row) != VERDICT_NOT_DISPATCHED and not (row.get("owner_pause_preparing") and row.get(
-            "operation_state") == "pending_dispatch") for row in record.get("rows") or [] if isinstance(row, dict))}
+    dispatched: dict = {}
+    if records:  # read through the ledger, so it imports here; a context without a ledger reader has none
+        from ouroboros.review_ledger import VERDICT_NOT_DISPATCHED, row_verdict
+        dispatched = {rid: record for rid, record in records.items() if record.get("dispatch_refusal") is None and any(
+            row_verdict(row) != VERDICT_NOT_DISPATCHED and not (row.get("owner_pause_preparing") and row.get(
+                "operation_state") == "pending_dispatch") for row in record.get("rows") or [] if isinstance(row, dict))}
     bound = {note.get("review_record_id") for note in notes if isinstance(note, dict)} - {"", None}
     unbound = [record for rid, record in dispatched.items() if rid not in bound]
     gaps = []
