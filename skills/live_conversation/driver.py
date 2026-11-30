@@ -658,7 +658,7 @@ class _Call:
         self.tool_refit.clear()
         if code in TOLD_REFUSALS and (self.conversation, code) not in self.told_refusals:
             await self.tell(f"A fresh connection for this call could not open: {TOLD_REFUSALS[code]}. This connection "
-                            "keeps serving; the call ends only when it does.")
+                            "keeps serving; if it ends, the host opens another as usual.")
             self.told_refusals.add((self.conversation, code))  # after the record: a cancelled one is told again
         waiting = [what for what, pending in (
             ("the tool catalog I asked for", self.session is not None and list(self.host.schemas) != list(self.serving_catalog())),

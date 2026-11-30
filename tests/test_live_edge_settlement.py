@@ -819,3 +819,15 @@ def test_the_peers_worker_does_not_announce_a_switch_consume_may_still_refuse(ho
         await asyncio.wait_for(call.peers(), 5)
         assert cp.STATE_RECONNECTING not in states, states
     asyncio.run(exercise())
+
+
+def test_the_refused_open_fact_promises_no_ending(host_world):
+    """When the serving connection ends the host opens another as usual, which may succeed after a rate limit or an
+    outage (EDGEREV2 Opus N2): the fact says so and promises no ending."""
+    host = host_world.host
+
+    async def exercise():
+        await _call(host).settle_candidate("rate_limit")
+        told = str(host.messages[-1].get("content"))
+        assert "opens another as usual" in told and "the call ends only when" not in told, told
+    asyncio.run(exercise())
