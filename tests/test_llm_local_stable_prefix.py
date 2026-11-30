@@ -580,12 +580,29 @@ def test_a_reused_target_keeps_no_earlier_builds_shape(lane):
         assert ("wire_layout" in target, request.local_notice is not None) == (moved, moved)
 
 
-@pytest.mark.parametrize("view", ["start", "rebound", "book map step"])
+def test_a_target_moved_from_a_local_server_to_a_public_gateway_keeps_no_local_shape():
+    """Neon r6 advisory: a target built for the person's own server, then sent to a public gateway speaking the same
+    API (neither a local server nor the OpenAI family), keeps none of the local build's notice (``wire_layout``)."""
+    from ouroboros.llm_openai_compatible import project_route_system
+    from tests._ollama import TARGET
+
+    blocks = [{"type": "text", "text": "governance"}, {"type": "text", "text": "room"}]
+    declared = [{"role": "system", "content": blocks, STABLE_PREFIX_BLOCKS_KEY: 1}, {"role": "user", "content": "Hi"}]
+    target = {**TARGET, "base_url": "http://127.0.0.1:8080/v1"}
+    project_route_system(target, copy.deepcopy(declared))
+    assert target["wire_layout"]["local_stable_prefix"] is True
+    target["base_url"] = "https://compat.invalid/v1"
+    project_route_system(target, copy.deepcopy(declared))
+    assert "wire_layout" not in target
+
+
+@pytest.mark.parametrize("view", ["start", "rebound", "book map step", "selected view"])
 def test_every_view_count_prices_the_notice_its_route_is_sent(tmp_path, monkeypatch, view):
     """A plan's view is counted as its own route sends it: on the person's own server the start's projections
     (``estimated_tokens``, ``calibrated_tokens``, ``cap_info["context_fit"]``), a rebound projection
-    (``reproject_for_route``) and a handbook map step (``memory_floor.step_book_map``) price the notice that opens
-    the task; on a public gateway speaking the same API none does."""
+    (``reproject_for_route``), a handbook map step (``memory_floor.step_book_map``) and a view the mind selected
+    (``memory_floor.select_view``, Neon r6) price the notice that opens the task; on a public gateway speaking the
+    same API none does."""
     from ouroboros import memory_floor
     from ouroboros.context_fit import _request_tokens
 
@@ -594,12 +611,15 @@ def test_every_view_count_prices_the_notice_its_route_is_sent(tmp_path, monkeypa
         assert plan.initial_mode == "nano", base_url
         rows = plan.messages_for("nano") if view == "rebound" else None
         shown = (plan if view == "start" else memory_floor.step_book_map(plan, "nano") if view == "book map step"
+                 else memory_floor.select_view(plan, "nano", []) if view == "selected view"
                  else plan.reproject_for_route(window_tokens=plan.window_tokens, known_window=True, ratio=1.0,
                                                output_reserve=plan.output_reserve_tokens, tool_schemas=TOOLS,
                                                start_mode="nano", current_messages=rows)).projection("nano")
         args = (json.loads(shown.system_content_json), shown.user_content_json or plan.user_content_json)
-        options = {"supplementary_messages_json": plan.core.supplementary_messages_json, "current_messages": rows,
-                   "room_data": shown.room_data}
+        if view == "selected view":  # its count reads the plan's own rows and no supplementary messages
+            rows = plan.messages_for("nano")
+        options = {"supplementary_messages_json": "[]" if view == "selected view"
+                   else plan.core.supplementary_messages_json, "current_messages": rows, "room_data": shown.room_data}
         priced = _request_tokens(*args, **options, provider=plan.provider, base_url=plan.route_base_url)
         unpriced = _request_tokens(*args, **options)
         assert shown.estimated_tokens == priced and (priced > unpriced if local else priced == unpriced), base_url

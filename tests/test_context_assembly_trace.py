@@ -275,6 +275,45 @@ def test_a_row_reading_like_the_item_the_host_opened_is_located_only_at_its_own(
         ('carrier_located', f'$.messages[{len(messages) - 1}]') if kept else ('position_unverified', None)), lane
 
 
+@pytest.mark.parametrize("lane", ["Ollama", "built-in"])
+def test_the_opened_row_is_located_nowhere_when_another_item_carries_its_words(lane):
+    """Neon r6: the noted first turn the host opened after its local notice reads like a later turn the lane splits
+    (native Ollama: a text and an image) or folds (the built-in model: two text parts) into an item of the same words.
+    Two items carry that row, so it is located at neither, and never at the other one."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import project_local_system_prefix
+    from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,QQ=='}}
+    blocks = [{'type': 'text', 'text': 'Guide'}, {'type': 'text', 'text': '## This room\n\nrow'}]
+    system = {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: 1}
+    if lane == 'Ollama':
+        marked = {'role': 'user', 'content': 'Look'}
+        later = {'role': 'user', 'content': [{'type': 'text', 'text': 'Look'}, image]}
+    else:
+        marked = {'role': 'user', 'content': 'A\n\nB'}
+        later = {'role': 'user', 'content': [{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': 'B'}]}
+    canonical = [system, marked, {'role': 'assistant', 'content': 'Ok'}, later]
+    slot = SimpleNamespace()
+    note_contribution(slot, marked, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    if lane == 'Ollama':
+        local, _moved, notice = project_local_system_prefix(copy.deepcopy(canonical))
+        messages = native_messages(local, notice=notice)
+    else:
+        target, built = LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(canonical), None, 512, 'auto')
+        messages, notice = built['messages'], target['wire_layout']['notice']
+    assert any(row['content'] == marked['content'] for row in messages[2:]), messages  # the other carrier
+    entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=notice)['entries']
+    note = next(row for row in entries if row['family'] == 'attachment_manifest')
+    assert (note['status'], note.get('path')) == ('position_unverified', None), (lane, note)
+
+
 def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monkeypatch):
     """The local sender's insertion fact rides the per-call target (``wire_layout``) into the attempt's request and the
     sealed manifest (``llm_attempt._candidate_before_dispatch``), where the report locates C's rest inside the notice.

@@ -123,10 +123,10 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
     OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
     that family."""
+    target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
     projected, moved_blocks, notice = project_local_system_prefix(messages)
-    target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
     if moved_blocks:
         target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
     return projected

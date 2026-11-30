@@ -700,9 +700,9 @@ def verified_contributions(candidate, captured, *, notice=None):
                 superseded.add('protected_input')
             facts = [*row_notes, *(fact for fact in facts if fact['family'] not in superseded)]
         matches = physical.get(key, ()) if key and inspected and len(rows) == total else ()
+        if opened and inspected and len(rows) == total and (i, key) == opened[:2]:
+            matches = (opened[2], *matches)  # the opened item carries its row too: another carrier leaves both unverified
         path = matches[0] if len(matches) == 1 and counts[key] == 1 else None
-        if opened and inspected and len(rows) == total and (i, key) == opened[:2] and counts[key] == 1 and not matches:
-            path = opened[2]
         entries.extend({**fact, **({'path': path} if path else {}), 'status': 'carrier_located' if path else 'position_unverified'}
                        for fact in facts)
     logical_catalog = _schema_occurrences(tools)
