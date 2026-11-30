@@ -283,9 +283,9 @@ def test_black_box_policy_preserves_concrete_operands_without_inline_code_guesse
 
     original_file_fact = code_intelligence._file_fact
 
-    def guarded_file_fact(repo_root, path):
+    def guarded_file_fact(repo_root, path, **reuse):
         assert pathlib.Path(path).resolve(strict=False) != protected.resolve(strict=False)
-        return original_file_fact(repo_root, path)
+        return original_file_fact(repo_root, path, **reuse)
 
     monkeypatch.setattr(code_intelligence, "_file_fact", guarded_file_fact)
     digest = registry.execute("query_code", {"op": "digest"})
@@ -393,9 +393,9 @@ def test_protected_black_box_recursive_policy_maps_executor_backend_paths(tmp_pa
 
     original_file_fact = code_intelligence._file_fact
 
-    def guarded_file_fact(repo_root, path):
+    def guarded_file_fact(repo_root, path, **reuse):
         assert pathlib.Path(path).resolve(strict=False) != protected.resolve(strict=False)
-        return original_file_fact(repo_root, path)
+        return original_file_fact(repo_root, path, **reuse)
 
     monkeypatch.setattr(code_intelligence, "_file_fact", guarded_file_fact)
     digest = registry.execute("query_code", {"op": "digest"})
