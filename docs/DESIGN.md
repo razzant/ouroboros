@@ -3073,6 +3073,10 @@ a server entry):
    rendered at secondary ink reads as disabled: its label is `--text-primary` (a
    capsule's name and an unchosen option take the secondary ink, bible principle 4).
 
+An installed skill's card keeps this anatomy at every width: its name and marks share the first line with the switch
+and ⋮ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
+skill's sheet) and provenance run the card's width below.
+
 **A row's words follow bible principle 7.** Its primary choices and owner actions stay
 visible and a value keeps its honest form (`up to`, `Tracked:`, unknown). Accounts keeps
 an explicit store failure in view, metrics under Diagnostics and exact program text under
