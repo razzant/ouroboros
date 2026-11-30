@@ -490,6 +490,7 @@ def test_the_beyond_window_fact_claims_only_what_the_host_did_and_the_engine_rep
     record_response_context(host, "receipt", {"text_input_tokens": window + 1000}, {"input_tokens": window + 1000}, status)
     fact = beyond_window_fact(host)
     assert fact and f"{window + 1000:,}" in fact and "Nothing was cut" not in fact
+    assert "removed nothing" not in fact, fact  # a replaced frame is a real removal the fact must not deny (3.10)
     assert ("last completed answer" in fact) is (status == "completed"), fact
 
 
