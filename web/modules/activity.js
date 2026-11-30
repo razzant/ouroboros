@@ -130,8 +130,6 @@ function closeButtonHtml(taskId, token, nameId = '') {
 
 let nameSeq = 0;
 
-export { indexCloseOffers, indexDeadlineExpired };
-
 export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume = false, work = null) {
     const tailOnly = a === null;
     a ??= {};
