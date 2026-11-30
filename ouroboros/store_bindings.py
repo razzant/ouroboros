@@ -507,12 +507,14 @@ def import_legacy(root: Any) -> Dict[str, Any]:
         raw = None
     if raw is None:
         if expected is not None:
+            same = prior.get("state") == "owed" and (prior.get("export") or {}).get("sha256") == expected.get("sha256")
             outcome = {**kept, "state": "owed", "reason": "expected_export_missing", "export": expected,
-                       "at": utc_now_iso()}
-            told = prior.get("state") == "owed" and (prior.get("export") or {}).get("sha256") == expected.get("sha256")
+                       "notice": _missing_notice(expected), "told": bool(same and prior.get("told")),
+                       "at": prior.get("at") if same else utc_now_iso()}
             _record(root, outcome, clear_export=False)
-            if not told:
-                _tell_owner_missing(root, expected)
+            if not same:
+                append_jsonl(root / "logs" / "events.jsonl", {"ts": utc_now_iso(), "type": "bindings_export_missing",
+                                                              "export": expected, "message": outcome["notice"]})
         elif not prior or prior.get("state") in ("failed", "owed") or state["export"] is not None:
             outcome = {**kept, "state": "none" if not prior.get("legacy") else "done", "at": utc_now_iso(),
                        **({"lost_source": prior.get("file_sha256")} if prior.get("state") == "failed" else {})}
@@ -565,21 +567,31 @@ def _record(root: pathlib.Path, receipt: Dict[str, Any], *, clear_export: bool) 
             _drop_meta(txn, EXPORT)
 
 
-def _tell_owner_missing(root: pathlib.Path, expected: Dict[str, Any]) -> None:
-    """A version switch exported the bindings for an older body and the file it should return is gone: readers stay
-    unavailable (an empty table is never published over it) and the owner hears the ways out."""
+def _missing_notice(expected: Dict[str, Any]) -> str:
+    """What the owner hears when a version switch exported the bindings for an older body and the file it should
+    return is gone: readers stay unavailable (an empty table is never published over it), and the ways out."""
     retired = " or recover it from the retired store the switch receipt names" if expected.get("retired_store") else ""
-    message = (f"The task bindings exported for an older version ({expected.get('rows', '?')} rows, {LEGACY_REL}) "
-               f"did not come back, so which Project each task belongs to cannot be read. Put that file back{retired}, "
-               "or Reset.")
-    try:
-        append_jsonl(root / "logs" / "events.jsonl", {"ts": utc_now_iso(), "type": "bindings_export_missing",
-                                                      "export": expected, "message": message})
-        from ouroboros.store_switch import note_notice
+    return (f"The task bindings exported for an older version ({expected.get('rows', '?')} rows, {LEGACY_REL}) did not "
+            f"come back, so which Project each task belongs to cannot be read. Put that file back{retired}, or Reset.")
 
-        note_notice(root, "bindings_missing", message)
-    except Exception:
-        log.warning("The missing bindings export was not recorded for the owner", exc_info=True)
+
+def owed_notice(root: Any) -> str:
+    """The missing-return notice the owner has not heard yet (``store_switch.startup_notice`` sends it), else ""."""
+    from ouroboros import store
+
+    with store.open_store(root, write=False) as txn:
+        receipt = txn.meta(IMPORT) if _present(txn) else None
+    owed = isinstance(receipt, dict) and receipt.get("state") == "owed" and not receipt.get("told")
+    return str(receipt.get("notice") or "") if owed else ""
+
+
+def notice_told(root: Any) -> None:
+    from ouroboros import store
+
+    with store.open_store(root, write=True) as txn:
+        receipt = txn.meta(IMPORT)
+        if isinstance(receipt, dict) and receipt.get("state") == "owed":
+            txn.set_meta(IMPORT, {**receipt, "told": True})
 
 
 # ---------------------------------------------------------------------------------------------- the export

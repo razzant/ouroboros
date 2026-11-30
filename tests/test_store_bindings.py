@@ -233,9 +233,11 @@ def test_a_missing_expected_return_stays_unavailable_and_is_told_once(root):
         sb.projection(root)
     sb.import_legacy(root)
     events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
-    assert [event["type"] for event in events].count("bindings_export_missing") == 1, "told once"
-    progress = json.loads((root / "state" / "switch_progress.json").read_text())
-    assert [outcome["phase"] for outcome in progress["outcomes"]] == ["bindings_missing"]
+    assert [event["type"] for event in events].count("bindings_export_missing") == 1, "recorded once"
+    assert "Put that file back" in sb.owed_notice(root), "the owner's notice names the ways out"
+    sb.notice_told(root)
+    sb.import_legacy(root)
+    assert sb.owed_notice(root) == "", "heard once"
     sb.legacy_path(root).write_text(json.dumps({"bindings": {"t1": _row("t1", origin_absent="system")},
                                                 "_schema_version": 1}), encoding="utf-8")
     assert sb.import_legacy(root)["state"] == "done" and list(sb.projection(root)) == ["t1"], "the file put back"

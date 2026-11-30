@@ -61,7 +61,7 @@ INTENT_REL = pathlib.Path("state/switch_intent.json")
 RECEIPT_REL = pathlib.Path("state/switch_receipt.json")
 PROGRESS_REL = pathlib.Path("state/switch_progress.json")
 DOORS = ("ui_rollback", "vcs_rollback", "boot_smoke_rollback", "update_replace")
-_NOTICE_PHASES = ("refused", "switch_failed", "switch_not_performed", "bindings_missing")
+_NOTICE_PHASES = ("refused", "switch_failed", "switch_not_performed")
 Owner = Callable[[Dict[str, Any]], Tuple[bool, str]]
 
 
@@ -94,11 +94,6 @@ def _progress(root: pathlib.Path, phase: str, **facts: Any) -> None:
     supervisor_row(root, "storage_switch", {"phase": phase, **facts})
 
 
-def note_notice(root: Any, phase: str, message: str) -> None:
-    """An outcome of the stores the owner hears in its own words at the next startup notice (``report_outcomes``)."""
-    _progress(pathlib.Path(root), phase, notice=message)
-
-
 def startup_notice(root: Any) -> None:
     """After publication and owner binding, deliver every unreported failed switch outcome (never raises)."""
     try:
@@ -107,6 +102,13 @@ def startup_notice(root: Any) -> None:
         owner_chat = int(load_state().get("owner_chat_id") or 0)
         if owner_chat and store.store_ready(root):
             report_outcomes(pathlib.Path(root), owner_chat)
+            if notice := store_bindings.owed_notice(root):  # an expected bindings return is missing: once, its ways out
+                from ouroboros.host_notice import fields
+                from supervisor.message_bus import send_with_budget
+
+                send_with_budget(owner_chat, notice, role="system", system_type="storage_switch_notice",
+                                 require_write=True, progress_meta=fields("bindings_export_missing"))
+                store_bindings.notice_told(root)
     except Exception:
         log.warning("Storage switch notice remains owed", exc_info=True)
 
@@ -141,13 +143,12 @@ def report_outcomes(root: pathlib.Path, owner_chat_id: int) -> None:
         raw = "" if reason in reasons else "; ".join(part for part in (reason, message) if part)
         if len(lines := raw.splitlines()) > 1:  # Git's whole output stays in this outcome's own record, never overwritten
             raw = f"{' '.join(lines[0].split())} (whole message: {PROGRESS_REL}, outcome at {outcome.get('at') or 'unknown'})"
-        msg = outcome.get("notice") or f"{door} did not happen{': ' + cause if cause else ''}. The app is running the current version."
+        msg = f"{door} did not happen{': ' + cause if cause else ''}. The app is running the current version."
         from ouroboros.host_notice import fields
 
         send_with_budget(owner_chat_id, msg, role="system", system_type="storage_switch_notice", require_write=True,
-                         progress_meta=fields(outcome["phase"], details=str(outcome.get("export") or "")) if outcome.get("notice") else
-                         fields("version_switch_refused", details=f"{door} to {target}" + (f": {raw}" if raw else ""),
-                                step="press_again" if intent.get("door") in ("ui_rollback", "update_replace") else ""))
+                         progress_meta=fields("version_switch_refused", details=f"{door} to {target}" + (f": {raw}" if raw else ""),
+                                              step="press_again" if intent.get("door") in ("ui_rollback", "update_replace") else ""))
         outcome["reported"] = utc_now_iso()
         atomic_write_json(root / PROGRESS_REL, progress, fsync=True)
 
