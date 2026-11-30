@@ -1,0 +1,82 @@
+# This workflow lives only on the one-use QA ref; the product commit is the checkout.
+name: 'Nested plan exhibits: focused Ubuntu QA'
+on:
+  push:
+    branches: ['qa/4195-nested-plan-b2032910-ubuntu']
+permissions:
+  contents: read
+jobs:
+  focused-ubuntu:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      PRODUCT_HEAD: 'b2032910c63671289d7c5b627a0b033584229365'
+      PRODUCT_BASE: 'e12a4ef6c2b305d30b935ab1d676731fc1f1996d'
+      PRODUCT_TREE: '683f1cc7c177e83bd6b8bf4ab836da656d15458e'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_HEAD }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify checked-out product identity
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$PRODUCT_HEAD"
+          test "$(git rev-parse HEAD^1)" = "$PRODUCT_BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$PRODUCT_HEAD $PRODUCT_BASE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/ci-evidence"
+          printf '%s\n' '{"tier":"selected"}' > "$RUNNER_TEMP/ci-evidence/selection.json"
+          printf 'workflow=%s\nchecking_ref=%s\nrun=%s\nattempt=%s\nhead=%s\nbase=%s\ntree=%s\n' \
+            "$GITHUB_WORKFLOW_SHA" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$PRODUCT_HEAD" "$PRODUCT_BASE" "$PRODUCT_TREE" | tee "$RUNNER_TEMP/ci-evidence/subject.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: First ask, exact exhibits and overlapping turns
+        id: focused
+        timeout-minutes: 8
+        shell: bash
+        run: >-
+          python -m pytest -o addopts='' -q -ra --tb=short --timeout=90
+          -m 'not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet'
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/focused"
+          tests/test_plan_nested_sources.py
+          tests/test_plan_evidence_custody.py
+          tests/test_plan_spec.py::test_an_own_store_file_seen_in_part_is_retained_from_the_bytes_its_part_was_read_from
+          tests/test_plan_spec.py::test_a_cut_text_with_a_non_utf8_tail_attaches_its_head_and_a_selection_reads_within_its_bound
+          tests/test_plan_spec.py::test_evidence_content_reaches_reviewers_as_the_source_wrote_it
+          tests/test_review_thread_checking.py::test_plan_surface_executor_keeps_writable_thread_semantics
+          tests/test_review_thread_checking.py::test_readonly_thread_keeps_legacy_binding
+          tests/test_review_thread_checking.py::test_a_captured_thread_turn_keeps_its_copy_until_the_next_turn
+          tests/test_commit_review_task_evidence.py::test_session_view_is_identical_ignored_rematerializable_and_disposable
+          tests/test_commit_review_task_evidence.py::test_a_holder_mark_is_one_letters_and_the_copies_tree_ignores_itself
+          tests/test_commit_review_task_evidence.py::test_a_brief_that_fails_to_build_lets_go_of_its_readers_copies
+          tests/test_reference_book_validation.py::test_current_reference_books_pass_the_final_chaptered_admission
+          tests/test_docs_sync.py::test_architecture_component_map_covers_every_live_runtime_module
+      - name: Plan record rendering
+        run: node --test web/tests/review_plan_record.test.js web/tests/review_plan_custody.test.js
+      - name: Pairwise size and book guards on the product diff
+        id: size
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 8
+        shell: bash
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.PRODUCT_BASE }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: >-
+          env -u GITHUB_EVENT_NAME -u GITHUB_REF
+          python -m pytest -o addopts='' -m size_ratchet -q -ra --tb=short
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/size"
+          tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py tests/test_smoke.py
+      - uses: ./.github/actions/test-evidence
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        with:
+          name: plan-exhibits-ubuntu
+          passes: focused=${{ steps.focused.outcome }} size=${{ steps.size.outcome }}
