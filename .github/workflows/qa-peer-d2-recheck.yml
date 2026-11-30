@@ -1,0 +1,362 @@
+name: Peer linking — targeted recovery recheck
+'on':
+  push:
+    branches: [qa/multibrain-d2-recheck]
+    paths: [.github/workflows/qa-peer-d2-recheck.yml]
+permissions:
+  contents: read
+env:
+  PRODUCT_SHA: '5dc899354e3571c5525ebf1287ad95777fcb434b'
+  SIZE_BASE_SHA: 'af1145284bb84fb7c1178dda8a70c6803d979430'
+defaults:
+  run:
+    shell: bash
+jobs:
+  peer-qa:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-latest
+    timeout-minutes: 42
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind QA-only commit to product and base
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/qa/multibrain-d2-recheck ]]
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ && "$SIZE_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]]
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" "$GITHUB_SHA" --)" == $'A\t.github/workflows/qa-peer-d2-recheck.yml' ]]
+          [[ "$PRODUCT_SHA" != "$SIZE_BASE_SHA" ]]
+          git merge-base --is-ancestor "$SIZE_BASE_SHA" "$PRODUCT_SHA"
+          git switch --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]]
+          mkdir -p "$RUNNER_TEMP/peer-junit"
+          printf 'Product `%s`; tree `%s`; size base `%s`\n' "$PRODUCT_SHA" \
+            "$(git rev-parse 'HEAD^{tree}')" "$SIZE_BASE_SHA" | tee "$RUNNER_TEMP/peer-identity.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: python_env
+        timeout-minutes: 9
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Pause, dropped session, and Stop with inert holders
+        timeout-minutes: 4
+        run: |
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py --temp-parent /tmp --timeout 195 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts= -q --timeout=55 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/holder" --junitxml="$RUNNER_TEMP/peer-junit/holder.xml" \
+            tests/test_peer_ssh_pause.py::test_a_kept_holder_replaces_a_session_lost_to_the_network \
+            'tests/test_peer_ssh_pause.py::test_pause_keeps_the_same_holder_for_stop_only[disconnect]' \
+            tests/test_peer_ssh_pause.py::test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic_does_not
+      - name: Conflict seams with inert spies and regenerated UI inventory
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          probe=tests/test_qa_peer_d2_recheck.py
+          [[ ! -e "$probe" ]]
+          trap 'rm -f -- "$probe"' EXIT
+          cat > "$probe" <<'PY'
+          import asyncio
+          from types import SimpleNamespace
+
+          from tests.test_server_control_panic_daemon import _run_panic
+
+
+          def test_control_keeps_both_request_and_settlement_owners(monkeypatch, tmp_path):
+              calls = []
+              diagnostics = []
+              for name, value in {
+                  'ouroboros.peer_ssh.panic_stop_peer_ssh': lambda *a, **kw: calls.append(('peer', a, kw)) or [],
+                  'ouroboros.delegate_recovery.remote_engines_named': lambda root: root == tmp_path,
+                  'ouroboros.remote_stops.panic_stop_work': lambda root: calls.append(('remote-request', root)),
+                  'ouroboros.remote_stops.close_forwards': lambda root: calls.append(('remote-close', root)),
+                  'ouroboros.execution_domain.panic_scope': lambda: False,
+                  'ouroboros.process_scope.panic_scope_census': lambda _: {},
+                  'ouroboros.launch_custody.panic_stop_kept': lambda _: {},
+                  'ouroboros.gateway.history_reader.reader': SimpleNamespace(stop=lambda: None),
+                  'ouroboros.storage.count.stop': lambda: None,
+                  'ouroboros.server_control.stop_restart_successor': lambda: [],
+                  'ouroboros.server_control._restart_stop_requested': False,
+              }.items():
+                  monkeypatch.setattr(name, value)
+              _run_panic(monkeypatch, tmp_path, daemon_stop=lambda: True, diagnostics=diagnostics)
+              assert len(calls) == 4, calls
+              for expected in (('peer', (), {'request_only': True}), ('peer', (tmp_path,), {}),
+                               ('remote-request', tmp_path), ('remote-close', tmp_path)):
+                  assert calls.count(expected) == 1, calls
+              for phase in ('requests', 'settlements'):
+                  assert {'peer-ssh', 'remote-engines'} <= diagnostics[0][phase].keys()
+
+
+          def test_boot_custody_settles_peer_and_defers_remote_observation(monkeypatch, tmp_path):
+              from ouroboros import server_maintenance as m
+
+              calls = []
+              monkeypatch.setattr(m, 'DATA_DIR', tmp_path)
+              monkeypatch.setattr(m, '_installed_skill_names', lambda: set())
+              monkeypatch.setattr('ouroboros.process_custody.reap_orphaned_processes', lambda *a, **kw: [])
+              monkeypatch.setattr('ouroboros.local_custody_repair.reconcile_open_local_custody', lambda _: [])
+              monkeypatch.setattr('ouroboros.process_scope.settle_task_scopes', lambda *_: None)
+              monkeypatch.setattr('ouroboros.peer_ssh._settle_prior_generation_masters',
+                                  lambda root: calls.append(('peer', root)) or [])
+              monkeypatch.setattr(m, '_reconcile_delegated_runs',
+                                  lambda live, **kw: calls.append(('runs', live, kw)))
+              monkeypatch.setattr('ouroboros.delegate_terminal.backfill_terminal_reconciliations', lambda _: 0)
+              monkeypatch.setattr('supervisor.terminal_delivery.replay_pending_deliveries', lambda _: None)
+              m._startup_custody_sweep()
+              assert calls == [('peer', tmp_path), ('runs', m._live_task_ids, {'remote_engines': False})]
+
+
+          def test_server_boot_resumes_and_retires_peer_holder_in_order(monkeypatch, tmp_path):
+              from ouroboros import server_boot
+
+              calls = []
+              monkeypatch.setattr('ouroboros.peer_replies.resume_owed', lambda root: calls.append(('replies', root)))
+              monkeypatch.setattr('ouroboros.peer_channel.announce_existing_channels_at_start',
+                                  lambda root: calls.append(('announcements', root)))
+              monkeypatch.setattr('ouroboros.peer_ssh_manager.sync_all', lambda root: calls.append(('holder', root)))
+              monkeypatch.setattr('ouroboros.peer_ssh_manager.stop_all_for_shutdown',
+                                  lambda timeout: calls.append(('stop', timeout)))
+              server_boot.resume_peer_replies(tmp_path)
+              boot = SimpleNamespace(peer_door_listener=SimpleNamespace(close=lambda: calls.append(('door-close',))))
+              asyncio.run(server_boot.stop_embedded_services(boot))
+              assert calls == [('replies', tmp_path), ('announcements', tmp_path), ('holder', tmp_path),
+                               ('stop', 3.0), ('door-close',)]
+          PY
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py --temp-parent /tmp --timeout 230 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts= -q --timeout=45 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/composition" --junitxml="$RUNNER_TEMP/peer-junit/composition.xml" \
+            "$probe" tests/test_generated_inventories.py::test_ui_control_text_inventory_is_byte_identical
+      - name: Size and book budgets against the exact Development base
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py --temp-parent /tmp --timeout 230 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            env -u GITHUB_EVENT_NAME "OURO_SIZE_RATCHET_BASE_REF=$SIZE_BASE_SHA" OURO_BOOK_GROWTH_MODE=block \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts= -m size_ratchet -q --timeout=60 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/size" --junitxml="$RUNNER_TEMP/peer-junit/size.xml" \
+            tests/test_smoke.py tests/test_reference_book_budgets.py
+      - name: Install only Playwright Chromium and pinned Node
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' }}
+        id: browser_install
+        timeout-minutes: 16
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/peer-browsers
+        run: python -I -S scripts/ci_browser_install.py --attempt-seconds 120 --pinned-node chromium
+      - name: Chromium — original Reconnect case only
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium
+          OUROBOROS_UI_SCREENSHOT_DIR: ${{ runner.temp }}/peer-frames
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/peer-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py --temp-parent /tmp --timeout 305 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts= -m ui_browser -q --timeout=250 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/chromium" --junitxml="$RUNNER_TEMP/peer-junit/chromium.xml" \
+            'tests/test_peer_intro_browser.py::test_ssh_connect_dual_codes_and_channel_reconnect_flow[dark-1100-chromium]'
+      - name: Require exact scoped execution, completed phases and a Reconnect frame
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          python - <<'PY'
+          import json, os, xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path
+
+          r = Path(os.environ['RUNNER_TEMP'])
+          holder = 'tests/test_peer_ssh_pause.py::'
+          probe = 'tests/test_qa_peer_d2_recheck.py::'
+          scopes = {
+              'holder': {holder + n for n in (
+                  'test_a_kept_holder_replaces_a_session_lost_to_the_network',
+                  'test_pause_keeps_the_same_holder_for_stop_only[disconnect]',
+                  'test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic_does_not',
+              )},
+              'composition': {probe + n for n in (
+                  'test_control_keeps_both_request_and_settlement_owners',
+                  'test_boot_custody_settles_peer_and_defers_remote_observation',
+                  'test_server_boot_resumes_and_retires_peer_holder_in_order',
+              )} | {'tests/test_generated_inventories.py::test_ui_control_text_inventory_is_byte_identical'},
+              'size': {
+                  'tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base',
+                  'tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree',
+                  'tests/test_reference_book_budgets.py::test_a_change_does_not_grow_the_body_map',
+                  'tests/test_reference_book_budgets.py::test_a_change_does_not_grow_bible_or_the_prompts',
+              },
+              'chromium': {'tests/test_peer_intro_browser.py::test_ssh_connect_dual_codes_and_channel_reconnect_flow[dark-1100-chromium]'},
+          }
+          faults, summaries = [], {}
+          for suite, required in scopes.items():
+              try:
+                  d = json.loads((r / 'peer-evidence' / suite / 'results.json').read_text(encoding='utf-8'))
+                  nodes = d['selected_nodeids']
+                  if len(nodes) != len(set(nodes)) or d['tests_collected'] != len(nodes) or any(
+                      d[k] for k in ('session_exit_code', 'collection_skips', 'collection_failures')
+                  ):
+                      faults.append(f'{suite}: incomplete or nonzero producer')
+                  if (not required <= set(nodes)) or (suite != 'size' and set(nodes) != required):
+                      faults.append(f'{suite}: wrong selection')
+                  got = Counter((x['nodeid'], x['phase'], x['outcome']) for x in d['reports'])
+                  want = Counter((n, p, 'passed') for n in nodes for p in ('setup', 'call', 'teardown'))
+                  if got != want:
+                      faults.append(f'{suite}: missing, duplicate, skipped or failed phases')
+                  cases = ET.parse(r / 'peer-junit' / (suite + '.xml')).findall('.//testcase')
+                  red = sum(1 for c in cases if any(t.tag in {'error', 'failure', 'skipped'} for t in c))
+                  summaries[suite] = {'selected': len(nodes), 'junit_cases': len(cases), 'junit_nonpass': red}
+                  if len(cases) != len(nodes) or red:
+                      faults.append(f'{suite}: JUnit incomplete or nonpassing')
+              except (OSError, KeyError, ET.ParseError, ValueError) as exc:
+                  faults.append(f'{suite}: incomplete evidence ({type(exc).__name__})')
+          frame = r / 'peer-frames' / 'row-paused-reconnected-chromium-dark-1100.png'
+          if not frame.is_file() or not frame.stat().st_size:
+              faults.append('chromium: missing Reconnect frame')
+          report = {'junit': summaries, 'faults': faults}
+          (r / 'peer-recheck-summary.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+          print(json.dumps(report, indent=2))
+          if faults:
+              raise SystemExit(1)
+          PY
+      - name: Retain structured facts and synthetic Reconnect frames on red too
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: peer-d2-recheck-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/peer-identity.txt
+            ${{ runner.temp }}/peer-recheck-summary.json
+            ${{ runner.temp }}/peer-evidence/*/results.json
+            ${{ runner.temp }}/peer-evidence/*/events.jsonl
+            ${{ runner.temp }}/peer-frames/row-paused-reconnected-chromium-dark-1100.png
+          if-no-files-found: warn
+          retention-days: 3
+  peer-portable-windows:
+    needs: peer-qa
+    if: ${{ !cancelled() && github.repository == 'razzant/ouroboros' }}
+    runs-on: windows-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind QA-only commit to product and base
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/qa/multibrain-d2-recheck ]]
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ && "$SIZE_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]]
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" "$GITHUB_SHA" --)" == $'A\t.github/workflows/qa-peer-d2-recheck.yml' ]]
+          [[ "$PRODUCT_SHA" != "$SIZE_BASE_SHA" ]]
+          git merge-base --is-ancestor "$SIZE_BASE_SHA" "$PRODUCT_SHA"
+          git switch --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]]
+          tmp=$(cygpath -u "$RUNNER_TEMP")
+          mkdir -p "$tmp/peer-win"
+          printf 'Product `%s`; tree `%s`; size base `%s`\n' "$PRODUCT_SHA" \
+            "$(git rev-parse 'HEAD^{tree}')" "$SIZE_BASE_SHA" | tee "$tmp/peer-win/identity.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: python_env
+        timeout-minutes: 10
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: Run only the original portable cases in the bound venv
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          [[ -f .venv/Scripts/python.exe ]]
+          py=$(cygpath -am .venv/Scripts/python.exe)
+          tmp=$(cygpath -u "$RUNNER_TEMP")
+          out=$(cygpath -am "$tmp/peer-win")
+          cases=(
+            tests/test_peer_pairing_observations.py::test_code_observation_is_not_local_or_two_sided_consent
+            tests/test_peer_pairing_observations.py::test_a_verified_matching_pair_can_confirm
+            tests/test_peer_pairing_observations.py::test_connect_declares_an_optional_typed_code_read_refusal
+            tests/test_peer_ssh_pairing.py::test_synthetic_connect_receipt_owns_the_same_pair
+            tests/test_peer_ssh_pairing.py::test_synthetic_lost_confirm_ack_never_resends_or_revokes_remote
+            tests/test_peer_ssh_pairing.py::test_pairing_manager_unavailable_is_a_typed_refusal
+            tests/test_peer_ssh_pause.py::test_pause_keeps_the_same_holder_for_stop_only
+            tests/test_peer_ssh_pairing.py::test_peer_pairing_machine_contract_names_the_exact_wire_shapes
+            tests/test_peer_intro_browser.py::test_introduction_view_carries_remote_may_start_and_validates
+            tests/test_peer_ssh.py::test_windows_platform_unsupported
+          )
+          printf '%s\n' "${cases[@]}" > "$tmp/peer-win/expected.txt"
+          export MSYS2_ARG_CONV_EXCL='*'
+          "$py" -c 'import sys, pytest, pytest_timeout; assert sys.prefix != sys.base_prefix; print(sys.executable, pytest.__version__)' \
+            | tee "$tmp/peer-win/interpreter.txt"
+          "$py" -I -S scripts/safe_test.py --timeout 290 --evidence-dir "$out/raw" -- \
+            "$py" -m pytest -o addopts= -q --timeout=45 --tb=short \
+            --ci-evidence-dir="$out/portable" --junitxml="$out/portable.xml" "${cases[@]}"
+      - name: Read JUnit and require completed phases for every selected case
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          py=$(cygpath -am .venv/Scripts/python.exe)
+          MSYS2_ARG_CONV_EXCL='*' "$py" - <<'PY'
+          import json, os, xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path
+
+          r = Path(os.environ['RUNNER_TEMP']) / 'peer-win'
+          faults = []
+          stamp = {'expected': 25, 'selected': None, 'junit_cases': None, 'junit_nonpass': None}
+          try:
+              expected = set((r / 'expected.txt').read_text(encoding='utf-8').splitlines())
+              d = json.loads((r / 'portable/results.json').read_text(encoding='utf-8'))
+              nodes = d['selected_nodeids']
+              stamp['selected'] = len(nodes)
+              if len(expected) != 10 or {n.partition('[')[0] for n in nodes} != expected or len(nodes) != 25:
+                  faults.append('wrong selection: expected 25 cases across 10 selectors')
+              if len(nodes) != len(set(nodes)) or len(nodes) != d['tests_collected'] or any(
+                  d[k] for k in ('session_exit_code', 'collection_skips', 'collection_failures')
+              ):
+                  faults.append('incomplete or nonzero producer')
+              if Counter((x['nodeid'], x['phase'], x['outcome']) for x in d['reports']) != Counter(
+                  (n, p, 'passed') for n in nodes for p in ('setup', 'call', 'teardown')
+              ):
+                  faults.append('missing, duplicate, skipped or failed phases')
+          except (OSError, ValueError, KeyError) as exc:
+              faults.append(f'portable receipt incomplete: {type(exc).__name__}')
+          try:
+              cases = ET.parse(r / 'portable.xml').findall('.//testcase')
+              red = sum(1 for c in cases if any(t.tag in {'error', 'failure', 'skipped'} for t in c))
+              stamp.update(junit_cases=len(cases), junit_nonpass=red)
+              if len(cases) != 25 or red:
+                  faults.append('JUnit incomplete or nonpassing')
+          except (OSError, ET.ParseError) as exc:
+              faults.append(f'JUnit unavailable: {type(exc).__name__}')
+          stamp['faults'] = faults
+          output = json.dumps(stamp, indent=2) + '\n'
+          (r / 'summary.json').write_text(output, encoding='utf-8')
+          print(output)
+          if faults:
+              raise SystemExit(1)
+          PY
+      - name: Retain structured Windows evidence on red too
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: peer-d2-recheck-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/peer-win/identity.txt
+            ${{ runner.temp }}/peer-win/interpreter.txt
+            ${{ runner.temp }}/peer-win/summary.json
+            ${{ runner.temp }}/peer-win/portable/results.json
+            ${{ runner.temp }}/peer-win/portable/events.jsonl
+          if-no-files-found: warn
+          retention-days: 3
