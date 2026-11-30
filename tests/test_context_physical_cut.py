@@ -691,3 +691,92 @@ def test_an_earlier_facts_row_and_a_consumed_clock_pay_before_an_owner_direction
     usable = price([*rows[:3], physical_cut_record([3, 4, 5], set(), source), *rows[6:]])
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='samples', measure=price, usable=usable)
     assert receipt['positions'] == [3, 4, 5] and direction in kept
+
+
+def _with_reviews(*, concluded=True, scale=300):
+    """A work whose window holds the owner's earlier instruction, an old tool exchange, the change dispute's rows
+    (``test_review_index_row.concluded_history``: rec-1's change ended when ``concluded``, rec-2 still in work, the
+    task accounts), a little of the mind's prose, the newest owner turn and the current exchange."""
+    from ouroboros import review_history_view as view
+    from tests.test_review_index_row import concluded_history
+
+    _history, mandatory = concluded_history(scale=scale)
+    if not concluded:
+        mandatory = {key: value for key, value in mandatory.items() if key != 'concluded'}
+    return [{'role': 'system', 'content': 'Required core.'}, {'role': 'user', 'content': 'Assignment.'},
+            bound_host_row('owner_words', 'Keep the staging database and ship the parser fix first. ' * 200),
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'r', 'type': 'function', 'function': {
+                'name': 'read_file', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'r', 'content': 'An old tool result. ' * 200},
+            *view._change_rows(mandatory, 'cut-task'),
+            {'role': 'assistant', 'content': 'My reasoning about the next step. ' * 20},
+            bound_host_row('owner_words', 'Newest owner turn: go on.'),
+            {'role': 'assistant', 'content': 'Current tail.'}]
+
+
+def test_a_concluded_reviews_decisions_show_as_their_list_before_the_owners_words_leave(tmp_path):
+    """Owner 1A (28.11), CHECKLISTS item 18, both directions at one need: the tool exchange leaves first, then the part
+    of the record whose change ended shows in place as its decision list (it does not leave), and the mind's prose and
+    the owner's earlier words stay; the part of the record still in work and the accounts stay whole. Without the
+    conclusion (the order before 1A) the same need takes the owner's words. The cut record names what it listed, and a
+    cut that lists nothing keeps its earlier words."""
+    from ouroboros.context_renewal import physical_cut_record
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _listed_envelope, _review_index_identity
+    from ouroboros.review_resident_rows import decision_list_row
+    price = estimate_context_prompt_tokens
+    rows = _with_reviews()
+    at = {_review_index_identity(row): i for i, row in enumerate(rows) if REVIEW_CONTEXT_INDEX_KEY in row}
+    rec1, rec2 = at[('commit', 'record:rec-1')], at[('commit', 'record:rec-2')]
+    prose, owner = len(rows) - 3, 2
+    saving = price([rows[rec1]]) - price([decision_list_row(rows[rec1], source={}, position=rec1)])
+    assert saving > 4 * price([rows[prose]]), 'the fixture: the list frees more than the prose holds'
+    need = price(rows[3:5]) + saving // 2
+    before = copy.deepcopy(rows)
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='listed', measure=price,
+                                       usable=price(rows) - need)
+    assert receipt['positions'] == [3, 4] and receipt['listed_positions'] == [rec1] and rows == before
+    assert rows[owner] in kept and rows[prose] in kept and rows[rec2] in kept and rows[at[('commit', 'accounts')]] in kept
+    listed = [row for row in kept if _listed_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY))]
+    assert [_review_index_identity(row) for row in listed] == [('commit', 'record:rec-1')] and rows[rec1] not in kept
+    assert json.loads(listed[0]['content'].partition('\n')[2])['current']['whole_row'] == {
+        'checkpoint': receipt['source'], 'position': rec1}
+    assert json.loads(read_actor_source_bytes(tmp_path, 'listed', receipt['source']))[rec1] == rows[rec1]
+    words = kept[3]['content']
+    assert kept[3]['_host_context_kind'] == 'context_physical_cut' and 'zero-based positions 3-4.' in words
+    assert f'show as their decision list at positions {rec1}:' in words and 'still in work stay whole' in words
+    plain = _with_reviews(concluded=False)
+    kept, receipt = physical_window_cut(plain, drive_root=tmp_path, task_id='plain', measure=price,
+                                       usable=price(plain) - need)
+    assert owner in receipt['positions'] and 'listed_positions' not in receipt, 'before 1A the owner pays'
+    assert not any(_listed_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY)) for row in kept)
+    assert physical_cut_record([3, 4], set(), receipt['source'])['content'] == (
+        "[Host record: this window's physical cut, not a summary or an authored fold.] Rows left the view, owner's "
+        "words last: zero-based positions 3-4. Newest owner turn, assignment, core, notes and last exchange stay. "
+        f"Read the exact original rows in this checkpoint JSON array: {json.dumps(receipt['source'], sort_keys=True)}.")
+
+
+def test_a_list_never_leaves_and_a_list_that_saves_nothing_is_never_offered(tmp_path, monkeypatch):
+    """The other direction: a later cut that needs more than every other unit holds spends the owner's earlier words,
+    never the decision list (a list is protected like the review row it stands for) nor the part still in work. A
+    list no smaller than its part is not offered: the part stays as it is and the cut goes on in the old order."""
+    from ouroboros import review_resident_rows as resident
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _listed_envelope, _review_index_identity
+    price = estimate_context_prompt_tokens
+    rows = _with_reviews()
+    need = price(rows[3:5]) + 100
+    first, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='again', measure=price,
+                                        usable=price(rows) - need)
+    listed = next(row for row in first if _listed_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY)))
+    live = next(row for row in first if _review_index_identity(row) == ('commit', 'record:rec-2'))
+    assert resident.concluded_parts(first) == {} and len(resident.concluded_parts(rows)) == 1  # a list is no unit
+    second, again = physical_window_cut(first, drive_root=tmp_path, task_id='again', measure=price,
+                                        usable=price(first) - price([rows[2]]) // 2 - price([first[-3]]))
+    assert again and listed in second and live in second and 'listed_positions' not in again
+    assert rows[2] not in second and rows[-2] in second, "the owner's earlier words pay last; the newest turn stays"
+    original = resident.decision_list_row
+    monkeypatch.setattr(resident, 'decision_list_row', lambda row, **kw: {
+        **original(row, **kw), 'content': row['content'] + ' '})
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='unshrinkable', measure=price,
+                                       usable=price(rows) - need)
+    assert 'listed_positions' not in receipt and not any(_listed_envelope(r.get(REVIEW_CONTEXT_INDEX_KEY)) for r in kept)
+    assert all(row in kept for row in rows if REVIEW_CONTEXT_INDEX_KEY in row)

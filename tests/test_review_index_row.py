@@ -575,7 +575,8 @@ def test_the_envelope_decides_how_a_row_is_read_and_only_the_integer_1_is_the_di
     under a producer `display` marker; a producer subject table with no remark row): it binds as the producer's
     history does and as the reader before the display binds it, and its hash is the full view's. The same content
     in the display envelope is read as a display. Only the integer 1 is that envelope: a `true`, `1.0`, "1" or 2 tag
-    is an unknown row, never recognized and never retired."""
+    is an unknown row, never recognized and never retired, but the integer 2 on a record's part, the decision list a
+    physical cut writes (owner 1A), which is that record's standing copy."""
     history = commit_history()
     part = {key: value for key, value in history["decision_rows"][0].items() if key != "remark"}
     part["remark_field"] = "findings"  # its own field, no separate remark
@@ -609,10 +610,12 @@ def test_the_envelope_decides_how_a_row_is_read_and_only_the_integer_1_is_the_di
         assert view._review_index_identity(tagged) is None, tag
         assert resident.obsolete_review_index_positions([full, tagged]) == (), tag
     part = _parts(history)[0]  # a change part under a tag no writer emits is unknown too, never retired (Astra RA2)
-    for tag in (True, 2):
+    for tag in (True, 3):
         tagged = {**part, view.REVIEW_CONTEXT_INDEX_KEY: {**part[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
         assert view._review_index_identity(tagged) is None, tag
         assert resident.obsolete_review_index_positions([tagged, part]) == (), tag
+    listed = {**part, view.REVIEW_CONTEXT_INDEX_KEY: {**part[view.REVIEW_CONTEXT_INDEX_KEY], "display": 2}}
+    assert view._review_index_identity(listed) == view._review_index_identity(part) == ("commit", "record:rec-1")
 
 
 def test_a_subject_leaves_its_rows_only_when_it_repeats():
@@ -1700,3 +1703,174 @@ def test_a_provable_checkout_hands_over_beside_one_that_must_stay(tmp_path, monk
     assert 2 in obsolete and opaque in handed and handed.index(opaque) not in obsolete  # A leaves, B stays exactly
     written = [view._review_index_identity(m) for m in handed[3:] if m is not opaque and view.REVIEW_CONTEXT_INDEX_KEY in m]
     assert ("commit", "record:a-1") in written and not any(i[1].startswith("record:b-") for i in written)
+
+
+ENDED = {"by": "merge_receipt", "pr": 7, "receipt_id": "receipt-7", "merged_at": "2026-11-25T17:29:28Z"}
+
+
+def concluded_history(*, noted=True, scale=30):
+    """Two change records of one checkout, rec-1's change ended (a merged receipt names it; the accounts say so) and
+    rec-2 still in work. rec-1 holds a FAIL answer with two findings (one carrying an obligation), a clean PASS, an
+    answer the mind noted, an unanswered part (open) and an author decision; rec-2 one FAIL answer. Returns the
+    producer's history and the mandatory part the resident rows are written from (the note applied, as a selection
+    applies it); ``scale`` sizes the critic's words."""
+    rounds, rows = [], []
+    finding = lambda item, severity, words, **extra: {"item": item, "verdict": "FAIL", "severity": severity,  # noqa: E731
+                                                      "reason": words * scale, "model": "m0", "slot_id": "seat0", **extra}
+    answers = {"rec-1": [
+        {"status": "responded", "verdict": "FAIL", "critical": 1, "coverage": "n/a", "findings": [
+            finding("code_quality", "critical", "CRITIC WORDS ONE ", obligation_id="obl-1"),
+            finding("tests_affected", "advisory", "CRITIC WORDS TWO ")]},
+        {"status": "responded", "verdict": "PASS", "critical": 0, "coverage": "n/a", "findings": []},
+        {"status": "responded", "verdict": "PASS", "critical": 0, "coverage": "n/a",
+         "findings": [finding("architecture_doc", "advisory", "CRITIC WORDS THREE ")]},
+        {"status": "unanswered", "verdict": "", "critical": 0, "coverage": "missing", "findings": [],
+         "error": "coupling_block_missing"}],
+        "rec-2": [{"status": "responded", "verdict": "FAIL", "critical": 1, "coverage": "n/a",
+                   "findings": [finding("code_quality", "critical", "LIVE CRITIC WORDS ")]}]}
+    for n, (rid, seats_answers) in enumerate(answers.items(), 1):
+        subject, seats = {"root": "/repo", "kind": "index", "tree_sha": f"{n}" * 40}, []
+        for j, answer in enumerate(seats_answers):
+            source = {"role": "response", "part": "change", "seat_id": f"seat{j}", "chars": 500, "status": "retained",
+                      "ref": ref(f"review-ledger-{rid}-seat{j}-response", {"rid": rid, "j": j}), "task_id": TASK}
+            seats.append({"seat_id": f"seat{j}", "status": "responded", "answers": {"change": answer},
+                          "response": {"text": "RAW CRITIC TEXT", "source": source}})
+            rows.append({"review_record_id": rid, "revision": 3, "subject": subject, "decision_kind": "review_part",
+                         "seat_id": f"seat{j}", "part": "change", "source": source, "remark": answer["findings"],
+                         "history_role": "current" if answer["status"] == "responded" else "open",
+                         "status": {"recorded_verdict": answer["verdict"], "response_status": answer["status"]},
+                         "reason": deepcopy(answer)})
+        decisions = []
+        if rid == "rec-1":
+            decision = {"disposition": "rejected", "rationale": "AUTHOR RATIONALE stands. " * 5,
+                        "source_ref": {"role": "author_decision", "status": "retained", "task_id": TASK,
+                                       "ref": ref(f"review-ledger-{rid}-author-author_decision", {"rid": rid})}}
+            decisions.append(decision)
+            rows.append({"review_record_id": rid, "revision": 3, "subject": subject, "decision_kind": "author_decision",
+                         "remark": "Explicit author decision", "status": "rejected", "history_role": "current",
+                         "reason": decision["rationale"], "source": decision["source_ref"]})
+        rounds.append({"review_record_id": rid, "revision": 3, "surface": "change", "subject": subject, "state": "settled",
+                       "verdict": {"aggregate": "FAIL"}, "commit_message": f"change {n}", "brief": {"goal": f"change {n}"},
+                       "critical": [], "advisory": [], "reviewers": seats, "author_decisions": decisions})
+    history = view.canonical_decision_projection({"kind": "review_dispute_history", "status": "complete",
+        "rounds": rounds, "decision_rows": rows, "gaps": [], "record_heads": ["rec-1", "rec-2"],
+        "concluded": {"rec-1": dict(ENDED)}})
+    mandatory = view.split_review_history(history)["mandatory"]
+    if noted:
+        entry = next(e for e in view.decision_entries(history) if e["row"].get("seat_id") == "seat2"
+                     and e["row"]["review_record_id"] == "rec-1")
+        mandatory, applied, _ = view.project_decision_notes(mandatory, [{
+            "bound_decision": entry["bound_decision"], "remark": "MY NOTE: the doc row was updated",
+            "reason": "MY NOTE: settled by the next commit"}], source_history=history)
+        assert len(applied) == 1
+    return history, mandatory
+
+
+def _record_part(parts, rid):
+    return next(part for part in parts if view._review_index_identity(part) == ("commit", "record:" + rid))
+
+
+def test_a_concluded_records_list_keeps_each_decisions_typed_facts_and_every_reader():
+    """Owner 1A (28.11), the list of 09.10: a concluded record's decision list keeps every decision by its
+    ``decision_ref``, each settled seat answer by seat, part, standing and status with, per finding, exactly its item,
+    verdict and severity (and obligation), the reviewer's words behind the address of its answer; the mind's note,
+    the author decision and the open answer stay byte-identical; the address table, the record once, how the change
+    ended and the whole earlier row's checkpoint position are there. No host-written reason line: the critic's words
+    leave the list whole. The envelope keeps the part's identity, standing and full ``sha256``; notes bind only from
+    the decisions kept whole, never from a listed one."""
+    history, mandatory = concluded_history()
+    parts = view._change_rows(mandatory, TASK)
+    accounts = parts[-1]
+    assert view._review_index_identity(accounts) == ("commit", "accounts")
+    assert accounts[view.REVIEW_CONTEXT_INDEX_KEY]["concluded"] == ["rec-1"]
+    assert view._resident_view(accounts)["concluded"] == {"rec-1": ENDED}
+    part = _record_part(parts, "rec-1")
+    checkpoint = ref("checkpoint-of-the-cut", {"rows": 9})
+    listed = resident.decision_list_row(part, source=checkpoint, position=7, concluded=ENDED)
+    full, current, meta = view._resident_view(part), view._resident_view(listed), listed[view.REVIEW_CONTEXT_INDEX_KEY]
+    assert meta["display"] == 2 and {key: meta[key] for key in ("family", "contribution", "record", "standing", "sha256")} == {
+        key: part[view.REVIEW_CONTEXT_INDEX_KEY][key] for key in ("family", "contribution", "record", "standing", "sha256")}
+    assert view._review_index_identity(listed) == ("commit", "record:rec-1")
+    assert listed["content"].startswith(resident.LIST_HEADING + "\n") and len(listed["content"]) < len(part["content"])
+    assert "CRITIC WORDS" not in listed["content"] and "CRITIC WORDS ONE" in part["content"]
+    assert [row["decision_ref"] for row in current["decision_rows"]] == [row["decision_ref"] for row in full["decision_rows"]]
+    originals = {row["decision_ref"]: row for row in full["decision_rows"]}
+    whole = []
+    for row in current["decision_rows"]:
+        original = originals[row["decision_ref"]]
+        if "text" in row:
+            assert set(row) == {"decision_ref", "decision_kind", "seat_id", "part", "history_role", "status", "remark", "text"}
+            assert row["remark"] == [{key: f[key] for key in ("item", "verdict", "severity", "obligation_id") if key in f}
+                                     for f in original["reason"]["findings"]]
+            assert row["status"] == original["status"] and row["text"] == original["source"] in current["addresses"]
+        else:
+            assert row == original
+            whole.append(original)
+    assert sorted(row.get("seat_id") or row["decision_kind"] for row in whole) == ["author_decision", "seat2", "seat3"]
+    assert [row["remark"] for row in current["decision_rows"] if "text" in row] == [
+        [{"item": "code_quality", "verdict": "FAIL", "severity": "critical", "obligation_id": "obl-1"},
+         {"item": "tests_affected", "verdict": "FAIL", "severity": "advisory"}], []]  # a clean PASS: no finding
+    assert "MY NOTE" in listed["content"] and current["addresses"] == full["addresses"]
+    assert current["review_record"]["subject"] == history["rounds"][0]["subject"]
+    assert current["whole_row"] == {"checkpoint": checkpoint, "position": 7} and current["concluded"] == ENDED
+    bindings, full_bindings = view._index_bindings(current), view._index_bindings(full)
+    assert set(bindings) == {row["decision_ref"] for row in whole} and all(bindings[k] == full_bindings[k] for k in bindings)
+    assert resident.decision_list_row(listed, source=checkpoint, position=7) is None  # a list is never listed again
+    assert resident.decision_list_row(accounts, source=checkpoint, position=9) is None  # nor the accounts
+
+
+def _parts_review_index_identity(row):
+    """The resident-row recognizer as merged with parts (#4566), frozen: any display tag but the integer 1 unknown."""
+    meta, text = row.get(view.REVIEW_CONTEXT_INDEX_KEY), row.get("content")
+    if (not isinstance(meta, dict) or meta.get("family") not in {"plan", "commit"} or not _old_hash(meta.get("sha256"))
+            or not isinstance(text, str)
+            or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
+        return None
+    if "display" in meta and not (type(meta.get("display")) is int and meta["display"] == 1):
+        return None
+    part = meta.get("contribution")
+    if part is not None:
+        record = meta.get("record")
+        if meta["family"] == "commit" and part == "record" and isinstance(record, str) and record:
+            return "commit", "record:" + record
+        return ("commit", "accounts") if meta["family"] == "commit" and part == "accounts" else None
+    root = meta.get("checkout") if type(meta.get("display")) is int and meta.get("display") == 1 else meta.get("repo_root")
+    return (meta["family"], root) if isinstance(root, str) else None
+
+
+def test_every_reader_before_the_list_holds_it_as_an_unknown_row_it_never_retires():
+    """Rollback: the three readers before the list (before the display, the display's, the parts') recognize the list
+    as no row of theirs, so none retires it as a copy, every cut of theirs protects it (a resident row no reader names
+    obsolete) and their seed keeps it; the full part beside it stays theirs."""
+    _history, mandatory = concluded_history()
+    part = _record_part(view._change_rows(mandatory, TASK), "rec-1")
+    listed = resident.decision_list_row(part, source=ref("cut", {"rows": 1}), position=3, concluded=ENDED)
+    for reader in (_old_review_index_identity, _display_review_index_identity, _parts_review_index_identity):
+        assert reader(listed) is None, reader
+    assert _parts_review_index_identity(part) == ("commit", "record:rec-1")
+
+
+def test_a_listed_record_is_not_sent_again_until_one_of_its_decisions_changes(tmp_path, monkeypatch):
+    """No bounce (Fable D12, Astra R11): once a cut lists rec-1, an ordinary turn's update and a fold's refresh keep the
+    list as rec-1's standing copy (nothing appended, nothing replaced), another record's news appends that record
+    alone, and a changed decision of rec-1 appends its whole part, which supersedes the list."""
+    history, _mandatory = concluded_history(noted=False)
+    state = {"history": history}
+    ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    assert update() == [("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "accounts")]
+    at = next(i for i, m in enumerate(messages) if view._review_index_identity(m) == ("commit", "record:rec-1"))
+    listed = resident.decision_list_row(messages[at], source=ref("cut", {"rows": len(messages)}), position=at,
+                                        concluded=ENDED)
+    messages[at] = listed
+    assert update() == []
+    refreshed = view.refresh_compacted_review_context(ctx, deepcopy(messages), floor=None, selection=None)
+    assert [row for row in refreshed if view._review_index_identity(row) == ("commit", "record:rec-1")] == [listed]
+    changed = deepcopy(history)
+    next(r for r in changed["decision_rows"] if r["review_record_id"] == "rec-2")["history_role"] = "historical"
+    state["history"] = changed
+    assert update() == [("commit", "record:rec-2")]
+    reopened = deepcopy(changed)
+    next(r for r in reopened["decision_rows"] if r["review_record_id"] == "rec-1")["history_role"] = "historical"
+    state["history"] = reopened
+    assert update() == [("commit", "record:rec-1")]
+    assert at in resident.obsolete_review_index_positions(messages)

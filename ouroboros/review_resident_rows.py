@@ -15,6 +15,8 @@ record and one task accounts row, each in an envelope (``contribution``, no ``re
 reader from before parts recognizes, so a rolled-back reader never retires records as copies of one row. A
 whole-checkout change row written before parts is superseded once the parts standing after it represent what it holds,
 or, wherever it stands (an older binary's row after a rollback), once the standing parts show all of it the same way.
+Under physical pressure a record part whose change the task accounts name concluded may be shown as its decision list
+(``decision_list_row``, ``display: 2``): the record's standing copy here, an unknown row to every reader before it.
 The rows compare decisions by their exact source bindings (``_binding``, ``_note_bindings``) and tell one family's
 author group from the other's (``_foreign_group``), so those primitives live here too. Transcript identity only:
 nothing here reads producer state, so the renewal, the physical cut, the departure and the facts row read rows
@@ -217,6 +219,12 @@ def _compact_envelope(meta: Any) -> bool:
     return isinstance(meta, Mapping) and type(meta.get("display")) is int and meta["display"] == 1
 
 
+def _listed_envelope(meta: Any) -> bool:
+    """A physical cut wrote this row as a concluded record's decision list (``decision_list_row``): ``display`` is
+    exactly the integer 2."""
+    return isinstance(meta, Mapping) and type(meta.get("display")) is int and meta["display"] == 2
+
+
 def _resident_view(row: Mapping[str, Any]) -> Mapping[str, Any]:
     """A resident row's view as its producer wrote it. The envelope decides: a row in the display envelope is
     expanded (``_expanded_view``); any other row is read verbatim, whatever its content looks like."""
@@ -275,13 +283,15 @@ def _review_index_identity(row: dict) -> tuple[str, str] | None:
     """``(family, root)`` of a valid resident row, in either shape: the ``repo_root`` a row without the display
     names, or the ``checkout`` of a row in the display envelope (``_compact_envelope``), so the two shapes supersede
     each other; ``("commit", "record:<id>")`` and ``("commit", "accounts")`` for the change dispute's parts
-    (``contribution``); any other tag is an unknown row, never retired."""
+    (``contribution``), a record's decision list (``_listed_envelope``) being that record's standing copy too; any
+    other tag is an unknown row, never retired (as every reader before the list holds the list)."""
     meta, text = row.get(REVIEW_CONTEXT_INDEX_KEY), row.get("content")
     if (not isinstance(meta, dict) or meta.get("family") not in {"plan", "commit"} or not _hash(meta.get("sha256"))
             or not isinstance(text, str)
             or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
         return None
-    if "display" in meta and not _compact_envelope(meta):  # an envelope tag no writer emits: unknown, never retired
+    listed = _listed_envelope(meta) and meta.get("contribution") == "record"
+    if "display" in meta and not (_compact_envelope(meta) or listed):  # a tag no writer emits: unknown, never retired
         return None
     part = meta.get("contribution")
     if part is not None:
@@ -312,7 +322,8 @@ def _comparable(item: Any, checkout: Any = None) -> Any:
 # whole-checkout row's earlier value of it is no item the parts must hold (a gap repaired, an obligation resolved, an
 # author group applied since), and an ordinary turn sends the accounts whenever their value differs from what the
 # standing rows say (``shown_by``).
-_ACCOUNT_STATE = frozenset({"gaps", "open_obligations", "unapplied_review_groups", "unapplied_attachment_transfers"})
+_ACCOUNT_STATE = frozenset({"gaps", "open_obligations", "unapplied_review_groups", "unapplied_attachment_transfers",
+                            "concluded"})
 
 
 def row_facts(view: Mapping[str, Any], checkout: Any = None) -> dict:
@@ -482,6 +493,105 @@ def part_standing(view: Mapping[str, Any]) -> dict:
     return counts
 
 
+def part_envelope(view: Mapping[str, Any]) -> dict:
+    """A part's typed meta beside its identity: ``standing`` (``part_standing``) and, on the task accounts, the ids of
+    the records whose change the producer says ended (``concluded``: ``review_doctrine.concluded_records``), which the
+    physical cut reads without decoding a row (``concluded_parts``)."""
+    concluded = view.get("concluded")
+    return {"standing": part_standing(view),
+            **({"concluded": sorted(concluded)} if isinstance(concluded, Mapping) and concluded else {})}
+
+
+def concluded_parts(messages: Sequence[dict]) -> dict:
+    """``{position: (record id, how it ended)}`` of each standing record part (the newest copy of its identity) whose
+    change the newest task accounts row names concluded in its meta, not yet a decision list: what a physical cut may
+    show as its decision list (``decision_list_row``). ``how`` is that accounts row's own fact for the record, read from
+    the bound row (``{}`` where it cannot be read). The meta decides; no row is read for meaning."""
+    latest = {identity: index for index, row in enumerate(messages)
+              if (identity := _review_index_identity(row)) is not None and identity[0] == "commit"}
+    at = latest.get(("commit", "accounts"))
+    named = messages[at][REVIEW_CONTEXT_INDEX_KEY].get("concluded") if at is not None else None
+    if not isinstance(named, list):
+        return {}
+    try:
+        how = _resident_view(messages[at]).get("concluded")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        how = None
+    how = how if isinstance(how, Mapping) else {}
+    return {latest[part]: (rid, how[rid] if isinstance(how.get(rid), Mapping) else {}) for rid in named
+            if isinstance(rid, str) and (part := ("commit", "record:" + rid)) in latest
+            and not _listed_envelope(messages[latest[part]][REVIEW_CONTEXT_INDEX_KEY])}
+
+
+# A review part's decision a physical cut lists has only these fields; any other keeps it whole (``_listed_decision``).
+_LISTED_DECISION_KEYS = frozenset({"review_record_id", "revision", "subject", "decision_kind", "seat_id", "part",
+                                   "history_role", "source", "remark", "status", "reason", "decision_ref"})
+_FINDING_FACTS = ("item", "verdict", "severity", "obligation_id")  # a finding's typed identity, never its words
+LIST_HEADING = "[Review decision list]"
+LIST_RULE = ("A physical cut of this window shows this concluded record's decisions as their list (`concluded` says what "
+             "record in the data ended its change): each settled seat answer by its seat, part, standing, status and, "
+             "per finding, its checklist item, verdict and severity; my notes, author decisions and every open decision "
+             "stay whole. The reviewer's words for an answer are at the address its `text` names, the whole record at "
+             "its ledger reader in `addresses`, and the whole earlier row at `whole_row` in the cut's checkpoint. "
+             "Not a new verdict, and no reason line the reviewers did not write.")
+
+
+def _listed_decision(decision: Any, record: Mapping[str, Any], addresses: Mapping[str, Any]) -> dict | None:
+    """A settled seat answer's list entry, or None where the decision stays whole: an open one, the mind's note
+    (``authored_view``), an author decision or another kind, an answer that is not one typed object whose ``findings``
+    are objects, a field outside the review part's shape, or a source with no reader in ``addresses``. The entry keeps
+    its identity, seat, part, standing and status, per finding its typed facts (``_FINDING_FACTS``), and at ``text`` the
+    address of the answer; a record id, revision or subject the record states once leaves the entry."""
+    reason = decision.get("reason") if isinstance(decision, Mapping) else None
+    findings = reason.get("findings") if isinstance(reason, Mapping) else None
+    if (not isinstance(findings, list) or "discarded" in reason or decision.get("decision_kind") != "review_part"
+            or decision.get("history_role") not in ("current", "historical") or set(decision) - _LISTED_DECISION_KEYS
+            or not isinstance(decision.get("source"), str) or decision["source"] not in addresses
+            or not all(isinstance(finding, Mapping) for finding in findings)):
+        return None
+    entry = {key: decision[key] for key in ("decision_ref", "decision_kind", "seat_id", "part", "history_role", "status")
+             if key in decision}
+    entry.update(remark=[{key: finding[key] for key in _FINDING_FACTS if key in finding} for finding in findings],
+                 text=decision["source"])
+    entry.update({key: decision[key] for key in ("review_record_id", "revision", "subject")
+                  if key in decision and not _same_json(decision[key], record.get(key))})
+    return entry
+
+
+def decision_list_row(row: Mapping[str, Any], *, source: Mapping[str, Any], position: int,
+                      concluded: Any = None) -> dict | None:
+    """The decision list a physical cut shows in place of a concluded record's part (owner 1A, 28.11, after the list
+    of 09.10: the decision list never leaves the window, texts go by address): every field of the part as written, each
+    settled seat answer as its list entry (``_listed_decision``) and every other decision whole, the address table, how
+    the change ended (``concluded``) and where the whole earlier row stands in the cut's checkpoint ``source``
+    (``whole_row``, its pre-cut ``position``). A pure projection of the row's own bound view: nothing is read from the
+    ledger, nothing is worded by the host. The envelope (``display: 2``) keeps the part's identity, standing and full
+    ``sha256``: this reader holds the list as the record's standing copy (nothing is sent again until a decision changes),
+    a reader from before it an unknown row it never retires. None for a row that is no record part or is a list."""
+    meta = row.get(REVIEW_CONTEXT_INDEX_KEY)
+    identity = _review_index_identity(dict(row))
+    if identity is None or not identity[1].startswith("record:") or _listed_envelope(meta):
+        return None
+    try:
+        view = dict(_resident_view(row))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    record, addresses, decisions = view.get("review_record"), view.get("addresses"), view.get("decision_rows")
+    if (not isinstance(record, Mapping) or record.get("review_record_id") != meta["record"]
+            or not isinstance(addresses, Mapping) or not isinstance(decisions, list)):
+        return None
+    record = dict(record)
+    if "subject" not in record:  # the record's subject once, as its decisions state it
+        record.update(next(({"subject": d["subject"]} for d in decisions if isinstance(d, Mapping) and "subject" in d), {}))
+    view.update(review_record=record, decision_rows=[_listed_decision(d, record, addresses) or d for d in decisions],
+                whole_row={"checkpoint": dict(source), "position": position}, **({"concluded": concluded} if concluded else {}))
+    text = LIST_HEADING + "\n" + json.dumps({"family": "commit", "review_record": meta["record"], "current": view,
+                                             "rule": LIST_RULE}, ensure_ascii=False, sort_keys=True)
+    return {"role": "user", "content": text, REVIEW_CONTEXT_INDEX_KEY: {
+        **{key: meta[key] for key in ("family", "contribution", "record", "standing", "sha256") if key in meta},
+        "display": 2, "visible_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
+
+
 def standing_checkout_rows(messages: Sequence[dict]) -> list[int]:
     """Positions of the whole-checkout change rows from before parts that still stand (none superseded yet)."""
     obsolete = set(obsolete_review_index_positions(messages))
@@ -531,21 +641,23 @@ def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]
 def decisions_split(messages: Sequence[dict]) -> str:
     """The facts row's split of the resident review decisions, typed from the change rows' meta and identity alone
     (no text decoded, Astra RA2): the newest copy of each part gives ``records R; current X, earlier Y`` (open and
-    author groups when there are any), and each whole-checkout row from before parts still resident is named
-    uncounted. "" when no standing part carries counts."""
+    author groups when there are any, and how many records a physical cut shows as their decision list), and each
+    whole-checkout row from before parts still resident is named uncounted. "" when no standing part carries counts."""
     latest = {identity: index for index, row in enumerate(messages)
               if (identity := _review_index_identity(row)) is not None and identity[0] == "commit"}
-    totals, records, untyped = {"current": 0, "historical": 0, "open": 0, "groups": 0}, 0, 0
+    totals, records, untyped, listed = {"current": 0, "historical": 0, "open": 0, "groups": 0}, 0, 0, 0
     for identity, index in latest.items():
         counts = messages[index][REVIEW_CONTEXT_INDEX_KEY].get("standing")
         if isinstance(counts, Mapping):
             records += identity[1].startswith("record:")
+            listed += _listed_envelope(messages[index][REVIEW_CONTEXT_INDEX_KEY])
             for key in totals:
                 totals[key] += counts[key] if type(counts.get(key)) is int else 0
         elif _whole_checkout(identity):
             untyped += 1
     if not records and not totals["groups"]:
         return ""
-    text = f"records {records}; current {totals['current']}, earlier {totals['historical']}"
+    text = (f"records {records}" + (f" ({listed} as their decision list)" if listed else "")
+            + f"; current {totals['current']}, earlier {totals['historical']}")
     text += (f", open {totals['open']}" if totals["open"] else "") + (f", author groups {totals['groups']}" if totals["groups"] else "")
     return text + (f"; {untyped} earlier whole-checkout row{'s' if untyped > 1 else ''} uncounted" if untyped else "")

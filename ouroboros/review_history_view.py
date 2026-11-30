@@ -35,9 +35,9 @@ import json
 from typing import Any, Callable, Mapping, Sequence
 from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, _DECISION_KINDS, _FAMILY_KINDS,
                                             _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
-                                            _note_bindings, _resident_view, _review_index_identity, _row_facts,
-                                            _sha, _union, _whole_checkout, body_binding, change_parts,
-                                            content_identity, obsolete_review_index_positions, part_standing,
+                                            _listed_envelope, _note_bindings, _resident_view, _review_index_identity,
+                                            _row_facts, _sha, _union, _whole_checkout, body_binding, change_parts,
+                                            content_identity, obsolete_review_index_positions, part_envelope,
                                             repeated_bodies, shown_by, standing_checkout_rows)
 from ouroboros.store import StoreError
 
@@ -570,7 +570,7 @@ def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str
                  **({"review_record": record} if record else {"part": "task accounts"})}
         meta = {"family": family, "contribution": "record" if record else "accounts",
                 **({"record": record} if record else {}), **({"display": 1} if displayed else {}),
-                "standing": part_standing(current)}
+                **part_envelope(current)}
     elif displayed:
         facts, meta = {"family": family, "current": shown, "rule": DISPLAY_RULE}, {
             "family": family, "checkout": repo, "display": 1}
@@ -1447,8 +1447,9 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
             same = [i for i in indices if _same_index(candidate[i], current)]
             at = (same[-1] if same else indices[-1]) if floor is None else indices[-1]  # with a floor: the last copy
             removed.update(i for i in indices if i != at and (floor is None or i >= floor))
-            if floor is None or at >= floor:  # a rewritable position: the current display, whether or not it is the same
-                if candidate[at].get(REVIEW_CONTEXT_INDEX_KEY) != current[REVIEW_CONTEXT_INDEX_KEY]:
+            if floor is None or at >= floor:  # a rewritable position: the current display, whether or not it is the same,
+                if candidate[at].get(REVIEW_CONTEXT_INDEX_KEY) != current[REVIEW_CONTEXT_INDEX_KEY] and not (  # but a
+                        at in same and _listed_envelope(candidate[at].get(REVIEW_CONTEXT_INDEX_KEY))):  # cut's list stays
                     replacements[at] = current
             elif at not in same:
                 wanted[identity] = current  # appended at the tail; the same decisions before the floor stay as they are

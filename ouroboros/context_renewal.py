@@ -26,9 +26,12 @@ leave first and the owner's words last (CHECKLISTS item 18; BIBLE P1: operative 
 guidance stays whole; ``_cut_tier``); core, assignment, notes, current review decisions,
 chosen reads, host state its producer would send again unchanged, the newest owner turn,
 the newest exchange and what arrived after the last act stay, and a call leaves only with
-all its results, never while its native replay is unconsumed (``_cut_units``). An
-irreducible view, or a candidate that does not shrink, still refuses, and so does an
-excess a directly required handbook alone causes (owner 1.11.2026).
+all its results, never while its native replay is unconsumed (``_cut_units``). Owner 1A
+(28.11): before the mind's prose and the owner's words, the review part of a record whose
+change the data shows ended (the task accounts' ``concluded``) is shown in place as its
+decision list, every reviewer's words one read away; it never leaves. An irreducible view,
+or a candidate that does not shrink, still refuses, and so does an excess a directly
+required handbook alone causes (owner 1.11.2026).
 """
 from __future__ import annotations
 
@@ -300,10 +303,11 @@ def _current_feedback_positions(messages):
     return unknown | set(latest.values())
 
 
-def _cut_tier(messages, group, superseded):
+def _cut_tier(messages, group, superseded, listed=()):
     """The order a physical cut spends a whole unit in, by who produced it as far as typed metadata its producer can
     still vouch for shows (never text): superseded host copies, then host rows still bound to their text and address
-    records with valid metadata, then tool exchanges and recorded review disputes bound to their source, then the mind's
+    records with valid metadata, then tool exchanges and recorded review disputes bound to their source, then a
+    concluded record's review part (``listed``: it stays, shown as its decision list; owner 1A, 28.11), then the mind's
     prose, and outward dialogue with the owner's and principals' words last, together with any delivered row whose
     provenance cannot rule out human words: an untyped row, a typed row whose text no longer matches its binding (an
     older merge appended words to it), an address record or dispute body whose binding fails (CHECKLISTS item 18: the
@@ -315,20 +319,22 @@ def _cut_tier(messages, group, superseded):
     rows = [messages[i] for i in group]
     kinds = {row.get(HOST_CONTEXT_KIND_KEY) for row in rows}
     if kinds & (OWNER_ROW_KINDS | {REPLY_CITATION_KIND, RETURN_FACTS_KIND}):
-        return 4
+        return 5
     if all(i in superseded for i in group):
         return 0
+    if group[0] in listed:
+        return 3
     head = rows[0]
     capsule, meta = _capsule_metadata(head)
     if capsule:  # a host address record (the mind's notes and restored reads are protected)
-        return 1 if meta is not None else 4
+        return 1 if meta is not None else 5
     if any(row.get('role') == 'tool' or row.get('tool_calls') for row in rows):
         return 2
     if head.get(REVIEW_HISTORY_MESSAGE_KEY):
-        return 2 if _review_source_ref(head) is not None else 4
+        return 2 if _review_source_ref(head) is not None else 5
     if head.get('role') == 'assistant':
-        return 3
-    return 1 if head.get(HOST_CONTEXT_KIND_KEY) and host_row_intact(head) else 4
+        return 4
+    return 1 if head.get(HOST_CONTEXT_KIND_KEY) and host_row_intact(head) else 5
 
 
 def _restated_host_kinds():
@@ -372,7 +378,10 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     spoke after it; before any act, every row after the newest owner turn (with no owner turn either, the last row).
     A call and all its results, complete or not, are one unit (``_protocol_spans``), and an exchange whose native
     replay is still unconsumed stays whole wherever it sits. Work after the newest owner turn is not protected for its
-    position: hours of later tool traffic leave before the owner's earlier words do."""
+    position: hours of later tool traffic leave before the owner's earlier words do. The standing review part of a
+    record whose change the task accounts name concluded (``review_resident_rows.concluded_parts``), outside any
+    exchange, is a unit of its own that never leaves: spent, it is shown as its decision list; the third value maps
+    each such unit to its record and how it ended."""
     from ouroboros.anthropic_native_custody import anthropic_tool_unit_active
     from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_WORDS_KIND, REPLY_CITATION_KIND,
                                          REPLY_SOURCE_SHA_KEY, RETURN_FACTS_KIND, host_row_intact)
@@ -381,7 +390,8 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     from ouroboros.mark_anchors import MARK_CHANGES_KIND
     from ouroboros.openai_responses_custody import responses_tool_unit_active
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
-    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
+    from ouroboros.review_resident_rows import (REVIEW_CONTEXT_INDEX_KEY, concluded_parts,
+                                                obsolete_review_index_positions)
     first = next((i for i, row in enumerate(messages) if row.get('role') == 'user'), -1)
     newest = max((i for i, row in enumerate(messages) if i > first
                   and row.get(HOST_CONTEXT_KIND_KEY) == OWNER_WORDS_KIND), default=None)
@@ -395,6 +405,8 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     obsolete = set(obsolete_review_index_positions(messages))
     feedback = _current_feedback_positions(messages)
     spans = _protocol_spans(messages)
+    inside = {i for start, end in spans.items() for i in range(start, end + 1)}
+    listed = {i: ended for i, ended in concluded_parts(messages).items() if i not in inside}
     # The newest exchange: the span of the mind's last reply or call when it acted after the newest owner turn (else
     # the owner turn is the newest thing to act on), and every row that arrived after that act. Nobody has seen what
     # arrived before a first act.
@@ -428,7 +440,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     protected = {i for i, row in enumerate(messages) if i <= first or i in turn or i in exchange or row.get('role') == 'system'
         or _is_note(row) or _restored_address(row)
         or row.get(HOST_CONTEXT_KIND_KEY) in {PREDECESSOR_NOTES_NAME, LATE_ANSWER_NOTES_NAME}
-        or i in feedback or (row.get(REVIEW_CONTEXT_INDEX_KEY) and i not in obsolete)
+        or i in feedback or (row.get(REVIEW_CONTEXT_INDEX_KEY) and i not in obsolete and i not in listed)
         or row.get(HOST_CONTEXT_KIND_KEY) == 'context_physical_cut'
         or (row.get(HOST_CONTEXT_KIND_KEY) in restated and host_row_intact(row) and i not in superseded)}
     # A provider that still has to replay a call's native reasoning beside its results needs both in the wire request.
@@ -453,9 +465,9 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
                 end = words  # retain or evict the addressed pair together
         group = tuple(range(i, end + 1))
         if not protected.intersection(group):
-            groups.append((_cut_tier(messages, group, superseded), group))
+            groups.append((_cut_tier(messages, group, superseded, listed), group))
         i = group[-1] + 1
-    return [group for _tier, group in sorted(groups)], prior
+    return [group for _tier, group in sorted(groups)], prior, {i: ended for i, ended in listed.items() if i not in protected}
 
 
 def _position_runs(positions):
@@ -468,41 +480,63 @@ def _position_runs(positions):
     return ', '.join(str(a) if a == b else f'{a}-{b}' for a, b in runs)
 
 
-def physical_cut_record(positions, prior, source):
-    """The cut's one host record: which positions left, the owner's words last, and the exact checkpoint reader. Every
-    candidate pays for its words, so naming the order costs no more than the older record's opening."""
+def physical_cut_record(positions, prior, source, *, listed=()):
+    """The cut's one host record: which positions left, the owner's words last, which concluded records' review parts
+    show as their decision list (``listed``), and the exact checkpoint reader. Every candidate pays for its words, so
+    naming the order costs no more than the older record's opening; a cut that lists nothing says what it said before."""
     return bound_host_row('context_physical_cut', (
         "[Host record: this window's physical cut, not a summary or an authored fold.] "
-        f"Rows left the view, owner's words last: zero-based positions {_position_runs(positions)}. "
+        + (f"Rows left the view, owner's words last: zero-based positions {_position_runs(positions)}. " if positions else '')
+        + ("Review decisions of changes the data shows ended (merged, landed or concluded by me) show as their decision "
+           f"list at positions {_position_runs(listed)}: the reviewers' words are one read away at each decision's "
+           "address and each whole earlier row is at its position in this checkpoint; decisions of changes still in "
+           "work stay whole. " if listed else '')
         + (f"Earlier physical-cut address records at positions {_position_runs(sorted(prior))} remain exact in that checkpoint. " if prior else '')
         + "Newest owner turn, assignment, core, notes and last exchange stay. "
         f"Read the exact original rows in this checkpoint JSON array: {json.dumps(source, sort_keys=True)}."))
 
 
 def physical_window_cut(messages, *, drive_root, task_id, measure, usable, density=1.0):
-    """Cut whole units in ``_cut_units`` order under physical pressure, never protected judgment.
+    """Cut whole units in ``_cut_units`` order under physical pressure, never protected judgment; a concluded record's
+    review part is not cut but shown in its place as its decision list (``review_resident_rows.decision_list_row``),
+    offered only where that list is smaller than the part.
 
     Search prefixes in order, bisecting only intervals with unchanged images.
     Batched image floors can raise the price when an image leaves. An expensive
     last prefix proves nothing about an earlier interval. Publish one exact cut.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
+    from ouroboros.review_resident_rows import decision_list_row
     before = measure(messages)
     if before <= usable:
         return messages, None
-    groups, prior = _cut_units(messages, usable_input=usable, density=density)
+    groups, prior, listable = _cut_units(messages, usable_input=usable, density=density)
     if not groups:
         return messages, None
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
     args = dict(category='context_checkpoints', source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension='json')
     source = actor_source_reference(**args)
+    lists = {i: row for i, (_record, ended) in listable.items()
+             if (row := decision_list_row(messages[i], source=source, position=i, concluded=ended)) is not None
+             and len(row['content']) < len(messages[i]['content'])}
+    groups = [group for group in groups if group[0] not in listable or group[0] in lists]
+    if not groups:
+        return messages, None
     def candidate(count):
-        positions = sorted(i for group in groups[:count] for i in group)
-        gone = set(positions) | prior
-        address = physical_cut_record(positions, prior, source)
-        rows = [address if i == positions[0] else row for i, row in enumerate(messages)
-                if i == positions[0] or i not in gone]
-        return rows, positions, measure(rows)
+        spent = sorted(i for group in groups[:count] for i in group)
+        listed = [i for i in spent if i in lists]
+        positions = [i for i in spent if i not in lists]
+        gone, shown = set(positions) | prior, set(listed)
+        address = physical_cut_record(positions, prior, source, listed=listed)
+        rows = []
+        for i, row in enumerate(messages):
+            if i == spent[0]:
+                rows.append(address)
+            if i in shown:
+                rows.append(lists[i])
+            elif i not in gone:
+                rows.append(row)
+        return rows, positions, listed, measure(rows)
     from ouroboros.context_images import image_positions
     image_rows = {i for i, _ in image_positions(messages)}
     starts = sorted({1, len(groups) + 1, *(n for n, group in enumerate(groups, 1) if image_rows.intersection(group))})
@@ -510,13 +544,13 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     for start, end in zip(starts, starts[1:]):
         low, high = start, end - 1
         trial = candidate(high)
-        if trial[2] > usable:
+        if trial[-1] > usable:
             continue
         best = trial
         while low < high:
             middle = (low + high) // 2
             trial = candidate(middle)
-            if trial[2] <= usable:
+            if trial[-1] <= usable:
                 high, best = middle, trial
             else:
                 low = middle + 1
@@ -527,9 +561,9 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
         store_actor_source_bytes(drive_root, task_id, **args)
     except OSError:
         return messages, None
-    rows, positions, after = best
-    return rows, {'source': source, 'positions': positions, 'previous_cuts': sorted(prior),
-                  'before_tokens': before, 'after_tokens': after}
+    rows, positions, listed, after = best
+    return rows, {'source': source, 'positions': positions, **({'listed_positions': listed} if listed else {}),
+                  'previous_cuts': sorted(prior), 'before_tokens': before, 'after_tokens': after}
 
 
 def _cannot_help(limit_ctx: Any, plan: Any) -> bool:
