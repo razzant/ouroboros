@@ -32,9 +32,8 @@ def _evidence(size: int) -> bytes:
 
 def test_a_part_the_council_saw_keeps_its_whole_source_through_the_task_drive_prune(harness):
     """A folderless task's own ``task_drive`` file of 56033 bytes reaches the council as its head and as a line
-    selection, an ``artifact_store`` log as a selection, a small file whole. The head, the selections and the
-    hashes were read from bytes now held as one ``task_source`` (one ref for both parts of the same bytes, none
-    for the whole file); each delivery, the retained packets and the ask row name it. The agent then rewrites
+    selection, an ``artifact_store`` log as a selection, a small file whole. A whole-file attachment
+    keeps the original behind its head; each explicit selection keeps only its own bytes. The agent then rewrites
     the file, the task completes and the ordinary prune removes its drive: the ref still reads the bytes the
     council saw part of, through the byte reader and through ``read_file`` as the delivery says."""
     from ouroboros.headless import prune_task_drives
@@ -59,22 +58,28 @@ def test_a_part_the_council_saw_keeps_its_whole_source_through_the_task_drive_pr
     rows = {row["locator"]: row for row in ask["attached"]}
     assert list(rows) == locators
     held = rows["evidence.md"]["ref"]
-    assert rows["evidence.md::lines=1500-1501"]["ref"] == held and "ref" not in rows["small.md"]
+    line_ref = rows["evidence.md::lines=1500-1501"]["ref"]
+    assert "ref" not in rows["small.md"]
+    selected = b"".join(big.splitlines(keepends=True)[1499:1501])
+    assert line_ref["sha256"] == hashlib.sha256(selected).hexdigest()
     assert (held["kind"], held["root"], held["size"], held["sha256"]) == (
         "task_source", "artifact_store", len(big), hashlib.sha256(big).hexdigest())
     assert rows["evidence.md"]["sha256"] == held["sha256"] and rows["evidence.md"]["bytes"] == len(big)
     log_ref = rows[f"{art / 'run.log'}::lines=2-2"]["ref"]
-    assert (log_ref["size"], log_ref["sha256"]) == (len(log), hashlib.sha256(log).hexdigest())
+    log_selection = b"second, the selected line\r\n"
+    assert (log_ref["size"], log_ref["sha256"]) == (len(log_selection), hashlib.sha256(log_selection).hexdigest())
     assert ask["omissions"] == [{"locator": "evidence.md", "reason": f"truncated_to_{EVIDENCE_PER_ITEM_BYTES}"}]
 
     request = sub.calls[0]["request"]
     file = task_artifact_dir_path(harness.drive, "task-1") / held["path"]
-    for delivery in (_user_text(request.slot_messages["api1"][-1]["content"]), str(request.slot_session_tasks["sess1"])):
+    packet = _user_text(request.slot_messages["api1"][-1]["content"])
+    session = str(request.slot_session_tasks["sess1"])
+    for delivery in (packet, session):
         assert big[:EVIDENCE_PER_ITEM_BYTES].decode() in delivery and "001501 planning evidence line" in delivery
         assert "001400 planning evidence line" not in delivery  # past the head, outside the selection
-        for ref in (held, log_ref):
-            assert f"read_file(root='artifact_store', path='{ref['path']}')" in delivery
-        assert f"`{file}`" in delivery
+        assert held["sha256"] in delivery and log_ref["sha256"] in delivery
+    assert f"`{file}`" in packet and f"`{file}`" in session
+    assert "No file tools" in packet and "read_file(root=" not in packet
     for participant in ask["participants"]:
         retained = read_source(harness.drive, "task-1", participant["delivery_ref"]).decode("utf-8")
         assert held["path"] in retained and log_ref["path"] in retained
@@ -88,9 +93,10 @@ def test_a_part_the_council_saw_keeps_its_whole_source_through_the_task_drive_pr
     assert [item["task_id"] for item in report["pruned"]] == ["task-1"] and not drv.exists()
 
     kept = plan_record.load_plan_record(harness.drive, "task-1")["asks"][0]["attached"]
-    assert [row.get("ref") for row in kept] == [held, held, None, log_ref]
+    assert [row.get("ref") for row in kept] == [held, line_ref, None, log_ref]
     assert read_actor_source_bytes(harness.drive, "task-1", held) == big
-    assert read_actor_source_bytes(harness.drive, "task-1", log_ref) == log
+    assert read_actor_source_bytes(harness.drive, "task-1", line_ref) == selected
+    assert read_actor_source_bytes(harness.drive, "task-1", log_ref) == log_selection
     registry = ToolRegistry(repo_dir=harness.system, drive_root=harness.drive)
     registry.set_context(ctx)
     shown = registry.execute("read_file", {**held["read"]["arguments"], "start_line": 1400, "max_lines": 2})

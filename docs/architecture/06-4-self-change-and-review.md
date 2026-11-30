@@ -189,4 +189,4 @@ Coverage is diagnostic (DEVELOPMENT §5): `complete`, `incomplete`, `declared_em
 
 #### Guaranteed-fit ladder
 
-`review_admission.fit_triad_prompt` runs a one-pass fit ladder for packets (optional cold-density probe, evidence projection, touched-path note, `-U0`) keeping every file/hunk identity and changed line. Briefs and packets share span-only release-carrier cuts, packets omit duplicate inline governance (managed subjects keep full text), omissions are named, and irreducible packets refuse typed; retrieving seats page exact subjects instead, and plan asks size attachments per participant while keeping the body constitutional pack.
+`review_admission.fit_triad_prompt` runs a one-pass fit ladder for packets (optional cold-density probe, evidence projection, touched-path note, `-U0`) keeping every file/hunk identity and changed line. Briefs and packets share span-only release-carrier cuts, packets omit duplicate inline governance (managed subjects keep full text), omissions are named, and irreducible packets refuse typed; retrieving seats page exact subjects instead, and plan asks keep their admitted exhibits and body pack (see §6.5).

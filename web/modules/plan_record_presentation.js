@@ -105,7 +105,7 @@ const REASON_WORDS = [
     ['unsupported_locator', 'not a locator plan_task reads'], ['read_target_differs', 'that address reads another file'],
     ['too_large:', 'too large to attach'], ['read_blocked:', 'refused by the read rules'],
     ['task_unreadable:', 'could not be read'], ['chat_unreadable:', 'could not be read'],
-    ['chat_history_gap:', 'the conversation history has a gap'], ['source_unretained:', 'its whole source was not kept'],
+    ['chat_history_gap:', 'the conversation history has a gap'], ['source_unretained:', 'its retained copy was not kept'],
     ['invalid_selector', 'the selection is not valid'], ['selector_out_of_range', 'the selection is outside the source'],
     ['symbol_', 'the symbol could not be selected'],
 ];

@@ -376,11 +376,11 @@ def _host_env(**extra: str) -> Dict[str, str]:
     return {**{key: value for key, value in os.environ.items() if key not in _LOCATION_VARS}, **extra}
 
 
-def _git(repo_dir: Path, *args: str, check: bool = True,
-         env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-    proc = work_domain.run(["git", *args], cwd=str(repo_dir), capture_output=True, text=True,
-                           encoding="utf-8", errors="surrogateescape", check=False,
-                           env=_host_env() if env is None else env)
+def _git(repo_dir: Path, *args: str, check: bool = True, env: Optional[Dict[str, str]] = None,
+         run: Optional[Callable[..., Any]] = None) -> subprocess.CompletedProcess:
+    proc = (run or work_domain.run)(["git", *args], cwd=str(repo_dir), capture_output=True, text=True,
+                                    encoding="utf-8", errors="surrogateescape", check=False,
+                                    env=_host_env() if env is None else env)
     if check and proc.returncode != 0:
         raise GitFailed(proc.returncode, proc.args, proc.stdout, proc.stderr)
     return proc
@@ -553,10 +553,10 @@ def _git_env_index(index_path: Path) -> Dict[str, str]:
     return _host_env(GIT_INDEX_FILE=str(index_path))
 
 
-def _git_env(repo_dir: Path, *args: str, env: Dict[str, str],
-             check: bool = True, input_bytes: bytes = b"") -> subprocess.CompletedProcess:
-    proc = work_domain.run(["git", *args], cwd=str(repo_dir), capture_output=True, check=False, env=env,
-                           input=input_bytes if input_bytes else None)
+def _git_env(repo_dir: Path, *args: str, env: Dict[str, str], check: bool = True,
+             input_bytes: bytes = b"", run: Optional[Callable[..., Any]] = None) -> subprocess.CompletedProcess:
+    proc = (run or work_domain.run)(["git", *args], cwd=str(repo_dir), capture_output=True, check=False, env=env,
+                                    input=input_bytes if input_bytes else None)
     if check and proc.returncode != 0:
         raise GitFailed(proc.returncode, proc.args, proc.stdout, proc.stderr)
     return proc
@@ -591,7 +591,8 @@ _SNAPSHOT_IDENTITY = {"GIT_AUTHOR_NAME": "Ouroboros", "GIT_AUTHOR_EMAIL": "ourob
 
 
 def snapshot_commit(source: Path, *, message: str, parent: str = "",
-                    held_out: str = "", held_keep: frozenset = frozenset(),
+                    held_out: str = "", held_keep: frozenset = frozenset(), plan_reading: bool = False,
+                    keep_out: Optional[Callable[[str], bool]] = None, run: Optional[Callable[..., Any]] = None,
                     ) -> Tuple[str, str, str, List[Dict[str, Any]]]:
     """Commit ``source``'s current files without touching its index, HEAD or files.
 
@@ -607,10 +608,12 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
     ``held_out`` names a folder (a run's ``.review-evidence/``) whose files stay out
     of the commit unless listed in ``held_keep`` (what the baseline already holds):
     named evidence is retained beside the capture, never hashed into the source's
-    object database. Returns ``(commit, tree, head, excluded)``."""
-    head_proc = _git(source, "rev-parse", "--verify", "HEAD", check=False)
+    object database. ``plan_reading`` keeps a resolved gitlink's recorded reference and an unmerged one's stage-2
+    row at stage 0 (named ``unmerged_gitlink`` with its rows); ``keep_out`` leaves out the untracked paths it accepts
+    (its caller names them); ``run`` stands for ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
+    head_proc = _git(source, "rev-parse", "--verify", "HEAD", check=False, run=run)
     head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-    located = Path(_git(source, "rev-parse", "--git-path", "index").stdout.strip())
+    located = Path(_git(source, "rev-parse", "--git-path", "index", run=run).stdout.strip())
     real_index = located if located.is_absolute() else source / located
     private = work_domain.private_dir(source, "ouroboros-snapshot-index-")  # never among the copies
     index = private / "index"
@@ -622,23 +625,25 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
             # (racily clean), so a same-size edit is never trusted as unchanged.
             work_domain.copy_file(real_index, index)
         else:
-            _git_env(source, "read-tree", "--empty", env=env)
+            _git_env(source, "read-tree", "--empty", env=env, run=run)
         absent = git_observation.unhide_live_entries(
-            lambda *args, stdin=b"": _git_env(source, *args, env=env, input_bytes=stdin).stdout,
+            lambda *args, stdin=b"": _git_env(source, *args, env=env, input_bytes=stdin, run=run).stdout,
             lambda rel: work_domain.lexists(source / rel))
         stage: List[str] = []
         dropped: List[str] = []
+        ours: List[bytes] = []  # an unmerged gitlink's stage-2 row at stage 0, written to this private index only
         prefix = held_out.strip("/") + "/" if held_out.strip("/") else ""
 
         def held(rel: str) -> bool:  # the folder's files, or an entry standing where the folder belongs
             return bool(prefix) and (rel == prefix.rstrip("/") or rel.startswith(prefix)) and rel not in held_keep
 
-        modes: Dict[str, set] = {}  # every stage's mode: a conflict may name a gitlink in any of them
-        for item in _git_env(source, "ls-files", "-s", "-z", env=env).stdout.split(b"\0"):
+        rows: Dict[str, tuple] = {}  # every stage's "mode object stage": a conflict may name a gitlink in any of them
+        for item in _git_env(source, "ls-files", "-s", "-z", env=env, run=run).stdout.split(b"\0"):
             meta, _, raw = item.partition(b"\t")
             if raw:
-                modes.setdefault(raw.decode("utf-8", errors="surrogateescape"), set()).add(meta[:6])
-        for rel, stages in modes.items():
+                rows.setdefault(raw.decode("utf-8", errors="surrogateescape"), (raw, []))[1].append(meta)
+        for rel, (raw, metas) in rows.items():
+            stages = {meta[:6] for meta in metas}
             if rel in absent:
                 continue
             if parent and b"160000" in stages and (reason := _gitlink_held(source / rel)):
@@ -646,13 +651,18 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
                 excluded.append({"path": rel, "reason": reason})
             if held(rel):
                 dropped.append(rel)
+            elif plan_reading and b"160000" in stages:  # the superproject's recorded reference, never a checkout's
+                if len(metas) > 1 or not metas[0].endswith(b" 0"):  # unmerged: the author's conflict stays theirs
+                    excluded.append({"path": rel, "reason": "unmerged_gitlink", "index": [m.decode() for m in metas]})
+                    dropped.append(rel)
+                    ours += [meta[:-1] + b"0\t" + raw + b"\0" for meta in metas if meta.endswith(b" 2")]
             elif work_domain.is_wal_index(source / rel):
                 excluded.append({"path": rel, "reason": "sqlite_wal_index"})
                 dropped.append(rel)
             else:
                 stage.append(rel)
         listing = _git_env(source, "ls-files", "-z", "--others", "--exclude-standard",
-                           env={**env, "LC_ALL": "C", "LANGUAGE": "C"})
+                           env={**env, "LC_ALL": "C", "LANGUAGE": "C"}, run=run)
         # Git lists past a folder it cannot open with exit 0 and only this warning (fixed locale).
         excluded += [{"path": found.group(1).rstrip("/"), "reason": "unlistable_directory"} for found in
                      map(_UNLISTABLE.match, listing.stderr.decode("utf-8", "surrogateescape").splitlines()) if found]
@@ -663,6 +673,8 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
                 continue  # removed while listed: not part of this snapshot
             if stat.S_ISDIR(mode):
                 excluded.append({"path": rel.rstrip("/"), "reason": "nested_repository"})
+            elif keep_out is not None and keep_out(rel):
+                continue  # beside outer-tracked files, an unregistered repository's own: the caller names its root
             elif not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
                 excluded.append({"path": rel, "reason": "special_file"})
             elif work_domain.is_wal_index(source / rel):
@@ -673,15 +685,17 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
             excluded.append({"path": prefix.rstrip("/"), "reason": "named_evidence"})
         if dropped:
             _git_env(source, "update-index", "-z", "--force-remove", "--stdin", env=env,
-                     input_bytes=_nul_input(dropped))
+                     input_bytes=_nul_input(dropped), run=run)
+        if ours:  # after that removal: the conflicted link's own side, as one stage-0 entry
+            _git_env(source, "update-index", "-z", "--index-info", env=env, input_bytes=b"".join(ours), run=run)
         if stage:
             # Each named path's CURRENT bytes (an absent one leaves the index), and nothing else.
             _git_env(source, "update-index", "-z", "--add", "--remove", "--stdin", env=env,
-                     input_bytes=_nul_input(stage))
-        tree = _git_env(source, "write-tree", env=env).stdout.decode("utf-8").strip()
+                     input_bytes=_nul_input(stage), run=run)
+        tree = _git_env(source, "write-tree", env=env, run=run).stdout.decode("utf-8").strip()
         base = parent or head
         commit = _git_env(source, "commit-tree", tree, *(["-p", base] if base else []), "-m", message,
-                          env=_host_env(**_SNAPSHOT_IDENTITY)).stdout.decode("utf-8").strip()
+                          env=_host_env(**_SNAPSHOT_IDENTITY), run=run).stdout.decode("utf-8").strip()
     finally:
         work_domain.discard(private)
     return commit, tree, head, excluded

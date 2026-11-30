@@ -737,7 +737,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
                 checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id,
                     operation_id=str(invocation.operation_id or ""), root=root, source=invocation.checking_source,
-                    shape=shape, thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, route_id=route.route_id)
+                    shape=shape, thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, route_id=route.route_id, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
             schema_asked = bool(output_schema) and _effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(

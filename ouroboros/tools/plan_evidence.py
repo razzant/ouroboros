@@ -9,9 +9,9 @@ the caller's deny roots, ``review_helpers._SENSITIVE_*`` (lexical name AND resol
 target), the caller's ``allowed_roots`` and then ``read_file``'s own read admission;
 beneath a deny root only the caller's own task stores attach (``own_task_stores`` and
 ``evidence_read_admission`` bind those task facts, as ``task_evidence_reader`` binds
-task results), and one seen in part keeps its whole source (``own_source_retention``);
-URLs are listed, never fetched; the resolver never raises on
-agent-controlled input (every failure is a typed omission).
+task results). An attached file retains the admitted scope, a whole file behind a cut head or an explicit
+selection's own bytes (with ``exact_text_view`` beside text holding CR); URLs are listed, never fetched; the
+resolver never raises on agent-controlled input (every failure is a typed omission).
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import errno
 from hashlib import sha256
 import pathlib
 import json
+import os
 import re
 import stat
 from typing import Any, Callable, Iterable, Optional
@@ -145,18 +146,22 @@ def _selected_payload(raw: bytes, selector: dict, path: Optional[pathlib.Path] =
 
 def _read_selected_evidence(
     path: pathlib.Path, selector: dict, read_text: Optional[Callable[[pathlib.Path], str]], hash_limit: int,
-    keep: Optional[bytearray] = None,
 ) -> tuple[Optional[dict], Optional[str]]:
     try:
-        raw = (str(read_text(path)).encode("utf-8") if read_text is not None else path.read_bytes())
+        if read_text is not None:
+            raw = str(read_text(path)).encode("utf-8")
+        else:  # sized on the open file, read at most one byte past the bound: a file growing meanwhile refuses too
+            with path.open("rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                raw = handle.read(hash_limit + 1) if size <= hash_limit else b""
+            if size > hash_limit:
+                return None, f"too_large:{size}"
     except UnicodeError:
         return None, "binary"
     except OSError:
         return None, "unreadable"
     if len(raw) > hash_limit:
         return None, f"too_large:{len(raw)}"
-    if keep is not None:
-        keep.extend(raw)
     return _selected_payload(raw, selector, path)
 
 
@@ -197,8 +202,9 @@ def _payload_from_file(path: pathlib.Path, per_item: int, hash_limit: int,
                     break
                 digest.update(chunk)
                 total += len(chunk)
-                if len(head) < per_item:
-                    head.extend(chunk[: per_item - len(head)])
+                head_limit = max(per_item, _BINARY_SNIFF_BYTES)
+                if len(head) < head_limit:
+                    head.extend(chunk[: head_limit - len(head)])
                 if keep is not None:
                     if total > hash_limit:  # grew past the bound while read: refused like a larger source
                         return None, f"too_large:{total}"
@@ -208,10 +214,17 @@ def _payload_from_file(path: pathlib.Path, per_item: int, hash_limit: int,
     if _raw_bytes_binary(bytes(head[:_BINARY_SNIFF_BYTES])):
         return None, "binary"
     try:
-        text = _decode_head(bytes(head), complete=total <= per_item)
+        text = _decode_head(bytes(head[:per_item]), complete=total <= per_item)
     except UnicodeDecodeError:
         return None, "binary"
-    return {"sha256": digest.hexdigest(), "bytes": total, "text": text}, None
+    payload = {"sha256": digest.hexdigest(), "bytes": total, "text": text}
+    if keep is not None and total > per_item:
+        try:
+            keep.decode("utf-8")  # retained text promises its reader the tail too
+        except UnicodeDecodeError as exc:  # the UTF-8 head still attaches; the source stays unretained, saying where
+            payload["unretained"] = f"not_utf8_at_{exc.start}"
+            keep.clear()
+    return payload, None
 
 
 def _read_evidence(
@@ -291,9 +304,10 @@ def resolve_evidence(
     passed them: ``""`` admits, else its reason (``read_blocked:<CODE>``, ``read_target_differs``); ``root`` is
     the typed root of the caller's own task store ``(root, base)`` in ``own_stores`` holding the file, else None.
     An own-store file that no deny entry at or inside its store holds skips the deny and allowed-root checks; without
-    ``admit`` nothing beneath a deny root attaches. An attached own-store file seen in part (a head or a selection)
-    hands ``retain`` the exact bytes its part and hash were read from; the row carries what it returns (``ref``,
-    ``file``) and its failure is the omission ``source_unretained:<Error>``. Never raises on agent-controlled
+    ``admit`` nothing beneath a deny root attaches. An attached file hands ``retain`` the exact bytes in the scope
+    declared (whole file or explicit selection) from the same read as its hash and preview. The row carries the
+    returned ``ref``/``file`` (and ``exact_ref``), or ``source_unretained:<Error>``; a cut head whose tail is not
+    UTF-8 attaches, unretained (``source_unretained:not_utf8_at_<offset>``). Never raises on agent-controlled
     locators. ``read_text`` overrides file reading (tests / HEAD snapshots); ``resolve_task`` serves ``task:<id>``.
     """
     active = pathlib.Path(active_root).resolve(strict=False)
@@ -325,7 +339,7 @@ def resolve_evidence(
         if payload.get("secrets_redacted"):  # a retained source masked before capture says so
             row["secrets_redacted"] = True
         attached.append(row)
-        if "selector" not in payload and payload["bytes"] > per_item:
+        if kind != "path" and "selector" not in payload and payload["bytes"] > per_item:
             omissions.append({"locator": locator, "reason": f"truncated_to_{per_item}"})
         return row
 
@@ -399,22 +413,27 @@ def resolve_evidence(
         if admit is not None and (refused := admit(store, path)):
             omissions.append({"locator": locator, "reason": refused})
             continue
-        # An own-store file goes with its task's drive: the bytes kept from this one read are the ones
-        # hashed, cut and selected, so a part the council sees keeps exactly that whole, never a reread.
-        keep = bytearray() if store is not None and retain is not None else None
+        # Keep the existing inline limits and admission order. Never re-open the live path.
+        keep = bytearray() if retain is not None and not selector else None
         payload, reason = (
-            _read_selected_evidence(path, selector, read_text, hash_bytes_limit, keep)
+            _read_selected_evidence(path, selector, read_text, hash_bytes_limit)
             if selector else _read_evidence(path, read_text, per_item, hash_bytes_limit, keep)
         )
         if payload is None:
             omissions.append({"locator": locator, "reason": reason or "unreadable"})
             continue
+        selected = payload["text"].encode("utf-8") if selector and retain is not None else None
         row = attach(locator, "path", payload)
-        if row is not None and keep is not None and (selector or payload["bytes"] > per_item):
+        if row is not None and not selector and payload["bytes"] > per_item:
+            omissions.append({"locator": locator, "reason": f"truncated_to_{per_item}"})
+        if row is not None and payload.get("unretained"):
+            omissions.append({"locator": locator, "reason": f"source_unretained:{payload['unretained']}"})
+        if row is not None and (selected is not None or (keep is not None and len(keep) > row["attached_bytes"])):
             try:
-                held = retain(bytes(keep))
-                row.update(ref=dict(held["ref"]), file=str(held["file"]))
-            except Exception as exc:  # the part stays attached; its whole source is named absent, never implied
+                held = retain(selected if selected is not None else bytes(keep))
+                row.update(ref=dict(held["ref"]), file=str(held["file"]),
+                           **({"exact_ref": dict(held["exact_ref"])} if held.get("exact_ref") else {}))
+            except Exception as exc:  # the part stays attached; its retained scope is named absent, never implied
                 omissions.append({"locator": locator, "reason": f"source_unretained:{type(exc).__name__}"})
     return {
         "declared": declared, "attached": attached, "omissions": omissions,
@@ -467,18 +486,59 @@ def own_task_stores(ctx: Any) -> list[tuple[str, pathlib.Path]]:
 
 
 def own_source_retention(root: pathlib.Path, task_id: str) -> Callable[[bytes], dict]:
-    """``resolve_evidence``'s ``retain`` for the asking task: the whole source behind a part the council saw, kept
+    """``resolve_evidence``'s ``retain`` for the asking task: the scope attached to the ask, kept
     write-once in its artifact store under ``root``, where its plan record lives (``store_actor_source_bytes``)
-    → ``{"ref": task_source, "file": its placement}``. The ask row carries the ref, which the record's source
-    closure follows (``review_source_closure``) through a child's promotion and the drive cleanup that removes
-    the original. Stored as text, never ``json``: these are the file's bytes, not a host record to rebind."""
+    → ``{"ref": task_source, "file": its placement}``, plus ``exact_ref`` (``exact_text_view``) for text holding CR.
+    The ask row carries both refs, which the record's source closure follows (``review_source_closure``) through a
+    child's promotion and the drive cleanup that removes the original. Stored as text, never ``json``: these are
+    the file's bytes, not a host record to rebind."""
     from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
 
     def retain(raw: bytes) -> dict:
         ref = store_actor_source_bytes(root, task_id, category="context_checkpoints", source_id="plan-evidence",
                                        data=raw, extension="txt")
-        return {"ref": ref, "file": str(task_artifact_dir_path(root, task_id, create=False) / ref["path"])}
+        held = {"ref": ref, "file": str(task_artifact_dir_path(root, task_id, create=False) / ref["path"])}
+        if b"\r" in raw:  # read_file shows CR as LF: a native reader gets the same text with every CR visible
+            held["exact_ref"] = store_actor_source_bytes(root, task_id, category="context_checkpoints",
+                                                         source_id="plan-evidence-exact", data=exact_text_view(raw),
+                                                         extension="txt")
+        return held
     return retain
+
+
+_VIEW_LINE_ENDS = {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}  # read_file breaks rows there
+
+
+def exact_text_view(raw: bytes) -> bytes:
+    """Retained UTF-8 text as one JSON string literal per LF-ended line, nothing added or dropped: CR, the other
+    line ends ``read_file`` splits rows at and every control character are escapes, so view line N is retained line
+    N and ``"".join(json.loads(line) for line in view.split("\\n") if line).encode("utf-8")`` gives the bytes back."""
+    rows = []
+    for segment in re.findall(r"[^\n]*\n|[^\n]+\Z", raw.decode("utf-8")):
+        row = json.dumps(segment, ensure_ascii=False)
+        for char, escape in _VIEW_LINE_ENDS.items():
+            row = row.replace(char, escape)
+        rows.append(row + "\n")
+    return "".join(rows).encode("utf-8")
+
+
+def checking_attachment_delivery(area: str, task_id: str, source: dict) -> tuple[str, list[dict]]:
+    """Place this ask's retained exhibits in a writable seat's private checking copy through the one ``.review-drive``
+    placement owner in its private mode (``review_evidence.materialize_commit_review_session_view``: verified bytes,
+    no ignore rule written, no linked placement), and say how long the addresses hold."""
+    from ouroboros.review_evidence import materialize_commit_review_session_view
+
+    rows, lines = [], []
+    for digest, ref in {ref["sha256"]: ref for ref in source["refs"]}.items():
+        view = materialize_commit_review_session_view({"source_ref": ref, "task_id": task_id,
+                                                       "data_root": source["root"]}, area, private=True)
+        ready = view.get("session_source_status") == "ready"
+        rows.append({"sha256": digest, "status": "ready" if ready else "unavailable",
+                     **({"path": view["session_path"]} if ready else {"reason": view.get("session_source_error")})})
+        lines.append(f"sha256={digest}: " + (f"read `{view['session_path']}`." if ready else
+                                              f"retained bytes unavailable in this copy ({rows[-1]['reason']})."))
+    return ("\nPlan attachments by retained digest (these addresses are for this turn; a later writable turn "
+            "rebuilds its copy and lists its own exhibits):\n" + "\n".join(lines)), rows
 
 
 def evidence_read_admission(ctx: Any, governance: Optional[pathlib.Path] = None

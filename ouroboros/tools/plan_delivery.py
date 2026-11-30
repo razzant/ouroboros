@@ -26,6 +26,47 @@ def last_answer_row(record: Mapping[str, Any], seat_id: str) -> tuple[Optional[D
     return found
 
 
+def reading_seats(record: Mapping[str, Any], participants: Any) -> Dict[str, str]:
+    """Only a new writable turn rebuilds the copy; any earlier pending reader of that copy holds the seat.
+
+    The thread area is keyed by task, surface and seat id, not the catalog row's current route. Another ask at
+    that id neither settles a pending reader nor proves which copy it was given. A read-only turn reads the copy
+    when it continues the copy's thread: the ``continued_thread`` its row kept when the ask was prepared, or the
+    thread its reply reports; no later reply changes that choice. A continued row recorded before that field may
+    have taken the copy's thread, so it holds while the seat has one.
+    """
+    from ouroboros.review_checking import writable_seat
+
+    checking_threads: Dict[str, set[str]] = {p.seat_id: set() for p in participants if writable_seat(p.slot)}
+    reading: Dict[str, str] = {}
+    if not checking_threads:
+        return reading
+    for ask in record.get("asks") or []:
+        for row in ask.get("participants") or []:
+            seat_id = str(row.get("seat_id") or "")
+            status = row.get("status")
+            if seat_id not in checking_threads or status not in ("pending", "answered"):
+                continue
+            frozen = row.get("slot")
+            slot = frozen if isinstance(frozen, Mapping) else {}
+            if (slot.get("route") or row.get("route")) == "api_chat":
+                continue  # packet and native API routes never own the checking copy
+            # An explicitly frozen empty access meant readonly; missing legacy access is not proof of readonly.
+            may_hold = slot.get("session_access") not in ("", "readonly")
+            thread_id = str(row.get("review_thread_id") or "")
+            threads = checking_threads[seat_id]
+            if status == "answered":
+                # Settled turns don't hold the copy, but a later read-only turn may reuse their bound thread.
+                if may_hold and thread_id:
+                    threads.add(thread_id)
+            elif may_hold or threads & {thread_id, str(row.get("continued_thread") or "")} or (
+                    "continued_thread" not in row and row.get("continued") and threads):
+                reading[seat_id] = (f"may still be reading {ask.get('ask_id') or 'an earlier ask'} in its checking copy "
+                                    "(reply not settled" + ("; outcome unknown" if row.get("unresolved") else "")
+                                    + "); a new turn would rebuild that copy, so this ask skipped it")
+    return reading
+
+
 def asks_since(record: Mapping[str, Any], last_ask_id: str) -> List[Dict[str, Any]]:
     """The asks from the one named onward (every ask when none is named)."""
     asks = list(record.get("asks") or [])

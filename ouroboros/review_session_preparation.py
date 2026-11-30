@@ -193,7 +193,8 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
             facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
             for key in sorted(("prompt", "instructions"), key=lambda k: len(run_request[k]), reverse=True):
                 original = run_request[key]
-                source = _store_review_source(reading_root, brief, original.encode("utf-8"), f"review-turn-{key}")
+                source = _store_review_source(reading_root, brief, original.encode("utf-8"), f"review-turn-{key}",
+                                              private=bool((execution or {}).get("workspaceRoot")))  # a seat's copy
                 if not source.get("path"):
                     raise ReviewRouteUnavailable(
                         f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",

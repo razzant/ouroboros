@@ -3,7 +3,10 @@
 A writable reviewer uses its own folder. Git/skill subjects freeze once per wave before
 dispatch; ordinary folders stay live (owner decision 2026-10-17, 1A). Git ``index`` freezes
 the real staged index; ``worktree`` freezes tracked/untracked files through a private index
-over HEAD. Ignored ``.review-drive`` evidence gets a retained view at the same moment.
+over HEAD. A plan reading copies the real index instead (``snapshot_commit(plan_reading=True)``):
+registered gitlinks keep their recorded reference, unregistered nested repositories stay out and are
+named, and its Git runs bounded (``_bounded_git``). Ignored ``.review-drive`` evidence gets a retained
+view at the same moment.
 
 ``prepare_seat_area`` keys copies by physical operation: a linked worktree of the subject's
 repository (refs, stash, config, hooks and objects are its author's; HEAD and index its own) at
@@ -201,15 +204,66 @@ def _stat_digest(root: pathlib.Path) -> str:
     return digest.hexdigest()[:24]
 
 
-def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_WORKTREE) -> Dict[str, Any]:
+_FREEZE_GIT_SEC = 300.0  # the bound the worktree freeze's Git keeps (``update_candidate._git_run``)
+
+
+def _bounded_git(cmd: Any, *, cwd: Any, env: Any = None, input: Any = None, text: bool = False,
+                 **rest: Any) -> subprocess.CompletedProcess:
+    """``work_domain.run``'s call shape for a plan freeze's Git: ``git_ops`` ends the whole process tree at the bound
+    (a stalled clean filter too), as the worktree freeze's runner does; a work folder keeps its own runner."""
+    from ouroboros import work_domain
+    from supervisor.git_ops import _run_git_process_bounded
+
+    if work_domain.is_work(cwd):
+        return work_domain.run(cmd, cwd=cwd, env=env, input=input, text=text, timeout=_FREEZE_GIT_SEC, **rest)
+    code, out, err = _run_git_process_bounded(list(cmd), timeout=_FREEZE_GIT_SEC, cwd=cwd, env=env, text=text,
+                                              input_data=input)
+    return subprocess.CompletedProcess(list(cmd), code, out, err)
+
+
+def _unregistered_files(root: pathlib.Path) -> tuple:
+    """A plan reading's ``keep_out`` and the roots it names: Git lists an unregistered repository's untracked files
+    one by one when outer-tracked files share its folder, so an untracked file whose folder below ``root`` holds its
+    own ``.git`` stays out (outer-tracked files there stay in). Each folder is checked once, each root named once."""
+    holds: Dict[str, bool] = {}
+    roots: List[str] = []
+
+    def keep_out(rel: str) -> bool:
+        parts = rel.split("/")[:-1]
+        for folder in ("/".join(parts[:depth]) for depth in range(1, len(parts) + 1)):
+            if folder not in holds:
+                holds[folder] = os.path.lexists(root / folder / ".git")
+            if holds[folder]:
+                if folder not in roots:
+                    roots.append(folder)
+                return True
+        return False
+    return keep_out, roots
+
+
+def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_WORKTREE,
+                           plan_reading: bool = False) -> Dict[str, Any]:
     """Freeze what a writable seat checks, once for the whole wave."""
     root_path = pathlib.Path(str(root or "")).resolve(strict=False)
     if not root_path.is_dir():
         raise CheckingAreaUnavailable(f"review root {root_path} is not a readable folder")
     if (root_path / ".git").exists():
-        head = _out(_git(root_path, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False))
+        head = "" if plan_reading else _out(_git(root_path, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False))
+        excluded = []
         if subject == SUBJECT_INDEX:
             tree = _out(_git(root_path, "write-tree"))
+        elif plan_reading:
+            from ouroboros.subagent_worktrees import snapshot_commit
+
+            keep_out, foreign = _unregistered_files(root_path)
+            _, tree, head, excluded = snapshot_commit(root_path, message="ouroboros: plan checking tree",
+                                                       plan_reading=True, keep_out=keep_out, run=_bounded_git)
+            excluded = sorted([*excluded, *({"path": folder, "reason": "nested_repository"} for folder in foreign)],
+                              key=lambda item: item["path"])
+            for item in excluded:
+                if item["reason"] == "nested_repository":
+                    item["head"] = _out(_git(root_path / item["path"], "rev-parse", "--verify", "-q",
+                                             "HEAD^{commit}", check=False)) or None
         else:
             from supervisor.update_candidate import worktree_snapshot_tree
 
@@ -217,6 +271,7 @@ def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_
             if not tree:
                 raise CheckingAreaUnavailable(f"the live tree could not be frozen: {error}")
         return {"kind": "git_tree", "root": str(root_path), "parent": head, "tree": tree,
+                **({"plan_excluded": excluded} if plan_reading else {}),
                 "evidence_views": {name: str(_retained_view(root_path / name, data_root))
                                    for name in _IGNORED_EVIDENCE_DIRS if (root_path / name).is_dir()}}
     return {"kind": "workspace", "root": str(root_path)}  # read in place: nothing is copied
@@ -387,7 +442,8 @@ def _materialize_git(area: pathlib.Path, source: Mapping[str, Any]) -> Dict[str,
         env={**_SNAPSHOT_IDENTITY, "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}))
     _git(repo, "worktree", "add", "--force", "--detach", "--no-checkout", str(area), base)
     common = (area / _out(_git(area, "rev-parse", "--git-common-dir"))).resolve()
-    _git(area, "read-tree", "--reset", "-u", "--no-sparse-checkout", str(source["tree"]))
+    _git(area, "read-tree", "--reset", "-u", "--no-sparse-checkout",
+         *(["--no-recurse-submodules"] if "plan_excluded" in source else []), str(source["tree"]))
     applied = _out(_git(area, "write-tree"))
     if applied != source["tree"]:
         raise CheckingAreaUnavailable(
@@ -461,6 +517,14 @@ def checking_instructions(area: str, source: Mapping[str, Any], root: str = "", 
                     f"the original folder is {source.get('root')}.")
     if root and source.get("kind") != "git_tree" and str(root) != str(source.get("root")):
         pristine += f" Your session's reference repository stays {root}; read it by absolute path."
+    if "plan_excluded" in source:
+        pristine += " Attached exhibits are separate snapshots; project paths in the copy and live files are not substitutes."
+        if excluded := source["plan_excluded"]:
+            pristine += (" Not copied as on disk (project-relative): " + json.dumps(excluded, ensure_ascii=True)
+                         + ". A nested_repository is an unregistered repository left out of the copy (head null: no "
+                         "commit observed; live reads there need your existing access); an unmerged_gitlink uses its "
+                         "stage-2 (our) row if present and is omitted otherwise. All its index rows are listed; "
+                         "the author's conflict stays theirs.")
     place, kept = (("folder", f"only {EVIDENCE_DIRNAME}/") if source.get("kind") == "workspace"
                    else ("copy", "your copy's changes and that folder"))
     return (
@@ -893,7 +957,8 @@ def bind_checking_thread(data_root: Any, task_id: str, seat: str, thread_id: str
 
 def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operation_id: str, root: str,
                      source: Optional[Mapping[str, Any]], shape: Any, thread_seat: str = "",
-                     thread_id: str = "", route_id: str = "", facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                     thread_id: str = "", route_id: str = "", facts: Optional[Dict[str, Any]] = None,
+                     delivery_facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Execution binding, instructions and custody facts of ONE writable reviewer seat.
 
     Typed refusals happen before any paid stamp or POST: no frozen source, an
@@ -953,9 +1018,16 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
     execution = {"isolation": "live", "delegated": True, "workspaceRoot": area,
                  **({"workspaceKind": "directory"} if source.get("kind") != "git_tree" else {}),
                  **({"auxiliaryWritableRoots": list(service.roots)} if service.roots else {})}
-    return {**facts, **thread_binding, "execution": execution,
-            "instructions": (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), service.scratch)
-                             + seat_environment_facts(area, source, custody_drive, service)),
+    instructions = (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), service.scratch)
+                    + seat_environment_facts(area, source, custody_drive, service))
+    if sources := source.get("plan_attachment_sources"):
+        from ouroboros.tools.plan_evidence import checking_attachment_delivery
+
+        appendix, delivered = checking_attachment_delivery(area, task_id, sources)
+        instructions += appendix
+        if delivery_facts is not None:
+            delivery_facts["plan_attachments"] = delivered
+    return {**facts, **thread_binding, "execution": execution, "instructions": instructions,
             "custody": {"authority_source": INVESTIGATION_AUTHORITY, "execution_root": area,
                         "target_root": str(root)}}
 
@@ -968,7 +1040,7 @@ def writable_seat(slot: Any) -> bool:
 
 
 def wave_checking_source(session_root: Any, slots: Any, *, data_root: Any,
-                         subject: str = SUBJECT_WORKTREE) -> Dict[str, Any]:
+                         subject: str = SUBJECT_WORKTREE, plan_reading: bool = False) -> Dict[str, Any]:
     """Freeze a wave's checking source ONCE, before any writable seat starts.
 
     ``{}`` when no seat of the wave can write. A surface that knows its subject
@@ -980,8 +1052,8 @@ def wave_checking_source(session_root: Any, slots: Any, *, data_root: Any,
     if not str(session_root or "").strip() or not any(writable_seat(slot) for slot in slots or ()):
         return {}
     try:
-        return freeze_checking_source(session_root, data_root=data_root, subject=subject)
-    except (CheckingAreaUnavailable, OSError, subprocess.SubprocessError) as exc:
+        return freeze_checking_source(session_root, data_root=data_root, subject=subject, plan_reading=plan_reading)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {"unavailable": f"{type(exc).__name__}: {exc}"}
 
 

@@ -197,7 +197,7 @@ def omission_hint(omissions: Sequence[Mapping[str, Any]]) -> str:
     return DENIED_ATTACH_HINT if any(o.get("reason") == "denied_path" for o in omissions) else ""
 
 
-def render_evidence(manifest: Mapping[str, Any]) -> str:
+def render_evidence(manifest: Mapping[str, Any], *, delivery: str = "packet") -> str:
     """The attached evidence, each item labelled with whose words it carries, every absence named."""
     declared = list(manifest.get("declared") or [])
     if not declared and not manifest.get("omissions"):
@@ -206,13 +206,26 @@ def render_evidence(manifest: Mapping[str, Any]) -> str:
     for item in manifest.get("attached") or []:
         redacted = ", secrets_redacted=true" if item.get("secrets_redacted") else ""
         ref = item.get("ref") if isinstance(item.get("ref"), Mapping) else None
-        whole = (f"The whole source this part was read from ({item.get('bytes')} bytes, the sha256 above) is in task "
-                 f"custody: a session reads `{item.get('file')}`; a native episode reads "
-                 f"read_file(root='artifact_store', path='{ref.get('path')}').\n") if ref else ""
+        exact = item.get("exact_ref") if isinstance(item.get("exact_ref"), Mapping) else None
+        scope = "explicit selection" if item.get("selector") else "whole file"
+        reader = {
+            "native": f"Read retained bytes with read_file(root='artifact_store', path='{(ref or {}).get('path')}')."
+            if exact is None else "They hold CR, which read_file shows as LF: read their exact view with read_file("
+            f"root='artifact_store', path='{exact.get('path')}'), one JSON string literal per line (view line N is "
+            "retained line N); the decoded literals, joined, are the retained bytes.",
+            "session": f"Read `{item.get('file')}` if reachable in your session; otherwise report the gap.",
+            "checking": "Use the retained attachment address in your checking instructions, not the original locator.",
+            "packet": f"No file tools: ask for ranges of `{item.get('file')}` in the next ask "
+                      "(offsets relative to these retained bytes).",
+        }[delivery]
+        retained = (f"Retained {scope}: {ref['size']} bytes, sha256={ref['sha256']}. {reader}\n"
+                    if ref else "")
+        selection = (f", selection_bytes={item.get('selection_bytes')}, selection_sha256={item.get('selection_sha256')}"
+                     if item.get("selector") else "")
         lines.append(
             f"### {item.get('locator')} (kind={item.get('kind')}, sha256={item.get('sha256')}, "
-            f"bytes={item.get('bytes')}, attached_bytes={item.get('attached_bytes')}{redacted})\n"
-            f"Carries: {_evidence_author(item)}.\n{whole}"
+            f"bytes={item.get('bytes')}, attached_bytes={item.get('attached_bytes')}{selection}{redacted})\n"
+            f"Carries: {_evidence_author(item)}.\n{retained}"
             f"----- BEGIN {item.get('locator')} -----\n{item.get('text') or ''}\n"
             f"----- END {item.get('locator')} -----\n"
         )
@@ -228,6 +241,15 @@ def render_evidence(manifest: Mapping[str, Any]) -> str:
     else:
         lines.append("none\n")
     return "\n".join(lines)
+
+
+def evidence_delivery(slot: Any) -> str:
+    from ouroboros.review_checking import writable_seat
+    from ouroboros.tools.plan_review_runtime import slot_is_session, slot_retrieves
+
+    if slot_is_session(slot):
+        return "checking" if writable_seat(slot) else "session"
+    return "native" if slot_retrieves(slot) else "packet"
 
 
 def _json_block(payload: Any) -> str:

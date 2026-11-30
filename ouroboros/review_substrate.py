@@ -357,7 +357,11 @@ class ReviewCoordinator:
 
         if not request.reconcile_only and not request.checking_source:
             from ouroboros.review_checking import wave_checking_source
-            request.checking_source = wave_checking_source(request.session_root, slots, data_root=self._custody_drive_root())
+            request.checking_source = wave_checking_source(
+                request.session_root, slots, data_root=self._custody_drive_root(),
+                plan_reading=request.surface == "plan_review")
+            if request.surface == "plan_review" and request.checking_source and request.policy.get("plan_attachment_sources"):
+                request.checking_source["plan_attachment_sources"] = request.policy["plan_attachment_sources"]
 
         base_scope = current_usage_scope() or UsageScope()
         usage_meta = (

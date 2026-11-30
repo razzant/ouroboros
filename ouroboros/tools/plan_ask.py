@@ -254,9 +254,9 @@ def _readable_roots(ctx: Any, system_root: pathlib.Path, active_root: pathlib.Pa
 
 def attachment_manifest(ctx: Any, attach: List[str], *, state_root: pathlib.Path, task_id: str,
                         system_root: pathlib.Path, active_root: pathlib.Path) -> Dict[str, Any]:
-    """The attached evidence, bounded, every absence named (``plan_evidence``), resolved
-    against the task's readable roots, every file through ``read_file``'s read admission (its own task stores too,
-    whose file seen in part keeps its whole source beside the plan record)."""
+    """The attached evidence, bounded, every absence named (``plan_evidence``), resolved against the task's readable
+    roots, every file through ``read_file``'s read admission (its own task stores too); an attached file keeps the
+    scope it attached beside the plan record: the whole file behind a cut head, a selection's own bytes."""
     from ouroboros.tools import plan_evidence
     from ouroboros.tools.plan_dialogue import plan_chat_reader
 
@@ -339,10 +339,11 @@ def participant_content(ctx: Any, record: Mapping[str, Any], revision: Optional[
     if hydrate:
         council = plan_delivery.delivered_asks(state_root, task_id, council)
     cross_talk = plan_packet.render_cross_talk(council, seat_id=seat_id)
+    evidence_section = plan_packet.render_evidence(manifest, delivery=plan_packet.evidence_delivery(participant.slot))
     return plan_packet.build_participant_content(
         objective=_task_objective(ctx), owner_words=str(manifest.get("owner_words") or ""),
         dialogue_section=dialogue_section, revision=revision, delta=delta, cross_talk=cross_talk,
-        own_objections=own, message=message, evidence_section=plan_packet.render_evidence(manifest), first_time=first_time,
+        own_objections=own, message=message, evidence_section=evidence_section, first_time=first_time,
         objective_author=objective_author, snapshot_section=snapshot_section)
 
 
@@ -452,13 +453,16 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     bound = pathlib.Path(body_candidate.descriptor(ctx)["path"]).resolve(strict=False) if body_candidate.is_bound(ctx) else None
     if bound is not None and bound != pathlib.Path(active_root):  # native seats read it from the request, not the live binding
         merged["request_policy"]["native_candidate_root"] = str(bound)
+    if refs := [row["ref"] for row in manifest["attached"] if row.get("ref")]:
+        merged["request_policy"]["plan_attachment_sources"] = {"root": str(state_root), "refs": refs}
     for sid in merged["continuation_restarted"]:
         continued.pop(sid, None)
     fanout = plan_fanout_inputs(slots, prompt_chars=max([len(system_prompt) + len(c) for c in contents.values()] or [0]),
                                 slot_prompt_chars=merged["slot_prompt_chars"])
-    callable_slots = list(fanout.get("callable_slots") or [])
-    not_sendable = {str(row.get("slot_id") or ""): str(row.get("error") or "not sendable")
-                    for row in [*fanout.get("health_skip_rows", []), *fanout.get("oversize_rows", [])]}
+    reading = plan_delivery.reading_seats(record, participants)  # a writable seat still reading an earlier ask
+    callable_slots = [slot for slot in fanout.get("callable_slots") or [] if str(slot.slot_id) not in reading]
+    not_sendable = {**{str(row.get("slot_id") or ""): str(row.get("error") or "not sendable")
+                       for row in [*fanout.get("health_skip_rows", []), *fanout.get("oversize_rows", [])]}, **reading}
     if not callable_slots:
         raise PlanAskRefused("CAPABILITY_UNAVAILABLE",
                              "ERROR: PLAN_ASK_NOTHING_SENDABLE: no named participant can take this plan — "
@@ -589,14 +593,14 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             "seat_id": sid, "model": str(participant.slot.model), "route": frozen_seat(participant.slot)["route"],
             "retrieves": bool(slot_retrieves(participant.slot)), "owner_marked": bool(participant.owner_marked),
             "host_added": bool(participant.host_added), "dispatched": sid in base_facts and base_facts[sid]["status"] == "pending",
-            "continued": bool(prepared.continued.get(sid)), "slot": frozen_seat(participant.slot),
-            "delivery_ref": delivery_refs.get(sid), **base_facts[sid],
+            "continued": bool(prepared.continued.get(sid)), "continued_thread": prepared.session_threads.get(sid, ""),
+            "slot": frozen_seat(participant.slot), "delivery_ref": delivery_refs.get(sid), **base_facts[sid],
             **(_room_delivery(prepared.delivery.get("dialogue_delivery", {}).get(sid)) if base_facts[sid]["status"] == "pending" else {}),
         })
     record = plan_record.append_ask(state_root, task_id, {
         "ask_id": prepared.ask_id, "ts": utc_now_iso(), "revision": number, "message": prepared.message,
         "attach": list(prepared.attach), "attached": [{**{k: a.get(k) for k in ("locator", "sha256", "bytes")},
-                                                       **({"ref": a["ref"]} if a.get("ref") else {})}
+                                                       **{key: a[key] for key in ("ref", "exact_ref") if a.get(key)}}
                                                       for a in prepared.manifest.get("attached") or []],
         "omissions": list(prepared.manifest.get("omissions") or []), "reviewer_effort": prepared.reviewer_effort,
         "body_first_ask": bool(prepared.body_first_ask), "panel": prepared.panel, "reason": prepared.panel.get("reason", ""),
