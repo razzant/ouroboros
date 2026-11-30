@@ -1170,6 +1170,31 @@ def test_the_dispute_counts_sends_as_the_paid_pool_does_and_names_a_kept_paid_wa
     preview = review_dispute_history([], drive_root=None, repo_root=None, task_id="")  # no store: nothing to reconcile
     assert preview["status"] == "complete" and preview["gaps"] == []
 
+    # Carbon RA6D-F1, Astra RA6D D9: a receipt is shown by its paid send, by the dispatched record it names, or (from
+    # before receipts named records) by one surviving dispatched record of its checkout, task and retry key.
+    def paid_record(retry):
+        rid = ledger.write_record(tmp_path / "kept", ledger.build_commit_gate_record(_facts(
+            [_raw("s1", "m1")], task_id="t", retry_key=retry), drive_root=tmp_path / "kept"))["record_id"]
+        ledger.revise_record(tmp_path / "kept", rid, lambda r: {**r, "subject": {**r["subject"], "root": str(repo)}})
+        return rid
+    survived = paid_record("k3")  # the own drive retired, the record kept on the canonical root
+    gaps = lambda shown: [g["source"].get("attempt") for g in shown["gaps"] if "accounting keeps" in g["reason"]]  # noqa: E731
+    assert gaps(review_dispute_history(drive_root=tmp_path / "kept", repo_root=None, task_id="t",
+                                       include_records=[survived])) == []  # a pre-record receipt, its record shown
+    named = paid_record("k4")
+    kept.paid_code_waves.append({**kept.paid_code_waves[0], "attempt": 3, "review_retry_key": "k4",
+                                 "started_ts": "2026-11-04T00:00:00Z", "review_record_id": named})
+    kept.paid_code_waves.append({**kept.paid_code_waves[0], "attempt": 3, "review_retry_key": "k5",  # same send, other key
+                                 "started_ts": "2026-11-04T00:00:00Z"})
+    kept.attempts = [CommitAttemptRecord(ts="2026-11-04T00:00:00Z", commit_message="snapshot", status="reviewed",
+                                         repo_key=make_repo_key(repo), task_id="t", root_task_id="t", attempt=3,
+                                         paid=False, tool_name="commit_reviewed", review_retry_key="k5",
+                                         started_ts="2026-11-04T00:00:00Z")]  # an unpaid worker snapshot of that send
+    save_state(tmp_path / "kept", kept)
+    mixed = review_dispute_history(drive_root=tmp_path / "kept", repo_root=None, task_id="t",
+                                   include_records=[survived, named])
+    assert gaps(mixed) == [3]  # the k5 send: neither the unpaid snapshot nor the k4 send's record shows it
+
 
 def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_presented_list(tmp_path):
     """Astra RA2 repair 6, both directions. A retained paid brief belongs to the rejoin only once its exact bytes
