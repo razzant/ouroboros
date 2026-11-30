@@ -286,7 +286,7 @@ def final_followed(metadata) -> bool:
 
 
 def records_only_now(ctx, place=_UNREAD) -> bool:
-    """``records_only`` for an Active place under Acts or Evolves. A Silent or Paused place and Advises keep today's
+    """``records_only`` for an Active place under Acts or Changes itself. A Silent or Paused place and Advises keep today's
     held draft (the owner's rehearsal before activating a place); an unreadable place keeps it too. ``place`` is a
     selection's one read of it (``prepare_focus_reply``); otherwise the store is read now."""
     metadata = getattr(ctx, "task_metadata", {}) or {}

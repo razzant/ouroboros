@@ -25,7 +25,7 @@ OpenRouter/Anthropic-compatible calls send `max_tokens`; direct OpenAI sends `ma
 | Surface | Output-token budget |
 |---------|---------------------|
 | `LLMClient.chat()` / `chat_async()` defaults | 65,536 |
-| Main task loop (`loop_llm_call.MAIN_LOOP_MAX_TOKENS`) | 65,536 |
+| Main task loop (`context_budget` reserve; proven ceiling) | 65,536; 131,072 |
 | `LLMClient.vision_query()` and VLM tools (`analyze_screenshot`, `vlm_query`) | 32,768 |
 | Light memory drafts (`consolidator.LIGHT_ANSWER_CEILING_TOKENS`) | 16,384 |
 | Post-task evolution promotion decision (`post_task_evolution`) | 8,192 |

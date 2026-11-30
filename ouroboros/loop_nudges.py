@@ -16,7 +16,7 @@ from itertools import groupby, takewhile
 from typing import Any, Callable, Dict, List, Optional
 from ouroboros import task_pacing
 from ouroboros.nanny_pacing import nanny_burn_fact, nanny_metered_since_delegate_activity
-from ouroboros._outcome_receipts import red_check_fact
+from ouroboros._outcome_receipts import red_check_fact, result_changes
 from ouroboros.outcomes import (
     _OK_TOOL_STATUSES, _ROOT_WRITE_TOOLS, extract_final_answer, result_unexamined,
     reviewable_effect_projection, turn_has_reviewable_effects,
@@ -303,9 +303,9 @@ _EFFECT_WORDS = {"commit_reviewed": "commit_reviewed call", "vcs_commit_reviewed
 
 
 def _changed_fact(llm_trace: Dict[str, Any]) -> str:
-    """What the result changed, counted from the one effect projection review and the record read."""
+    """What changed the result, from the one effect projection review and the record read, as the door reads it."""
     counts: Dict[str, int] = {}
-    for effect in reviewable_effect_projection(llm_trace):
+    for effect in result_changes(llm_trace.get("tool_calls") or [], reviewable_effect_projection(llm_trace)):
         tool, args = str(effect.get("tool") or ""), effect.get("args") or {}
         label = (_EFFECT_WORDS.get(tool)
                  or (f"written to {args.get('root') or 'active_workspace'}" if tool in _ROOT_WRITE_TOOLS else "")

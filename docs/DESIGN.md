@@ -81,7 +81,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    segment, a filter, an option), the faint wash for a menu's chosen row and for the thumb of a composer
    capsule's open strip; a switch that is on is green because it reports a state, a settled answer and a
    level with its own colour keep theirs, and hover or open is never drawn as chosen. Where you are is
-   its fill alone, with no stripe, rule or mark at its edge. A
+   its fill alone, with no stripe, rule or mark at its edge; under system colours, which drop fills, a chosen
+   label is underlined. A
    *quiet* control (a link, a filter, an icon, a navigation row) has no body and never
    stands. A state changes colour, never height: hover deepens the fill, a press
    deepens it again, a chosen or switched-on capsule takes its tone and keeps standing.
@@ -185,6 +186,47 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   control, three tones" and
   style.css "Airy dopamine", written once for both themes. A page maps its own
   elements onto these roles and adds no recipe.
+
+## How to build a screen
+
+A screen is the shared parts in one order. Each step names the rule that owns it, so building a screen and reviewing
+one walk the same path; its quantities are records in the style sheets (below), never numbers in this book.
+
+1. **Header.** The one header (`web/modules/page_header.js`, §10 "Page header"): Back named by where it leads, the
+   place's name and status, its actions at the end, all on the band's line (in the macOS window, the lights' row). A
+   page has no caption line.
+2. **Body.** A place with pages is one section list (§10 "A section with pages"). Every control comes from the register
+   of parts in `web/ui.css` (principle 8); a part that cannot do the job changes there, every consumer named.
+3. **First row and edges.** The first row starts under the band (in the macOS window under the lights' row, §10 "Page
+   header"; in a room it clears the bar, "A room's edges"). Content passes under the one edge where more waits (§10
+   "One edge"), except the Widgets board, crisp, and a room's feed, unmasked; a long description folds on the shared
+   edge, its door outside the fold (principle 9).
+4. **States.** Each place draws its reading, empty, partial and failed states in its own words, at the counts and the
+   longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7).
+5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
+   the channel table beside the notices rule).
+6. **Frames.** A visible change is looked at before and after on the flows it touches (CONTRIBUTING's evidence); a
+   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line and the scale on
+   the finished screen; it judges nothing and blocks nothing.
+
+### Quantities
+
+Each quantity is one record in a style sheet; the book names its role and points to the record.
+
+| Role | Record |
+| --- | --- |
+| Type sizes · line heights | `--type-*` · `--line-*` (`web/ui.css`) |
+| Ink: primary, secondary, meta, disabled | `--text-primary`, `--text-secondary`, `--text-meta`, `--text-disabled` (`web/ui.css`) |
+| Spacing | `--space-*` (`web/ui.css`) |
+| Corner radii by role | `--radius-object`, `--radius-inner`, `--radius-sheet`, `--pill-radius` (`web/ui.css`) |
+| Rest and float shadows | `--elev-rest`, `--elev-float` (`web/ui.css`) |
+| Glass over content · the veil behind a sheet | `--glass` · `--scrim-filter` (`web/ui.css`) |
+| An edge: its curve, its default length, a room edge's two blur steps | `--edge-curve`, `--edge-length`, `--edge-blur-soft`, `--edge-blur-deep` (`web/ui.css`) |
+| Control heights · a finger's reach | `--control-h`, `--control-h-sm`, `--control-h-float` · `--touch-target-min` (`web/ui.css`) |
+| A page band's row and inset | `--page-header-row-h`, `--page-header-padding-x` (`web/ui.css`) |
+| The macOS window's band: the lights' centre, its row, the clearance past the lights | `--window-chrome-mid`, `--window-chrome-row`, `--window-chrome-clearance` (`web/style.css`) |
+| A check box's glyph | `--checkbox-size`, `--checkbox-radius` (`web/ui.css`) |
+| Motion | `--motion-tone`, `--motion-open`, `--motion-close`, `--motion-fade`, `--ease-sheet` (`web/ui.css`) |
 
 ## Appearance
 
@@ -796,6 +838,17 @@ needed restart stays until the row's next result, an edit or leaving its page. A
 is shown; a retained record (Updates, history, `Input saved`) lives with its record, with
 no timer. Older toasts and statuses are checked against this when touched.
 
+Beside the toast for news, the other channels:
+
+| What happened | Where it is said | What ends it |
+| --- | --- | --- |
+| An action succeeded and its result shows anyway (saved, copied) | A short mark at the element, or nothing | Itself |
+| An action failed and can be tried again | A line where the action lives, with its retry; the words stay in their field | The next result, an edit, a cancel or leaving the page |
+| The owner must decide | The question card in the feed, or a dialog; a notice may remind of it, never replace it | The answer |
+| A state of a room (starting, reconnecting, a list still being read) | Its status in the room's header, its details in the work list | The state passing |
+| An event that explains what follows (a setting changed elsewhere, a work stopped) | A System row in the feed | It stays in the history |
+| The program retries by itself | One phrase in the status while the person has something to wait for; otherwise nothing | Success, or the move to failed |
+
 Activity rows separate schedule lifecycle (`active`, `disabled`, `consumed once ·
 history`, `withdrawn`, `deletion pending · work in flight`) from actions
 (Disable/Enable, Restore, Delete) and the last run's outcome. The run shows its
@@ -1001,9 +1054,9 @@ status sentence's or a composer chip's dot is its tone, §4).
   owner's move comes first, then an outcome beside its word, then new messages,
   then the work's shape in ink. A lone dot in a list is only new messages or the
   owner's move where nothing moves; Ouroboros's picture, which stands for many rooms
-  (Main and the Projects, on his card and where it opens the drawer), shows the owner's
-  move as the dot. His card can so carry two amber marks while Main itself waits: the
-  picture's for the rooms, the trailing one Main's own.
+  where it opens the drawer (Main and the Projects), shows the owner's move as the dot.
+  On his card the trailing mark is Main's own, so the picture's dot there stands for the
+  Projects: one request, one mark.
 - **Words carry the meaning.** A mark is decorative (`aria-hidden`); the word
   beside it or the place's accessible name says the same fact ("Working · new
   messages", "Something here waits for you"), so colour is never the only channel.
@@ -1386,6 +1439,12 @@ preference when it opens and on every reconnect; there is no file watcher.
 - **A narrow chat column gives every bubble its full width.** A column of
   620px or less — a phone or a narrow Project panel alike — drops the
   wide-screen gutters; the column, not the viewport, decides.
+- **A wide room reads in one column.** Where a room is wider than its reading
+  column (`--room-reading-width`) and the ordinary insets, the column stands
+  centred in it: the bar's contents, the conversation and the composer share
+  its edges — Ouroboros starts at one edge, the owner's message ends at the
+  other — while the feed still scrolls across the whole room and the room's
+  edges span it. A narrower room keeps the ordinary inset.
 - **Task summaries outrank Details.** Activity: `--type-body`; collapsed rows:
   `--type-meta`/`--text-secondary`; expanded: `--type-body`/`--text-primary`.
   Details never exceed summary size; inline labels stay semibold at row size.
@@ -1962,7 +2021,7 @@ A task that cannot continue without the owner is one System message in the feed,
 
 Work a Panic stopped comes back only by choice: one System message, `Stopped by Panic`, names every room's such work from the host's census of saved work, each with a check box, none chosen, and the `Stop…` its card had. `Choose all N` counts the rows a read offers now; it and `nothing waits` stand only on today's census saying its list is whole. The host's own word that it is not stands until a read says it is, after the last answer and through a missing read; with no row read Main holds no message: a host still starting is said by its bar's `Starting…`, and a ready host's word is one toast per episode, claiming no Panic, stop or work, its Retry a read that says so again when the list still is not whole. It stands until a whole read ends the episode; one the person closed stays closed for that run of the host, and Main left and returned to, or the tab reloaded, shows it again only on a ready host's fresh word. A host silent on it is taken as neither. `Resume N selected` sends each chosen work's own Resume once, in census order, with the stop it was chosen under; each row says that stop's answer (accepted in its door's words, which is not running; refused in the host's; changed since chosen; no answer, never retried), an answer about a stop since changed reads as the earlier one's, and what was not chosen stays stopped. A work's Stop stands while its card grants it, whatever its Resume answered, and waits only for its own answer. Opening, reconnecting and repainting send nothing; the pill counts the message as one action and lands on its first box. It replaces only an owner-action card offering just that Resume; a card for anything else (a spending limit, a restart, model access) and a work the list cannot name keep their own.
 
-One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
+One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture (on his card, for a Project's) turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
 A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, which scrolls in it when longer and opens at a rest moving no line read. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
 
@@ -2235,8 +2294,9 @@ Room closure, Escape, Back and Panic close the sheet (`message_share.js`).
 
 Cmd+F on a Mac (Ctrl+F stays the field's), Ctrl+F elsewhere, searches the saved messages of the room in front: Main, or
 the Project over it; elsewhere, and in a dialog or menu, the key stays the page's. A finger opens it from "+" → Search
-this chat. One sheet floats under the room's bar at its trailing edge (the bar's width on a phone) in the menus'
-material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest first, each its author, time and a
+this chat. One sheet floats under the room's bar at its trailing edge, the column's edge in a wide room (the bar's
+width on a phone), in the menus' material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest
+first, each its author, time and a
 snippet with the words in the crimson word. Its corner is the composer field's sheet radius: half its height around the
 field alone, a capsule; matches or a note (searching, a failure, how far it read) make a card with the same corner,
 never an oval. Words match as shown: through bold and links, never a link's hidden address or a diagram's or chart's
@@ -3314,7 +3374,7 @@ network, turning automatic grants on and a removal ask first. An editor of sever
 keep their own Save.
 
 **More and Advanced.** A page's rare rows fold under one `More` that names what it holds; what an install rarely
-changes is This computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal
+changes is Host computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal
 over names, old names and keys and ends by handing the words to Ouroboros as a draft in Main; an address no page
 registers opens the list with its word searched.
 
@@ -3342,7 +3402,7 @@ engineering rules; no second policy list may exist.
 never *look, I am still working*. It exists so the owner can leave the window
 and still be reached by a question or a finished task.
 
-**Startup & background.** Sign-in startup is opt-in and names the host computer, also in remote clients. OS registration is truth, never a saved-settings guess: another copy, OS-disabled entry and unavailable build remain visible. Automatic startup preserves Panic and saved pauses; an explicit owner start releases Panic. *Keep running when the window is closed* is also opt-in, stored on the host. First close asks once whether to keep tasks, schedules and Telegram running; its answer sets the switch, dismissal quits. macOS uses Keep running/Quit; Windows uses standard OK/Cancel and explains which keeps running. Closing with background on hides only behind a live indicator, so a hidden process always has a visible way back; otherwise it quits. Windows keeps one icon even with background/notifications off: after runtime and PID-lock/automatic-start checks, before Git/bootstrap. macOS shows its menu-bar item and Dock while background is on. The menu names starting, confirmed work, errors, unconfirmed activity or no answer; it offers Open, Panic and Quit. Early Panic stops installation work, including the retained daemon, and persists the stop marker; failed stops/writes are disclosed. Quit, Cmd+Q and sign-out quit unasked. Automatic start hides only with both switches on and a live indicator; opening during boot shows the window. There is no separate start-minimized setting. Linux says background is unavailable and closes to quit. Android retains automatic boot by default with Panic preservation. This card leads This computer; browser/Docker hosts explain it without offering unsupported controls. Unavailable controls explain why in meta ink, without a warning dot; duplicate reasons appear once after both. Changeable states use warning; failed reads/writes use error.
+**Startup & background.** Sign-in startup is opt-in and names the host computer, also in remote clients. OS registration is truth, never a saved-settings guess: another copy, OS-disabled entry and unavailable build remain visible. Automatic startup preserves Panic and saved pauses; an explicit owner start releases Panic. *Keep running when the window is closed* is also opt-in, stored on the host. First close asks once whether to keep tasks, schedules and Telegram running; its answer sets the switch, dismissal quits. macOS uses Keep running/Quit; Windows uses standard OK/Cancel and explains which keeps running. Closing with background on hides only behind a live indicator, so a hidden process always has a visible way back; otherwise it quits. Windows keeps one icon even with background/notifications off: after runtime and PID-lock/automatic-start checks, before Git/bootstrap. macOS shows its menu-bar item and Dock while background is on. The menu names starting, confirmed work, errors, unconfirmed activity or no answer; it offers Open, Panic and Quit. Early Panic stops installation work, including the retained daemon, and persists the stop marker; failed stops/writes are disclosed. Quit, Cmd+Q and sign-out quit unasked. Automatic start hides only with both switches on and a live indicator; opening during boot shows the window. There is no separate start-minimized setting. Linux says background is unavailable and closes to quit. Android retains automatic boot by default with Panic preservation. This card leads Host computer; browser/Docker hosts explain it without offering unsupported controls. Unavailable controls explain why in meta ink, without a warning dot; duplicate reasons appear once after both. Changeable states use warning; failed reads/writes use error.
 
 Panic sends immediately, without confirmation or an ordinary chat bubble. Acceptance clears only unchanged sent command text; unknown/refused delivery keeps it. Newer edits, reply and attachments stay. Desktop uses its independent stop bridge, also while the socket reconnects: no veil covers the app or its Panic. Browser uses its captured socket, never a queue/reconnect. Missing acceptance says “Panic was not confirmed”, pointing desktop to its tray/menu bar and browser to the host computer.
 
@@ -3612,10 +3672,10 @@ Destinations come from one registry (`web/modules/pages.js`): it renders the nav
 feeds the shell gate, so a new page is a registry row and its module, checked at phone widths with no further work.
 The column reads from the top: Find a project, with + (New project) at the end of its row, the column's first row:
 on a Mac the traffic lights' row, past the lights where that row has room for it; in the drawer beside its ×. Then Ouroboros's card, which is Main (its picture, with one 7 px amber dot on its rim
-while Main or a Project in the list waits for the owner, the card's words for readers saying so, its name with a quiet `Main Chat`,
+while a Project in the list waits for the owner, the card's words for readers saying so, its name with a quiet `Main Chat`,
 Main's count and its room's mark in the Project rows' mark column, and under them what Main is doing now, nothing
-while it rests), in the Ouroboros voice and in the strong crimson while Main is where you are; then the Projects,
-the column's only scroller, down to the version
+while it rests), in the Ouroboros voice: the strong crimson while Main is where you are, else the voice's calm note
+tint; then the Projects, the column's only scroller, down to the version
 (no heading, collapse or unread total). Outside the column, at its start, the rail (the room or the drawer's column
 gives its width): Circles, Files and Widgets at its top, Dashboard and Settings at its foot, each a glyph whose word
 is its accessible name, chosen in the strong crimson. The version is the column's one-line foot under the Projects
@@ -3649,13 +3709,13 @@ rows, sorting on: off the top the first row in view that kept its place holds th
 find's rows stand while it has words. A Project outside the list opens by its own id; a missing or deleting one
 leaves the room on screen and says so. A short window first compacts mouse rows, then scrolls the whole column down to
 the version and its indicator. Find a project and Ouroboros's card stay in view if a Project fits below them; the rail stays if its own
-controls fit. One destination is chosen at a time, its fill alone with no stripe, rule or mark at its edge, and pressing
-it opens it, never closes it.
+controls fit. One destination is chosen at a time, its fill alone with no stripe, rule or mark at its edge (under system
+colours its name is underlined, a rail glyph edged), and pressing it opens it, never closes it.
 
 ### A navigation row
 
 **A row that leads somewhere is one row everywhere**: a glyph, the destination's name over its current answer in
-the meta ink, and an end in one column for its mark and a chevron, or ↗ where the row leaves for another section
+the meta ink (two lines at most in a rail), and an end in one column for its mark and a chevron, or ↗ where the row leaves for another section
 (`.section-row`). It has no body of its own and the whole row is its door (Doors and containers); chosen, it takes
 the soft crimson, its glyph and words that tone's ink. The sidebar's Project rows, Settings' and Dashboard's lists
 are this row; a list groups it under a quiet group name, on a phone one card of rows per group.
@@ -3663,10 +3723,12 @@ are this row; a list groups it under a quiet group name, on a phone one card of 
 ### A section with pages
 
 Settings, Dashboard and Extensions share a list and page layout. From a 40rem section box, the list is a rail
-(`--section-rail-w`) beside its page. The band holds list controls (Settings' search; on phones, in the list) and
+(`--section-rail-w`) beside its page; in Settings, Dashboard and MCP servers its first card stands level with the rail's first row.
+The band holds list controls (Settings' search; on phones, in the list) and
 page controls. The chosen row names its page; the heading stays for readers, deeper levels keep their names, and a page reached by a
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
+Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
 Extensions holds Skills, MCP servers, Browse and Sources. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
 Narrower, the list stands under the section name and Ouroboros's picture, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
@@ -3687,7 +3749,7 @@ steps aside with the others while an open capsule has the line alone; at a secti
 closed the picture carries one 7 px dot for Main and the Projects, the room on screen
 included: amber while one of them waits for the owner, else crimson while one has
 unread messages; its accessible name says which. The picture on his card carries the amber
-dot by the same rule in both layouts, never the crimson one. The
+dot for the Projects in both layouts, never the crimson one. The
 drawer's × caps its rail, on a page header's leading line. The room's quarter,
 ×, Escape, Back and choosing a place close it. A drag only speeds this up: a
 sideways finger anywhere on the room, from the screen's very edge and over its

@@ -597,6 +597,8 @@ test('Sources Publish one filters the retained Installed cards even while the re
         assert.equal(document.getElementById('skills-pane-installed').hidden, false);
         assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
             .getAttribute('aria-pressed'), 'true');
+        assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
+            .querySelector('.filter-chip-label').textContent, 'Made here', 'a filter\'s words are its label, its count beside them');
         assert.equal(local.hidden, false);
         assert.equal(downloaded.hidden, true, 'the retained cards already match Made here');
 
