@@ -237,7 +237,8 @@ def install_instruction(drive, raw):
     return found[0]
 
 
-_CYRILLIC, _LATIN = "абвгдежзийклмнопрстуфхцчшщыьэюя", "abcdefghijklmnopqrstuvwxyz"
+_CYRILLIC = "абвгдежзийклмнопрстуфхцчшщыьэюя"
+_LATIN = "abcdefghijklmnopqrstuvwxyz"
 
 
 def _letters(seed: bytes, alphabet: str, count: int) -> list:
@@ -931,7 +932,8 @@ def main():
 
         if NANO_MIN_HEADROOM_TOKENS != REPLY_FLOOR or _reply_floor(65_536, True)[1] != REPLY_FLOOR:
             raise ValueError("the shipped Nano reply floor differs from this lane's R")
-        instruction, text = reference_instruction(raw), working_text(counters, work_floor(WINDOW))
+        instruction = reference_instruction(raw)
+        text = working_text(counters, work_floor(WINDOW))
         grow = args.negative_control == "growth"
         report = {"window": WINDOW, "reply_floor": REPLY_FLOOR, "work_floor": work_floor(WINDOW),
                   "memory_choice": MEMORY_CHOICE, "frame_limit": FRAME_LIMIT, "promised_memory": PROMISED_M,
