@@ -190,7 +190,7 @@ def _buffered_opening(gemini, path, before_close):
     from websockets.client import ClientProtocol
     from websockets.datastructures import Headers
     from websockets.exceptions import ConnectionClosed
-    from websockets.frames import Frame, OP_TEXT, OP_CLOSE
+    from websockets.frames import Frame, Opcode
     from websockets.http11 import Response
     from websockets.protocol import OPEN
     from websockets.uri import parse_uri
@@ -208,18 +208,18 @@ def _buffered_opening(gemini, path, before_close):
         sent = []
 
         def text_frame(body):
-            return Frame(OP_TEXT, json.dumps(body).encode()).serialize(mask=False)
+            return Frame(Opcode.TEXT, json.dumps(body).encode()).serialize(mask=False)
         marker = ({"error": {"code": 400, "message": "Fixture error on the input image."}} if before_close == "error"
                   else {"usageMetadata": {"promptTokenCount": 71000}} if before_close == "usage" else None)
         terminal = (text_frame(marker) if marker is not None else b"") + Frame(
-            OP_CLOSE, Close(1007, REFUSED).serialize()).serialize(mask=False)
+            Opcode.CLOSE, Close(1007, REFUSED).serialize()).serialize(mask=False)
 
         def finish(data, reset=False):
             ws.data_received(data)
             ws.connection_lost(ConnectionResetError("end of fixture transport") if reset else None)
 
         def send_bytes(payload):
-            if (payload[0] & 15) != OP_TEXT:
+            if (payload[0] & 15) != Opcode.TEXT:
                 return
             sent.append("setup" if not sent else "image")
             if len(sent) == 1:
