@@ -438,9 +438,11 @@ def test_the_public_range_fallback_still_promises_a_fitting_range(host_world):
     host._tool_delivery_fallbacks = {"result": (result, view)}
     host._held_input = 10 ** 8
     rows = [{"role": "tool", "tool_call_id": "result", "content": result["result"]}]
-    assert fallback_call_tool_results(host, rows, host.schemas) is None
+    schemas = [*host.schemas, {"type": "function", "function": {"name": "read_file"}}]  # a reader for the range
+    assert fallback_call_tool_results(host, rows, schemas) is None
     host.state["serving_policy"] = True
-    assert fallback_call_tool_results(host, rows, host.schemas) is not None
+    assert fallback_call_tool_results(host, rows, schemas) is not None
+    assert fallback_call_tool_results(host, rows, host.schemas) is None, "no reader: the whole goes (EDGEREV2 3.8)"
 
 
 @pytest.mark.parametrize("source_saved", [True, False], ids=["source-saved", "source-unavailable"])
@@ -470,7 +472,7 @@ def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_
                 "target_total_tokens": 50000, "capacity_total_tokens": 50000, "estimated_input_tokens": 49900}
     out = project_call_tool_results(host, host.ctx, [chosen, unasked], host.messages, host.schemas, full_fit, {})
     rows = [_call_tool_row(r, r) for r in out]
-    sent = fallback_call_tool_results(host, rows, host.schemas) or rows
+    sent = fallback_call_tool_results(host, rows, [*host.schemas, {"type": "function", "function": {"name": "read_file"}}]) or rows
     assert out == [chosen, unasked] and chosen["result"] in sent[0]["content"]
     assert (unasked["result"] in sent[1]["content"]) is not source_saved
 

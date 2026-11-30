@@ -345,8 +345,8 @@ def fallback_call_tool_results(host, rows, schemas):
     reader_available = any(schema.get('function', {}).get('name') == 'read_file' for schema in schemas)
     replacements = {}
     for row in rows:
-        if row.get('tool_call_id') not in saved:
-            continue
+        if row.get('tool_call_id') not in saved or not reader_available:
+            continue  # without a reader on the serving catalog the omitted middle is unreachable: the whole goes
         result, view = saved[row['tool_call_id']]
         allocation = view['result_source_view']
         start, end = allocation['omitted_ranges'][0]

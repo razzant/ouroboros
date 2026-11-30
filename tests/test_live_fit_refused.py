@@ -239,7 +239,8 @@ def test_real_refused_fit_after_a_reconnection_writes_the_batch_as_one_host_fact
 @pytest.mark.parametrize('held', ['edge', 'past'])
 @pytest.mark.parametrize('engine', ['openai', 'gemini'])
 def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(host_world, monkeypatch, engine, held):
-    """At the edge the result is written; far past the window the serving connection still gets its saved range view."""
+    """At the edge the result is written; far past the window the serving connection gets its saved range view only
+    with a reader for its omitted middle on the serving catalog, else the whole result (EDGEREV2 Astra 3.8)."""
     from tests._live_stack import stack
     slow = Held(monkeypatch, text=BODY)
 
@@ -267,8 +268,8 @@ def test_real_refused_fit_on_the_issuing_conversation_keeps_its_range_fallback(h
             written = [json.dumps(frame) for frame in first.sent if 'large' in json.dumps(frame)
                        and ('functionResponses' in json.dumps(frame) or 'function_call_output' in json.dumps(frame))]
             assert len(written) == 1
-            if held == 'past':  # the saved range, never vetoed by the estimate; this catalog loads no reader, and it says so
-                assert BODY not in written[0] and 'truncated from' in written[0] and 'reader is loaded' in written[0]
+            if held == 'past':  # this catalog loads no reader: a range's omitted middle would be unreachable, the whole goes
+                assert BODY in written[0] and 'truncated from' not in written[0]
         assert live.result[1]['reason_code'] == 'finished' and slow.effects == ['list_available_tools']
         assert any(row.get('tool_call_id') == 'large' and BODY in str(row.get('content')) for row in host.messages)
     asyncio.run(scenario())
