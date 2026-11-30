@@ -390,11 +390,15 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 return false;
             };
             const gesture = event => {
-                if (event.type === 'pointerup' || event.type === 'pointercancel') {
+                if (event.type === 'pointerup' || event.type === 'pointercancel' || event.type === 'dragstart') {
                     // Released, a feed scrollbar drag decides by where it is; an animated gesture's `'owed'` state
                     // outlives touch `pointercancel`/`pointerup` until its scrolls rest (`owedEnd`).
                     held = null;
-                    if (presses.delete(event.pointerId)) restAgain();  // that pointer let go: the rest looks again
+                    // That pointer let go, or a native drag took the press over (WebKit then sends neither pointerup
+                    // nor pointercancel, so a drag lets every press go): the rest looks again.
+                    const holding = presses.size;
+                    if (event.type === 'dragstart') presses.clear(); else presses.delete(event.pointerId);
+                    if (presses.size < holding) restAgain();
                     if (dragging === 'held') {
                         state.stick = feed.scrollHeight > feed.clientHeight && state.nearBottom();
                         dragging = 'released'; releasedBox = feedBox(); placed = null; dragDecided = true;
@@ -518,7 +522,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (dragging === 'released' || dragging === 'owed') owedEnd();
             };
             feed.addEventListener('scrollend', settle, { passive: true });
-            const pointer = ['pointerdown', 'pointerup', 'pointercancel'];
+            const pointer = ['pointerdown', 'pointerup', 'pointercancel', 'dragstart'];
             doc.addEventListener('keydown', gesture, { passive: true });
             for (const type of pointer) doc.addEventListener(type, gesture, { passive: true, capture: true });
             // A finger anywhere on the page, even a still one, holds the rest until the last finger lifts; a fling may

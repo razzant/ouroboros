@@ -1600,6 +1600,16 @@ test('a primary button held on what the feed shows holds the rest until released
     f.gesture({ type: 'pointerup', button: 0, pointerId: 1, pointerType: 'mouse', target: text });
     f.frame(); f.frame();
     assert.equal(ran.at(-1), 'mouse', 'the mouse let go, the next quiet frames run it');
+    // A press the engine turns into a native drag (a link, an image): WebKit sends dragstart and dragend but neither
+    // pointerup nor pointercancel, so the drag's start lets the press go.
+    f.reading.whenResting(() => { ran.push('dragged'); });
+    f.gesture({ type: 'pointerdown', button: 0, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['mouse', false], 'pressed on a link, it waits');
+    f.gesture({ type: 'dragstart', target: text });
+    f.gesture({ type: 'dragend', target: text });
+    f.frame(); f.frame();
+    assert.equal(ran.at(-1), 'dragged', 'the drag took the press: the next quiet frames run it');
 });
 
 test('a node changes unseen only when nothing of it shows in the read band and its change moves no line that does', () => {
