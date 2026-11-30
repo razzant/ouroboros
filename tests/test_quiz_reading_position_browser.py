@@ -1193,11 +1193,10 @@ def test_a_full_answer_outgrowing_the_closing_box_keeps_the_newest_message_follo
     page, source, frame, card = quiz_lab('late-tail', '2026-09-01T12:30:00Z', '', 'Which layout ships?')
     _settle_composer(page, folded=False)
     _place(card, 'end')
-    source.update(quiz_state='answered', answered_index=1, comment='')
+    source.update(quiz_state='answered', answered_index=1)  # no words in the census: only the live frames carry them
     held = page.evaluate(SETTLE_HOLDING, [frame, 'late-tail'])
     assert held, 'the answer field gave its box to the record'
     # While the empty box closes, the full answer arrives: longer than the box, it takes the held box back.
-    source.update(comment=LATE_ANSWER)
     caught = page.evaluate(LATE_IN_CLOSE, ['late-tail', {**frame, 'comment': LATE_ANSWER}, 0])
     steps = page.evaluate(REGROWING, ['late-tail', held, reader == 'turns-back'])
     before = page.evaluate(NEXT_ROW, 'late-tail-next')
@@ -1247,14 +1246,13 @@ def test_a_box_whose_answer_grows_while_it_closes_opens_unseen_once_read_past(qu
     page, source, frame, card = quiz_lab('late-above', '2026-09-01T11:20:30Z', '', 'Which layout ships?')
     _settle_composer(page, folded=False)
     _place(card, 360)  # the card shows in the read band, the rows after it below
-    source.update(quiz_state='answered', answered_index=1, comment='')
+    source.update(quiz_state='answered', answered_index=1)  # no words in the census: only the live frames carry them
     held = page.evaluate(SETTLE_HOLDING, [frame, 'late-above'])
     assert held, 'the answer field gave its box to the record'
     # While the empty box closes, the reader reads on until the card has left the band above, and the full answer
     # arrives: longer than the box, the record no longer fits what the box closed to.
     by = card.evaluate("""card => { const feed = card.closest('#chat-messages'), band = (""" + BAND + """)(feed);
         return Math.ceil(card.closest('.chat-bubble').getBoundingClientRect().bottom - band.top + 40); }""")
-    source.update(comment=LATE_ANSWER)
     caught = page.evaluate(LATE_IN_CLOSE, ['late-above', {**frame, 'comment': LATE_ANSWER}, by])
     steps = page.evaluate(READ_PAST, 'late-above')
     _screenshot(page, tmp_path, f'late-above-{browser_engine}')
