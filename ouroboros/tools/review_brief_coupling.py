@@ -284,13 +284,14 @@ def _usable_input(brief: BriefInputs) -> Optional[int]:
     from ouroboros.tools.review_multi_model import _review_output_budget
     from ouroboros.tools.scope_window import scope_window
 
-    window = scope_window(brief.model, session=brief.delegated, **{
-        "model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
-        "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local})
-    sized = window.sizing_window(0)
+    binding = {"model_role": f"reviewer:{brief.slot_id}" if brief.slot_id else "",
+               "credential_profile_id": brief.session_profile or None, "use_local": brief.use_local}
+    sized = scope_window(brief.model, session=brief.delegated, **binding).sizing_window(0)
     if not int(sized):
         return None
-    reserve, margin = window_scaled_reserves(int(sized), output_reserve=_review_output_budget(), tokenizer_margin=50_000)
+    # The typed window and the route binding keep a route-confirmed reply maximum in the reserve (Astra RA6D D12).
+    reserve, margin = window_scaled_reserves(sized, output_reserve=_review_output_budget(), tokenizer_margin=50_000,
+                                             model_id=brief.model, binding=binding)
     return max(0, reviewer_input_limit(sized, reserve) - margin)
 
 

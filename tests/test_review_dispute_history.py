@@ -1707,6 +1707,24 @@ def test_a_delegated_seat_is_never_handed_an_assignment_above_its_capacity(stage
     assert len(brief["system"]) // 4 <= 32_500 or manifest.get("brief_delivery") == "paged"  # never above its capacity
 
 
+@pytest.mark.parametrize("reply_max,usable", [(2_048, 172_952), (None, 125_000)],
+                         ids=["route-confirmed reply maximum", "no known maximum"])
+def test_a_native_seat_is_priced_with_its_route_confirmed_reply_maximum(monkeypatch, reply_max, usable):
+    """Astra RA6D D12, both directions: a native seat with a 200,000-token window whose route confirms a 2,048-token
+    reply maximum keeps that reserve when its diff and brief delivery are priced (172,952 usable tokens), not the
+    window-scaled quarter (125,000, which paged a 125,663-token assignment that fit); with no known maximum the scaled
+    reserve stays."""
+    from ouroboros import response_limits
+    from ouroboros.reviewer_window import ReviewerWindow
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _usable_input
+
+    monkeypatch.setattr("ouroboros.tools.scope_window.scope_window", lambda model, **_k: ReviewerWindow(
+        window_tokens=200_000, status="confirmed", model=model))
+    monkeypatch.setattr(response_limits, "response_allowance",
+                        lambda _model, requested, **_k: min(requested, reply_max) if reply_max else requested)
+    assert _usable_input(BriefInputs(model="fake/native", slot_id="native")) == usable
+
+
 def test_a_seat_entry_is_named_in_the_index_only_where_the_shown_row_holds_it_and_shared_bytes_stay_exact(tmp_path):
     """Fable F1, Carbon RA3-F4, Astra RA3 (author attribution), both directions. An entry is named `in_index` only
     where the row the brief shows still holds the critic's words: an author's note on a current FAIL keeps the
