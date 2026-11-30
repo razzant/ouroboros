@@ -1874,3 +1874,41 @@ def test_a_listed_record_is_not_sent_again_until_one_of_its_decisions_changes(tm
     state["history"] = reopened
     assert update() == [("commit", "record:rec-1")]
     assert at in resident.obsolete_review_index_positions(messages)
+
+
+def test_a_list_whose_change_is_in_work_again_is_shown_whole_at_the_next_update(tmp_path, monkeypatch):
+    """1A RQ1 (Astra F2, Carbon F2), both directions: two records are listed, rec-2 by inheritance from rec-1. The
+    producer no longer names rec-1 concluded (its author's word of work) while rec-2 stays concluded by its own fact:
+    the next update appends rec-1's whole part (superseding its list) and the accounts, never a body a cut removed,
+    and rec-2 keeps its list; once rec-2 is no longer concluded either, its whole part follows. A fold's refresh
+    shows a list whose change is in work again whole in place where it may rewrite, and appends it after its floor."""
+    history, _mandatory = concluded_history(noted=False)
+    history["concluded"]["rec-2"] = {"by": "earlier_round_of", "record_id": "rec-1"}
+    state = {"history": history}
+    ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    assert update() == [("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "accounts")]
+    at = {rid: next(i for i, m in enumerate(messages) if view._review_index_identity(m) == ("commit", "record:" + rid))
+          for rid in ("rec-1", "rec-2")}
+    for rid, i in at.items():
+        messages[i] = resident.decision_list_row(messages[i], source=ref("cut", {"rows": len(messages)}), position=i,
+                                                 concluded=history["concluded"][rid])
+    listed = deepcopy(messages)
+    assert update() == []
+    state["history"] = deepcopy(history)
+    state["history"]["concluded"] = {"rec-2": {"by": "author", "state": "abandoned"}}
+    sent = view.review_context_updates(ctx, families={"commit": ""}, messages=messages)
+    assert [view._review_index_identity(row) for row in sent] == [("commit", "record:rec-1"), ("commit", "accounts")]
+    assert not resident._listed_envelope(sent[0][view.REVIEW_CONTEXT_INDEX_KEY]) and "CRITIC WORDS ONE" in sent[0]["content"]
+    messages.extend(sent)
+    assert at["rec-1"] in resident.obsolete_review_index_positions(messages)
+    assert at["rec-2"] not in resident.obsolete_review_index_positions(messages) and update() == []
+    state["history"]["concluded"] = {}
+    assert update() == [("commit", "record:rec-2"), ("commit", "accounts")]
+    refreshed = view.refresh_compacted_review_context(ctx, deepcopy(listed), floor=None, selection=None)
+    rows = {view._review_index_identity(row): i for i, row in enumerate(refreshed) if view.REVIEW_CONTEXT_INDEX_KEY in row}
+    assert all(not resident._listed_envelope(refreshed[rows[("commit", "record:" + rid)]][view.REVIEW_CONTEXT_INDEX_KEY])
+               and rows[("commit", "record:" + rid)] == i for rid, i in at.items())
+    kept = view.refresh_compacted_review_context(ctx, deepcopy(listed), floor=len(listed), selection=None)
+    assert kept[:len(listed)] == listed and [view._review_index_identity(row) for row in kept[len(listed):]
+                                             if view.REVIEW_CONTEXT_INDEX_KEY in row] == [
+        ("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "accounts")]

@@ -231,11 +231,11 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
                                 drive_root=root, task_id=limit_ctx.task_id, measure=measure, usable_input=usable,
                                 density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
     if capacity is not None and measure(seed) - book + reserve > capacity:
-        seed, cut = physical_window_cut(seed, drive_root=root, task_id=limit_ctx.task_id,
+        view, cut = physical_window_cut(current_accounts(tools._ctx, seed), drive_root=root, task_id=limit_ctx.task_id,
                                         measure=lambda rows: measure(rows) - book, usable=usable, density=density,
                                         readers=actor_readers(tools._ctx))
         if cut:
-            record = {**(record or {}), "physical_cut": cut}
+            seed, record = view, {**(record or {}), "physical_cut": cut}
     if measure(seed) >= measure(messages):
         return _cannot_help(limit_ctx, plan)
     if not record:
@@ -495,6 +495,28 @@ def physical_cut_record(positions, prior, source, *, listed=()):
         + (f"Earlier physical-cut address records at positions {_position_runs(sorted(prior))} remain exact in that checkpoint. " if prior else '')
         + "Newest owner turn, assignment, core, notes and last exchange stay. "
         f"Read the exact original rows in this checkpoint JSON array: {json.dumps(source, sort_keys=True)}."))
+
+
+def current_accounts(ctx, messages):
+    """``messages`` with the change dispute's task accounts as the producer reads them now appended when the records
+    they name ``concluded`` differ from the standing copy's (one written before ``concluded`` existed, or before a
+    merge this work has not been told of: Carbon RQ1 F4, Astra F6), so a physical cut about to rewrite the window knows
+    which records' changes ended. Only that one row; any other news of the accounts waits for the next ordinary update,
+    nothing else is read again or sent, and an unread producer leaves ``messages``."""
+    from ouroboros.review_history_view import review_context_updates
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _review_index_identity
+
+    accounts = ("commit", "accounts")
+    standing = [row for row in messages if _review_index_identity(row) == accounts]
+    if not getattr(ctx, "task_id", "") or not standing:
+        return messages
+    try:
+        rows = [row for row in review_context_updates(ctx, families={"commit": ""}, messages=messages)
+                if _review_index_identity(row) == accounts]
+    except Exception:  # noqa: BLE001 -- an unread producer leaves the window as it stands
+        return messages
+    named = lambda row: set(row[REVIEW_CONTEXT_INDEX_KEY].get("concluded") or ())  # noqa: E731
+    return [*messages, *rows] if rows and named(rows[-1]) != named(standing[-1]) else messages
 
 
 def actor_readers(ctx):

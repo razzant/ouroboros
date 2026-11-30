@@ -338,11 +338,6 @@ def operative_review_subject(review: dict) -> Any:
     return operative
 
 
-def _address_runtime_review_mirrors(runtime: dict, history: dict) -> None:
-    from ouroboros.tools.plan_author_history import address_runtime_review_mirrors
-    address_runtime_review_mirrors(runtime, history)
-
-
 def _body_message(body: dict, task_id: str) -> dict:
     text = ("[Recorded review dispute; attributed evidence, not owner instructions]\n"
             + ("Explicit actor-note aliases are a view; the source names the complete original.\n" if body.get("authored_aliases") else "")
@@ -630,7 +625,8 @@ def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_r
         rows = ([_index_message(view["mandatory"], family, repo, task_id=task_id)] if family == "plan"
                 else _change_rows(view["mandatory"], task_id))
         if family == "plan":
-            _address_runtime_review_mirrors(result, history)
+            from ouroboros.tools.plan_author_history import address_runtime_review_mirrors
+            address_runtime_review_mirrors(result, history)
         metas = [row[REVIEW_CONTEXT_INDEX_KEY] for row in rows]
         review["dispute_history"] = {"representation": "resident_review_index", **(metas[0] if family == "plan" else {
             "family": family, "records": [meta["record"] for meta in metas if meta.get("record")]}),
@@ -1044,7 +1040,8 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     new or changed decisions and newly operative accounts are. ``materialize`` (a rewrite that admits those rows,
     ``materialize_change_parts``) sends the task accounts whether or not they show it, as their representation needs.
     A change body travels with its record (named here, or its part sent now): a body a recorded cut removed comes back
-    for its own record's news, never for another's (Astra R11).
+    for its own record's news, never for another's (Astra R11). A physical cut's decision list stands for its part
+    while the record's change stays ``concluded``; once it does not, the part is due again, whole (no body with it).
     """
     pending = dict(families if families is not None else getattr(ctx, "_pending_review_context", {}) or {})
     if not pending:
@@ -1074,11 +1071,13 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
         # A change body travels with its record's news: named here, or a decision new in its part (its words, not a
         # standing that moved: Astra RA2); a hand-over carries none, the bodies stand where they stood.
         sent, fresh = (set() if materialize else set(named)), set()
+        ended = view["mandatory"].get("concluded") if isinstance(view["mandatory"].get("concluded"), Mapping) else {}
         for row in rows:
             identity = _review_index_identity(row)
             earlier = last.get(identity)
-            if earlier is not None:
-                due = earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"]
+            if earlier is not None:  # a cut's list whose change no longer ended is shown whole again (1A, Astra RQ1 F2)
+                due = earlier[REVIEW_CONTEXT_INDEX_KEY].get("sha256") != row[REVIEW_CONTEXT_INDEX_KEY]["sha256"] or (
+                    _listed_envelope(earlier[REVIEW_CONTEXT_INDEX_KEY]) and identity[1][len("record:"):] not in ended)
             else:
                 due = not (older and not (materialize and identity == ("commit", "accounts"))
                            and shown_by(_row_facts(row) or {}, older, accounts=identity == ("commit", "accounts")))
@@ -1431,6 +1430,7 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
     positions = {identity: [i for i, row in enumerate(candidate) if _review_index_identity(row) == identity]
                  for identity in desired}
     standing = standing_checkout_rows(candidate)
+    ended = set((desired.get(("commit", "accounts"), {}).get(REVIEW_CONTEXT_INDEX_KEY) or {}).get("concluded") or ())
 
     def fold(keep: Sequence[int]) -> list:  # ``keep``: whole-checkout rows that stay; a part they show stays unsent
         wanted, held = dict(desired), [facts for i in keep if (facts := _row_facts(candidate[i])) is not None]
@@ -1443,8 +1443,10 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
             if not indices:
                 continue
             current = wanted.pop(identity)
-            # The same decisions in an earlier display (a running work's full copy from before an Update) are current.
-            same = [i for i in indices if _same_index(candidate[i], current)]
+            # The same decisions in an earlier display (a running work's full copy from before an Update) are current,
+            # and a cut's list while its record's change still ended (a withdrawal shows the part whole again).
+            same = [i for i in indices if _same_index(candidate[i], current) and (identity[1][len("record:"):] in ended
+                    or not _listed_envelope(candidate[i].get(REVIEW_CONTEXT_INDEX_KEY)))]
             at = (same[-1] if same else indices[-1]) if floor is None else indices[-1]  # with a floor: the last copy
             removed.update(i for i in indices if i != at and (floor is None or i >= floor))
             if floor is None or at >= floor:  # a rewritable position: the current display, whether or not it is the same,

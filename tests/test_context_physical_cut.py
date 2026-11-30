@@ -852,6 +852,74 @@ def test_a_list_skipped_before_the_first_paid_the_record_pays_its_own_share_afte
     assert receipt['positions'] == [] and receipt['listed_positions'] == [older, newer] and rows[2] in kept
 
 
+def _stale_accounts(tmp_path, monkeypatch):
+    """A running work's rows written before its accounts knew rec-1's change ended (an A2 copy from before
+    ``concluded``, or a merge it was not told of), and the producer that now says so."""
+    from ouroboros import review_history
+    from tests.test_review_index_row import concluded_history
+
+    history, _mandatory = concluded_history(scale=300)
+    monkeypatch.setattr(review_history, 'review_dispute_history', lambda *a, **k: copy.deepcopy(history))
+    rows = _with_reviews(ended=())
+    del rows[3:5]  # no tool exchange: nothing renews, the cut alone can help
+    ctx = SimpleNamespace(task_id='cut-task', drive_root=tmp_path, _pending_review_context={}, messages=rows)
+    return ctx, rows
+
+
+def test_a_cut_first_reads_the_task_accounts_again_so_an_older_copy_learns_what_ended(tmp_path, monkeypatch):
+    """Carbon F4 / Astra F6 (RQ1), both directions: right before a physical cut the task accounts are read again and
+    appended once when the records they name concluded differ, so the cut knows the concluded record and lists it
+    instead of spending the owner's words (without the refresh the owner pays); only that row is read in, never a
+    record part or a body. Accounts whose other facts alone changed (a gap) wait for the ordinary update; unchanged
+    accounts, a window without them and an unread producer append nothing."""
+    from ouroboros import review_history
+    from ouroboros.context_renewal import current_accounts
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _review_index_identity
+    price = estimate_context_prompt_tokens
+    ctx, rows = _stale_accounts(tmp_path, monkeypatch)
+    refreshed = current_accounts(ctx, rows)
+    assert refreshed[:len(rows)] == rows and [_review_index_identity(row) for row in refreshed[len(rows):]] == [
+        ('commit', 'accounts')] and refreshed[-1][REVIEW_CONTEXT_INDEX_KEY]['concluded'] == ['rec-1']
+    assert current_accounts(ctx, refreshed) is refreshed
+    plain = [row for row in rows if REVIEW_CONTEXT_INDEX_KEY not in row]
+    assert current_accounts(ctx, plain) is plain
+    need = price(refreshed) - price(rows) + price([rows[2]]) // 2
+    kept, receipt = physical_window_cut(refreshed, drive_root=tmp_path, task_id='fresh', measure=price,
+                                       usable=price(rows) - need)
+    assert receipt['listed_positions'] and rows[2] in kept, 'the refreshed accounts let the list pay'
+    _kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='stale', measure=price,
+                                        usable=price(rows) - need)
+    assert 2 in receipt['positions'] and 'listed_positions' not in receipt, 'the stale accounts: the owner pays'
+
+    from tests.test_review_index_row import concluded_history
+    other, _ = concluded_history(scale=300)
+    other = {**{k: v for k, v in other.items() if k != 'concluded'}, 'status': 'source_unavailable', 'gaps': [{
+        'code': 'REVIEW_HISTORY_SOURCE_UNAVAILABLE', 'reason': 'a record could not be read'}]}
+    monkeypatch.setattr(review_history, 'review_dispute_history', lambda *a, **k: copy.deepcopy(other))
+    assert current_accounts(ctx, rows) is rows  # news of the accounts but no conclusion: the ordinary update's
+
+    def unread(*_a, **_k):
+        raise OSError('the producer cannot be read')
+    monkeypatch.setattr(review_history, 'review_dispute_history', unread)
+    assert current_accounts(ctx, rows) is rows
+
+
+def test_the_text_refusal_reads_the_accounts_again_before_its_cut(tmp_path, monkeypatch):
+    """The refusal driver, end to end (Carbon F4 / Astra F6): the same stale window and need as above; the published
+    view keeps the owner's earlier words and shows the concluded record as its list."""
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _listed_envelope
+    price = estimate_context_prompt_tokens
+    ctx, rows = _stale_accounts(tmp_path, monkeypatch)
+    owner = rows[2]
+    need = price([owner]) // 4
+    limit = SimpleNamespace(messages=rows, accumulated_usage={'_context_refusal_round': 3,
+        '_context_capacity_total_tokens': price(rows) - need + 1000, '_context_response_reserve_tokens': 1000},
+        drive_root=tmp_path, drive_logs=tmp_path / 'logs', task_id='cut-task', round_idx=3, event_queue=None,
+        tool_schemas=[])
+    assert renew_after_refusal(limit, SimpleNamespace(_ctx=ctx))
+    assert owner in rows and any(_listed_envelope(row.get(REVIEW_CONTEXT_INDEX_KEY)) for row in rows)
+
+
 def test_a_list_is_offered_only_where_this_actor_can_read_its_words_again(tmp_path):
     """Astra F8 (RQ1), both directions: an actor admitted to the checkpoint's or the ledger's reader, or to every listed
     answer's own reader (here a Continue root's answers, ``memory_read``), is shown the list; one whose task contract
