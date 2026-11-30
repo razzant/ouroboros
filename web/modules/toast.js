@@ -93,6 +93,55 @@ export function modalNotice(origin, page = showToast) {
         : showToast(message, tone, { ...options, host: surface }));
 }
 
+// A room's own sheet under its bar (its search, its work list, its consciousness sheet: `noticesBelow`) is the room's
+// layer over the page's corner: while the page's stack would cross an open one, the stack stands below it, and back at
+// its own place once the sheet closes, shrinks or moves away; the column's own bound (style.css) makes it scroll when
+// the screen left below is short. Measured where the stack stands of itself, so no placement feeds on its own result.
+// One watch over every such sheet: its box changes as it opens, closes, grows with its contents or follows the window;
+// a sheet that arrives sliding is read again where its arrival ends.
+const sheets = new Set();
+let sheetWatch = null, placing = false, lowered = false;
+
+function placeStack() {
+    placing = false;
+    const stack = globalThis.document?.getElementById?.('toast-stack');
+    if (!stack?.style || !(sheets.size || lowered)) return;
+    stack.style.setProperty('--toast-top', '');
+    const at = stack.firstElementChild ? stack.getBoundingClientRect() : null;
+    const below = !at ? [] : [...sheets].filter((sheet) => sheet.getClientRects().length && !sheet.closest('[inert]'))
+        .map((sheet) => sheet.getBoundingClientRect())
+        .filter((box) => box.left < at.right && at.left < box.right && box.top < at.bottom && at.top < box.bottom)
+        .map((box) => box.bottom);
+    lowered = below.length > 0;
+    if (lowered) stack.style.setProperty('--toast-top', `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`);
+}
+
+// Watches answer in the next frame, never inside their own delivery (a stack resized there is a resize loop).
+function placeSoon() {
+    if (placing || !(sheets.size || lowered)) return;
+    placing = true;
+    requestAnimationFrame(placeStack);
+}
+
+/** The page's notices stand below `sheet`, a room's own sheet, while it is shown and they would cross it; the returned
+ *  disposer ends that when the room goes. */
+export function noticesBelow(sheet) {
+    if (typeof ResizeObserver !== 'function') return () => {};
+    if (!sheetWatch) {
+        sheetWatch = new ResizeObserver(placeSoon);
+        globalThis.window?.addEventListener?.('resize', placeSoon);
+    }
+    sheets.add(sheet);
+    sheetWatch.observe(sheet);
+    sheet.addEventListener('animationend', placeSoon);
+    return () => {
+        sheets.delete(sheet);
+        sheetWatch.unobserve?.(sheet);
+        sheet.removeEventListener('animationend', placeSoon);
+        placeStack();
+    };
+}
+
 /** Dispose the notices mounted in `host` (its modal closing): their timers and listeners leave with them. */
 export function disposeNotices(host) {
     host?.querySelectorAll?.('.toast').forEach((toast) => toast.dispose?.());
@@ -111,9 +160,9 @@ function getStack(host = null) {
     // A window that grows or shrinks cuts the column or releases it with no notice coming or going; as it
     // scrolls, its edge moves over the words. A kept notice that grows or rewraps inside a capped column
     // shifts every notice below it while the stack's own box stays fixed, so the same observer watches each
-    // global notice too.
+    // global notice too; a column that grows may come to cross an open room sheet (`noticesBelow`).
     if (!host && !stackObservers.has(stack) && typeof ResizeObserver === 'function') {
-        const observer = new ResizeObserver(() => markCut(stack));
+        const observer = new ResizeObserver(() => { markCut(stack); placeSoon(); });
         observer.observe(stack);
         stackObservers.set(stack, observer);
         stack.addEventListener('scroll', () => markCut(stack), { passive: true });
@@ -212,6 +261,7 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
         toast.remove();
         syncHeld();
         markCut(stack);
+        if (!host) placeStack();
     };
     toast.dispose = dispose;
     const dismiss = () => {
@@ -276,6 +326,7 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     }
     syncHeld();
     markCut(stack);
+    if (!host) placeStack();
     if (ttl > 0) {
         toast.addEventListener('pointerenter', () => { hovered = true; clear(); });
         toast.addEventListener('pointerleave', () => { hovered = false; arm(); });

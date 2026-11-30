@@ -17,6 +17,7 @@ import { SHELL_ICONS, strokeIcon } from './page_icons.js';
 import { formatMsgTime } from './utils.js';
 import { candidateBox, findIn, queryWords, rangesIn, searchKey, shownRow, snippetOf, wordPieces, wordStream } from './chat_search_words.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
+import { noticesBelow } from './toast.js';
 
 const DEBOUNCE_MS = 220;
 const PAGE_MATCHES = 20;
@@ -92,12 +93,13 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     // The list draws each match once while a search reads (a page can hold thousands): `listed` is the matches it
     // draws, a new search's starting a new list, and `chosen` the one option marked selected.
     let listed = null, chosen = null, sizes = null, sized = 0;
-    let disposeListFade = null;
+    let disposeListFade = null, releaseNotices = null;
     const id = `chat-find-${++surfaces}`;
 
     function build() {
         root = element('div', 'chat-find');
         root.hidden = true;
+        releaseNotices = noticesBelow(root);  // the page's notices stand below the open sheet
         const bar = element('div', 'chat-find-bar', { role: 'search' });
         const glyph = element('span', 'chat-find-glyph', { 'aria-hidden': 'true' });
         glyph.innerHTML = SHELL_ICONS.search;
@@ -517,7 +519,8 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
             closeSearch();
             destroyed = true;
             disposeListFade?.();
-            disposeListFade = null;
+            releaseNotices?.();
+            disposeListFade = releaseNotices = null;
             sizes?.disconnect();
             if (sized) cancelAnimationFrame(sized);
             root?.remove();

@@ -29,6 +29,7 @@ import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { hangUnderCapsules } from './room_work.js';
 import { motionMs, reducedMotion } from './motion.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { noticesBelow } from './toast.js';
 
 export { allowanceText };
 // A campaign stopped by its limit or waiting for the owner's chat is the owner's move too (the state's own marks are
@@ -361,7 +362,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
         return (away && bar.querySelector('.rw-trigger:not([hidden])')) || chip;
     }
 
-    const disposers = [disposeShadeFade];
+    const disposers = [disposeShadeFade, noticesBelow(shade)];  // the page's notices stand below the open Shade
     const listen = (target, type, fn, options) => {
         target.addEventListener(type, fn, options);
         disposers.push(() => target.removeEventListener(type, fn, options));

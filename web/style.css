@@ -969,7 +969,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     font: inherit;
     font-size: var(--type-body);
     line-height: var(--line-body);
-    text-align: left;
+    text-align: start;
     cursor: pointer;
     transition: var(--motion-tone), --project-reference-fill 0.12s ease;
 }
@@ -1937,20 +1937,21 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
     pointer-events: auto;
 }
 
-/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its right
-   end, the column's edge in a wide room (in RTL too, clear of the notices at the inline end; the bar's width on a
-   phone), over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
-   the composer field's: the sheet radius, half the height of the field alone in it, so the field alone is a capsule
-   and a sheet grown by matches or a note is a card with the same corner, never an oval; the field inside is concentric
-   (the sheet radius less the sheet's inset). Its field row is built as Find a project's is (the words' row has no
-   surface; focus is the field's ring, drawn as shadows), then the count, ↑ newer, ↓ older and × as quiet icon
-   controls; while there are matches their list follows, each a quiet option (author and time in meta ink, the snippet
-   in primary ink, the query's words in the crimson word), the one landed on wearing the chooser's chosen wash. A
-   landing places its row below the sheet (chat_reply.js counts it, and while it is open the feed's top clears it). */
+/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its
+   trailing end, the column's edge in a wide room (the bar's width on a phone; the page's notices stand below it while
+   they would cross it, toast.js), over moving content, so it wears the menus' material (--popup-float, the float
+   shadow). Its corner is the composer field's: the sheet radius, half the height of the field alone in it, so the
+   field alone is a capsule and a sheet grown by matches or a note is a card with the same corner, never an oval; the
+   field inside is concentric (the sheet radius less the sheet's inset). Its field row is built as Find a project's is
+   (the words' row has no surface; focus is the field's ring, drawn as shadows), then the count, ↑ newer, ↓ older and ×
+   as quiet icon controls; while there are matches their list follows, each a quiet option (author and time in meta
+   ink, the snippet in primary ink, the query's words in the crimson word), the one landed on wearing the chooser's
+   chosen wash. A landing places its row below the sheet (chat_reply.js counts it, and while it is open the feed's top
+   clears it). */
 .chat-find {
     position: absolute;
     top: calc(var(--chat-header-bar, 56px) + var(--space-1));
-    right: var(--room-gutter, var(--page-header-padding-x));
+    inset-inline-end: var(--room-gutter, var(--page-header-padding-x));
     z-index: var(--z-page-header);
     box-sizing: border-box;
     display: flex;
@@ -2683,7 +2684,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: flex;
     flex-direction: column;
     gap: 7px;
-    text-align: left;
+    text-align: start;
 }
 
 .skill-review-summary-button:hover {
@@ -2766,7 +2767,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: inline-block;
     width: 11px;
     height: 11px;
-    margin: 0 var(--space-1) 0 0;
+    margin-block: 0;
+    margin-inline: 0 var(--space-1);
     vertical-align: -1px;
     overflow: hidden;
     white-space: nowrap;
@@ -2822,7 +2824,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--text-secondary);
     opacity: 1;
     margin-top: 6px;
-    text-align: right;
+    text-align: end;
     transition: opacity 0.3s ease;
     font-variant-numeric: tabular-nums;
     letter-spacing: 0.02em;
@@ -2841,22 +2843,19 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .msg-swarm-sep { margin-inline: var(--space-1); }
 
 
+/* Each voice's time on its own side, in the writing direction: the owner's at the end, the others' at the start. */
 .chat-bubble.user .msg-time {
-    text-align: right;
+    text-align: end;
 }
 
-.chat-bubble.assistant .msg-time {
-    text-align: left;
-}
-
-.chat-bubble.system .msg-time {
-    text-align: left;
+.chat-bubble:is(.assistant, .system) .msg-time {
+    text-align: start;
 }
 
 /* Progress notes are quiet by their size and the meta ink, never faded as a whole: each keeps its voice's sender ink and
    reads at the meta ink's contrast (DESIGN principle 5; owner 27.11.2026). */
 .chat-bubble.progress {
-    border-left: 2px solid var(--accent-18);
+    border-inline-start: 2px solid var(--accent-18);
     max-width: var(--feed-measure);
 }
 
@@ -3157,7 +3156,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    the neutral chip above. The mark takes the chip's ink; only its moving dots loop. */
 .chat-live-phase {
     gap: calc(var(--space-1) * 1.5);
-    padding: calc(var(--space-1) / 2) var(--space-3) calc(var(--space-1) / 2) var(--space-2);
+    padding-block: calc(var(--space-1) / 2);
+    padding-inline: var(--space-2) var(--space-3);
     line-height: var(--line-meta);
     font-weight: 500;
     white-space: nowrap;
@@ -4206,7 +4206,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
-    text-align: left;
+    text-align: start;
 }
 
 .chat-live-line-toggle:focus-visible {
@@ -12006,7 +12006,7 @@ html[data-layout="stack"] .project-panel {
     color: var(--text-primary);
     font-size: var(--type-body);
     font-weight: 600;
-    text-align: left;
+    text-align: start;
     cursor: pointer;
     transition: var(--motion-tone);
 }
@@ -12067,7 +12067,7 @@ html[data-layout="stack"] .project-panel {
    card's own fill on its top edge: drawn at settlement, it moves no line of the card or after it. */
 .chat-quiz-option-recommended,
 .chat-quiz-option-chosen-cue {
-    margin-left: var(--space-2, 8px);
+    margin-inline-start: var(--space-2, 8px);
     font-size: var(--type-meta);
     font-weight: 600;
 }
@@ -12277,9 +12277,10 @@ html[data-layout="stack"] .project-panel {
 }
 .secret-request-check { align-self: flex-start; }
 
-/* D12: always-visible compact copy icon in the bubble's bottom-right corner. The Reply control joins it in
-   one control row (docs/DESIGN.md "Replies"), and so do the registered message actions between them
-   (message_actions.js): the same 24px square, ink and rhythm, one --space-2 gap. */
+/* D12: always-visible compact copy icon in the bubble's bottom corner at the end of its lines (bottom right in a
+   left-to-right interface). The Reply control joins it in one control row (docs/DESIGN.md "Replies"), and so do the
+   registered message actions between them (message_actions.js): the same 24px square, ink and rhythm, one --space-2
+   gap. The row and the time's gutter beside it mirror with the writing direction. */
 .chat-message-action,
 .chat-message-copy,
 .chat-message-reply {
@@ -12300,10 +12301,10 @@ html[data-layout="stack"] .project-panel {
     transition: opacity 0.15s ease, background 0.15s ease;
 }
 /* On the time's line: the bubble's bottom inset is --space-3, the 24px controls stand --space-2 above its edge. */
-.chat-message-copy { position: absolute; right: var(--space-2); bottom: var(--space-2); }
+.chat-message-copy { position: absolute; inset-inline-end: var(--space-2); bottom: var(--space-2); }
 .chat-message-actions {
     position: absolute;
-    right: var(--space-2);
+    inset-inline-end: var(--space-2);
     bottom: var(--space-2);
     display: flex;
     align-items: center;
@@ -12342,9 +12343,9 @@ html[data-layout="stack"] .project-panel {
 /* Reserve a gutter so the timestamp never sits under the always-visible controls (Copy ends 32px from the
    bubble's edge, Reply and Copy 64px, each registered action one more square and gap; the bubble's own inset is
    --space-4, the gap to the time --space-2); the squares part by the row's own gap, wider under a finger. */
-.chat-bubble.has-copy .msg-time { margin-right: var(--space-5); }
+.chat-bubble.has-copy .msg-time { margin-inline-end: var(--space-5); }
 .chat-bubble.has-reply .msg-time {
-    margin-right: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
+    margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
         - var(--chat-message-actions-gap));
 }
 

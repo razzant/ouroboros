@@ -2077,3 +2077,56 @@ def test_the_pages_hold_and_the_rooms_withdrawal_do_not_fight(toast_ui, tmp_path
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
+
+
+# The room's search sheet, the composer's field (the column's edges) and the page's stack, as laid out.
+SEARCH_AND_STACK = """() => { const box = (el) => (el && !el.hidden && el.getClientRects().length ? el.getBoundingClientRect().toJSON() : null);
+    const stack = document.getElementById('toast-stack');
+    return { sheet: box(document.querySelector('#page-chat .chat-find')), field: box(document.querySelector('#chat-input-area .chat-field')),
+             stack: box(stack?.firstElementChild ? stack : null),
+             notices: [...document.querySelectorAll('#toast-stack .toast:not(.is-hiding)')].map((t) => t.textContent.trim()) }; }"""
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_it(toast_ui, tmp_path, direction):
+    """The room's search is its own layer under its bar at the room's trailing end, the same inline end the page's
+    notices stand at: while they would cross it they stand below it, and back at their place once it closes (toast.js),
+    in either writing direction (owner 27.11, right-to-left variant A). The room's own news (its failed history read)
+    leaves while the search covers the room, as under its work list (room_notice.js)."""
+    page = seed_page(toast_ui, 900, 700)
+    page.route('**/api/chat/history*', lambda route: route.fulfill(status=503, json={'error': 'History unavailable'}))
+    page.goto(toast_ui['url'] + '/')
+    page.wait_for_selector('#chat-input', state='attached')
+    name = f'toast-below-search-{direction}-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        news = page.locator(f'{STACK} .toast').filter(has_text='Some saved history could not be loaded.')
+        news.wait_for()
+        for _ in range(2):  # twice: the app may re-apply its language's direction once
+            page.evaluate('dir => { document.documentElement.dir = dir; }', direction)
+            settle(page)
+        page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+            showToast('A page notice.', 'info', { ttl: 0, haptic: false }); }""")
+        rest(page)
+        facts['own'] = page.evaluate(SEARCH_AND_STACK)
+        page.keyboard.press('ControlOrMeta+f')
+        page.wait_for_selector('#page-chat .chat-find:not([hidden])')
+        news.wait_for(state='detached')
+        page.wait_for_function("""() => { const s = document.querySelector('#page-chat .chat-find');
+            return document.getElementById('toast-stack').getBoundingClientRect().top >= s.getBoundingClientRect().bottom; }""")
+        facts['open'] = page.evaluate(SEARCH_AND_STACK)
+        setup_browser.capture(page, name)
+        page.keyboard.press('Escape')
+        page.wait_for_function("(top) => Math.abs(document.getElementById('toast-stack').getBoundingClientRect().top - top) < 1",
+                               arg=facts['own']['stack']['top'])
+        facts['closed'] = page.evaluate(SEARCH_AND_STACK)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    own, sheet, field = facts['own']['stack'], facts['open']['sheet'], facts['open']['field']
+    trailing = (sheet['right'] - field['right']) if direction == 'ltr' else (sheet['left'] - field['left'])
+    assert abs(trailing) <= 1, ('the sheet at the trailing end of the column', direction, facts)
+    assert (own['left'] < sheet['right'] and sheet['left'] < own['right'] and own['top'] < sheet['bottom']
+            and sheet['top'] < own['bottom']), ('at its own place the stack would cross the sheet', facts)
+    assert facts['open']['stack']['top'] >= sheet['bottom'] and facts['open']['notices'] == ['A page notice.'], facts
+    assert facts['closed']['stack']['top'] == pytest.approx(own['top'], abs=1), facts
