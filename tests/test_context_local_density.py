@@ -800,7 +800,7 @@ def test_a_view_its_count_admitted_whose_send_is_refused_goes_out_with_the_exact
     message, passes, sent = _first_round(env, task, plan, monkeypatch)
     assert len(sent) == 1, passes  # 6254f653: nothing sent after four context_reclaim_emergency passes
     assert passes[0] == "task_input_by_source" and message["content"] == "Reply."  # it proceeds
-    assert counted[2]["messages"][1]["content"] == json.loads(core.user_content_json)  # the whole input was refused
+    assert json.loads(core.user_content_json) in _flat(counted[2]["messages"])  # the whole input was refused
     request = _flat(sent[0]["messages"])
     assert json.loads(core.user_content_json) not in request and "[Exact task input source]" in request
     pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
@@ -830,17 +830,26 @@ def test_the_pairwise_start_fit_never_says_an_exactly_admitted_start_did_not_fit
 
 def test_a_remote_route_keeps_its_estimates_refusal_without_asking_the_instance(routes, monkeypatch, tmp_path):
     """Only the local route's serving instance counts what it sends: a remote route's refused minimum view keeps the
-    pointer rescue, and no local count is asked."""
+    pointer rescue, and no local count is asked. A remote probe sizes the view in its own send shape (#4571: a local
+    route prices the copy it sends, the local notice opening the task)."""
     _local, remote, _foreign = routes
-    env, core, task, refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    env, core, task, refusals, _view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
     asked = []
     _instance(monkeypatch, _exact(_dense_first(asked, 1.0, 1.0)))
     rows, memory_chars = context_fit._whole_request(core, None, "nano")
     size = context.estimate_context_prompt_tokens(rows, [], provider="openai", chars=True) // 4 + memory_chars // 4
-    ce.record_token_density(tmp_path, MODEL, prompt_chars=size * 4, prompt_tokens=math.ceil(size * (usable + 100) / view),
-                            route_fp=remote, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+
+    def witness(route_fp, density):
+        ce.record_token_density(tmp_path, MODEL, prompt_chars=size * 4, prompt_tokens=math.ceil(size * density),
+                                route_fp=route_fp, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+
+    probe = ce.route_fingerprint(provider="openai", base_url="http://probe.invalid/v1", model=MODEL)
+    witness(probe, 3.0)  # its view and its pointer are both refused: the remote shape's minimum view, in raw tokens
+    with pytest.raises(context_fit.MinimumViewUnfit):
+        _start(env, core, task, probe, provider="openai")()
+    witness(remote, (usable + 100) / refusals[-1].raw_input_tokens)
     plan = _start(env, core, task, remote, provider="openai")()
-    assert len(refusals) == 2 and refusals[-1].deficit_tokens > 0 and not asked
+    assert len(refusals) == 3 and refusals[-1].deficit_tokens > 0 and not asked
     assert plan.projection("nano").user_content_json.startswith('"[Exact task input source]')
 
 
