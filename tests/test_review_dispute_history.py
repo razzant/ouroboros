@@ -1590,7 +1590,8 @@ def test_a_brief_keeps_one_inline_copy_of_shared_words_and_a_pending_round_of_an
     assert {"same_content_as"} <= set(history["rounds"][1]["reviewers"][0]["response"])  # the ledger kept one text
     text = render_review_history(history, drive_root=None, repo_root=second, task_id="task-1")
     assert text.count(same) == 1 and one in text and two in text
-    assert "PENDING PREMISE" in text and str(third) in text and pending in text  # whole: nothing of it in the index
+    # whole: nothing of it in the index; only change: its root as the round's JSON spells it (escaped on Windows)
+    assert "PENDING PREMISE" in text and json.dumps(str(third))[1:-1] in text and pending in text
     assert '"read": {"arguments": {"ids": ["' + one + '"]' in text or one in text.split("another checkout's round")[0]
     from ouroboros.review_history_brief import _rounds_in_brief, history_material
     [short] = [w for w in _rounds_in_brief(history["rounds"], second, set(), {one}) if w.get("review_record_id") == one]
