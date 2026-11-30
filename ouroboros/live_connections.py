@@ -294,6 +294,8 @@ class PreparedConnection:
             await drain_exposure(host)
             async with host._tools_lock:
                 self.source_revision = host._history_version
+                take = getattr(host, 'refit_snapshot', None)  # the structure this candidate is fitted from
+                self.source_snapshot = take() if take is not None else None
                 self.source, self.source_schemas = copy.deepcopy(host.messages), copy.deepcopy(host.schemas)
                 source = self._fit_source = copy.copy(host)
                 source._connection_owner, source._connection_view = host, None
@@ -371,6 +373,7 @@ class PreparedConnection:
         except BaseException as exc:
             if isinstance(exc, RealtimeSetupError) and exc.code == 'context_capacity':
                 exc.source_revision = getattr(self, 'source_revision', None)
+                exc.source_snapshot = getattr(self, 'source_snapshot', None)
                 exc.proposed_schemas = getattr(self, 'source_schemas', None)  # the refused proposal, compared by value
             for future in (self.ready, self.result):
                 if not future.done():

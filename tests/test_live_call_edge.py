@@ -373,3 +373,39 @@ def test_a_failed_candidate_is_settled_unless_the_incumbent_cannot_serve(host_wo
             assert call.preparing is None and call.renewing is (wedged or lost), (wedged, lost)
             assert (call.failed_preparation_revision is not None) is not (wedged or lost), 'only a settled one latches'
     asyncio.run(exercise())
+
+
+def test_a_renewal_asked_while_a_refused_fit_is_settled_is_not_left_without_a_candidate(host_world):
+    """Round 4 (the mail across a native resume, red under load): check_preparation awaits the catalogue rollback while
+    the refused task is still held; a renewal asked in that window (typed mail arriving) used to mark the call renewing
+    with no candidate behind it, and the quiet commitment then retired the live incumbent for a sequential fit. The
+    refusal latches against the structure its fit actually saw, not the one at the request."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from skills.live_conversation.driver import _Call
+    host = host_world.host
+    async def exercise():
+        call = _Call(host)
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def slow_rollback(rejected, delivered, revision):
+            entered.set()
+            await release.wait()
+        host.restore_serving_catalog = slow_rollback
+        call.delivered_catalog = tuple(host.schemas)
+        measured = ('the structure the fit saw',)
+        async def refused():
+            error = RealtimeSetupError('context_capacity', 'synthetic refusal')
+            error.source_revision, error.source_snapshot = host._history_version, measured
+            error.proposed_schemas = list(host.schemas)
+            raise error
+        call.renewing, call.preparing_snapshot = True, ('the structure at the request',)
+        call.preparing = asyncio.create_task(refused())
+        await asyncio.gather(call.preparing, return_exceptions=True)
+        settling = asyncio.create_task(call.check_preparation())
+        await entered.wait()
+        host._context_changed()  # the typed row that arrives meanwhile
+        assert call.request_renewal() is False and not call.renewing, 'no renewal without a candidate behind it'
+        release.set()
+        await settling
+        assert call.preparing is None and not call.renewing
+        assert call.failed_preparation_snapshot == measured
+    asyncio.run(exercise())

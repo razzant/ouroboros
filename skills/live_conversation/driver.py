@@ -441,7 +441,8 @@ class _Call:
     def request_renewal(self, *, resuming=False, within=None):
         if not resuming and self.failed_preparation_revision is not None and (
                 self.failed_preparation_revision == getattr(self.host, '_history_version', 0) or self.release_first
-                or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()):
+                or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()
+                or self.settling()):
             return False  # only a successor that could be smaller, or a route that could hold more, earns another fit
         if not self.renewing:
             self.timing("requested")
@@ -507,6 +508,7 @@ class _Call:
                     return self.settle_candidate()
                 raise  # credentials, quota and policy keep their terminal contract
             revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
+            measured = getattr(exc, 'source_snapshot', None)  # what the refused fit actually saw, not the request
         except BaseException as exc:
             from ouroboros.realtime_session import transport_loss
             self.preparing = None
@@ -517,7 +519,7 @@ class _Call:
         # The failed preparation stays visible until the rollback is recorded: "no preparation" must not read as a
         # ready successor and retire the serving socket meanwhile.
         self.failed_preparation_revision = revision if revision is not None else self.preparing_revision
-        self.failed_preparation_snapshot = self.preparing_snapshot
+        self.failed_preparation_snapshot = measured if measured is not None else self.preparing_snapshot
         owned = self.provider_closed  # a transport loss owns the transition: the refusal settles only its candidate
         if not owned:
             self.renewing = self.resume = False
@@ -611,6 +613,12 @@ class _Call:
                 "earlier setting, and the next fresh connection carries them."})
         self.release_first = bool(self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
+
+    def settling(self):
+        """A refused candidate still being settled (its rollback awaited): a request now could only mark a renewal that no
+        candidate stands behind, and the quiet commitment would then retire the live incumbent for a sequential fit."""
+        task = self.preparing
+        return task is not None and task.done() and not task.cancelled() and task.exception() is not None
 
     def snapshot(self):
         take = getattr(self.host, 'refit_snapshot', None)
