@@ -1,0 +1,243 @@
+name: Peer linking — targeted diagnostic
+on:
+  push:
+    branches: [qa/multibrain-d2-validation]
+    paths: [.github/workflows/qa-peer-d2.yml]
+permissions:
+  contents: read
+env:
+  PRODUCT_SHA: '1ff68557f3c0671c07ef53ca265684fdf3ef6b94'
+  SIZE_BASE_SHA: '448cdb0b803951fdd8dabd712d0dde00c41b7871'
+defaults:
+  run:
+    shell: bash
+jobs:
+  peer-qa:
+    if: github.repository == 'razzant/ouroboros'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped, minutes: 65}
+          - {os: windows-latest, interpreter: setup-python, minutes: 18}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.minutes }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the diagnostic to the reviewed product
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/qa/multibrain-d2-validation ]]
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ && "$SIZE_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]]
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" "$GITHUB_SHA" --)" == $'A\t.github/workflows/qa-peer-d2.yml' ]]
+          git merge-base --is-ancestor "$PRODUCT_SHA" refs/remotes/origin/feat/multibrain-ssh-channel
+          git merge-base --is-ancestor "$SIZE_BASE_SHA" "$PRODUCT_SHA"
+          git switch --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]]
+          printf 'Product `%s`; tree `%s`; size base `%s`\n' \
+            "$PRODUCT_SHA" "$(git rev-parse 'HEAD^{tree}')" "$SIZE_BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: python_env
+        timeout-minutes: 9
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+      - name: Portable pairing, recovery and wire contracts
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          windows=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            windows+=(tests/test_peer_ssh.py::test_windows_platform_unsupported)
+          fi
+          python -I -S scripts/safe_test.py --timeout 290 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            python -m pytest -o addopts= -q --timeout=45 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/portable" \
+            tests/test_peer_pairing_observations.py::test_code_observation_is_not_local_or_two_sided_consent \
+            tests/test_peer_pairing_observations.py::test_a_verified_matching_pair_can_confirm \
+            tests/test_peer_pairing_observations.py::test_connect_declares_an_optional_typed_code_read_refusal \
+            tests/test_peer_ssh_pairing.py::test_synthetic_connect_receipt_owns_the_same_pair \
+            tests/test_peer_ssh_pairing.py::test_synthetic_lost_confirm_ack_never_resends_or_revokes_remote \
+            tests/test_peer_ssh_pairing.py::test_pairing_manager_unavailable_is_a_typed_refusal \
+            tests/test_peer_ssh_pause.py::test_pause_keeps_the_same_holder_for_stop_only \
+            tests/test_peer_ssh_pairing.py::test_peer_pairing_machine_contract_names_the_exact_wire_shapes \
+            tests/test_peer_intro_browser.py::test_introduction_view_carries_remote_may_start_and_validates \
+            "${windows[@]}"
+      - name: Linux Pause, holder ownership and reverse path
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 7
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 350 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            python -m pytest -o addopts= -q --timeout=60 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/linux" \
+            tests/test_peer_ssh_pause.py::test_a_kept_holder_replaces_a_session_lost_to_the_network \
+            tests/test_peer_ssh_pause.py::test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic_does_not \
+            tests/test_peer_ssh_ownership.py::test_channel_projection_keeps_the_retiring_holders_observed_state \
+            tests/test_peer_ssh_ownership.py::test_separate_editor_pauses_letters_without_replacing_the_server_holder \
+            tests/test_peer_ssh_ownership.py::test_ouroboros_disconnect_retires_the_server_holder_but_pause_keeps_it \
+            tests/test_peer_ssh_ownership.py::test_reconnect_uses_latest_place_after_door_is_checked \
+            tests/test_peer_ssh_ownership.py::test_reconnect_discards_a_place_snapshot_dirtied_by_committed_pause \
+            tests/test_peer_ssh_ownership.py::test_open_circles_gets_a_change_frame_when_the_peer_door_goes_down \
+            tests/test_peer_ssh_ownership.py::test_stored_stop_source_only_holds_automatic_start_when_unresolved \
+            tests/test_peer_ssh_ownership.py::test_owned_ssh_stop_does_not_signal_without_a_live_child_in_its_own_group \
+            tests/test_peer_ssh_ownership.py::test_teardown_never_unlinks_or_releases_unconfirmed_master_or_helpers \
+            tests/test_peer_channel.py::test_channel_health_checks_same_session_via_both_forwarders \
+            tests/test_peer_ssh_manager.py::test_reconnect_wakes_waiting_owner_and_peer_door_isolates_owner_routes \
+            tests/test_peer_ssh_ownership.py::test_owner_reconnect_retries_a_paused_channel_only_and_never_past_a_panic \
+            tests/test_peer_ssh_ownership.py::test_an_earlier_active_reconnect_admits_nothing_on_pause_or_during_a_panic \
+            tests/test_peer_ssh_manager.py::test_lifecycle_matrix_silent_paused_active_panic_disconnect_remote_unknown_shutdown \
+            tests/test_peer_ssh_manager.py::test_reconnect_broken_return_requests_replacement_not_same_session_announce \
+            tests/test_domain_manifest.py::test_manifest_covers_the_tracked_population_exactly \
+            tests/test_domain_manifest.py::test_strict_direction_matrix_matches_the_pinned_baseline \
+            tests/test_generated_inventories.py::test_ui_control_text_inventory_is_byte_identical
+      - name: Size checks against the fixed base
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 180 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            env "OURO_SIZE_RATCHET_BASE_REF=$SIZE_BASE_SHA" OURO_BOOK_GROWTH_MODE=block \
+            python -m pytest -o addopts= -q -m size_ratchet --timeout=45 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/size" \
+            tests/test_smoke.py tests/test_reference_book_budgets.py
+      - name: Prepare OpenSSH on the hosted runner
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.python_env.outcome == 'success' }}
+        id: sshd
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/sbin/sshd ]] && ! command -v sshd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
+      - name: Real loopback OpenSSH and ordinary letters
+        if: ${{ !cancelled() && steps.sshd.outcome == 'success' }}
+        timeout-minutes: 4
+        env:
+          OUROBOROS_REQUIRE_REAL_SSHD: '1'
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 185 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            python -m pytest -o addopts= -q --timeout=80 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/openssh" \
+            tests/test_peer_ssh_real_sshd.py::test_real_openssh_forwarding_isolation_reconnect_and_signed_letters
+      - name: Install only Playwright Chromium and its pinned Node
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.python_env.outcome == 'success' }}
+        id: browser_install
+        timeout-minutes: 16
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/peer-browsers
+        run: python -I -S scripts/ci_browser_install.py --attempt-seconds 120 --pinned-node chromium
+      - name: Two related JS suites, serial
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          tap=$(mktemp)
+          ./node-standalone/bin/node --test --test-concurrency=1 --test-reporter=tap \
+            web/tests/peer_intro_ssh.test.js web/tests/own_ouroboroses.test.js | tee "$tap"
+          grep -Fx '# skipped 0' "$tap"
+          grep -Fx '# todo 0' "$tap"
+      - name: 'Chromium: pairing, paused reconnect, mobile layout and lost replies'
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium
+          OUROBOROS_UI_SCREENSHOT_DIR: ${{ runner.temp }}/peer-frames
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/peer-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent /tmp --timeout 305 --evidence-dir "$RUNNER_TEMP/peer-raw" -- \
+            python -m pytest -o addopts= -m ui_browser -q --timeout=250 --tb=short \
+            --ci-evidence-dir "$RUNNER_TEMP/peer-evidence/chromium" \
+            tests/test_peer_intro_browser.py::test_the_real_servers_pairing_route_carries_remote_may_start_end_to_end \
+            'tests/test_peer_intro_browser.py::test_ssh_connect_dual_codes_and_channel_reconnect_flow[dark-1100-chromium]' \
+            'tests/test_peer_intro_browser.py::test_a_long_ssh_name_wraps_inside_the_introduce_sheet[chromium-dark]' \
+            'tests/test_peer_intro_browser.py::test_ssh_lost_write_reply_reopens_only_the_known_observation[connect-chromium-1100-light]' \
+            'tests/test_peer_intro_browser.py::test_ssh_lost_write_reply_reopens_only_the_known_observation[revoke-chromium-1100-light]'
+      - name: Require executed and completed cases, not skips
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          root = Path(os.environ['RUNNER_TEMP'])
+          linux = os.environ['RUNNER_OS'] == 'Linux'
+          suites = ['portable'] + (['linux', 'size', 'openssh', 'chromium'] if linux else [])
+          phases = {'setup': 'passed', 'call': 'passed', 'teardown': 'passed'}
+          issues = []
+          for suite in suites:
+              path = root / 'peer-evidence' / suite / 'results.json'
+              if not path.is_file():
+                  issues.append(f'{suite}: missing test receipt')
+                  continue
+              d = json.loads(path.read_text(encoding='utf-8'))
+              nodes = d.get('selected_nodeids', [])
+              if not nodes or len(nodes) != d['tests_collected'] or d['session_exit_code'] or d['collection_skips'] or d['collection_failures']:
+                  issues.append(f'{suite}: incomplete or nonzero session')
+              if suite == 'chromium':
+                  prefix = 'tests/test_peer_intro_browser.py::'
+                  required = {prefix + case for case in (
+                      'test_the_real_servers_pairing_route_carries_remote_may_start_end_to_end',
+                      'test_ssh_connect_dual_codes_and_channel_reconnect_flow[dark-1100-chromium]',
+                      'test_a_long_ssh_name_wraps_inside_the_introduce_sheet[chromium-dark]',
+                      'test_ssh_lost_write_reply_reopens_only_the_known_observation[connect-chromium-1100-light]',
+                      'test_ssh_lost_write_reply_reopens_only_the_known_observation[revoke-chromium-1100-light]',
+                  )}
+                  if len(nodes) != len(required) or set(nodes) != required:
+                      issues.append(f'{suite}: wrong selection')
+              by_node = {}
+              for row in d['reports']:
+                  by_node.setdefault(row['nodeid'], {})[row['phase']] = row['outcome']
+              for node in sorted(set(nodes) | set(by_node)):
+                  if node not in nodes or by_node.get(node) != phases:
+                      issues.append(f'{suite}: unfinished, skipped or failed: {node}')
+              print(f'{suite}: {len(nodes)} selected')
+          if linux:
+              for name in (
+                  'peer-intro-real-codes.png',
+                  'peer-intro-real-confirmed.png',
+                  'row-paused-reconnected-chromium-dark-1100.png',
+                  'intro-long-typed-chromium-dark-390.png',
+                  'intro-long-connecting-chromium-dark-390.png',
+                  'intro-long-unread-chromium-dark-390.png',
+                  'intro-long-codes-chromium-dark-390.png',
+                  'intro-lost-connect-chromium-light-1100.png',
+                  'intro-lost-revoke-chromium-light-1100.png',
+              ):
+                  path = root / 'peer-frames' / name
+                  if not path.is_file() or not path.stat().st_size:
+                      issues.append(f'chromium: missing frame: {name}')
+          if issues:
+              raise SystemExit('\n'.join(issues))
+          PY
+      - name: Retain test facts and synthetic frames
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' }}
+        timeout-minutes: 3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: peer-d2-${{ runner.os }}-${{ env.PRODUCT_SHA }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/peer-evidence/*/results.json
+            ${{ runner.temp }}/peer-evidence/*/events.jsonl
+            ${{ runner.temp }}/peer-frames/peer-intro-real-codes.png
+            ${{ runner.temp }}/peer-frames/peer-intro-real-confirmed.png
+            ${{ runner.temp }}/peer-frames/row-paused-reconnected-chromium-dark-1100.png
+            ${{ runner.temp }}/peer-frames/intro-long-typed-chromium-dark-390.png
+            ${{ runner.temp }}/peer-frames/intro-long-connecting-chromium-dark-390.png
+            ${{ runner.temp }}/peer-frames/intro-long-unread-chromium-dark-390.png
+            ${{ runner.temp }}/peer-frames/intro-long-codes-chromium-dark-390.png
+            ${{ runner.temp }}/peer-frames/intro-lost-connect-chromium-light-1100.png
+            ${{ runner.temp }}/peer-frames/intro-lost-revoke-chromium-light-1100.png
+          if-no-files-found: error
+          retention-days: 3
