@@ -55,6 +55,8 @@ Only a measured birth/command mismatch retires other owned custody, journalled f
 
 **Work scopes** (`process_scope.py`): pre-spawn installation marker survives in daemon, kept services, MCP and extension children/companions; task markers do not, except task-session MCP. Invocation identity, never labels, binds commands/task skills/non-kept services to markers/groups. Terminal transitions alone end leftovers by measured birth, not Pause/hold/handoff/placeholders. Retire on recorded settlement (signal denial final) or `unsupported`; unknown identity remains owed. Panic's schema-1 `daemon/run-scopes.json` needs absent/valid index for full settlement; markers/births stay independent. Limits: leaderless recycled groups may pass reuse checks; Linux nondumpable/setuid peers and macOS system binaries hide markers; GUI children have no exemption; Windows/Docker-executor children stay `unsupported`.
 
+**Peer SSH.** The server holder owns its master and attached helpers. Every SSH spawn is supervised; established checks use its forwarded sockets. Stop requests a signal before waiting, holds child identity through the signal, and keeps socket paths until retirement is confirmed. Reconnect checks its link's prior identities and refuses occupied or unreadable control paths. Panic requests without waiting for the reap lock.
+
 **Follow-up controls** (§5): `followup_policy` puts recorded cancel intent above door cause; failed transfer retains it; unreadable stores invent no control; Panic needs no schedule control.
 
 ### Test runs

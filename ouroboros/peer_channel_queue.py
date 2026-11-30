@@ -31,13 +31,16 @@ def bind_worker_event_queue(queue: Any) -> None:
     _WORKER_WAKE_QUEUE = queue
 
 
-def _emit_worker_link_wake(root: Any, link_id: str = "") -> bool:
-    """Ask the server's per-link coordinator to flush ``link_id`` (or all queued links when empty)."""
+def _emit_worker_link_wake(root: Any, link_id: str = "", *, reconcile_ssh: bool = False) -> bool:
+    """Wake the server to flush a link, check task control or reconcile a holder from its durable record."""
     q = _WORKER_WAKE_QUEUE
     if q is None:
         return False
     try:
-        q.put({"type": "peer_link_wake", "drive_root": str(pathlib.Path(root)), "link_id": str(link_id or "")})
+        event = {"type": "peer_link_wake", "drive_root": str(pathlib.Path(root)), "link_id": str(link_id or "")}
+        if reconcile_ssh:
+            event["reconcile_ssh"] = True
+        q.put(event)
         return True
     except Exception:  # noqa: BLE001 - best-effort control wake never fails the caller
         log.debug("worker peer_link_wake emit failed for %s", link_id, exc_info=True)

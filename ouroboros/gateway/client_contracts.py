@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
+from ouroboros.gateway.peer_contracts import PeerLinkView
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
     ChatModelChoice, ChatModelRoute, MainBindingConditions, MainChatChoice, OwnerChatModelRequest, OwnerChatModelResponse,
     OwnerChatProcessingRequest, OwnerChatProcessingResponse,
@@ -624,7 +625,7 @@ class PlaceSummary(TypedDict):
     peer: NotRequired[Optional[Dict[str, bool]]]
     peer_effective: NotRequired[Dict[str, Any]]
     peer_facts: NotRequired[str]
-    link: NotRequired[Optional[Dict[str, Any]]]
+    link: NotRequired[Optional[PeerLinkView]]
     # The owner's GET /api/places only (place_projection.peer_works): the work this link's letters started here whose
     # record changed last, not the latest acceptance. {task_id, title, status, phase, from, room_chat_id}: phase
     # is the stored outcome projection (or paused; empty means unknown), from is the label recorded at acceptance,

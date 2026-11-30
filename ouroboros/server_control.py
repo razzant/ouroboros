@@ -512,6 +512,7 @@ def execute_panic_stop(
         from ouroboros.execution_domain import panic_request, panic_scope, panic_settle
         from ouroboros.extension_companion import panic_kill_all
         from ouroboros.local_model import get_manager
+        from ouroboros.peer_ssh import panic_stop_peer_ssh
         from ouroboros.tools.services import kill_all_services
         from ouroboros.tools.shell import kill_all_tracked_subprocesses
         from ouroboros.workspace_executor import kill_all_foreground
@@ -543,6 +544,7 @@ def execute_panic_stop(
         attempt("executors", lambda: kill_all_foreground(data_dir, request_only=True))
         attempt("services", lambda: kill_all_services(data_dir, request_only=True))
         attempt("companions", lambda: panic_kill_all(request_only=True))
+        attempt("peer-ssh", lambda: panic_stop_peer_ssh(request_only=True))
         attempt("restart-successor", stop_restart_successor)
         from ouroboros.launch_custody import panic_stop_kept
 
@@ -589,6 +591,7 @@ def execute_panic_stop(
         attempt("executors", lambda: kill_all_foreground(data_dir, wait=False), settle=True)
         attempt("services", lambda: kill_all_services(data_dir, wait=False), settle=True)
         attempt("companions", panic_kill_all, settle=True)
+        attempt("peer-ssh", lambda: panic_stop_peer_ssh(data_dir), settle=True)
         # Workers received private lifeline requests above. Root-first tree cleanup
         # here would destroy their local child ownership before those requests run.
         # Queue/custody reconciliation belongs to the following supervisor boot.

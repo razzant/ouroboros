@@ -1015,6 +1015,15 @@ def _startup_custody_sweep() -> None:
         settle_task_scopes(DATA_DIR, _live_task_ids)
     except Exception:
         log.debug("Task scope startup sweep failed", exc_info=True)
+    try:  # prior-generation peer SSH masters (session-scoped): settle their identities too
+        from ouroboros.peer_ssh import _settle_prior_generation_masters
+
+        unsettled = _settle_prior_generation_masters(DATA_DIR)
+        if unsettled:
+            log.warning(
+                "Startup custody sweep left prior-generation peer SSH masters alive: %s", unsettled)
+    except Exception:
+        log.debug("Prior-generation peer SSH startup settle failed", exc_info=True)
     _reconcile_delegated_runs(_live_task_ids)
     try:
         # D1a boot backfill, ONCE per generation and AFTER the orphan reconcile

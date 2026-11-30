@@ -65,6 +65,12 @@ def resume_peer_replies(root: pathlib.Path) -> None:
         announce_existing_channels_at_start(root)
     except Exception:  # noqa: BLE001
         log.warning("peer channels were not announced at startup", exc_info=True)
+    try:
+        from ouroboros.peer_ssh_manager import sync_all as sync_peer_ssh
+
+        sync_peer_ssh(root)
+    except Exception:  # noqa: BLE001
+        log.warning("peer SSH channel holders did not start at boot", exc_info=True)
 
 
 def remember_log_listings(root: pathlib.Path) -> threading.Thread:
@@ -222,8 +228,13 @@ async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_eve
 
 
 async def stop_embedded_services(boot: Any) -> None:
-    """Shut down embedded ASGI listeners (Host Service and peer letters door) and close their bound sockets."""
+    """Shut down SSH channel holders, embedded ASGI listeners (Host Service and peer letters door) and sockets."""
     from contextlib import suppress
+
+    with suppress(Exception):
+        from ouroboros.peer_ssh_manager import stop_all_for_shutdown
+
+        await asyncio.to_thread(stop_all_for_shutdown, 3.0)
 
     for prefix in ("peer_door", "host_service"):
         server = getattr(boot, f"{prefix}_server", None)

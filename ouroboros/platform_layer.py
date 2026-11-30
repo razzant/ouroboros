@@ -786,9 +786,9 @@ def terminate_process_tree(proc: subprocess.Popen) -> None:
         terminate_process_group_id(pgid)
 
 
-def terminate_process_group_id(pgid: int, *, exclude_pids: "set[int] | None" = None) -> None:
-    """Gracefully terminate a Unix process group by id."""
-    _signal_process_group(pgid, "SIGTERM", exclude_pids)
+def terminate_process_group_id(pgid: int, *, exclude_pids: "set[int] | None" = None) -> bool:
+    """Request graceful Unix group termination; True confirms the signal request, never exit."""
+    return _signal_process_group(pgid, "SIGTERM", exclude_pids)
 
 
 def kill_process_group_id(pgid: int, *, exclude_pids: "set[int] | None" = None) -> bool:

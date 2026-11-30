@@ -64,10 +64,13 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/letters/{letter_id}/cancel",
     "POST /api/peer-links/invite",
     "POST /api/peer-links/accept",
+    "POST /api/peer-links/connect-ssh",
     "POST /api/peer-links/introduce",
     "GET /api/peer-links/{link_id}",
+    "POST /api/peer-links/{link_id}/remote-code",
     "POST /api/peer-links/{link_id}/confirm",
     "POST /api/peer-links/{link_id}/revoke",
+    "POST /api/peer-links/{link_id}/reconnect",
     "POST /api/skills/{skill}/publish-preflight",
     "GET /api/model-catalog",
     "POST /api/tasks",
@@ -384,25 +387,36 @@ HTTP_SHAPES: dict[str, Shape] = {
                                                   headers="X-Ouroboros-Link! X-Ouroboros-Install! X-Ouroboros-Protocol!",
                                                   note="the link's own Stop of the letter's root and its helpers (never "
                                                        "my human's); the Stop's owner decides what of a settled root runs"),
-    "POST /api/peer-links/invite": Shape("200:json 400,501,503:json",
+    "POST /api/peer-links/invite": Shape("200:json 400,403,501,503:PeerLinkRefusal",
                                          note="owner door {own_url?, label?, own_label?, note?, may_start, remote?}: "
                                               "one-time v1 (same computer) or v2 (remote channel door_dir) invitation "
                                               "(15 minutes); its key leaves with it unless a link takes it"),
-    "POST /api/peer-links/accept": Shape("200:json 400,409,410,501,502,503:json",
-                                         note="owner door {invite, preview?, own_url?, session?, label?, own_label?, "
-                                              "note?, may_start}: preview or accept (v2 requires 12-hex session and "
-                                              "derived opener socket); one acceptance per link at a time"),
+    "POST /api/peer-links/accept": Shape("200:json 400,401,403,409,410,501,502,503,504:PeerLinkRefusal",
+                                         note="owner door {invite, preview?, own_url?, session?, ssh_alias?, label?, "
+                                              "own_label?, note?, may_start}: preview or accept (v2 uses 12-hex session "
+                                              "or starts an SSH channel holder via ssh_alias); one acceptance per link"),
+    "POST /api/peer-links/connect-ssh": Shape(
+        "200:PeerConnectSshResponse 400,401,403,409,410,501,502,503,504:PeerLinkRefusal", "PeerConnectSshRequest",
+        note="owner door: SSH introduction and remote code check; 409 link_already_pending names the existing link_id"),
     "POST /api/peer-links/introduce": Shape("200:json 400,401,403,503:json", headers="X-Ouroboros-Invite!",
                                             note="the accepting side's call {link_id, install_id, url | session, "
                                                  "key_sha256, label?, may_start?, protocol?} under the one-time "
                                                  "invitation token (main port for v1, letters door for v2)"),
-    "GET /api/peer-links/{link_id}": Shape("200,403,503:json", note="owner only: link null or {link_id, place_id, peer_label, peer_install_id, code, code_check, revoked_at}"),
-    "POST /api/peer-links/{link_id}/confirm": Shape("200:json 400,401,503:json",
-                                                    note="owner door: the six digits match here; the link's place starts"),
-    "POST /api/peer-links/{link_id}/revoke": Shape("200:json 400,401,503:json",
-                                                   note="owner door: the key, the link's answer and message receipts and "
-                                                        "the replies owed there leave, the place pauses; revoking "
-                                                        "again returns the revoked link"),
+    "GET /api/peer-links/{link_id}": Shape(
+        "200:PeerLinkIntroResponse 403,503:PeerLinkRefusal",
+        note="owner-only local pairing read with ssh_auto, ssh_alias and transport; no place/channel materialization"),
+    "POST /api/peer-links/{link_id}/remote-code": Shape(
+        "200:PeerRemoteCodeResponse 400,401,403,409,501,502,503,504:PeerLinkRefusal", "PeerRemoteCodeRequest",
+        note="owner door only; takes {}; reads remote code and code_check for this locally pending automatic SSH link"),
+    "POST /api/peer-links/{link_id}/confirm": Shape(
+        "200:PeerLinkView 400,401,403,409,501,502,503,504:PeerLinkRefusal", "PeerLinkConfirmRequest",
+        note="owner door: local confirmation; confirm_remote compares codes and confirms remote first if still needed"),
+    "POST /api/peer-links/{link_id}/revoke": Shape(
+        "200:PeerLinkRevokeResponse 400,401,403,409,503:PeerLinkRefusal", "PeerLinkRevokeRequest",
+        note="owner door: retires the local link first; revoke_remote reports best-effort cleanup of an automatic SSH link"),
+    "POST /api/peer-links/{link_id}/reconnect": Shape("200:PeerReconnectResponse 400,401,403,409,501,503:PeerLinkRefusal",
+                                                      note="owner door: wakes or restarts an opener SSH channel holder "
+                                                           "and returns check completion separately from the link observation"),
     "DELETE /api/circles/{circle_id}": Shape("200:json 400,409:json", "CircleDeleteRequest", note="its places stay connected and leave it atomically; returns its words and the detached places"),
     "POST /api/skills/{skill}/publish-preflight": Shape(
         "200,400,404,409,503:SkillPublishPreflightResponse", "SkillPublishPreflightRequest",
@@ -803,7 +817,8 @@ PEER_DOOR_ENDPOINTS: tuple[str, ...] = (
 )
 PEER_DOOR_SHAPES: dict[str, Shape] = {
     "POST /api/letters/channel": Shape(
-        "200:json 400,401,403,409,503:json",
-        headers="X-Ouroboros-Link! X-Ouroboros-Install! X-Ouroboros-Protocol!",
-        note="letters door only (door.sock): announce 12-hex channel session {session} and resume owed/queued messages"),
+        "200:PeerChannelAnnouncement|PeerChannelCheckResponse 400,401,403,409,503:json",
+        "PeerChannelAnnounceRequest|PeerChannelCheckRequest",
+        headers="X-Ouroboros-Link! X-Ouroboros-Install! X-Ouroboros-Protocol! X-Ouroboros-Channel-Return",
+        note="letters door only: {session} resumes delivery; {check} observes the session, optionally checking the return leg"),
 }
