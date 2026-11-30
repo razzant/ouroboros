@@ -21,7 +21,7 @@ from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
     openai_family_route, supports_message_cache_control,
 )
-from ouroboros.llm_messages import project_declared_system_prefix
+from ouroboros.llm_messages import project_declared_system_prefix, project_local_system_prefix
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -85,6 +85,51 @@ def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[st
     keep_marked = bool(target.get("supports_openrouter_extensions")) and supports_message_cache_control(
         str(target.get("resolved_model") or ""))
     return project_declared_system_prefix(target, messages, keep_marked=keep_marked)
+
+
+def local_server_route(target: Dict[str, Any]) -> bool:
+    """The local-server send-copy predicate (``llm_messages.split_local_system_prefix``): the built-in model, or a
+    compatible connection to the person's own llama.cpp, Ollama or vLLM, on a private host
+    (``server_window.private_host``) or a tailnet node; never a public gateway speaking the same API. The tailnet
+    widens this layout alone: discovery and root readers keep ``private_host``. Native Ollama projects in its lane."""
+    from ouroboros.server_window import private_host
+
+    provider = str(target.get("provider") or "").strip().lower()
+    base_url = str(target.get("base_url") or "")
+    return provider == "local" or provider == "openai-compatible" and (private_host(base_url) or _tailnet_host(base_url))
+
+
+def _tailnet_host(base_url: str) -> bool:
+    """A Tailscale or Headscale node: an address in RFC 6598's 100.64.0.0/10 or a MagicDNS name under ``ts.net``."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    from ouroboros.server_window import host_address
+
+    try:
+        host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    address = host_address(host)
+    if address is not None:
+        return address.version == 4 and address in ipaddress.ip_network("100.64.0.0/10")
+    return host.endswith(".ts.net")
+
+
+def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """This route's send copy of a declared leading system message, for its builder and its fit alike.
+
+    A local server (``local_server_route``) gets one system message and the notice before the task
+    (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
+    OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
+    that family."""
+    target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
+    if not local_server_route(target):
+        return _project_openai_family_system(target, messages)
+    projected, moved_blocks, notice = project_local_system_prefix(messages)
+    if moved_blocks:
+        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
+    return projected
 
 
 def _bounded_response_metadata_label(value: Any) -> Optional[str]:
@@ -161,7 +206,7 @@ class _OpenAICompatibleLaneMixin:
         # Image blocks are encoded as received: whether this route gets pixels,
         # a caption or a marker was decided by the send policy (vision_routing),
         # never by this builder from a model name.
-        messages = _project_openai_family_system(target, messages)
+        messages = project_route_system(target, messages)
         if responses_route(target):  # the connection's own API: the same options in a Responses body
             return self._responses_kwargs(target, messages, max_tokens, tool_choice, temperature, tools,
                                           response_format, cache_affinity, stream)

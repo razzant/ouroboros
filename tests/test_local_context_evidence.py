@@ -225,7 +225,8 @@ def test_running_local_dispatch_uses_serving_capacity_without_cloud_fallback(
     assert message["content"] == "local answer"
     assert usage["provider"] == "local"
     assert len(sent) == 1
-    assert sent[0]["messages"][-1]["content"] == text
+    task = sent[0]["messages"][-1]["content"]  # the local layout's notice opens the task (split_local_system_prefix)
+    assert task.startswith("[SYSTEM NOTICE]\n") and task.endswith("[END SYSTEM NOTICE]\n\n" + text)  # the source whole
     assert sent[0]["max_tokens"] == (window // 4 if window else 2048)
     assert plan.output_reserve_tokens == fit.measurement.response_reserve_tokens == sent[0]["max_tokens"]
     assert not ce._load(config.DATA_DIR)["probes"]

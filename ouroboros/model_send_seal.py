@@ -222,15 +222,16 @@ def persist_physical_candidate(
     bible = facts.pop("bible_witness", None)
     assembly_witnesses = facts.pop('assembly_witnesses', ())
     contribution_input = facts.pop('contribution_input', None)
+    notice = facts.get('local_notice')  # the local projection's insertion fact; the manifest keeps it for readers
     try:
-        layout = verified_layout(candidate, assembly_witnesses)
+        layout = verified_layout(candidate, assembly_witnesses, notice=notice)
     except Exception:  # only these optional, effect-free projections are guarded
         log.debug('Context assembly observations could not be bound', exc_info=True)
         layout = []
     contributions = None
     if contribution_input is not None:
         try:
-            contributions = verified_contributions(candidate, contribution_input)
+            contributions = verified_contributions(candidate, contribution_input, notice=notice)
         except Exception:
             log.debug('Context contribution observations could not be bound', exc_info=True)
             contributions = {'status': 'unavailable'}
