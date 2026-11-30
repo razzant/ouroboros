@@ -897,6 +897,16 @@ def _refuse_exhausted(ctx: ToolContext, wave: _Wave, exhausted: Dict[str, Any]) 
     return {**result, **({"code_review_allowance": allowance} if allowance else {})}
 
 
+def _refuse_deadline_reserve(ctx: ToolContext, wave: _Wave, hit: Dict[str, Any]) -> Dict[str, Any]:
+    msg = (f"Review wave skipped ($0): {hit['remaining_sec']:.1f}s remaining before the task deadline is within "
+           f"the {hit['reserve_sec']:.0f}s finalization reserve; verify directly and deliver before the deadline.")
+    outcome = {"blocked": True, "block_reason": "deadline_reserve",
+               "dispatch_refusal": {"kind": "deadline_reserve", "message": msg, **hit}}
+    result = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic={}), outcome)
+    result["message"] = msg
+    return {**result, **_allowance(ctx, wave)}
+
+
 def _allowance(ctx: ToolContext, wave: _Wave) -> Dict[str, Any]:
     """The work's code-review allowance beside a code wave's answer, ``{}`` beside a result or skill wave's
     (``review_cycles.allowance_field``): the mind sees from its first review how much of it is left."""
@@ -1213,6 +1223,10 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                 exhausted = _cycles_exhausted(ctx, wave, cycles_held)
                 if exhausted is not None:
                     return _refuse_exhausted(ctx, wave, exhausted)
+                from ouroboros.deadline_utils import review_deadline_reserve_exhausted
+
+                if (reserve_hit := review_deadline_reserve_exhausted(ctx)) is not None and wave.enforcement != "blocking":
+                    return _refuse_deadline_reserve(ctx, wave, reserve_hit)
             with _wave_context(ctx, wave):
                 outcome = _dispatch(ctx, wave)
                 forensic = _forensic(ctx)

@@ -817,6 +817,10 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window)
         def send():
+            import threading
+            from ouroboros.deadline_utils import accepted_stream_window
+            from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
             sequence = _send_load_sequence(target, requested, window, previous_load)
             reply = Reply()
             try:
@@ -826,9 +830,30 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
                         if response.status_code >= 300:
                             response.read()
                             _http_error(response)
-                        for chunk in response.iter_bytes():
-                            if feed(chunk):
-                                break
+                        interrupted: list[str] = []
+                        remaining, reason = accepted_stream_window()
+                        timer = None
+                        if remaining is not None and not reason:
+                            timer = threading.Timer(max(0.001, remaining), lambda: (
+                                interrupted.append(accepted_stream_window()[1] or "deadline"), response.close()))
+                            timer.daemon = True
+                            timer.start()
+                        try:
+                            if reason:
+                                raise PhysicalDispatchInterrupted(reason)
+                            for chunk in response.iter_bytes():
+                                if feed(chunk):
+                                    break
+                                _rem, reason = accepted_stream_window()
+                                if reason:
+                                    raise PhysicalDispatchInterrupted(reason)
+                        except BaseException as exc:
+                            if interrupted and reply.assembled is None and not isinstance(exc, PhysicalDispatchInterrupted):
+                                raise PhysicalDispatchInterrupted(interrupted[0]) from None
+                            raise
+                        finally:
+                            if timer is not None:
+                                timer.cancel()
             except (httpx.HTTPStatusError, ProviderStreamError) as error:
                 if getattr(error, "status_code", None) == 400:
                     _stamp_refusal(error, target, window, previous_load, _read_window(client, target), sequence)
@@ -858,6 +883,9 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window)
         async def send():
+            from ouroboros.deadline_utils import accepted_stream_window
+            from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
             sequence = await presend_off_loop(_send_load_sequence, target, requested, window, previous_load)
             reply = Reply()
             try:
@@ -867,7 +895,18 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                         if response.status_code >= 300:
                             await response.aread()
                             _http_error(response)
-                        async for chunk in response.aiter_bytes():
+                        aiter = response.aiter_bytes().__aiter__()
+                        while True:
+                            remaining, reason = accepted_stream_window()
+                            if reason:
+                                raise PhysicalDispatchInterrupted(reason)
+                            try:
+                                chunk = (await aiter.__anext__() if remaining is None
+                                         else await asyncio.wait_for(aiter.__anext__(), timeout=max(0.001, remaining)))
+                            except StopAsyncIteration:
+                                break
+                            except asyncio.TimeoutError:
+                                raise PhysicalDispatchInterrupted(accepted_stream_window()[1] or "deadline") from None
                             if feed(chunk):
                                 break
             except (httpx.HTTPStatusError, ProviderStreamError) as error:

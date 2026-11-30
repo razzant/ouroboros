@@ -390,17 +390,26 @@ def optional_bound_value(key: str, raw: Any) -> Optional[int]:
         return fallback
 
 
+# Defaults that an existing settings document keeps when it omits the key: optional numeric bounds stay on their
+# finite legacy values, and existing installs without an explicit context-mode choice stay on Max (while brand-new
+# installs without settings.json start on Low, owner 30.11.2026 2B + 1A).
+EXISTING_DOCUMENT_DEFAULTS: dict[str, Any] = {
+    **OPTIONAL_BOUND_LEGACY,
+    "OUROBOROS_CONTEXT_MODE": "max",
+}
+
+
 def defaults_for_settings_document(document_present: bool) -> dict:
     """The defaults a reader merges under the settings document: the shipped values, with each
-    optional bound's finite legacy value while a document exists (``OPTIONAL_BOUND_LEGACY``).
-    A writer that creates a document keeps each bound in force: a whole document carries its
-    merged value, an owner's partial write saves it where its absence would turn finite
-    (``gateway.owner_authorship``), and the context-mode compatibility pass only rewrites an
-    existing document. Every view carries the owner cap's format marker, so the first save of
-    a fresh install keeps a cap it sets."""
+    existing-document legacy default while a document exists (``EXISTING_DOCUMENT_DEFAULTS``).
+    A writer that creates a document keeps each bound and fresh-install choice in force: a whole
+    document carries its merged value, an owner's partial write saves it where its absence would
+    move the value in force (``gateway.owner_authorship``), and the context-mode compatibility
+    pass only rewrites an existing document. Every view carries the owner cap's format marker, so
+    the first save of a fresh install keeps a cap it sets."""
     defaults = {**SETTINGS_DEFAULTS, **{marker: 1 for _key, _saved, marker in _UNCHOSEN_SAVED}}
     if document_present:
-        defaults.update(OPTIONAL_BOUND_LEGACY)
+        defaults.update(EXISTING_DOCUMENT_DEFAULTS)
     return defaults
 
 

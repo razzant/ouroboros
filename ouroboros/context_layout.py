@@ -191,19 +191,24 @@ def _design_source(ctx: Any, task: Mapping[str, Any]) -> tuple[pathlib.Path | No
     """``task_design_source`` and the active root's body fact it read (``review_body_fact.BODY_*``)."""
     from ouroboros import body_candidate
     from ouroboros.context_input_selection import _explicit_self_body_docs_flag
-    from ouroboros.review_body_fact import BODY_FALSE, BODY_TRUE, body_fact
+    from ouroboros.review_body_fact import BODY_FALSE, BODY_TRUE, BODY_UNKNOWN, body_fact
     from ouroboros.tool_access_roots import folderless_scratch_dir
     from ouroboros.tools.tool_resolution import active_repo_dir_for, system_repo_dir_for
     from ouroboros.workspace_copies import copy_binding, same_directory
 
-    active, system = active_repo_dir_for(ctx), system_repo_dir_for(ctx)
+    system = system_repo_dir_for(ctx)
+    try:
+        active = active_repo_dir_for(ctx)
+    except ValueError:
+        return (system if _explicit_self_body_docs_flag(dict(task)) is True else None), BODY_UNKNOWN
     binding = copy_binding(task) or copy_binding(ctx)
     if binding and binding.get("source_is_system_repo") is not False and any(
             same_directory(parent, binding.get("execution_root")) for parent in (active, *active.parents)):
         return pathlib.Path(binding["execution_root"]), BODY_TRUE
     # A false copy flag means a separate Git directory, not necessarily a foreign
     # project: body_fact also recognizes the configured upstream/fork chain.
-    if body_candidate.is_bound(ctx) and folderless_scratch_dir(ctx) is not None:
+    folderless = folderless_scratch_dir(ctx, create=False) is not None
+    if body_candidate.is_bound(ctx) and folderless:
         # Explicit preparation/restoration selects the body while scratch stays
         # the default cwd. A foreign workspace/room still follows its own identity.
         return pathlib.Path(body_candidate.descriptor(ctx)["path"]), BODY_TRUE
@@ -218,31 +223,33 @@ def _design_source(ctx: Any, task: Mapping[str, Any]) -> tuple[pathlib.Path | No
                      if (parent / ".git").exists()), active), BODY_TRUE
     if fact.body == BODY_FALSE:
         return None, BODY_FALSE
-    if _explicit_self_body_docs_flag(dict(task)) is True and folderless_scratch_dir(ctx) is not None:
+    if _explicit_self_body_docs_flag(dict(task)) is True and folderless:
         return system, fact.body
     return None, fact.body
 
 
 def author_design_source(ctx: Any, task: Mapping[str, Any]) -> tuple[pathlib.Path | None, bool]:
     """Whose DESIGN an author's own context carries, and whether it is the installed body's for a tree not
-    established as that body (the owner's item 97 of 21.11.2026; council C13, R2).
+    established as that body (owner 21.11.2026 item 97; 30.11.2026 2A).
 
     The recognized body's book first (``task_design_source``). Otherwise the installed one, never an unadopted
     candidate the context is bound to (``body_candidate.serving_repo_dir_for``): for work the task itself declares
-    Ouroboros's (``context_requires_self_body_docs`` true, from a foreign folder too), and for work whose body is
-    unknown yet not proven foreign (a project room without a folder: missing facts never narrow it). A false or
-    absent declaration
-    narrows nothing: the contract writes false for silence. Proven-foreign work without the declaration gets none;
-    children, nannies and background work of the body keep it (no on-demand surface narrows it).
+    Ouroboros's (``context_requires_self_body_docs`` true, from any folder), and for folderless work whose body is
+    not proven foreign (Main or a project room without a folder). An explicit external folder not established as
+    Ouroboros's body does not preload DESIGN; the resident Body Map points there when working on Ouroboros's own UI
+    or host-styled widgets.
     """
     from ouroboros.body_candidate import serving_repo_dir_for
     from ouroboros.context_input_selection import _explicit_self_body_docs_flag
     from ouroboros.review_body_fact import BODY_FALSE, BODY_TRUE
+    from ouroboros.tool_access_roots import folderless_scratch_dir
 
     root, body = _design_source(ctx, task)
     if body == BODY_TRUE:
         return root, False
-    if body != BODY_FALSE or _explicit_self_body_docs_flag(dict(task)) is True:
+    if _explicit_self_body_docs_flag(dict(task)) is True or (
+        body != BODY_FALSE and folderless_scratch_dir(ctx, create=False) is not None
+    ):
         return serving_repo_dir_for(ctx), True
     return None, False
 

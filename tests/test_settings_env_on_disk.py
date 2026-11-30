@@ -126,7 +126,7 @@ def test_a_stored_value_wins_over_the_environment_for_an_ordinary_key(
 
 
 @pytest.mark.parametrize("key,env_value", [
-    ("OUROBOROS_CONTEXT_MODE", "low"),
+    ("OUROBOROS_CONTEXT_MODE", "nano"),
     ("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "false"),
     ("OUROBOROS_SAFETY_MODE", "off"),
 ])

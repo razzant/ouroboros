@@ -390,7 +390,8 @@ def measure_main_fit(
         raised = max(ceiling, local_context_limits(raised)[1])
     reply = reply_allowance_tokens(caller_max_tokens=raised,
         nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
-        raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current)
+        raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current,
+        cold_estimate=(basis == "cold_estimate"))
     target_deficit = max(0, total - target) if target is not None else None
     physical_input = current.input_room(reply if book else 0, under_way=True)
     capacity_deficit = max(0, estimated_input - physical_input) if physical_input is not None else None

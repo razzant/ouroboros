@@ -91,13 +91,17 @@ def main_wire_ceiling(requested: int, limit, context, target=None, payload=None)
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, main_reply_ceiling, main_reply_may_grow
     from ouroboros.transport_custody import sealed_provider_routing
 
-    grows = limit.proven(target, sealed_provider_routing(payload) if payload else None) and main_reply_may_grow(
+    routing = sealed_provider_routing(payload) if payload else None
+    may_grow = main_reply_may_grow(
         required_book_tokens=int(getattr(context, "required_book_tokens", 0) or 0),
         hinted_start=bool((getattr(context, "first_contact_plan", None) or ("", False))[1]),
         measurement_basis=str(getattr(context, "measurement_basis", "") or ""))
+    proven_max = (limit.proven_output_tokens(target, routing)
+                  if hasattr(limit, "proven_output_tokens") else (limit.max_output_tokens if limit.proven(target, routing) else 0))
+    cap_fn = limit.route_ceiling if hasattr(limit, "route_ceiling") else lambda req, *_a: limit.ceiling(req)
     total = getattr(getattr(context, "window_record", None), "total", None) is not None
-    return min(limit.ceiling(requested), main_reply_ceiling(
-        limit.ceiling(MAIN_REPLY_RESERVE_TOKENS), limit.max_output_tokens if grows else 0, total))
+    return min(cap_fn(requested, target, routing), main_reply_ceiling(
+        cap_fn(MAIN_REPLY_RESERVE_TOKENS, target, routing), proven_max if may_grow else 0, total))
 
 
 def window_reply_candidate(payload, field, context, window, measured, *, helper, nano=True):
@@ -134,7 +138,8 @@ def window_reply_candidate(payload, field, context, window, measured, *, helper,
         if exact_reply_shortfall(**{**frame, "input_tokens": max(input_tokens, raw), "window_tokens": reply_window}):
             return payload, False, input_tokens, window
     book = int(getattr(context, "required_book_tokens", 0) or 0) if nano else 0
+    cold = str(getattr(context, "measurement_basis", "") or "") == "cold_estimate"
     candidate = {**payload, field: reply_allowance_tokens(owner_nano=context.profile == "owner_nano", exact=exact,
         **{**frame, "input_tokens": input_tokens - book}, raw_input_tokens=raw - book / density,
-        window_record=record)}
+        window_record=record, cold_estimate=cold)}
     return candidate, exact and nano and exact_reply_shortfall(**frame), input_tokens, window

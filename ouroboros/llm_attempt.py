@@ -68,7 +68,7 @@ PROVIDER_POLICY_REFUSAL = "provider_policy_refusal"
 
 
 class PhysicalDispatchInterrupted(PhysicalAttemptPreconditionFailed):
-    """The existing caller control/deadline refused a send before request bytes."""
+    """The existing caller control/deadline refused or interrupted a physical send."""
 
     code = "model_operation_interrupted"
 

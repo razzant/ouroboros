@@ -706,14 +706,19 @@ def _fresh_density_pairs(
     ]
 
 
+_SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
+_SUBAGENT_FALLBACK_VIEWS = frozenset({"child", "nanny", "owner_turn"})
+
+
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
-                            view_kind: str) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
+                            view_kind: str, *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
     """Fresh ``MAIN_DENSITY_BASIS`` witnesses of one view kind, of any size: ``(this exact route's, its model
     bucket's)``. Only a Claudexor model has a bucket: its accounts share one engine, serializer and tokenizer."""
     route = str(route_fp or "").strip()
+    allowed = _SUBAGENT_FALLBACK_VIEWS if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
     def same_view(item):
-        return str(item[0].get("view_kind") or "") == view_kind
+        return str(item[0].get("view_kind") or "") in allowed
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
@@ -731,7 +736,7 @@ def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, 
     """
     try:
         store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
-        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind)
+        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
     except Exception:
         log.debug("Density witnesses unreadable; no lower bound", exc_info=True)
         return None
@@ -742,14 +747,12 @@ def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
     view_kind: str = "",
 ) -> Tuple[float, str]:
-    """Newest comparable witness of this exact route and view, else the cold family estimate.
+    """Newest comparable witness of this exact route and view (or parent owner_turn for child/nanny), else cold estimate.
 
-    View kinds are exact: unclassified legacy rows never calibrate a classified
-    focus, own wake or owner turn. When sizing a candidate, compare raw input with raw input (``prompt_chars / 4``),
-    within a factor of two. A small helper cannot calibrate a large conversation. A Claudexor model's accounts share
-    one engine, serializer and tokenizer, and a witness is written under the account that served while a start asks
-    under the one advertised: without an exact-route witness the newest comparable one of the same model bucket,
-    view and basis serves (``fresh_model_usage``), a density estimate only, never a window or an account's anchor.
+    Primary consciousness/owner views (``owner_turn``, ``own_wake``, ``focus``) stay isolated from each other and from
+    unclassified legacy rows (THESIS I-8). Delegated ``child`` and ``nanny`` turns may fall back to comparable parent
+    ``owner_turn`` witnesses on the same route when they have none of their own yet. Compare raw input (``prompt_chars / 4``)
+    within a factor of two.
     """
     try:
         store = _read(drive_root).get("token_density", {}) or {}
@@ -764,6 +767,14 @@ def resolve_main_token_density(
                                     for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
+        if view_kind in _SUBAGENT_TREE_VIEWS:
+            parent_route, parent_model = (
+                [item for item in pairs if comparable(item)]
+                for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
+            )
+            if parent_route:
+                return newest(parent_route), "fresh_route_usage"
+            model_pairs = model_pairs or parent_model
         if model_pairs:
             return newest(model_pairs), "fresh_model_usage"
     except Exception:

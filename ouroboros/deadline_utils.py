@@ -536,3 +536,62 @@ def deadline_expired(ctx) -> bool:
     if parse_deadline_ts(meta.get("deadline_at")) is None:
         return False
     return deadline_remaining_sec(ctx) <= 0
+
+
+def accepted_stream_window() -> tuple[Optional[float], Optional[str]]:
+    """Pure in-memory ``(remaining_sec, expired_reason)`` for an already-accepted HTTP stream.
+
+    Reads ``_CALENDAR`` (``caller_deadline_ts``), ``_LOGICAL`` (``caller_execution_deadline``),
+    and the active ``ModelWaitOwner``'s task calendar deadline and execution ceiling, ignoring
+    ``_DISPATCH`` (a helper's pre-dispatch send window never cuts an accepted stream).
+    """
+    from ouroboros.model_wait import _CALENDAR, _LOGICAL, current_model_wait, monotonic_now
+
+    best: Optional[tuple[float, str]] = None
+
+    def narrow(sec: Optional[float], reason: str) -> None:
+        nonlocal best
+        if sec is None:
+            return
+        clamped = max(0.0, float(sec))
+        if best is None or clamped < best[0]:
+            best = (clamped, reason)
+
+    owner = current_model_wait()
+    if owner is not None and owner.closed:
+        return 0.0, "task_ended"
+    deadlines: list[Any] = list(_CALENDAR.get())
+    if owner is not None:
+        metadata = getattr(owner.tool_context, "task_metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = owner.task.get("metadata") or {}
+        contract = owner.task.get("task_contract") or {}
+        deadlines.extend((owner.task.get("deadline_at"), metadata.get("deadline_at"), contract.get("deadline_at")))
+        if owner.owner_control is None:
+            narrow(owner.execution_window_remaining(), "absolute_ceiling")
+    for bound in deadlines:
+        if bound:
+            narrow(seconds_until(bound), "deadline")
+    for deadline, slot in _LOGICAL.get():
+        narrow(deadline - monotonic_now(slot), "execution_deadline")
+    if best is None:
+        return None, None
+    return best[0], (best[1] if best[0] <= 0.0 else None)
+
+
+def review_deadline_reserve_exhausted(ctx: Any) -> Optional[dict]:
+    """Non-None when the task's remaining calendar/execution window is inside ``FINALIZATION_GRACE_SEC``."""
+    from ouroboros.config import get_finalization_grace_sec
+    from ouroboros.model_wait import explicit_execution_window_remaining
+
+    meta = getattr(ctx, "task_metadata", None)
+    cal = seconds_until(meta.get("deadline_at")) if isinstance(meta, dict) and meta.get("deadline_at") else None
+    exe = explicit_execution_window_remaining(ctx)
+    bounds = [val for val in (cal, exe) if val is not None]
+    if not bounds:
+        return None
+    remaining = min(bounds)
+    reserve = float(get_finalization_grace_sec())
+    if remaining > reserve:
+        return None
+    return {"remaining_sec": round(max(0.0, remaining), 3), "reserve_sec": reserve}

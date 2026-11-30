@@ -1,6 +1,6 @@
 # Ouroboros v7.13.2-alpha.0 — Architecture & Reference
 
-This is the map of my body (BIBLE P6): what I am made of, what each part lets me do, how I reach it and which limits change my choices. Each chapter opens with that answer for its part; the rest of the chapter is the engineering manual I read before I change that part, §10 holds the invariants every part keeps and the roads already closed, `ouroboros/domains.toml` names the manuals that own each module domain, and the Reference Atlas below lists the other books and specifications. This present-tense map explains structure and rationale; module docstrings own mechanisms. Its three mandatory layers: **Structural**, components/modules/endpoints/flows/boundaries; **Operational**, the complete registry of logs/state/configs/paths/environment variables/tools, their locations and use; **Rationale**, why non-trivial decisions hold. Replace affected descriptions. Guards, review and lifecycles need no historical search. History: README.md, tags and Git.
+This is the map of my body (BIBLE P6): what I am made of, what each part lets me do, how I reach it and which limits change my choices. Each chapter opens with that answer; the rest is the manual I read before changing that part, §10 holds shared invariants and closed roads, `ouroboros/domains.toml` maps module domains to manuals, and the Reference Atlas lists the other books. Present-tense map: **Structural** (components, endpoints, flows, boundaries), **Operational** (logs, state, configs, paths, env vars, tools), **Rationale** (why decisions hold); module docstrings own mechanisms. Replace affected text; history lives in README.md, tags and Git.
 
 ## Chapters
 
@@ -26,7 +26,7 @@ This is the map of my body (BIBLE P6): what I am made of, what each part lets me
 ## Reference Atlas
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) — how a change is made: authority, naming, module size, governance delivery, review and commit protocol, rules by change class, build and CI (chapters under `docs/development/`).
-- [DESIGN.md](DESIGN.md) — the visual and interaction semantics of the UI.
+- [DESIGN.md](DESIGN.md) — my own UI and host-styled widget design system (`web/ui.css`): always read before designing or changing my UI, mockups, or widgets in my design, including when working in another project folder (or set `context_requires_self_body_docs=True` when delegating).
 - [PERSISTENCE.md](PERSISTENCE.md) — every durable data-root entity: schema, writer, retention and deletion effect.
 - [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — what a client needs beyond `GET /api/contract`: ordering, outcomes, identities and cards.
 - [WIDGET_HOST_PROTOCOL.md](WIDGET_HOST_PROTOCOL.md) — the host side of reviewed module widgets.

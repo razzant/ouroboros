@@ -21,16 +21,41 @@ class ResponseLimit:
     def ceiling(self, requested: int) -> int:
         return min(requested, self.max_output_tokens) if self.max_output_tokens > 0 and not self.stale else requested
 
-    def proven(self, target: dict | None = None, routing: Any = None) -> bool:
-        """A fresh maximum the route's metadata or its owner stated: the evidence a Main request needs to ask for more
-        than every route was sent (``context_budget.main_reply_ceiling``). A legacy ceiling only lowers. OpenRouter's
-        catalog states its top provider (``record_catalog_limits``), which OpenRouter's default routing honours; it
-        proves no send whose routing may choose other upstreams (``routing_admits_any_endpoint``): the ``routing``
-        object the candidate carries, else ``target``'s settings."""
+    def route_ceiling(self, requested: int, target: dict | None = None, routing: Any = None) -> int:
+        if target and target.get("provider") == "openrouter" and self.source not in {"owner_ack", "legacy_owner_ceiling"}:
+            pinned = _pinned_openrouter_endpoint_limits(target, routing)
+            if pinned is not None:
+                return min(requested, pinned[1])
+        return self.ceiling(requested)
+
+    def proven_output_tokens(self, target: dict | None = None, routing: Any = None) -> int:
         from types import SimpleNamespace
 
         from ouroboros.capability_evidence import is_known
 
+        if self.source == "owner_ack":
+            ok = is_known(SimpleNamespace(status=self.status, window_tokens=self.max_output_tokens, stale=self.stale),
+                          require_fresh=True)
+            return self.max_output_tokens if ok else 0
+        if target and target.get("provider") == "openrouter" and self.source != "legacy_owner_ceiling":
+            pinned = _pinned_openrouter_endpoint_limits(target, routing)
+            if pinned is not None:
+                return pinned[0]
+        return self.max_output_tokens if self.proven(target, routing) else 0
+
+    def proven(self, target: dict | None = None, routing: Any = None) -> bool:
+        """A fresh maximum the route's metadata or its owner stated: the evidence a Main request needs to ask for more
+        than every route was sent (``context_budget.main_reply_ceiling``). A legacy ceiling only lowers. OpenRouter's
+        catalog states its top provider (``record_catalog_limits``), which OpenRouter's default routing honours; for
+        pinned ``only`` routing with ``allow_fallbacks: false``, the pinned endpoints' own catalog limits prove the
+        intersection."""
+        from types import SimpleNamespace
+
+        from ouroboros.capability_evidence import is_known
+
+        if target and target.get("provider") == "openrouter" and self.source not in {"owner_ack", "legacy_owner_ceiling"}:
+            if _pinned_openrouter_endpoint_limits(target, routing) is not None:
+                return True
         # The one predicate of current, sourced evidence (``is_known``), the output maximum as its magnitude.
         if not is_known(SimpleNamespace(status=self.status, window_tokens=self.max_output_tokens, stale=self.stale),
                         require_fresh=True):
@@ -42,6 +67,42 @@ class ResponseLimit:
         routing = _resolve_or_provider(target.get("provider_routing")) if routing is None else routing
         return not routing_admits_any_endpoint({key: value for key, value in routing.items() if value not in ([], {}, "")}
                                                if isinstance(routing, dict) else routing)  # an empty list excludes nothing
+
+
+def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None) -> tuple[int, int] | None:
+    """``(min_max, max_max)`` completion tokens across strictly pinned OpenRouter endpoints, or ``None``."""
+    from ouroboros.llm_routing import _resolve_or_provider
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
+
+    base_url = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
+    if base_url and not is_public_openrouter_api(base_url):
+        return None
+    effective = _resolve_or_provider(target.get("provider_routing")) if routing is None else routing
+    if not isinstance(effective, dict):
+        return None
+    cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "")}
+    only = cleaned.get("only")
+    if (set(cleaned) > {"only", "allow_fallbacks"} or cleaned.get("allow_fallbacks") is not False
+            or not isinstance(only, list) or not only or not all(isinstance(s, str) and s.strip() for s in only)):
+        return None
+    model = str((target.get("capability_route") or {}).get("model") or target.get("model")
+                or target.get("resolved_model") or "")
+    catalog = _read_endpoint_catalog(model) if model else {}
+    if not catalog or isinstance(catalog, PartialEndpointCatalog):
+        return None
+    matched = {}
+    for raw_sel in only:
+        sel = raw_sel.strip().lower()
+        hits = {tag: row for tag, row in catalog.items()
+                if tag.lower() == sel or tag.lower().startswith(sel + "/")}
+        if not hits:
+            return None
+        matched.update(hits)
+    limits = [positive_limit(getattr(row, "source", {}).get("max_completion_tokens")) for row in matched.values()]
+    if not limits or not all(limits):
+        return None
+    return min(limits), max(limits)
 
 
 # These providers derive the endpoint from dispatch, not a preview's URL.
@@ -457,8 +518,9 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
 
 
 def response_allowance(model: str, requested: int, *, use_local=False, model_role="", credential_profile_id=None,
-                       model_route=None, allow_fetch=False, capability_route=None) -> int:
+                       model_route=None, allow_fetch=False, capability_route=None, raise_proven: bool = False) -> int:
     from ouroboros.capability_evidence import canonical_evidence_root, model_account_options
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS
 
     if use_local is None and capability_route:
         use_local = False  # the carried reviewer target was resolved on the remote lane
@@ -479,6 +541,21 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
     provider = target.get("provider", "")
     options = model_account_options(model, role=model_role, credential_profile_id=credential_profile_id,
         model_route=model_route) if provider == "claudexor" else None
-    return resolve_response_limit(canonical_evidence_root(), provider=provider, model=model,
+    limit = resolve_response_limit(canonical_evidence_root(), provider=provider, model=model,
         base_url=target.get("base_url", ""), options=options, allow_fetch=allow_fetch,
-        api_key=target.get("api_key")).ceiling(requested)
+        api_key=target.get("api_key"))
+    capped = limit.route_ceiling(requested, target)
+    if not raise_proven or use_local or capped < requested:
+        return capped
+    proven_max = limit.proven_output_tokens(target)
+    if proven_max <= requested:
+        return capped
+    from ouroboros.reviewer_window import resolve_reviewer_window
+
+    rw = resolve_reviewer_window(model, use_local=False, model_role=model_role,
+                                 credential_profile_id=credential_profile_id, model_route=model_route,
+                                 allow_fetch=allow_fetch)
+    total = getattr(getattr(rw, "window_record", None), "total", None)
+    if total is not None and int(getattr(total, "tokens", 0) or 0) >= 262_144:
+        return min(MAIN_REPLY_CEILING_TOKENS, proven_max)
+    return capped
