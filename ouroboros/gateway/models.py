@@ -822,9 +822,17 @@ async def api_local_model_start(request: Request) -> JSONResponse:
                        else "The local model is already starting. Wait for it, or Stop it first.")
             return JSONResponse({"error": refusal}, status_code=409)
 
+        # The claim is the worker's once it runs. A worker never handed over (a thread that could not start) leaves it
+        # to this handler, and the pool's late run of that work then launches nothing (Astra r8 A5).
+        handover, phase = threading.Lock(), ["queued"]
+
         def launch() -> str | None:
             """The claimed launch in one worker, which frees the claim when it ends: a request that goes away neither
             stops it nor frees its claim early (Astra r5 C4). None: llama-cpp-python is missing."""
+            with handover:
+                if phase[0] == "given back":
+                    return None  # its Start already answered an error and gave the claim back
+                phase[0] = "running"
             try:
                 # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
                 # This prevents users from waiting through a large download only to hit an
@@ -840,7 +848,14 @@ async def api_local_model_start(request: Request) -> JSONResponse:
 
         # The runtime check (subprocess.run, 15 s), a slow download and the GPU check (a process of its own, up to
         # 15 s): never on the event loop.
-        model_path = await run_sync_to_completion(launch)
+        try:
+            model_path = await run_sync_to_completion(launch)
+        except BaseException:
+            with handover:
+                if phase[0] == "queued":
+                    phase[0] = "given back"
+                    mgr.release_launch()
+            raise
         if model_path is None:
             return JSONResponse(
                 {

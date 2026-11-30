@@ -1267,6 +1267,51 @@ def test_a_gpu_failure_the_engine_went_on_from_starts_nothing_on_the_processor(m
         assert log.decode().strip().splitlines()[-1] in status["error"] and "Layers on the GPU" not in status["error"]
 
 
+@pytest.mark.parametrize("folder", ["Host Copy", "falling back", "copied through RAM"])
+def test_the_engines_words_in_a_model_path_leave_a_fatal_gpu_failure_its_processor_start(monkeypatch, folder):
+    """Astra r8 A4: the final error names the model's path. A folder named like the engine's words for going on is no
+    engine line: the fatal Metal failure before it still gets its one processor start."""
+    manager, launches, _probes = _launch(monkeypatch, exits=True)
+    manager._stderr_buf = (b"ggml_metal_buffer_init: error: failed to allocate buffer, size = 9000.00 MiB\n"
+                           + f"ValueError: Failed to load model from file: /models/{folder}/fixture.gguf\n".encode())
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    assert [_served(launch) for launch in launches] == ["-1", "0"] and manager.status_dict()["status"] == "loading"
+
+
+def test_a_start_whose_launch_never_reached_a_thread_frees_its_claim_and_launches_nothing_later(monkeypatch):
+    """Astra r8 A5: the pool cannot start a thread for a Start's launch, so the launch stays queued in the pool. Start
+    answers the error, the next Start may claim the launch, and when other work later starts the pool's thread, the
+    queued launch of the refused Start launches nothing."""
+    import asyncio
+
+    from ouroboros.gateway import models
+
+    manager, launches, _listing, listed = _a_launch_that_lists_slowly(monkeypatch)
+    listed.set()  # the file list answers at once
+    start, refused = threading.Thread.start, []
+
+    def no_new_thread(thread):  # the first worker thread of the loop's pool cannot start, once
+        if thread.name.startswith("asyncio") and not refused:
+            refused.append(thread.name)
+            raise RuntimeError("can't start new thread")
+        return start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", no_new_thread)
+
+    async def a_start_then_other_work():
+        answer = await models.api_local_model_start(_Body(_REPO_START))
+        claimed = manager.claim_launch()
+        if claimed:
+            manager.release_launch()
+        await asyncio.to_thread(lambda: None)  # starts the pool's thread: the queued launch runs first
+        return answer, claimed
+
+    answer, claimed = asyncio.run(a_start_then_other_work())
+    assert refused and answer.status_code == 500 and "can't start new thread" in json.loads(answer.body)["error"]
+    assert claimed and launches == [] and manager.status_dict()["status"] == "offline"
+    assert not manager._launch_claim.locked()
+
+
 def test_a_stop_whose_server_outlives_its_kill_answers_an_error_and_no_late_readiness_publishes_it(monkeypatch):
     """Astra r7 advisory: the server outlives both waits of a Stop. Stop answers an error, never stopped, and the
     status says it; a readiness answer that arrives afterwards publishes nothing (no ready, no service binding, no
