@@ -163,12 +163,19 @@ def test_a_telegram_sections_row_holds_what_the_layout_keeps_on_it(engine):
         assert off(action) == [("page header", "New circle")], (engine, action)
 
 
-def cover(instance, css=""):
+def reading(instance, page_html=COVER, css="", script=""):
+    """COVER_JS's reading of a page written for the case (``script`` run once it is drawn) and the check's judgment."""
     page = instance.new_page(viewport={"width": 1000, "height": 600}, device_scale_factor=2)
-    page.set_content(COVER.replace("%s", css))
+    page.set_content(page_html.replace("%s", css))
+    if script:
+        page.evaluate(script)
     view = {"page": "chat", "viewport": "fixture", **page.evaluate(checks.COVER_JS)}
     page.close()
-    return checks.judge_cover([view])
+    return view, checks.judge_cover([view])
+
+
+def cover(instance, css=""):
+    return reading(instance, css=css)[1]
 
 
 def lying(found):
@@ -209,6 +216,38 @@ def test_a_notice_or_a_floating_command_on_a_control_warns_and_a_sheet_may_cover
             engine, sheet)
 
 
+# The product's switch as Settings draws it (settings_controls.js: a label holding a transparent checkbox over its track,
+# named by its row) on the product's own sheet (web/ui.css, laid in before the case's CSS), and a page notice over it.
+SWITCH = """<!doctype html><html><head><style>%s</style></head><body><main id="content">
+  <span id="row-name">Background thinking</span>
+  <div class="place"><label class="ui-switch"><input type="checkbox" role="switch" id="row" aria-checked="false"
+    aria-labelledby="row-name"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span>
+  </label></div></main><div class="toast-stack"><div class="toast" role="status">Saved</div></div></body></html>"""
+SWITCH_CSS = """body { margin: 0; font: 14px sans-serif; } .place { position: absolute; left: 80px; top: 80px; }
+  .toast-stack { position: fixed; left: 60px; top: 60px; z-index: 120; pointer-events: none; }
+  .toast { width: 160px; height: 100px; background: #fff; pointer-events: auto; }"""
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_switch_is_pressed_on_its_label_and_counts_only_while_it_is_available(engine):
+    sheet = (checks.WEB / "ui.css").read_text(encoding="utf-8")
+    with browser(engine) as instance:
+        def read(css="", script=""):
+            view, found = reading(instance, SWITCH, f"{sheet}\n{SWITCH_CSS}\n{css}", script)
+            return view["available"], found
+        # Its checkbox is transparent over the track, so the label is the box a press meets: the notice lies on it.
+        available, under = read()
+        assert available == 1 and lying(under) == [("notice", "Saved", "Background thinking", 0)], (engine, under)
+        assert under["status"] == "warn", (engine, under)
+        # Beside the notice it is just as available, and nothing lies on it.
+        available, beside = read(".place { left: 400px; }")
+        assert available == 1 and beside["status"] == "clean" and lying(beside) == [], (engine, beside)
+        # Disabled, in an inert box or in a transparent one, the same switch is not available: nothing lies on it.
+        for css, script in (("", "document.getElementById('row').disabled = true"),
+                            ("", "document.querySelector('.place').inert = true"), (".place { opacity: 0; }", "")):
+            available, gone = read(css, script)
+            assert available == 0 and gone["status"] == "clean" and lying(gone) == [], (engine, css, script, gone)
+
 # A page as the walk meets it (measure_pages): a sidebar row that opens it, its header's two controls on one line, and
 # a notice over the row's control; a script on the page may break the cover read, never the line's.
 WALK = """<!doctype html><html><head><style>
@@ -233,7 +272,7 @@ def test_a_cover_read_that_fails_leaves_the_line_measured_and_names_the_error(en
             measured = checks.measure_pages(page, "fixture")
             page.close()
             readings.append((checks.judge_band(measured), checks.judge_cover(measured)))
-        (line, cover), (kept, unread) = readings
+        (line, covered), (kept, unread) = readings
         assert line["status"] == kept["status"] == "clean" and line["observations"] == kept["observations"], (engine, readings)
-        assert cover["status"] == "warn", (engine, cover)
+        assert covered["status"] == "warn", (engine, covered)
         assert unread["status"] == "not_run" and "injected cover read failure" in unread["reason"], (engine, unread)

@@ -33,7 +33,9 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
    available controls reachable). The layers are the product's: a notice is a toast stack's (a stack cut to scroll
    takes the pointer itself and counts whole), a floating command a control standing on the float shadow (DESIGN
    principle 4), a menu or a sheet an out-of-flow popup, dialog or the room's search sheet. A control is available when
-   it is shown, enabled, takes the pointer and lies in no inert, hidden or transparent box. A layer lies on a control
+   it is shown, enabled, takes the pointer and lies in no inert, hidden or transparent box; an input that shows nothing
+   of its own (transparent or without size, as a switch's checkbox over its track) is pressed on a label of it that
+   shows, since a press there operates it. A layer lies on a control
    where a press at one of nine points across their overlap lands on the layer and, under the box the layer floats in,
    on the control. A notice or a floating command lying on another control warns with both, their boxes, the overlap,
    the points it takes and at how many of nine points across the control a press still reaches it; what a menu or a
@@ -367,7 +369,8 @@ def draw(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]
 # ---- 3. what covers what -----------------------------------------------------------------------------------------------
 
 # One page as drawn, read-only but for a moment's probe of the float shadow: the available controls (shown, enabled, in
-# no inert, hidden or transparent box; a control inside another is its outer one), then every layer of the four kinds
+# no inert, hidden or transparent box; a control inside another is its outer one; an input that shows nothing of its
+# own, as a switch's transparent checkbox, pressed on its label that shows), then every layer of the four kinds
 # DESIGN §10 names, each with the controls it lies on. A notice is a toast stack's, unless its stack takes the pointer
 # itself (cut to scroll: toast.js, style.css), when the stack counts whole; a floating command stands on the float shadow
 # (DESIGN principle 4: ↓ latest, Back to reading, a photo's •••); a menu or a sheet is an out-of-flow popup, dialog or
@@ -381,20 +384,26 @@ COVER_JS = r"""() => {
     + '[role="button"], [role="link"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"], '
     + '[role^="menuitem"]';
   const LAYERS = '[role="menu"], [role="listbox"], [role="dialog"], dialog, .ui-popup, .chat-find';
-  const name = (n) => (n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent || n.getAttribute('placeholder')
-    || n.tagName.toLowerCase()).trim().replace(/\s+/g, ' ').slice(0, 60);
+  const named = (ids) => (ids || '').split(/\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' ').trim();
+  const name = (n) => (n.getAttribute('aria-label') || named(n.getAttribute('aria-labelledby')) || n.getAttribute('title')
+    || n.textContent || n.getAttribute('placeholder') || n.tagName.toLowerCase()).trim().replace(/\s+/g, ' ').slice(0, 60);
   const out = (n) => ['absolute', 'fixed'].includes(style(n).position);
+  const clear = (n) => style(n).visibility !== 'hidden' && !n.closest('[hidden], [inert], [aria-hidden="true"]');
+  const opaque = (n) => { for (let at = n; at; at = at.parentElement) if (style(at).opacity === '0') return false; return true; };
   const seen = (n) => {  // the part of its box in the window, or null where nothing of it shows
     const b = n.getBoundingClientRect();
     const r = [Math.max(b.left, 0), Math.max(b.top, 0), Math.min(b.right, innerWidth), Math.min(b.bottom, innerHeight)];
-    if (!(r[2] > r[0] && r[3] > r[1]) || style(n).visibility === 'hidden' || n.closest('[hidden], [inert], [aria-hidden="true"]')) return null;
-    for (let at = n; at; at = at.parentElement) if (style(at).opacity === '0') return null;
-    return r;
+    return r[2] > r[0] && r[3] > r[1] && clear(n) && opaque(n) ? r : null;
   };
   const box = (r) => [r[0], r[1], r[2] - r[0], r[3] - r[1]].map(round);
   const nine = (r) => [1, 3, 5].flatMap((i) => [1, 3, 5].map((j) => [r[0] + (r[2] - r[0]) * i / 6, r[1] + (r[3] - r[1]) * j / 6]));
+  // Each available control with the box a press meets it on: its own, or for an input that shows nothing of its own
+  // (transparent or without size, as a switch's checkbox over its track) a label of it that shows, which operates it.
   const controls = [...document.querySelectorAll(CONTROLS)].filter((n) => !n.parentElement.closest(CONTROLS)
-    && !n.matches(':disabled, [aria-disabled="true"]') && style(n).pointerEvents !== 'none').map((n) => [n, seen(n)]).filter(([, r]) => r);
+    && !n.matches(':disabled, [aria-disabled="true"]') && style(n).pointerEvents !== 'none').map((n) => {
+    const own = seen(n), label = !own && clear(n) && opaque(n.parentElement) && [...(n.labels || [])].find(seen);
+    return label ? [n, label, seen(label)] : [n, n, own];
+  }).filter(([, , r]) => r);
   const probe = document.createElement('div');
   probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;box-shadow:var(--elev-float)';
   document.documentElement.append(probe);
@@ -413,15 +422,15 @@ COVER_JS = r"""() => {
     const a = lift.getBoundingClientRect(), b = layer.getBoundingClientRect();
     if (Math.max(Math.abs(a.left - b.left), Math.abs(a.top - b.top), Math.abs(a.right - b.right), Math.abs(a.bottom - b.bottom)) > 1) lift = layer;
     const over = [];
-    for (const [control, own] of controls) {
+    for (const [control, press, own] of controls) {
       const r = [Math.max(edge[0], own[0]), Math.max(edge[1], own[1]), Math.min(edge[2], own[2]), Math.min(edge[3], own[3])];
-      if (lift.contains(control) || control.contains(lift) || !(r[2] > r[0] && r[3] > r[1])) continue;
+      if (lift.contains(press) || press.contains(lift) || !(r[2] > r[0] && r[3] > r[1])) continue;
       const taken = nine(r).filter(([x, y]) => {
         const hits = document.elementsFromPoint(x, y), under = hits.find((n) => !lift.contains(n));
-        return layer.contains(hits[0]) && Boolean(under) && control.contains(under);
+        return layer.contains(hits[0]) && Boolean(under) && press.contains(under);
       }).length;
       if (taken) over.push({ control: name(control), box: box(own), overlap: box(r), taken,
-        reachable: nine(own).filter(([x, y]) => control.contains(document.elementFromPoint(x, y))).length });
+        reachable: nine(own).filter(([x, y]) => press.contains(document.elementFromPoint(x, y))).length });
     }
     return { kind, cover: name(layer), box: box(edge), over };
   }) };
