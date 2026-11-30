@@ -907,6 +907,90 @@ def test_a_hidden_folder_past_the_lists_cap_is_found_by_the_filter(files_ui):
     assert page.evaluate(LISTED) == ["app.py"] and len(asked) == reads, asked[reads:]
 
 
+def _held_folders(page, folders, cap=3):
+    """The host for these cases: the host's order, the filter matched before a cap, every answer held until released."""
+    asked, held = [], []
+
+    def listing(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        path, needle = query.get("path", ["."])[0], query.get("filter", [""])[0].strip().lower()
+        names = sorted((name for name in folders.get(path, []) if needle in name.rstrip("/").lower()),
+                       key=lambda name: (name.startswith("."), not name.endswith("/"), name.lower()))
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in names[:cap]]
+        asked.append((path, needle))
+        held.append(lambda: route.fulfill(json={
+            "path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries, "truncated": len(names) > cap, "filter": needle}))
+
+    page.route("**/api/files/list*", listing)
+
+    def answer(count=1):  # the next answers asked for, in the order asked, once each has been asked
+        for _ in range(count):
+            for _ in range(200):
+                if held:
+                    break
+                page.wait_for_timeout(25)
+            held.pop(0)()
+        page.evaluate(FRAMES)
+    return asked, held, answer
+
+
+LIST_STATE = """() => ({names: [...document.querySelectorAll('#files-list .files-entry:not(.parent-link) .files-entry-name')]
+    .map((name) => name.textContent), note: document.querySelector('#files-list .files-empty')?.textContent || null,
+    status: document.querySelector('#files-preview-status').textContent})"""
+
+
+def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_over_it(files_ui):
+    """The Files filter (owner decision 27.11.2026, #4372 item 2, and the delta review of its fixes): an answer that holds
+    part of a folder answers only the filter it was asked with. In a whole folder, `notes` typed and Refresh pressed,
+    then `plan` typed while that read is out: plan.txt shows at once, the answer for `notes` comes back and paints nothing
+    over it, and the folder is read again with `plan`. An answer whose filter is still the typed one paints, once. In a
+    folder longer than its list, a filter typed before the first answer is read after it, and finds the hidden folder."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    asked, held, answer = _held_folders(page, {".": ["notes.txt", "plan.txt"]})
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    answer()
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.fill("#files-search", "notes")
+    assert page.evaluate(LIST_STATE)["names"] == ["notes.txt"]
+    page.click("#files-refresh")
+    page.fill("#files-search", "plan")
+    assert page.evaluate(LIST_STATE)["names"] == ["plan.txt"], "a whole folder's list is filtered at once"
+    answer()  # the read asked with `notes` comes back
+    late = page.evaluate(LIST_STATE)
+    assert late["names"] == ["plan.txt"] and late["note"] is None, ("the late answer paints nothing", late)
+    assert asked[-2:] == [(".", "notes"), (".", "plan")], asked
+    answer()  # the folder read again with `plan`
+    assert page.evaluate(LIST_STATE) == {"names": ["plan.txt"], "note": None, "status": ""}
+    # An answer for the filter as it is now paints at once, read once.
+    reads = len(asked)
+    page.click("#files-refresh")
+    answer()
+    assert page.evaluate(LIST_STATE)["names"] == ["plan.txt"] and asked[reads:] == [(".", "plan")], asked[reads:]
+
+    first = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(first)
+    asked, held, answer = _held_folders(first, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"]})
+    first.goto(ui["url"] + "/")
+    first.wait_for_selector("#page-chat")
+    first.click('[data-nav-page="files"]')
+    for _ in range(200):
+        if held:
+            break
+        first.wait_for_timeout(25)
+    first.fill("#files-search", ".ass")  # typed before the folder's first answer
+    answer()  # the first answer, asked with no filter and cut at the cap: not painted, the folder read again with `.ass`
+    assert first.evaluate(LIST_STATE)["names"] == [] and asked == [(".", ""), (".", ".ass")], asked
+    answer()
+    assert first.evaluate(LIST_STATE)["names"] == [".assets"], asked
+
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")

@@ -152,6 +152,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     };
     let viewRequest = 0;
     let draftRevision = 0;
+    let reading = 0;  // the folder read out now (its request): its answer, not a new read, meets a filter typed meanwhile
 
     // A page too narrow for both (style.css, the `files` container) shows the folder's list first and the chosen file
     // once one is chosen, never both: `data-files-view` says which. Back to folder returns to the list and keeps an
@@ -415,16 +416,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (state.editorIsNew) listEl.appendChild(draftRow());
         unsavedMark = unsavedPath();
         const entries = filteredEntries();
-        const listEntries = [];
-        if (state.parentPath && state.path !== '.') {
-            listEntries.push({
-                name: '..',
-                path: state.parentPath,
-                type: 'dir',
-                isParentLink: true,
-            });
-        }
-        listEntries.push(...entries);
+        const parent = state.parentPath && state.path !== '.' ? [{ name: '..', path: state.parentPath, type: 'dir', isParentLink: true }] : [];
+        const listEntries = [...parent, ...entries];
 
         listEntries.forEach((entry) => {
             const button = document.createElement('button');
@@ -556,12 +549,16 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         hideContextMenu();
         const filter = state.filter.trim();  // matched by the host before its cap: a folder longer than its list is searched whole
         const query = String(new URLSearchParams({ ...(options.useBackendDefault === true ? {} : { path }), ...(filter ? { filter } : {}) }));
-        const data = await fetchJson(`/api/files/list${query && `?${query}`}`);
+        reading = request;
+        const data = await fetchJson(`/api/files/list${query && `?${query}`}`).finally(() => { if (reading === request) reading = 0; });
         if (request !== viewRequest) return;
         if (!preserveEditor && revision !== draftRevision) {
             showStatus('New edits kept. Choose the folder again when ready to leave.');
             return;
         }
+        // An answer holding part of the folder answers only the filter it was asked with: typed on meanwhile, it never
+        // paints the list or its sentence, and the same folder is read again with the filter as it is now.
+        if (filter !== state.filter.trim() && (filter || data.truncated)) return loadDirectory(path, { ...options, skipLeaveCheck: true });
 
         if (!options.keepStatus) showStatus('');
         if (!preserveEditor) {
@@ -839,11 +836,12 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('file', previewContentEl.querySelector('.files-editor-name'));
     }
 
-    // A list the host cut at its cap or filtered itself holds part of the folder: the host filters it again; a whole one, here.
+    // A list the host cut at its cap or filtered itself holds part of the folder: the host filters it again (a read already
+    // out does so when it answers, so a folder being opened stays the one opened); a whole list is filtered here.
     searchEl.addEventListener('input', () => {
         state.filter = searchEl.value || '';
-        if (state.listing?.cut || state.listing?.filter) loadDirectory(state.path, { keepStatus: true }).catch(showError);
-        else renderList();
+        if (!state.listing?.cut && !state.listing?.filter) renderList();
+        else if (!reading) loadDirectory(state.path, { keepStatus: true }).catch(showError);
     });
     page.querySelector('#files-hidden').addEventListener('change', (event) => {
         state.showHidden = event.target.checked;
