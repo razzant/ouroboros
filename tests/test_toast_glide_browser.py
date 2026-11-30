@@ -2251,3 +2251,43 @@ def test_an_arriving_notice_keeps_the_readers_place_in_a_lowered_column(toast_ui
     assert before['stack']['top'] >= before['sheet']['bottom'], ('the case: the column stands below the search', facts)
     assert facts['read']['cut'] and facts['read']['scroll'] > 0, ('the case: the column is read past its start', facts)
     assert abs(facts['arrived']['scroll'] - facts['read']['scroll']) <= 1, ("an arrival keeps the reader's place", facts)
+
+
+def _crossing(a, b):
+    return a['left'] < b['right'] and b['left'] < a['right'] and a['top'] < b['bottom'] and b['top'] < a['bottom']
+
+
+SIDEBAR = "w => document.documentElement.style.setProperty('--sidebar-width', w)"
+
+
+def test_page_notices_follow_an_open_search_that_moves_with_its_room(toast_ui, tmp_path):
+    """The stack stands below an open search only while they would cross: a sidebar dragged wider slides the
+    fixed-width sheet under the notice with no size of its own changing, and back (toast.js watches the box each room
+    sheet is laid out in)."""
+    page = _room(toast_ui, 1920, 900)
+    name = f'toast-search-moves-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        page.evaluate(SIDEBAR, '260px')
+        _notice(page, 'A page notice.')
+        page.evaluate(FRAMES)
+        facts['own'] = page.evaluate(PLACED)
+        _search(page)
+        facts['narrow'] = page.evaluate(PLACED)
+        page.evaluate(SIDEBAR, '520px')
+        page.evaluate(FRAMES)
+        facts['wide'] = page.evaluate(PLACED)
+        setup_browser.capture(page, f'{name}-wide')
+        page.evaluate(SIDEBAR, '260px')
+        page.evaluate(FRAMES)
+        facts['narrow_again'] = page.evaluate(PLACED)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    own = facts['own']['stack']
+    assert not _crossing(facts['narrow']['sheet'], own), ('the case: with a narrow sidebar they stand apart', facts)
+    assert facts['narrow']['stack']['top'] == pytest.approx(own['top'], abs=0.5), facts
+    assert _crossing(facts['wide']['sheet'], own), ('the case: a wider sidebar slides the sheet under the corner', facts)
+    assert facts['wide']['sheet']['width'] == pytest.approx(facts['narrow']['sheet']['width'], abs=0.5), facts
+    assert facts['wide']['stack']['top'] >= facts['wide']['sheet']['bottom'], ('the notice stands below the moved sheet', facts)
+    assert facts['narrow_again']['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('back at its corner', facts)

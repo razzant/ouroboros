@@ -99,7 +99,6 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     function build() {
         root = element('div', 'chat-find');
         root.hidden = true;
-        releaseNotices = noticesBelow(root);  // the page's notices stand below the open sheet
         const bar = element('div', 'chat-find-bar', { role: 'search' });
         const glyph = element('span', 'chat-find-glyph', { 'aria-hidden': 'true' });
         glyph.innerHTML = SHELL_ICONS.search;
@@ -160,6 +159,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
             if (retryable()) { reads = 0; void read(generation); } else readMore();
         });
         feed.before(root);
+        releaseNotices = noticesBelow(root);  // the page's notices stand below the open sheet, in its room
         // The sheet's height follows its matches, its note, a fold and the window: the room re-measures what it covers,
         // once, in the next frame (its write resizes the feed, which the room observes too; a landing measures itself).
         if (typeof ResizeObserver !== 'function') return;

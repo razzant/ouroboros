@@ -96,10 +96,11 @@ export function modalNotice(origin, page = showToast) {
 // A room's own sheet under its bar (its search, its work list, its consciousness sheet: `noticesBelow`) is the room's
 // layer over the page's corner: while the page's stack would cross an open one, the stack stands below it, as far as
 // the screen leaves room for a whole notice, and back at its own place once the sheet closes, shrinks or moves away.
-// Measured where the stack stands of itself, so no placement feeds on its own result. One watch over every such sheet:
-// its box changes as it opens, closes, grows with its contents or follows the window; a sheet that arrives sliding is
-// read again where its arrival ends.
-const sheets = new Set();
+// Measured where the stack stands of itself, so no placement feeds on its own result. One watch over every such sheet
+// and the box it is laid out in: a sheet's box changes as it opens, closes or grows with its contents, and its room's
+// as the window or a sidebar beside it resizes, which moves a sheet of a fixed width without resizing it; a sheet that
+// arrives sliding is read again where its arrival ends.
+const sheets = new Map();  // a room's sheet -> the box it is laid out in
 let sheetWatch = null, placing = false, lowered = false;
 
 function placeStack() {
@@ -111,7 +112,7 @@ function placeStack() {
     const read = stack.scrollTop;
     stack.style.setProperty('--toast-top', '');
     const at = stack.firstElementChild ? stack.getBoundingClientRect() : null;
-    const below = !at ? [] : [...sheets].filter((sheet) => sheet.getClientRects().length && !sheet.closest('[inert]'))
+    const below = !at ? [] : [...sheets.keys()].filter((sheet) => sheet.getClientRects().length && !sheet.closest('[inert]'))
         .map((sheet) => sheet.getBoundingClientRect())
         .filter((box) => box.left < at.right && at.left < box.right && box.top < at.bottom && at.top < box.bottom)
         .map((box) => box.bottom);
@@ -135,20 +136,23 @@ function placeSoon() {
     requestAnimationFrame(placeStack);
 }
 
-/** The page's notices stand below `sheet`, a room's own sheet, while it is shown and they would cross it; the returned
- *  disposer ends that when the room goes. */
+/** The page's notices stand below `sheet`, a room's own sheet already placed in its room, while it is shown and they
+ *  would cross it; the returned disposer ends that when the room goes. */
 export function noticesBelow(sheet) {
     if (typeof ResizeObserver !== 'function') return () => {};
     if (!sheetWatch) {
         sheetWatch = new ResizeObserver(placeSoon);
         globalThis.window?.addEventListener?.('resize', placeSoon);
     }
-    sheets.add(sheet);
+    const room = sheet.parentElement;
+    sheets.set(sheet, room);
     sheetWatch.observe(sheet);
+    if (room) sheetWatch.observe(room);
     sheet.addEventListener('animationend', placeSoon);
     return () => {
         sheets.delete(sheet);
         sheetWatch.unobserve?.(sheet);
+        if (room && ![...sheets.values()].includes(room)) sheetWatch.unobserve?.(room);
         sheet.removeEventListener('animationend', placeSoon);
         placeStack();
     };
