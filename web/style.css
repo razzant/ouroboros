@@ -5277,10 +5277,9 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .ui-popup .voice-menu-item[aria-checked="true"] { background: var(--accent-12); }
 .voice-menu-item[aria-checked="true"] .voice-menu-name { color: var(--accent-light); }
 .voice-menu-name { font-weight: 500; }
-.voice-menu-line, .voice-menu-note { color: var(--text-meta); font-size: var(--type-meta); }
+.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); }
 .voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); font-weight: 600; }
 .voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
-.voice-menu-note { padding: 0 var(--space-3) var(--space-2); }
 .chat-composer-chips {
     display: flex;
     flex: 1 1 0;
@@ -7835,23 +7834,21 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Older WebViews isolate query containers; keep an open menu above siblings. */
 .skills-card:has(.skills-card-menu-dialog[open]) { position: relative; z-index: 1; }
+/* A skill's ⋮ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
+.skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
-.skills-card-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: var(--space-4);
-}
-.skills-card-title { flex: 1 1 auto; min-width: 0; display: grid; gap: var(--space-1); }
-.skills-card-toggle {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex-shrink: 0;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    min-width: 0;
-}
+.skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
+/* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
+   says what the switch cannot, then the switch and ⋮ at its end; the name wraps rather than push them off. A narrow card
+   gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
+   stand on the name's first line: the switch and ⋮, a small control taller than that line, are centred on it, so a name
+   or marks that wrap (under a finger their lines part further) never take them down between the lines. */
+.skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
+.skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
+.skills-card-status:empty,
+.skills-card-toggle:empty { display: none; }
+.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2);
+    margin-block-start: min(0px, (var(--type-section) * var(--line-title) - var(--control-h-sm)) / 2); }
 .skills-head-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; }
 /* A head that wraps (a long name, its marks on the next line) parts its lines under a finger by the two reaches between
    them (a name's and a mark's overshoot, together less than the touch minimum less --space-4), so neither covers the
@@ -7864,7 +7861,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     padding: 0;
     border: 0;
     background: none;
-    text-align: left;
+    text-align: start;
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-section);
@@ -7883,7 +7880,7 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
-.skills-card-name-more { margin-left: var(--space-1); color: var(--text-meta); font-weight: 400; }
+.skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
     align-items: center;
@@ -7909,6 +7906,10 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     overflow-wrap: anywhere;
 }
 .skills-card-purpose[data-browse-purpose-preview] { max-height: calc(8 * var(--line-body) * 1em); overflow: hidden; overflow: clip; }
+/* Two lines of an installed purpose; longer, its second fades on the shared edge (marked when measured to overflow) and
+   Details holds the whole. A queued install keeps its words whole: it has no Details. */
+.skills-installed-card:not([data-lifecycle-virtual]) .skills-card-purpose { max-height: calc(2 * var(--line-body) * 1em); overflow: hidden; overflow: clip; }
+.skills-installed-card .skills-card-purpose[data-fold-clipped] { --scroll-fade-edge: calc(var(--line-body) * 1em); }
 .skills-read-more {
     align-self: flex-start;
     padding: 0;
@@ -7972,8 +7973,8 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 [data-sign-in-permissions] { overflow-wrap: anywhere; }
 .skills-card-quiet-actions { display: flex; justify-content: flex-end; }
 @container skillcard (max-width: 560px) {
-    .skills-card-head { flex-direction: column; align-items: stretch; }
-    .skills-card-toggle { justify-content: flex-start; }
+    .skills-card-head-row { flex-wrap: wrap; }
+    .skills-card-status { order: 1; flex-basis: 100%; }
     .skills-tray-row { grid-template-columns: minmax(0, 1fr); }
     .skills-tray-actions { justify-content: flex-start; }
 }
