@@ -1,0 +1,23 @@
+name: Gallery fixture (one-off Ubuntu)
+on:
+  push:
+    branches: [qa/gallery-4558-linux]
+permissions:
+  contents: read
+jobs:
+  gallery-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Verify gallery producer recording
+        run: >-
+          /usr/bin/python3 -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --
+          .venv/bin/python -m pytest -vv tests/test_card_gallery_fixture.py
