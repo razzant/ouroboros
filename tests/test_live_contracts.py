@@ -134,7 +134,7 @@ def test_openai_states_its_measured_accepted_input_reserve_and_raise():
 
 
 @pytest.mark.parametrize("skill,window,credential", [
-    ("gemini_live", 92_000, "GEMINI_API_KEY"),
+    ("gemini_live", 118_000, "GEMINI_API_KEY"),  # a reserve under its own eviction trigger (27.11)
     ("grok_realtime", 80_000, "XAI_API_KEY"),
     ("openai_realtime", 290_666, "OPENAI_API_KEY"),  # a whole spoken call measured 27.11, not the documented 128,000
 ])
@@ -142,9 +142,10 @@ def test_built_in_engines_declare_labelled_dated_windows(skill, window, credenti
     catalog = _plugin_catalog(skill)
     default = catalog.model("")
     assert default.facts.conversation_window_tokens == window
-    assert default.facts.source and default.facts.observed
-    accepted = default.facts.accepted_input_tokens
-    assert accepted is None or accepted >= window
+    for model in catalog.models:  # every selection, not only the default, states a dated, sourced window
+        facts = model.facts
+        assert facts.source and facts.observed and facts.conversation_window_tokens
+        assert facts.accepted_input_tokens is None or facts.accepted_input_tokens >= facts.conversation_window_tokens
     assert catalog.credential_settings == (credential,)
     assert catalog.privacy
 
@@ -200,3 +201,28 @@ def test_new_fit_ports_keep_old_host_defaults():
     assert old.fitted_frame_rows() == ()
     assert asyncio.run(old.delivery_fits([], [])) is False
     assert asyncio.run(old.tool_result_fallback([], [])) is None
+
+
+def test_gemini_selections_declare_the_measured_window_under_the_adapters_eviction_trigger():
+    """Both Gemini selections: a 118,000 window with a 10,000 reserve, 129,060 accepted input as evidence only, and the
+    window plus its reserve no higher than the adapter's own compression trigger (27.11.2026 spoken probes)."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+    folder = Path(__file__).resolve().parents[1] / "skills" / "gemini_live"
+    spec = importlib.util.spec_from_file_location("_gemini_window_pin", folder / "plugin.py",
+                                                  submodule_search_locations=[str(folder)])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["_gemini_window_pin"] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop("_gemini_window_pin", None)
+    assert (module.COMPRESSION_TRIGGER_TOKENS, module.COMPRESSION_TARGET_TOKENS) == (128_000, 118_000)
+    for model in module.CATALOG.models:
+        facts = model.facts
+        assert (facts.conversation_window_tokens, facts.working_reserve_tokens, facts.accepted_input_tokens) == (
+            118_000, 10_000, 129_060), model.id
+        assert facts.basis == "provider" and not facts.acceptance_can_raise
+        assert facts.conversation_window_tokens + facts.working_reserve_tokens <= module.COMPRESSION_TRIGGER_TOKENS
+        assert facts.observed == "2026-11-27" and "128,000" in facts.source
