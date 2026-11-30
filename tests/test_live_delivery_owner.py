@@ -269,7 +269,8 @@ def test_a_refit_obligation_keeps_what_it_withheld_from_the_retiring_connection(
 @pytest.mark.parametrize('item', ['output', 'mail'])
 def test_a_resumed_conversation_is_delivered_to_even_with_a_fit_on_its_way(item):
     """A refit request outlives the resume, and that is no reason to keep the conversation waiting for what it is owed:
-    the result reaches it natively at once. Pointers still wait for the fit."""
+    the result reaches it natively at once. Pointers still wait for the fit. Mail that fits goes to the serving
+    connection while the fit is still being made (#4555, owner steering in time), so the resumed one owes none."""
     is_output = item == 'output'
 
     async def scenario():
@@ -292,16 +293,15 @@ def test_a_resumed_conversation_is_delivered_to_even_with_a_fit_on_its_way(item)
             else:
                 await waiting_mail(world)
             await asyncio.wait_for(asked.wait(), 2)
-            await until(lambda: call.deferred_tool_outputs or call.pending_context_rows)
+            await until(lambda: call.deferred_tool_outputs or mail_updates(first))
             host.due = False
             world.make = lambda during: Speculative(during)
             second = await successor(world, first, resumes=True)
             if is_output:
                 await until(lambda: second.finished == 1)
-            else:
-                await until(lambda: mail_updates(second))
             assert call.renewing and not call.resume, 'the fresh fit is still on its way'
-            assert len(outputs(second)) == int(is_output) and len(mail_updates(second)) == int(not is_output)
+            assert len(outputs(second)) == int(is_output) and not mail_updates(second)
+            assert len(mail_updates(first)) == int(not is_output)
             assert not pointers(second) and not room_pointers(second)
     asyncio.run(scenario())
 
