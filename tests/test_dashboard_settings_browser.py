@@ -217,7 +217,7 @@ def test_every_n_tasks_shows_its_count_and_saves_both_keys_in_one_body(ui):
     page.click(f'{card} [data-evo-when="every_n"]')
     page.wait_for_selector(f'{card} [data-evo-when="every_n"][aria-pressed="true"]')
     assert saves == [{ON: True, CADENCE: "every_n:3"}], saves
-    page.wait_for_function("(id) => document.getElementById(id)?.textContent === 'Saved · applies to new tasks · was Off · Undo'", arg=result)
+    page.wait_for_function("(id) => document.getElementById(id)?.textContent === 'Saved · applies to new tasks · was Never · Undo'", arg=result)
     page.wait_for_function("(s) => document.querySelector(s)?.textContent.startsWith('After every 3 tasks, chats included,')", arg=caption)
     page.fill(f"{card} [data-evo-n]", "5")
     assert len(saves) == 1, "typing the count saves nothing"
@@ -291,7 +291,7 @@ def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(
     around = page.locator('#page-dashboard [data-cx-settings] > section[aria-label="Around it"] [data-setting-door]')
     assert [" ".join(text.split()) for text in around.evaluate_all(
         "(doors) => doors.map((door) => [door.querySelector('.ui-row-title').textContent, door.querySelector('[data-row-value]')?.textContent ?? ''].join(' | '))")] == [
-        "Model | gpt-6-astra (Main model)", f"Its actions are checked | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Off"]
+        "Model | gpt-6-astra (Main model)", f"Its actions are checked | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Never"]
     # The Safety door opens its row's page in Settings, whose Back names this tab and returns to it.
     page.click(row("consciousness-safety"))
     page.locator('#page-settings [data-settings-page="permissions"]').wait_for(state="visible")
@@ -411,12 +411,12 @@ def test_one_columns_arrow_keys_select_costs_without_any_of_its_reads_and_the_pr
     _nav(page, "dashboard", 390)
     # The drawer is still leaving under the place it handed over, and the room stays inert until its close motion ends
     # (app.js): a focus now lands nowhere. Wait for the state the shell settles into (the drawer closed, the list live),
-    # then say where the keys start: the list's Logs row holds the focus before the first arrow.
+    # then say where the keys start: the list's first row, Activity, holds the focus before the first arrow.
     wait_drawer_closed(page)
-    page.wait_for_function("() => { const row = document.querySelector('[data-dashboard-tab=\"logs\"]'); return Boolean(row) && !row.closest('[inert]'); }")
-    page.focus('[data-dashboard-tab="logs"]')
-    assert page.evaluate("() => document.activeElement === document.querySelector('[data-dashboard-tab=\"logs\"]')"), \
-        "the arrow keys start from the list's Logs row"
+    page.wait_for_function("() => { const row = document.querySelector('[data-dashboard-tab=\"activity\"]'); return Boolean(row) && !row.closest('[inert]'); }")
+    page.focus('[data-dashboard-tab="activity"]')
+    assert page.evaluate("() => document.activeElement === document.querySelector('[data-dashboard-tab=\"activity\"]')"), \
+        "the arrow keys start from the list's Activity row"
     for _ in range(3):
         page.keyboard.press("ArrowDown")
     page.wait_for_function("() => document.querySelector('#dashboard-tab-costs').getAttribute('aria-selected') === 'true'")
@@ -578,7 +578,7 @@ def test_no_tab_scrolls_sideways_at_the_floor_and_a_three_way_choice_keeps_one_l
     # DESIGN:432–437: one line when its words fit; otherwise the strip wraps inside its row, never sideways.
     strip = page.evaluate(STRIP_MEASURE, ['OUROBOROS_CONSCIOUSNESS_AUTONOMY',
         '#page-dashboard [data-setting-row="OUROBOROS_CONSCIOUSNESS_AUTONOMY"] .ui-segment-group'])
-    assert [button['label'] for button in strip['buttons']] == ['Advises', 'Acts', 'Evolves']
+    assert [button['label'] for button in strip['buttons']] == ['Advises', 'Acts', 'Changes itself']
     if strip['needed'] <= strip['row']['right'] - strip['row']['left'] + 0.5:
         assert len({round(button['top']) for button in strip['buttons']}) == 1, strip
     assert all(button['lines'] == 1 and button['left'] >= strip['left']

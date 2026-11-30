@@ -233,10 +233,9 @@ export function otherKeyRows(settings = {}, skills = []) {
 
 function mountList(container, { ctx = {} }) {
     const store = claudexorStatus;
-    container.innerHTML = `<p class="settings-page-lead">What Ouroboros signs in with. One subscription or one key is enough to work.</p>
-        <section class="ui-card settings-card">
+    container.innerHTML = `<section class="ui-card settings-card">
             <h3 class="settings-card-title">Subscriptions</h3>
-            <p class="settings-card-lead">Several accounts of one kind take turns, so a spent quota does not stop the work.</p>
+            <p class="settings-card-lead">One subscription or one key is enough to work. Several accounts of one kind take turns, so a spent quota does not stop the work.</p>
             <div class="settings-rows" data-provider-rows></div>
             <p class="settings-card-note harness-model-program" data-programs-unknown hidden></p>
             <p class="settings-card-note accounts-engine"><span class="ui-status" data-accounts-engine></span>

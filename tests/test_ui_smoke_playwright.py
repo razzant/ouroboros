@@ -2779,12 +2779,20 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                     """card => {
                         const slot = """ + _ROW_SLOT + """;
                         const panel = card.closest('.chat-instance-panel');
+                        // The room's column: its feed less the room's inset at each side (DESIGN "A wide room reads in
+                        // one column"; a Project's inset holds its scrollbar lane).
+                        const feed = card.closest('.chat-messages'), feedStyle = getComputedStyle(feed);
                         const summary = card.querySelector(':scope > .chat-live-summary-button .chat-live-summary');
                         const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
                         const side = slot(summary.querySelector('.chat-live-summary-side'));
                         const title = summary.querySelector('[data-live-title]').getBoundingClientRect();
                         return {
                             panelWidth: panel.getBoundingClientRect().width,
+                            columnWidth: feed.clientWidth - parseFloat(feedStyle.paddingInlineStart)
+                                - parseFloat(feedStyle.paddingInlineEnd),
+                            inset: parseFloat(feedStyle.paddingInlineStart),
+                            ordinaryInset: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-4'))
+                                + feed.offsetWidth - feed.clientWidth,
                             cardWidth: card.getBoundingClientRect().width,
                             cardClient: card.clientWidth,
                             cardScroll: card.scrollWidth,
@@ -2798,7 +2806,10 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                     }"""
                 )
                 assert panel_facts["panelWidth"] <= 560, panel_facts
-                assert panel_facts["cardWidth"] >= panel_facts["panelWidth"] * 0.9, panel_facts
+                # A narrow column gives a card its full width (DESIGN "A narrow chat column gives every bubble its
+                # full width"): the column's, never more.
+                assert abs(panel_facts["cardWidth"] - panel_facts["columnWidth"]) <= 1, panel_facts
+                assert abs(panel_facts["inset"] - panel_facts["ordinaryInset"]) <= 0.5, ("a Project's inset", panel_facts)
                 assert panel_facts["cardScroll"] <= panel_facts["cardClient"] + 1, panel_facts
                 assert panel_facts["titleWidth"] >= 180, panel_facts
                 assert abs(panel_facts["mainTop"] - panel_facts["sideTop"]) <= 2, panel_facts

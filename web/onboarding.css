@@ -7,7 +7,6 @@
   --border-strong: rgba(201, 53, 69, 0.35);
   --text: var(--text-primary);
   --muted: var(--text-meta);
-  --ghost: rgba(var(--neutral-rgb), 0.28);
   --shadow: 0 28px 64px rgba(0, 0, 0, 0.45);
   --wizard-shell-pad: 14px;
   --wizard-content-pad: 14px;
@@ -102,7 +101,8 @@ textarea {
 
 input::placeholder,
 textarea::placeholder {
-  color: var(--ghost);
+  color: var(--text-meta);
+  opacity: 1;
 }
 
 .wizard-shell {

@@ -594,6 +594,9 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
         # Extensions opens through Settings' door (owner 24.11), so its band leads with the ordinary Back to Settings.
         open_nav(page, page_name)
         settle(page)
+        if page_name == 'dashboard':  # it opens on Activity; Logs' filters and Clear are the band's fullest case
+            page.locator('[data-dashboard-tab="logs"]').click()
+            settle(page)
         allowed = ('.app-page-lead .app-tab, .app-page-lead .files-crumb, .settings-search, '
                    '.app-page-header #log-filters button, .app-page-header #btn-clear-logs, '
                    '.app-page-header [data-shell-back], '

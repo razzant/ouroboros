@@ -1086,7 +1086,7 @@ function paintList() {
         : keptHeads + mcpServers.map((server, index) => (isServer(server) && pageId(server) ? headHtml(server)
             : `<div class="ui-row settings-row" data-mcp-invalid="${index}"><p class="ui-row-title">Entry ${index + 1} cannot be read</p>
                 <p class="ui-row-meta"><span>It is kept as it is until you remove it.</span></p>
-                <div class="ui-row-actions"><button type="button" class="btn btn-default btn-sm" data-mcp-invalid-remove>Remove</button></div></div>`)).join('');
+                <div class="ui-row-actions"><button type="button" class="btn btn-danger btn-sm" data-mcp-invalid-remove>Remove</button></div></div>`)).join('');
     if (view.heads === heads) return;
     const list = view.el.querySelector('[data-tools-list]');
     const doc = list.ownerDocument;
@@ -1190,8 +1190,8 @@ async function importServers(ctx, result) {
 function mountList(container, { path, ctx }) {
     const custom = (row) => `<button type="button" class="btn btn-default btn-sm" data-tools-action="${escapeHtml(row.id)}">${escapeHtml(row.control.label)}</button>`;
     const rows = (fold) => rowsOf('tools', { fold }).filter((row) => !row.id.startsWith('tools:door:')).map((row) => settingsRow(row, { custom })).join('');
-    container.innerHTML = `<p class="settings-page-lead">Outside services Ouroboros can call.</p>
-        <section class="ui-card settings-card"><div class="settings-rows">${rows(false)}</div></section>
+    container.innerHTML = `<section class="ui-card settings-card"><p class="settings-card-lead">Outside services Ouroboros can call.</p>
+            <div class="settings-rows">${rows(false)}</div></section>
         <section class="ui-card settings-card" data-setting-row="${KEY}">
             <div class="settings-card-head"><h3 class="settings-card-title">Servers</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
