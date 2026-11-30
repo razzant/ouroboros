@@ -1915,17 +1915,23 @@ def test_the_authors_selected_account_names_its_source_by_the_seats_own_reader(s
 ROOMY, SMALL = 1_000_000, 60_000  # input limits 566,341 and 27,272 tokens by the ladder's own formula
 
 
-@pytest.mark.parametrize("windows,short,cut,named,final,exceeded", [
-    ((ROOMY, ROOMY), 20_000, 0, [], 200_000, []),
-    ((ROOMY, SMALL), 20_000, 0, [("shorten", "shortened_packet")], 20_000, []),
-    ((SMALL,), 20_000, 0, [("shorten", "shortened_unfit")], 20_000, []),
-    ((ROOMY, ROOMY, SMALL), 30_000, 10_000, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"]),
-    ((ROOMY, ROOMY, SMALL), 180_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"]),
-    ((ROOMY, ROOMY, 5_000), 20_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"]),
-    ((ROOMY, ROOMY, 200_000, 32_000), 80_000, 0, [("shorten", "shortened_packet")], 80_000, ["s3"]),
-], ids=["roomy", "mixed", "small", "subject rungs at the quorum", "fits nobody", "zero limit", "middle tier"])
+@pytest.mark.parametrize("windows,short,cut,named,final,exceeded,votes", [
+    ((ROOMY, ROOMY), 20_000, 0, [], 200_000, [], None),
+    ((ROOMY, SMALL), 20_000, 0, [("shorten", "shortened_packet")], 20_000, [], None),
+    ((SMALL,), 20_000, 0, [("shorten", "shortened_unfit")], 20_000, [], None),
+    ((ROOMY, ROOMY, SMALL), 30_000, 10_000, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"], None),
+    ((ROOMY, ROOMY, SMALL), 180_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"], None),
+    ((ROOMY, ROOMY, 5_000), 20_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s2"], None),
+    ((ROOMY, ROOMY, 200_000, 32_000), 80_000, 0, [("shorten", "shortened_packet")], 80_000, ["s3"], None),
+    ((ROOMY, 48_000, ROOMY), 30_000, 10_000, [("shorten", "shortened_packet"), ("compact", "")], 20_000, [],
+     (["s0", "s1"], 2)),  # s2 an adviser: the two voters' packet (Astra RA6D D7)
+    ((ROOMY, 5_000), 20_000, 0, [("shorten", "shortened_packet"), ("reset", "")], 200_000, ["s1"],
+     (["s0", "s1"], 1)),  # a counted retrieving seat supplies one vote; the zero-input voter degrades alone (D8)
+], ids=["roomy", "mixed", "small", "subject rungs at the quorum", "fits nobody", "zero limit", "middle tier",
+        "an adviser sizes nothing", "a zero voter beside a retrieving voter"])
 def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smallest_seat(monkeypatch, windows, short,
-                                                                                          cut, named, final, exceeded):
+                                                                                          cut, named, final, exceeded,
+                                                                                          votes):
     """Carbon RA3-F2, Astra RA3-RA5F, Fable RA4D ND1 and RA5F NF1-NF3, the lead's RA5F decision, both directions: one
     prompt serves every packet seat, so other checkouts' rounds go short first (said so) when that lets a seat hold
     the packet the whole reading did not fit (a middle tier too), or when the quorum needs it, before the owner's
@@ -1962,7 +1968,7 @@ def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smal
     slots = [ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)]
     ctx = SimpleNamespace(_review_degraded_reasons=[])
     prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".", ctx=ctx, slots=slots,
-                                              compact_diff=lambda: "")
+                                              compact_diff=lambda: "", votes=votes)
     assert [c for c in calls if c[0] in ("shorten", "compact", "reset")] == named and not error
     assert len(prompt) == 4 * final
     notes = " ".join(ctx._review_degraded_reasons)

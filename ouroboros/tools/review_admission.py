@@ -139,7 +139,7 @@ def triad_fit_note() -> str:
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
                      subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None,
-                     limits=None, seat_history=True) -> tuple:
+                     limits=None, seat_history=True, votes=None) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
     duplicated by the complete staged diff — full snapshots first, then unchanged
     diff context. Each api slot's limit uses its REAL window from Capability
@@ -194,7 +194,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     # ``calibrated``: the input limit a first pass of this ladder already measured (its fallback rendering's retry
     # buys no second cold-density probe for the same route).
     slot_limits = None if calibrated is not None else {key: _slot_input_limit(index) for index, key in enumerate(keys)}
-    input_limit = calibrated if calibrated is not None else _rv._quorum_input_token_limit(keys, slot_limits)
+    input_limit = calibrated if calibrated is not None else packet_quorum_limit(keys, slot_limits, votes)
     caps = slot_limits or limits or {}
     rung = (current_files_section, diff_text)  # the rendering the ladder is on: what a settled selection is measured in
     prompt, stable_prefix_len = assemble(*rung)
@@ -244,12 +244,12 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             bindings = [reviewer_window_binding(slot) for slot in slots]
         if "measured" in outcomes or route_changed:
             slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
-            input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
+            input_limit = packet_quorum_limit(keys, slot_limits, votes)
             if getattr(assemble, "reset", None):  # what the new witness holds is judged from the whole reading again
                 assemble.reset()
                 return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo,
                                         ctx=ctx, subject=subject, slots=slots, compact_diff=compact_diff,
-                                        calibrated=input_limit, limits=slot_limits, seat_history=seat_history)
+                                        calibrated=input_limit, limits=slot_limits, seat_history=seat_history, votes=votes)
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         rung = (fit_note, diff_text)
@@ -277,7 +277,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.fallback = None
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
                                 subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit, limits=caps,
-                                seat_history=seat_history)
+                                seat_history=seat_history, votes=votes)
     if input_limit and getattr(assemble, "settle", None):
         # The inline share was provisional; this rendering's own size settles it (``settled_by_fit``, #4419).
         from ouroboros.tools.governance_context import settled_by_fit
@@ -295,7 +295,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.reset()
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
                                 subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit,
-                                limits=caps, seat_history=False)
+                                limits=caps, seat_history=False, votes=votes)
     below = [f"{key} ({cap} tokens)" for key, cap in caps.items() if cap < prompt_tokens]
     if below and input_limit and prompt_tokens <= input_limit and isinstance(getattr(ctx, "_review_degraded_reasons", None), list):
         ctx._review_degraded_reasons.append(f"triad_packet_seat_exceeded: the packet sent is {prompt_tokens} tokens, above the "
@@ -389,6 +389,31 @@ def drop_api_rows(row_plan: dict) -> dict:
         rows = list(row_plan.get(key) or [])
         filtered[key] = [rows[i] for i in keep if i < len(rows)]
     return filtered
+
+
+def packet_seats(row_plan: dict, api_indices: Sequence[int]) -> tuple:
+    """``(a ReviewSlot per packet row, votes)``. ``votes`` is ``(the packet rows that vote, the counted votes the
+    packet must supply)``: an adviser the author added beside the pool never sizes the voters' packet, and the counted
+    retrieving seats supply their own votes, so a packet voter with no usable input degrades on its own instead of
+    taking the quorum with it (Astra RA6D D7, D8; ``packet_quorum_limit``)."""
+    from ouroboros.review_records import ReviewSlot
+
+    extra, (retrieving, required) = list(row_plan.get("additional") or []), counted_retrieving_seats(row_plan, api_indices)
+    slots = [ReviewSlot(slot_id=row_plan["slot_ids"][i], model=row_plan["models"][i],
+                        session_profile=row_plan["session_profiles"][i], use_local=row_plan["use_local"][i])
+             for i in api_indices]
+    return slots, ([s.slot_id for i, s in zip(api_indices, slots) if not (i < len(extra) and extra[i])], required - retrieving)
+
+
+def packet_quorum_limit(keys: Sequence[str], limits: dict, votes=None) -> int:
+    """The input limit ONE packet is sized to: the largest cap that still leaves the review quorum callable
+    (``quorum_input_token_limit``), counted over the packet rows that vote when ``votes`` (``packet_seats``) says
+    which they are and how many votes the packet owes after the counted retrieving seats."""
+    from ouroboros.tools import review as _rv
+
+    voters, need = votes or ((), 0)
+    caps = sorted((int(limits.get(key, 0) or 0) for key in keys if key in voters), reverse=True)
+    return caps[min(max(need, 1), len(caps)) - 1] if caps else _rv._quorum_input_token_limit(keys, limits)
 
 
 def counted_retrieving_seats(row_plan: dict, api_indices: Sequence[int]) -> Tuple[int, int]:
