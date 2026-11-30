@@ -32,6 +32,8 @@ const RESPONSE = {
 const VIEW = normalizePlacesResponse(RESPONSE);
 const [alpha, beta, gamma] = VIEW.places;
 const [team, home] = VIEW.circles;
+// The opening tag of the circle words' paragraph in a piece of markup, its attributes in whatever order they come.
+const paragraph = (html) => html.match(/<p [^>]*data-circle-words=[^>]*>/)?.[0] ?? '';
 
 test('a place row: its own name, the service, the state word, readiness only when not simply on, the last event, its description', () => {
     const row = placeRowHtml(alpha, { title: 'alpha', source: 'Chat' });
@@ -107,7 +109,11 @@ test('rows drop the service and the circle\'s own name from titles; the instance
 });
 
 test('a circle\'s words read in the voice of whoever wrote them; empty words say what Edit is for', () => {
-    assert.match(circleWordsHtml(team), /<div class="place-note circle-words-text is-owner"><p id="circle-words-team" data-circle-words="team" data-i18n-authored>Help the team by the facts\.\nKeep money out\.<\/p><div class="place-note-foot" hidden>/);
+    // The words' paragraph: its own attributes in any order, the author's text whole, the owner's foot hidden.
+    const owners = circleWordsHtml(team);
+    assert.match(owners, /^<div class="place-note circle-words-text is-owner"><p [^>]*>Help the team by the facts\.\nKeep money out\.<\/p><div class="place-note-foot" hidden>/);
+    for (const attribute of ['id="circle-words-team"', 'data-circle-words="team"', 'data-i18n-authored'])
+        assert.ok(paragraph(owners).includes(` ${attribute}`), attribute);
     const mine = circleWordsHtml({ ...team, textAuthor: 'ouroboros' });
     assert.match(mine, /<div class="place-note circle-words-text"><p/, 'Ouroboros\'s words are never painted in the owner\'s tint');
     assert.match(strip(mine), /written by Ouroboros/);
@@ -125,7 +131,9 @@ test('words measured past three lines fold on the shared edge with More beside t
     assert.match(more(short), / hidden[ >]/);
     assert.match(more(short), /^<button[^>]*>More<\/button>$/);
     const long = circleWordsHtml(team, { long: true });
-    assert.match(long, /<p id="circle-words-team" data-circle-words="team" data-fold-clipped data-i18n-authored>/, 'the words themselves wear the shared fold, never the note');
+    assert.match(paragraph(long), / data-fold-clipped[ >]/, 'the words themselves wear the shared fold, never the note');
+    assert.ok(paragraph(long).includes(' data-circle-words="team"') && !/ data-unfolded[ >]/.test(paragraph(long)));
+    assert.doesNotMatch(long, /<div [^>]*data-fold-clipped/, 'never the note');
     assert.match(long, /<div class="place-note-foot"><button/);
     // The door is the module's quiet button, named More, pointing at the words it opens (attributes in any order).
     const door = more(long);
@@ -135,7 +143,8 @@ test('words measured past three lines fold on the shared edge with More beside t
     assert.match(door, /^<button[^>]*>More<\/button>$/);
     assert.doesNotMatch(door, / hidden[ >]/);
     const open = circleWordsHtml(team, { long: true, unfolded: true });
-    assert.match(open, /<p id="circle-words-team" data-circle-words="team" data-unfolded data-i18n-authored>/);
+    assert.match(paragraph(open), / data-unfolded[ >]/);
+    assert.ok(paragraph(open).includes(' data-circle-words="team"'));
     assert.doesNotMatch(open, /data-fold-clipped/);
     assert.ok(more(open).includes(' aria-expanded="true"'));
     assert.match(more(open), /^<button[^>]*>Less<\/button>$/);

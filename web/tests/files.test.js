@@ -118,8 +118,9 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.ok(page.querySelector('#files-preview-content').querySelector('.files-choose'), 'nothing chosen: the centred note');
     // The sheet read for what it says, spacing aside (the Files browser case measures the rows, the row and the centre).
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
-    const sheet = css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/ ?([{}:;,>()]) ?/g, '$1');
-    const rule = (selector) => sheet.match(new RegExp(`(?:^|[{}])${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{([^}]*)\\}`))?.[1] ?? '';
+    const read = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/ ?([{}:;,>()]) ?/g, '$1');
+    const sheet = read(css);
+    const rule = (selector, from = sheet) => from.match(new RegExp(`(?:^|[{}])${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{([^}]*)\\}`))?.[1] ?? '';
     // `font` resets the size, so the body size follows it: their order is the meaning here.
     assert.match(rule('.files-entry'), /(?:^|;)font:inherit;(?:[^;]*;)*?font-size:var\(--type-body\)(?:;|$)/, 'a row is a button in the reading face, not the browser\'s 13.33px');
     assert.match(rule('.files-entry'), /(?:^|;)text-align:start(?:;|$)/);
@@ -134,8 +135,8 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.doesNotMatch(css, /\.files-entry[^{]*\{[^}]*\border:/);
     assert.doesNotMatch(css, /data-path\^=/);
     // One recipe for a switch with its words: ui.css draws it, for Skills' Official only and Files' Hidden files alike.
-    const ui = readFileSync(new URL('../ui.css', import.meta.url), 'utf8');
-    assert.match(ui, /\n\.ui-switch-field \{[^}]*display: inline-flex;/);
+    const ui = read(readFileSync(new URL('../ui.css', import.meta.url), 'utf8'));
+    assert.match(rule('.ui-switch-field', ui), /(?:^|;)display:inline-flex(?:;|$)/);
     assert.doesNotMatch(css, /skills-official-toggle/);
 });
 
