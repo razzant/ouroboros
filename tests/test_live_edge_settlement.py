@@ -12,6 +12,7 @@ import pytest
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_stack import stack
 from tests._live_world import host_world as host_world
+from tests.test_grok_openai_protocol import make, providers as providers
 from tests.test_live_stack_preparation import request
 
 
@@ -256,4 +257,55 @@ def test_a_late_candidate_refusal_after_a_real_loss_leaves_one_fresh_fit(host_wo
             await run.wait(lambda: run.running.done() or (run.host.connection_number >= 2 and run.call.connected.is_set()), 30)
             assert len(run.provider.connections) == 2 and not run.running.done()
         assert run.result[1].get("reason_code") == "finished", run.result
+    asyncio.run(exercise())
+
+
+
+@pytest.mark.parametrize("transcript_done", [False, True], ids=["cut-before-its-transcript", "transcript-closed"])
+def test_an_incomplete_openai_answer_closes_its_partial_caption_and_frees_the_connection(providers, transcript_done):
+    """An output limit or a filter cuts an answer before its transcript closed (EDGEREV1 Carbon F3, Neon F4): the partial
+    words become its final caption now and the connection is ready for the next turn; an answer whose transcript
+    already closed gets no second caption."""
+    session, wire = make(providers, "openai")
+
+    async def exercise():
+        await session.open()
+        await session.receive()
+        events = [{"type": "response.created", "response": {"id": "part"}},
+                  {"type": "response.output_audio_transcript.delta", "item_id": "audio", "response_id": "part",
+                   "delta": "A sentence cut"}]
+        if transcript_done:
+            events.append({"type": "response.output_audio_transcript.done", "item_id": "audio", "response_id": "part",
+                           "transcript": "A sentence cut"})
+        events.append({"type": "response.done", "response": {"id": "part", "status": "incomplete", "status_details": {
+            "reason": "max_output_tokens"}, "usage": {"input_tokens": 33}, "output": []}})
+        for event in events:
+            wire.put(event)
+        batches = [await session.receive() for _ in events]
+        finals = [e.data["text"] for batch in batches for e in batch if e.kind == "caption" and e.data["final"]]
+        receipts = [e for batch in batches for e in batch if e.kind == "response_done"]
+        assert finals == ["A sentence cut"] and len(receipts) == 1 and session.renewal_ready, (finals, receipts)
+        await session.close()
+    asyncio.run(exercise())
+
+
+def test_a_failed_openai_answer_writes_nothing_more_on_its_connection(providers):
+    """A failed answer ends the connection: its receipt and safe reason reach the host before any further write, and
+    an offer that was waiting asks no new response (EDGEREV1 Astra 5)."""
+    from ouroboros.contracts.live_conversation import Respond
+    session, wire = make(providers, "openai")
+
+    async def exercise():
+        await session.open()
+        await session.receive()
+        wire.put({"type": "response.created", "response": {"id": "existing"}})
+        await session.receive()
+        await session.send(Respond("An offer waiting for this answer."))
+        before = sum(e.get("type") == "response.create" for e in wire.sent)
+        wire.put({"type": "response.done", "response": {"id": "existing", "status": "failed", "status_details": {
+            "error": {"code": "synthetic_failed"}}, "output": [], "usage": {"input_tokens": 77}}})
+        ended = await session.receive()
+        after = sum(e.get("type") == "response.create" for e in wire.sent)
+        await session.close()
+        assert after == before and [e.kind for e in ended] == ["response_done", "closed"]
     asyncio.run(exercise())
