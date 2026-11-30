@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import re
@@ -30,7 +31,7 @@ from devtools.benchmarks.common.manifests import (
     write_json,
 )
 from devtools.benchmarks.common.model_slots import (
-    configured_subagents_snapshot,
+    container_subagents_setting,
     fixed_model_actor_snapshot,
 )
 from devtools.benchmarks.common.run_roots import (
@@ -41,6 +42,7 @@ from devtools.benchmarks.common.run_roots import (
     safe_benchmark_id,
     safe_join_under,
 )
+from devtools.benchmarks.terminal_bench.harbor_installed_agent import review_cycles_provenance
 from devtools.benchmarks.terminal_bench.run_harbor_smoke import (
     AGENT_IMPORT,
     add_force_build_option,
@@ -50,9 +52,11 @@ from devtools.benchmarks.terminal_bench.run_harbor_smoke import (
     generated_job_name,
 )
 from ouroboros.config import EFFORT_SCALE
+from ouroboros.configured_subagents import configured_subagents_dict, parse_configured_subagents
 
 
 DEFAULT_DATASET = "terminal-bench/terminal-bench-2-1"
+FRONTIER_HARNESS_DATASET = "frontier-harness-eval/frontier-harness-v1.1"
 
 # Frontier-Bench (Terminal-Bench's successor, harbor + Laude Institute). It is a HARBOR DATASET
 # with the same task shape as TB2.x (`task.toml` + `instruction.md` + `environment/Dockerfile` +
@@ -131,21 +135,20 @@ class HarborCommandConfig:
     execute: bool
     light_model: str
     safety_mode: str = "light"
+    task_review_mode: str = "auto"
+    context_mode: str = ""
+    websearch_backend: str = ""
     setup_timeout_multiplier: float = 1.0
     build_timeout_multiplier: float = 1.0
     disable_agent_web: bool = True
+    allow_subagents: bool = False
+    override_storage_mb: int = 0
     base_job_config: pathlib.Path | None = None
     agent_env: tuple[str, ...] = ()
     verifier_env: tuple[str, ...] = ()
     harbor_env: str = ""
-    # Harbor's `--force-build`/`--no-force-build` when chosen; None emits neither flag.
     force_build: bool | None = None
-    # The file `--config` names. `main()` gives every launch its own file in the run root, outside
-    # the submission tree, so no other launch can change what a dispatched argv names; None keeps
-    # `<jobs_dir>/agent_job_config.json`.
     job_config_path: pathlib.Path | None = None
-    # Harbor's `job_name` when the base job config names none (`main()`: invocation-unique); "" lets
-    # Harbor pick its timestamp. A base `job_name` always passes unchanged.
     job_name: str = ""
 
 
@@ -161,7 +164,6 @@ def _host_roster_raw(settings: Mapping[str, Any] | None) -> Any:
 def _container_review_pool(measured_model: str, settings: Mapping[str, Any] | None):
     """The review-pool rows the container EXECUTES: the marked rows of the
     roster the adapter forwards (``container_subagents_setting``)."""
-    from devtools.benchmarks.common.model_slots import container_subagents_setting
     from ouroboros.reviewer_slot_config import review_pool_rows
 
     raw = container_subagents_setting(measured_model, _host_roster_raw(settings))
@@ -185,7 +187,7 @@ def triad_rows_not_executable_in_container(
 
 def _effective_helper_models(
     measured_model: str, light_model: str, *, disable_agent_web: bool = False,
-    settings: Mapping[str, Any] | None = None,
+    settings: Mapping[str, Any] | None = None, websearch_backend: str = "",
 ) -> list[tuple[str, str]]:
     """Resolve EVERY model that materially assists a measured run, with its role.
 
@@ -222,7 +224,7 @@ def _effective_helper_models(
     # Only declare a web_search model if web tools are actually available this run. With
     # disable_agent_web (the default), the agent's web tools are blocked, so declaring a
     # web_search role would misrepresent the submission.
-    if not disable_agent_web:
+    if not disable_agent_web and websearch_backend != "ddgs":
         ordered.extend((model_id, "web_search") for model_id in ([websearch] if websearch else _planned_blank_search_models()))
     deduped: dict[str, str] = {}
     for model_id, role in ordered:
@@ -259,6 +261,7 @@ def _host_settings(settings_path: pathlib.Path) -> dict[str, Any]:
 def leaderboard_metadata(
     *, agent_name: str, org_name: str, model: str, light_model: str = "",
     disable_agent_web: bool = False, settings: Mapping[str, Any] | None = None,
+    websearch_backend: str = "",
 ) -> str:
     lines = [
         "agent_url: https://github.com/razzant/ouroboros",
@@ -268,6 +271,7 @@ def leaderboard_metadata(
     ]
     for model_id, role in _effective_helper_models(
         model, light_model, disable_agent_web=disable_agent_web, settings=settings,
+        websearch_backend=websearch_backend,
     ):
         if "/" in model_id:
             provider, display = model_id.split("/", 1)
@@ -296,6 +300,14 @@ def validate_methodology(
     allow_setup_build_multipliers: bool = False,
     allow_low_k: bool = False,
 ) -> None:
+    if int(k) < 1:
+        raise ValueError(f"k must be >= 1 (got {k!r})")
+    for m_val in (float(timeout_multiplier), float(setup_timeout_multiplier), float(build_timeout_multiplier)):
+        if not (m_val > 0.0 and math.isfinite(m_val)):
+            raise ValueError(
+                "Timeout multipliers must be finite and > 0 "
+                f"(got timeout={timeout_multiplier}, setup={setup_timeout_multiplier}, build={build_timeout_multiplier})"
+            )
     if int(k) < 5 and not allow_low_k:
         raise ValueError(
             "Terminal-Bench leaderboard mode requires k >= 5. Pass --allow-low-k for a LOCAL, "
@@ -550,22 +562,23 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
     """
     kwargs: dict[str, object] = {
         "ouroboros_model": config.model,
-        "ouroboros_light_model": config.light_model,
+        "ouroboros_light_model": config.light_model or config.model,
         "host_settings_path": str(config.settings_path),
-        "task_review_mode": "required",
+        "task_review_mode": config.task_review_mode or "auto",
         "safety_mode": config.safety_mode,
         "install_timeout_sec": 1200,
         "server_start_timeout_sec": 240,
         "disable_agent_web": bool(config.disable_agent_web),
-        # The dataset identity the adapter needs to resolve the right per-task cache subtree
-        # (`~/.cache/harbor/tasks/packages/<org>/<name>/<digest>`): one org is not a constant.
         "dataset": config.dataset,
     }
+    if config.allow_subagents:
+        kwargs["allow_subagents"] = True
+    if config.context_mode:
+        kwargs["context_mode"] = config.context_mode
+    if config.websearch_backend:
+        kwargs["websearch_backend"] = config.websearch_backend
     effort = os.environ.get("OUROBOROS_EFFORT_TASK", "").strip().lower()
     if effort:
-        # Label the submission key with the effort this run actually uses;
-        # the adapter forwards the kwarg back into the container env, so the
-        # declared effort always equals the effective one.
         kwargs["reasoning_effort"] = effort
     job_config: dict[str, object] = {
         "agents": [
@@ -577,6 +590,10 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
             }
         ]
     }
+    if config.override_storage_mb > 0 and effective_harbor_env(config.harbor_env, (
+        _load_job_config(config.base_job_config) if config.base_job_config is not None else None
+    )) == "runta":
+        job_config["environment"] = {"override_storage_mb": int(config.override_storage_mb)}
     if config.base_job_config is not None:
         # A leaderboard/dataset may publish its own JobConfig (env allowlists, verifier
         # settings, resource shape). Deep-merge OURS on top so every upstream key we do not
@@ -638,20 +655,27 @@ def resolved_model_slots(config: HarborCommandConfig) -> dict[str, str]:
     return {key: value for key, value in slots.items() if key in ACTIVE_MODEL_SLOT_KEYS}
 
 
-def augment_manifest(manifest: dict, config: HarborCommandConfig) -> None:
-    """Mirror the run's resolved models into the manifest, once the job config exists.
-
-    Same shape and same seam as GAIA's ``_augment_manifest`` (``gaia/run_gaia.py``): the
-    settings-derived facts are added AFTER admission and persisted by the finalization seam, and
-    they land under ``model_slots`` filtered to ``ACTIVE_MODEL_SLOT_KEYS``. Keeping the field name and
-    filter identical across families is the point — an auditor reading any benchmark's
-    ``run_manifest.json`` finds the model in the same place.
-    """
+def augment_manifest(manifest: dict, config: HarborCommandConfig, *, merged_job_config: Mapping[str, Any] | None = None) -> None:
+    """Mirror the run's resolved models, container subagents, and review-cycle provenance into the manifest."""
     manifest["model_slots"] = resolved_model_slots(config)
-    manifest["available_subagents"] = configured_subagents_snapshot(
-        config.settings_path,
-        exact_model=config.model,
-    )
+    settings = _host_settings(config.settings_path)
+    host_raw = _host_roster_raw(settings)
+    raw = container_subagents_setting(config.model, host_raw) if config.model else host_raw
+    manifest["available_subagents"] = roster = configured_subagents_dict(parse_configured_subagents(raw)) if raw else {}
+    selectable = config.allow_subagents and roster.get("enabled")
+    manifest["available_subagents_selectable"] = [r["subagent_id"] for r in roster.get("items", []) if selectable
+                                                  and r.get("enabled", True)]
+    harness = manifest.setdefault("harness", {})
+    harness["profile_evidence"] = "launch_projection_not_effective_environment"
+    job_agent_env = {}
+    if isinstance(merged_job_config, Mapping):
+        agents = merged_job_config.get("agents")
+        if isinstance(agents, list) and agents and isinstance(agents[0], Mapping):
+            raw_env = agents[0].get("env")
+            if isinstance(raw_env, Mapping):
+                job_agent_env = {str(k): str(v) for k, v in raw_env.items() if v is not None}
+    cli_agent_env = dict(str(item).split("=", 1) for item in config.agent_env)
+    harness.update(review_cycles_provenance(settings, {**job_agent_env, **cli_agent_env}))
 
 
 def harbor_command(config: HarborCommandConfig) -> list[str]:
@@ -855,199 +879,13 @@ def write_disclosure_ledger(
     *, job_dir: pathlib.Path, out_path: pathlib.Path, run_meta: dict,
     results: list[tuple[str, bytes]] | None = None,
 ) -> dict | None:
-    """Parse each trial's `<trial>/result.json` in one Harbor job (`direct_trial_results`), or only
-    the already-read `results` given, and write a denominator-preserving
-    disclosure ledger: reward distribution, exception_info histogram (AgentTimeoutError /
-    ApiRateLimitError counts -- the latency / rate-limit failure signal Anton asked for), per-task
-    pass rate, cost and wall-time. Returns None without writing when explicit `results` yield no
-    valid trial rows. Honest-by-construction so a write-up can disclose how many trials failed by
-    timeout vs rate-limit at a given concurrency. Best-effort: never raises into the harbor result
-    path (the caller guards it)."""
-    import collections
+    """Delegate to ``tb_trial_audit.write_disclosure_ledger`` (poll-stall + anti-cheat lookup screening)."""
+    from devtools.benchmarks.terminal_bench.tb_trial_audit import write_disclosure_ledger as _write_ledger
 
-    trials: list[dict] = []
-    for trial, raw in direct_trial_results(job_dir) if results is None else results:
-        if raw is None:
-            continue  # unreadable, or resolving outside this job
-        data = _parse_trial_payload(raw)
-        if data is None:
-            continue  # malformed or not a trial result.json (e.g. a job-level file)
-        reward = None
-        verifier_result = data.get("verifier_result")
-        if isinstance(verifier_result, dict) and isinstance(verifier_result.get("rewards"), dict):
-            reward = verifier_result["rewards"].get("reward")
-        exception_info = data.get("exception_info")
-        exception_type = exception_info.get("exception_type") if isinstance(exception_info, dict) else None
-        agent_result = data.get("agent_result") if isinstance(data.get("agent_result"), dict) else {}
-        agent_meta = agent_result.get("metadata") if isinstance(agent_result.get("metadata"), dict) else {}
-        # The adapter records the in-container Ouroboros outcome (reason_code/infra_failed) here.
-        # Harbor's own exception_info is null for a clean agent exit even when Ouroboros failed on a
-        # provider issue (e.g. reason_code="provider_unavailable"), so the truthful provider/infra
-        # signal lives in this summary, NOT in Harbor's exception_info.
-        adapter_summary = agent_meta.get("summary") if isinstance(agent_meta.get("summary"), dict) else {}
-        # The adapter's result.json summary carries reason_code/infra_failed but NOT the
-        # cancellation signal. captured_after_cancellation lives in the sibling run-summary,
-        # written by the adapter's teardown-snapshot path. It is the load-bearing signal that a
-        # terminal reason_code="provider_unavailable" is only a post-cancellation network-teardown
-        # artifact (the harness cuts container egress at the finish line, so the agent's own
-        # finalization/summary LLM calls die on DNS) rather than a real mid-run provider fault.
-        captured_after_cancellation = False
-        try:
-            run_summary_path = safe_join_under(job_dir, trial, "agent", "ouroboros-run-summary.json")
-            run_summary = json.loads(run_summary_path.read_text(encoding="utf-8"))
-            if isinstance(run_summary, dict):
-                captured_after_cancellation = bool(run_summary.get("captured_after_cancellation"))
-        except (OSError, ValueError):
-            pass
-        trials.append({
-            "task_name": data.get("task_name"),
-            "trial_name": data.get("trial_name"),
-            "reward": reward,
-            "exception_type": exception_type,
-            "reason_code": adapter_summary.get("reason_code"),
-            "infra_failed": bool(adapter_summary.get("infra_failed")),
-            # The runtime's own resource-rail truncation (USD rail / round cap / loop-local
-            # deadline / forced finalization), forwarded by the adapter summary, whose
-            # vocabulary is interpolated from result_index.RUNTIME_TRUNCATION_REASON_CODES.
-            # Without it a trial the per-task USD rail stopped is counted as a fair-shot
-            # wrong answer, which is a claim about capability that never happened.
-            "truncated": bool(adapter_summary.get("truncated")),
-            "resource_limit": adapter_summary.get("resource_limit") or {},
-            "captured_after_cancellation": captured_after_cancellation,
-            "cost_usd": agent_result.get("cost_usd"),
-            "turns": agent_meta.get("turns"),
-            "started_at": data.get("started_at"),
-            "finished_at": data.get("finished_at"),
-        })
-    if results is not None and not trials:
-        return None
-
-    def _reward_key(reward: object) -> str:
-        if reward in (1, 1.0, True):
-            return "1.0"
-        if reward in (0, 0.0, False):
-            return "0.0"
-        return "null" if reward is None else str(reward)
-
-    reward_distribution = collections.Counter(_reward_key(t["reward"]) for t in trials)
-    exception_histogram = collections.Counter(t["exception_type"] for t in trials if t["exception_type"])
-    reason_code_histogram = collections.Counter(t["reason_code"] for t in trials if t["reason_code"])
-    # The honest provider/rate-limit/infra signal combines THREE sources: a Harbor exception that is
-    # not a timeout (RuntimeError/ApiRateLimitError/NonZeroAgentExitCodeError), the adapter's
-    # infra_failed flag, OR an Ouroboros reason_code denoting a provider fault (which Harbor records
-    # as a clean reward-0 trial with exception_info=null). Without this a 429-driven failure is
-    # indistinguishable from a genuine wrong answer.
-    _timeout_types = {"AgentTimeoutError", "VerifierTimeoutError"}
-    # Both codes are real and grepped: loop.py:3185 (reroute + fallback exhausted) and
-    # loop_llm_call.py:630 (transport death). `rate_limited`/`provider_error` used to sit
-    # here too and the runtime has never emitted either — inert, but a hand-written claim
-    # about a vocabulary that lives elsewhere, which is exactly the defect this release fixed
-    # in RUNTIME_TRUNCATION_REASON_CODES. This set is a strict subset of it by construction.
-    _provider_reasons = {"provider_unavailable", "llm_api_error"}
-
-    def _failure_category(t: dict) -> str:
-        """Classify each trial into exactly one honest bucket (precedence matters).
-
-        'pass'           reward 1.0 -- verifier-confirmed success, regardless of Ouroboros's own
-                         terminal status (Ouroboros may self-report failed/provider_unavailable when
-                         a post-work finalization call dies on the harness network teardown, yet the
-                         work in the container already passed the external verifier).
-        'provider_infra' a provider/infra fault that PREVENTED a fair attempt: any non-timeout Harbor
-                         exception (setup timeout, nonzero exit, transport), infra_failed, OR a
-                         provider reason_code seen WITHOUT the post-cancellation flag (a genuine
-                         mid-run provider/network death).
-        'cancelled'      the agent was stopped by the harness before producing a real terminal: a
-                         Harbor wall-clock timeout, OR a provider reason_code stamped only during
-                         post-cancellation network teardown (captured_after_cancellation) -- the
-                         harness cut egress at the finish line, the agent's own finalization LLM call
-                         died on DNS, and the real outcome was masked.
-        'cost_truncated' the RUNTIME stopped the trial on its own resource rail (per-task USD
-                         reservation / round cap / loop-local deadline / forced finalization
-                         with an unabsorbed child) rather than on an answer. Not
-                         provider_infra (nothing was unavailable) and emphatically not 'genuine':
-                         'genuine' asserts a FAIR SHOT, and a trial cut off at $0.45 of actual
-                         spend by a worst-case reservation bound did not get one.
-        'genuine'        reward 0 having reached a real terminal (final_message / tool_failure / ...)
-                         -- a fair-shot wrong answer. NOTE: captured_after_cancellation is NOT used to
-                         route here; it is set broadly on teardown, including on trials that DID emit
-                         a final answer, so trusting it alone would wrongly excuse real wrong answers.
-        'other'          reward is null/other and none of the above.
-        """
-        if t["reward"] in (1, 1.0, True):
-            return "pass"
-        et = t.get("exception_type")
-        if et in _timeout_types:
-            return "cancelled"          # Harbor wall-clock timeout: cut off before finishing.
-        if et:
-            return "provider_infra"     # setup timeout / nonzero exit / transport: real infra fault.
-        if t.get("infra_failed"):
-            return "provider_infra"
-        if t.get("truncated") and t.get("reason_code") not in _provider_reasons:
-            # Runtime resource rail. Ordered AFTER the infra checks (an infra fault that also
-            # tripped a rail is still an infra fault) and BEFORE 'genuine'.
-            return "cost_truncated"
-        if t.get("reason_code") in _provider_reasons:
-            # Provider reason WITH the teardown flag == masked harness cancellation, not a real
-            # provider fault; WITHOUT it == a genuine mid-run provider/network death.
-            return "cancelled" if t.get("captured_after_cancellation") else "provider_infra"
-        if t["reward"] in (0, 0.0, False):
-            return "genuine"            # reached a real terminal with reward 0 -> wrong answer.
-        return "other"
-
-    categories = collections.Counter(_failure_category(t) for t in trials)
-    provider_or_infra_failures = categories["provider_infra"]
-    per_task: dict[str, dict] = collections.defaultdict(lambda: {"n": 0, "passed": 0})
-    for trial in trials:
-        bucket = per_task[trial["task_name"] or "?"]
-        bucket["n"] += 1
-        if trial["reward"] in (1, 1.0):
-            bucket["passed"] += 1
-    per_task_pass_rate = {
-        task: (b["passed"] / b["n"] if b["n"] else 0.0) for task, b in sorted(per_task.items())
-    }
-    costs = [t["cost_usd"] for t in trials if isinstance(t["cost_usd"], (int, float))]
-    ledger = {
-        "schema": "tb_disclosure_ledger.v1",
-        "run": dict(run_meta),
-        "n_trials": len(trials),
-        "n_tasks": len(per_task),
-        "reward_distribution": dict(reward_distribution),
-        "exception_histogram": dict(exception_histogram),
-        "reason_code_histogram": dict(reason_code_histogram),
-        "agent_timeout_count": int(exception_histogram.get("AgentTimeoutError", 0)),
-        "api_rate_limit_error_count": int(exception_histogram.get("ApiRateLimitError", 0)),
-        "provider_or_infra_failure_count": int(provider_or_infra_failures),
-        "wall_clock_cancellation_count": int(categories["cancelled"]),
-        "cost_truncated_count": int(categories["cost_truncated"]),
-        "genuine_failure_count": int(categories["genuine"]),
-        "exception_note": (
-            "Honest taxonomy: every reward-0 trial is exactly one of provider_or_infra_failure / "
-            "wall_clock_cancellation / cost_truncated / genuine_failure (reward-1 trials are 'pass'). "
-            "cost_truncated is the RUNTIME's own resource rail (per-task USD reservation, round cap, "
-            "context cap): nothing was unavailable and no answer was reached, so it is neither infra "
-            "nor a fair-shot wrong answer. agent_timeout_count "
-            "is the Harbor-named subset. A provider reason_code (e.g. provider_unavailable) only counts as "
-            "provider_or_infra when it was NOT a post-cancellation teardown artifact: the harness cuts "
-            "container egress at the finish line, so an agent's own finalization/summary LLM calls die on "
-            "DNS and get stamped provider_unavailable even though the task already passed or was merely cut "
-            "off by wall-clock -- those go to wall_clock_cancellation (captured_after_cancellation), NOT "
-            "provider_or_infra. genuine_failure_count is reward-0 given a fair shot (real wrong answers, "
-            "not provider artifacts and not wall-clock cut-offs)."
-        ),
-        "total_cost_usd": round(sum(costs), 4) if costs else None,
-        "per_task_pass_rate": per_task_pass_rate,
-        "trials": trials,
-    }
-    write_json(out_path, ledger)
-    print(
-        f"[run_tb] disclosure ledger: {len(trials)} trials, "
-        f"{ledger['agent_timeout_count']} AgentTimeoutError, "
-        f"{ledger['provider_or_infra_failure_count']} provider/infra, "
-        f"{ledger['wall_clock_cancellation_count']} wall-clock-cancelled, "
-        f"{ledger['cost_truncated_count']} cost-truncated, "
-        f"{ledger['genuine_failure_count']} genuine failures -> {out_path}"
+    return _write_ledger(
+        job_dir=job_dir, out_path=out_path, run_meta=run_meta,
+        parse_trial_payload=_parse_trial_payload, results=results,
     )
-    return ledger
 
 
 def classify_harbor_outcome(ledger: dict | None, returncode: int) -> tuple[str, int]:
@@ -1090,16 +928,27 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ``parser.error`` path, because those depend on the PARSED values.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", default=DEFAULT_DATASET)
+    parser.add_argument(
+        "--methodology",
+        default="tb2.1",
+        choices=["tb2.1", "frontier-harness-v1.1"],
+        help="benchmark methodology preset (default tb2.1; frontier-harness-v1.1 enables k=4, subagents, "
+             "ddgs+keenable web retrieval without OpenRouter server search, and build-timeout-multiplier=2.0)",
+    )
+    parser.add_argument("--dataset", default="")
     parser.add_argument("--model", default="", help="measured/declared model; or use --all-model to set every slot")
-    parser.add_argument("--k", type=int, default=5)
+    parser.add_argument("--k", type=int, default=None)
     parser.add_argument("--low-k-floor", type=int, default=5, help="k below this is graded local/low-confidence (debug_only at k=1) in report_grade (default 5).")
-    # `--n` names this option explicitly: it was argparse's abbreviation of it before
-    # `--no-force-build` made that prefix ambiguous.
     parser.add_argument("--n-concurrent", "--n", type=int, default=1)
     parser.add_argument("--task", action="append", default=[], help="optional include-task-name; repeatable")
     parser.add_argument("--safety-mode", default="light", choices=["full", "light", "off"],
                         help="LLM safety mode inside the task container (default light; off disables the LLM safety pass, deterministic guards stay)")
+    parser.add_argument("--task-review-mode", default="auto", choices=["off", "auto", "required"],
+                        help="in-container task result review mode (default auto, matching product default)")
+    parser.add_argument("--context-mode", default="", choices=["", "nano", "low", "max"],
+                        help="explicit working-context mode inside the container (nano|low|max)")
+    parser.add_argument("--websearch-backend", default="", choices=["", "auto", "ddgs"],
+                        help="built-in web_search backend inside the container (ddgs uses zero extra LLM)")
     parser.add_argument("--run-root", default="")
     parser.add_argument("--submission-root", default="")
     parser.add_argument("--settings-path", default="")
@@ -1112,7 +961,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--execute", action="store_true")
     add_force_build_option(parser)
     parser.add_argument("--setup-timeout-multiplier", type=float, default=1.0)
-    parser.add_argument("--build-timeout-multiplier", type=float, default=1.0)
+    parser.add_argument("--build-timeout-multiplier", type=float, default=None)
     parser.add_argument(
         "--allow-setup-build-multipliers",
         action="store_true",
@@ -1127,14 +976,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--disable-agent-web",
         dest="disable_agent_web",
         action="store_true",
-        default=True,
-        help="block the in-container agent's web/browser tools (default; reward-hacking guard)",
+        default=None,
+        help="block the in-container agent's web/browser tools (default on tb2.1; reward-hacking guard)",
     )
     parser.add_argument(
         "--allow-agent-web",
         dest="disable_agent_web",
         action="store_false",
-        help="LOCAL-only: allow the agent's web tools (NOT leaderboard-faithful)",
+        help="LOCAL-only: allow the agent's web tools (NOT TB2.1 leaderboard-faithful)",
     )
     parser.add_argument(
         "--all-model",
@@ -1151,10 +1000,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--review-effort",
         default=REVIEW_EFFORT_AUTO,
         choices=[REVIEW_EFFORT_AUTO, *EFFORT_SCALE],
-        help="reasoning effort for the in-task review under --all-model (default auto: no pin, the "
-             "reviewer runs at the declared OUROBOROS_EFFORT_TASK, or with none declared at the top of the "
-             "container's range: the forwarded OUROBOROS_EFFORT_MAX, else high, widened to a higher forwarded "
-             "task level; a tier pins the reviewer row)",
+        help="reasoning effort for the in-task review under --all-model (default auto: top of container effort range)",
+    )
+    parser.add_argument(
+        "--allow-subagents",
+        action="store_true",
+        help="leave schedule_subagent to the in-container agent (default: withheld on tb2.1, enabled on frontier-harness-v1.1)",
     )
     parser.add_argument(
         "--base-job-config",
@@ -1209,6 +1060,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    fh = args.methodology == "frontier-harness-v1.1"
+    if not args.dataset:
+        args.dataset = FRONTIER_HARNESS_DATASET if fh else DEFAULT_DATASET
+    if args.k is None:
+        args.k = 4 if fh else 5
+    if args.build_timeout_multiplier is None:
+        args.build_timeout_multiplier = 2.0 if fh else 1.0
+    if args.disable_agent_web is None:
+        args.disable_agent_web = not fh
+    if fh:
+        args.allow_subagents = True
+        args.allow_low_k = True
+        args.allow_setup_build_multipliers = True
+        if not args.websearch_backend:
+            args.websearch_backend = "ddgs"
+
     fixed_actor: dict[str, Any] = {}
     if args.all_model:
         fixed_actor = apply_all_model(
@@ -1220,6 +1087,8 @@ def main(argv: list[str] | None = None) -> int:
         args.light_model = args.all_model
     if not args.model:
         parser.error("either --model or --all-model is required")
+    if not args.light_model:
+        args.light_model = args.model
 
     validate_methodology(
         k=args.k,
@@ -1296,6 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
         dataset=args.dataset,
         extra={
             "outcome": "started",
+            "methodology": args.methodology,
             "k": int(args.k),
             "n_concurrent": int(args.n_concurrent),
             "timeout_multiplier": float(args.timeout_multiplier),
@@ -1303,6 +1173,10 @@ def main(argv: list[str] | None = None) -> int:
             "build_timeout_multiplier": float(args.build_timeout_multiplier),
             "resource_overrides": list(args.resource_override or []),
             "disable_agent_web": bool(args.disable_agent_web),
+            "allow_subagents": bool(args.allow_subagents),
+            "task_review_mode": args.task_review_mode,
+            "context_mode": args.context_mode,
+            "websearch_backend": args.websearch_backend,
             "all_model": args.all_model or "",
             # The measured models, recorded at ADMISSION so even a refused or crashed run names
             # what it was about to measure. These are post-`--all-model` values (the override
@@ -1358,7 +1232,7 @@ def main(argv: list[str] | None = None) -> int:
             metadata_text = leaderboard_metadata(
                 agent_name=args.agent_name, org_name=args.org_name, model=args.model,
                 light_model=args.light_model, disable_agent_web=bool(args.disable_agent_web),
-                settings=host_settings,
+                settings=host_settings, websearch_backend=args.websearch_backend,
             )
             # Typed provenance: the configured triad rows this container cannot run —
             # on the manifest, as a metadata comment, and (owner R40) said ONCE, loudly,
@@ -1398,9 +1272,14 @@ def main(argv: list[str] | None = None) -> int:
             execute=bool(args.execute),
             light_model=args.light_model,
             safety_mode=args.safety_mode,
+            task_review_mode=args.task_review_mode,
+            context_mode=args.context_mode,
+            websearch_backend=args.websearch_backend,
             setup_timeout_multiplier=args.setup_timeout_multiplier,
             build_timeout_multiplier=args.build_timeout_multiplier,
             disable_agent_web=bool(args.disable_agent_web),
+            allow_subagents=bool(args.allow_subagents),
+            override_storage_mb=32768 if fh else 0,
             base_job_config=pathlib.Path(args.base_job_config).expanduser() if args.base_job_config else None,
             agent_env=tuple(args.agent_env or []),
             verifier_env=tuple(args.verifier_env or []),
@@ -1409,9 +1288,6 @@ def main(argv: list[str] | None = None) -> int:
             job_config_path=run_root / f"agent_job_config.{invocation}.json",
             job_name=invocation,
         )
-        # Recorded from the ASSEMBLED config, not from `args`: the job config below is what the
-        # adapter reads, so binding the manifest to the same object is what keeps the recorded
-        # model and the executed model from ever drifting apart.
         augment_manifest(manifest, harbor_config)
         try:
             cmd, job_config = harbor_invocation(harbor_config)
@@ -1422,6 +1298,7 @@ def main(argv: list[str] | None = None) -> int:
             })
             print(f"[run_tb] REFUSED: invalid Harbor job config: {exc}", file=sys.stderr)
             return 1
+        augment_manifest(manifest, harbor_config, merged_job_config=job_config)
         job_dir.mkdir(parents=True, exist_ok=True)
         metadata_path.write_text(metadata_text, encoding="utf-8")
         own_job = harbor_job_dir(job_dir, job_config)

@@ -9,6 +9,7 @@ pipeline, not a claim about an iPhone WebView.
 from __future__ import annotations
 
 import json
+import os
 import re
 
 import pytest
@@ -294,6 +295,7 @@ COLUMNS = """work => {
     return {main_count: box('[data-nav-page="chat"] .unread-badge'), main_mark: box('[data-nav-page="chat"] .nav-mark'),
             count: box('#nav-projects-count'), header_mark: box('.nav-projects-facts .status-mark'),
             row_mark: box(`[data-project-id="${work}"] .status-mark`), kebab: box(`[data-project-id="${work}"] ~ .nav-project-kebab`),
+            row: box(`[data-project-id="${work}"]`),
             add: box('#nav-projects-add'), chevron: box('#nav-projects-toggle .nav-chevron')};
 }"""
 
@@ -333,11 +335,10 @@ def test_main_and_the_projects_header_share_the_rows_columns(nav_ui, tmp_path):
         assert seen['main_mark'] and seen['row_mark'], (case, facts)
         middle = (seen['main_mark']['left'] + seen['main_mark']['right']) / 2
         assert (seen['row_mark']['left'] + seen['row_mark']['right']) / 2 == pytest.approx(middle, abs=0.5), (case, facts)
-    for case in ('mouse', 'narrow'):  # + keeps the ⋯ column whole, the narrowest sidebar included
-        seen = facts[case]
-        assert seen['add'] and seen['kebab'], (case, facts)
-        assert (seen['add']['left'] + seen['add']['right']) / 2 == pytest.approx(
-            (seen['kebab']['left'] + seen['kebab']['right']) / 2, abs=0.5), (case, facts)
+    for case in ('mouse', 'narrow'):  # + keeps its place, 16px in from the rows' end, the narrowest sidebar included;
+        seen = facts[case]               # the rows keep no ⋯ column under it (R1)
+        assert seen['add'] and seen['row'], (case, facts)
+        assert (seen['add']['left'] + seen['add']['right']) / 2 == pytest.approx(seen['row']['right'] - 16, abs=0.5), (case, facts)
     assert facts['touch']['add'] and facts['touch']['chevron'] is None, facts
 
 
@@ -374,8 +375,8 @@ def test_the_picture_on_ouroboross_card_says_a_projects_wait_and_main_keeps_its_
             expect()(main).to_have_accessible_name(
                 re.compile(r'^Ouroboros Main Chat\s*·\s*Something in a project waits for you$'))
             # The waiting Project's own line: the sentence of its state while the read carries no words of the
-            # question, the question's opening words once it does (one line, cut by the row's width, the room's
-            # primary ink), and the row's name ends with the same words.
+            # question, the question's opening words once it does (one line, cut by the row's width, the owner's-turn
+            # amber, R4), and the row's name says the same words (what its time is may follow them, T3).
             row = page.locator(f'[data-project-id="{asking}"]')
             line = """el => ({text: el.textContent, kind: el.dataset.kind, ink: getComputedStyle(el).color,
                            oneLine: el.getBoundingClientRect().height <= parseFloat(getComputedStyle(el).lineHeight) + 1,
@@ -384,7 +385,7 @@ def test_the_picture_on_ouroboross_card_says_a_projects_wait_and_main_keeps_its_
             sync(snapshot(asking=[asking], question=QUESTION))
             facts[width]['asked'] = row.locator('.nav-project-says').evaluate(line)
             facts[width]['askedName'] = row.get_attribute('aria-label')
-            facts[width]['ink'] = token(page, '--text-primary')
+            facts[width]['ink'] = token(page, '--status-warn-fg')
             # A read that vouches for its questions drops the one it no longer lists (a read that does not keeps it).
             answered = dict(current_questions=[], current_questions_complete=True)
             sync({**snapshot(unread=[asking]), **answered})
@@ -418,7 +419,7 @@ def test_the_picture_on_ouroboross_card_says_a_projects_wait_and_main_keeps_its_
         asked = seen['asked']
         assert (asked['text'], asked['kind']) == (QUESTION_WORDS, 'ask'), facts
         assert asked['oneLine'] and asked['inside'] and asked['ink'] == seen['ink'], facts
-        assert seen['askedName'].endswith(f' · {QUESTION_WORDS}'), facts
+        assert f'{seen["askedName"]} · '.count(f' · {QUESTION_WORDS} · ') == 1, facts
         assert seen['answeredLine'] == '', facts
         assert not seen['unread']['drawn'] and seen['unreadWords'] == '', facts
         assert seen['unreadTitle'] == 'Main Ouroboros chat', facts
@@ -518,8 +519,10 @@ STATUS = """menu => {
     const line = body.firstElementChild;
     if (!line?.matches('.project-row-menu-status')) throw new Error('the first element of the menu is not its status line: ' + line?.className);
     const mark = line.querySelector('.status-mark');
-    return {role: line.getAttribute('role'), words: line.textContent, word: line.querySelector('.project-row-menu-word')?.textContent,
-            shape: mark?.dataset.shape, hue: mark?.dataset.hue, name: menu.getAttribute('aria-label'),
+    const when = line.nextElementSibling?.matches('.project-row-menu-when') ? line.nextElementSibling.textContent : '';
+    return {role: line.getAttribute('role'), words: line.textContent, word: line.querySelector('.project-row-menu-word')?.textContent, when,
+            shape: mark?.dataset.shape, hue: mark?.dataset.hue,
+            name: document.getElementById(menu.getAttribute('aria-labelledby'))?.textContent ?? menu.getAttribute('aria-label'),
             items: [...menu.querySelectorAll('[role="menuitem"]')].map(i => i.dataset.prm),
             focused: document.activeElement.dataset.prm || document.activeElement.className,
             box: (({left, top}) => ({left, top}))(menu.getBoundingClientRect())};
@@ -570,7 +573,7 @@ def test_a_rows_menu_opens_by_right_click_or_keyboard_and_says_the_rows_state(na
     assert right['role'] == 'none' and right['items'] == ['pin', 'rename', 'folder', 'delete'] and right['focused'] == 'pin', facts
     assert (right['shape'], right['hue'], right['word']) == ('moving', 'unread', 'Working'), facts
     assert right['words'] == 'Working · new messages', facts
-    assert right['name'] == f'Actions for {name} · Working · new messages', facts
+    assert right['when'] and right['name'] == f'Actions for {name} · Working · new messages · {right["when"]}', facts
     assert abs(right['box']['left'] - point[0]) <= 1 and abs(right['box']['top'] - point[1]) <= 1, facts
     assert facts['right_aria']['row'] == [None, None] and facts['right_back'] == working, facts
     keyboard = facts['keyboard']
@@ -669,3 +672,97 @@ def test_the_consciousness_chip_says_a_campaign_by_its_word_and_paints_no_tone(n
     assert facts['mark'] == 'none', 'a campaign that goes on by itself draws no mark, never amber'
     assert facts['label'] == 'Consciousness: Off: no own wakes. · evolution campaign running', facts
     print(json.dumps(facts))
+
+
+
+
+# Main's card at rest and while Main works (C1, owner 28.11; DESIGN §10 "Navigation"). The card's text and what it
+# says in its name: the parts' boxes, whether Main Chat is drawn, and the count.
+CARD = """() => {
+    const card = document.querySelector('.nav-row-main');
+    const box = (el) => (({top, bottom, height}) => ({top, bottom, height}))(el.getBoundingClientRect());
+    const label = card.querySelector('.nav-ouro-line1 > .nav-row-label'), work = card.querySelector('.nav-ouro-work');
+    return {card: box(card), name: box(card.querySelector('.nav-ouro-name')), label: box(label),
+            drawn: getComputedStyle(label).position !== 'absolute', words: label.textContent,
+            work: work.hidden ? null : box(work), count: card.querySelector('.unread-badge')?.textContent || ''};
+}"""
+LANGUAGE = """async (entries) => (await import('/static/modules/i18n.js')).applyPayload(
+    entries ? {language: 'fr', english: false, revision: 9, entries} : {language: '', english: true, entries: {}})"""
+# An artificial translation of Main Chat, longer than any of the card's lines.
+LONG_PLACE = {'Main Chat': {'text': 'Discussion principale de la maison'}}
+WORK = 'Tidy the release notes for the winter build'
+
+
+def main_work(title, main_revision):
+    """A state with Main's own work, named ``title`` (none when empty), and Main's room at ``main_revision``."""
+    body = snapshot(main_revision=main_revision)
+    rows = [dict(activity_id='main-work', root_task_id='main-work', chat_id=1, kind='direct_chat', phase='working')] \
+        if title else []
+    body['active_chat_activities'] = rows
+    body.update(work_fields(rows, raw={'main-work': {'title': title}} if title else None))
+    return body
+
+
+def test_mains_card_keeps_its_height_when_main_starts_work_at_any_width_count_or_language(nav_ui, tmp_path):
+    """What Main is doing takes Main Chat's place on a narrow card and stands under the name on a wide one, and the
+    card keeps its height either way, so the Projects under it never move: at the narrowest sidebar, in the band where
+    99+ leaves Main Chat no room beside the name (296 px: it was 11.56 px taller while Main worked; a card with a count
+    is narrow there), on a wide card and in the phone drawer, in both themes, for English and for a translation longer
+    than any line (it was 14.19 px taller at rest). Main Chat stays in the card's name for readers while Main works."""
+    ui = nav_ui
+    facts = {'engine': ui['engine']}
+    evidence = os.environ.get('OUROBOROS_UI_EVIDENCE_DIR')
+    band = ('296px', '300px', '304px', '310px')
+    cases = ((False, 1280, ('280px', *band, '420px'), 'dark'), (False, 1280, ('296px', '310px', '420px'), 'light'),
+             (True, 320, ('',), 'dark'), (True, 320, ('',), 'light'), (True, 390, ('',), 'dark'))
+    for touch, viewport, sidebars, theme in cases:
+        for language, entries in (('en', None), ('long', LONG_PLACE)):
+            page, sync = open_app(ui, viewport, 844, main_work('', None), touch=touch,
+                                  init=(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})",))
+            try:
+                drawer = "() => window.__ouroLayers.top() === 'drawer'"
+                if touch:
+                    page.locator('#page-chat [data-mobile-nav-toggle]').click()
+                    page.wait_for_function(drawer)
+                page.locator('#primary-sidebar [data-nav-page="files"]').click()  # away from Main its count shows
+                page.locator('#page-files.active').wait_for()
+                if touch:
+                    page.locator('#page-files [data-mobile-nav-toggle]').click()
+                    page.wait_for_function(drawer)
+                    rest(page)
+                page.evaluate(LANGUAGE, entries)
+                card = page.locator('#primary-sidebar .nav-row-main')
+                for sidebar in sidebars:
+                    if sidebar:
+                        page.evaluate("w => document.documentElement.style.setProperty('--sidebar-width', w)", sidebar)
+                    key = f'{theme}-{viewport}{sidebar}-{language}'
+                    seen = facts[key] = {}
+                    for state, title in (('rest', ''), ('work', WORK)):
+                        sync(main_work(title, 120))
+                        seen[state] = page.evaluate(CARD)
+                        expect()(card).to_have_accessible_name(re.compile(rf'^Ouroboros {re.escape(seen[state]["words"])}'))
+                        if evidence:
+                            card.screenshot(path=os.path.join(evidence, f'main-card-{ui["engine"]}-{key}-{state}.png'),
+                                            animations='disabled')
+            finally:
+                save_evidence(tmp_path, f'nav-main-card-{ui["engine"]}', facts)
+                page.close()
+    heights = {key: seen['rest']['card']['height'] for key, seen in facts.items() if key != 'engine'}
+    for key, seen in facts.items():
+        if key == 'engine':
+            continue
+        before, busy = seen['rest'], seen['work']
+        assert before['count'] == '99+' and before['work'] is None and busy['work'], (key, seen)
+        assert busy['card']['height'] == pytest.approx(before['card']['height'], abs=0.01), (key, seen)
+        twin = key[:-len('-long')] + '-en' if key.endswith('-long') else key[:-len('-en')] + '-long'
+        assert before['card']['height'] == pytest.approx(heights[twin], abs=0.01), (key, twin, heights)
+        if before['label']['top'] >= before['name']['bottom'] - 0.5:  # a narrow card: what Main does takes its line
+            assert not busy['drawn'] and busy['work']['top'] == pytest.approx(before['label']['top'], abs=0.01), (key, seen)
+        else:  # a wide card keeps Main Chat beside the name while Main works, what it does under them
+            assert busy['drawn'] and busy['label']['top'] < busy['name']['bottom'], (key, seen)
+            assert busy['work']['top'] >= busy['name']['bottom'] - 0.5, (key, seen)
+    narrow = {key for key, seen in facts.items() if key != 'engine'
+              and seen['rest']['label']['top'] >= seen['rest']['name']['bottom'] - 0.5}
+    assert {'dark-1280280px-en', 'dark-320-en', 'light-320-long', 'dark-390-en', *(f'{theme}-1280{width}-en'
+            for theme in ('dark', 'light') for width in ('296px', '310px'))} <= narrow, (narrow, facts)
+    assert not {'dark-1280420px-en', 'light-1280420px-en'} & narrow, (narrow, facts)

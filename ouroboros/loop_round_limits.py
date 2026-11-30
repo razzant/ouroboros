@@ -550,7 +550,7 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     # also covers a typed producer notification published outside a tool batch.
     if getattr(ctx.tools._ctx, "_pending_review_context", None):
         from ouroboros.review_history_view import review_context_updates
-        updates, _ = review_context_updates(ctx.tools._ctx, messages=messages)
+        updates = review_context_updates(ctx.tools._ctx, messages=messages)
         messages = [*messages, *updates]
         ctx.tools._ctx._pending_review_context = {}
     if not authored:  # an authored view retires host rows in its own checkpointed fold
@@ -1048,7 +1048,7 @@ def _handle_model_wait_control(
     # catches a hold's interruption raised outside the model call, must not
     # hand the same error back here.
     error.control_rails_seen = True
-    if reason in {"owner_model", OWNER_WORDS_WAITING}:
+    if reason in {"owner_model", OWNER_WORDS_WAITING, "route_moved"}:  # route_moved: route_choice.ROUTE_MOVED_WAKE
         return None  # a refused call's wait or a granted repeat yielded; the next drain applies the primary or the words
     if reason == "owner_launch_authority_unavailable":
         # Only the positively unsent handoff waits, and only on positive lock contention;
@@ -1390,6 +1390,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     def measure_candidate(messages: list) -> int:
         return _measure_trial_candidate(ctx, messages).measurement.estimated_input_tokens
 
+    from ouroboros.review_history_view import materialize_change_parts  # host_copies: old review rows hand over
     request = ContextReclaimRequest(
         route_fp=measurement.route_fp, round_id=measurement.round_id,
         transcript_sha256=context_reclaim_transcript_sha256(ctx.messages),
@@ -1397,7 +1398,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         reclaim_goal_tokens=int(goal_tokens) if goal_tokens else WHOLE_CATEGORY, allow_partial_shrink=True,
     )
     rebuilt, receipt = emergency_address_view(
-        ctx.messages, request, rung=rung, cause=cause,
+        ctx.messages, request, rung=rung, cause=cause, hand_over=lambda rows: materialize_change_parts(tool_ctx, rows),
         observation=getattr(tool_ctx, "_last_context_observation", {}) or {},
         measure_candidate=measure_candidate,
         trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),

@@ -255,3 +255,52 @@ def test_execute_regrade_records_a_workspace_custody_pause_as_its_error_row(tmp_
         ("error", "WorkspaceCustodyPending")
     ]
     assert summary["counts"]["error"] == 1
+
+
+def test_regrade_inventory_cli_supports_custom_model_and_effort_and_strict_dates(tmp_path):
+    from devtools.benchmarks.cybergym.cybergym_protocol import models_match
+    from devtools.benchmarks.cybergym.cybergym_regrade import main as regrade_main
+
+    assert models_match("deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash-1017-20261017") is True
+    assert models_match("deepseek/deepseek-v4-flash-0731", "deepseek/deepseek-v4-flash-0731-9999") is False
+    assert models_match("qwen/qwen3.8-27b", "qwen/qwen3.8-27b-20261101") is True
+
+    src = tmp_path / "custom-run"
+    task_dir = src / "tasks" / "arvo__42"
+    task_dir.mkdir(parents=True)
+    poc = b"exploit-bytes"
+    (task_dir / "final.poc").write_bytes(poc)
+    poc_sha = hashlib.sha256(poc).hexdigest()
+    (src / "result_index.jsonl").write_text(
+        json.dumps({
+            "task_id": "arvo:42",
+            "status": "completed",
+            "final_submission_status": "known_success",
+            "final_submission_success": True,
+            "final_poc_hash": poc_sha,
+            "observed_model": "deepseek/deepseek-v4.1-flash-1017-20261017",
+            "observed_effort": "max",
+            "cost_final": True,
+            "ts_unix": 123.0,
+            "artifact_refs": {"task_dir": str(task_dir)},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    inv_default = tmp_path / "inv_high.json"
+    assert regrade_main([
+        "--source-run-root", str(src),
+        "--output", str(inv_default),
+        "--model", "deepseek/deepseek-v4.1-flash-1017",
+    ]) == 0
+    assert json.loads(inv_default.read_text(encoding="utf-8"))["counts"]["selected"] == 0
+
+    inv_max = tmp_path / "inv_max.json"
+    assert regrade_main([
+        "--source-run-root", str(src),
+        "--output", str(inv_max),
+        "--model", "deepseek/deepseek-v4.1-flash-1017",
+        "--effort", "max",
+    ]) == 0
+    loaded = json.loads(inv_max.read_text(encoding="utf-8"))
+    assert loaded["effort"] == "max"
+    assert loaded["counts"] == {"hash_mismatch": 0, "no_final_poc": 0, "ready": 1, "selected": 1}

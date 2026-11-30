@@ -77,14 +77,16 @@ def owner_row_standing(row) -> str:
     return "context" if carrier in _BACKGROUND_CARRIERS or carrier.startswith("went to ") else "tree"
 
 
-def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
+def helper_owner_rows_in_system(ctx, messages, system=None, notice=None) -> dict[str, str]:
     """Exact row identities in the helper's rendered owner-word fragment, at its system slot.
 
     The memory renderer puts these words first in the room; the system composer
     puts the room immediately after its captured dynamic head. The accepted send
     holds that system text in the layout its own lane produced: the leading system
     row's blocks, the one string a string-system lane folded them into, a native
-    request's top-level ``system`` blocks, or the OpenAI-family split of that row.
+    request's top-level ``system`` blocks, the OpenAI-family split of that row, or a
+    local server's one system row with its notice, where the send's insertion fact
+    ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
     Only the composed text at that layout's own position attests the placement; a
     printout of a stamp does not, and any other layout attests nothing.
     """
@@ -111,12 +113,13 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
     def folded_matches(folded, composed):
         """Whether a string system row is this lane's own fold of the composed text blocks.
 
-        One join is the local lane's (``llm_local``: a blank line between blocks); the other is
-        the no-separator fold of a lane that flattens block lists into text. A lane that
-        reorders, trims or adds to the blocks matches neither, and ordinary delivery stays.
+        The joins are the built-in lane's (``llm_local``: a blank line between blocks), native
+        Ollama's (``llm_ollama_wire._content_rows``: one newline) and the no-separator fold of a
+        lane that flattens block lists into text. A lane that reorders, trims or adds to the
+        blocks matches none, and ordinary delivery stays.
         """
         texts = block_texts(composed)
-        return bool(texts) and folded in {"\n\n".join(texts), "".join(texts)}
+        return bool(texts) and folded in {"\n\n".join(texts), "\n".join(texts), "".join(texts)}
 
     def split_matches(composed, rows):
         """Whether the sealed rows are the OpenAI-family ``before_task`` split of the composed message.
@@ -140,6 +143,28 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
                    and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
                    for index, row in enumerate(rows[:lead + 1]))
 
+    def local_matches(composed, rows):
+        """Whether the sealed rows open with the local projection of the composed message its insertion
+        fact ``notice`` names (``llm_messages.project_local_system_prefix``): its one system row, as blocks
+        or one lane's fold of them, then the user row the fact names, opened by the same notice under the
+        same end line, whose first end line closes the body the composed message restores, before the
+        task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
+        from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
+
+        if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
+            return False
+        system, opened = rows[:2]
+        texts = block_texts(opened.get("content"))
+        bounds = local_notice_body(texts[0], notice) if texts else None
+        sent, moved, placed = project_local_system_prefix([composed], end=notice["end"]) if bounds else ([], 0, None)
+        if not moved or placed["chars"] != notice["chars"] or not texts[0].startswith(sent[1]["content"]):
+            return False
+        content, kept, after = system.get("content"), sent[0]["content"], texts[0][notice["chars"]:]
+        same = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
+        return (same and system.get("role") == "system" and opened.get("role") == "user"
+                and texts[0].find("\n" + notice["end"], bounds[0] - 1) == bounds[1]  # a reader's end is the host's
+                and (after == "" if notice.get("part") == "alone" else after.startswith("\n\n")))
+
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
     if not getattr(core, "memory_view_json", "") or core.section_task_id != getattr(ctx, "task_id", None):
@@ -158,9 +183,10 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
         if leading is not None:
             content = leading.get("content")
             if isinstance(content, str):  # a string-system lane folded the declared blocks into one string
-                placed = folded_matches(content, composed.get("content"))
+                placed = folded_matches(content, composed.get("content")) or local_matches(composed, rows)
             else:
-                placed = last_text(content) == composed_tail or split_matches(composed, rows)
+                placed = (last_text(content) == composed_tail or split_matches(composed, rows)
+                          or local_matches(composed, rows))
         else:  # a native lane carries the request's system text outside the message list
             placed = last_text(system) == composed_tail
         if not placed:
@@ -225,7 +251,8 @@ def _historical_anchor(ctx, observation, roots, task_id, *, birth=False):
                     # A native lane keeps the system text outside the message list; the recorded source holds it.
                     native_system = sealed.get("system")
                     owner_rows = helper_owner_rows_in_system(
-                        ctx, physical, native_system if isinstance(native_system, list) else None)
+                        ctx, physical, native_system if isinstance(native_system, list) else None,
+                        manifest.get("local_notice"))
                 break
             except EvidenceUnavailable as exc:
                 unlocated = exc

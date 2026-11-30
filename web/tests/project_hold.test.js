@@ -337,7 +337,8 @@ test("a named work with a focus line: the summary carries its name and focus, an
     assert.equal(second(summary), 'Tidy the release notes', "the work's own name first");
     assert.equal(second({ ...summary, name: '' }), 'Reading the changelog', 'its focus when it has no name');
     assert.equal(second({ ...summary, name: '', focus: '' }), hold.label, 'its line when it has neither');
-    assert.equal(second({ ...summary, mark: 'pause', word: 'Paused' }), 'Paused · Tidy the release notes', 'paused: the word first');
+    assert.equal(second({ ...summary, mark: 'pause', word: 'Paused' }), 'Tidy the release notes',
+        'paused: the same line, its two bars and the card\'s words say Paused (owner 28.11, R5)');
     assert.equal(second({ ...summary, mark: 'ring' }), null, 'unconfirmed: no line');
     assert.equal(second(null), null, 'at rest: no line');
     assert.equal(nodes['.nav-ouro-work'].textContent, '');

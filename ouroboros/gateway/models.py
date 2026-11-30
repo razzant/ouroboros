@@ -799,7 +799,7 @@ async def api_local_model_start(request: Request) -> JSONResponse:
         source = body.get("source", "").strip()
         filename = body.get("filename", "").strip()
         port = int(body.get("port", 8766))
-        n_gpu_layers = int(body.get("n_gpu_layers", -1))
+        n_gpu_layers = -1 if body.get("n_gpu_layers") in (None, "") else int(body["n_gpu_layers"])  # blank: Auto
         n_ctx = int(body.get("n_ctx", 0))
         chat_format = body.get("chat_format", "").strip()
 
@@ -815,15 +815,48 @@ async def api_local_model_start(request: Request) -> JSONResponse:
         from ouroboros.local_model import get_manager, _get_runtime_hint
         mgr = get_manager()
 
-        if mgr.is_running:
-            return JSONResponse({"error": "Local model server is already running"}, status_code=409)
+        # One launch at a time, from here until its start has returned: also while it checks the runtime and lists or
+        # downloads its files, before its status says so (Astra r6/r7 A5).
+        if not mgr.claim_launch():
+            refusal = ("Local model server is already running" if mgr.get_status() == "ready"
+                       else "The local model is already starting. Wait for it, or Stop it first.")
+            return JSONResponse({"error": refusal}, status_code=409)
 
-        # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
-        # This prevents users from waiting through a large download only to hit an
-        # install error at the end.
-        # Run in a thread to avoid blocking the async event loop (subprocess.run, 15s timeout).
-        runtime_ok = await asyncio.to_thread(mgr.check_runtime)
-        if not runtime_ok:
+        # The claim is the worker's once it runs. A worker never handed over (a thread that could not start) leaves it
+        # to this handler, and the pool's late run of that work then launches nothing (Astra r8 A5).
+        handover, phase = threading.Lock(), ["queued"]
+
+        def launch() -> str | None:
+            """The claimed launch in one worker, which frees the claim when it ends: a request that goes away neither
+            stops it nor frees its claim early (Astra r5 C4). None: llama-cpp-python is missing."""
+            with handover:
+                if phase[0] == "given back":
+                    return None  # its Start already answered an error and gave the claim back
+                phase[0] = "running"
+            try:
+                # Preflight: check llama-cpp-python is installed BEFORE downloading the model.
+                # This prevents users from waiting through a large download only to hit an
+                # install error at the end.
+                if not mgr.check_runtime():
+                    return None
+                model_path = mgr.download_model(source, filename)
+                mgr.start_server(model_path, port=port, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx,
+                                 chat_format=chat_format, source=source, filename=filename, runtime_checked=True)
+                return model_path
+            finally:
+                mgr.release_launch()
+
+        # The runtime check (subprocess.run, 15 s), a slow download and the GPU check (a process of its own, up to
+        # 15 s): never on the event loop.
+        try:
+            model_path = await run_sync_to_completion(launch)
+        except BaseException:
+            with handover:
+                if phase[0] == "queued":
+                    phase[0] = "given back"
+                    mgr.release_launch()
+            raise
+        if model_path is None:
             return JSONResponse(
                 {
                     "error": "runtime_missing",
@@ -835,12 +868,6 @@ async def api_local_model_start(request: Request) -> JSONResponse:
                 },
                 status_code=412,
             )
-
-        # Download can be slow, run in thread to not block the async event loop
-        model_path = await asyncio.to_thread(mgr.download_model, source, filename)
-
-        mgr.start_server(model_path, port=port, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx,
-                         chat_format=chat_format, source=source, filename=filename)
         return JSONResponse({"status": "starting", "model_path": model_path})
     except Exception as e:
         return json_exception(e)
@@ -849,7 +876,9 @@ async def api_local_model_start(request: Request) -> JSONResponse:
 async def api_local_model_stop(request: Request) -> JSONResponse:
     try:
         from ouroboros.local_model import get_manager
-        get_manager().stop_server()
+        # A loading server can take its whole grace to exit (10 s, then a kill and 5 s): never on the event loop.
+        if failure := await asyncio.to_thread(get_manager().stop_server):  # it outlived its kill (Astra r7)
+            return json_error(failure, 500)
         return JSONResponse({"status": "stopped"})
     except Exception as e:
         return json_exception(e)

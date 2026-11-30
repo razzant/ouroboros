@@ -871,7 +871,7 @@ def test_the_terminal_payload_carries_resumable_and_one_line_per_continued_try()
                  "session": None, "workspace": {"kind": "in_place", "root": "/w"}}
     receipts = [
         {"tryIndex": 2, "attemptId": "a01", "carrier": "native_moved", "cause": "vendor_limit",
-         "from": {"runId": "run-1", "attemptId": "a01", "profileId": "proton0"}, "to": {"profileId": "proton00"},
+         "from": {"runId": "run-1", "attemptId": "a01", "profileId": "pool-0"}, "to": {"profileId": "pool-00"},
          "workspace": "same_root", "memory": "full", "instructions": "as_sent", "reingestedTokens": 41000,
          "observedModel": "claude-fable-5-1", "modelMismatch": False, "identityCheck": "matched_before_effects",
          "inputDelivery": "confirmed"},
@@ -887,7 +887,7 @@ def test_the_terminal_payload_carries_resumable_and_one_line_per_continued_try()
     assert payload["resumable"] == resumable
     native, packet = payload["continuity"]
     assert native.startswith("try 2 (a01): native_moved after vendor_limit;")
-    assert "profile proton0 -> proton00" in native and "memory full" in native
+    assert "profile pool-0 -> pool-00" in native and "memory full" in native
     assert "model claude-fable-5-1" in native and "re-read 41000 tokens" in native and "MISMATCH" not in native
     assert "of run run-0" in packet and "model unattested" in packet and "MODEL MISMATCH" in packet
     for flag in ("different root", "identity mismatch_after_possible_effects",

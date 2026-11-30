@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import contextlib
+import contextvars
 import functools
 import inspect
 import logging
@@ -13,16 +14,16 @@ import time
 from typing import Any, Optional
 
 log = logging.getLogger(__name__)
+_ACCEPTED_READ_CLOCK: contextvars.ContextVar[bool] = contextvars.ContextVar("caller_accepted_read_clock", default=False)
 
 
 def caller_deadline_scoped(function):
     """Carry caller-owned absolute bounds through preparation and all recovery sends.
 
-    The caller subtracts its finalization reserve once. ``caller_deadline_ts`` also
-    ends the caller's wait, so an accepted operation is cancelled at it;
-    ``caller_dispatch_deadline_ts``, a helper's send window, only refuses new sends
-    and narrows their sockets. Relative socket timeouts never create an execution
-    deadline; absent bounds preserve existing defaults.
+    ``caller_deadline_ts`` ends the caller's wait and bounds an accepted stream;
+    ``caller_dispatch_deadline_ts``, a send gate (Main's reserve cutoff or a helper's
+    send window), refuses new sends and narrows helper sockets while letting a two-clock
+    Main send keep its accepted read horizon up to ``caller_deadline_ts``.
     """
     signature = inspect.signature(function)
 
@@ -31,7 +32,12 @@ def caller_deadline_scoped(function):
         from ouroboros.model_wait import calendar_scope, execution_deadline_scope
 
         values = signature.bind(*args, **kwargs).arguments
+        has_cal = values.get("caller_deadline_ts") is not None
+        has_disp = values.get("caller_dispatch_deadline_ts") is not None
         with contextlib.ExitStack() as stack:
+            if has_cal or has_disp:
+                tok = _ACCEPTED_READ_CLOCK.set(has_cal and has_disp)
+                stack.callback(_ACCEPTED_READ_CLOCK.reset, tok)
             execution = values.get("caller_execution_deadline")
             for key, dispatch_only in (("caller_deadline_ts", False), ("caller_dispatch_deadline_ts", True)):
                 if values.get(key) is not None:
@@ -62,18 +68,42 @@ def physical_dispatch_timeout(explicit: Any = None) -> Any:
     custody if an already-dispatched request outlives its logical wait.
     """
     from ouroboros.llm_attempt import require_physical_dispatch_window
+    from ouroboros.model_wait import accepted_operation_scope, dispatch_deadline_remaining_sec
 
-    remaining = require_physical_dispatch_window()
+    send_remaining = require_physical_dispatch_window()
+    remaining = send_remaining
+    if _ACCEPTED_READ_CLOCK.get():
+        with accepted_operation_scope():
+            remaining = dispatch_deadline_remaining_sec()
     if remaining is None:
         return explicit
     import httpx
 
     if isinstance(explicit, httpx.Timeout):
+        def _bound_phase(phase: str, value: Any) -> Any:
+            cap = remaining if phase == "read" or send_remaining is None else send_remaining
+            return cap if value is None else min(value, cap)
+
         return httpx.Timeout(**{
-            phase: remaining if value is None else min(value, remaining)
+            phase: _bound_phase(phase, value)
             for phase, value in explicit.as_dict().items()
         })
     return min(llm_transport_timeout_sec(explicit), remaining)
+
+
+def main_deadline_kwargs(deadline_ts: Any, reserve_sec: Any, letter: Any = None) -> dict:
+    """Two-clock Main LLM kwargs: ``caller_deadline_ts`` = hard deadline, ``caller_dispatch_deadline_ts`` = send gate."""
+    out: dict[str, Any] = {"caller_deadline_ts": None if deadline_ts is None else float(deadline_ts)}
+    bounds = []
+    if deadline_ts is not None:
+        bounds.append(float(deadline_ts) - float(reserve_sec or 0.0))
+    if letter is not None:
+        ld = letter.dispatch_deadline()
+        if ld is not None:
+            bounds.append(float(ld))
+    if bounds:
+        out["caller_dispatch_deadline_ts"] = min(bounds)
+    return out
 
 
 def caller_deadline_arguments(deadline_at: Any, execution_deadline: Any, *, reserve_sec: float = 0.0,
@@ -536,3 +566,138 @@ def deadline_expired(ctx) -> bool:
     if parse_deadline_ts(meta.get("deadline_at")) is None:
         return False
     return deadline_remaining_sec(ctx) <= 0
+
+
+def accepted_stream_window() -> tuple[Optional[float], Optional[str]]:
+    """Pure in-memory ``(remaining_sec, expired_reason)`` for an already-accepted HTTP stream.
+
+    Reads ``_CALENDAR`` (``caller_deadline_ts``) and the active ``ModelWaitOwner``'s task
+    calendar deadline and execution ceiling, ignoring ``_DISPATCH`` and ``_LOGICAL`` (so
+    helper send windows and logical review/tool waits keep late-result custody intact).
+    """
+    from ouroboros.model_wait import _CALENDAR, current_model_wait
+
+    best: Optional[tuple[float, str]] = None
+
+    def narrow(sec: Optional[float], reason: str) -> None:
+        nonlocal best
+        if sec is None:
+            return
+        clamped = max(0.0, float(sec))
+        if best is None or clamped < best[0]:
+            best = (clamped, reason)
+
+    owner = current_model_wait()
+    if owner is not None and owner.closed:
+        return 0.0, "task_ended"
+    deadlines: list[Any] = list(_CALENDAR.get())
+    if owner is not None:
+        metadata = getattr(owner.tool_context, "task_metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = owner.task.get("metadata") or {}
+        contract = owner.task.get("task_contract") or {}
+        deadlines.extend((owner.task.get("deadline_at"), metadata.get("deadline_at"), contract.get("deadline_at")))
+        if owner.owner_control is None:
+            narrow(owner.execution_window_remaining(), "absolute_ceiling")
+    for bound in deadlines:
+        if bound:
+            narrow(seconds_until(bound), "deadline")
+    if best is None:
+        return None, None
+    return best[0], (best[1] if best[0] <= 0.0 else None)
+
+
+def review_deadline_reserve_exhausted(ctx: Any) -> Optional[dict]:
+    """Non-None when the task's remaining calendar/execution window is inside ``FINALIZATION_GRACE_SEC``."""
+    from ouroboros.config import get_finalization_grace_sec
+    from ouroboros.model_wait import current_model_wait, explicit_execution_window_remaining
+
+    owner = current_model_wait()
+    meta = getattr(ctx, "task_metadata", None)
+    contract = getattr(ctx, "task_contract", None)
+    raw_cal = (
+        (meta.get("deadline_at") if isinstance(meta, dict) else None)
+        or (contract.get("deadline_at") if isinstance(contract, dict) else None)
+        or (owner.task.get("deadline_at") if owner is not None else None)
+    )
+    cal = seconds_until(raw_cal) if raw_cal else None
+    exe = explicit_execution_window_remaining(ctx)
+    bounds = [val for val in (cal, exe) if val is not None]
+    if not bounds:
+        return None
+    remaining = min(bounds)
+    reserve = float(get_finalization_grace_sec())
+    if remaining > reserve:
+        return None
+    return {"remaining_sec": round(max(0.0, remaining), 3), "reserve_sec": reserve}
+
+
+def arm_stream_watchdog(close_fn: Any) -> tuple[list[str], Any, Optional[str]]:
+    """Arm a context-preserving sync stream timer; returns ``(interrupted_reasons, cancel_all, initial_reason)``."""
+    import contextvars
+    import threading
+
+    interrupted: list[str] = []
+    timers: list[threading.Timer] = []
+    ctx = contextvars.copy_context()
+    remaining, reason = accepted_stream_window()
+
+    def _arm(wait_sec: float) -> None:
+        def _cut() -> None:
+            rem, why = ctx.run(accepted_stream_window)
+            if not why and rem is not None and rem > 0:
+                _arm(rem)
+                return
+            interrupted.append(why or "deadline")
+            with contextlib.suppress(BaseException):
+                close_fn()
+        t = threading.Timer(max(0.001, wait_sec), _cut)
+        t.daemon = True
+        timers.append(t)
+        t.start()
+
+    if remaining is not None and not reason:
+        _arm(remaining)
+    return interrupted, (lambda: [t.cancel() for t in timers]), reason
+
+
+async def next_stream_chunk_async(aiter: Any) -> tuple[bool, bytes]:
+    """Read one async byte chunk under ``accepted_stream_window`` without cancelling on paused logical clocks."""
+    import asyncio
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    remaining, reason = accepted_stream_window()
+    if reason:
+        raise PhysicalDispatchInterrupted(reason)
+    if remaining is None:
+        try:
+            chunk = await aiter.__anext__()
+        except StopAsyncIteration:
+            return False, b""
+    else:
+        fut = asyncio.ensure_future(aiter.__anext__())
+        try:
+            while True:
+                done_set, _ = await asyncio.wait({fut}, timeout=max(0.001, remaining))
+                if done_set:
+                    break
+                remaining, reason = accepted_stream_window()
+                if reason:
+                    raise PhysicalDispatchInterrupted(reason)
+                if remaining is None:
+                    await asyncio.wait({fut})
+                    break
+            try:
+                chunk = fut.result()
+            except StopAsyncIteration:
+                return False, b""
+        except BaseException:
+            if not fut.done():
+                fut.cancel()
+                with contextlib.suppress(BaseException):
+                    await fut
+            raise
+    _rem, reason = accepted_stream_window()
+    if reason:
+        raise PhysicalDispatchInterrupted(reason)
+    return True, chunk
