@@ -551,8 +551,8 @@ Enter as a line break.
 ### Composer owner controls
 
 Each composer saves its room's **Model**, **Subagents**, **Context** and **Effort** through the owner endpoints,
-in that order after Ouroboros's picture, with Model first. Main supplies a one-time copy of Model (its tier too), Subagents and Effort to new
-Projects, whose Context starts at Max; later changes stay in their room. Until a room chooses a Model it follows Main
+in that order after Ouroboros's picture, with Model first. Main supplies a one-time copy of Model (its tier too), Subagents, Effort
+and saved Context to new Projects; later changes stay in their room. Until a room chooses a Model it follows Main
 and says so (name `Main`, value Main's model); a Main chat that follows Main gives a new room no model.
 Readback comes from Main state or the named Project, never another room. Saves apply
 to new participants; running work retains its choices through Resume. A refusal
