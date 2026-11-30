@@ -2096,6 +2096,7 @@ def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_
     leaves while the search covers the room, as under its work list (room_notice.js)."""
     page = seed_page(toast_ui, 900, 700)
     page.route('**/api/chat/history*', lambda route: route.fulfill(status=503, json={'error': 'History unavailable'}))
+    page.add_init_script(f'({STRETCH})()')  # the news outlives every wait below: only the search's cover takes it away
     page.goto(toast_ui['url'] + '/')
     page.wait_for_selector('#chat-input', state='attached')
     name = f'toast-below-search-{direction}-{toast_ui["engine"]}'
