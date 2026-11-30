@@ -1898,3 +1898,57 @@ test('a held box that opens hands focus back to the part it held; focused itself
             'the stop goes with the box: focus stays in the card, on its question');
     } finally { fx.restore(); }
 });
+
+test('a box whose record changed while it closed goes back to its rest task: opened unseen above, fitted again shown', async () => {
+    // The read band as the reading owner draws it: a node of no height is unseen; one above the band can change there.
+    const owner = restingOwner(), above = new Set();
+    owner.unseen = (node) => (!(node?.getBoundingClientRect?.().height > 0) ? true : above.has(node) ? 'above' : !owner.shown.has(node));
+    const writes = [];
+    const fx = fixture({ reading: () => owner, onDomWrite: (mutate, options) => { writes.push(options || null); return mutate(); } });
+    const view = { setTimeout, clearTimeout, requestAnimationFrame: (fn) => setImmediate(fn),
+        getComputedStyle: (node) => ({ rowGap: node.classList?.contains('chat-quiz-card') ? '12px' : 'normal', marginBottom: '0px',
+            transitionProperty: 'height, margin-bottom', transitionDuration: '0.28s, 0.28s', transitionDelay: '0s' }) };
+    const feed = laidOutFeed();
+    const end = (slot) => slot.listeners.get('transitionend')({ type: 'transitionend', target: slot, propertyName: 'height' });
+    // An answer with no words: shown at rest its box (300-340) closes to nothing; meanwhile the full answer arrives
+    // (600px), so when the motion ends the box stands at no height with a record longer than its held extent.
+    const closedOnLate = async (quizId) => {
+        const card = layOut(fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: quizId, options: [], state: 'unknown', wait_for_answer: true }),
+            200, 360, feed);
+        layOut(card.querySelector('.chat-quiz-wait'), 300, 340, feed);
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered' });
+        const slot = card.querySelector('.chat-settle-slot');
+        Object.assign(layOut(slot, 300, 340, feed), { ownerDocument: { defaultView: view }, parentElement: card });
+        const time = layOut(document.createElement('div'), 352, 368, feed);
+        slot.after(time);
+        owner.shown.add(card); owner.shown.add(slot);
+        owner.rest();
+        assert.equal(slot.style.props.get('--settle-slot-block'), '0px');
+        fx.decision.applyQuizStateFrame(card, { task_id: WS_MSG.task_id, quiz_id: quizId, state: 'answered', comment: 'Words.' });
+        layOut(slot.querySelector('.chat-quiz-answer'), 300, 900, feed);
+        layOut(slot, 300, 300, feed);
+        return [card, slot, time];
+    };
+    try {
+        // The reader read on past it: the card is above the band. The next rest opens it there, keeping what follows,
+        // rather than growing the box back above the window.
+        const [card, slot, time] = await closedOnLate('late-above');
+        owner.shown.delete(card); owner.shown.delete(slot); above.add(card);
+        writes.length = 0;
+        end(slot);
+        await turn();
+        assert.deepEqual([slot.isConnected, writes.length], [true, 0], 'changed, it waits for the next rest');
+        owner.rest();
+        assert.deepEqual([slot.isConnected, writes.length, writes[0]?.keep === time, slot.style.props.get('--settle-slot-block')],
+            [false, 1, true, '0px'], 'above the band it opens in one write keeping what follows, never growing first');
+        // Still shown (a box of no height in the band): the card answers for it, so the box is fitted again to its held
+        // extent instead of opening the long record on screen.
+        const [, shown] = await closedOnLate('late-shown');
+        writes.length = 0;
+        end(shown);
+        await turn();
+        owner.rest();
+        assert.deepEqual([shown.isConnected, shown.style.props.get('--settle-slot-block'), writes.length], [true, '40px', 1],
+            'shown, it takes the held extent back');
+    } finally { fx.restore(); }
+});

@@ -764,18 +764,21 @@ export function createChatDecision({
         const held = { slot, extent, end: parseFloat(style?.(last).marginBlockEnd) || 0, block: extent, motion: null };
         const task = () => {
             if (slots.get(slot) === undefined) return true;
-            const side = slot.isConnected && rest.unseen(slot, extent);
+            // A box closed to nothing has no height for the read band to place: its card stands where it stands.
+            const box = slot.getBoundingClientRect?.().height === 0 ? slot.parentElement || slot : slot;
+            const side = slot.isConnected && rest.unseen(box, extent);
             if (side) onDomWrite(() => { openSlot(slot); return true; }, { keep: side === 'above' ? after(slot) : null });
-            else if (rest.unseen(slot, 0) || !closeSlot(held, feed, settle)) return false;
+            else if (rest.unseen(box, 0) || !closeSlot(held, feed, settle)) return false;
             return true;
         };
         // Its motion over, a box whose record still runs as it closed to opens, moving nothing. A record that changed
-        // meanwhile (a later read, a new width) is followed at the feed's next rest, never past the held extent; one
-        // longer than that keeps the held box, scrolling in it, until the box can open unseen.
+        // meanwhile (a later read, a new width) goes back to the rest task: unseen, the box opens where that moves no
+        // line read; shown, it is fitted again, never past the held extent, and a longer record keeps the held box,
+        // scrolling in it, until the box can open unseen.
         const settle = (run) => {
             if (!slots.has(slot)) return;
             if (run <= extent + 0.5 && Math.abs(recordRun(slot, feed) - run) <= 0.5) onDomWrite(() => { openSlot(slot); return true; });
-            else rest.whenResting(() => { if (slots.has(slot) && !closeSlot(held, feed, settle)) rest.whenResting(task); return true; });
+            else rest.whenResting(task);
         };
         const cancel = rest.whenResting(task);
         slots.set(slot, () => { cancel(); unbind(); held.motion?.cancel(); });
