@@ -489,6 +489,8 @@ class OpenAISession(JsonSession):
         elif isinstance(command, Video):
             # Frames are observations. They do not trigger a response by themselves.
             async with self.context_lock:
+                if self.answer_failed:
+                    return  # its answer failed while this frame waited for the lock: nothing more on this connection
                 await self.create_host_item({"type": "message", "role": "user",
                     "content": [{"type": "input_image", "image_url": "data:" + command.mime + ";base64,"
                                 + base64.b64encode(command.data).decode()}]}, source=command.source)

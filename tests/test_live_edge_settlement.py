@@ -895,3 +895,31 @@ def test_a_wedge_belongs_to_the_update_whose_wait_expired(host_world):
                 with pytest.raises(RealtimeSetupError):
                     await call.check_preparation()
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_a_frame_waiting_at_the_write_lock_is_not_written_after_a_failed_answer(providers, status):
+    """A frame that entered send while another operation held the adapter's write lock (EDGEREV3 Astra 3.4): after a
+    completed answer it goes through; after a failed one, whose receipt the host already has, nothing is written."""
+    from ouroboros.contracts.live_conversation import Video
+    session, wire = make(providers, "openai")
+
+    async def exercise():
+        await session.open()
+        await session.receive()
+        wire.put({"type": "response.created", "response": {"id": "answer"}})
+        await session.receive()
+        await session.context_lock.acquire()  # another operation holds the write lock
+        frame = asyncio.create_task(session.send(Video(b"synthetic frame", "image/jpeg", "primary")))
+        await asyncio.sleep(0)
+        wire.put({"type": "response.done", "response": {"id": "answer", "status": status, "output": [],
+                  "status_details": {"error": {"code": "synthetic_failed"}}, "usage": {"input_tokens": 77}}})
+        receipt = asyncio.create_task(session.receive())
+        await asyncio.sleep(.05)
+        session.context_lock.release()
+        await asyncio.wait_for(asyncio.gather(frame, receipt), 5)
+        images = [e for e in wire.sent if e.get("type") == "conversation.item.create"
+                  and any(part.get("type") == "input_image" for part in e.get("item", {}).get("content", []))]
+        await session.close()
+        assert len(images) == int(status == "completed"), (status, len(images))
+    asyncio.run(exercise())
