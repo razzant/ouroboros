@@ -1465,26 +1465,27 @@ def process_tool_results(
     notes = delivery_notes(ctx, results)
     results = prepare_producer_sources(with_knowledge_index(ctx, results), getattr(ctx, "drive_root", None),
                                        task_id_for_artifacts(ctx) if ctx is not None else "", notes)
-    review_updates, review_pending = [], {}
-    if ctx is not None and getattr(ctx, "_pending_review_context", None):
-        from ouroboros.review_history_view import review_context_updates
-        review_pending = dict(ctx._pending_review_context)
-        review_updates, _ = review_context_updates(ctx, families=review_pending, messages=messages)
     from ouroboros.tools.owner_delivery import pending_owner_dialogue, acknowledge_owner_dialogue
-    dialogue_updates = pending_owner_dialogue(ctx)
-    # Eviction sees old + new images on one private candidate. Adopt that exact
-    # projection only after fitting, with new images after the whole tool block.
-    # Eviction replaces content-list entries; the rest of each old row is reused.
+    dialogue_updates, review_updates, review_pending = pending_owner_dialogue(ctx), [], {}
+    # Eviction sees old + new images on one private candidate. Adopt that exact projection only after fitting, with
+    # new images after the whole tool block; the review rows are decided on that same image-inclusive request (Astra
+    # RA4D). Eviction replaces content-list entries; the rest of each old row is reused.
     image_history = [{**row, "content": list(row["content"])} if isinstance(row.get("content"), list)
                      else row for row in messages]
     history_count = len(messages)
     image_observations = [_maybe_auto_attach_image(row, tools, staged_messages=image_history) for row in results]
     from ouroboros.mcp_result_images import settle_returned_images
     settle_returned_images(results, image_observations, image_history)  # final per-image states, before delivery
-    image_messages = image_history[history_count:]
-    views = (project_results or _deliver_tool_results)(ctx, results, image_history[:history_count], tool_schemas, fit_candidate, llm_trace,
-                                  [*review_updates, *dialogue_updates, *image_messages])
-    messages[:] = image_history[:history_count]
+    staged, image_messages = image_history[:history_count], image_history[history_count:]
+    deliver = project_results or _deliver_tool_results
+    if ctx is not None and getattr(ctx, "_pending_review_context", None):
+        from ouroboros.review_history_view import fitting_review_updates as updates_for
+        review_pending = dict(ctx._pending_review_context)
+        staged, review_updates = updates_for(ctx, review_pending, staged, fit_candidate and (lambda rows, news, trace: deliver(
+            ctx, results, rows, tool_schemas, fit_candidate, trace, [*news, *dialogue_updates, *image_messages])))
+    views = deliver(ctx, results, staged, tool_schemas, fit_candidate, llm_trace,
+                    [*review_updates, *dialogue_updates, *image_messages])
+    messages[:] = staged
 
     for exec_result, view in zip(results, views):
         if ctx is not None:

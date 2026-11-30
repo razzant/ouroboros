@@ -138,10 +138,21 @@ def test_a_main_ceiling_rises_only_on_a_stated_maximum_inside_a_known_total(rese
     (0, False, "refused_input", True),
     (40_000, False, "fresh_route_usage", False),  # a required handbook keeps the reply it had without the book
     (0, True, "fresh_route_usage", False),  # a hinted start keeps the reply its scope was learned with
-    (0, False, "cold_estimate", False),  # an unmeasured input does not measure a larger reply's room
+    (0, False, "cold_estimate", True),  # cold estimates grow only inside windows COLD_START_TOKEN_DENSITY leaves room for
 ])
 def test_a_raised_ceiling_waits_for_the_facts_that_keep_the_input_whole(book, hinted, basis, grows):
     assert main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis) is grows
+    # Two-direction guard on COLD_START_TOKEN_DENSITY inside reply_allowance_tokens:
+    # 1M window has ample room for 131,072 on Round 1; 200k window with 80k raw input holds 65,536 only because of 1.65x.
+    assert reply_allowance_tokens(
+        caller_max_tokens=131_072, nano=False, owner_nano=False, input_tokens=50_000,
+        raw_input_tokens=50_000, window_tokens=1_048_576, cold_estimate=True,
+    ) == 131_072
+    assert reply_allowance_tokens(
+        caller_max_tokens=131_072, nano=False, owner_nano=False, input_tokens=80_000,
+        raw_input_tokens=80_000, window_tokens=200_000, cold_estimate=True,
+    ) == 65_536
+    assert main_reply_may_grow(required_book_tokens=0, hinted_start=False, measurement_basis="cold_estimate", nano=True) is False
 
 
 def test_the_slack_is_an_eighth_of_the_route_window_not_of_the_target():

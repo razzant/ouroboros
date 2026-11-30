@@ -166,7 +166,7 @@ export function onboardingSettingsDraft({
         LOCAL_MODEL_SOURCE: clean(state.localSource),
         LOCAL_MODEL_FILENAME: clean(state.localFilename),
         LOCAL_MODEL_CONTEXT_LENGTH: Number(state.localContextLength || 0),
-        LOCAL_MODEL_N_GPU_LAYERS: Number(state.localGpuLayers || 0),
+        LOCAL_MODEL_N_GPU_LAYERS: String(state.localGpuLayers ?? '').trim() === '' ? -1 : Number(state.localGpuLayers),
         LOCAL_MODEL_CHAT_FORMAT: clean(state.localChatFormat),
         LOCAL_ROUTING_MODE: clean(state.localSource)
             ? (clean(state.localRoutingMode) || 'cloud') : 'cloud',

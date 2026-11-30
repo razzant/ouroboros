@@ -21,7 +21,7 @@ INTERNAL_TOKENS = ("run_failed", "route=", "state=", "target=", "[", "settled", 
 
 def _codex_slot(slot_id="triad_286lhb"):
     return ReviewSlot(slot_id, "codex=gpt-6-astra", effort="xhigh", route=ReviewRouteKind.AGENT_SESSION,
-                      session_target="codex=gpt-6-astra", session_profile="gptpro4")
+                      session_target="codex=gpt-6-astra", session_profile="lab-4")
 
 
 def _actor(*, status="ok", state="settled", usage=None, parse_status="valid", **facts):
@@ -30,7 +30,7 @@ def _actor(*, status="ok", state="settled", usage=None, parse_status="valid", **
 
 def test_a_started_row_names_the_reviewer_and_only_what_the_frozen_slot_asked_for():
     assert review_actor_progress_text("plan_review", "started", _codex_slot()) == (
-        "Plan reviewer codex=gpt-6-astra started — effort xhigh, account gptpro4.")
+        "Plan reviewer codex=gpt-6-astra started — effort xhigh, account lab-4.")
     # An API slot carries no harness effort order and no account pin: the row ends at the verb.
     assert review_actor_progress_text("plan_review", "started", ReviewSlot("api", "openai/gpt-5.6-sol")) == (
         "Plan reviewer openai/gpt-5.6-sol started.")

@@ -916,6 +916,11 @@ def _owner_update_settings(
             to_write = landed_document({**view, **proposed} if exact else proposed, view=view, saved=saved,
                                        decided=decided, environ=environ)
             authored_keys = tuple(to_write)  # the prologue keeps what the rule landed (a pinned default included)
+            allow_context_lowering = allow_context_lowering or not present
+        if "OUROBOROS_CONTEXT_MODE" in authored_keys and "OUROBOROS_CONTEXT_MODE" in to_write:
+            to_write.setdefault("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "false")
+            if "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in authored_keys:
+                authored_keys = (*authored_keys, "OUROBOROS_CONTEXT_MODE_AUTO_LOW")
         from ouroboros.gateway.owner_effort import check_main_ultrafast, keep_chat_ultrafast
 
         # Main's Ultrafast binding judges the document as it would land (prepared, ``unset`` removed) before the

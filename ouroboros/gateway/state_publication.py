@@ -25,7 +25,8 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``files``    the identities of ``state.json`` (and its last-good copy), ``settings.json`` and the
              evolution campaign; ``places`` those of the place store and the link registry, which the
              consciousness state line reads (a linked Ouroboros that may start work names the switch's Off);
-             ``checkout`` the runtime checkout's identity;
+             ``checkout`` the runtime checkout's identity and, when another tree, that of the checkout the builtin
+             interface's ``web/`` resolves into, observed once per refresh for the key and the body alike;
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
              the one seam for their source), the post-task owners still running, the budget limit;
 ``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``): who holds one,
@@ -80,6 +81,7 @@ class Publication:
     member_run_activity: dict = field(default_factory=dict)  # addressed observer facts used by nested cards
     panic_recovery_complete: bool = False  # complete census, measured after task and queue readiness
     park_clock_range: tuple[float | None, float | None] = (None, None)
+    builtin_revision: Optional[str] = None  # ``served_ui.revision`` as this production read it; None: no ServedUI
 
     def covers_clock(self, now: float) -> bool:
         lower, upper = self.park_clock_range
@@ -269,11 +271,34 @@ def _presence_authors(root: str) -> Any:
         return _failure(exc)
 
 
-def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None) -> Tuple[Any, ...]:
-    """The revision of everything the body reads (module docstring), read before the production."""
-    from ouroboros.cancel_intents import _intents_path_read
+def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
+    """(``REPO_DIR``'s identity, that of the checkout the builtin ``web/`` belongs to), one observation for a refresh's
+    key and body. The directory counts as its path resolves (through an ordinary symlink: the target, whose files are
+    served); its own ``.git`` (a submodule or worktree) makes it that checkout, unknown when that names no commit, and
+    only without one is it its parent's. One read when that is ``REPO_DIR``; ``None`` for an app without a ServedUI."""
     from ouroboros.config import REPO_DIR
     from ouroboros.gateway.state import _git_checkout_identity
+
+    repo = _git_checkout_identity(REPO_DIR)
+    if builtin_dir is None:
+        return repo, None
+    try:
+        served, core = pathlib.Path(builtin_dir).resolve(), pathlib.Path(REPO_DIR).resolve()
+        try:
+            (served / ".git").lstat()
+            tree = served  # its own metadata decides, never the enclosing checkout's
+        except (FileNotFoundError, NotADirectoryError):
+            tree = served.parent
+    except (OSError, RuntimeError):  # a link that cannot be resolved, or a marker that cannot be read: no checkout
+        return repo, (None, "")
+    return repo, repo if tree == core else _git_checkout_identity(tree)
+
+
+def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None,
+          builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None) -> Tuple[Any, ...]:
+    """The revision of everything the body reads (module docstring), read before the production; ``checkout`` is a
+    refresh's observation (``checkout_identities``), read here when absent."""
+    from ouroboros.cancel_intents import _intents_path_read
     from supervisor.state import TOTAL_BUDGET_LIMIT
 
     every = sorted({str(drive_root), *map(str, roots)})
@@ -286,7 +311,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
         ("places", _file_stamps(_place_files(str(drive_root)))),
-        ("checkout", _git_checkout_identity(REPO_DIR)),
+        ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
          TOTAL_BUDGET_LIMIT),
         ("presence", _presence_authors(str(drive_root)), _file_stamps([_intents_path_read(drive_root)])),
@@ -319,12 +344,15 @@ class Publisher:
         self._flight: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Future]] = None
         self.productions = 0  # bodies produced in this process (the reuse is observable)
 
-    def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False) -> Publication:
-        """Probe, then reuse the held publication or produce a new one (the executor job)."""
+    def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
+                builtin_dir: Any = None) -> Publication:
+        """Probe, then reuse the held publication or produce a new one (the executor job). The checkouts are observed
+        once: the key and the production (``produce(direct, checkout)``) carry the same observation."""
         held = self.held
         panic_ready = _panic_queue_ready(self.drive_root, tasks_ready)
         direct = _direct_turns_source()
-        key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct),
+        checkout = checkout_identities(builtin_dir)
+        key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout),
                ("panic_recovery_ready", panic_ready))
         if held is not None and held.key == key and held.covers_clock(time.time()):
             if not held.member_run_activity:
@@ -333,7 +361,7 @@ class Publisher:
 
             if held.member_run_activity == current_activities(self.drive_root, held.member_run_activity):
                 return held
-        produced = produce(direct)
+        produced = produce(direct, checkout)
         bindings = produced.pop("task_bindings") or {}
         with self._lock:
             self._generation += 1
@@ -344,16 +372,19 @@ class Publisher:
                 roots=frozenset(map(str, produced.get("roots") or ())) - {self.drive_root},
                 jobs=dict(produced.get("jobs") or {}), member_run_activity=produced.get("member_run_activity") or {},
                 panic_recovery_complete=panic_ready and produced.get("panic_recovery_complete") is True,
-                park_clock_range=produced.get("park_clock_range", (None, None)))
+                park_clock_range=produced.get("park_clock_range", (None, None)),
+                builtin_revision=produced.get("builtin_revision"))
             self.held = publication
         return publication
 
-    async def current(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False) -> Publication:
+    async def current(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
+                      builtin_dir: Any = None) -> Publication:
         """The publication valid for the revision observed now: await the refresh in flight, else start one."""
         loop = asyncio.get_running_loop()
         flight = self._flight
         if flight is None or flight[0] is not loop or flight[1].done():
-            future = asyncio.ensure_future(asyncio.to_thread(self.refresh, produce, tasks_ready=tasks_ready))
+            future = asyncio.ensure_future(asyncio.to_thread(self.refresh, produce, tasks_ready=tasks_ready,
+                                                             builtin_dir=builtin_dir))
             self._flight = (loop, future)
             future.add_done_callback(_retrieve)
         else:
@@ -432,7 +463,7 @@ def live_fields(request: Any, publication: Publication) -> Dict[str, Any]:
         "effort_range": effort_range(),  # the owner's range, the tolerant read
         "safety_mode": get_safety_mode(),
         "skills_repo_configured": bool(get_skills_repo_path()),
-        "served_ui": gateway_state._served_ui_state(request),
+        "served_ui": gateway_state._served_ui_state(request, publication.builtin_revision),
     }
 
 
@@ -480,8 +511,8 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "spent_usd": round(spent, 4) if spent is not None else None,
         "budget_limit": limit,
         "budget_pct": round((spent / limit * 100) if limit > 0 else 0, 1) if spent is not None else None,
-        # W2-F3: state values when the supervisor stamped them, else the actual runtime checkout
-        # (source-mode installs never stamp state); a guessed branch is not identity.
+        # The commit on disk in the core checkout, which a page older than ``served_ui.revision`` compares; the
+        # supervisor's recorded pair, whole, only when that checkout names none (``state._runtime_repo_identity``).
         "branch": runtime_branch,
         "sha": (runtime_sha or "")[:8],
         "evolution_enabled": bool(evolution_enabled) if evolution_known else None,

@@ -349,7 +349,12 @@ def test_the_corners_keep_to_the_gutters(cue_ui, case):
     # Each corner is 8px wide; its outer edge keeps 3px from the feed's edge or the scrollbar it draws, its inner edge
     # 3px from the rows' box, and the rows that pass keep to that box: no arm is ever under a bubble.
     outer_left, outer_right = feed['x'] + feed['padLeft'] - 11, feed['x'] + feed['clientWidth'] - feed['padRight'] + 11
-    assert outer_left >= feed['x'] + 3 and outer_right <= feed['x'] + feed['clientWidth'] - 3, ('clear of the edge', facts)
+    # On a phone a Project keeps a 14px inset so its bar keeps the touch minimum (owner, 30.11): where an engine still
+    # draws a scrollbar at that width (a narrowed desktop window; phones draw none) the right corner may reach over it,
+    # never past the feed's own box. Everywhere else both corners keep 3px from the edge or the scrollbar.
+    lane = feed['offsetWidth'] - feed['clientWidth']
+    right_limit = feed['x'] + feed['offsetWidth'] if phone and lane else feed['x'] + feed['clientWidth'] - 3
+    assert outer_left >= feed['x'] + 3 and outer_right <= right_limit, ('clear of the edge', facts)
     if facts['rowsLeft'] is not None:
         assert outer_left + 8 + 3 <= facts['rowsLeft'] and facts['rowsRight'] <= outer_right - 8 - 3, (
             'rows pass beside the corners', facts)

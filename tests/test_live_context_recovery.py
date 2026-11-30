@@ -442,3 +442,43 @@ def test_fresh_fit_restates_manifest_after_exact_old_row_cut(host_world, monkeyp
     measure_session_wire(host, host.plan, kept, schemas, host_world.provider['session'], LiveOptions(), canonical_rows=captured)
     notices = [row for row in captured if row.get('_host_context_kind')=='tool_manifest']
     assert bool(notices) is not all_loaded
+
+
+def test_a_call_hands_old_review_rows_over_before_it_cuts_an_owner_turn(host_world, monkeypatch):
+    """Astra RA2 (blocker): a call's recovery hands the whole-checkout review rows from before parts over to their
+    parts at its host_copies rung, as the text loop does (``emergency_address_view(hand_over=...)``), so the saving
+    the parts' display makes comes before any physical cut and an earlier delivered owner turn stays."""
+    from ouroboros import review_history, review_history_view as view
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.realtime_setup import measure_session_wire, session_candidate
+    from tests.test_review_index_row import _old_row, _parts, commit_history, full_copy
+
+    host, session = host_world.host, host_world.provider['session']
+    base = commit_history()  # long findings, each also the decision's remark: the display writes them once
+    for row in base["decision_rows"]:
+        if row["decision_kind"] == "review_part":
+            row["reason"] = {**row["reason"], "findings": [{**row["reason"]["findings"][0], "reason": "LONG " * 1500}]}
+            row["remark"] = row["reason"]["findings"]
+    history = view.canonical_decision_projection({**base, "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in base["decision_rows"]]})
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: copy.deepcopy(history))
+    old = full_copy(_old_row(history))  # the full shape C11's 18 rows carry
+    earlier = bound_host_row('owner_words', 'Earlier owner direction. ' * 400)
+    newest = bound_host_row('owner_words', 'Newest owner direction.')
+    def rows(review):
+        return [earlier, {'role': 'assistant', 'content': 'Heard.'}, *review, newest,
+                {'role': 'assistant', 'content': 'Heard again.'}]
+    def fit(review):
+        _, request, _, _ = measure_session_wire(host, host.plan, [*host.messages, *rows(review)], host.schemas, session,
+                                                LiveOptions())
+        return request.prompt_tokens_estimate + request.working_reserve_tokens
+    window = fit(_parts(history)) + 200
+    assert fit([old]) > window  # the parts fit where the old row does not
+    host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=window))
+    host._session_opened = True
+    host.messages.extend(rows([old]))
+    _, request, evidence = session_candidate(host, session, LiveOptions())
+    assert request.prompt_tokens_estimate + request.working_reserve_tokens <= window, evidence
+    assert earlier in host.messages and newest in host.messages and old not in host.messages, evidence['recovery']
+    assert ("commit", "accounts") in [view._review_index_identity(r) for r in host.messages]
+    assert 'physical_cut' not in [r['rung'] for r in evidence['recovery']]
