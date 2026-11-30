@@ -2540,6 +2540,7 @@ def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back
     name = f'toast-after-drawer-{layer}-{toast_ui["engine"]}'
     facts = {}
     try:
+        facts['own'] = _own_corner(page)
         _search(page)
         if layer == 'drawer':
             page.locator('[data-mobile-nav-toggle]:visible').first.click()
@@ -2565,6 +2566,8 @@ def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back
         save_evidence(tmp_path, name, facts)
         page.close()
     back = facts['back']
+    assert facts['drawer']['stack']['top'] == pytest.approx(facts['own']['stack']['top'], abs=0.5), (
+        'the room inert behind the layer: the notice at its own corner', facts)
     assert back['sheet'], ('the search stays open behind the drawer', facts)
     assert back['stack']['top'] >= back['sheet']['bottom'], ('below the search once the room is back', facts)
     assert back['close']['hit'], ("the search's close takes its press", facts)
