@@ -219,7 +219,6 @@ def _author_decisions(drive_root: Any, record: dict, gaps: list) -> list:
 
 def _record_view(drive_root: Any, record: dict, seen: dict, gaps: list) -> dict:
     from ouroboros.review_ledger import seat_text_source
-    from ouroboros.review_records import AUTHOR_CONCLUSION_VALUES
 
     rid, task_id = record["record_id"], str(record.get("task_id") or "")
     brief = record.get("brief") or {}
@@ -227,9 +226,8 @@ def _record_view(drive_root: Any, record: dict, seen: dict, gaps: list) -> dict:
             "subject": copy.deepcopy(record.get("subject") or {}), "verdict": copy.deepcopy(record.get("verdict") or {}),
             "commit_message": str(brief.get("goal") or ""), "state": record.get("state"),
             "brief": {k: copy.deepcopy(brief[k]) for k in ("goal", "scope", "author_questions") if k in brief},
-            "critical": [], "advisory": [], "reviewers": [],  # the author's conclusion is no decision on the findings:
-            "author_decisions": [decision for decision in _author_decisions(drive_root, record, gaps)  # ``concluded``
-                                 if decision.get("disposition") not in AUTHOR_CONCLUSION_VALUES]}
+            "critical": [], "advisory": [], "reviewers": [],
+            "author_decisions": _author_decisions(drive_root, record, gaps)}
     for row in record.get("rows") or []:
         # The seat's answer, else its failure or pending note; the source's role says which.
         response = seat_text_source(row)

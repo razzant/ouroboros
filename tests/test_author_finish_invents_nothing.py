@@ -57,6 +57,15 @@ def test_stance_envelopes_of_plan_and_commit_still_require_a_disposition():
         {"disposition": "deferred", "rationale": "r"}, subject_hash="h")["disposition"] == "deferred"
 
 
+@pytest.mark.parametrize("conclusion", ["merged", "abandoned", "in_work"])
+def test_a_changes_conclusion_is_no_stance_on_its_findings(conclusion):
+    """1A RQ1 (Astra F4, Carbon F3): the commit continuation answers the findings with one of the four stances; the
+    author's word that a change ended is refused there (it would be kept before Git succeeds) and has its own place,
+    ``review_change(review_reference, author_conclusion)``."""
+    with pytest.raises(ValueError):
+        build_author_disposition_from_mapping({"disposition": conclusion, "rationale": "r"}, subject_hash="h")
+
+
 @pytest.mark.parametrize("record", [
     _record(),  # Cyber's submitted final: the act only
     _record(disposition="partial", source="author"),  # an explicit author stance

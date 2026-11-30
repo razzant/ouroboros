@@ -21,10 +21,7 @@ from ouroboros.review_execution import ReviewRouteKind, delivery_retrieves
 # One semantic author-finality record shared by review owners.  Surfaces keep
 # their existing storage and reviewer evidence; this vocabulary only makes an
 # author's final stance explicit and hash-bound when a review is advisory.
-# The conclusion values say a code review's change ended: given up, or merged where
-# no receipt records it (owner 1A, 28.11; ``review_doctrine.concluded_records``).
-AUTHOR_CONCLUSION_VALUES = frozenset({"abandoned", "merged"})
-AUTHOR_DISPOSITION_VALUES = frozenset({"accepted", "rejected", "partial", "deferred"}) | AUTHOR_CONCLUSION_VALUES
+AUTHOR_DISPOSITION_VALUES = frozenset({"accepted", "rejected", "partial", "deferred"})
 AUTHOR_ACTION_VALUES = frozenset({"finish", "stop"})
 # Every review informs and none forbids (BIBLE P3); the value Advisory-era records also carry,
 # so fingerprints and reuse keys keep their bytes. Older records keep "blocking" as history.

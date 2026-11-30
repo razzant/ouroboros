@@ -74,44 +74,86 @@ def test_commit_resume_cannot_repeat_an_effect_or_change_intent(tmp_path, monkey
             prepare_commit_collection(ctx, ref, **kwargs)
 
 
-def test_the_authors_conclusion_by_reference_is_a_free_decision_that_changes_no_verdict(tmp_path):
-    """Owner 1A (28.11): ``review_change(review_reference, author_disposition)`` records at $0 that a code review's
-    change ended (``abandoned``; ``merged`` with no receipt) or, ``deferred``, is in work again: the record's author
-    decision, the work's accounts told at this tool boundary, no seat sent, the verdict, the answers and the paid
-    attempt as they were. Another disposition, a missing reason, a mixed call, another task's record and a record of
-    another kind are refused and change nothing."""
+def test_the_authors_conclusion_by_reference_is_a_free_word_apart_from_every_decision(tmp_path):
+    """Owner 1A (28.11), RQ1: ``review_change(review_reference, author_conclusion)`` keeps at $0 the author's word on a
+    code review's change (``abandoned``; ``merged`` with no receipt; ``in_work``) on the record's own list
+    (``author_conclusions``), never as a decision on its findings: no seat is sent, and the verdict, the answers, the
+    author decision (the next brief's anchor, the card, the cap count read it: Carbon F2/F3, Astra F3/F4) and the paid
+    attempt are as they were. The work's accounts are told by the family alone: no record is named, so no body a cut
+    removed returns (Fable F1/F2, Astra F7). ``in_work`` is no open decision and withdraws the conclusion; a later word
+    concludes again. Refused, changing nothing, each refusal naming the contract (Astra F12): another state, a missing
+    or non-text rationale, a list-valued state, an extra field, a mixed call, a reference whose fields disagree with
+    the record or its paid attempt (Astra F11), another task's record and a record of another kind."""
     import json
 
     from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_records import build_author_disposition
     from ouroboros.review_state import load_state
     from ouroboros.tools.review_change import _handle_review_change
 
-    ctx, _row, record, ref = _source(tmp_path)
-    record = ledger.revise_record(tmp_path, record["record_id"], lambda now: {**now, "state": "settled"})
-    rid, attempts, ctx._pending_review_context = record["record_id"], len(load_state(tmp_path).attempts), {}
-    payload = json.loads(_handle_review_change(ctx, review_reference=ref, author_disposition={
-        "disposition": "abandoned", "rationale": "The variant was dropped for the simpler design."}))
+    import dataclasses
+
+    ctx, row, record, ref = _source(tmp_path)
+    rid = record["record_id"]
+    ledger.revise_record(tmp_path, rid, lambda now: {**now, "state": "settled"})
+    later = dataclasses.replace(row, attempt=row.attempt + 1, status="succeeded", paid=False)  # a continuation's row
+    update_state(tmp_path, lambda state: state.record_attempt(later))  # the reference still names its own attempt
+    assert ledger.note_author_decision(tmp_path, rid, build_author_disposition(
+        disposition="accepted", rationale="Findings answered in the next copy.", subject_hash="s" * 64,
+        enforcement="advisory"))
+    record, attempts, ctx._pending_review_context = ledger.load_record(tmp_path, rid), len(load_state(tmp_path).attempts), {}
+    reading = lambda: review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True)  # noqa: E731
+    shown = lambda history: [{k: v for k, v in row.items() if k != "revision"}  # noqa: E731
+                             for row in history["decision_rows"] if row.get("review_record_id") == rid]
+    rows_before = shown(reading())
+
+    def mark(state, rationale, who=ctx, reference=ref):
+        return json.loads(_handle_review_change(who, review_reference=reference, author_conclusion={
+            "state": state, "rationale": rationale}))
+    payload = mark("abandoned", "The variant was dropped for the simpler design.")
     after = ledger.load_record(tmp_path, rid)
     assert payload["dispatched"] is False and payload["cost"] == {"usd": 0.0, "unknown": False}
-    assert after["author_decision"]["disposition"] == "abandoned" and after["author_decision"]["rationale"].startswith("The variant")
-    assert after["verdict"] == record["verdict"] and after["rows"] == record["rows"]
-    assert len(load_state(tmp_path).attempts) == attempts and ctx._pending_review_context == {"commit": "", "record:" + rid: rid}
-    assert review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1", discover=True)[
-        "concluded"][rid]["by"] == "author"
-    for refused in ({"author_disposition": {"disposition": "accepted", "rationale": "x"}},
-                    {"author_disposition": {"disposition": "abandoned"}},
-                    {"author_disposition": {"disposition": "abandoned", "rationale": "x"}, "continue_seats": []},
-                    {"author_disposition": {"disposition": "abandoned", "rationale": "x"}, "goal": "a new ask"}):
-        assert "TOOL_ARG_ERROR" in _handle_review_change(ctx, review_reference=ref, **refused), refused
+    assert [word["state"] for word in after["author_conclusions"]] == ["abandoned"]
+    assert after["author_conclusions"][0]["rationale"] == "The variant was dropped for the simpler design."
+    assert after["author_decision"] == record["author_decision"] and after["verdict"] == record["verdict"]
+    assert after["rows"] == record["rows"] and len(load_state(tmp_path).attempts) == attempts
+    assert ctx._pending_review_context == {"commit": ""}
+    history = reading()
+    assert history["concluded"][rid]["by"] == "author" and history["concluded"][rid]["state"] == "abandoned"
+    assert shown(history) == rows_before  # the author decision row as it was, no new row
+    contract = "{state: abandoned | merged | in_work, rationale: why}"
+    for refused in ({"author_conclusion": {"state": "accepted", "rationale": "x"}},
+                    {"author_conclusion": {"state": "deferred", "rationale": "x"}},
+                    {"author_conclusion": {"state": "abandoned"}},
+                    {"author_conclusion": {"state": "abandoned", "rationale": "  "}},
+                    {"author_conclusion": {"state": "abandoned", "rationale": {"why": "x"}}},
+                    {"author_conclusion": {"state": ["abandoned"], "rationale": "x"}},
+                    {"author_conclusion": {"state": "abandoned", "rationale": "x", "disposition": "merged"}},
+                    {"author_conclusion": "abandoned"},
+                    {"author_conclusion": {"state": "abandoned", "rationale": "x"}, "continue_seats": []},
+                    {"author_conclusion": {"state": "abandoned", "rationale": "x"}, "goal": "a new ask"}):
+        text = _handle_review_change(ctx, review_reference=ref, **refused)
+        assert "TOOL_ARG_ERROR" in text, refused
+        assert contract in text or "review_reference alone" in text, (refused, text)
+    for reference in ({**ref, "review_record_id": "rl-another-record"}, {**ref, "attempt": ref["attempt"] + 5},
+                      {**ref, "task_id": "task-2"}, {"record_id": rid, "tool_name": "commit_reviewed"}):
+        assert "TOOL_ARG_ERROR" in _handle_review_change(ctx, review_reference=reference, author_conclusion={
+            "state": "merged", "rationale": "x"}), reference
     assert ledger.load_record(tmp_path, rid)["revision"] == after["revision"]
     stranger = SimpleNamespace(**{**vars(ctx), "task_id": "another-author"})
-    assert "TOOL_ARG_ERROR" in _handle_review_change(stranger, review_reference=ref, author_disposition={
-        "disposition": "abandoned", "rationale": "not mine"})
+    assert "TOOL_ARG_ERROR" in _handle_review_change(stranger, review_reference=ref, author_conclusion={
+        "state": "abandoned", "rationale": "not mine"})
     ledger.revise_record(tmp_path, rid, lambda now: {**now, "surface": "result"})
-    assert "TOOL_ARG_ERROR" in _handle_review_change(ctx, review_reference=ref, author_disposition={
-        "disposition": "abandoned", "rationale": "a result is not a change"})
+    assert "TOOL_ARG_ERROR" in _handle_review_change(ctx, review_reference=ref, author_conclusion={
+        "state": "abandoned", "rationale": "a result is not a change"})
     ledger.revise_record(tmp_path, rid, lambda now: {**now, "surface": "change"})
-    json.loads(_handle_review_change(ctx, review_reference=ref, author_disposition={
-        "disposition": "deferred", "rationale": "Picked up again in the next copy."}))
-    assert rid not in review_dispute_history(drive_root=tmp_path, repo_root=None, task_id="task-1",
-                                             discover=True).get("concluded", {})
+    assert ledger.load_record(tmp_path, rid).get("author_conclusions") == after["author_conclusions"]
+    mark("in_work", "Picked up again in the next copy.")
+    history = reading()
+    assert rid not in history.get("concluded", {}) and shown(history) == rows_before  # no open decision either
+    assert ledger.load_record(tmp_path, rid)["author_decision"] == record["author_decision"]
+    mark("merged", "Merged by hand in the hub, no receipt.")
+    assert reading()["concluded"][rid]["state"] == "merged"
+    bare = {"record_id": rid, "review_record_id": rid, "task_id": "task-1"}  # no paid attempt needed for a mark
+    mark("in_work", "Again.", reference=bare)
+    assert rid not in reading().get("concluded", {})

@@ -990,33 +990,47 @@ def without_broken_subagent_check(ctx, disposition):
 
 
 def conclude_change(ctx, reference, value):
-    """The author's $0 word that a recorded code review's change ended (owner 1A, 28.11): given up (``abandoned``),
-    merged where no ``pr_merge`` receipt records it (``merged``), or, ``deferred``, in work again. It is the record's
-    author decision (``review_ledger.note_author_decision``) on this task's record or one a recorded Continue
-    predecessor received; no seat is sent and no verdict, answer or standing changes (``review_doctrine``'s
-    ``concluded_records`` reads it, and only a physical cut of the window acts on it)."""
+    """The author's $0 word on a recorded code review's change (owner 1A, 28.11; ``review_doctrine.CONCLUSIONS_KEY``):
+    given up (``abandoned``), merged where no ``pr_merge`` receipt records it (``merged``), or ``in_work`` (again, or
+    beyond the one delivery a merge ends). Kept on this task's record or one a recorded Continue predecessor received,
+    beside its findings and never one of their author decisions: no seat is sent and no verdict, answer, standing,
+    brief, card or review count changes; only a physical cut of the window reads it. The reference's own fields must
+    agree with that record and, where its paid attempt is still recorded, with that attempt (``reference_for``)."""
+    from ouroboros.review_doctrine import CONCLUSION_STATES, CONCLUSIONS_KEY
     from ouroboros.review_history_view import queue_review_history_context
-    from ouroboros.review_ledger import ledger_root, load_record, note_author_decision
-    from ouroboros.review_records import AUTHOR_CONCLUSION_VALUES, build_author_disposition
+    from ouroboros.review_ledger import ledger_root, load_record, revise_record
+    from ouroboros.review_state import load_state
+    from ouroboros.utils import utc_now_iso
 
-    rid = str(reference.get("record_id") or reference.get("review_record_id") or "") if isinstance(reference, dict) else ""
-    record = load_record(ledger_root(ctx), rid) if rid else None
+    named = {str(reference.get(key)) for key in ("record_id", "review_record_id") if reference.get(key)} \
+        if isinstance(reference, dict) else set()
+    record = load_record(ledger_root(ctx), next(iter(named))) if len(named) == 1 else None
     if not record or not continued_review_author(ctx, record.get("task_id")):
-        raise ValueError("review_reference does not name this author's review record")
+        raise ValueError("review_reference does not name one review record of this author")
     if record.get("surface") not in {"change", "commit_gate", "preflight"}:
         raise ValueError(f"only a code review's change is concluded; this record reviews a {record.get('surface')}")
-    if (not isinstance(value, dict) or set(value) - {"disposition", "rationale"}
-            or value.get("disposition") not in AUTHOR_CONCLUSION_VALUES | {"deferred"}):
-        raise ValueError("author_disposition here is {disposition: abandoned | merged | deferred, rationale}")
-    subject, verdict = record.get("subject") or {}, str((record.get("verdict") or {}).get("aggregate") or "")
-    decision = build_author_disposition(disposition=value["disposition"], rationale=value.get("rationale", ""),
-                                        subject_hash=str(subject.get("diff_sha") or subject.get("tree_sha") or rid),
-                                        reviewer_signal=verdict, enforcement="advisory")
-    if record.get("task_id") != str(ctx.task_id):
-        decision["decided_by_task"] = str(ctx.task_id)
-    if note_author_decision(ledger_root(ctx), rid, decision) is None:
+    rid, task = record["record_id"], record["task_id"]
+    rows = [row for root in [ledger_root(ctx), *commit_attempt_roots(ctx, task)]
+            for row in reversed(load_state(pathlib.Path(root)).attempts) if row.review_record_id == rid and row.task_id == task]
+    attempt = next((row for row in rows if reference.get("attempt", row.attempt) == row.attempt), rows[0] if rows else None)
+    expected = reference_for(record, attempt) if attempt is not None else {"record_id": rid, "review_record_id": rid,
+                                                                            "task_id": task}
+    if any(expected.get(key, value) != value or (attempt is not None and key not in expected)
+           for key, value in reference.items() if key != SHOWN_OUTCOMES):
+        raise ValueError("review_reference identity differs from the recorded review")
+    state, reason = (value.get("state"), value.get("rationale")) if isinstance(value, dict) else (None, None)
+    if not isinstance(value, dict) or set(value) - {"state", "rationale"} or state not in CONCLUSION_STATES \
+            or not isinstance(reason, str) or not reason.strip():
+        raise ValueError("author_conclusion is {state: " + " | ".join(CONCLUSION_STATES) + ", rationale: why}")
+    word = {"state": state, "rationale": " ".join(reason.split()), "recorded_at": utc_now_iso(),
+            **({"decided_by_task": str(ctx.task_id)} if task != str(ctx.task_id) else {})}
+    try:
+        kept = revise_record(ledger_root(ctx), rid, lambda now: {**now, CONCLUSIONS_KEY: [*(now.get(CONCLUSIONS_KEY) or []), word]})
+    except OSError:
+        kept = None
+    if kept is None:
         raise LookupError("the review ledger could not record it; nothing changed")
-    queue_review_history_context(ctx, family="commit", record_id=rid)
-    return {"record_id": rid, "author_decision": decision, "aggregate": verdict, "dispatched": False,
-            "cost": {"usd": 0.0, "unknown": False},
-            "note": "No seat was sent; the verdict, every answer and its standing are unchanged."}
+    queue_review_history_context(ctx, family="commit")  # the work's accounts read it; no record's body is news
+    return {"record_id": rid, "author_conclusion": word, "aggregate": str((record.get("verdict") or {}).get(
+        "aggregate") or ""), "dispatched": False, "cost": {"usd": 0.0, "unknown": False},
+        "note": "No seat was sent; the verdict, every answer and its standing, the brief and the card are unchanged."}
