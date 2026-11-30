@@ -179,6 +179,12 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
     # `attachment_paths`/`attachment_import` only select this task's own retained inputs (exact manifest
     # relpaths) to attach as engine documents and whether to reuse their import; never a path or access.
     # `input_files` selects already-readable files; its entries contain no permission or scope override.
+    # `computer` names WHERE the session runs: 'local' or an engine the owner saved, trusted with this
+    # installation's context and lets accept new sessions (`remote_engines.engine_connection` refuses any
+    # other); never a host, path or account, and the session's access stays the same.
+    # `computer_confirmation` only repeats the id of the card the host opened for that exact call, task,
+    # recipient and folder: a named `computer` starts once, after my human's own Run once press there, and
+    # only in Main's or a Project's root work (`delegate_start_claims.confirm_computer`, `ComputerChoice`).
     # `knowledge_notes` only SELECTS notes this task may already read (knowledge_read
     # addresses, `{topic, scope?}`): an unknown or unreadable note refuses before
     # anything is queued or sent, and the choice grants no new access.
@@ -186,7 +192,7 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
         "prompt", "subagent_id", "max_seconds", "retry_of", "continue_from", "continue_carrier", "root",
         "bucket", "skill_name", "directory_strategy", "scope_paths", "access", "effort", "mode",
         "override_plan_readiness", "workspace", "attachment_paths", "attachment_import", "input_files",
-        "knowledge_notes",
+        "knowledge_notes", "computer", "computer_confirmation",
     }
     item = entry.schema["parameters"]["properties"]["input_files"]["items"]
     plain, ranged = item["anyOf"]

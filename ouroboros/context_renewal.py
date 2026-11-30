@@ -213,7 +213,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     plan = getattr(tools._ctx, "context_fit_plan", None)
     def measure(rows):
         return math.ceil(estimate_context_prompt_tokens(rows, schemas, provider=getattr(plan, "provider", ""),
-            reasoning_effort=getattr(limit_ctx, "active_effort", "")) * density)
+            reasoning_effort=getattr(limit_ctx, "active_effort", ""), base_url=getattr(plan, "route_base_url", "")) * density)
     capacity = usage.get("_context_capacity_total_tokens")
     reserve = usage.get("_context_response_reserve_tokens") or 0
     book = int(usage.get("_context_required_book_tokens") or 0)

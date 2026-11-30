@@ -386,7 +386,7 @@ def test_a_claim_between_two_ticks_never_leaves_a_card_body_built_from_waits_the
     publisher = Publisher(str(root))
 
     def card():
-        body = json.loads(publisher.refresh(lambda direct: {"fields": state_fields(root, {}, direct_turns=[]),
+        body = json.loads(publisher.refresh(lambda _direct, _checkout: {"fields": state_fields(root, {}, direct_turns=[]),
                                                             "task_bindings": {}}).body)
         return [reason.get("behind", {}).get("task_id") for work in body["works"] if work["work_id"] == "q"
                 for reason in work["because"]]

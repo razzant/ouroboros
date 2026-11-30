@@ -19,7 +19,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
-from ouroboros.llm_messages import DISPLAY_KEY
+from ouroboros.llm_messages import DISPLAY_KEY, project_local_system_prefix
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -53,6 +53,16 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
     except Exception:
         pass
     return ctx_len, local_max
+
+
+def carry_template_effort(payload: Dict[str, Any], effort: Optional[str]) -> None:
+    """Add ``none``'s switch for a local chat template beside any effort field: Qwen-family templates reason unless
+    ``enable_thinking`` is false, and vLLM and SGLang hear it only in ``chat_template_kwargs`` (llama.cpp reads both;
+    the built-in server hands that field to its formatter, ``local_model_server``). Every other effort keeps the
+    template's own default. A server refusing the field loses it once
+    (``request_wire_contract.NESTED_TEMPLATE_FIELD``)."""
+    if str(effort or "").strip().lower() == "none":
+        payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": False}
 
 
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
@@ -190,7 +200,7 @@ class _LocalLaneMixin:
         ``base_url`` names the endpoint the SDK will actually reach. When given, the
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server."""
-        messages = self._normalize_system_message_placement(messages)
+        messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
         clean_messages = self._strip_openrouter_roundtrip_metadata(
             self._copy_messages_with_cache_policy(
                 messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
@@ -209,14 +219,16 @@ class _LocalLaneMixin:
         else:
             evidence = manager.serving_context_evidence() or {}
         _ctx_len, local_max = local_context_limits(max_tokens, evidence)
-        for msg in clean_messages:
+        for index, msg in enumerate(clean_messages):
             content = msg.get("content")
             if content is None and msg.get("role") == "assistant":
                 msg["content"] = ""
             if isinstance(content, list):
-                msg["content"] = "\n\n".join(
-                    b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
-                )
+                texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+                if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
+                        and len(texts[0]) == notice["chars"] + 2):
+                    texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
+                msg["content"] = "\n\n".join(texts)
         clean_tools = None
         if tools:
             clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools]
@@ -235,6 +247,8 @@ class _LocalLaneMixin:
                   "window_instance_id": str(evidence.get("process_id") or "")}
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
+        if moved:
+            target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
         return target, kwargs
 
     def _finalize_local_candidate(self, target: Dict[str, Any], payload: Dict[str, Any],
@@ -284,7 +298,9 @@ class _LocalLaneMixin:
         the inference lock like a generation, so it takes the server's slot first and opens no connection before it
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
-        in line behind the work it prices."""
+        in line behind the work it prices. Effort ``none`` carries its template switch, counted and sent alike
+        (``carry_template_effort``; ``local_model_server`` hands it to the formatter); any other effort keeps the
+        template's own default."""
         from ouroboros.send_clock import stamp_clock_note
 
         if base_url is None and not queued:
@@ -299,6 +315,7 @@ class _LocalLaneMixin:
                                                       processing_preference=processing_preference,
                                                       base_url=base_url)
         target["requested_reasoning_effort"] = reasoning_effort
+        carry_template_effort(payload, reasoning_effort)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with measurement_slot(target, wait=queued) as admitted:
             return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)
@@ -361,7 +378,7 @@ class _LocalLaneMixin:
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
-        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY):
+        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout"):
             usage.pop(host_key, None)  # host-owned facts (the choice's own finish below), never a usage extension
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
@@ -387,6 +404,8 @@ class _LocalLaneMixin:
         # returned usage alone could not attribute the call.
         usage["provider"] = "local"
         usage["resolved_model"] = "local-model"
+        if isinstance(local_target.get("wire_layout"), dict):  # the shape this candidate took (``_build_local_candidate``)
+            usage["wire_layout"] = dict(local_target["wire_layout"])
         # The provider's own cut marker: consolidation refuses a truncated
         # summary by usage.response_finish_reason on every lane, this one too.
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}

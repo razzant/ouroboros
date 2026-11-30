@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import contextlib, json
 import logging
 from hashlib import sha256
 from typing import Any, Mapping, NamedTuple
@@ -490,23 +490,17 @@ def _context_task(ctx: Any) -> dict[str, Any]:
 
 
 def session_design_navigation(ctx: Any, *, target_root: str, source_root: str) -> str:
-    """Pin the body's DESIGN in the prepared session request, beside its work order: the author's view, its
-    design bible whole and the rest by headings (``context_layout.design_bible_view``), with the bytes' digest.
-
-    The canonical work order is reconstructed for source-range validation and
-    cannot depend on mutable files. Session instructions instead ride the durable
-    start request and its byte-identical retry (``_own_body_source`` selects the bytes).
-    A session on the task's own working folder that is not the body takes the author's wider choice (item 97, RV1):
-    the installed book for a true ``context_requires_self_body_docs`` or an unknown body. The BIBLE pointer and the
-    environment facts keep ``_own_body_source``.
-    """
+    """Pin the body's DESIGN in the prepared session request (``design_bible_view`` + digest).
+    Sessions on a non-body working folder take ``author_design_source`` (declared self-work or folderless room)."""
     from ouroboros.context_layout import author_design_source, design_bible_view, read_design_source
     from ouroboros.tools.tool_resolution import active_repo_dir_for
     from ouroboros.workspace_copies import same_directory
 
     source, prepared = _own_body_source(ctx, target_root, source_root)
-    installed = False
-    if not prepared and same_directory(target_root, active_repo_dir_for(ctx)):
+    installed, same_active = False, False
+    with contextlib.suppress(ValueError):
+        same_active = same_directory(target_root, active_repo_dir_for(ctx))
+    if not prepared and same_active:
         source, installed = author_design_source(ctx, _context_task(ctx))
     if source is None:
         return ""
@@ -563,8 +557,18 @@ def session_service_directories(ctx: Any, gateway: Any, route: Any, authority: A
 
 def in_place_scratch(ctx: Any, gateway: Any, route: Any, authority: Any, invocation_id: str, target_root: str) -> Any:
     """One in-place run's scratch preparation, deferred: ``delegate_directory.in_place_start`` calls it
-    only after accepting the start (``session_service_directories`` with ``in_place``)."""
+    only after accepting the start (``session_service_directories`` with ``in_place``). A remote engine cannot
+    edit this computer's folder: it would edit a copy on its host that no in-place capture brings back, so that
+    start is refused here, before anything is recorded or sent."""
     from functools import partial
+
+    if getattr(gateway, "stages_workspace", False):
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+        raise ClaudexorUnavailable("remote_in_place_unsupported", "workspace='in_place' edits your folder directly, "
+                                   "which a remote engine cannot reach. Omit workspace to work in a private copy (its "
+                                   "result comes back for apply or reject), or use one of the engine's declared remote "
+                                   "workspaces. Nothing was started.")
 
     return partial(session_service_directories, ctx, gateway, route, authority, snapshot=None, payload=False,
                    execution_root=target_root, in_place=invocation_id)
@@ -972,6 +976,51 @@ def session_host_references(ctx: Any, *, target_root: str, source_root: str,
         return text + session_environment_facts(root, data_root=canonical_data_root(ctx), body=body, write_root=start,
                                                 **({"service": service} if service is not None else {})) + tail
     return text + tail
+
+
+def session_host_sources(ctx: Any, gateway: Any, inputs: Any, *, target_root: str, source_root: str,
+                         payload_skill: str = "", snapshot: Any = None) -> dict:
+    """For an engine that cannot read this computer (``gateway.stages_workspace``; ``{}`` for any other, so a local
+    start's request stays as it was), the typed manifest of host files a start's text names for its work, beside
+    that text: host-only (``remote_workspace`` sends each, and every engine POST drops the key):
+    ``input`` rows are this run's prepared inputs (``ReadonlyInputs.sources``, host-minted copies), ``reference``
+    rows the governance files ``session_host_references`` names (the own body's DESIGN and BIBLE, installed
+    instruction skills, a payload builder's skill contract). The same owners select both; no text is parsed."""
+    from pathlib import Path
+
+    from ouroboros.skill_catalogue import session_skill_reference_dirs
+
+    if not getattr(gateway, "stages_workspace", False):
+        return {}
+    scope_dir = str(getattr(inputs, "scope_root", "") or "")
+    rows = [{"path": str(p), "kind": "input", "type": "dir" if str(p) == scope_dir else "file"}
+            for p in getattr(inputs, "sources", ()) or ()]
+    source, _prepared = _own_body_source(ctx, target_root, source_root)
+    references = [(str(source / name), "file", str(source)) for name in ("docs/DESIGN.md", "BIBLE.md")] if source else []
+    references += [(str(p), "dir", "") for p in session_skill_reference_dirs(ctx)]
+    if payload_skill:
+        from ouroboros.body_candidate import serving_repo_dir_for
+        from ouroboros.tools.governance_context import (CREATING_SKILLS_PATH, SKILL_PLUGIN_API_PATH,
+                                                        SKILL_UI_VALIDATION_PATH)
+
+        serving = Path(serving_repo_dir_for(ctx))
+        references += [(str(serving / rel), "file", str(serving)) for rel in
+                       (CREATING_SKILLS_PATH, SKILL_PLUGIN_API_PATH, SKILL_UI_VALIDATION_PATH)]
+    rows += [{"path": p, "kind": "reference", "type": typ, **({"root": base} if base else {})}
+             for p, typ, base in dict.fromkeys(references) if Path(p).exists()]
+    out = {"_host_inputs": rows} if rows else {}
+    # The private checkout may be wider than the investigation's selected starting folder. Keep that difference
+    # in the producer's own names; only the selected part is an input to the remote run.
+    if snapshot is not None and getattr(snapshot, "snapshot_id", ""):
+        root = str(getattr(snapshot, "copy_root", "") or snapshot.path)
+        try:
+            folder = list(Path(str(snapshot.path)).relative_to(root).parts)
+        except ValueError:
+            folder = None
+        if folder is not None:
+            out["_prepared_copy"] = {"snapshot_id": str(snapshot.snapshot_id), "copy_root": root, "folder": folder,
+                                     "provenance": "start_folder" if folder else "copy"}
+    return out
 
 
 def start_binding_fingerprints(ctx: Any, prompt: str) -> tuple[str, str]:

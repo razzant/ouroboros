@@ -295,8 +295,11 @@ def subscription_ui():
             if engine not in {"chromium", "webkit", "firefox"}:
                 raise ValueError(f"Unsupported browser engine: {engine}")
             page_errors = PageErrors(None, engine)
+            # A caller may start the engine with its own switches (a JSON list), as for an input it cannot otherwise
+            # emulate; none by default.
             browser = getattr(pw, engine).launch(
-                headless=True, executable_path=os.environ.get("OUROBOROS_UI_BROWSER_EXECUTABLE") or None)
+                headless=True, executable_path=os.environ.get("OUROBOROS_UI_BROWSER_EXECUTABLE") or None,
+                args=json.loads(os.environ.get("OUROBOROS_UI_BROWSER_ARGS") or "[]"))
             try:
                 def new_page(**options):
                     # A caller may ask for its own viewport or a touch context.
@@ -650,7 +653,7 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     assert 'Uses Main' in vision.inner_text()
     assert 'Account: work' in vision.inner_text()
     reviewers = summary.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
-    assert 'codex=gpt-test · Effort: high' in reviewers.inner_text()
+    assert 'codex=gpt-test · Computer: This computer · Auto rotation · Effort: high' in reviewers.inner_text()
     capture(page, "summary-manual")
     page.click('#next-btn')
     page.wait_for_url(ui["url"] + "/")
@@ -809,12 +812,13 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
     walk(page, 'models', 'summary')
     page.wait_for_selector('.summary-card')
     page.wait_for_selector('#skip-presets-btn:not([hidden])')
+    assert page.locator('#skip-presets-btn').text_content().strip() == 'Skip agent defaults'
     page.click('#skip-presets-btn')
-    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Reviewers were assigned to Main')")
+    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Skipping kept the assigned reviewers if there was a saved list')")
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts']), 'Recovery is a preview, not a write'
     assert not onboarding.settings_path.exists()
     reviewers = page.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
-    assert 'claudexor::codex=owner-main · Account: personal' in reviewers.inner_text()
+    assert 'claudexor::codex=owner-main · Computer: This computer · Account: personal' in reviewers.inner_text()
     capture(page, 'manual-main-reviewer-recovery')
     if edit_after_recovery == 'main':
         walk(page, 'summary', 'models')
@@ -846,7 +850,7 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
     assert marked == [row for row in bodies[0]['OUROBOROS_SUBAGENTS']['items'] if row.get('review_eligible') is True]
     assert 'OUROBOROS_REVIEWER_SLOTS' not in saved
     assert onboarding.calls['supervisor'] == 1
-    assert marked, 'Use Main kept the reviewers: none were dropped'
+    assert marked, 'Skip agent defaults kept the reviewers: none were dropped'
     for index, row in enumerate(marked):
         expected = 'owner-deep' if edit_after_recovery is True and index == 0 else 'owner-main'
         assert row['route'] == {'kind': 'api_model', 'target_id': f'claudexor::codex={expected}',
@@ -856,7 +860,7 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
 def test_failed_main_reviewer_recovery_does_not_latch_finish(subscription_ui):
     # A refused recovery preview must leave the wizard on its ordinary path:
     # the packaged setup window has no reload, so the owner needs both the
-    # normal Finish and a working Use Main retry after the backend refuses once.
+    # normal Finish and a working Skip agent defaults retry after the backend refuses once.
     ui, page = subscription_ui, subscription_ui['page']
     ui['backend'].update(preview_error='Agent model discovery unavailable.',
                          recovery_error='A Main account pin requires a managed model source.')
@@ -873,11 +877,11 @@ def test_failed_main_reviewer_recovery_does_not_latch_finish(subscription_ui):
     page.wait_for_selector('#skip-presets-btn:not([hidden])')
     page.click('#next-btn')
     page.wait_for_function("() => document.querySelector('.wizard-error').textContent")
-    assert 'Use Main for reviewers to prepare' not in page.locator('.wizard-error').inner_text()
+    assert 'Skip agent defaults to prepare' not in page.locator('.wizard-error').inner_text()
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts'])
     ui['backend'].pop('recovery_error')
     page.click('#skip-presets-btn')
-    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Reviewers were assigned to Main')")
+    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Skipping kept the assigned reviewers if there was a saved list')")
     page.click('#next-btn')
     page.wait_for_url(ui['url'] + '/')
     bodies = [body for path, body in ui['posts'] if path == '/api/onboarding/complete']

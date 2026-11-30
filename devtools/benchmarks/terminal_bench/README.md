@@ -692,6 +692,16 @@ The adapter template pins, and the methodology discloses:
 - `claude_code_edit` disabled in every trial — benches measure the
   single-model Ouroboros harness; an external agent-session delegate is a
   separate experiment.
+- `schedule_subagent` disabled by default on `tb2.1` unless `--allow-subagents`
+  is passed; enabled under `--methodology frontier-harness-v1.1` (together with
+  `k=4`, `websearch_backend="ddgs"`, `ouroboros/keenable` starter skill,
+  OpenRouter server search disabled, and post-run anti-cheat screening in
+  `tb_trial_audit.py`).
+- `task_review_mode` defaults to `"auto"` (matching Ouroboros's product default;
+  pass `--task-review-mode required` or `off` to override).
+- `container_task_runner.py` (uploaded to `/logs/agent/container_task_runner.py`
+  under `python -I`), `tb_trial_audit.py`, and `harbor_vcpu_cpuset.py` keep
+  in-container execution, post-run audit, and disjoint vCPU pinning modular.
 - `_DEADLINE_SAFETY_SEC=105` (was 30) — measured finalization overhead plus a
   provider-recovery margin, so trials finalize before Harbor's hard deadline
   instead of losing a finished answer (gpt2-codegolf overran by 26.5s at 30).

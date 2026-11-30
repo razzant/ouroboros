@@ -214,6 +214,38 @@ def session_refusal_notice(host):
         window=measurement["capacity_total_tokens"], extra=str(refusal.get("detail") or ""), limit=measurement.get("window"))
 
 
+_REFUSED_INPUT = {True: "The call could not start on {engine}: the engine accepted the call's setup, then refused its "
+                         "input before its first answer.",
+                   False: "The call ended on {engine}: the engine accepted a renewed session's setup, then refused its "
+                          "input before answering. Its transcript is in this room."}
+
+
+def ending_notice(host, reason, detail, refused_fit=None):
+    """The one System line a refused call leaves (with its step and Details), or ``None`` for an ordinary ending."""
+    from ouroboros.host_notice import STEPS, phrase
+
+    if reason == "context_capacity":
+        return session_refusal_notice(host)
+    if reason != "input_refused":
+        return None
+    model = host.turn.native_model
+    # The refused connection's own fit, bound to the exception that ends the call; else the serving view.
+    raw, basis = refused_fit or (
+        getattr(getattr(host, '_connection_view', None) or host, '_selected_raw_estimate', 0),
+        getattr(getattr(getattr(host, '_connection_view', None) or host, '_physical_context', None), 'measurement_basis', None))
+    size = f"the start was {raw:,} estimated tokens (characters / 4), and " if raw else ""
+    cold = (f"An estimate, not what the engine said: {size}the host has no comparable measurement of this engine's "
+            "tokens for a start of this size, so a start this large may be what was refused. Pressing again with the "
+            "same room can meet the same refusal; an answered call of comparable size with a usable text receipt, for "
+            "example from a shorter room, teaches the route." if basis == 'cold_estimate' else "")
+    details = "\n".join((f"Model: {model}.", f"The engine closed the connection after its setup: {detail.rstrip('.')}.",
+        "This close is the engine's generic invalid-argument code: it does not say the input was too large, so no "
+        "window was learned from it, and the call was not retried.", *((cold,) if cold else ())))
+    text, said = phrase("input_refused", _REFUSED_INPUT[not host.completed], step="open_calls", details=details,
+                        engine=getattr(host.turn, "engine", "") or model)
+    return {"text": text, "record": f"{text} {STEPS['open_calls']}", **said}
+
+
 def call_ending(reason, status, detail="", notice=None, *, opened=True):
     """A call's terminal words and usage: one home for the ending every refusal and End share.
 
@@ -431,12 +463,13 @@ def _publish_room_reader(host, plan, prior, rows, schemas, factory, options, evi
     return session, request, sealed, window
 
 
-def _accept_session_candidate(host, plan, rows, options, physical_window, raw):
+def _accept_session_candidate(host, plan, rows, options, physical_window, raw, session):
     """Publish this privately fitted view; the serving canonical prefix changes at adoption."""
     facts = host.model.facts
     complete = [*rows, *([{"role": "system", "content": options.instructions}] if options.instructions else [])]
     host._renewal_window, host._renewal_facts = _renewal_window(physical_window, facts), facts
     host._session_instructions = options.instructions
+    host._engine_input_tokens = getattr(session, 'engine_input_tokens', None)  # one prompt's most, by getattr
     host._selected_text_estimate = text_input_estimate(complete, host.schemas)
     has_media = any(isinstance(row.get('content'), list) and any(
         not isinstance(part, dict) or part.get('type') != 'text' for part in row['content']) for row in complete)
@@ -605,7 +638,8 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                 host._reselect_tools(schema_mode, selected=schemas)
                 if told is not None:
                     setattr(host.ctx, _TOLD, told)
-            _accept_session_candidate(host, plan, sent_rows, options, physical_window, evidence['fit']['measurement']['raw_input_tokens'])
+            _accept_session_candidate(host, plan, sent_rows, options, physical_window, evidence['fit']['measurement']['raw_input_tokens'],
+                                      session)
             return session, request, evidence
         rung = None if book_only else "floor" if top_up else next(steps, None)
         if rung is not None:

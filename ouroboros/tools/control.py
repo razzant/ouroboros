@@ -173,21 +173,21 @@ _START_CHOICE_PARAMS = {
 # Facts SYSTEM holds in every mode, Nano included, stay there: the depth cap ("Depth bounds how DEEP delegation
 # goes") and "Runtime `data/` is never a `write_surface`"; genesis as the deliverable also has its own carriers.
 _SCHEDULE_SUBAGENT_DESCRIPTION = (
-    "One child, one objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
-    "chronicle drafts (accept/reject: chronicle_write); no commits, tool self-grants or identity/scratchpad. "
+    "Child: one objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
+    "chronicle drafts; no commits, tool self-grants or identity/scratchpad. "
     # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
     # which is all a custom projection without parameter prose shows of that choice.
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
     "workspace_root: existing start folder (default: yours; omit for genesis; with external_workspace must match "
-    "write_root if both set; self_worktree needs a Git worktree root). Read-only input_files: file/git_range. "
+    "write_root if both set; self_worktree needs a Git worktree root). Only owner picks computer. Read-only input_files: file/git_range. "
     "ACTING write_surface: self_worktree isolates eligible Git files, uncommitted too (integrate_subagent_patch); "
     "external_workspace writes shared files (write_root, else workspace_root, else new Git tree); "
     "genesis: own empty durable Git repo. Private harness snapshots: integrate_delegated_patch. "
     "Non-acting sessions keep configured access in private evidence-only copies; access='readonly' forces read-only. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
     "Omit input_sources: normally shares room context, inherits declared; declared: deliberate blind starts only. "
-    "knowledge_notes: whole at first session start, even declared (API: knowledge_read addresses); later starts "
-    "reselect; []/omit: none. Cyber children inherit review/skill/runtime tools, bounded. Same-round starts run "
+    "knowledge_notes even declared: first session start=whole; API=knowledge_read addresses; "
+    "reselect; []/omit=none. Cyber children inherit review/skill/runtime tools, bounded. Same-round starts run "
     "concurrently. Cold parallel starts may cost a full prefix write if priced, either input. "
     "Native children message any task in their tree; name interim reports, recipients and when to stop. "
     "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat."
@@ -357,7 +357,7 @@ def get_tools() -> List[ToolEntry]:
                     "project_id": {"type": "string", "description": "Optional EXISTING project scope (filesystem-clean id).", "default": ""},
                     "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission. File/process work supports ordinary folders; Git operations need a worktree. Omit for the Project's registered working_dir or, in Main, Ouroboros's own repo.", "default": ""},
                     "workspace": {"type": "string", "description": "'none' opts out of the Project's default folder; empty otherwise.", "default": ""},
-                    "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, including copies elsewhere: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
+                    "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
                     "source": {"type": "string", "description": "Attach an existing folder or clone a git URL (https://... or git@host:path) server-side into the projects root; private auth failures are typed auth_required. Registers the folder with provenance + trusted_at as the Project/task workspace. Use for work on a supplied repo/folder.", "default": ""},

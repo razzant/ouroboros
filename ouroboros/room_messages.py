@@ -151,14 +151,20 @@ def read(root: Any) -> Tuple[Optional[Dict[int, str]], Optional[str]]:
         return {int(row["chat_id"]): str(row["at"]) for row in conn.execute("SELECT chat_id, at FROM room_messages")}, revision
 
 
+def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:
+    """A Project's list time and what it is: ``(its newest message's time, "message")``, or ``(its creation,
+    "created")`` while it has none. One pair, so a first message stamped in its room's creation second still moves it."""
+    at = times.get(int(project.get("chat_id") or 0))
+    return (str(at), "message") if at else (str(project.get("created_at") or ""), "created")
+
+
 def project_revision(root: Any, projects: Iterable[Any]) -> Optional[str]:
-    """The public refresh token: only the list's Project times, never Main/place-only writes.
-    The store's own revision still invalidates publication after maintenance corrects a time."""
+    """The public refresh token: only the list's Project times and what each is (``dated``), never Main/place-only
+    writes. The store's own revision still invalidates publication after maintenance corrects a time."""
     times, _revision = read(root)
     if times is None:
         return None
-    values = sorted((int(project["chat_id"]), times.get(int(project["chat_id"])) or str(project.get("created_at") or ""))
-                    for project in projects)
+    values = sorted((int(project["chat_id"]), *dated(project, times)) for project in projects)
     return f"{GENERATION}." + hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 

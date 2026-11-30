@@ -923,7 +923,7 @@ test('five seconds are a floor: a settled copy stays while it shows or the feed 
     } finally { fx.restore(); }
 }));
 
-test('confirmed under a gesture, the record takes the answer field\'s box at once and opens it unseen at rest', () => withTimers(async () => {
+test('confirmed under a gesture, the record takes the answer field\'s box at once; shown at rest the box closes to it', () => withTimers(async () => {
     const { owner, tasks } = readingOwner();
     const fx = mainFixture({ reading: () => owner });
     try {
@@ -961,13 +961,15 @@ test('confirmed under a gesture, the record takes the answer field\'s box at onc
         options(card)[0].click();
         assert.equal(fx.calls.length, 1, 'the settled choice cannot send again');
         assert.equal(tasks.length, 1);
+        // Shown at rest, the box closes to the record's own run; once that motion is over it opens.
+        layOut(slot, 300, 470, feed);
+        layOut(card.querySelector('.chat-quiz-answer'), 300, 324, feed);
         owner.shown.add(slot);
         owner.rest();
-        assert.deepEqual([slot.isConnected, tasks.length], [true, 1], 'shown, it holds at rest too');
-        owner.shown.clear();
-        owner.rest();
-        assert.deepEqual([slot.isConnected, card.querySelector('.chat-settle-slot'), tasks.length], [false, null, 0],
-            'unseen at rest it opens, in one viewport write');
+        assert.deepEqual([slot.isConnected, slot.dataset.motion, slot.style.props.get('--settle-slot-block'), tasks.length],
+            [true, 'shut', '24px', 0], 'shown, it closes to the record at rest');
+        await turn();
+        assert.deepEqual([slot.isConnected, card.querySelector('.chat-settle-slot')], [false, null], 'its motion over, it opens');
         assert.ok(card.children.includes(card.querySelector('.chat-quiz-answer')), 'its record back in the card\'s own flow');
         assert.equal(card.querySelector('.chat-quiz-feedback').hidden, true, 'opening the slot does not reveal stale feedback');
         mock.timers.tick(SETTLE_MS);

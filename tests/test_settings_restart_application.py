@@ -148,9 +148,9 @@ def healthy_model_process(tmp_path, monkeypatch):
     settled = threading.Event()
     original_health = manager._wait_for_healthy
 
-    def health():
+    def health(**launch):  # the start names the process its health wait belongs to
         try:
-            original_health(timeout=8)
+            original_health(timeout=8, **launch)
         finally:
             settled.set()
 

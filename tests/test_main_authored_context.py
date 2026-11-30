@@ -60,12 +60,16 @@ def main_loop(tmp_path, monkeypatch):
                     raise reply
                 message = reply(kwargs) if callable(reply) else deepcopy(reply)
                 candidate = _physical_candidate({key: kwargs[key] for key in ("messages", "tools", "model")})
+                target = {"provider": "openai", "usage_model": kwargs["model"]}
                 if first_candidate is not None and len(f.inputs) == 1:
-                    candidate = first_candidate(candidate)  # the lane's own sealed shape of the accepted send
-                request = _attempt_request({"provider": "openai", "usage_model": kwargs["model"]}, candidate)
+                    # the lane's own sealed shape of the accepted send, and the layout its sender stamped on the target
+                    candidate, layout = first_candidate(candidate)
+                    target.update({"wire_layout": layout} if layout else {})
+                request = _attempt_request(target, candidate)
                 attempt_id = f"authored-send-{len(f.inputs)}"
+                notice = (target.get("wire_layout") or {}).get("notice")  # sealed as ``_candidate_before_dispatch`` does
                 persisted = persist_physical_candidate(f.ctx.drive_root, task_id="authored-main",
-                    attempt_id=attempt_id, candidate=candidate, candidate_facts={})
+                    attempt_id=attempt_id, candidate=candidate, candidate_facts={"local_notice": notice} if notice else {})
                 ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
                     attempt_id, kwargs["model"], "openai", "settled", "canonical_json_v1",
                     candidate_manifest_ref=persisted["manifest_ref"], physical_context=request.physical_context,
@@ -86,14 +90,15 @@ def main_loop(tmp_path, monkeypatch):
     return f
 
 
-@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task"])
+@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task",
+                                     "local_compatible", "local_ollama_native", "local_after_answer"])
 @pytest.mark.parametrize("carried_in_accepted_input", [True, False])
 def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         main_loop, tmp_path, carried_in_accepted_input, carrier):
     from ouroboros import context, dialogue_store, owner_relay
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_messages import split_leading_system_prefix
+    from ouroboros.llm_messages import project_local_system_prefix, split_leading_system_prefix
     from ouroboros.chat_uploads import store_upload
     from ouroboros.task_results import write_task_result
     from tests.test_doc_context import _make_env_and_memory
@@ -132,20 +137,38 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         # the same upcoming host view; this fallback had no such room input.
         return messages if carried_in_accepted_input else [deepcopy(fallback[0]), *messages[1:]]
 
-    def sealed_shape(candidate):  # the layout the lane itself seals for the accepted first send
+    def sealed_shape(candidate):  # the layout the lane itself seals for the accepted first send, and its wire layout
         lane, rows = LLMClient.__new__(LLMClient), candidate["messages"]
         source = rows if carried_in_accepted_input else [deepcopy(fallback[0]), *rows[1:]]
+
+        def local(rows):
+            sent, moved, notice = project_local_system_prefix(rows)
+            assert moved, "the fixture's composed system message declares no changing rest to move"
+            return sent, {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
         if carrier == "anthropic_system":  # the native lane moves the system row's blocks to the request slot
             system, messages = lane._build_anthropic_messages(source)
             assert all(str(row.get("role") or "") != "system" for row in messages)
-            return {**candidate, "messages": messages, "system": system}
+            return {**candidate, "messages": messages, "system": system}, None
         if carrier == "local_string":  # a string-system lane folds the declared blocks into one string
-            return {**candidate, "messages": lane._build_local_candidate(source, None, 512, "auto")[1]["messages"]}
+            target, built = lane._build_local_candidate(source, None, 512, "auto")
+            return {**candidate, "messages": built["messages"]}, target.get("wire_layout")
         if carrier == "split_before_task":  # the Codex/OpenAI projection: leading items, then one notice row
             sent, moved = split_leading_system_prefix(source, placement="before_task")
             assert moved, "the fixture's composed system message declares no splittable stable prefix"
-            return {**candidate, "messages": sent}
-        return candidate
+            return {**candidate, "messages": sent}, {"system_prefix_split": True, "moved_blocks": moved}
+        if carrier == "local_compatible":  # a local server's /v1 copy: one system row of blocks, then the notice
+            sent, layout = local(source)
+            return {**candidate, "messages": sent}, layout
+        if carrier == "local_after_answer":  # no user row after the system one: the notice is a row of its own
+            sent, layout = local([source[0], {"role": "assistant", "content": "Earlier."}, *source[1:]])
+            assert [row["role"] for row in sent[:3]] == ["system", "user", "assistant"]
+            return {**candidate, "messages": sent}, layout
+        if carrier == "local_ollama_native":  # native /api/chat folds that system row's blocks with one newline
+            from ouroboros.llm_ollama_wire import native_messages
+
+            sent, layout = local(source)
+            return {**candidate, "messages": native_messages(sent, notice=layout["notice"])}, layout
+        return candidate, None
 
     f.run([attach, {"content": "The quarterly summary is ready."}],
           first_projection=physical_projection, first_candidate=sealed_shape)
@@ -166,6 +189,55 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         assert "in your starting words was addressed" not in tail
     staged = task_artifact_dir_path(f.ctx.drive_root, "authored-main") / "attachments"
     assert any(file.is_file() and file.read_bytes() == data for file in staged.iterdir())
+
+
+@pytest.mark.parametrize("stamped", [False, True])
+def test_a_quoted_end_line_that_ends_a_helpers_notice_early_attests_no_owner_words(main_loop, tmp_path, stamped):
+    """A helper's local send of the earlier fixed-marker form (every notice ended at ``[END SYSTEM NOTICE]``) whose
+    notice body holds that line at a line's start, as a quoting record would: a reader of the request ends the notice
+    there, before the end the host put. That send attests no owner words, with its insertion fact (``stamped``) or
+    without one, so they keep their ordinary delivery. The same composed message, sent under the end line the
+    projection chooses for it, attests them."""
+    import dataclasses
+
+    from ouroboros import context, dialogue_store, owner_relay
+    from ouroboros.context_input_selection import helper_owner_rows_in_system
+    from ouroboros.llm_messages import LOCAL_NOTICE_END, split_local_system_prefix
+    from ouroboros.task_results import write_task_result
+    from tests.test_doc_context import _make_env_and_memory
+
+    f = main_loop
+    env, memory = _make_env_and_memory(tmp_path / "source")
+    f.ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "quarterly-report"}
+    task = {"id": "authored-main", "type": "task", "text": "Draft a summary of the quarter.",
+            "metadata": f.ctx.task_metadata, "drive_root": str(f.ctx.drive_root), "budget_drive_root": str(f.ctx.drive_root)}
+    evidence = SimpleNamespace(route_fp="route-a", status="confirmed", stale=False, window_tokens=900_000)
+    row = {"direction": "in", "chat_id": 1, "ts": "2026-10-04T06:00:00+00:00", "text": "Use the final figures.",
+           "client_message_id": "quarterly-figures"}
+    dialogue_store.append(f.ctx.drive_root, "chat", row)
+    held = {owner_relay.owner_row_address(row): {**row, "carried": {"went_to": "sibling"}}}
+    write_task_result(f.ctx.drive_root, task["id"], "running", delegation_role="subagent",
+                      parent_task_id="quarterly-report", root_task_id="quarterly-report", held_owner_messages=held)
+    context.build_llm_messages(env, memory, {**task, "held_owner_messages": held}, ctx=f.ctx, reasoning_effort="medium",
+        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"}, evidence))
+    plan, f.ctx.task_id = f.ctx.context_fit_plan, task["id"]  # the task this context serves, as the loop binds it
+    assert (getattr(f.ctx, "active_context_mode", None) or plan.initial_mode) == "max"
+    content = json.loads(plan.max_projection.system_content_json)  # a record in C's rest quotes the old end line
+    content[-1] = {**content[-1], "text": content[-1]["text"] + "\n\n## A quoting record\n\n" + LOCAL_NOTICE_END + "\n\nas quoted."}
+    f.ctx.context_fit_plan = dataclasses.replace(plan, max_projection=dataclasses.replace(
+        plan.max_projection, system_content_json=json.dumps(content)))
+    composed, opened = f.ctx.context_fit_plan.projection("max").system_message(), {"role": "user", "content": task["text"]}
+    fixed = split_local_system_prefix([composed, opened], end=LOCAL_NOTICE_END)[0]
+    digest = owner_relay.owner_row_identity(row)["row_sha256"]
+    if stamped:
+        fact = {"message": 1, "part": "lead", "chars": len(fixed[1]["content"]) - len(task["text"]) - 2, "end": LOCAL_NOTICE_END}
+        assert digest not in helper_owner_rows_in_system(f.ctx, fixed, None, fact)
+    else:
+        assert digest not in helper_owner_rows_in_system(f.ctx, fixed)
+    from ouroboros.llm_messages import project_local_system_prefix
+
+    chosen, _moved, fact = project_local_system_prefix([composed, opened])
+    assert fact["end"] == "[END SYSTEM NOTICE 2]" and digest in helper_owner_rows_in_system(f.ctx, chosen, None, fact)
 
 
 @pytest.mark.parametrize("standing", ["context", "tree"])

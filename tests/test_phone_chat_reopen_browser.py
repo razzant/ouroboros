@@ -482,6 +482,7 @@ def test_a_projects_saved_text_leaves_only_on_the_word_that_it_is_going_away(she
         page.route('**/api/projects/gate-0/delete', lambda route: route.fulfill(
             json={'ok': True, 'project_id': 'gate-0', 'folder_untouched': True}) if case == 'answered-then-gone'
             else route.fulfill(status=500, json={'error': 'the core could not delete it now'}))
+        page.locator('.nav-project-item[data-nav-project-id="gate-0"] .nav-project-row').hover()  # draws its ⋯
         page.locator('.nav-project-item[data-nav-project-id="gate-0"] .nav-project-kebab').click()
         page.locator('body > .project-row-menu [data-prm="delete"]').click()
         page.locator('.confirm-dialog [data-confirm-ok]').click()

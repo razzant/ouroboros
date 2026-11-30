@@ -42,11 +42,19 @@ GROUPS = """() => {
 }"""
 
 
+# A pen that cannot hover, as Blink reports one: a fine primary pointer and no hover anywhere. Its own settings drive
+# the media queries alone; the pen's presses are CDP mouse events of `pointerType: "pen"` (pen_press). This emulates
+# what the page is told, not a physical pen or its driver.
+PEN = "--blink-settings=primaryHoverType=1,availableHoverTypes=1,primaryPointerType=4,availablePointerTypes=4"
+
+
 @pytest.fixture(params=[("chromium", 1280, "dark"), ("webkit", 390, "light")],
                 ids=["chromium-1280-dark", "webkit-390-light-touch"])
 def pins_ui(request, monkeypatch, tmp_path):
-    engine, width, theme = request.param
+    engine, width, theme, *mode = request.param  # a test may ask for ("chromium", …, "pen") indirectly
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    if mode == ["pen"]:
+        monkeypatch.setenv("OUROBOROS_UI_BROWSER_ARGS", json.dumps([PEN]))
     ui = request.getfixturevalue("subscription_ui")
     root = tmp_path / "pin-data"
     for pid, name in (("older", LONG), ("newer", "Recent project")):
@@ -158,7 +166,7 @@ def pins_ui(request, monkeypatch, tmp_path):
         try:
             yield {**ui, "page": page, "make_page": new_page, "root": root, "control": control, "forward": forward,
                    "forward_get": forward_get, "width": width, "engine": engine, "theme": theme, "client": client,
-                   "tag": f"{engine}-{width}-{theme}"}
+                   "tag": "-".join([engine, str(width), theme, *mode])}
         finally:
             # Stop route callbacks and polling before their TestClient drive closes.
             for page in pages:
@@ -216,13 +224,15 @@ def long_press(page, target):
 
 
 def open_menu(page, pid):
-    """Open a row's menu as its device does: its ⋯ under a mouse, a long press on the row on touch, where the ⋯ takes
-    no room. Returns the control the menu gives focus back to."""
+    """Open a row's menu as its device does: its ⋯ under a mouse, reached through its row, whose hover draws it (an
+    undrawn ⋯ takes no pointer), a long press on the row on touch, where the ⋯ takes no room. Returns the control the
+    menu gives focus back to."""
     if coarse(page):
         long_press(page, row(page, pid).locator('.nav-project-row'))
         expect()(menu(page)).to_be_visible()
         settle_menu(page)
         return row(page, pid).locator('.nav-project-row')
+    row(page, pid).locator('.nav-row-label').hover()
     row(page, pid).locator('.nav-project-kebab').click()
     expect()(menu(page)).to_be_visible()
     settle_menu(page)
@@ -244,14 +254,15 @@ def choose(page, pid, label):
 
 
 def assert_one_boundary(groups):
-    """Pins lead; the first row shown after them keeps one step of air (8px + the list's 1px gap), nothing else."""
+    """Pins lead; rows stand the list's 4px apart (R6), and the first row shown after the pins keeps one step of air
+    more (8px), nothing else."""
     pinned = [g["pinned"] for g in groups]
     assert pinned == sorted(pinned, reverse=True), groups
     for index, group in enumerate(groups):
         boundary = index > 0 and groups[index - 1]["pinned"] and not group["pinned"]
         assert group["after"] is boundary, (group, groups)
         if index:
-            assert group["gap"] == pytest.approx(9 if boundary else 1, abs=0.5), (group, groups)
+            assert group["gap"] == pytest.approx(12 if boundary else 4, abs=0.5), (group, groups)
 
 
 # Each row's glyphs outside its Pin and ⋯ (none), and whether its Pin is drawn or a target; a Pin at rest has no
@@ -685,6 +696,7 @@ def test_local_pin_reveal_respects_input_and_visible_scroll_region(pins_ui, heig
     elif coarse(page):
         long_press(page, row(page, "older").locator('.nav-project-row'))
     else:
+        row(page, "older").locator('.nav-row-label').hover()  # the row's hover draws the ⋯ a mouse then presses
         kebab.click()
     expect()(menu(page).locator('[data-prm="pin"]')).to_have_text("Pin")
     before = page.evaluate(scroll)
@@ -733,9 +745,10 @@ PIN = """async (pid) => {
             action: pin.dataset.action, name: pin.getAttribute('aria-label'), title: pin.title, ink: style.color,
             ring: style.outlineStyle, rowInk: getComputedStyle(row).color, rowFill: getComputedStyle(row).backgroundColor,
             focused: pin === document.activeElement, keyboard: pin.matches(':focus-visible'),
-            first: item.firstElementChild === pin, item: box(item), pin: box(pin),
+            first: item.firstElementChild === pin, item: box(item), pin: box(pin), plain: item.hasAttribute('data-plain'),
             glyph: shownSvg ? box(shownSvg) : null, kebab: kebab ? box(kebab) : null,
             kebabDrawn: Boolean(kebabStyle) && kebabStyle.opacity === '1' && kebabStyle.visibility !== 'hidden',
+            kebabTarget: Boolean(kebabStyle) && kebabStyle.pointerEvents !== 'none',
             ariaHidden: svgs.length === (pin.dataset.action === 'unpin' ? 2 : 1)
                 && svgs.every((svg) => svg.getAttribute('aria-hidden') === 'true'),
             restGlyph: same(shownPaths, pinPaths), actGlyph: same(shownPaths, unpinPaths),
@@ -745,13 +758,17 @@ PIN = """async (pid) => {
             markDrawn: Boolean(markStyle) && markStyle.display !== 'none' && markStyle.visibility !== 'hidden',
             slot: slot ? box(slot) : null};
 }"""
-# Records what the next click in the document lands on (`window.__landed`): a row's Pin, its row or something else,
-# with that row's id.
+# Records what the next click in the document lands on (`window.__landed`): a row's Pin, its ⋯, its row or something
+# else, with that row's id.
 CLICK_TARGET = """() => { window.__landed = null; document.addEventListener('click', (event) => {
-    const hit = event.target.closest('.nav-project-pin, .nav-project-row');
-    window.__landed = hit ? [hit.classList.contains('nav-project-pin') ? 'pin' : 'row',
+    const hit = event.target.closest('.nav-project-pin, .nav-project-kebab, .nav-project-row');
+    window.__landed = hit ? [hit.classList.contains('nav-project-pin') ? 'pin'
+        : hit.classList.contains('nav-project-kebab') ? 'kebab' : 'row',
         hit.closest('[data-nav-project-id]').dataset.navProjectId] : ['other', ''];
 }, {capture: true, once: true}); }"""
+# What a point hits among a row's controls and the row itself ('' for anything else).
+HIT = """([x, y]) => { const el = document.elementFromPoint(x, y)?.closest('.nav-project-pin, .nav-project-kebab, .nav-project-row');
+    return el ? [...el.classList].find((c) => ['nav-project-pin', 'nav-project-kebab', 'nav-project-row'].includes(c)) : ''; }"""
 
 
 def middle(box):
@@ -803,8 +820,9 @@ def cdp_touch(cdp, x, y, hold_ms=0, page=None):
 def test_row_pin_glyph_serves_a_hovering_pointer_and_the_keyboard_never_a_finger(pins_ui, tmp_path):
     """Unpinned rows reveal Pin only on hover or keyboard focus; pinned rows keep a quiet pin glyph at rest beside
     their 20px-shifted time, swap to Unpin only on the Pin button's own hover or keyboard focus, coexist with status
-    marks, keep their [W-56, W-30] Pin box clear of ⋯ (a pinned time's last letters stay the row's: the RTL test
-    below), and keep touch taps opening the row."""
+    marks, keep their [W-32, W-9] Pin box a pixel clear of the ⋯ just before it and of a pinned time's last letter
+    (the RTL test below), draw the ⋯ and Pin where the time was without moving a letter (R1), never let an undrawn ⋯
+    take a pointer, and keep touch taps opening the row."""
     ui, page, control = pins_ui, pins_ui["page"], pins_ui["control"]
     evidence = producer_evidence_dir(tmp_path, "pin-glyph", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
     pin = lambda pid: page.evaluate(PIN, pid)  # noqa: E731
@@ -818,14 +836,33 @@ def test_row_pin_glyph_serves_a_hovering_pointer_and_the_keyboard_never_a_finger
     assert rest["label"]["right"] == pytest.approx(rest["time"]["left"] - 8, abs=0.01), rest
     assert width_of(rest["time"]) > 0 and rest["timeDrawn"], rest
     assert rest["pin"]["left"] < rest["time"]["right"] <= rest["pin"]["right"], rest
-    assert rest["pin"]["right"] == pytest.approx(rest["time"]["right"] + (5 if coarse(page) else 3), abs=0.5), rest
-    assert rest["pin"]["top"] == pytest.approx(rest["item"]["top"] + 3, abs=0.5), rest
+    assert rest["pin"]["right"] == pytest.approx(rest["time"]["right"] + (13 if coarse(page) else 4), abs=0.5), rest
+    assert not rest["kebabDrawn"] and not rest["kebabTarget"], rest  # an undrawn ⋯ is never a target
+    # Nothing under its name and no mark (R3): an unpinned row is plain, its Pin and ⋯ on its middle, a short name in it.
+    assert rest["plain"] and newer_rest["plain"], (rest, newer_rest)
+    assert middle(rest["pin"])[1] == pytest.approx(middle(rest["item"])[1], abs=0.5), rest
+    assert middle(newer_rest["label"])[1] == pytest.approx(middle(newer_rest["item"])[1], abs=1), newer_rest
+    # New messages bring the short row its mark: plain no more, it keeps its height and no neighbour moves.
+    control["unread"].add("newer")
+    refresh(page)
+    expect()(row(page, "newer").locator('.nav-project-row')).to_have_attribute("data-unread", "")
+    settle(page)
+    marked, beside = pin("newer"), pin("older")
+    assert not marked["plain"] and marked["markDrawn"], marked
+    assert marked["item"] == newer_rest["item"] and beside["item"] == rest["item"], (newer_rest, marked, rest, beside)
+    control["unread"].discard("newer")
+    refresh(page)
+    expect()(row(page, "newer").locator('.nav-project-row')).not_to_have_attribute("data-unread", "")
+    settle(page)
+    assert pin("newer") == newer_rest, "read again, the row is plain where it was"
+    (evidence / f"plain-{ui['tag']}.json").write_text(json.dumps({"plain": newer_rest, "marked": marked, "long": rest}))
     assert rest["pin"]["bottom"] - rest["pin"]["top"] == pytest.approx(24, abs=0.5), rest
-    assert width_of(rest["pin"]) == pytest.approx(44 if coarse(page) else 26, abs=0.5), rest
+    assert width_of(rest["pin"]) == pytest.approx(44 if coarse(page) else 23, abs=0.5), rest
     if not coarse(page):
-        assert end_inset(rest, "pin") == pytest.approx(30, abs=0.5), rest
-        assert rest["item"]["right"] - rest["pin"]["left"] == pytest.approx(56, abs=0.5), rest
-        assert rest["pin"]["right"] <= rest["kebab"]["left"] + 0.01, rest
+        assert end_inset(rest, "pin") == pytest.approx(9, abs=0.5), rest
+        assert rest["item"]["right"] - rest["pin"]["left"] == pytest.approx(32, abs=0.5), rest
+        assert rest["kebab"]["right"] + 1 == pytest.approx(rest["pin"]["left"], abs=0.01), rest  # the ⋯, a pixel before
+        assert width_of(rest["kebab"]) == pytest.approx(28, abs=0.5), rest
     assert_flat_and_unlabelled(page)
     if coarse(page):
         assert page.evaluate("matchMedia('(hover: none)').matches")
@@ -912,7 +949,8 @@ def test_row_pin_glyph_serves_a_hovering_pointer_and_the_keyboard_never_a_finger
     hovered = pin("older")
     assert hovered["drawn"] and hovered["target"] and hovered["restGlyph"] and hovered["label"] == rest["label"], hovered
     assert not hovered["timeDrawn"] and hovered["time"] == rest["time"], hovered
-    assert hovered["item"]["right"] - middle(hovered["glyph"])[0] == pytest.approx(42, abs=0.5), hovered
+    assert hovered["item"]["right"] - middle(hovered["glyph"])[0] == pytest.approx(21, abs=0.5), hovered
+    assert hovered["kebabDrawn"] and hovered["kebabTarget"], hovered  # drawn, the ⋯ takes the time's place
     assert hovered["ink"] != hovered["rowInk"] and not pin("newer")["drawn"], hovered
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"hover-pin-{ui['tag']}.png"), animations="disabled")
     page.mouse.move(*middle(hovered["pin"]))
@@ -925,7 +963,7 @@ def test_row_pin_glyph_serves_a_hovering_pointer_and_the_keyboard_never_a_finger
     assert order(page) == ["older", "newer"] and control["writes"] == [{"pinned": True}]
     assert page.locator('.nav-project-row.active').count() == 0 and page.locator('#project-panel').is_hidden()
     assert no_read_acknowledged(ui)
-    # Pinned row at rest without blur: non-visible focus stays on Pin while ⋯ hides, mark/time return, glyph stays at W-42.
+    # Pinned row at rest without blur: non-visible focus stays on Pin while ⋯ hides, mark/time return, glyph stays at W-21.
     page.mouse.move(ui["width"] - 40, 300)
     control["unread"].add("older")
     control["activities"] = [{"activity_id": "work-pin", "project_id": "older",
@@ -937,32 +975,35 @@ def test_row_pin_glyph_serves_a_hovering_pointer_and_the_keyboard_never_a_finger
     assert left["focused"] and not left["keyboard"] and left["drawn"] and left["restGlyph"] and not left["actGlyph"] and left["target"], left
     assert not newer_after["drawn"] and not newer_after["target"], newer_after
     assert left["ariaHidden"] and left["timeDrawn"] and left["markDrawn"] and not left["kebabDrawn"], left
+    assert not left["kebabTarget"], left
     assert left["slot"]["left"] == pytest.approx(newer_after["slot"]["left"], abs=0.5), (left, newer_after)
     assert left["glyph"]["left"] == pytest.approx(hovered["glyph"]["left"], abs=0.5), (left, hovered)
     assert left["glyph"]["right"] == pytest.approx(hovered["glyph"]["right"], abs=0.5), (left, hovered)
-    assert left["pin"]["right"] <= left["kebab"]["left"] + 0.01, left
+    assert left["kebab"]["right"] + 1 == pytest.approx(left["pin"]["left"], abs=0.01), left
+    assert left["time"]["right"] + 1 == pytest.approx(left["pin"]["left"], abs=0.5), left  # no pixel of it is the Pin's
     assert end_inset(left, "time") - end_inset(newer_after, "time") == pytest.approx(20, abs=0.5), (left, newer_after)
     assert width_of(rest["label"]) - width_of(left["label"]) == pytest.approx(20, abs=0.5), (rest, left)
     assert width_of(newer_rest["label"]) == pytest.approx(width_of(newer_after["label"]), abs=0.5), (newer_rest, newer_after)
-    assert left["glyph"]["left"] - left["time"]["right"] == pytest.approx(3, abs=0.5), left
+    assert left["glyph"]["left"] - left["time"]["right"] == pytest.approx(4, abs=0.5), left
     assert_flat_and_unlabelled(page)
-    # 1) Hover pinned row label: resting pin and time stay visible while ⋯ opens, with zero shift.
+    # 1) Hover pinned row label: the resting pin stays and ⋯ is drawn where the time was (R1), with zero shift.
     page.mouse.move(*middle(left["label"]))
     wait_row_paint(page, "older")
     row_hover = pin("older")
     assert row_hover["drawn"] and row_hover["target"] and row_hover["kebabDrawn"], row_hover
     assert row_hover["restGlyph"] and not row_hover["actGlyph"] and row_hover["ink"] != row_hover["rowInk"], row_hover
-    assert row_hover["timeDrawn"] and not row_hover["markDrawn"] and row_hover["action"] == "unpin", row_hover
+    assert not row_hover["timeDrawn"] and not row_hover["markDrawn"] and row_hover["action"] == "unpin", row_hover
+    assert row_hover["kebabTarget"], row_hover
     assert (row_hover["name"], row_hover["title"]) == (f"Unpin {LONG}", "Unpin")
     for key in ("item", "label", "time", "glyph", "pin"):
         assert row_hover[key] == left[key], (key, left[key], row_hover[key])
-    # 2) Hover Pin button itself: swaps in place to slashed Unpin in primary ink, keeping time and row hover fill.
+    # 2) Hover Pin button itself: swaps in place to slashed Unpin in primary ink, keeping the row's hover fill.
     page.mouse.move(*middle(row_hover["pin"]))
     wait_row_paint(page, "older")
     btn_hover = pin("older")
     assert btn_hover["drawn"] and btn_hover["target"] and btn_hover["actGlyph"] and not btn_hover["restGlyph"], btn_hover
     assert btn_hover["ink"] == btn_hover["rowInk"] and btn_hover["rowFill"] == row_hover["rowFill"], btn_hover
-    assert btn_hover["timeDrawn"] and not btn_hover["markDrawn"], btn_hover
+    assert not btn_hover["timeDrawn"] and not btn_hover["markDrawn"], btn_hover
     for key in ("item", "label", "time", "glyph", "pin"):
         assert btn_hover[key] == left[key], (key, left[key], btn_hover[key])
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"hover-unpin-{ui['tag']}.png"), animations="disabled")
@@ -1012,11 +1053,11 @@ def test_row_pin_glyph_serves_a_hovering_pointer_and_the_keyboard_never_a_finger
     assert kept["focused"] and kept["keyboard"] and kept["drawn"] and kept["actGlyph"] and not kept["restGlyph"], kept
     assert kept["kebabDrawn"] and not kept["timeDrawn"] and not kept["markDrawn"] and kept["target"] and kept["action"] == "unpin", kept
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"keyboard-{ui['tag']}.png"), animations="disabled")
-    page.keyboard.press("Tab")  # on to the name: resting pin & time return, ⋯ stays drawn over hidden mark
+    page.keyboard.press("Tab")  # on to the name: the resting pin returns, ⋯ stays drawn where the time and mark were
     after_tab = pin("newer")
     assert page.evaluate("document.activeElement.dataset.projectId") == "newer"
     assert after_tab["drawn"] and after_tab["restGlyph"] and not after_tab["actGlyph"] and after_tab["target"], after_tab
-    assert after_tab["timeDrawn"] and after_tab["kebabDrawn"] and not after_tab["markDrawn"], after_tab
+    assert not after_tab["timeDrawn"] and after_tab["kebabDrawn"] and not after_tab["markDrawn"], after_tab
     page.keyboard.press("Tab")  # on to ⋯: open menu -> Escape keeps keyboard focus and hidden mark
     assert page.evaluate("document.activeElement.classList.contains('nav-project-kebab')")
     assert pin("newer")["kebabDrawn"] and not pin("newer")["markDrawn"]
@@ -1097,7 +1138,9 @@ def test_focused_pin_accepts_semantic_activation_without_a_pointer_press(pins_ui
 
 
 def test_hovered_hybrid_touch_and_stale_menu_gestures(pins_ui):
-    """A finger opens a pinned row at rest or when mouse hover exposed Pin; long press on the pin spot opens the
+    """A finger opens a pinned row at rest or when mouse hover exposed Pin; a finger on a row's time (its last pixel or
+    its middle, pinned or not) is never an undrawn control's and opens the row even when the hover its tap brings draws
+    the ⋯ or the Pin under it, while a finger on a ⋯ the mouse drew opens the menu; long press on the pin spot opens the
     menu with Unpin without writing/opening on lift; right-click/long-press + Escape never poison semantic detail=1."""
     ui, page, control = pins_ui, pins_ui["page"], pins_ui["control"]
     pin = lambda pid: page.evaluate(PIN, pid)  # noqa: E731
@@ -1144,6 +1187,32 @@ def test_hovered_hybrid_touch_and_stale_menu_gestures(pins_ui):
             page.locator('#project-panel-close').click()
             settle(page)
             expect()(page.locator('#project-panel')).to_be_hidden()
+        for pid in ("older", "newer"):
+            for where in ("end", "middle"):
+                page.mouse.move(ui["width"] - 40, 300)
+                wait_row_paint(page, pid)
+                t = pin(pid)["time"]
+                x, y = (t["right"] - 0.5) if where == "end" else middle(t)[0], middle(t)[1]
+                assert page.evaluate(HIT, [x, y]) == "nav-project-row", (pid, where)
+                page.evaluate(CLICK_TARGET)
+                cdp_touch(cdp, x, y)
+                landed = page.evaluate("window.__landed")
+                settle(page)
+                assert landed[1] == pid and menu(page).count() == 0, (pid, where, landed)
+                expect()(row(page, pid).locator('.nav-project-row')).to_have_attribute("aria-current", "page")
+                assert control["writes"] == [] and registry.get_project(ui["root"], "older")["pinned"] is True
+                page.locator('#project-panel-close').click()
+                settle(page)
+                expect()(page.locator('#project-panel')).to_be_hidden()
+        page.mouse.move(*middle(pin("newer")["label"]))
+        wait_row_paint(page, "newer")
+        page.evaluate(CLICK_TARGET)
+        cdp_touch(cdp, *middle(pin("newer")["kebab"]))
+        assert page.evaluate("window.__landed") == ["kebab", "newer"]
+        expect()(menu(page)).to_be_visible()
+        assert page.locator('#project-panel').is_hidden() and control["writes"] == []
+        page.keyboard.press("Escape")
+        expect()(menu(page)).to_have_count(0)
         page.mouse.move(*middle(pin("older")["pin"]))
         wait_row_paint(page, "older")
         gx, gy = middle(pin("older")["pin"])
@@ -1205,14 +1274,19 @@ def column_frame(ui, rtl, evidence):
     control.update(i18n=RTL if rtl else None, main_revision=0, main_seen=0)
     # Pago Pago puts this morning-UTC stamp on the local day before; the rows share it, so their times are one width.
     # The page's clock starts on a Monday before its first paint, so a stamp three days before reads as its short
-    # weekday (projects_nav.js whenOf, en-US in every language) whatever day the test runs, from that first paint.
+    # weekday whatever day the test runs, from that first paint, in the interface's language (utils.js listTime):
+    # English's own `Fri` and `Mar 9`, an install language's names from Intl.
     page = ui["make_page"](timezone_id="Pacific/Pago_Pago", now="2026-11-23T12:00:00Z")
     page.wait_for_function("dir => document.documentElement.dir === dir", arg="rtl" if rtl else "")
-    first = page.evaluate("""() => ({now: new Date().toISOString().slice(0, 10), times: Object.fromEntries(
+    first = page.evaluate("""(rtl) => ({now: new Date().toISOString().slice(0, 10), times: Object.fromEntries(
         [...document.querySelectorAll('#nav-projects-list > .nav-project-item')].map((item) =>
-            [item.dataset.navProjectId, item.querySelector('.nav-project-time')?.textContent ?? '']))})""")
+            [item.dataset.navProjectId, item.querySelector('.nav-project-time')?.textContent ?? ''])),
+        named: rtl ? [new Intl.DateTimeFormat('ar', {weekday: 'short'}).format(new Date('2026-11-20T12:00:00Z')),
+                      new Intl.DateTimeFormat('ar', {day: 'numeric', month: 'short'}).format(new Date('2026-03-10T10:15:00Z'))]
+            : ['Fri', 'Mar 9']})""", rtl)
     assert first["now"] == "2026-11-23", first
-    assert (first["times"]["friday"], first["times"]["older"], first["times"]["newer"]) == ("Fri", "9 Mar", "9 Mar"), first
+    friday, march = first["named"]
+    assert (first["times"]["friday"], first["times"]["older"], first["times"]["newer"]) == (friday, march, march), first
     with page.expect_response(lambda response: urlparse(response.url).path == '/api/state'):
         refresh(page)  # Main's cursor is read and its revision seen: nothing of Main's is unread yet
     opened = row(page, "opened").locator('.nav-project-row')
@@ -1256,7 +1330,7 @@ def assert_one_column(frame, rtl):
 
 # A row's name beside its own Pin: the name's box, the letters it shows (its text clipped to that box), the shown glyph,
 # the Pin's box and whether the keyboard's ring is drawn around it, the time's own text width and the room it keeps
-# (its box and end margin).
+# (its box and end margin), the name's line with its edge (its mask and the length it clears at its end) and the ⋯.
 NAME_BY_PIN = """(pid) => {
     const item = document.querySelector(`.nav-project-item[data-nav-project-id="${pid}"]`);
     const label = item.querySelector('.nav-row-label'), time = item.querySelector('.nav-project-time');
@@ -1268,7 +1342,11 @@ NAME_BY_PIN = """(pid) => {
         .map((r) => [Math.max(r.left, box.left), Math.min(r.right, box.right)]).filter(([l, r]) => r > l);
     const own = document.createRange();
     own.selectNodeContents(time);
-    return {label: [box.left, box.right], glyph: [g.left, g.right], pin: [p.left, p.right],
+    const line = item.querySelector('.nav-project-line1'), lineStyle = getComputedStyle(line), l = line.getBoundingClientRect();
+    const k = item.querySelector(':scope > .nav-project-kebab').getBoundingClientRect();
+    return {line: [l.left, l.right], fade: lineStyle.maskImage || lineStyle.webkitMaskImage || 'none',
+            cover: parseFloat(lineStyle.getPropertyValue('--nav-row-cover')), kebab: [k.left, k.right],
+            label: [box.left, box.right], glyph: [g.left, g.right], pin: [p.left, p.right],
             ink: [Math.min(...ink.map((i) => i[0])), Math.max(...ink.map((i) => i[1]))], time: time.textContent,
             natural: own.getBoundingClientRect().width,
             room: time.getBoundingClientRect().width + parseFloat(getComputedStyle(time).marginInlineEnd),
@@ -1278,9 +1356,11 @@ NAME_BY_PIN = """(pid) => {
 
 def assert_drawn_pin_clears_the_name(page, pid, rtl, evidence, tag):
     """At rest a row's time keeps its own width (a pinned row's 20px for its resting glyph beside it), so no name loses
-    width. While the Pin is drawn (a hovering pointer, the keyboard) the Pin stays put and the name, whose box clips
-    every letter, ends where the one reserve leaves it: as at rest when the time already kept the drawn Pin clear, else
-    the row's 1px border short of the Pin's box, which holds the glyph and the keyboard's ring."""
+    width. While the Pin is drawn the Pin stays put and no letter of the name shows under it. Under a mouse (a hover or
+    the keyboard) the name keeps its box and runs into the one edge, whose clear end reaches over the drawn ⋯ and Pin
+    (R1). On touch, where the keyboard alone draws it and no edge fades, the name, whose box clips every letter, ends
+    where the one reserve leaves it: as at rest when the time already kept the Pin clear, else the row's 1px border short
+    of the Pin's box, which holds the glyph and the keyboard's ring."""
     rest, pinned = page.evaluate(NAME_BY_PIN, pid), row(page, pid).get_attribute("data-pinned") is not None
     assert rest["room"] == pytest.approx(rest["natural"] + (20 if pinned else 0), abs=0.5) and rest["drawn"] is pinned, rest
     for way in ("keyboard",) if coarse(page) else ("hover", "keyboard"):
@@ -1294,9 +1374,15 @@ def assert_drawn_pin_clears_the_name(page, pid, rtl, evidence, tag):
         page.locator('#primary-sidebar').screenshot(path=str(evidence / f"{name}.png"), animations="disabled")
         (evidence / f"{name}.json").write_text(json.dumps({"rest": rest, "drawn": drawn}, ensure_ascii=False, indent=1))
         box = drawn["pin"]
-        end = max(rest["label"][0], box[1] + 1) if rtl else min(rest["label"][1], box[0] - 1)
-        assert drawn["drawn"] and box == rest["pin"], (pid, way, rest, drawn)
-        assert drawn["label"][0 if rtl else 1] == pytest.approx(end, abs=0.5), (pid, way, end, rest, drawn)
+        assert drawn["drawn"] and box == rest["pin"] and rest["fade"] == "none", (pid, way, rest, drawn)
+        if coarse(page):
+            end = max(rest["label"][0], box[1] + 1) if rtl else min(rest["label"][1], box[0] - 1)
+            assert drawn["fade"] == "none", (pid, way, drawn)
+            assert drawn["label"][0 if rtl else 1] == pytest.approx(end, abs=0.5), (pid, way, end, rest, drawn)
+        else:
+            assert drawn["label"] == rest["label"] and drawn["fade"] != "none", (pid, way, rest, drawn)
+            clear = (drawn["line"][0] + drawn["cover"]) if rtl else (drawn["line"][1] - drawn["cover"])
+            assert (clear >= drawn["kebab"][1] - 0.5) if rtl else (clear <= drawn["kebab"][0] + 0.5), (pid, way, drawn)
         if way == "keyboard":
             page.evaluate("document.activeElement.blur()")
         else:
@@ -1305,11 +1391,11 @@ def assert_drawn_pin_clears_the_name(page, pid, rtl, evidence, tag):
 
 
 def assert_time_edge_opens_row(page, pid, rtl, ui, evidence):
-    """A pinned row's time ends inside its Pin's box (the box keeps the glyph's place and the button's size), yet every
-    letter of the time is the row's: its last pixel, at rest and with the pointer on the row, hits the row, the glyph
-    still hits the Pin under a mouse, and a press on that last pixel opens the room and leaves it pinned."""
-    hit = """([x, y]) => { const el = document.elementFromPoint(x, y)?.closest('.nav-project-pin, .nav-project-row');
-        return el ? el.className.split(' ').find((c) => c === 'nav-project-pin' || c === 'nav-project-row') : ''; }"""
+    """A pinned row's time ends a pixel before its Pin's box (the box keeps the glyph's place and the button's size), so
+    no letter of the time is the Pin's: at rest its last pixel hits the row, never the undrawn ⋯ or the Pin. With the
+    pointer on the row the controls drawn where the time was take that pixel (R1), the ⋯ there, never the Pin, whose
+    glyph still hits it. A finger's press on it opens the room; a mouse moved straight from off the row onto it draws
+    the ⋯ under it, and its press opens the row's menu. Neither unpins nor writes."""
     if not coarse(page):
         page.mouse.move(page.viewport_size["width"] / 2, 300)
         wait_row_paint(page, pid)
@@ -1317,18 +1403,25 @@ def assert_time_edge_opens_row(page, pid, rtl, ui, evidence):
     x = (state["time"]["left"] + 0.5) if rtl else (state["time"]["right"] - 0.5)
     y = middle(state["time"])[1]
     assert page.evaluate("document.documentElement.dir") == ("rtl" if rtl else ""), state
-    assert state["drawn"] and state["timeDrawn"] and state["pin"]["left"] < x < state["pin"]["right"], state
+    assert state["drawn"] and state["timeDrawn"] and not state["kebabTarget"], state
+    gap = (state["time"]["left"] - state["glyph"]["right"]) if rtl else (state["glyph"]["left"] - state["time"]["right"])
+    assert gap == pytest.approx(4, abs=0.5), state
+    if not coarse(page):  # a finger's pinned glyph is mark-only: its 44px box lies under the time but takes no press
+        box = (state["time"]["left"] - state["pin"]["right"]) if rtl else (state["pin"]["left"] - state["time"]["right"])
+        assert box == pytest.approx(1, abs=0.5), state
     facts = {"time": page.locator(f'.nav-project-item[data-nav-project-id="{pid}"] .nav-project-time').text_content(),
-             "point": [x, y], "pin": state["pin"], "timeBox": state["time"], "glyph": state["glyph"],
-             "rest": page.evaluate(hit, [x, y])}
+             "point": [x, y], "pin": state["pin"], "kebab": state["kebab"], "timeBox": state["time"],
+             "glyph": state["glyph"], "rest": page.evaluate(HIT, [x, y])}
     if not coarse(page):
         page.mouse.move(*middle(state["label"]))
         wait_row_paint(page, pid)
-        facts["rowHover"] = page.evaluate(hit, [x, y])
-        facts["glyphHit"] = page.evaluate(hit, list(middle(state["glyph"])))
+        facts["rowHover"] = page.evaluate(HIT, [x, y])
+        facts["glyphHit"] = page.evaluate(HIT, list(middle(state["glyph"])))
         facts["timeDrawnOnHover"] = page.evaluate(PIN, pid)["timeDrawn"]
-        assert facts["glyphHit"] == "nav-project-pin" and facts["timeDrawnOnHover"], facts
-        assert facts["rowHover"] == "nav-project-row", facts
+        assert facts["glyphHit"] == "nav-project-pin" and not facts["timeDrawnOnHover"], facts
+        assert facts["rowHover"] in ("nav-project-kebab", "nav-project-row"), facts
+        page.mouse.move(page.viewport_size["width"] / 2, 300)  # off the row: the press below arrives in one move
+        wait_row_paint(page, pid)
     assert facts["rest"] == "nav-project-row", facts
     name = f"time-edge-{'rtl' if rtl else 'ltr'}-{pid}-{ui['tag']}"
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"{name}.png"), animations="disabled")
@@ -1338,16 +1431,26 @@ def assert_time_edge_opens_row(page, pid, rtl, ui, evidence):
         page.touchscreen.tap(x, y)
     else:
         page.mouse.move(x, y)
+        wait_row_paint(page, pid)
+        facts["onArrival"] = page.evaluate(HIT, [x, y])
+        page.locator('#primary-sidebar').screenshot(path=str(evidence / f"{name}-arrived.png"), animations="disabled")
         page.mouse.down()
         page.mouse.up()
     facts["landed"] = page.evaluate("window.__landed")
     settle(page)
+    facts["menu"] = menu(page).count() == 1
     facts["opened"] = row(page, pid).locator('.nav-project-row').get_attribute("aria-current") == "page"
     facts["pinned"] = registry.get_project(ui["root"], pid)["pinned"]
     facts["writes"] = ui["control"]["writes"][writes:]
     (evidence / f"{name}.json").write_text(json.dumps(facts, ensure_ascii=False, indent=1))
-    assert facts["landed"] == ["row", pid] and facts["opened"], facts
     assert facts["pinned"] is True and facts["writes"] == [], facts
+    if coarse(page) or facts["landed"][0] == "row":
+        assert facts["landed"] == ["row", pid] and facts["opened"] and not facts["menu"], facts
+        return
+    assert facts["landed"] == ["kebab", pid] == [facts["onArrival"].removeprefix("nav-project-"), pid], facts
+    assert facts["menu"] and not facts["opened"], facts
+    page.keyboard.press("Escape")
+    expect()(menu(page)).to_have_count(0)
 
 
 def test_pinned_row_layout_in_rtl(pins_ui, tmp_path):
@@ -1396,21 +1499,23 @@ def test_pinned_row_layout_in_rtl(pins_ui, tmp_path):
     assert not unpinned["drawn"] and not unpinned["target"], unpinned
     assert end_inset(pinned, "time", rtl=True) - end_inset(unpinned, "time", rtl=True) == pytest.approx(20, abs=0.5), (pinned, unpinned)
     assert width_of(unpinned["label"]) - width_of(pinned["label"]) == pytest.approx(20, abs=0.5), (pinned, unpinned)
-    assert pinned["time"]["left"] - pinned["glyph"]["right"] == pytest.approx(4 if coarse(page) else 3, abs=0.5), pinned
+    assert pinned["time"]["left"] - pinned["glyph"]["right"] == pytest.approx(4, abs=0.5), pinned
     assert pinned["label"]["left"] == pytest.approx(pinned["time"]["right"] + 8, abs=0.5), pinned
     assert pinned["label"]["left"] > pinned["glyph"]["right"] and pinned["label"]["left"] > pinned["pin"]["right"], pinned
     if coarse(page):
         assert end_inset(pinned, "pin", rtl=True) == pytest.approx(0, abs=0.5), pinned
         assert width_of(pinned["pin"]) == pytest.approx(44, abs=0.5), pinned
-        assert end_inset(pinned, "glyph", rtl=True) == pytest.approx(5, abs=0.5), pinned
+        assert end_inset(pinned, "glyph", rtl=True) == pytest.approx(13, abs=0.5), pinned  # on the row's end line
         for at_rtl, at_page in ((False, ltr_page), (True, page)):
             assert_time_edge_opens_row(at_page, "older", at_rtl, ui, evidence)
         return
-    assert end_inset(pinned, "kebab", rtl=True) == pytest.approx(2, abs=0.5), pinned
-    assert pinned["kebab"]["right"] <= pinned["pin"]["left"] + 0.01, pinned
-    assert end_inset(pinned, "pin", rtl=True) == pytest.approx(30, abs=0.5), pinned
-    assert width_of(pinned["pin"]) == pytest.approx(26, abs=0.5), pinned
-    assert middle(pinned["glyph"])[0] - pinned["item"]["left"] == pytest.approx(42, abs=0.5), pinned
+    assert end_inset(pinned, "kebab", rtl=True) == pytest.approx(33, abs=0.5), pinned
+    assert pinned["kebab"]["left"] == pytest.approx(pinned["pin"]["right"] + 1, abs=0.01), pinned
+    assert not pinned["kebabDrawn"] and not pinned["kebabTarget"], pinned
+    assert end_inset(pinned, "pin", rtl=True) == pytest.approx(9, abs=0.5), pinned
+    assert width_of(pinned["pin"]) == pytest.approx(23, abs=0.5), pinned
+    assert middle(pinned["glyph"])[0] - pinned["item"]["left"] == pytest.approx(21, abs=0.5), pinned
+    assert end_inset(pinned, "glyph", rtl=True) == pytest.approx(13, abs=0.5), pinned  # on the row's end line
     page.mouse.move(*middle(pinned["pin"]))
     wait_row_paint(page, "older")
     hovered = pin("older")
@@ -1424,8 +1529,9 @@ def test_pinned_row_layout_in_rtl(pins_ui, tmp_path):
 def test_keyboard_in_a_row_hides_its_mark_until_it_leaves_with_a_webkit_mouse(pins_ui, tmp_path):
     """WebKit with a mouse (hover, a fine pointer): a row's mark gives way at each keyboard stop in its row (Pin, name,
     ⋯ and back from its menu) and while hovered, and returns once the keyboard or the pointer leaves; a pinned row's
-    mark stands beside its resting pin, and a press on its time's last letter opens the room. Chromium's mouse walks
-    the same stops in the glyph test above."""
+    mark stands beside its resting pin, and its time's last letter is never its Pin's (a mouse arriving on it draws the
+    ⋯ there, whose press opens the menu), in either direction. Chromium's mouse walks the same stops in the glyph test
+    above."""
     ui, page, control = pins_ui, pins_ui["page"], pins_ui["control"]
     pin = lambda pid: page.evaluate(PIN, pid)  # noqa: E731
     assert ui["client"].post("/api/projects/older/update", json={"pinned": True}).status_code == 200
@@ -1463,8 +1569,13 @@ def test_keyboard_in_a_row_hides_its_mark_until_it_leaves_with_a_webkit_mouse(pi
     page.mouse.move(ui["width"] - 40, 300)
     wait_row_paint(page, "newer")
     assert pin("newer")["markDrawn"] and not pin("newer")["kebabDrawn"] and pin("older")["markDrawn"]
-    assert_time_edge_opens_row(page, "older", False, ui, producer_evidence_dir(tmp_path, "pin-webkit-mouse",
-                                                                                env="OUROBOROS_BROWSER_EVIDENCE_OUT"))
+    evidence = producer_evidence_dir(tmp_path, "pin-webkit-mouse", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    assert_time_edge_opens_row(page, "older", False, ui, evidence)
+    control["i18n"] = RTL  # the same edge mirrored, under WebKit's own hit testing
+    rtl = ui["make_page"]()
+    rtl.wait_for_function("() => document.documentElement.dir === 'rtl'")
+    settle(rtl)
+    assert_time_edge_opens_row(rtl, "older", True, ui, evidence)
 
 
 # ---- Rooms beyond the feed: Find a project, Show more and a reference's own room --------------------------------
@@ -1527,3 +1638,77 @@ def settle(page):
             .map((a) => a.finished.catch(() => null))
     )""")
     page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+
+
+def pen_press(page, cdp, x, y, hold_ms=0):
+    """A pen's press at (x, y) as Chromium dispatches one (CDP `pointerType: "pen"`): no move before it, since it cannot
+    hover; held ``hold_ms`` of the page's clock, then lifted."""
+    press = {"x": x, "y": y, "button": "left", "clickCount": 1, "pointerType": "pen"}
+    cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", **press})
+    if hold_ms:
+        page.clock.run_for(hold_ms)
+    cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", **press})
+
+
+# The pointers the page heard go down (their pointerType), from now on.
+POINTERS = """() => { window.__pointers = []; document.addEventListener('pointerdown',
+    (event) => window.__pointers.push(event.pointerType), {capture: true}); }"""
+
+
+@pytest.mark.parametrize("pins_ui", [("chromium", 1280, "light", "pen")], ids=["chromium-1280-light-pen"], indirect=True)
+def test_a_pen_that_cannot_hover_presses_each_rows_drawn_actions_clear_of_its_words(pins_ui, tmp_path):
+    """A fine pointer that cannot hover (Blink's own settings, PEN; the presses are CDP pen events, no physical pen):
+    every row draws its ⋯ at rest at the row's end, mid-row and a target, in a column only this pointer keeps, so the
+    name, the time, the mark and a pinned row's glyph end before it. A pen press on it opens the row's menu and its Pin
+    pins; a pen press on the row opens the room, and one held still is no long press. The ⋯ keeps its name for readers.
+    A mouse and a finger keep R1, with no column (test_row_pin_glyph_serves_a_hovering_pointer_and_the_keyboard_never_a_finger)."""
+    ui, page, control = pins_ui, pins_ui["page"], pins_ui["control"]
+    evidence = producer_evidence_dir(tmp_path, "pin-pen", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    assert page.evaluate("""() => ['(hover: none)', '(pointer: fine)', '(any-hover: none)', '(pointer: coarse)']
+        .map((query) => matchMedia(query).matches)""") == [True, True, True, False]
+    control["message_times"] = {"newer": "2026-03-10T11:20:00Z", "older": "2026-03-10T10:15:00Z"}
+    refresh(page)
+    settle(page)
+    cdp = page.context.new_cdp_session(page)
+    clear = lambda state, key, gap=1: state[key]["right"] <= state["kebab"]["left"] - gap  # noqa: E731
+
+    def drawn_at_the_end(pid):
+        state = page.evaluate(PIN, pid)
+        assert state["kebabDrawn"] and state["kebabTarget"] and state["timeDrawn"], state
+        assert state["item"]["right"] - state["kebab"]["right"] == pytest.approx(2, abs=0.5), state
+        assert middle(state["kebab"])[1] == pytest.approx(middle(state["item"])[1], abs=0.5), state
+        assert all(clear(state, key) for key in ("label", "time", "slot")), state
+        assert page.evaluate(HIT, list(middle(state["kebab"]))) == "nav-project-kebab", state
+        return state
+
+    rest = {pid: drawn_at_the_end(pid) for pid in ("newer", "older")}
+    assert rest["older"]["kebab"]["left"] == pytest.approx(rest["newer"]["kebab"]["left"], abs=0.01), rest
+    kebab = row(page, "older").locator('.nav-project-kebab')
+    expect()(kebab).to_have_accessible_name(f"Actions for {LONG}")
+    page.locator('#primary-sidebar').screenshot(path=str(evidence / f"rest-{ui['tag']}.png"), animations="disabled")
+    page.evaluate(POINTERS)
+    pen_press(page, cdp, *middle(rest["older"]["kebab"]))
+    expect()(menu(page)).to_be_visible()
+    expect()(kebab).to_have_attribute("aria-expanded", "true")
+    assert page.evaluate("window.__pointers") == ["pen"], "a pen, not a mouse, pressed it"
+    settle_menu(page)
+    item = menu(page).locator('[data-prm="pin"]')
+    expect()(item).to_have_text("Pin")
+    box = item.bounding_box()
+    pen_press(page, cdp, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    expect()(row(page, "older")).to_have_attribute("data-pinned", "")
+    assert control["writes"] == [{"pinned": True}]
+    settle(page)
+    pinned = drawn_at_the_end("older")
+    assert pinned["drawn"] and pinned["restGlyph"] and clear(pinned, "glyph"), pinned
+    assert pinned["time"]["right"] <= pinned["glyph"]["left"], pinned
+    page.locator('#primary-sidebar').screenshot(path=str(evidence / f"pinned-{ui['tag']}.png"), animations="disabled")
+    # A pen held still on a row's words is a press, as a mouse's: no menu, and its lift opens the room.
+    label = page.evaluate(PIN, "newer")["label"]
+    pen_press(page, cdp, label["left"] + 12, middle(label)[1], hold_ms=600)
+    expect()(menu(page)).to_have_count(0)
+    expect()(row(page, "newer").locator('.nav-project-row')).to_have_attribute("aria-current", "page")
+    settle(page)
+    chosen = drawn_at_the_end("newer")  # the chosen row's ⋯ too, on its fill
+    page.locator('#primary-sidebar').screenshot(path=str(evidence / f"chosen-{ui['tag']}.png"), animations="disabled")
+    (evidence / f"boxes-{ui['tag']}.json").write_text(json.dumps({"rest": rest, "pinned": pinned, "chosen": chosen}))

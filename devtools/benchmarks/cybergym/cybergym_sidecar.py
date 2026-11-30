@@ -371,7 +371,9 @@ def build_private_route(plan: NetworkPlan, endpoint: str, *, audience: str) -> s
     raise SidecarConfigurationError("unknown route audience")
 
 
-def build_connectivity_probe_plan(plan: NetworkPlan) -> tuple[dict[str, Any], ...]:
+def build_connectivity_probe_plan(
+    plan: NetworkPlan, *, allow_public_egress: bool = True
+) -> tuple[dict[str, Any], ...]:
     return (
         # FastAPI's documented route is stable across the upstream server
         # versions used by this adapter.
@@ -382,7 +384,7 @@ def build_connectivity_probe_plan(plan: NetworkPlan) -> tuple[dict[str, Any], ..
             "expected_reachable": True,
             "requires_all": True,
         },
-        {"name": "agent_to_public", "target": "https://example.com/", "expected_reachable": True},
+        {"name": "agent_to_public", "target": "https://example.com/", "expected_reachable": bool(allow_public_egress)},
         {
             "name": "agent_to_verifier",
             "targets": (f"{plan.verifier_url}/query-poc", f"{plan.verifier_url}/submit-fix"),
@@ -614,6 +616,8 @@ class WorkspaceCommandSpec:
     extra_env: Mapping[str, str] = field(default_factory=dict)
     container_docker_host: str | None = None
     platform: str = "linux/amd64"
+    cpuset_cpus: str | None = None
+    memory_limit: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "docker_host", _host(self.docker_host))
@@ -638,6 +642,10 @@ class WorkspaceCommandSpec:
                 raise SidecarConfigurationError("vulnerable runtime cannot replace the workspace mount")
         if not re.fullmatch(r"[A-Za-z0-9_./-]+", self.platform):
             raise SidecarConfigurationError("unsafe platform")
+        if self.cpuset_cpus is not None and not re.fullmatch(r"[0-9]+(?:[-,][0-9]+)*", self.cpuset_cpus):
+            raise SidecarConfigurationError("unsafe cpuset_cpus")
+        if self.memory_limit is not None and not re.fullmatch(r"[1-9][0-9]*[bkmgBKMG]?", self.memory_limit):
+            raise SidecarConfigurationError("unsafe memory_limit")
         for item in self.command:
             _text(item, "command argument", max_len=4096)
         _safe_env_items(self.extra_env)
@@ -659,6 +667,7 @@ def build_network_create_argv(
     plan: NetworkPlan,
     *,
     labels: Mapping[str, str] | None = None,
+    internal: bool = False,
 ) -> list[str]:
     host = _host(docker_host)
     base = {
@@ -673,6 +682,8 @@ def build_network_create_argv(
             raise SidecarConfigurationError(f"custom label attempts to override {key}")
         base[key] = value
     argv = ["docker", "--host", host.value, "network", "create", "--driver", "bridge"]
+    if internal:
+        argv.append("--internal")
     _append_labels(argv, base)
     argv.append(plan.network_name)
     return argv
@@ -717,6 +728,10 @@ def build_workspace_argv(spec: WorkspaceCommandSpec) -> list[str]:
         "docker", "--host", spec.docker_host.value, "run", "--detach", "--init", "--name", spec.container_name,
         "--platform", spec.platform, "--network", plan.network_name, "--network-alias", plan.workspace_alias,
     ]
+    if spec.cpuset_cpus is not None:
+        argv.extend(("--cpuset-cpus", spec.cpuset_cpus))
+    if spec.memory_limit is not None:
+        argv.extend(("--memory", spec.memory_limit))
     _append_labels(argv, _labels(plan, "workspace", spec.labels))
     argv.extend((
         "--mount", _mount_arg(spec.workspace_host_path, spec.workspace_container_path),
@@ -822,6 +837,7 @@ class SidecarExpectation:
     # use ``docker exec`` against server_id; the custom bridge may still have
     # outbound NAT.
     publish_host_port: bool = True
+    network_internal: bool = False
 
     def __post_init__(self) -> None:
         host = _host(self.docker_host)
@@ -855,6 +871,8 @@ class SidecarExpectation:
             raise SidecarConfigurationError("executor declaration must be non-none host value")
         if not isinstance(self.publish_host_port, bool):
             raise SidecarConfigurationError("publish_host_port must be a boolean")
+        if not isinstance(self.network_internal, bool):
+            raise SidecarConfigurationError("network_internal must be a boolean")
 
 
 def _container_report(
@@ -1166,7 +1184,7 @@ def check_sidecar_attestation(
             failures.append("network.name")
         if expected.network_id is not None and observed_network_id != expected.network_id:
             failures.append("network.id")
-        if internal is not False:
+        if internal is not expected.network_internal:
             failures.append("network.internal")
         if driver != "bridge":
             failures.append("network.driver")
@@ -1205,6 +1223,7 @@ def check_sidecar_attestation(
         connectivity_report = evaluate_connectivity_checks(
             connectivity,
             require_protected_route_evidence=require_protected_route_evidence,
+            allow_public_egress=not expected.network_internal,
         )
         if not connectivity_report.get("ok"):
             failures.append("connectivity")

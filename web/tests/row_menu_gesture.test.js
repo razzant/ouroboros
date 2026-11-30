@@ -54,6 +54,22 @@ test('a long touch press opens the row\'s menu where the finger is, once; the ta
     } finally { f.close(); }
 });
 
+// A pen is a fine pointer's press, as a mouse's (DESIGN §5: a mouse or pen press selects and dismisses alike): held
+// still, it opens no menu and leaves its words selectable. Its way to the menu is the ⋯ drawn for it
+// (style.css, a fine pointer that cannot hover), a right-click or the keyboard.
+test('a pen or a mouse held still opens nothing: only a finger\'s long press is one', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const f = fixture();
+    try {
+        for (const [pointerType, pointerId] of [['pen', 7], ['mouse', 1]]) {
+            f.label.emit('pointerdown', { pointerType, isPrimary: true, pointerId, button: 0, clientX: 24, clientY: 18 });
+            t.mock.timers.tick(LONG_PRESS_MS * 2);
+            assert.deepEqual(f.opened, [], `a held ${pointerType} is no long press`);
+            f.label.emit('pointerup', { pointerType, isPrimary: true, pointerId, button: 0, clientX: 24, clientY: 18 });
+        }
+    } finally { f.close(); }
+});
+
 test('a contextmenu fired for a hold before the long press is that press: one opening, its lifting tap swallowed', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     const f = fixture();

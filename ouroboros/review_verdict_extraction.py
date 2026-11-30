@@ -634,10 +634,12 @@ def _extract_verdict_via_light_model(
         # rows beside the $0.00 subscription settlements read as what they are —
         # verdict extraction, not review-slot spend.
         _scope = _replace(current_usage_scope() or UsageScope(), source="review_substrate.extraction")
+        from ouroboros.llm_openai_compatible import SERVICE_EFFORT
+
         chat_kwargs = dict(
             messages=[{"role": "user", "content": prompt}], model=model,
             model_role="light", use_local=use_local,
-            max_tokens=8192, reasoning_effort="low", no_proxy=True,
+            max_tokens=8192, reasoning_effort=SERVICE_EFFORT, no_proxy=True,
         )
         transport = review_transport_timeout(named, transport_timeout_sec, deadline_at)
         if transport is not None:

@@ -82,6 +82,13 @@ _ADDED_OWNERS = {
     "model_cap_value": settings_scales,
     "_UNCHOSEN_SAVED": settings_scales,
     "unchosen_saved_document": settings_scales,
+    # The built-in model's GPU layers every save once wrote (0) read once as Auto inside the document, whatever
+    # the document's spelling of the number (owner, 29.11.2026).
+    "LOCAL_GPU_KEY": settings_scales,
+    "LOCAL_GPU_LEGACY": settings_scales,
+    "LOCAL_GPU_FORMAT_KEY": settings_scales,
+    "_UNCHOSEN_LAUNCH": settings_scales,
+    "saved_number": settings_scales,
     # An explicit root starting effort is validated against the effort scale it names.
     "requested_effort": settings_scales,
     # The lane-era global review effort, frozen as the legacy skill-review fingerprint literal.
@@ -135,6 +142,12 @@ _ADDED_OWNERS = {
     "MODEL_ROLE_SETTINGS": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
+    # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).
+    "_authored_role_option": model_slots,
+    "_configured_engine": model_slots,
+    # The reviewer's own slot role, and the catalog id Main's reviewer carries.
+    "reviewer_model_role": model_slots,
+    "_CATALOG_MAIN_REVIEW_ROLE": model_slots,
     "acting_model_role": model_slots,
     "task_model_binding": model_slots,
     "route_binding": model_slots,
@@ -150,6 +163,11 @@ _ADDED_OWNERS = {
     "CLAUDEXOR_STOP_EXIT_WAIT_SEC": runtime_limits,
     # Thread-export and retirement responses may re-hash all named bytes before answering.
     "CLAUDEXOR_WHOLE_BYTES_READ_SEC": runtime_limits,
+    # A remote engine's SSH transport bounds (``remote_engines``): one short command, the forward's readiness,
+    # one whole staged copy or result.
+    "REMOTE_ENGINE_SSH_COMMAND_SEC": runtime_limits,
+    "REMOTE_ENGINE_FORWARD_READY_SEC": runtime_limits,
+    "REMOTE_ENGINE_TRANSFER_SEC": runtime_limits,
     # The native platform build envelope is owned by the common runtime-limits leaf.
     "EXTERNAL_PLATFORM_UPDATE_TIMEOUT_SEC": runtime_limits,
     # Consciousness settings scaffolding: the alarm's SSOT default interval, the closed
@@ -175,6 +193,7 @@ _ADDED_OWNERS = {
     "_WARNED_OPTIONAL_BOUNDS": settings_scales,
     "optional_bound_value": settings_scales,
     "defaults_for_settings_document": settings_scales,
+    "EXISTING_DOCUMENT_DEFAULTS": settings_scales,
     "_optional_bound_setting": runtime_limits,
     "get_max_rounds": runtime_limits,
     "IDLE_LEASE_MAX_SEC": runtime_limits,

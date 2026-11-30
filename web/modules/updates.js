@@ -6,7 +6,7 @@ import { showToast } from './toast.js';
 import { apiClient, apiFetch } from './api_client.js';
 import { RECOVERY_RETRY, UPDATE_STAGE_LABELS, afterUpdateRows, assistedUpdatePhase, attemptOutcome, attemptTime, checkFailureReason, failureWords, preflightDescription, preflightEvidenceRows, unfinishedRecovery, updateAttemptView, updateOverReview, updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan } from './update_status.js';
 import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
-import { updateEffectsText } from './update_effects.js';
+import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { mountTabSettings } from './dashboard.js';
 import { bindScrollFade, restoreFocusWithoutReveal, syncFoldStops } from './scroll_fade.js';
@@ -118,8 +118,8 @@ export function applyFailureText(err) {
 // humanizeCheckedAt reads Date.now for the "checked N ago" age). The button is always a real next action; facts
 // travel as status line, hint, and chips (ARCHITECTURE §3: unavailable,
 // divergent, dirty, unsafe, failed-check, rollback, and restart-required
-// states stay visible — they are just not buttons). `appVersion` is the app (host) version About shows: the
-// headline names the code an update changes, the App chip the app that a new download changes.
+// states stay visible — they are just not buttons). `appVersion` is the stamp of the app that launched the server,
+// '' when none did: the headline names the code an update changes, the App chip the app a new download changes.
 export function updateVerdict(data = {}, phase = '', appVersion = '') {
     const checkedAgo = humanizeCheckedAt(data.checked_at);
     const chips = appVersion ? [{ label: 'App', value: appVersion }] : [];
@@ -1335,9 +1335,10 @@ export function initUpdates({ mount, state, ws }) {
 
     // The owner decides by a version's name and date; the exact commit is the confirmation's Details.
     async function rollback({ target, label = target, when = '' }) {
+        const remote = await remoteImpactText(apiClient, target);  // sessions on connected computers, said before the press
         const confirmed = await openConfirmDialog({
             title: 'Restore an earlier version',
-            body: `Go back to ${label}${when ? ` from ${when}` : ''}?\n\nRunning work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed. Engine data cannot be downgraded.`,
+            body: `Go back to ${label}${when ? ` from ${when}` : ''}?\n\nRunning work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed. Engine data cannot be downgraded.${remote}`,
             details: { summary: 'Details', rows: [{ label: 'Exact target', value: target }] },
             confirmLabel: 'Restore',
             danger: true,
@@ -1387,6 +1388,7 @@ export function initUpdates({ mount, state, ws }) {
             // The host's line reads first, whether or not a description exists, from the facts of exactly these pins.
             const facts = preflight.qualification;
             const over = sameRange(facts, plan) ? updateOverReview(facts).line : '';
+            const remote = await remoteImpactText(apiClient, plan.target_sha || latestStatus?.checked_target_sha || '');
             // The description reads as rendered prose in its own region; the consequences of
             // applying stay plain text below it, and the per-commit evidence sits in Details.
             const proceed = await openConfirmDialog({
@@ -1395,7 +1397,7 @@ export function initUpdates({ mount, state, ws }) {
                 body: (description ? '' : 'No description is available for this exact preflight range.\n\n') + (assisted
                     ? `${conflictCount} conflict(s) need resolution. Ouroboros will resolve the merge as a reviewed task (model spend applies); progress lands in chat, and the server restarts after the reviewed commit.`
                     : `Git applies this update directly (${plan.local_dirty_count || 0} uncommitted file(s) are stashed and restored). The server restarts when it lands.`)
-                    + '\n\n' + updateEffectsText(preflight),
+                    + '\n\n' + updateEffectsText(preflight) + remote,
                 details: { summary: 'Checks for this range', rows: preflightEvidenceRows(preflight) },
                 confirmLabel: assisted ? 'Start reviewed resolution' : 'Update now',
             });
@@ -1446,10 +1448,11 @@ export function initUpdates({ mount, state, ws }) {
             if (!plan.base_sha || !plan.target_sha) {
                 throw new Error(plan.error || 'Could not resolve an exact recovery target.');
             }
+            const remote = await remoteImpactText(apiClient, plan.target_sha);
             const proceed = await openConfirmDialog({
                 title: 'Replace with official version',
                 body: 'Recovery will reset the active checkout to the exact official version. A rescue snapshot and local keep branch preserve your work.\n\n'
-                    + updateEffectsText(preflight, { replace: true }),
+                    + updateEffectsText(preflight, { replace: true }) + remote,
                 confirmLabel: 'Replace checkout', danger: true,
             });
             if (!proceed) return;
