@@ -254,12 +254,18 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     assert abs(shade["x"] - wide["start"]) <= 1.5 and abs(shade["x"] + shade["width"] - wide["end"]) <= 1.5, (shade, wide)
     setup_browser.capture(page, f"room-column-wide-{engine}")
     page.keyboard.press("Escape")
+    # Back at the latest row, so a phone's composer is at rest: reading back folds its row and moves its field aside
+    # (composer_fold.js), which hosted Linux WebKit did after the resizes below.
+    page.locator("#page-chat .chat-scroll-bottom-btn").click()
+    page.wait_for_function("() => !document.querySelector('#page-chat .chat-scroll-bottom-btn').classList.contains('visible')")
     # Not wider than the column: the shared ordinary inset, 16px on a desk with the scrollbar inside it, 12px on a phone.
     page.set_viewport_size({"width": 900, "height": 700})
     assert_one_column(settle_room(page), 16)
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
-    assert_one_column(settle_room(page), 12)
+    narrow = settle_room(page)
+    assert not page.locator("#page-chat .chat-input-wrap[data-folded]").count(), ("the composer at rest", narrow)
+    assert_one_column(narrow, 12)
     # Telegram's shared row keeps its reserves for Telegram's own controls.
     page.evaluate("document.documentElement.dataset.telegramFullscreen = 'active'")
     assert settle_room(page)["pad"] == ["104px", "102px"]
@@ -280,7 +286,7 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(request, monkeypatch, engine):
     """A Project dragged wider than the column gathers its bar, rows, composer and search into its own column; on a
-    phone its search spans its bar, the Project's inset (wider than Main's, for its focus corners)."""
+    phone its search spans its bar at Main's phone inset, which keeps every bar control at the touch minimum."""
     monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
     ui = request.getfixturevalue("subscription_ui")
     page = ui["page"]
@@ -303,11 +309,12 @@ def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(reque
     sheet = settle_room(page, True)["sheet"]
     assert abs(sheet[1] - wide["field"][1]) <= 1 and sheet[0] >= wide["field"][0] - 1, ("the sheet ends at the column", sheet, wide)
     page.keyboard.press("Escape")
-    # On a phone the Project covers Main at its own inset: 16px plus the scrollbar its feed draws; its search spans its bar.
+    # On a phone the Project covers Main at Main's phone inset (12px, or the scrollbar its feed draws plus 4px where that is
+    # wider), so its bar keeps every control at the touch minimum at 320px; its search spans its bar.
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
     phone = settle_room(page, True)
-    assert_one_column(phone, 16 + phone["lane"])
+    assert_one_column(phone, max(12, 4 + phone["lane"]))
     page.keyboard.press("ControlOrMeta+f")
     page.wait_for_selector("#project-panel .chat-find:not([hidden])")
     sheet = settle_room(page, True)["sheet"]
