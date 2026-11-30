@@ -95,17 +95,36 @@ def test_accepted_microphone_bytes_cross_a_prepared_handoff_exactly(host_world, 
     """Host, driver, gateway and native adapter over a loopback wire; the page and the provider are Python doubles.
     Both engines take 24 kHz PCM, so every accepted sample must be on one provider socket, in order: the old one,
     or its successor once that declared Ready."""
+    run = handed_over_microphone(host_world, monkeypatch, engine)
+    assert run.result[1]['execution_status'] == 'ok', run.result
+
+
+@pytest.mark.parametrize('engine', ['openai'])
+def test_a_microphone_chunk_lost_mid_stream_fails_the_handoff_comparison(host_world, monkeypatch, engine):
+    """The loss direction of the comparison above: one mixed chunk written to no socket keeps the streams unequal."""
+    with pytest.raises(AssertionError, match='accepted bytes reached a provider socket'):
+        handed_over_microphone(host_world, monkeypatch, engine, drop_one=True, settle_s=20)
+
+
+def handed_over_microphone(host_world, monkeypatch, engine, *, drop_one=False, settle_s=120):
     from ouroboros.call_peers import LiveCallHub
     from ouroboros.live_connections import PreparedConnection
     from tests import _live_stack
-    accepted = bytearray()
-    receive, adopt = LiveCallHub.receive_audio, PreparedConnection._adopt
+    accepted, dropped = bytearray(), []
+    receive, adopt, mix = LiveCallHub.receive_audio, PreparedConnection._adopt, LiveCallHub._mix
 
     def accepting(hub, peer_id, frame):
         taken = receive(hub, peer_id, frame)
         if taken:
             accepted.extend(frame.pcm)
         return taken
+
+    def mixing(hub):
+        out = mix(hub)
+        if drop_one and out is not None and not dropped and len(accepted) > 9600 * 2:
+            dropped.append(out)  # a product-side loss: one taken chunk written to no socket
+            return None
+        return out
 
     def buffered(hub):
         with hub._condition:
@@ -120,11 +139,14 @@ def test_accepted_microphone_bytes_cross_a_prepared_handoff_exactly(host_world, 
         return await adopt(lease)
 
     monkeypatch.setattr(LiveCallHub, 'receive_audio', accepting)
+    monkeypatch.setattr(LiveCallHub, '_mix', mixing)
     monkeypatch.setattr(PreparedConnection, '_adopt', adopt_behind_a_backlog)
     monkeypatch.setattr(_live_stack, 'Page', ExactPage)
+    held = {}
 
     async def scenario():
         async with stack(host_world, monkeypatch, engine) as run:
+            held['run'] = run
             first = run.wire
             await run.wait(lambda: len(first.audio) >= 9600)
             await request(run)
@@ -132,15 +154,18 @@ def test_accepted_microphone_bytes_cross_a_prepared_handoff_exactly(host_world, 
             second = run.wire
             await run.wait(lambda: len(second.audio) >= 9600)
             run.page.recording = False
-            await run.wait(lambda: bytes(second.audio[-960:]) == bytes(accepted[-960:]))
+            delivered = lambda: bytes(first.audio) + bytes(second.audio)
+            # A frame the gateway retained under backpressure, or one still queued from the page, is accepted after any
+            # tail the test could name: compare the whole stream, which a lost chunk keeps unequal forever.
+            try:
+                await run.wait(lambda: delivered() == bytes(accepted), timeout=settle_s)
+            except AssertionError:
+                raise AssertionError(f'{len(delivered())} of {len(accepted)} accepted bytes reached a provider socket') from None
             assert first is not second and len(run.provider.connections) == 2
-            delivered = bytes(first.audio) + bytes(second.audio)
-            assert delivered == bytes(accepted), (
-                f'{len(delivered)} of {len(accepted)} accepted bytes reached a provider socket')
             assert run.host.hub.input_audio_evidence()['dropped_samples'] == 0
             assert not any('may not have been heard' in str(row) for row in run.host.messages)
-        assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
+    return held['run']
 
 
 def test_owner_says_stays_on_the_serving_socket_when_a_successor_is_accepted(tmp_path):
