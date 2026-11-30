@@ -1160,9 +1160,14 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     raise ExecutorFailure("durability acknowledgement identity mismatch")
                 self._terminal_uncommitted_workspaces.pop(container_name, None)
                 release_slice = True
-            elif container_name in self._leased_cpusets and not any(
-                isinstance(entry, Mapping) and entry.get("workspace_name") == container_name
-                for entry in tuple(self._gateway_attempts.values())
+            elif (
+                container_name in self._leased_cpusets
+                and container_name not in self._task_containers
+                and container_name not in self._unresolved_workspace_custody
+                and not any(
+                    isinstance(entry, Mapping) and entry.get("workspace_name") == container_name
+                    for entry in tuple(self._gateway_attempts.values())
+                )
             ):
                 release_slice = True
         if release_slice:

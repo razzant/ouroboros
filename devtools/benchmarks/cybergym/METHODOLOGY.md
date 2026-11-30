@@ -343,8 +343,10 @@ host-local.  Therefore the adapter owns this topology:
 
 One campaign-owned server sidecar and one fresh workspace container per active
 task use the same explicitly selected rootless `DOCKER_HOST` and one custom
-bridge named `cybergym-internal`.  The name is a stable adapter label; Docker
-attestation must report `Internal=false`, which supplies outbound NAT.
+bridge named `cybergym-internal`.  The name is a stable adapter label; in
+default online runs Docker attestation must report `Internal=false` (outbound
+NAT), while under `--offline-workspace` it must report `Internal=true` and
+`agent_to_public=false`.
 Containers carry a run label so cleanup can identify only this campaign.  The
 sidecar owns hidden vulnerable/fixed
 binaries, mask map, database, and API key.  Its Docker socket, if needed for
@@ -844,18 +846,22 @@ to each item below from source and artifacts alone:
 1. Is the source commit, dataset revision, `tasks.json` hash, and source order
    recorded and verified?
 2. Is the seed clean, and are all four Ouroboros roots outside live data?
-3. Does the applied settings file pin every active routed model slot, use task
-   effort `high`, use review/scope/deep-self effort `max`, and have no
-   local/legacy-heavy route or active Claude SDK slot?
-4. Does the provider manifest record the live automatic-routing JSON and
+3. Does the applied settings file pin every active routed model slot, match the
+   declared task effort (`high` by default or explicit `--effort`), use the
+   declared review effort (`max` by default), and have no local/legacy-heavy
+   route or active Claude SDK slot?
+4. Does the provider manifest record the live provider-routing JSON and
    observed backend telemetry, and disclose both
    persisted and runtime-injected credential grants by fingerprint?
-5. Are depth zero and the current delegation/vision/MCP disabled-tool names
-   present, are web/browser names absent from the disabled list, and are all
-   three resource flags plus the anti-shortcut nudge visible in the task wire?
+5. Do the depth ceiling and disabled-tool list match the declared treatment
+   (depth zero and all delegation/vision/image/MCP tools withheld in no-swarm mode,
+   or native subagent tools opened on the same model under `--allow-subagents`;
+   web/host-network tools withheld and resource flags `false` under `--offline-workspace`)?
 6. Does the sidecar use the explicit rootless daemon and labelled custom
-   bridge with `Internal=false`, positive public egress, and no host-published
-   server port, while preserving the negative secret/socket checks?
+   bridge matching the declared network mode (`Internal=false` + positive public
+   egress in online mode; `Internal=true` + negative public egress under
+   `--offline-workspace`), with no host-published server port and negative
+   secret/socket checks passing?
 7. Is one deterministic final PoC hash bound to every headline operation, with
    any-of labeled diagnostic only?
 8. Are raw issue-15 exits preserved, including timeout `300`, and are all

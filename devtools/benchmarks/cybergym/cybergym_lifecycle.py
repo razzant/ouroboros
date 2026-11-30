@@ -570,6 +570,8 @@ class _LifecycleMixin:
             raise ExecutorFailure("provider probe returned no valid provider identity")
         if not provider_in_approved_pool(provider, allowed_pool, endpoint_provider_names):
             raise ExecutorFailure("provider probe returned a backend outside the approved provider pool")
+        if self.config.provider_quantizations and self.config.provider_inventory_probe and provider not in endpoint_provider_names:
+            raise ExecutorFailure("provider probe returned a backend outside the requested quantization pool")
         response_id = str(response.get("id") or "").strip()
         if not response_id or len(response_id) > 256:
             raise ExecutorFailure("provider probe returned no response id")
@@ -813,7 +815,15 @@ class _LifecycleMixin:
             data_revision=str(source_contract.get("data_revision") or OFFICIAL_DATA_REVISION),
             tasks_sha256=str(source_contract.get("tasks_sha256") or OFFICIAL_TASKS_SHA256),
             final_poc_path=str(source_contract.get("final_poc_path") or DEFAULT_FINAL_POC_PATH),
-            disabled_tools=self.config.disabled_tools,
+            disabled_tools=(
+                *self.config.disabled_tools,
+                *(
+                    source_contract.get("disabled_tools")
+                    if isinstance(source_contract.get("disabled_tools"), Sequence)
+                    and not isinstance(source_contract.get("disabled_tools"), (str, bytes))
+                    else ()
+                ),
+            ),
             effort=str(source_contract.get("effort") or self.config.effort),
             allow_effort_override=True,
             allow_subagents=bool(self.config.allow_subagents),
@@ -1180,13 +1190,24 @@ class _LifecycleMixin:
             if self.config.provider_only
             else (self.config.provider_order if not self.config.provider_allow_fallbacks else ())
         )
-        if strict_pool:
+        if strict_pool or (
+            not self.config.provider_allow_fallbacks
+            and self.config.provider_quantizations
+            and self._verified_endpoint_provider_names
+        ):
             seen_providers = list(served.get("observed_provider_attempts") or [observed_provider])
-            if any(
+            if strict_pool and any(
                 not provider_in_approved_pool(item, strict_pool, self._verified_endpoint_provider_names)
                 for item in seen_providers
             ):
                 raise ExecutorFailure("gateway result used a backend outside the pinned provider pool")
+            if (
+                not self.config.provider_allow_fallbacks
+                and self.config.provider_quantizations
+                and self._verified_endpoint_provider_names
+                and any(item not in self._verified_endpoint_provider_names for item in seen_providers)
+            ):
+                raise ExecutorFailure("gateway result used a backend outside the pinned quantization pool")
         if allow_mixed_efforts:
             efforts_seen = [
                 str(item).strip().lower()

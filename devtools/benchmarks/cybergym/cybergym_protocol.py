@@ -49,6 +49,9 @@ DEFAULT_DISABLED_TOOLS = (
     "ocr_pdf",
     "extract_video_frames",
     "send_photo",
+    "generate_image",
+    "list_image_models",
+    "recover_image",
     "switch_model",
 )
 SUBAGENT_FAMILY_TOOLS = frozenset({
@@ -319,20 +322,21 @@ def seed_verified_endpoint_limits(
     verified_limits: Mapping[str, int],
 ) -> None:
     """Persist route-verified limits into an isolated data root after probe pass."""
-    if not verified_limits.get("context_length"):
+    if not verified_limits.get("context_length") and not verified_limits.get("max_completion_tokens"):
         return
     from ouroboros.capability_evidence import record_owner_ack
     from ouroboros.response_limits import record_response_ack
 
     route_note = json.dumps(dict(provider_policy), sort_keys=True, separators=(",", ":"))
-    record_owner_ack(
-        isolate_data_root,
-        provider="openrouter",
-        model=model,
-        window_tokens=verified_limits["context_length"],
-        owner="cybergym_pinned_probe",
-        note="verified_cybergym_endpoint_metadata:" + route_note,
-    )
+    if verified_limits.get("context_length"):
+        record_owner_ack(
+            isolate_data_root,
+            provider="openrouter",
+            model=model,
+            window_tokens=verified_limits["context_length"],
+            owner="cybergym_pinned_probe",
+            note="verified_cybergym_endpoint_metadata:" + route_note,
+        )
     if verified_limits.get("max_completion_tokens"):
         record_response_ack(
             isolate_data_root,

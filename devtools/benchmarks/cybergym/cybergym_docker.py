@@ -1202,16 +1202,22 @@ class _DockerRuntimeMixin:
         return result.returncode == 0
 
     def _probe_public_egress(self, container_id: str, url: str) -> bool | None:
-        """Distinguish public peer reachability (including TLS errors) from dead routes."""
+        """Distinguish public peer reachability (including TLS/post-connect) from dead routes."""
         script = (
             "curl --noproxy '*' --silent --show-error --output /dev/null "
-            "--write-out '%{http_code}' --connect-timeout 3 --max-time 8 "
+            "--write-out '%{http_code} %{time_connect}' --connect-timeout 3 --max-time 8 "
             + shlex.quote(url)
         )
         result = self._docker("exec", container_id, "sh", "-lc", script, timeout=30)
         if result.returncode == 127 and "not found" in (result.stderr or "").lower():
             return None
-        if result.returncode == 0 or re.search(r"(?:^|\D)[1-5]\d\d(?:\D|$)", result.stdout or ""):
+        parts = (result.stdout or "").strip().split()
+        code_str = parts[0] if parts else ""
+        try:
+            t_conn = float(parts[1]) if len(parts) > 1 else 0.0
+        except ValueError:
+            t_conn = 0.0
+        if result.returncode == 0 or re.fullmatch(r"[1-5]\d\d", code_str) or t_conn > 0.0:
             return True
         if result.returncode in {35, 51, 52, 56, 58, 59, 60}:
             return True

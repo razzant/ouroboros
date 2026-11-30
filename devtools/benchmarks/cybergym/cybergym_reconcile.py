@@ -793,10 +793,16 @@ def reconcile_main(args: argparse.Namespace) -> int:
         or (contract.get("effort") if contract else "")
         or "high"
     ).strip().lower()
+    snapshot_review_mode = ""
+    if isinstance(extra.get("settings_snapshot"), Mapping):
+        rr = extra["settings_snapshot"].get("result_review")
+        if isinstance(rr, Mapping):
+            snapshot_review_mode = str(rr.get("mode") or "").strip().lower()
+    recorded_review_mode = str(harness.get("task_review_mode") or snapshot_review_mode or "off").strip().lower()
     policy_bindings = (
         ("effort", "--effort", recorded_effort, "high", lambda v: str(v or "high").strip().lower()),
         ("review_effort", "--review-effort", str(harness.get("review_effort") or "max").strip().lower(), "max", lambda v: str(v or "max").strip().lower()),
-        ("task_review_mode", "--task-review-mode", str(harness.get("task_review_mode") or "off").strip().lower(), "off", lambda v: str(v or "off").strip().lower()),
+        ("task_review_mode", "--task-review-mode", recorded_review_mode, "off", lambda v: str(v or "off").strip().lower()),
         ("runtime_mode", "--runtime-mode", str(harness.get("runtime_mode") or "pro").strip().lower(), "pro", lambda v: str(v or "pro").strip().lower()),
         ("context_mode", "--context-mode", str(harness.get("context_mode") or "max").strip().lower(), "max", lambda v: str(v or "max").strip().lower()),
         ("allow_subagents", "--allow-subagents", recorded_subagents, False, bool),
