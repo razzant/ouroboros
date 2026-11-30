@@ -49,7 +49,8 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
 CSS px) into a page served without the shell; the numbers come from a real window. ``measure_pages`` takes a page a
 caller has already opened (a stand over frozen data, a test's fixture) and measures every page the sidebar opens for the
 line and for what covers what; ``judge_band`` and ``judge_cover`` turn such measurements into their results, and
-``report`` sets the three side by side.
+``report(band, web, debt_path, cover=...)`` sets the three side by side (without ``cover`` that check says it was not
+measured by this caller).
 """
 from __future__ import annotations
 
@@ -469,7 +470,9 @@ def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
 
 # ---- the report ----------------------------------------------------------------------------------------------------------
 
-def report(band: dict, cover: dict, web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) -> dict:
+def report(band: dict, web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH, cover: dict | None = None) -> dict:
+    """The three checks side by side; a caller that measured the line alone gives no ``cover``, which then says so."""
+    cover = cover or result("floating_cover", NOT_RUN, "not measured by this caller")
     checks = [band, check_scale(web, debt_path), cover]
     return {"advisory": True, "checks": checks, "summary": {c["check"]: c["status"] for c in checks}}
 
@@ -505,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"recorded {count} off-scale literal(s) in {args.debt}")
         return 0
     measured, unavailable = draw(args.url, args.engine, args.viewport or ((1280, 860), (390, 844)), args.window_chrome)
-    data = report(judge_band(measured, unavailable), judge_cover(measured, unavailable), args.web, args.debt)
+    data = report(judge_band(measured, unavailable), args.web, args.debt, cover=judge_cover(measured, unavailable))
     text = json.dumps(data, indent=1, ensure_ascii=False)
     if args.out:
         args.out.write_text(text + "\n", encoding="utf-8")

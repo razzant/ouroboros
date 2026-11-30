@@ -340,6 +340,19 @@ def test_the_run_reports_every_check_and_exits_zero_on_warn_and_not_run(tmp_path
     assert "scale: warn" in capsys.readouterr().err
 
 
+def test_a_caller_that_measured_the_line_alone_keeps_the_reports_old_call(tmp_path):
+    # report(band[, web, debt_path]) as before the cover check: the scale reads the sheets given, and the cover check,
+    # which such a caller did not measure, says so instead of reading clean.
+    band = checks.judge_band([_view(_band([_control("Refresh", 18), _control("Create file", 18)]))])
+    web, debt = _web(tmp_path, ".a { padding: 13px; }\n"), _debt(tmp_path, [])
+    for data in (checks.report(band, web, debt), checks.report(band, web=web, debt_path=debt)):
+        assert data["summary"] == {"top_band_line": "clean", "scale": "warn", "floating_cover": "not_run"}, data
+        assert data["checks"][2]["reason"] == "not measured by this caller", data
+    assert checks.report(band)["summary"]["floating_cover"] == "not_run"
+    measured = checks.judge_cover([_screen(_layer("notice", "Saved"))])
+    assert checks.report(band, web, debt, cover=measured)["checks"][2] == measured
+
+
 def test_the_shells_attributes_can_be_written_into_a_page_served_without_it():
     script = checks.chrome_script((66.0, 79.0, 25.5))
     assert "dataset.windowChrome = 'integrated'" in script
