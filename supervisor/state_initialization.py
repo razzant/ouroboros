@@ -126,10 +126,11 @@ def mark_pending(drive_root: Any, *, origin: str, work_root_basis: str = "") -> 
 def supervisor_evidence(drive_root: Any) -> Tuple[str, str]:
     """``("none"|"present"|"unknown", path)``: did a supervisor already run here? The fixed
     walk is ``launch_roots.history_evidence``; only this reader can count the store's chat rows."""
-    from ouroboros import dialogue_store as ds
+    from ouroboros import dialogue_store as ds, store, store_bindings
 
-    return history_evidence(drive_root, store_chat=lambda root: ds.present(root) and ds.stream_end(root, "chat") > 0,
-                            store_errors=(ds.StoreError,))
+    # A task binding, or a genuine legacy bindings file imported (an empty one too), is a supervisor's history.
+    return history_evidence(drive_root, store_chat=lambda root: ds.present(root) and ds.stream_end(root, "chat") > 0
+                            or store_bindings.evidence(root), store_errors=(ds.StoreError, store.StoreError))
 
 
 def _require_plain_directory(path: pathlib.Path) -> bool:

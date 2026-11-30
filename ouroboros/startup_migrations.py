@@ -339,6 +339,12 @@ def _prepare_startup_state(root, *, rebuild, repo_dir=None, initialize_journal=F
         report["custody_open"] = rebuild_custody(root, replace=True)
         report["cancel_latches"] = len(migrate_cancel_latches(root, records=None, rebuild=True))
     if report["status"] in {"unchanged", "completed", "reconciled"}:
+        try:  # before any reader: a failure is recorded in the store (bindings unavailable, never empty), the file stays
+            from ouroboros.store_bindings import import_legacy
+            report["task_bindings"] = import_legacy(root)
+        except Exception as exc:
+            log.warning("Task bindings import did not run; it reruns at the next start", exc_info=True)
+            report["task_bindings"] = {"error": type(exc).__name__}
         if not rebuild:
             migrate_cancel_latches(root, records=None)  # the generation gate precedes every history read
         try:  # unstamped on failure: the next boot repeats it
