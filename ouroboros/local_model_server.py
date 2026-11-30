@@ -1,10 +1,12 @@
-"""The owned llama-cpp-python server: an input-measurement route, and a replayed tool call rendered with object
-arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does)."""
+"""The owned llama-cpp-python server: an input-measurement route, a replayed tool call rendered with object
+arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does), and the
+environment its managed launch starts with (last-position logits only)."""
 
 import hashlib
 import inspect
 import json
 import os
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -59,6 +61,31 @@ def render_tool_arguments_on_retry(render):
 
     call._ouroboros_object_arguments = True
     return call
+
+
+def with_last_position_logits(environ: Mapping[str, str]) -> dict:
+    """The managed launch's child environment: ``LOGITS_ALL=false`` added unless it configures that choice.
+
+    llama-cpp-python 0.3.38 (``server/settings.py``, ``server/__main__.py``, ``llama.py``) defaults the server's
+    ``logits_all`` to true. ``Llama`` then sizes a float32 array of window x vocabulary (80,000 x 248,320 for
+    Qwen3.5 at ``--n_ctx 80000``: about 79.5 GB of address space by computation) and copies every evaluated token's
+    row into it (about 48.7 GB for a 49k-token input; a run on Apple Silicon on 2026-11-28 went into swap).
+    Sampling reads the native last-position logits either way; only ``logprobs`` reads the array, so with false
+    the vendor refuses a ``logprobs`` request with its own error. Ouroboros never asks the built-in server for
+    logprobs.
+
+    A model setting the command line omits comes from the environment, its name in any letter case.
+    ``local_model.start_server`` passes no ``--logits_all``, ``--draft_model`` or ``--config_file``, so this
+    environment alone decides: an operator's ``LOGITS_ALL`` stays in force (``true`` restores logprobs at that memory
+    cost), and a ``DRAFT_MODEL`` (decoded with every position's logits, the array still sized by ``logits_all``) or a
+    non-empty ``CONFIG_FILE`` (read by its exact name; it owns every model setting, and the vendor reads an empty one
+    as none) keeps the vendor default. ``main`` adds nothing, so a direct vendor command line keeps its own choices.
+    Recheck on a vendor upgrade: a renamed setting would bring the array back unnoticed.
+    """
+    named = {str(key).lower() for key in environ}
+    if named & {"logits_all", "draft_model"} or environ.get("CONFIG_FILE"):
+        return dict(environ)
+    return {**environ, "LOGITS_ALL": "false"}
 
 
 def install_object_tool_arguments() -> None:

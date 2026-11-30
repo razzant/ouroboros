@@ -169,8 +169,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   curve, `--ease-sheet`, for `--motion-open` (340 ms, coming in), `--motion-close`
   (280 ms, going out) or `--motion-fade` (180 ms: a menu, the work list, a section's page
   arriving beside its list, a strip's fill travelling to the new choice; what leaves eases
-  in); it moves by position, opacity and a small scale, never blur. Three folds change a
-  height: the capsule row and the reply strip on that curve, and a stack of notes between works,
+  in); it moves by position, opacity and a small scale, never blur. Four folds change a
+  height: the capsule row, the reply strip and a settled card's held box on that curve, and a stack of notes between works,
   whose height lands at once inside the reading write while its cards glide by position and opacity on
   that same curve; its ledges are part of the card's own box. The handover between rooms
   keeps its own beat (`web/modules/shell_motion.js`); the expensive write of a change
@@ -1082,11 +1082,9 @@ status sentence's or a composer chip's dot is its tone, §4).
   paused, pausing, stopped, unconfirmed, work in flight, a mode, a level, a setting
   value — is never amber; the fallback above is amber because the work then runs on a model nobody chose for it.
 
-In a Project row the mark owns one trailing column at a fixed x across rows, beside a pinned row's resting pin; while controls are drawn (hover, keyboard focus in the row, or on touch a focused ⋯ or the menu it opened) it gives way (a pinned row's time stays on hover), its words kept in the row's name. Ouroboros's card puts Main's mark at the same x, its count just before it. A deleting row draws only `Deleting…`, its
-census fact kept in the accessible name. The Projects have no header and no mark of their own: each row
-carries its own, and what waits for the owner in any of them also shows as the amber dot on Ouroboros's
-picture (§10 "Navigation"). An activity repaint keeps the row and menu
-nodes. A mark never carries a counter, percent or text animation.
+A Project row's mark ends with its time, on the end line of every row and Ouroboros's card (Main's count just
+before it), and gives way with the time to the row's drawn controls (§10), its words kept in its name; a deleting row draws only `Deleting…`, its census fact kept in the accessible name. An
+activity repaint keeps the row and menu nodes. A mark never carries a counter, percent or text animation.
 
 Enforcement: `web/tests/status_marks.test.js` pins the mapping and that only
 `status_mark.js` builds the anatomy and writes its shape and hue;
@@ -2023,7 +2021,7 @@ Work a Panic stopped comes back only by choice: one System message, `Stopped by 
 
 One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture (on his card, for a Project's) turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
-A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, which scrolls in it when longer and opens at a rest moving no line read. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
+A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, so the press moves no line. At a rest the box opens where that moves no line read; shown, a box the record fits closes to it on the sheet curve first (at once under reduced motion), and a longer record scrolls in it. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
 
 Unavailable canonical refresh retains text, references and drafts but disables affected controls. Missing, failed or wrong-Project reads say `Status unavailable`; absent form text says `Open the original question for its text.` The chip opens the original; owned refresh retries.
 
@@ -3673,31 +3671,35 @@ feeds the shell gate, so a new page is a registry row and its module, checked at
 The column reads from the top: Find a project, with + (New project) at the end of its row, the column's first row:
 on a Mac the traffic lights' row, past the lights where that row has room for it; in the drawer beside its ×. Then Ouroboros's card, which is Main (its picture, with one 7 px amber dot on its rim
 while a Project in the list waits for the owner, the card's words for readers saying so, its name with a quiet `Main Chat`,
-Main's count and its room's mark in the Project rows' mark column, and under them what Main is doing now, nothing
-while it rests), in the Ouroboros voice: the strong crimson while Main is where you are, else the voice's calm note
-tint; then the Projects, the column's only scroller, down to the version
+Main's count and its room's mark on the rows' end line, and under them what Main is doing now, nothing while it rests;
+on a narrow card the work takes `Main Chat`'s place, keeping that label for readers and the height at two lines), in the
+Ouroboros voice: the strong crimson while Main is where you are, else the voice's calm note tint; then the Projects,
+the column's only scroller, down to the version
 (no heading, collapse or unread total). Outside the column, at its start, the rail (the room or the drawer's column
 gives its width): Circles, Files and Widgets at its top, Dashboard and Settings at its foot, each a glyph whose word
 is its accessible name, chosen in the strong crimson. The version is the column's one-line foot under the Projects
-in the meta ink: the number on the Project names' line, the check's glyph, its answer or the Update
-indicator (§4) beside it; a version too long for the column ellipsizes, the check's name whole. Where the rail's
-controls do not fit, the rail scrolls with the sidebar so keyboard focus can reach its foot. Extensions opens through
-Settings › Extensions (the Connections group), Settings chosen meanwhile. The version is the update check (no Check
-button; its glyph turns as it checks), its answer a tick or a warning in that glyph's place, a failure's reason its
-tooltip and description, on touch Updates' check. The Update indicator or an install with no check leaves it plain. A Project row is two
-lines: the name and its time, then one line with the row's mark (a name with no such line may take both): the
-opening words of the question that waits for the owner, or the sentence that says what waits where it has no words
-of its own (an action only the owner can take, an answer whose delivery is unknown), else what its work is doing;
-the row's name for readers ends with the same words. The list stands beside the room and is never louder than the
-room's own text: a name is the meta ink at the regular weight, its line the secondary ink, or the primary ink of
-the room's own text while it says what waits for the owner, and only the chosen row is strong. Its menu opens
-from its ⋯ (a fine pointer), a right-click, Shift+F10 or a long press; it first says the row's state as its mark
-and words, then offers Pin or Unpin; pinning neither opens nor reads it. Its Working folder… shows and repairs
+in the meta ink, the number on the Project names' line, and the update check (no Check button): beside it the check's
+glyph turns as it checks, its answer a tick or a warning in that glyph's place, a failure's reason its tooltip and
+description (on touch Updates' check); the Update indicator (§4) or an install with no check leaves it plain. A version too long for
+the column ellipsizes, the check's name whole. Where the rail's controls do not fit, the rail scrolls with the sidebar
+so keyboard focus can reach its foot. Extensions opens through Settings › Extensions (the Connections group), Settings
+chosen meanwhile. A Project row is two
+lines within equal insets: the name and its time, then one line with the row's mark (a name with no such line may
+take both, centred if markless): the opening words of the question that waits for the owner, or the sentence that
+says what waits where it has no words of its own (an action only the owner can take, an answer whose delivery is
+unknown), else what its work is doing; the row's name for readers ends with the same words and what
+its time is (the newest message, else the room's creation, as its own fact says), in the viewer's calendar and
+interface language. The list stands beside the room and is never louder than the
+room's own text: a name is the meta ink at the regular weight, its line the secondary ink, or the owner's-turn amber
+while it says what waits for the owner, and only the chosen row is strong. Only with a pointer or the keyboard in a row, or
+its ⋯'s menu open, do its ⋯ and Pin (no column) take a press and the time's place over the name's faded end; a pen that cannot hover keeps its ⋯ drawn at the row's end, in a column of its own. Its menu opens from its ⋯ (a fine pointer), a right-click, Shift+F10 or a long press;
+it first says the row's state as its mark and words and what its time is, then offers Pin or Unpin; pinning neither opens nor reads it. Its Working folder… shows and repairs
 missing, unusable or unset bindings. No folder stays until a folder is chosen. It names work keeping
-its folder before Save. Closing during Save reports an unknown outcome; reopening reads afresh. Pins lead the one list, one `--space-2`
-of air before the next shown row their only boundary: no caption, tint, rule or column. A pinned row keeps a quiet
-pin glyph at rest beside its shifted time where the hover Pin sits, swapping to Unpin in place only on the Pin's own
-hover or keyboard focus (mark-only on touch; chosen ink on the active row); its tooltip and accessible name say Pinned. Within each group the newest message
+its folder before Save. Closing during Save reports an unknown outcome; reopening reads afresh. Pins lead the one list of rows `--space-1`
+apart, one `--space-2` more before the next shown row their only boundary: no caption, tint, rule or column. A pinned
+row keeps a quiet pin glyph at rest beside its shifted time where its Pin is drawn, swapping to Unpin in place only on
+the Pin's own hover or keyboard focus (mark-only on touch; chosen ink on the active row); its tooltip and accessible
+name say Pinned. Within each group the newest message
 leads: what Unread (§4) counts, the owner's own, of System rows only a work's end or a reminder; unread only
 marks. The list rests on the pins and the fifty newest others, the rest a step away (owner's choice A1): the
 field matches every Project's name, older and closed ones too, by its letters (any case or accent, each word
@@ -3761,8 +3763,8 @@ scrolls sideways keep their own finger. Dragging it back closes it
 (`web/modules/drawer_drag.js`, switched off by one constant); the room card and its
 veil follow the same finger. A menu or dialog that opens under the finger, a long
 press's row menu included, ends the drag before it starts. Every gesture has a
-visible control, except a Project row's menu on touch: phone rows have no room
-for ⋯, so there a long press opens it, and the ⋯ and Pin stay in the row for the keyboard
+visible control, except a Project row's menu on touch, where no hover
+draws ⋯: a long press opens it, and the ⋯ and Pin stay in the row for the keyboard
 and screen readers, appearing when focused (`web/modules/row_menu_gesture.js`;
 a feed row keeps its own press, which sinks and lifts it).
 

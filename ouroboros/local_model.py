@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
+from ouroboros.local_model_launch import (GPU_PROBE, PROCESSOR_NOTE, SKIP_GPU_STEP, exit_words, gpu_start_failed,
+                                          local_model_settings, on_processor, served_gpu_layers, server_popen_kwargs)
 from ouroboros.platform_layer import (
     IS_MACOS, terminate_process_tree, kill_process_tree,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
@@ -54,21 +56,6 @@ def local_artifact_key(source: str = "", filename: str = "", *, model_path: str 
 # What the owned server imports at start (``local_model_server`` runs ``llama_cpp.server``).
 RUNTIME_PROBE = "import llama_cpp, llama_cpp.server.app"
 
-def local_model_settings(values: dict) -> dict:
-    """Effective launch values, shared by execution and saved/applied comparison."""
-    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
-
-    default = int(SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-    context = int(values.get("LOCAL_MODEL_CONTEXT_LENGTH", default))
-    return {
-        "LOCAL_MODEL_SOURCE": str(values.get("LOCAL_MODEL_SOURCE") or "").strip(),
-        "LOCAL_MODEL_FILENAME": str(values.get("LOCAL_MODEL_FILENAME") or "").strip(),
-        "LOCAL_MODEL_PORT": int(values.get("LOCAL_MODEL_PORT", _LOCAL_MODEL_DEFAULT_PORT)),
-        "LOCAL_MODEL_N_GPU_LAYERS": int(values.get("LOCAL_MODEL_N_GPU_LAYERS", 0)),
-        "LOCAL_MODEL_CONTEXT_LENGTH": context if context > 0 else default,
-        "LOCAL_MODEL_CHAT_FORMAT": str(values.get("LOCAL_MODEL_CHAT_FORMAT") or "").strip(),
-    }
-
 def _get_install_command() -> list:
     """Return the llama-cpp-python pip install command."""
     from ouroboros.platform_layer import pip_install_target_args
@@ -101,20 +88,22 @@ def _with_hidden_subprocess(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return kwargs
 
 
-def _run_runtime_probe() -> subprocess.CompletedProcess:
-    """The server application's import probe, shared by the runtime check and start_server."""
+def _run_runtime_probe(script: str = RUNTIME_PROBE) -> subprocess.CompletedProcess:
+    """The server application's import probe, shared by the runtime check and start_server; ``GPU_PROBE`` too."""
     return subprocess.run(
-        [sys.executable, "-c", RUNTIME_PROBE],
+        [sys.executable, "-c", script],
         **_with_hidden_subprocess({"capture_output": True, "text": True, "timeout": 15}),
     )
 
 
-def _read_tail(stream, limit: int) -> bytes:
-    """Read a pipe to EOF, retaining only its last ``limit`` bytes."""
+def _read_tail(stream, limit: int, publish: Optional[Callable[[bytes], None]] = None) -> bytes:
+    """Read a pipe to EOF, retaining only its last ``limit`` bytes; ``publish`` gets that tail after every read."""
     buf = b""
     try:
         while chunk := os.read(stream.fileno(), 4096):
             buf = (buf + chunk)[-limit:]
+            if publish is not None:
+                publish(buf)
     except Exception:
         pass
     return buf
@@ -150,11 +139,15 @@ class LocalModelManager:
 
         self._serving_context_length: int = 0
         self._measurement_route: bool = False
+        self._served_gpu_layers: Optional[int] = 0  # the --n_gpu_layers the current launch passed (None: CONFIG_FILE's)
+        self._gpu_note: str = ""  # why that launch keeps a requested -1 on the processor
+        self._launch_cmd: list = []  # the command line of that launch, for its one processor start
         self._model_name: str = ""
         self._launch_settings: dict = {}
         self._applied_settings: dict = {}
         self._download_progress: float = 0.0
         self._stderr_buf: bytes = b""
+        self._stderr_thread: Optional[threading.Thread] = None
         # Runtime (llama-cpp-python) install state
         self._runtime_status: str = "unknown"  # unknown | ok | missing | installing | install_ok | install_error
         self._runtime_install_log: str = ""
@@ -163,13 +156,65 @@ class LocalModelManager:
         self._install_cancelled = threading.Event()
         self._panic_requested = False
         self._stopping: set = set()  # children a stop detached and still awaits: Panic's request reaches them
+        self._stop_pending: Optional[subprocess.Popen] = None  # the server a Stop ends: the manager's until it exits
+        self._starting: Optional[subprocess.Popen] = None  # the server whose start its health wait settles (A5)
+        self._launch_claim = threading.Lock()  # one launch at a time: Start and autostart hold it to its start (A5)
 
     def get_status(self) -> str:
-        if self._proc is not None and self._proc.poll() is not None:
-            self._status = "error"
-            self._error = f"Server exited with code {self._proc.returncode}"
-            self._proc = None
+        proc = self._proc
+        # A start's end is its health wait's to record (and to start again on the processor), never a status read's.
+        if proc is not None and proc is not self._starting and self._status != "loading" and proc.poll() is not None:
+            self._record_process_exit(proc)
         return self._status
+
+    def claim_launch(self) -> bool:
+        """One launch at a time (Astra r7 A5): True lets its caller check the runtime, list and download the files and
+        start, and it calls ``release_launch`` once ``start_server`` has returned or failed; False while another
+        launch does any of that, loads or runs. It never waits for another launch: the gateway asks on its loop."""
+        if not self._launch_claim.acquire(blocking=False):
+            return False
+        if self.get_status() not in ("ready", "downloading", "loading"):
+            return True
+        self._launch_claim.release()
+        return False
+
+    def release_launch(self) -> None:
+        self._launch_claim.release()
+
+    def _record_process_exit(self, proc: Optional[subprocess.Popen]) -> None:
+        """The one record of an exited server, written only while ``proc`` is still the manager's (after a stop or a
+        newer start nothing is): its code, the log its own drain read, for a start the words of ``exit_words``. Only a
+        start, recorded by its health wait, waits for that drain (0.5 s at most); a later end, read on the event loop,
+        keeps the log already read. An Auto start whose GPU start failed (``gpu_start_failed``) starts once more on the
+        processor, its reason in ``gpu.note``: that right is this server's own start (``_starting``), whatever the
+        status says meanwhile (Astra r7 A5). The end of a server a Stop is ending is that Stop's (``stop_server``)."""
+        with self._lock:
+            if proc is None or self._proc is not proc or proc is self._stop_pending:
+                return
+            drain, starting = self._stderr_thread, proc is self._starting
+        if starting and drain is not None:
+            drain.join(timeout=0.5)  # the drain keeps the log only once it reads the end of the pipe
+        with self._lock:
+            if self._proc is not proc or proc is self._stop_pending:
+                return
+            code, log_text = getattr(proc, "returncode", "?"), self._stderr_buf.decode("utf-8", "replace")
+            self._proc = None
+            auto = self._launch_settings.get("LOCAL_MODEL_N_GPU_LAYERS") == -1
+            if not (starting and auto and self._served_gpu_layers and not self._panic_requested
+                    and gpu_start_failed(log_text)):
+                self._error = exit_words(code, log_text, self._served_gpu_layers, starting=starting)
+                self._status = "error"  # an owner's number, a processor start, a Panic, an end not the GPU's
+                self._gpu_note = self._gpu_note.removesuffix(SKIP_GPU_STEP)  # an ended start needs no next step
+                return
+            self._served_gpu_layers, self._gpu_note = 0, PROCESSOR_NOTE
+            log.warning("Local model GPU start failed (code %s); starting on the processor: %s", code,
+                        log_text.strip()[-300:])
+            try:
+                proc = self._spawn(on_processor(self._launch_cmd))
+            except RuntimeError:  # its error stands; no processor start follows to skip a GPU attempt for
+                self._gpu_note = self._gpu_note.removesuffix(SKIP_GPU_STEP)
+                return
+        self._watch(proc)
 
     @property
     def port(self) -> int:
@@ -188,6 +233,7 @@ class LocalModelManager:
             "context_length": self._context_length,
             "port": self._port,
             "download_progress": self._download_progress,
+            "gpu": {"layers": self._served_gpu_layers, "note": self._gpu_note},
             "runtime_status": self._runtime_status,
             "runtime_install_log": self._runtime_install_log[-500:] if self._runtime_install_log else "",
         }
@@ -195,9 +241,11 @@ class LocalModelManager:
     def settings_application(self, settings: dict) -> dict:
         """A ready owned process applies its captured inputs; other states do not."""
         desired = local_model_settings(settings)
-        with self._lock:
-            status = self.get_status()
-            applied = dict(self._applied_settings) if status == "ready" else {}
+        status = self.get_status()  # read before the lock: an exited server's record takes it itself
+        applied = {}
+        if status == "ready":  # only a ready server's inputs are read: a loading start's probes hold the lock (N3)
+            with self._lock:
+                applied = dict(self._applied_settings)
         pending = sorted(key for key in desired if key in applied and desired[key] != applied[key])
         unknown = sorted(set(desired) - set(applied)) if status == "ready" else []
         if pending:
@@ -375,6 +423,8 @@ class LocalModelManager:
         progress_cb: Optional[Callable[[float], None]] = None,
     ) -> str:
         """Resolve/download a .gguf; split GGUFs download all shards from shard 1."""
+        if self._proc is not None and self._proc.poll() is None:  # the status stays that launch's own (Astra r6 A5)
+            raise RuntimeError("The local model is already starting or running. Stop it first.")
         if os.path.isfile(source):
             log.info("Using local model file: %s", source)
             return source
@@ -486,8 +536,9 @@ class LocalModelManager:
         chat_format: str = "",
         source: str | None = None,
         filename: str | None = None,
+        runtime_checked: bool = False,
     ) -> None:
-        """Start the server; rechecks runtime as a safety net before Popen."""
+        """Start the server; rechecks the runtime before Popen unless its caller just did (``runtime_checked``)."""
         with self._lock:
             if self._panic_requested:
                 raise RuntimeError("Local model startup cancelled by Panic")
@@ -495,8 +546,8 @@ class LocalModelManager:
                 raise RuntimeError("Local model server is already running")
 
             self._model_path = model_path
-            self._status = "loading"
-            self._error = None
+            self._status, self._error = "loading", None
+            self._served_gpu_layers, self._gpu_note = 0, ""  # nothing of an earlier launch shows while this one starts
             launch = local_model_settings({"LOCAL_MODEL_SOURCE": source, "LOCAL_MODEL_FILENAME": filename,
                 "LOCAL_MODEL_PORT": port, "LOCAL_MODEL_N_GPU_LAYERS": n_gpu_layers,
                 "LOCAL_MODEL_CONTEXT_LENGTH": n_ctx, "LOCAL_MODEL_CHAT_FORMAT": chat_format})
@@ -506,31 +557,19 @@ class LocalModelManager:
             self._applied_settings = {}
             self._port = port = launch["LOCAL_MODEL_PORT"]
             n_gpu_layers, chat_format = launch["LOCAL_MODEL_N_GPU_LAYERS"], launch["LOCAL_MODEL_CHAT_FORMAT"]
-
-            cmd = [
-                sys.executable, "-m", "ouroboros.local_model_server",
-                "--model", model_path,
-                "--port", str(port),
-                "--n_gpu_layers", str(n_gpu_layers),
-            ]
-            if chat_format:
-                cmd.extend(["--chat_format", chat_format])
             effective_ctx = launch["LOCAL_MODEL_CONTEXT_LENGTH"]
             self._context_length = effective_ctx
 
             self._serving_context_length = effective_ctx
             self._measurement_route = True
-            cmd.extend(["--n_ctx", str(effective_ctx)])
-
-            log.info("Starting local model server: %s", " ".join(cmd))
 
             try:
-                probe = _run_runtime_probe()
+                probe = None if runtime_checked else _run_runtime_probe()
             except Exception as exc:
                 self._status = "error"
                 self._error = f"Failed to verify llama-cpp-python installation: {exc}"
                 raise RuntimeError(self._error) from exc
-            if probe.returncode != 0:
+            if probe is not None and probe.returncode != 0:
                 self._status = "error"
                 details = (probe.stderr or probe.stdout or "").strip()
                 hint = _get_runtime_hint()
@@ -539,72 +578,77 @@ class LocalModelManager:
                     self._error += f": {details[-500:]}"
                 raise RuntimeError(self._error)
 
-            try:
-                _popen_kwargs = {
-                    "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.PIPE,
-                    "stdin": subprocess.DEVNULL,
-                    "env": {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (
-                        str(pathlib.Path(__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", ""))))},
-                    **subprocess_new_group_kwargs(),
-                }
-                self._proc = subprocess.Popen(cmd, **_with_hidden_subprocess(_popen_kwargs))
-                if self._panic_requested:
-                    self.panic_stop(request_only=True)
-                try:
-                    from ouroboros.config import DATA_DIR
-                    from ouroboros.process_custody import record_process
+            # The applied settings keep the configured value; the command line carries what this runtime can serve.
+            if os.environ.get("CONFIG_FILE"):  # the vendor takes the server from that file: nothing to check or retry
+                self._served_gpu_layers = None
+            else:
+                self._served_gpu_layers, self._gpu_note = served_gpu_layers(
+                    n_gpu_layers, lambda: _run_runtime_probe(GPU_PROBE))
+            if self._gpu_note:
+                log.warning("Local model runs on the processor: %s", self._gpu_note)
+            cmd = [
+                sys.executable, "-m", "ouroboros.local_model_server",
+                "--model", model_path,
+                "--port", str(port),
+                "--n_gpu_layers", str(n_gpu_layers if self._served_gpu_layers is None else self._served_gpu_layers),
+            ]
+            if chat_format:
+                cmd.extend(["--chat_format", chat_format])
+            cmd.extend(["--n_ctx", str(effective_ctx)])
 
-                    record_process(
-                        pathlib.Path(DATA_DIR),
-                        pid=self._proc.pid,
-                        cmd=cmd,
-                        purpose="local_model_server",
-                        scope="session",
-                    )
-                except Exception:
-                    log.debug("local model custody record failed", exc_info=True)
-            except FileNotFoundError:
-                self._status = "error"
-                self._error = "Python executable not found. Cannot start local model server."
-                raise RuntimeError(self._error)
+            proc = self._spawn(cmd)
+        self._watch(proc)
 
-            self._stderr_buf = b""
-            threading.Thread(
-                target=self._drain_stderr, daemon=True, name="local-model-stderr"
-            ).start()
+    def _spawn(self, cmd: list) -> subprocess.Popen:
+        """Start the server ``cmd`` names and its stderr drain, published together; the caller holds the lock."""
+        log.info("Starting local model server: %s", " ".join(cmd))
+        try:
+            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(server_popen_kwargs(self._port)))
+        except OSError as error:  # no interpreter, or no memory or file handles for one more process
+            self._proc, self._status = None, "error"
+            self._error = ("Python executable not found. Cannot start local model server."
+                           if isinstance(error, FileNotFoundError)
+                           else f"Could not start the local model server: {error}")
+            raise RuntimeError(self._error) from error
+        self._starting = proc  # its health wait records its end, and only that end may start it on the processor
+        if self._panic_requested:
+            self.panic_stop(request_only=True)
+        try:  # the session's custody row; one that cannot be written never stops the start
+            from ouroboros.config import DATA_DIR
+            from ouroboros.process_custody import record_process
+            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=cmd, purpose="local_model_server", scope="session")
+        except Exception:
+            log.debug("local model custody record failed", exc_info=True)
+        self._launch_cmd, self._stderr_buf = cmd, b""
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True,
+                                               name="local-model-stderr")
+        self._stderr_thread.start()
+        return proc
 
-        threading.Thread(
-            target=self._wait_for_healthy, daemon=True, name="local-model-health"
-        ).start()
+    def _watch(self, proc: subprocess.Popen) -> None:
+        threading.Thread(target=self._wait_for_healthy, kwargs={"proc": proc}, daemon=True,
+                         name="local-model-health").start()
 
-    def _drain_stderr(self) -> None:
-        """Drain stderr to avoid pipe deadlock and retain a diagnostic tail."""
-        proc = self._proc
-        if proc is None or proc.stderr is None:
-            return
-        self._stderr_buf = _read_tail(proc.stderr, 2048)
+    def _drain_stderr(self, proc: subprocess.Popen) -> None:
+        """Drain this process's stderr to avoid pipe deadlock; its tail is kept as it is read, while the process is
+        still the manager's, so an end recorded before the pipe closes keeps what the server already said."""
+        def keep(tail: bytes) -> None:
+            with self._lock:
+                if self._proc is proc:
+                    self._stderr_buf = tail
 
-    def _wait_for_healthy(self, timeout: float = 300.0) -> None:
-        """Poll the local server until healthy or timed out."""
-        proc = self._proc
-        start = time.time()
-        while time.time() - start < timeout:
-            if self._proc is not proc:
-                return
-            if self._proc is None or self._proc.poll() is not None:
-                self._status = "error"
-                rc = self._proc.returncode if self._proc else "?"
-                stderr_tail = ""
-                if self._stderr_buf:
-                    try:
-                        stderr_tail = self._stderr_buf.decode("utf-8", errors="replace")[-500:]
-                    except Exception:
-                        pass
-                self._error = f"Server process exited during startup (code {rc})"
-                if stderr_tail:
-                    self._error += f": {stderr_tail}"
-                self._proc = None
+        if proc.stderr is not None:
+            _read_tail(proc.stderr, 4096, keep)
+
+    def _wait_for_healthy(self, timeout: float = 300.0, proc: Optional[subprocess.Popen] = None) -> None:
+        """Poll this launch's server (``proc``; the current one when omitted) until healthy or timed out."""
+        proc = self._proc if proc is None else proc
+        start = time.monotonic()  # a computer that sleeps during the load does not spend the limit asleep
+        while time.monotonic() - start < timeout:
+            if proc is None or self._proc is not proc:
+                return  # stopped, replaced, or its end already recorded
+            if proc.poll() is not None:
+                self._record_process_exit(proc)  # a start's end is this wait's to record (``get_status``)
                 return
             try:
                 health = self.health_check()
@@ -615,17 +659,19 @@ class LocalModelManager:
                     with self._lock:
                         # The health response belongs only to this live manager
                         # generation; a concurrent stop/restart cannot publish it.
-                        if proc is None or self._proc is not proc or proc.poll() is not None:
+                        if proc is None or self._proc is not proc or proc is self._stop_pending:
                             return
+                        if proc.poll() is not None:
+                            continue  # it ended after it answered: its end is recorded, never a lasting loading (A2)
                         try:
                             self._service_binding = record_service_binding(
                                 DATA_DIR, "local_model", "127.0.0.1", self._port, pid=proc.pid)
                         except Exception:
                             self._service_binding = None
                             log.warning("Local model service binding unavailable; health remains ready", exc_info=True)
-                        self._status = "ready"
+                        self._status, self._starting = "ready", None
                         self._applied_settings = dict(self._launch_settings)
-                        self._context_length = health.get("context_length", 0)
+                        self._context_length = health.get("context_length") or self._serving_context_length
                         self._model_name = health.get("model_name", "")
                     log.info(
                         "Local model server ready (ctx=%d, model=%s)",
@@ -636,11 +682,28 @@ class LocalModelManager:
                 pass
             time.sleep(2.0)
 
-        if self._proc is not proc:
+        with self._lock:  # a stop's offline and a newer start keep their own state
+            if proc is None or self._proc is not proc or proc is self._stop_pending:
+                return
+        if proc.poll() is not None:  # it ended during the last sleep: its own end, never the limit (N2)
+            self._record_process_exit(proc)
             return
-        self._status = "error"
-        self._error = f"Server failed to become healthy within {timeout}s"
-        log.error(self._error)
+        self._end(proc)  # it exits (killed after the grace) while it is still the manager's: no Start meanwhile
+        with self._lock:
+            if self._proc is not proc or proc is self._stop_pending:
+                return  # a Stop took it over
+            limit = f"The local model did not become ready within {timeout:.0f} seconds"
+            self._starting = None  # the limit ended its start: one that outlived the kill ends in a status read
+            self._gpu_note = self._gpu_note.removesuffix(SKIP_GPU_STEP)  # an ended start needs no next step (C1, N1)
+            if proc.poll() is None:  # it outlived the kill: it still holds its memory and port
+                self._status, self._error = "error", f"{limit} and did not stop when it was killed."
+            else:
+                self._proc, self._status = None, "error"
+                self._error = f"{limit}, so it was stopped. " + (  # CONFIG_FILE chose its model and window (O1)
+                    f"It was started with CONFIG_FILE {os.environ.get('CONFIG_FILE')}; Ouroboros waited for it at "
+                    f"127.0.0.1:{self._port}." if self._served_gpu_layers is None
+                    else "Start it again, or choose a smaller model or window.")
+        log.error("Local model: %s", self._error)
 
     def panic_stop(self, *, request_only: bool = False) -> list:
         """Signal our captured children before manager locks or cleanup waits; release, never signal, an exited one."""
@@ -655,8 +718,9 @@ class LocalModelManager:
             self.stop_server()
         return requests
 
-    def stop_server(self) -> None:
-        """Stop the local model server subprocess and any ongoing install."""
+    def stop_server(self) -> Optional[str]:
+        """Stop the local model server subprocess and any ongoing install; the error when the server outlived its kill
+        (Stop then answers it, never ``stopped``: Astra r7), else None."""
         # Abort install even before _install_proc exists.
         self._install_cancelled.set()
         for child in self._stopping.copy():  # an earlier stop's child that exited after that stop's poll goes now
@@ -667,17 +731,11 @@ class LocalModelManager:
             binding, self._service_binding = self._service_binding, None
             install_proc = self._install_proc
             self._stopping.update(child for child in (install_proc, proc) if child is not None)  # before leaving view
-            self._proc = None
             self._install_proc = None
-            self._status = "offline"
-            self._applied_settings = {}
-            self._error = None
-            self._context_length = 0
-
-            self._serving_context_length = 0
-            self._measurement_route = False
-            self._model_name = ""
-            self._stderr_buf = b""
+            if proc is None:
+                self._go_offline()
+            else:  # it stays the manager's, in its status, until it has exited: no Start meets it alive (A3)
+                self._stop_pending = proc
 
         if install_proc is not None:
             log.info("Terminating ongoing llama-cpp-python install (pid=%s)...", install_proc.pid)
@@ -692,11 +750,43 @@ class LocalModelManager:
             self._forget_settled(install_proc)
 
         if proc is None:
-            return
+            return None
+        self._end(proc)
+        with self._lock:
+            if self._proc is proc and proc.poll() is None:  # it outlived the kill: it still holds its memory and port,
+                # and stays this Stop's, so a late answer of its readiness check never publishes it ready (Astra r7)
+                failure = "The local model server did not stop when it was killed"
+                self._status, self._error = "error", f"{failure}."
+                return failure
+            if self._stop_pending is proc:
+                self._stop_pending = None
+            if self._proc is proc:
+                self._go_offline()
+        if binding is not None and proc.poll() is not None:
+            from ouroboros.config import DATA_DIR
+            from ouroboros.server_process import clear_service_binding
 
+            clear_service_binding(DATA_DIR, "local_model", binding)
+        return None
+
+    def _go_offline(self) -> None:
+        """Forget the launch: no process, offline, nothing of it shown (the caller holds the lock)."""
+        self._proc = None
+        self._status = "offline"
+        self._applied_settings = {}
+        self._error = None
+        self._context_length = 0
+
+        self._serving_context_length = 0
+        self._measurement_route = False
+        self._served_gpu_layers, self._gpu_note = 0, ""
+        self._model_name = ""
+        self._stderr_buf = b""
+
+    def _end(self, proc: subprocess.Popen) -> None:
+        """Signal one server's process tree and wait for it, force-killing one that does not exit."""
         log.info("Stopping local model server (pid=%s)...", proc.pid)
         terminate_process_tree(proc)
-
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -707,11 +797,6 @@ class LocalModelManager:
             except subprocess.TimeoutExpired:
                 pass
         self._forget_settled(proc)
-        if binding is not None and proc.poll() is not None:
-            from ouroboros.config import DATA_DIR
-            from ouroboros.server_process import clear_service_binding
-
-            clear_service_binding(DATA_DIR, "local_model", binding)
 
     def _forget_settled(self, child: subprocess.Popen) -> bool:
         """An exited child leaves what Panic's request reaches (True); an unconfirmed one stays reachable."""
@@ -852,144 +937,7 @@ class LocalModelManager:
         return self._context_length
 
     def test_tool_calling(self) -> Dict[str, Any]:
-        """Run basic chat and tool-call checks against the local server.
+        """Run basic chat and tool-call checks against the local server (``local_model_probe``)."""
+        from ouroboros.local_model_probe import run_tool_calling_test
 
-        Both probes are ordinary generations of the built-in model: each takes the server's own queue slot
-        (``model_concurrency.built_in_route``) inside its physical sender, as the local lane's sends do, so a
-        probe never opens beside a generation and the server's own count cannot enter while one is open. The
-        send time starts after that slot, so a queued probe reports its own generation, not its wait.
-
-        The slot names THIS server's endpoint (the port read once at probe start, the one ``start_server``
-        accepted) because the client below sends there: ``built_in_route`` otherwise names the lane's configured
-        port, and a server listening elsewhere is a different one whose queue this probe must neither join nor
-        block. One read also keeps a host that moves the port between them from splitting the address the SDK
-        calls from the queue it holds onto.
-        """
-        from openai import OpenAI
-        from ouroboros.model_concurrency import built_in_route, limit_physical_send
-        from ouroboros.usage_accounting import (
-            AttemptRequest,
-            UsageAccountingError,
-            UsageScope,
-            current_usage_scope,
-            execute_physical_attempt,
-            usage_scope,
-        )
-
-        port = int(self._port)  # one read: the SDK's address and the queue below must name one endpoint
-        client = OpenAI(
-            base_url=f"http://127.0.0.1:{port}/v1",
-            api_key="local",
-            max_retries=0,
-        )
-        # The queue this server's generations and its own count share, at the endpoint the client below reaches.
-        route = built_in_route(port)
-
-        def _dispatch_probe(payload: Dict[str, Any]) -> Any:
-            request = AttemptRequest(
-                model="local-model",
-                provider="local",
-                prompt_tokens_estimate=max(0, len(str(payload)) // 4),
-                max_completion_tokens=int(payload.get("max_tokens") or 0),
-                source="capability_probe.local_model",
-            )
-            elapsed = {"send": 0.0}
-
-            def _send() -> Any:
-                started = time.monotonic()
-                try:
-                    return client.chat.completions.create(**payload)
-                finally:
-                    elapsed["send"] = time.monotonic() - started
-
-            def _attempt() -> Any:
-                return execute_physical_attempt(request, limit_physical_send(route, _send))
-
-            if current_usage_scope() is not None:
-                response = _attempt()
-            else:
-                with usage_scope(UsageScope(
-                    task_id="system:capability_probe",
-                    root_task_id="system:capability_probe",
-                    category="capability_probe",
-                    non_task_operation=True,
-                    source="capability_probe.local_model",
-                )):
-                    response = _attempt()
-            return response, elapsed["send"]
-
-        result: Dict[str, Any] = {
-            "success": False,
-            "chat_ok": False,
-            "tool_call_ok": False,
-            "details": "",
-            "tokens_per_sec": 0.0,
-        }
-
-        try:
-            resp, elapsed = _dispatch_probe({
-                "model": "local-model",
-                "messages": [{"role": "user", "content": "Say hello in one word."}],
-                "max_tokens": 32,
-            })
-            text = (resp.choices[0].message.content or "") if resp.choices else ""
-            tokens = resp.usage.completion_tokens if resp.usage else len(text.split())
-            result["chat_ok"] = bool(text.strip())
-            if elapsed > 0 and tokens > 0:
-                result["tokens_per_sec"] = round(tokens / elapsed, 1)
-        except UsageAccountingError:
-            raise
-        except Exception as e:
-            result["details"] = f"Basic chat failed: {e}"
-            return result
-
-        try:
-            tools = [{
-                "type": "function",
-                "function": {
-                    "name": "get_time",
-                    "description": "Returns the current time.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            }]
-            resp, _elapsed = _dispatch_probe({
-                "model": "local-model",
-                "messages": [{"role": "user", "content": "What time is it? Use the get_time tool."}],
-                "tools": tools,
-                "tool_choice": "auto",
-                "max_tokens": 256,
-            })
-            msg = resp.choices[0].message if resp.choices else None
-            tool_calls = list(getattr(msg, "tool_calls", None) or []) if msg else []
-            if msg and not tool_calls and getattr(msg, "content", None):
-                from ouroboros.llm import LLMClient
-
-                parsed = LLMClient._parse_tool_calls_from_content(
-                    {
-                        "content": msg.content,
-                        "tool_calls": [],
-                    },
-                    {"get_time"},
-                )
-                tool_calls = parsed.get("tool_calls") or []
-            if tool_calls:
-                result["tool_call_ok"] = True
-            else:
-                result["details"] = "Model returned text instead of tool_call"
-        except UsageAccountingError:
-            raise
-        except Exception as e:
-            result["details"] = f"Tool call test failed: {e}"
-            result["success"] = result["chat_ok"]
-            return result
-
-        result["success"] = result["chat_ok"] and result["tool_call_ok"]
-        if result["success"]:
-            result["details"] = "All tests passed"
-        elif result["chat_ok"] and not result["tool_call_ok"]:
-            result["details"] = (
-                "Chat works but tool calling failed. "
-                "This model may not work for main agent tasks. "
-                "Consider using it for Light/Consciousness only."
-            )
-        return result
+        return run_tool_calling_test(int(self._port))  # one read: the SDK and its queue name one endpoint
