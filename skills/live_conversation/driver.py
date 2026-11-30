@@ -216,8 +216,14 @@ class _Call:
             if prepared is not None:
                 try:
                     lease = await prepared
-                except Exception as exc:  # the serving one is gone: a failed candidate leaves one sequential fit
-                    if not (candidate_failed(exc) or getattr(exc, 'code', None) == 'context_capacity'):
+                except Exception as exc:
+                    # The serving one is gone: a lost route, a stale or a late capacity refusal leaves one sequential
+                    # fit with current values; the engine's typed refusal of this open ends the call, buying no attempt.
+                    from ouroboros.realtime_session import transport_loss
+                    if isinstance(exc, ConnectionClosed) and not transport_loss(exc):
+                        raise RealtimeSetupError('provider_closed', 'provider refused the prepared connection') from exc
+                    if not (isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
+                            or getattr(exc, 'code', None) in ('prepared_stale', 'context_capacity')):
                         raise
             if lease is not None and self.preparing_options != session_options(self.host, handle):
                 await lease.close()
