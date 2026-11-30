@@ -254,12 +254,18 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     assert abs(shade["x"] - wide["start"]) <= 1.5 and abs(shade["x"] + shade["width"] - wide["end"]) <= 1.5, (shade, wide)
     setup_browser.capture(page, f"room-column-wide-{engine}")
     page.keyboard.press("Escape")
+    # Back at the latest row, so a phone's composer is at rest: reading back folds its row and moves its field aside
+    # (composer_fold.js), which hosted Linux WebKit did after the resizes below.
+    page.locator("#page-chat .chat-scroll-bottom-btn").click()
+    page.wait_for_function("() => !document.querySelector('#page-chat .chat-scroll-bottom-btn').classList.contains('visible')")
     # Not wider than the column: the shared ordinary inset, 16px on a desk with the scrollbar inside it, 12px on a phone.
     page.set_viewport_size({"width": 900, "height": 700})
     assert_one_column(settle_room(page), 16)
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
-    assert_one_column(settle_room(page), 12)
+    narrow = settle_room(page)
+    assert not page.locator("#page-chat .chat-input-wrap[data-folded]").count(), ("the composer at rest", narrow)
+    assert_one_column(narrow, 12)
     # Telegram's shared row keeps its reserves for Telegram's own controls.
     page.evaluate("document.documentElement.dataset.telegramFullscreen = 'active'")
     assert settle_room(page)["pad"] == ["104px", "102px"]
