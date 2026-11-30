@@ -122,7 +122,8 @@ test('words measured past three lines fold on the shared edge with More beside t
     // Within three lines (or not yet measured): no fold and no door; the owner's short words have no foot at all.
     const short = circleWordsHtml(team);
     assert.doesNotMatch(short, /data-fold-clipped|data-unfolded/);
-    assert.match(more(short), / hidden>More</);
+    assert.match(more(short), / hidden[ >]/);
+    assert.match(more(short), /^<button[^>]*>More<\/button>$/);
     const long = circleWordsHtml(team, { long: true });
     assert.match(long, /<p id="circle-words-team" data-circle-words="team" data-fold-clipped data-i18n-authored>/, 'the words themselves wear the shared fold, never the note');
     assert.match(long, /<div class="place-note-foot"><button/);
@@ -136,7 +137,8 @@ test('words measured past three lines fold on the shared edge with More beside t
     const open = circleWordsHtml(team, { long: true, unfolded: true });
     assert.match(open, /<p id="circle-words-team" data-circle-words="team" data-unfolded data-i18n-authored>/);
     assert.doesNotMatch(open, /data-fold-clipped/);
-    assert.match(more(open), /aria-expanded="true">Less</);
+    assert.ok(more(open).includes(' aria-expanded="true"'));
+    assert.match(more(open), /^<button[^>]*>Less<\/button>$/);
     // Ouroboros's words keep their author's chip beside More.
     assert.match(strip(circleWordsHtml({ ...team, textAuthor: 'ouroboros' }, { long: true })), /More written by Ouroboros$/);
     // The fold is a circle's alone: the shared note (an Ouroboros's rule reads whole) has no data-circle-words, and
