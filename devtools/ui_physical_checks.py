@@ -37,16 +37,16 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
    available when it is shown, enabled, takes the pointer and lies in no inert, hidden or transparent box; an input that
    shows nothing of its own (transparent or without size, as a switch's checkbox over its track) is pressed on a label
    of it that shows, since a press there operates it. A box counts by the part of it that shows, inside the window and
-   every box whose overflow cuts it (up to a fixed box; a row scrolled wholly out of its feed is not shown). A layer
-   lies on a control where a press at one of nine points across the overlap of those parts lands on the layer and,
-   under the box the layer floats in, on the control. A notice or a floating command lying on a control that a press
-   reaches at none of the nine points read across it (a sampling limit: nine points, not every pixel) leaves it
-   unreachable and warns, with both, their boxes, the overlap and the points it takes; one over part of a control a
-   press still reaches is a fact beside the result, with that reach, and reads clean. What a menu or a sheet lies over
-   is counted beside it, never warned and its reach not read (a frame cannot tell how long it owns the interaction).
-   Counts are of overlaps, a layer's with a control. A walk that met none of these layers measured nothing
-   (``not_run``), and a page that does not open leaves it incomplete, as it does the line's; so does a page whose cover
-   read fails, named with its error, while its line stays measured.
+   every box whose overflow cuts it, at that box's edges as drawn, a scale included (up to a fixed box; a row scrolled
+   wholly out of its feed is not shown). A layer lies on a control where a press at one of nine points across the
+   overlap of those parts lands on the layer and, under the box the layer floats in, on the control. A notice or a
+   floating command lying on a control that a press reaches at none of the nine points read across it (a sampling
+   limit: nine points, not every pixel) leaves it unreachable and warns, with both, their boxes, the overlap and the
+   points it takes; one over part of a control a press still reaches is a fact beside the result, with that reach, and
+   reads clean. What a menu or a sheet lies over is counted beside it, never warned and its reach not read (a frame
+   cannot tell how long it owns the interaction). Counts are of overlaps, a layer's with a control. A walk that met none
+   of these layers measured nothing (``not_run``), and a page that does not open leaves it incomplete, as it does the
+   line's; so does a page whose cover read fails, named with its error, while its line stays measured.
 
     python devtools/ui_physical_checks.py [--url http://127.0.0.1:8765] [--engine chromium|webkit]
         [--viewport 1280x860 --viewport 390x844] [--window-chrome TOP,START[,MID]] [--out report.json]
@@ -385,8 +385,8 @@ def draw(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]
 # the layer floats in is the control's: a notice's or a floating command's is itself, or the positioned box around it
 # that has its own size (a •••'s details); a carried menu's or sheet's is its carrier, so its backdrop's scrim, which
 # takes its own presses, is not what it lies on. Every box counts by the part of it that shows (the window and each box
-# whose overflow cuts it, up to a fixed box); nine points across the overlap of those parts are read, and for a notice
-# or a floating command nine across the control's part say where a press still reaches it.
+# whose overflow cuts it, at its edges as drawn, up to a fixed box); nine points across the overlap of those parts are
+# read, and for a notice or a floating command nine across the control's part say where a press still reaches it.
 COVER_JS = r"""() => {
   const round = (v) => Math.round(v * 100) / 100, style = (n) => getComputedStyle(n);
   const CONTROLS = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], '
@@ -410,10 +410,13 @@ COVER_JS = r"""() => {
     const b = n.getBoundingClientRect();
     let r = [Math.max(b.left, 0), Math.max(b.top, 0), Math.min(b.right, innerWidth), Math.min(b.bottom, innerHeight)];
     for (let at = n, up; style(at).position !== 'fixed' && (up = holder(at)); at = up) {  // up to a fixed box
-      const s = style(up), c = up.getBoundingClientRect(), x = c.left + up.clientLeft, y = c.top + up.clientTop;
+      const s = style(up), c = up.getBoundingClientRect();
       if (['inline', 'contents'].includes(s.display)) continue;  // overflow cuts only a box that holds its content
-      if (s.overflowX !== 'visible') r = [Math.max(r[0], x), r[1], Math.min(r[2], x + up.clientWidth), r[3]];
-      if (s.overflowY !== 'visible') r = [r[0], Math.max(r[1], y), r[2], Math.min(r[3], y + up.clientHeight)];
+      // Its client box is in its own layout units: drawn with a scale (a lifted card), it is scaled as its box is drawn.
+      const sx = c.width / up.offsetWidth || 1, sy = c.height / up.offsetHeight || 1;
+      const x = c.left + up.clientLeft * sx, y = c.top + up.clientTop * sy;
+      if (s.overflowX !== 'visible') r = [Math.max(r[0], x), r[1], Math.min(r[2], x + up.clientWidth * sx), r[3]];
+      if (s.overflowY !== 'visible') r = [r[0], Math.max(r[1], y), r[2], Math.min(r[3], y + up.clientHeight * sy)];
     }
     return r[2] > r[0] && r[3] > r[1] && clear(n) && opaque(n) ? r : null;
   };

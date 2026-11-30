@@ -3,15 +3,16 @@ engines, on a page written for the case: a band's controls are its header's by s
 measured and warns, whether it moved a little or a whole row down, in the macOS window and in a browser; the sidebar's
 first row is Find a project and +, never Main's card under it. In Telegram's fullscreen a section's row holds what the
 layout keeps on it (the drawer picture, and the action where the row has room), so the action a narrow row puts under
-it is said and not compared, and either one moved off the row warns. The cover check's browser side (COVER_JS; DESIGN §10
-"Layers and dismissal", owner decision 30.11.2026) reads what a press meets: a notice or a floating command on a control
-a press reaches at none of the nine points read warns (also a stack that takes the pointer itself, a switch pressed on
-its label, the strip a scrolling feed leaves of a row), while one over part of a control a press still reaches (a •••
-lifted in its own box over its photo's opener, ↓ over a corner of a row's control) is said with that reach, and a held
-notice, a floating command on its own bar's pad and a menu or a sheet over what lies under it (a dialog its backdrop
-carries among them) warn of nothing; a disabled, inert or transparent-boxed control is not available, and a cover read that
-fails on a page leaves that page's line measured and the cover not_run with the error. WebKit is the engine of the
-desktop app's window, Chromium the bundled one; a missing engine skips unless OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
+it is said and not compared, and either one moved off the row warns. The cover check's browser side (COVER_JS; DESIGN
+§10 "Layers and dismissal", owner decision 30.11.2026) reads what a press meets: a notice or a floating command on a
+control a press reaches at none of the nine points read warns (also a stack that takes the pointer itself, a switch
+pressed on its label, the strip a scrolling feed, scaled or not, leaves of a row), while one over part of a control a
+press still reaches (a ••• lifted in its own box over its photo's opener, ↓ over a corner of a row's control) is said
+with that reach, and a held notice, a floating command on its own bar's pad and a menu or a sheet over what lies under
+it (a dialog its backdrop carries among them) warn of nothing; a disabled, inert or transparent-boxed control is not
+available, and a cover read that fails on a page leaves that page's line measured and the cover not_run with the error.
+WebKit is the engine of the desktop app's window, Chromium the bundled one; a missing engine skips unless
+OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
 from __future__ import annotations
 
 import os
@@ -326,6 +327,46 @@ def test_a_control_counts_by_the_part_of_it_that_shows(engine):
         # The notice beside the feed: the strip is Reply's own again, and nothing lies on it.
         view, found = reading(instance, CLIP, ".toast-stack { left: 600px; }")
         assert view["available"] == 2 and found["status"] == "clean" and lying(found) == [], (engine, found)
+
+# A clipping box drawn with a scale, as the product lifts a pressed live card that clips what it holds
+# (web/style.css .chat-live-card, [data-row-press="lift"]: scale(1.012)); its client box is in its own layout units. At
+# twice the size a control in its right half shows whole; at the card's 1.012 a control at its edge shows a 5 px strip.
+# The review's probe: a notice over what shows takes the press, and moved aside it gives the press back.
+SCALED = """<!doctype html><html><head><style>
+  body { margin: 0; font: 14px sans-serif; }
+  .feed { position: absolute; left: 100px; top: 100px; height: 50px; overflow: hidden; transform-origin: top left; }
+  .feed > button { position: absolute; top: 5px; width: 30px; height: 25px; }
+  .toast-stack { position: absolute; pointer-events: none; } .toast { background: #fff; pointer-events: auto; }
+  %s
+</style></head><body><div class="feed"><button onclick="this.dataset.pressed = 1">Go</button></div>
+  <div class="toast-stack"><div class="toast" role="status">Saved</div></div></body></html>"""
+SCALES = [  # the feed and its control, the notice over what shows of it, where a press lands there, what shows
+    (".feed { width: 100px; transform: scale(2); } .feed > button { left: 65px; }"
+     " .toast-stack { left: 230px; top: 110px; } .toast { width: 60px; height: 50px; }", (260, 135), [230.0, 110.0, 60.0, 50.0]),
+    (".feed { width: 600px; transform: scale(1.012); } .feed > button { left: 595px; }"
+     " .toast-stack { left: 701px; top: 104px; } .toast { width: 8px; height: 32px; }", (704, 118), [702.14, 105.06, 5.06, 25.3]),
+]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_clipping_box_drawn_with_a_scale_cuts_at_its_drawn_edges(engine):
+    with browser(engine) as instance:
+        for css, at, shows in SCALES:
+            for aside in ("", ".toast-stack { left: 800px; }"):
+                page = instance.new_page(viewport={"width": 1000, "height": 600})
+                page.set_content(SCALED.replace("%s", css + aside))
+                view = {"page": "chat", "viewport": "fixture", **page.evaluate(checks.COVER_JS)}
+                page.mouse.click(*at)
+                pressed = page.locator("button").get_attribute("data-pressed") == "1"
+                page.close()
+                found = checks.judge_cover([view])
+                if aside:  # the press reaches what shows of the control, and nothing lies on it
+                    assert pressed and view["available"] == 1 and found["status"] == "clean", (engine, css, view, found)
+                    continue
+                # The notice takes the press there: it lies on the control, reached at none of its points.
+                assert not pressed and lying(found) == [("notice", "Saved", "Go", 0)], (engine, css, view, found)
+                row = next(row for row in found["observations"] if row.get("lies_on"))
+                assert (row["box"], found["status"]) == (shows, "warn"), (engine, css, row, found)
 
 # A page as the walk meets it (measure_pages): a sidebar row that opens it, its header's two controls on one line, and
 # a notice over the row's control; a script on the page may break the cover read, never the line's.
