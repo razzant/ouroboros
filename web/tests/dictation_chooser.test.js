@@ -91,7 +91,7 @@ test('the chooser sheet says why a chosen engine cannot dictate and turns Browse
             notice: (text, tone) => notices.push([text, tone]) });
         const menu = doc.body.querySelector('.voice-chooser');
         assert.equal(menu.getAttribute('role'), 'menu');
-        const content = menu.querySelectorAll('.voice-menu-head, .voice-menu-note, [role^="menuitem"], [data-voice-option]');
+        const content = menu.querySelectorAll('.voice-menu-head, .ui-menu-note, [role^="menuitem"], [data-voice-option]');
         assert.deepEqual(content.slice(0, 2).map((node) => node.textContent),
             ['Choose how to dictate', 'Your chosen engine cannot dictate here: Not here.']);
         const options = content.slice(2);

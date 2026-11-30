@@ -93,7 +93,7 @@ export async function openDictationChooser({ composer, speech = getSpeech(),
     menu.append(head);
     if (chosen.key && !chosen.available) {
         const why = doc.createElement('div');
-        why.className = 'voice-menu-note';
+        why.className = 'ui-menu-note';
         why.textContent = fmt('Your chosen engine cannot dictate here: {reason}', { reason: chosen.reason });
         menu.append(why);
     }

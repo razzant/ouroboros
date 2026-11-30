@@ -772,6 +772,39 @@ def test_drop_api_rows_keeps_the_added_seat_bit_aligned_with_the_surviving_rows(
     assert counted_retrieving_seats({k: v for k, v in plan.items() if k != "additional"}, [0]) == (2, 2)
 
 
+@pytest.mark.parametrize("routes,additional,votes,limits,sized,unsized", [
+    (["api", "api", "api"], [False, False, True], (["slot_0", "slot_1"], 2),
+     {"slot_0": 566_341, "slot_1": 21_818, "slot_2": 900_000}, 21_818, 566_341),
+    (["api", "api", "session"], [False, False, False], (["slot_0", "slot_1"], 1),
+     {"slot_0": 566_341, "slot_1": 0}, 566_341, 0),
+    (["session", "session", "api", "api", "api"], [False, False, False, True, True], (["slot_2"], 0),
+     {"slot_2": 0, "slot_3": 566_341, "slot_4": 566_341}, 566_341, 566_341),
+], ids=["an adviser sizes nothing", "a zero voter beside a counted retrieving seat", "no vote owed (RA7F R6)"])
+def test_the_gate_sizes_the_packet_and_its_governance_for_the_votes_it_owes(tmp_path, monkeypatch, routes, additional,
+                                                                           votes, limits, sized, unsized):
+    """Astra RA6D D7, D8, both directions: the gate hands the fit ladder and the governance share the same votes — the
+    packet rows that vote and the votes left after the counted retrieving seats — so a roomy adviser never raises the
+    packet past a voter (566,341 against a 21,818 voter: QUORUM_FAILED) and a zero-input voter never takes the
+    packet's limit to zero (a $0 refusal of a panel whose other two seats make the quorum); without them the old
+    all-seat rule returns exactly those numbers. When the retrieving voters already make the quorum the packet owes no
+    vote and is sized to its roomiest row, so two requested advisers still receive it beside a zero-input voter (Astra
+    RA7F R6: round 6 sized it to that voter, 0, and dropped all three packet rows)."""
+    from ouroboros.tools.review_admission import packet_quorum_limit
+
+    plan = {**_row_plan(routes), "additional": additional}
+    review_mod, ctx = _triad_real_fit_env(tmp_path, monkeypatch, plan)
+    seen, real_window = [], review_mod._triad_governance_usable_window
+    monkeypatch.setattr(review_mod, "_triad_governance_usable_window",
+                        lambda models, slots, votes=None: seen.append(("governance", votes)) or real_window(models, slots, votes))
+    layers = []  # the gate also names its checklist layer, so the final disclosure prices the request (Astra RA6D D6)
+    monkeypatch.setattr(review_mod, "_fit_triad_prompt",
+                        lambda *_a, **k: seen.append(("fit", k.get("votes"))) or layers.append(k.get("layer")) or ("p", 0, ""))
+    review_mod._prepare_unified_review(ctx, "resolve the managed update")
+    assert seen == [("governance", votes), ("governance", votes), ("fit", votes)] and layers in (["body"], ["core"])
+    keys = list(limits)
+    assert (packet_quorum_limit(keys, limits, votes), packet_quorum_limit(keys, limits)) == (sized, unsized)
+
+
 # ---------------------------------------------------------------------------
 # Panel fix round (R2-R9): S-consistent fallback, loud tx failure, M0-aware
 # binary deletion, typed withheld-seat records, n/a counters, friendly reason

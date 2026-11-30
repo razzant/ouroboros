@@ -43,17 +43,17 @@ def test_outstanding_counts_identities_not_rows():
     IDENTITIES. Two consecutive failures of the same check with no green between them
     are ONE red verification; reporting two sent the reviewer chasing a second problem
     that did not exist. The kept row is the FRESHEST evidence for that identity."""
-    from ouroboros import outcomes as O
-    from ouroboros._outcome_receipts import unreconciled_failed
+    from ouroboros._outcome_receipts import red_check_fact, unreconciled_failed
     from ouroboros.review_evidence import _accept_verification_summary
 
-    first = {"status": "fail", "check": "pytest tests/a.py", "summary": "3 failed"}
-    again = {"status": "fail", "check": "pytest  tests/a.py", "summary": "1 failed"}
+    first = {"status": "fail", "check": "pytest tests/a.py", "returncode": 1, "summary": "3 failed"}
+    again = {"status": "fail", "check": "pytest  tests/a.py", "returncode": 2, "summary": "1 failed"}
     assert unreconciled_failed([first, again]) == [again]
     assert _accept_verification_summary([first, again])["unreconciled_red_count"] == 1
     assert _accept_verification_summary([first, again])["unreconciled_red"] is True
-    # The freshest receipt represents it, so the reviewer reads the latest summary.
-    assert O.latest_unreconciled_failed_receipt([first, again])["summary"] == "1 failed"
+    # Both failures identify the same check; the finish notice must report the second one's exit code.
+    fact = red_check_fact([first, again])
+    assert (fact["exit_code"], fact["more"]) == (2, 0)
     # Same for the criterion-id and path-set identities.
     assert len(unreconciled_failed([
         {"status": "fail", "criterion_id": "c1", "check": "make a"},

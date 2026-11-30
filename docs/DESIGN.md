@@ -81,8 +81,7 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    segment, a filter, an option), the faint wash for a menu's chosen row and for the thumb of a composer
    capsule's open strip; a switch that is on is green because it reports a state, a settled answer and a
    level with its own colour keep theirs, and hover or open is never drawn as chosen. Where you are is
-   its fill alone, with no stripe, rule or mark at its edge; under system colours, which drop fills, a chosen
-   label is underlined. A
+   its fill alone, with no stripe, rule or mark at its edge. A
    *quiet* control (a link, a filter, an icon, a navigation row) has no body and never
    stands. A state changes colour, never height: hover deepens the fill, a press
    deepens it again, a chosen or switched-on capsule takes its tone and keeps standing.
@@ -170,8 +169,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   curve, `--ease-sheet`, for `--motion-open` (340 ms, coming in), `--motion-close`
   (280 ms, going out) or `--motion-fade` (180 ms: a menu, the work list, a section's page
   arriving beside its list, a strip's fill travelling to the new choice; what leaves eases
-  in); it moves by position, opacity and a small scale, never blur. Three folds change a
-  height: the capsule row and the reply strip on that curve, and a stack of notes between works,
+  in); it moves by position, opacity and a small scale, never blur. Four folds change a
+  height: the capsule row, the reply strip and a settled card's held box on that curve, and a stack of notes between works,
   whose height lands at once inside the reading write while its cards glide by position and opacity on
   that same curve; its ledges are part of the card's own box. The handover between rooms
   keeps its own beat (`web/modules/shell_motion.js`); the expensive write of a change
@@ -768,7 +767,8 @@ selected state of a control must use the foreground: a selected control takes a 
 with its own ink that each theme defines (a chosen option the soft crimson, `--tone-crimson-soft`
 with its `-soft-ink`); a status colour reaches a control only through the `--status-*-fg` / `-bg` /
 `-border` triple, also defined per theme, and never through the raw hue token, which is not. A
-setting value carries no status tone at all (Status marks).
+setting value carries no status tone at all (Status marks). Under system colours, which drop fills,
+a chosen label is underlined.
 
 The same reasoning covers images. A colour baked into a `data:` URI cannot be
 themed, because a custom property cannot be interpolated into the URI string —
@@ -2023,7 +2023,7 @@ Work a Panic stopped comes back only by choice: one System message, `Stopped by 
 
 One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture (on his card, for a Project's) turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
-A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, which scrolls in it when longer and opens at a rest moving no line read. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
+A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, so the press moves no line. At a rest the box opens where that moves no line read; shown, a box the record fits closes to it on the sheet curve first (at once under reduced motion), and a longer record scrolls in it. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
 
 Unavailable canonical refresh retains text, references and drafts but disables affected controls. Missing, failed or wrong-Project reads say `Status unavailable`; absent form text says `Open the original question for its text.` The chip opens the original; owned refresh retries.
 
@@ -3072,6 +3072,10 @@ a server entry):
 6. **Actions** — docked right in a slot of their own, legible at rest. An action
    rendered at secondary ink reads as disabled: its label is `--text-primary` (a
    capsule's name and an unchosen option take the secondary ink, bible principle 4).
+
+An installed skill's card keeps this anatomy at every width: its name and marks share the first line with the switch
+and ⋮ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
+skill's sheet) and provenance run the card's width below.
 
 **A row's words follow bible principle 7.** Its primary choices and owner actions stay
 visible and a value keeps its honest form (`up to`, `Tracked:`, unknown). Accounts keeps

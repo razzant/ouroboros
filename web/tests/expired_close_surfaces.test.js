@@ -12,9 +12,12 @@ import { taskReasonDetail } from '../modules/log_events.js';
 import { createMainWaiting } from '../modules/main_waiting.js';
 import { createPanicRecovery } from '../modules/panic_recovery.js';
 import { createRoomWork } from '../modules/room_work.js';
-import { indexCloseOffers, indexDeadlineExpired, initActivity, liveActivityRowHtml } from '../modules/activity.js';
+import { initActivity, liveActivityRowHtml } from '../modules/activity.js';
 import { closeExpiredAction, closeTaskControlMenu } from '../modules/task_control_menu.js';
-import { activityWord, clock, emptyWorkState, memberDeadlineExpired, memberPaused, reconcileWorkState, syncCardControls, workLine } from '../modules/work_status.js';
+import {
+    activityWord, clock, emptyWorkState, indexCloseOffers, indexDeadlineExpired, memberDeadlineExpired, memberPaused, reconcileWorkState,
+    syncCardControls, workLine,
+} from '../modules/work_status.js';
 import { setup as setupDashboard } from './dashboard_dom_fixture.js';
 import { projection, room, work } from './work_fixture.js';
 
