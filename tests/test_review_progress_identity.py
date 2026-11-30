@@ -49,9 +49,9 @@ def test_requested_model_is_never_substituted_for_missing_observed_model():
     assert "ran as" not in message and "requested-profile" not in message
     # Other direction: a harness receipt names how it ran, model and account included.
     served = _actor(usage={"provider": "claudexor", "delegated_route": "cursor",
-                           "resolved_model": "Cursor Grok 4.6 Extra High Fast", "applied_profile": "valintine"})
+                           "resolved_model": "Cursor Grok 4.6 Extra High Fast", "applied_profile": "workbench"})
     assert review_actor_progress_text("plan_review", "finished", slot, served) == (
-        "Plan reviewer requested-model answered — ran as Cursor Grok 4.6 Extra High Fast (account valintine).")
+        "Plan reviewer requested-model answered — ran as Cursor Grok 4.6 Extra High Fast (account workbench).")
 
 
 def test_same_requested_model_keeps_per_task_observed_route_and_profile():

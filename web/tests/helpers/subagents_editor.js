@@ -20,7 +20,7 @@ export function sessionRow(overrides = {}) {
         route: {
             kind: ROUTE_KIND_AGENT_SESSION,
             target_id: 'codex=gpt-5.6-sol-high',
-            credential_profile_id: 'koshak',
+            credential_profile_id: 'lagoon',
         },
         ...overrides,
     };

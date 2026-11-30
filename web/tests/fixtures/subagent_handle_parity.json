@@ -143,7 +143,7 @@
           "route": {
             "kind": "agent_session",
             "target_id": "codex=gpt-6-astra",
-            "credential_profile_id": "koshak"
+            "credential_profile_id": "lagoon"
           }
         }
       ],
@@ -174,8 +174,8 @@
           "same_engine_as": null
         },
         {
-          "handle": "codex=gpt-6-astra/@koshak",
-          "roster": "codex=gpt-6-astra/@koshak",
+          "handle": "codex=gpt-6-astra/@lagoon",
+          "roster": "codex=gpt-6-astra/@lagoon",
           "same_engine_as": null
         }
       ]
@@ -458,12 +458,12 @@
         "route": {
           "kind": "agent_session",
           "target_id": "codex=gpt-5.6-sol",
-          "credential_profile_id": "koshak"
+          "credential_profile_id": "lagoon"
         },
         "effort": "high",
         "processing_preference": ""
       },
-      "handle": "codex=gpt-5.6-sol/high/workspace_write/@koshak"
+      "handle": "codex=gpt-5.6-sol/high/workspace_write/@lagoon"
     }
   ]
 }

@@ -24,17 +24,17 @@ def test_the_account_pin_is_a_sibling_key_folded_into_the_route(monkeypatch):
     other parser of that grammar moves. Empty pin = the engine's rotation pool
     (D28), and a pin with no route pins nothing."""
     monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=some-model:high")
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROFILE", "koshak")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROFILE", "lagoon")
     route = subagents.get_subagent_harness()
     assert route == subagents.DelegationRoute(
-        "some-route", "some-model", "high", profile_id="koshak")
+        "some-route", "some-model", "high", profile_id="lagoon")
 
     monkeypatch.setenv("OUROBOROS_SUBAGENT_PROFILE", "")
     assert subagents.get_subagent_harness().profile_id == ""
 
     # A pin without a route is not a route: delegation stays off.
     monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "")
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROFILE", "koshak")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROFILE", "lagoon")
     assert subagents.get_subagent_harness() is None
 
 
@@ -61,32 +61,32 @@ def test_a_pinned_route_is_judged_by_its_own_subject_exactly():
             return {"snapshots": self._snaps, "absences": self._absences or [],
                     "availability_scope": {"model": None, "requestKind": "text", "basis": "quota_block"}}
 
-    spent_pin_live_sibling = _Quota([_snap("koshak", spent=True),
+    spent_pin_live_sibling = _Quota([_snap("lagoon", spent=True),
                                      _snap("acct-b", spent=False)])
     # Harness-wide (unpinned): the live sibling keeps the route usable.
     assert _exhausted_window(spent_pin_live_sibling, "some-route") == (False, "")
     # Pinned to the spent account: the sibling cannot vouch for it.
     assert _exhausted_window(spent_pin_live_sibling, "some-route",
-                             "", "koshak") == (True, "2099-08-03T12:00:00Z")
+                             "", "lagoon") == (True, "2099-08-03T12:00:00Z")
     # Pinned to the live account while the sibling is spent: healthy.
-    assert _exhausted_window(_Quota([_snap("koshak", spent=False),
+    assert _exhausted_window(_Quota([_snap("lagoon", spent=False),
                                      _snap("acct-b", spent=True)]),
-                             "some-route", "", "koshak") == (False, "")
+                             "some-route", "", "lagoon") == (False, "")
     # A pinned account with NO readable snapshot is unknown, not spent —
     # whatever the siblings say (positive-evidence rule, per subject).
     assert _exhausted_window(_Quota([_snap("acct-b", spent=True)]),
-                             "some-route", "", "koshak") == (False, "")
+                             "some-route", "", "lagoon") == (False, "")
     # A typed absence row for the pinned subject cannot mask its own dated block
     # (OB1851: one subject's rows are constraints); it only withholds "available"…
-    absence = {"subject": {"harness": "some-route", "subject_id": "koshak"}}
-    assert _exhausted_window(_Quota([_snap("koshak", spent=True)], [absence]),
-                             "some-route", "", "koshak") == (True, "2099-08-03T12:00:00Z")
-    assert _exhausted_window(_Quota([_snap("koshak", spent=False), _snap("acct-b", spent=True)], [absence]),
-                             "some-route", "", "koshak") == (False, "")
+    absence = {"subject": {"harness": "some-route", "subject_id": "lagoon"}}
+    assert _exhausted_window(_Quota([_snap("lagoon", spent=True)], [absence]),
+                             "some-route", "", "lagoon") == (True, "2099-08-03T12:00:00Z")
+    assert _exhausted_window(_Quota([_snap("lagoon", spent=False), _snap("acct-b", spent=True)], [absence]),
+                             "some-route", "", "lagoon") == (False, "")
     # …and a sibling's absence says nothing about the pinned subject.
     sibling_absence = {"subject": {"harness": "some-route", "subject_id": "acct-b"}}
-    assert _exhausted_window(_Quota([_snap("koshak", spent=True)], [sibling_absence]),
-                             "some-route", "", "koshak") == (True, "2099-08-03T12:00:00Z")
+    assert _exhausted_window(_Quota([_snap("lagoon", spent=True)], [sibling_absence]),
+                             "some-route", "", "lagoon") == (True, "2099-08-03T12:00:00Z")
 
 
 def _waited_run(tmp_path, monkeypatch, summary, requested_model="m",
@@ -143,11 +143,11 @@ def test_the_receipt_carries_the_requested_and_applied_account(tmp_path, monkeyp
     _waited_run(tmp_path / "acct", monkeypatch,
                 {"state": "succeeded", "spendUsd": 0.0, "model": "m",
                  "authRoute": {"profileId": "previous-profile"}},
-                requested_profile="koshak", selected_subagent_id="session-builder",
+                requested_profile="lagoon", selected_subagent_id="session-builder",
                 observed_attempt={"attempt_id": "a02", "harness_id": "r",
                                   "observed_model": "actual-model", "profile_id": "codex-default"})
     record = subagent_last_delegation()
-    assert record["requested_profile"] == "koshak"
+    assert record["requested_profile"] == "lagoon"
     assert record["applied_profile"] == "codex-default"
     assert record["applied_model"] == "actual-model"
     assert record["selected_subagent_id"] == "session-builder"
@@ -164,9 +164,9 @@ def test_the_receipt_carries_the_requested_and_applied_account(tmp_path, monkeyp
     _waited_run(tmp_path / "acct2", monkeypatch,
                 {"state": "succeeded", "spendUsd": 0.0, "model": "m",
                  "authRoute": {"profileId": "previous-profile"}},
-                requested_profile="koshak")
+                requested_profile="lagoon")
     bare = subagent_last_delegation()
-    assert bare["requested_profile"] == "koshak"
+    assert bare["requested_profile"] == "lagoon"
     assert bare["applied_profile"] == ""
 
 
@@ -203,12 +203,12 @@ def test_the_account_pin_rides_the_start_body_and_the_custody_row(tmp_path, monk
     # decides the run shape now (#1609), so the premise is stated explicitly.
     _select_transport_access(monkeypatch, "readonly")
     monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=weak-model:low")
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROFILE", "koshak")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROFILE", "lagoon")
     monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: _PinStubGateway(seen))
     delegate._CUSTODY.clear()
     delegate._delegate_start(_plain_ctx(tmp_path), "x")
-    assert seen["request"]["credentialProfileId"] == "koshak"
-    assert delegate._CUSTODY["run-1"].profile_id == "koshak"
+    assert seen["request"]["credentialProfileId"] == "lagoon"
+    assert delegate._CUSTODY["run-1"].profile_id == "lagoon"
     delegate._CUSTODY.clear()
 
 

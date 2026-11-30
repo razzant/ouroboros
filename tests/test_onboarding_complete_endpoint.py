@@ -1123,9 +1123,9 @@ def test_only_daemon_routable_accounts_become_discoveries():
         # would rotate onto a verified subscription profile. cursor: signed in
         # nowhere.
         [_pool("claude", {"kind": "profile", "profileId": "claude-default"}),
-         _pool("codex", {"kind": "profile", "profileId": "koshak"}),
+         _pool("codex", {"kind": "profile", "profileId": "lagoon"}),
          _pool("cursor", {"kind": "none", "reason": "the default credential is not ready"})],
-        [_profile("claude", "claude-default"), _profile("codex", "koshak")],
+        [_profile("claude", "claude-default"), _profile("codex", "lagoon")],
     )
 
     discoveries, failure = verified_harness_discoveries(snapshot)
@@ -1179,8 +1179,8 @@ def test_an_unverified_or_disabled_profile_seat_is_refused():
     from ouroboros.gateway.onboarding import subscription_routable_harnesses
 
     unverified = subscription_routable_harnesses(_routable_snapshot(
-        [_pool("cursor", {"kind": "profile", "profileId": "koshakcot-ultra"})],
-        [_profile("cursor", "koshakcot-ultra", availability="unavailable",
+        [_pool("cursor", {"kind": "profile", "profileId": "lagoon-ultra"})],
+        [_profile("cursor", "lagoon-ultra", availability="unavailable",
                   verification="not_run")]))
     disabled = subscription_routable_harnesses(_routable_snapshot(
         [_pool("cursor", {"kind": "profile", "profileId": "sol-validator"})],
@@ -1341,7 +1341,7 @@ def test_out_of_capacity_never_launders_an_api_key_or_an_unusable_seat():
     # credential: billing the owner's key is exactly what D-3 forbids.
     api_route = subscription_routable_harnesses(
         _routable_snapshot([_pool("codex", {"kind": "api_key_route"})],
-                           [_profile("codex", "koshak", kind="api_key")]))
+                           [_profile("codex", "lagoon", kind="api_key")]))
     # The engine names a seat it does not list; the named seats are unusable.
     only_bad_profiles = subscription_routable_harnesses(_routable_snapshot(
         [_pool("cursor", {"kind": "profile", "profileId": "ghost"})],

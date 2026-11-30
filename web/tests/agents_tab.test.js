@@ -908,8 +908,8 @@ test('the Enabled toggle is the engine PATCH contract; only a 4xx is a refusal, 
 test('a reviewer row pinned to a removed account keeps its pin visible', () => {
     // The row must not silently reroute to automatic rotation: that would widen
     // which account the reviewer may spend without the owner deciding it.
-    const options = profileOptionsFor([{ id: 'koshak', name: 'koshak', enabled: true }], 'work');
-    assert.deepEqual(options.map((option) => option.value), ['', 'koshak', 'work']);
+    const options = profileOptionsFor([{ id: 'lagoon', name: 'lagoon', enabled: true }], 'work');
+    assert.deepEqual(options.map((option) => option.value), ['', 'lagoon', 'work']);
     assert.equal(options.at(-1).label, 'Account: work (not in discovery)');
     // Accounts never read: the pin only LOOKS missing (BIBLE P1).
     assert.equal(profileOptionsFor([], 'work', { accountsKnown: false }).at(-1).label, 'Account: work (not checked)');
