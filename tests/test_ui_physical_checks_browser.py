@@ -210,10 +210,13 @@ def test_a_notice_or_a_floating_command_on_a_control_warns_and_a_sheet_may_cover
         # ↓ off its bar, over a row: it lies on the row's control.
         off_bar = cover(instance, ".float { top: -45px; } #reply { bottom: 70px; }")
         assert lying(off_bar) == [(*latest, "Reply", 3)], (engine, off_bar)
-        # A sheet over what lies under it is said, never warned; its own close is its own.
-        sheet = cover(instance, ".sheet { display: block; }")
+        # A sheet over what lies under it is said, never warned; its own close is its own. What lies under it may lie
+        # covered, so where a press still reaches it is not read (it is for the notice's Find above).
+        view, sheet = reading(instance, css=".sheet { display: block; }")
         assert sheet["status"] == "clean" and layers(sheet) == [(*notice, 0), (*latest, 0), ("sheet", "Search this chat", 1)], (
             engine, sheet)
+        assert [sorted(row) for layer in view["layers"] if layer["kind"] == "sheet" for row in layer["over"]] == [
+            ["box", "control", "overlap", "taken"]], (engine, view)
 
 
 # The product's switch as Settings draws it (settings_controls.js: a label holding a transparent checkbox over its track,

@@ -269,7 +269,9 @@ def test_nothing_to_draw_is_not_run_with_its_reason(monkeypatch):
 # ---- what covers what: measurements in the shape COVER_JS returns -----------------------------------------------------
 
 def _over(control, taken=9, reachable=0, box=(1180.0, 84.0, 30.0, 30.0)):
-    return {"control": control, "box": list(box), "overlap": list(box), "taken": taken, "reachable": reachable}
+    """A control a layer lies on; a menu's or a sheet's (``reachable=None``) carries no reach, which is not read."""
+    row = {"control": control, "box": list(box), "overlap": list(box), "taken": taken}
+    return row if reachable is None else {**row, "reachable": reachable}
 
 
 def _layer(kind, cover, *over, box=(900.0, 76.0, 360.0, 48.0)):
@@ -287,8 +289,8 @@ def _lying(found):
 def test_a_notice_or_a_floating_command_on_another_control_warns_with_both_and_their_boxes():
     found = checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Close search (Esc)")))])
     assert found["status"] == "warn" and found["reason"].startswith(
-        "1 available control(s) lie under a notice or a floating command, 1 of them reached at none of the points read; "
-        "1 notice(s) on 1 page view(s), against 40 available control(s)"), found
+        "1 overlap(s) of a notice or a floating command on an available control, 1 of them on one reached at none of the "
+        "points read; 1 notice(s) on 1 page view(s), against 40 available control(s)"), found
     assert found["observations"][0] == {
         "page": "chat", "viewport": "v", "kind": "notice", "cover": "Search failed", "cover_box": [900.0, 76.0, 360.0, 48.0],
         "control": "Close search (Esc)", "box": [1180.0, 84.0, 30.0, 30.0], "overlap": [1180.0, 84.0, 30.0, 30.0],
@@ -297,16 +299,20 @@ def test_a_notice_or_a_floating_command_on_another_control_warns_with_both_and_t
     photo = _layer("floating command", "Photo actions", _over("Open photo", reachable=8), box=(183.0, 307.0, 30.0, 30.0))
     corner = checks.judge_cover([_screen(photo)])
     assert corner["status"] == "warn" and _lying(corner) == [("floating command", "Photo actions", "Open photo", 8)], corner
-    assert "0 of them reached at none" in corner["reason"], corner
+    assert "0 of them on one reached at none" in corner["reason"], corner
+    # The counts are of overlaps, a layer's with a control: two notices on one control are two.
+    twice = checks.judge_cover([_screen(_layer("notice", "Saved", _over("Find")), _layer("notice", "Search failed", _over("Find")))])
+    assert twice["reason"].startswith("2 overlap(s) of a notice or a floating command on an available control"), twice
 
 
 def test_a_notice_clear_of_controls_and_a_sheet_over_what_lies_under_it_read_clean():
     clear = _screen(_layer("notice", "Saved"))
-    sheet = _screen(_layer("sheet", "Search this chat", _over("Copy"), _over("Reply")), _layer("menu", "Photo actions"))
+    sheet = _screen(_layer("sheet", "Search this chat", _over("Copy", reachable=None), _over("Reply", reachable=None)),
+                    _layer("menu", "Photo actions"))
     found = checks.judge_cover([clear, sheet])
     assert found["status"] == "clean" and found["reason"].startswith(
         "no notice or floating command lies on another available control; 1 notice(s), 1 menu(s), 1 sheet(s) on 2 page "
-        "view(s), against 80 available control(s); 2 control(s) lie under a menu or a sheet"), found
+        "view(s), against 80 available control(s); 2 overlap(s) with a menu or a sheet"), found
     assert [(row["kind"], row["cover"], row["over"]) for row in found["observations"]] == [
         ("notice", "Saved", 0), ("sheet", "Search this chat", 2), ("menu", "Photo actions", 0)]
     # What the sheet lies over is allowed for a menu or a sheet alone: the same place under a notice warns.

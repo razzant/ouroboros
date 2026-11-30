@@ -41,10 +41,10 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
    lies on a control where a press at one of nine points across the overlap of those parts lands on the layer and,
    under the box the layer floats in, on the control. A notice or a floating command lying on another control warns
    with both, their boxes, the overlap, the points it takes and at how many of nine points across the control a press
-   still reaches it; what a menu or a sheet lies over is counted beside it, never warned (a frame cannot tell how long
-   it owns the interaction). A walk that met none of these layers measured nothing (``not_run``), and a page that does
-   not open leaves it incomplete, as it does the line's; so does a page whose cover read fails, named with its error,
-   while its line stays measured.
+   still reaches it; what a menu or a sheet lies over is counted beside it, never warned and its reach not read (a
+   frame cannot tell how long it owns the interaction). Counts are of overlaps, a layer's with a control. A walk that
+   met none of these layers measured nothing (``not_run``), and a page that does not open leaves it incomplete, as it
+   does the line's; so does a page whose cover read fails, named with its error, while its line stays measured.
 
     python devtools/ui_physical_checks.py [--url http://127.0.0.1:8765] [--engine chromium|webkit]
         [--viewport 1280x860 --viewport 390x844] [--window-chrome TOP,START[,MID]] [--out report.json]
@@ -383,8 +383,8 @@ def draw(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]
 # the layer floats in is the control's: a notice's or a floating command's is itself, or the positioned box around it
 # that has its own size (a •••'s details); a carried menu's or sheet's is its carrier, so its backdrop's scrim, which
 # takes its own presses, is not what it lies on. Every box counts by the part of it that shows (the window and each box
-# whose overflow cuts it, up to a fixed box); nine points across the overlap of those parts are read, and nine across
-# the control's part say where a press still reaches it.
+# whose overflow cuts it, up to a fixed box); nine points across the overlap of those parts are read, and for a notice
+# or a floating command nine across the control's part say where a press still reaches it.
 COVER_JS = r"""() => {
   const round = (v) => Math.round(v * 100) / 100, style = (n) => getComputedStyle(n);
   const CONTROLS = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], '
@@ -457,8 +457,13 @@ COVER_JS = r"""() => {
         const hits = document.elementsFromPoint(x, y), under = hits.find((n) => !lift.contains(n));
         return layer.contains(hits[0]) && Boolean(under) && press.contains(under);
       }).length;
-      if (taken) over.push({ control: name(control), box: box(own), overlap: box(r), taken,
-        reachable: nine(own).filter(([x, y]) => press.contains(document.elementFromPoint(x, y))).length });
+      if (!taken) continue;
+      const row = { control: name(control), box: box(own), overlap: box(r), taken };
+      // A menu or a sheet may cover what lies under it: where a press still reaches a control is read for the others.
+      if (kind !== 'menu' && kind !== 'sheet') {
+        row.reachable = nine(own).filter(([x, y]) => press.contains(document.elementFromPoint(x, y))).length;
+      }
+      over.push(row);
     }
     return { kind, cover: name(layer), box: box(edge), over };
   }) };
@@ -471,7 +476,8 @@ LIES_ON = ("notice", "floating command")  # they leave other controls reachable;
 def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
     """What covers what, from measurements: a notice or a floating command lying on another available control warns
     with both, their boxes, the overlap, the points it takes and how many points across the control a press still
-    reaches; what a menu or a sheet lies over is counted beside it and never warns. Every layer measured is in the
+    reaches; what a menu or a sheet lies over is counted beside it and never warns (its reach is not read). Counts are
+    of overlaps, a layer's with a control: two notices on one control are two. Every layer measured is in the
     observations with its box. A walk that met none of these layers measured nothing (not_run); a page that did not
     open, or whose cover read failed (named with its error), leaves it incomplete (not_run unless something already
     lies on a control); a page no row opens is named."""
@@ -494,7 +500,7 @@ def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
     walked = (f"{', '.join(f'{kinds[kind]} {kind}(s)' for kind in KINDS if kinds[kind])} on {len(drawn)} page view(s), "
               f"against {sum(view.get('available', 0) for view in drawn)} available control(s)")
     notes = "".join(f"; {note}" for note in (
-        allowed and f"{allowed} control(s) lie under a menu or a sheet, which may cover what lies under it while it owns "
+        allowed and f"{allowed} overlap(s) with a menu or a sheet, which may cover what lies under it while it owns "
                     "the interaction",
         missing and f"{len(missing)} page view(s) did not open",
         unread and f"{len(unread)} page view(s) not measured ({unread[0]['cover_error']})",
@@ -502,8 +508,8 @@ def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
     facts = lying + seen + missing + unread + unwalked
     if lying:
         unreached = sum(1 for row in lying if not row["reachable"])
-        return result("floating_cover", WARN, f"{len(lying)} available control(s) lie under a notice or a floating command, "
-                      f"{unreached} of them reached at none of the points read; {walked}{notes}", facts)
+        return result("floating_cover", WARN, f"{len(lying)} overlap(s) of a notice or a floating command on an available "
+                      f"control, {unreached} of them on one reached at none of the points read; {walked}{notes}", facts)
     if not seen:
         return result("floating_cover", NOT_RUN, f"no notice, floating command, menu or sheet on the {len(drawn)} page "
                       f"view(s) drawn: nothing to measure{notes}", facts)
