@@ -33,10 +33,10 @@ function stubFetch(reply) {
 }
 
 test('the owner names stand with their notes; stored values never change', () => {
-    assert.deepEqual(AUTONOMY_LEVELS.map((level) => [level.value, level.label]), [['observe', 'Advises'], ['act', 'Acts'], ['full', 'Evolves']]);
+    assert.deepEqual(AUTONOMY_LEVELS.map((level) => [level.value, level.label]), [['observe', 'Advises'], ['act', 'Acts'], ['full', 'Changes itself']]);
     assert.equal(AUTONOMY_LEVELS[0].note, 'On its own it studies, keeps its memory and tells you; it changes nothing outside.');
     assert.equal(AUTONOMY_LEVELS[1].note, 'Also acts on its own: starts work, runs commands, speaks and acts in places. It does not change itself.');
-    assert.equal(AUTONOMY_LEVELS[2].note, 'Also changes itself: its own code, its settings, connecting new places.');
+    assert.equal(AUTONOMY_LEVELS[2].note, 'Also its own code, its settings and connecting new places.');
     assert.deepEqual(PLACE_STATES.map((state) => [state.value, state.label]), [['active', 'Active'], ['silent', 'Silent'], ['paused', 'Paused']]);
     assert.equal(SILENT_CARD, "Writes through this connector's declared tools and delivery queue are blocked. Scripts, browser actions and unintegrated code may still write.");
     // The Safety scale is named by what is read before it runs (owner, 11 Nov 2026); stored off / light / full.
@@ -133,7 +133,8 @@ test('the facts beside the two levels name what really checks and who re-checks'
     assert.equal(safetyFacts(settings).secondCheck, 'gpt-5.6 re-checks flagged actions');
     const unmarked = { enabled: true, items: settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, rechecks_flags: false })) };
     assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: unmarked }), settings), 'Off');
-    assert.match(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: { enabled: true, items: [] } }), settings), /^Off\. No agent can re-check yet/);
+    assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: { enabled: true, items: [] } }), settings),
+        'Off. No agent is ready to re-check flagged actions.', 'the state in one phrase: what makes an agent ready is the row\'s More');
     assert.equal(secondCheckWords(recheckFromSettings({}), settings), 'Off', 'an unreadable roster says nothing more');
     const disabled = { enabled: true, items: settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, enabled: false })) };
     assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: disabled }), settings), 'Off: the marked agent is disabled');
@@ -141,12 +142,17 @@ test('the facts beside the two levels name what really checks and who re-checks'
     assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: delegationOff }), settings), 'Off: Delegation is off in Agents');
 });
 
-test('«not measured yet» is a fact wherever the second check is offered, the default Off included', () => {
+test('«not measured yet» and what makes an agent ready are the row\'s More wherever the second check can run, the default Off included', () => {
     const unmarked = { enabled: true, items: FIXTURE.settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, rechecks_flags: false })) };
-    for (const roster of [unmarked, FIXTURE.settings.OUROBOROS_SUBAGENTS]) {
-        assert.equal(safetyFacts({ ...FIXTURE.settings, OUROBOROS_SUBAGENTS: roster }).unmeasured, true);
+    const more = 'An agent is ready to re-check when it is enabled and runs an API model with Packet delivery. '
+        + 'Not measured yet: no replay of real checks exists.';
+    for (const roster of [unmarked, FIXTURE.settings.OUROBOROS_SUBAGENTS, { enabled: true, items: [] }, 'not a roster']) {
+        const facts = safetyFacts({ ...FIXTURE.settings, OUROBOROS_SUBAGENTS: roster });
+        // The same paragraph before and after the roster is read, so a read never draws the page again for it; the
+        // caveats are never the row's one line.
+        assert.equal(facts.secondCheckMore, more);
+        assert.doesNotMatch(facts.secondCheck, /Packet delivery|replay|measured/);
     }
-    assert.equal(safetyFacts({ ...FIXTURE.settings, OUROBOROS_SUBAGENTS: 'not a roster' }).unmeasured, false, 'no readable roster, no second check offered');
 });
 
 test('an organization\'s Supervisor is said, with what it closes, and offers nothing to change', () => {
@@ -156,6 +162,7 @@ test('an organization\'s Supervisor is said, with what it closes, and offers not
     assert.equal(facts.fixed, true);
     assert.equal(facts.supervisor, 'claude-opus-5.5 · Set by your organization');
     assert.equal(facts.secondCheck, 'None. Your organization’s Supervisor decides alone.');
+    assert.equal(facts.secondCheckMore, '', 'no second check is offered, so nothing waits behind a More');
     assert.equal(facts.organizationRules, true);
     assert.match(facts.exits, /^Set by your organization: your approval cannot override a DANGEROUS refusal; /);
     assert.deepEqual([safetyFacts(FIXTURE.settings).fixed, safetyFacts(FIXTURE.settings).exits, safetyFacts(FIXTURE.settings).organizationRules],

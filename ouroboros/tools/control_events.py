@@ -270,7 +270,7 @@ def _emit_and_wait_for_routing(
         )
     # Emitted, but its outcome was not seen in time: it may still land, or already
     # has. The turn keeps the exact identity, so a later acting round reports the
-    # recorded outcome (``loop_model_call._append_routing_receipts``), even for an
+    # recorded outcome (``routing_wait.append_routing_receipts``), even for an
     # act no owner message carries (an agent-steer id, a wake's promote). A note's
     # relay keeps the room it keyed its receipt in, so that later read names one row.
     if str(receipt.get("status") or "unconfirmed") == "unconfirmed" and kind in {"promote_chat_to_task", "steer_task"}:

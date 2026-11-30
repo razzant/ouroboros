@@ -1013,8 +1013,9 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
         invocation = _ModelInvocation(target, payload, parameters)
         try:
             with prepared_call_scope(retry_preparation or {}) as prepared:
-                if prepared:
+                if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
                     invocation.payload = payload = _request(target, prepared["messages"], prepared.get("tools"), prepared)
+                    invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
                 request, before = _accounted_request(invocation)
                 result = execute_physical_attempt(request, invocation.receive, extractor=invocation.extract_usage, before_dispatch=before,
                                                   late_owner=_usage_wait.late_transport_custody(invocation))
@@ -1162,8 +1163,9 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
         invocation = _ModelInvocation(target, payload, parameters)
         try:
             with prepared_call_scope(retry_preparation or {}) as prepared:
-                if prepared:
+                if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
                     invocation.payload = payload = _request(target, prepared["messages"], prepared.get("tools"), prepared)
+                    invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
                 request, before = _accounted_request(invocation)
 
                 async def prepare(reservation):

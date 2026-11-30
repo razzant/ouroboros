@@ -1,4 +1,4 @@
-"""The main-interface choice, end to end: its row in Settings saves it (This computer › Advanced, Interface
+"""The main-interface choice, end to end: its row in Settings saves it (Host computer › Advanced, Interface
 folder), a restart applies it, and the core's own built-in page follows it exactly once.
 
 The real ``server.py`` serves its built-in page with the per-response ownership marker

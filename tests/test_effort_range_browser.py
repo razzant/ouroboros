@@ -631,7 +631,7 @@ def test_settings_has_no_effort_row_and_this_computer_says_one_plain_startup_not
                     checked: boxes.map((box) => box.checked),
                 };
             }""")
-            assert facts["first"], "Start and background is the first card of This computer"
+            assert facts["first"], "Start and background is the first card of Host computer"
             assert facts["rows"] == ["computer:autostart", "OUROBOROS_DESKTOP_KEEP_RUNNING"], facts
             assert facts["note"] == "Available only when the host runs the packaged desktop app.", facts
             assert facts["noteTone"] == "" and facts["noteDot"] in ("none", "normal", ""), facts

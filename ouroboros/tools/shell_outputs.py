@@ -554,6 +554,16 @@ def _record_skipped_members(ctx: ToolContext, output: str, members: List[str]) -
                  row["task_id"] or "?", output, len(members), "; ".join(members))
 
 
+def _kept_by_the_host(ctx: ToolContext, source: pathlib.Path) -> bool:
+    """Whether ``source`` lies in this task's artifact store (compared as output admission compares it, case aliases
+    included), where the host keeps what it retained and a write is a change of its own; unknown counts as kept."""
+    try:
+        store = resource_root_path(ctx, "artifact_store")
+        return path_is_relative_to(source, store) or _path_is_relative_to_casefold(source, store)
+    except Exception:  # noqa: BLE001 — a store that cannot be resolved proves nothing
+        return True
+
+
 def _register_process_outputs(
     ctx: ToolContext,
     outputs: List[str] | None,
@@ -565,18 +575,24 @@ def _register_process_outputs(
     output_context: DockerOutputContext | None = None,
     changed_only: bool = False,
     reports: list[dict] | None = None,
+    facts: dict | None = None,
 ) -> tuple[str, bool, bool]:
     """Capture declared command outputs in the task artifact store; the third value is True only
     when this call created or repaired a canonical record (``artifact_registered``). ``changed_only``
     is a failed command's view: only an output this run demonstrably created or changed (against its
     pre-run baseline) is its partial result; a missing, unchanged or unbaselined one is only noted.
-    Optional ``reports`` receives one capture observation per declaration, with only admitted records."""
+    Optional ``reports`` receives one capture observation per declaration, with only admitted records.
+    Optional ``facts`` receives ``captured_as_found`` when the call registered records, no output failed, and every
+    record holds the bytes of a file this command found and left unchanged, its stored copy's digest included. A
+    directory's stat baseline proves no bytes, and a file already in this task's artifact store (where the host keeps
+    downloads and saved results) is never found."""
 
     if not outputs:
         return "", False, False
     notes: list[str] = []
     failed = False
     registered = False  # at least one canonical artifact record was actually created or repaired
+    fresh = False  # a registered record holds bytes this command produced or changed, or bytes no digest pins
     for raw_item in outputs:
         text = str(raw_item or "").strip()
         report = {"requested": text, "status": "failed", "records": []}
@@ -633,15 +649,16 @@ def _register_process_outputs(
                 notes.append(f"unchanged output (cosmetic): {text}; current capture artifact_store:{capture['name']} "
                              f"sha256={capture['sha256'][:12]}")
                 continue
-            since = " (existing output, captured as found)" if unchanged else ""  # equal digests before and after
             try:
                 record = copy_file_to_task_artifacts(ctx, source, kind="process_output")
             except OSError as exc:
                 notes.append(f"failed output copy {text}: {type(exc).__name__}: {exc}")
                 failed = True
                 continue
-            if record:
-                registered = True
+            if record:  # as found: the copy holds the very bytes fingerprinted, equal, before and after the run
+                as_found = unchanged and str(record.get("sha256") or "") == after[2]
+                registered, fresh = True, fresh or not as_found or _kept_by_the_host(ctx, source)
+                since = " (existing output, captured as found)" if as_found else ""
                 report.update(status="saved", records=[record])
                 notes.append(
                     f"registered output {source} -> artifact_store:{record.get('name')} "
@@ -701,7 +718,7 @@ def _register_process_outputs(
                 failed = True
                 continue
             if records:
-                registered = True
+                registered = fresh = True
                 report.update(status="partial" if skipped_members else "saved", records=records)
                 names = ", ".join(str(record.get("name") or "") for record in records)
                 notes.append(f"registered directory output {source} -> artifact_store:{names}")
@@ -713,6 +730,8 @@ def _register_process_outputs(
             failed = True
     if not notes:
         return "", False, False
+    if facts is not None and registered and not fresh and not failed:
+        facts["captured_as_found"] = True
     # Only canonical registration gets ARTIFACT_OUTPUTS; cosmetic unchanged-output
     # notes use ARTIFACT_OUTPUT_NOTE and cannot forge artifact_registered recovery.
     if failed:

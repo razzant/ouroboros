@@ -863,7 +863,8 @@ def test_actor_first_bootstrap_adopts_existing_handoff_without_new_start(monkeyp
 
 def test_atomic_start_attempt_does_not_trigger_legacy_no_delegate_nudges(tmp_path):
     from ouroboros.delegate_evidence import record_start_blocked
-    from ouroboros.loop import _forced_delegation_note, _pre_delivery_notice
+    from ouroboros.loop import _forced_delegation_note
+    from ouroboros.loop_nudges import _pre_delivery_facts
     from ouroboros.tools.registry import ToolContext
 
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="child1")
@@ -875,7 +876,7 @@ def test_atomic_start_attempt_does_not_trigger_legacy_no_delegate_nudges(tmp_pat
         available_tools=lambda: ["delegate_start", "delegate_wait", "delegate_cancel"],
     )
     # A refused start is no open run: the finish door has nothing to say about it.
-    assert _pre_delivery_notice(tools, tmp_path, "child1", {"tool_calls": []}, []) == ""
+    assert _pre_delivery_facts(tools, tmp_path, "child1", {"tool_calls": []}, [])[0] == ""
     assert _forced_delegation_note(ctx, {"tool_calls": []}) == ""
 
 

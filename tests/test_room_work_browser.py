@@ -621,7 +621,7 @@ def test_a_queued_row_says_behind_which_work_it_stands_and_never_overflows(room_
     opened = wait_facts(page, "main", lambda f: row(f, "rw-behind") and row(f, "rw-behind")["secondary"],
                         "the queued row's line")
     queued = row(opened, "rw-behind")
-    assert (queued["word"], queued["secondary"]) == ("Queued", f"behind \u201c{holder}\u201d"), queued
+    assert (queued["word"], queued["secondary"]) == ("Queued", f"behind \u201c\u2068{holder}\u2069\u201d"), queued
     assert "rw-holder" not in queued["state"], "the line names the work, never its id"
     fits = lambda m: m["row"] <= 1 and m["shade"] <= 1 and m["list"] <= 1 and m["parts"] <= 1 and m["past"] <= 1 \
         and m["page"] <= 0  # noqa: E731

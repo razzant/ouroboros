@@ -13,7 +13,9 @@ const ids = (query, ...rest) => searchSettings(query, ...rest).map((entry) => en
 test('every row is found by its name, an old name and its key; every home row by its name and each alias', () => {
     const entries = searchEntries({ forms: [] });
     for (const row of [...ROWS, ...HAND_WRITTEN]) {
-        for (const words of [row.name, ...(row.aliases || []), ...(row.keys || [])].filter(Boolean)) {
+        // A title its page had (`was`) is an old name of every row on that page, as the page's title is one of its words.
+        const was = HOME_ROWS.find((home) => home.to === row.page)?.was || [];
+        for (const words of [row.name, ...(row.aliases || []), ...(row.keys || []), ...was].filter(Boolean)) {
             assert.ok(ids(words, entries).includes(row.id), `${row.id} by "${words}"`);
             assert.ok(ids(String(words).toUpperCase(), entries).includes(row.id), `${row.id} by "${words}" in capitals`);
         }
@@ -23,7 +25,7 @@ test('every row is found by its name, an old name and its key; every home row by
         assert.deepEqual([hit.to, hit.row], [to, row.id], 'a result opens the row\'s page at the row');
     }
     for (const row of HOME_ROWS) {
-        for (const words of [row.name, ...row.aliases]) assert.ok(ids(words, entries).includes(row.id), `${row.id} by "${words}"`);
+        for (const words of [row.name, ...(row.was || []), ...row.aliases]) assert.ok(ids(words, entries).includes(row.id), `${row.id} by "${words}"`);
     }
     // The review cap answers to the name Ouroboros's own messages give it and to the name it carried on this page before.
     for (const words of ['Max Review Cycles', 'Paid review rounds for one change']) {
@@ -37,6 +39,15 @@ test('the tabs Settings had are aliases, and a row is found by its page\'s title
     const entries = searchEntries({ forms: [] });
     const dead = { Behavior: 'home:permissions', Advanced: 'home:computer', Secrets: 'home:accounts', Providers: 'home:accounts' };
     for (const [tab, home] of Object.entries(dead)) assert.ok(ids(tab, entries).includes(home), tab);
+    // A name the owner replaced still finds what it named, and so does the name that replaced it: the host's page and a
+    // row on it by This computer and by Host computer (a page under it keeps its own title), the level by Evolves and by
+    // Changes itself.
+    assert.equal(HOME_ROWS.find((row) => row.id === 'home:computer').name, 'Host computer');
+    for (const name of ['This computer', 'Host computer']) {
+        assert.deepEqual(['home:computer', 'computer:about', 'OUROBOROS_TOOL_TIMEOUT_SEC'].filter((id) => ids(name, entries).includes(id)),
+            ['home:computer', 'computer:about'], name);
+    }
+    for (const name of ['Evolves', 'Changes itself']) assert.ok(ids(name, entries).includes('OUROBOROS_CONSCIOUSNESS_AUTONOMY'), name);
     // A Costs row lives behind the door `dashboard:costs`; its page title is the home row that opens it.
     const costs = searchSettings('costs', entries);
     assert.ok(costs.some((entry) => entry.id === 'TOTAL_BUDGET' && entry.where === 'Costs'));

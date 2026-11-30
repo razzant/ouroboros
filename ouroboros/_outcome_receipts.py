@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from ouroboros.shell_parse import canonical_command_text
+from ouroboros.shell_parse import canonical_command_text, verify_run_kind
+from ouroboros.tool_capabilities import INERT_READ_TOOLS
 from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
 
 # How many observed paths one reviewer projection carries inline. The bound stays;
@@ -135,6 +136,46 @@ def review_run_ledger_status(
     if failed and not superseded and review_runs_only_awaited([run]):
         return "not_evaluated", False  # reviewers had not answered yet: a gap, never a failed verification
     return ("superseded" if superseded else ("failed" if failed else "ok")), superseded
+
+
+def executed_check(call: Dict[str, Any]) -> bool:
+    """A ``verify_and_record`` of a run kind that ran, any verdict: its author saw the outcome."""
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    return not call.get("is_error") and call.get("tool") == "verify_and_record" and bool(verify_run_kind(args))
+
+
+def _passed_check(call: Dict[str, Any]) -> bool:
+    """An executed check whose own published verdict passed (``tool_result_meta.verification``)."""
+    meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
+    verdict = meta.get("verification") if isinstance(meta.get("verification"), dict) else {}
+    return executed_check(call) and str(verdict.get("status") or "") == "pass"
+
+
+def result_changes(calls: List[Any], effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The effects that changed the result, as the finish door reads them (owner 29.11, Q10 = A: a check passed and
+    afterwards the work only registered files). A registration whose records all hold the bytes its own command found
+    and left unchanged (``captured_as_found``) is no change when a check passed after every other call that could
+    change bytes, so only inert reads (``INERT_READ_TOOLS``: no file published outside this task's store, where a file
+    is never found, or the runtime's own data, which only Cyber Pro admits as an output) lie between them: registering
+    is when such bytes become the result, and nothing that could change them ran since the check. Any other call in
+    between, a failed check or another registration included, may have changed what a later one captures, so that one
+    still counts. Disclosed residuals: a writer outside this turn's calls (a process still running from earlier,
+    another task, a person); the registering command's own writes beside its declared outputs, beyond a change in
+    which paths its working directory's repository lists (as for any command, the door counts no command's own
+    writes); a directory replaced by a file that fingerprints the same (an empty directory by an empty file)."""
+    effect_at = {effect["index"]: effect for effect in effects}
+    examined, dropped = False, set()
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            continue
+        effect = effect_at.get(index)
+        if examined and effect is not None and effect.get("captured_as_found"):
+            dropped.add(index)
+        if _passed_check(call):
+            examined = True
+        elif str(call.get("tool") or "") not in INERT_READ_TOOLS:
+            examined = False  # it may have changed bytes the check did not see
+    return [effect for effect in effects if effect["index"] not in dropped]
 
 
 def plan_review_awaiting(*records: Any) -> bool:
@@ -754,8 +795,8 @@ def _outstanding(
     reporting ``unreconciled_red_count=2`` for it told the reviewer there were two
     distinct problems to chase. Each identity is represented by its MOST RECENT
     outstanding receipt — the freshest summary and returncode for that verification —
-    and ordered by that receipt, so ``latest_*`` really is the newest outstanding
-    evidence. Receipts carrying no identity at all are never collapsed into each other:
+    and ordered by that receipt, so the set's last element is the newest outstanding
+    evidence (``red_check_fact`` reads it so). Receipts carrying no identity at all are never collapsed into each other:
     they are indistinguishable, not known-equal, and merging them would UNDERCOUNT.
 
     "Is anything still outstanding?" is a question about a SET of identities, and a
@@ -767,9 +808,9 @@ def _outstanding(
     then told the reviewers and the finish-door notice that no verification
     was outstanding, which is the one answer that must be unrepresentable here.
 
-    Computing the outstanding SET per candidate makes it so; the ``latest_*`` helpers
-    are then just its newest element, and callers that need the whole picture (the
-    ``verification_summary`` counts) read the list."""
+    Computing the outstanding SET per candidate makes it so; every caller reads that
+    set (``red_check_fact`` its newest element, the ``verification_summary`` counts the
+    whole list), so the reconciliation rule lives in one place."""
     valid = [receipt for receipt in receipts if isinstance(receipt, dict)]
     outstanding: List[Dict[str, Any]] = []
     for index, receipt in enumerate(valid):
@@ -831,43 +872,6 @@ def unreconciled_masked(
     )
 
 
-def latest_unreconciled_failed(
-    receipts: List[Dict[str, Any]],
-    reconciling_statuses: Collection[str] = RED_RECONCILING_STATUSES,
-) -> Optional[Dict[str, Any]]:
-    """The NEWEST still-unreconciled failed receipt, or ``None`` when the outstanding
-    set is empty — a projection of ``unreconciled_failed``, never its own tracker."""
-    outstanding = unreconciled_failed(receipts, reconciling_statuses)
-    return outstanding[-1] if outstanding else None
-
-
-def latest_unreconciled_masked(
-    receipts: List[Dict[str, Any]],
-    reconciling_statuses: Collection[str] = RED_RECONCILING_STATUSES,
-) -> Optional[Dict[str, Any]]:
-    """The NEWEST still-unreconciled masked pass, or ``None`` when the outstanding set
-    is empty — a projection of ``unreconciled_masked``, never its own tracker."""
-    outstanding = unreconciled_masked(receipts, reconciling_statuses)
-    return outstanding[-1] if outstanding else None
-
-
-def latest_unreconciled_failed_receipt(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Pure core: the most recent RED receipt (``status=="fail"``) with NO later genuine
-    grounding receipt for the SAME verification (a passing run-kind check or an observed
-    artifact — see ``RED_RECONCILING_STATUSES`` above; a later ``declared`` does NOT
-    reconcile). Returns the failing receipt, or ``None``. Structural: the typed receipt
-    status decides pass/fail, and identity is ONE typed key: the ``criterion_id`` when
-    present, else the canonical ``check`` text, else the observed ``paths`` set (owner
-    Q28=B, content-ADDRESSING — never a semantic keyword gate). Kind AND value must match,
-    so a green of another check — or one that omits the id — no longer clears a red; a red
-    with NO key at all keeps the older any-later-green rule. Advisory, never a gate.
-    The NEWEST element of the OUTSTANDING SET (``unreconciled_failed``)
-    — never a single latest-pointer, which a newer red would let erase an older still-red
-    one. No product caller reads this pointer: ``red_check_fact`` (the finish-door notice and the task
-    record) and the verification_summary read the set, so the reconciliation rule lives in one place."""
-    return latest_unreconciled_failed(receipts, RED_RECONCILING_STATUSES)
-
-
 RED_CHECK_TEXT_CAP = 200  # the named check in the notice; the whole receipt stays in verification_receipts.jsonl
 
 
@@ -898,18 +902,3 @@ def red_check_fact(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         "more": len(reds) - 1,
         "check": text[:RED_CHECK_TEXT_CAP] + ("…" if len(text) > RED_CHECK_TEXT_CAP else ""),
     }
-
-
-def latest_unreconciled_masked_pass(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Pure core (v6.52.2): the most recent PASS receipt whose check can MASK the real exit code
-    (``check_exit_masking`` flag from the verify sensor — e.g. ``... | tail``, ``|| true``), with
-    NO later CLEAN (non-masked) grounding receipt (a pass/observed whose check is not masked).
-    Returns the masked passing receipt, or ``None``. Identity is the ``criterion_id`` key when
-    the masked receipt carries one, else ANY clean grounding reconciles: its own text
-    identity is the MASKED command, which the remediation necessarily changes, so the red
-    path's check-text rule would be unclearable (``_reconciles_masked``).
-    The NEWEST element of the OUTSTANDING SET (``unreconciled_masked``),
-    so a cleanly reconciled newer masked check no longer takes an older one with it.
-    FLAG-driven (typed receipt field); advisory only. No product caller reads it: the verification_summary reads
-    the set (``unreconciled_masked``)."""
-    return latest_unreconciled_masked(receipts, RED_RECONCILING_STATUSES)

@@ -37,7 +37,7 @@ def test_retained_scale_candidate_matches_live_admission(tmp_path, monkeypatch, 
     from ouroboros.section_floor import HostSection
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.tool_context import ToolContext
-    from skills.live_conversation.driver import call_tools, session_options
+    from skills.live_conversation.call_setup import call_tools, session_options
 
     monkeypatch.setattr(socket.socket, 'connect', lambda *a, **kw: pytest.fail('provider connection'))
     from tests import _nano_context_fixture as nano

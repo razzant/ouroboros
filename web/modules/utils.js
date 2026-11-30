@@ -612,6 +612,34 @@ export function projectMarkdownLines(text) {
 }
 
 /**
+ * Authored words where a line shows them as plain text (the chat's collapsed
+ * activity line, a Logs row): the expanded timeline renders the same headline
+ * through `renderMarkdown`, so the compact projection strips that renderer's
+ * marker inventory — fences, inline code, bold, emphasis,
+ * strikethrough, headings, bullets, links, table pipes. It strips line by line
+ * without the renderer's block context, so a stray pipe row or list marker the
+ * timeline would show literally is dropped here too: over-stripping is the
+ * accepted side of that trade, a leaked marker is not. The line-anchored markers
+ * (headings with ` — ` before the text under a real heading, bullets, table rows)
+ * go through `projectMarkdownLines`, the one projection `describeText` also runs
+ * before a preview loses its newlines. A headline that is nothing but markers keeps
+ * its source text: an empty projection would flip the reserved activity band's
+ * `:empty` rules.
+ */
+export function plainActivityText(text = '') {
+    const source = String(text || '');
+    const plain = projectMarkdownLines(source)
+        .replace(MARKDOWN_FENCED_CODE, '$1')
+        .replace(/(``|`)(.+?)\1/g, '$2')
+        .replace(/\*\*(.+?)\*\*/g, '$1')
+        .replace(/\*(.+?)\*/g, '$1')
+        .replace(/~~(.+?)~~/g, '$1')
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1');
+    const trimmed = plain.trim();
+    return trimmed || source;
+}
+
+/**
  * One plain-text projection of RECORDED free text before it joins a host cause
  * cancellation clause. The Python twin is
  * `ouroboros.utils.strip_markdown` followed by a whitespace split/join, and the

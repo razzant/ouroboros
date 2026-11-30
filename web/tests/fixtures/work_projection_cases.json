@@ -2297,7 +2297,7 @@
      "because": [
       {
        "code": "sleeping",
-       "text": "Sleeping until Draft the release notes finishes or writes",
+       "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
        "wake": [
         {
          "kind": "task_or_writes",
@@ -2340,7 +2340,7 @@
         "because": [
          {
           "code": "sleeping",
-          "text": "Sleeping until Draft the release notes finishes or writes",
+          "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
           "wake": [
            {
             "kind": "task_or_writes",
@@ -2607,7 +2607,7 @@
      "because": [
       {
        "code": "queued",
-       "text": "behind “Add Ollama support”",
+       "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
         "lane": "project",
@@ -2637,7 +2637,7 @@
         "because": [
          {
           "code": "queued",
-          "text": "behind “Add Ollama support”",
+          "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
            "lane": "project",
@@ -2775,7 +2775,7 @@
      "because": [
       {
        "code": "queued",
-       "text": "behind “Add Ollama support”",
+       "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
         "lane": "folder",
@@ -2806,7 +2806,7 @@
         "because": [
          {
           "code": "queued",
-          "text": "behind “Add Ollama support”",
+          "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
            "lane": "folder",
@@ -2950,7 +2950,7 @@
      "because": [
       {
        "code": "queued",
-       "text": "behind “Add Ollama support”",
+       "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
         "lane": "project",
@@ -2980,7 +2980,7 @@
         "because": [
          {
           "code": "queued",
-          "text": "behind “Add Ollama support”",
+          "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
            "lane": "project",
@@ -3118,7 +3118,7 @@
      "because": [
       {
        "code": "queued",
-       "text": "behind “Add Ollama support”",
+       "text": "behind “⁨Add Ollama support⁩”",
        "behind": {
         "task_id": "qh",
         "lane": "project",
@@ -3148,7 +3148,7 @@
         "because": [
          {
           "code": "queued",
-          "text": "behind “Add Ollama support”",
+          "text": "behind “⁨Add Ollama support⁩”",
           "behind": {
            "task_id": "qh",
            "lane": "project",
@@ -3309,7 +3309,7 @@
      "because": [
       {
        "code": "queued",
-       "text": "behind “Build index”",
+       "text": "behind “⁨Build index⁩”",
        "behind": {
         "task_id": "qh",
         "lane": "project",
@@ -3339,7 +3339,7 @@
         "because": [
          {
           "code": "queued",
-          "text": "behind “Build index”",
+          "text": "behind “⁨Build index⁩”",
           "behind": {
            "task_id": "qh",
            "lane": "project",
@@ -3482,7 +3482,7 @@
      "because": [
       {
        "code": "queued",
-       "text": "behind “Build index from source”",
+       "text": "behind “⁨Build index from source⁩”",
        "behind": {
         "task_id": "qh",
         "lane": "project",
@@ -3512,7 +3512,7 @@
         "because": [
          {
           "code": "queued",
-          "text": "behind “Build index from source”",
+          "text": "behind “⁨Build index from source⁩”",
           "behind": {
            "task_id": "qh",
            "lane": "project",
@@ -5113,7 +5113,7 @@
  "sleeps": {
   "task": {
    "code": "sleeping",
-   "text": "Sleeping until Draft the release notes finishes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” finishes",
    "wake": [
     {
      "kind": "task",
@@ -5191,7 +5191,7 @@
   },
   "sender": {
    "code": "sleeping",
-   "text": "Sleeping until Draft the release notes writes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” writes",
    "wake": [
     {
      "kind": "sender",
@@ -5242,7 +5242,7 @@
   },
   "task_and_time": {
    "code": "sleeping",
-   "text": "Sleeping until Draft the release notes finishes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
      "kind": "task",
@@ -5256,7 +5256,7 @@
   },
   "task_and_sender": {
    "code": "sleeping",
-   "text": "Sleeping until Draft the release notes finishes or writes",
+   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes",
    "wake": [
     {
      "kind": "task_or_writes",
@@ -5266,7 +5266,7 @@
   },
   "task_and_sender_and_time": {
    "code": "sleeping",
-   "text": "Sleeping until Draft the release notes finishes or writes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until “⁨Draft the release notes⁩” finishes or writes or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
      "kind": "task_or_writes",
@@ -5280,7 +5280,7 @@
   },
   "every_kind": {
    "code": "sleeping",
-   "text": "Sleeping until all 2 tasks it chose finish or its external run finishes or a service it started stops or a reviewer answers or Draft the release notes writes or 2026-10-17T18:05:00+00:00",
+   "text": "Sleeping until all 2 tasks it chose finish or its external run finishes or a service it started stops or a reviewer answers or “⁨Draft the release notes⁩” writes or 2026-10-17T18:05:00+00:00",
    "wake": [
     {
      "kind": "all_tasks",

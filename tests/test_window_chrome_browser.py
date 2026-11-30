@@ -35,9 +35,11 @@ PORT = """Object.defineProperty(window, 'webkit', {configurable: true, value: {m
     postMessage: (message) => (window.__shellMessages = window.__shellMessages || []).push(message)}}}});""" % HANDLER
 
 
-def shell_page(ui, width, height=722):
+def shell_page(ui, width, height=722, history=None):
     page = ui["new_page"](viewport={"width": width, "height": height})
     serve_room(page)
+    if history:  # Main's saved messages, as the history read answers them
+        page.route("**/api/chat/history*", lambda route: route.fulfill(json=history))
     page.add_init_script(PORT)
     page.add_init_script(DOCUMENT_SCRIPT)
     page.goto(ui["url"])
@@ -294,6 +296,13 @@ def test_a_narrow_window_stands_its_header_on_the_lights_line(subscription_ui):
     assert page.evaluate(mid) == pytest.approx({"panic": 28, "header": 56}, abs=0.6)
 
 
+def project_inset(page):
+    """An open Project room's ordinary inset: 16px from its feed's scrollport, so the scrollbar lane the feed draws is
+    added (none where scrollbars overlay; style.css "A wide room reads in one column")."""
+    return 16 + page.evaluate("""() => { const feed = document.querySelector('#project-panel .chat-messages');
+        return feed.offsetWidth - feed.clientWidth; }""")
+
+
 @pytest.mark.parametrize("width,panel_width,sidebar_width", [(1230, None, None), (1024, "650px", None), (800, None, "426px")],
                          ids=["clear", "partly-under", "fills-the-column"])
 def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subscription_ui, width, panel_width, sidebar_width):
@@ -319,10 +328,12 @@ def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subsc
     facts = page.evaluate("""() => ({ dir: document.documentElement.dir, layout: document.documentElement.dataset.layout,
         side: document.getElementById('primary-sidebar').getBoundingClientRect().toJSON(),
         pad: getComputedStyle(document.querySelector('.project-panel-bar')).paddingLeft,
+        border: parseFloat(getComputedStyle(document.getElementById('project-panel')).borderLeftWidth),
         bardir: getComputedStyle(document.querySelector('.project-panel-bar')).direction })""")
     assert clear_of_lights(close) and clear_of_lights(panic), (panel, close, panic, facts)
-    if panel["x"] >= START + 12:  # the panel's own edge already clears the lights: its ordinary 14px inset
-        assert close["x"] - panel["x"] == pytest.approx(14, abs=1), (panel, close, facts)
+    if panel["x"] >= START + 12:  # the panel's own edge already clears the lights: the room's ordinary 16px inset
+        inner = close["x"] - panel["x"] - facts["border"]  # from the panel's inner edge, where its bar's padding starts
+        assert inner == pytest.approx(project_inset(page), abs=0.5), (panel, close, facts)
     else:
         assert close["x"] >= START, (panel, close)
     assert (width == 1230) == (panel["x"] >= START + 12), (panel, box(page, "#primary-sidebar"))
@@ -330,6 +341,56 @@ def test_an_rtl_project_panel_clears_the_lights_only_where_it_reaches_them(subsc
         assert 0 < panel["x"] < START + 12, panel  # partly under the lights
     if width == 800:
         assert panel["x"] <= 1, panel  # at the window's edge
+
+
+# A wide room's column with the lights on its left (DESIGN "A wide room reads in one column"; owner 27.11: "one width
+# for the conversation", variant A; 29.11: margins at the sides, the dialogue in the centre): both voices, each long
+# enough to reach its edge.
+COLUMN_HISTORY = {"profile_scope": PREVIEW_SCOPE, "progress": [], "messages": [row for i in range(6) for row in (
+    {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
+     "ts": f"2026-11-29T10:{i:02}:00Z"},
+    {"role": "assistant", "text": f"Answer {i}. " + "A passage of reading that runs on past a single line. " * 9,
+     "ts": f"2026-11-29T10:{i:02}:30Z"})]}
+COLUMN_FACTS = """() => { const b = (s) => document.querySelector(s).getBoundingClientRect();
+    const bar = getComputedStyle(document.querySelector('.chat-page-header'));
+    const rows = (v) => [...document.querySelectorAll(`#chat-messages .chat-bubble.${v}`)].map((n) => n.getBoundingClientRect());
+    return { pad: [parseFloat(bar.paddingLeft), parseFloat(bar.paddingRight)], dir: bar.direction,
+             field: [b('#chat-input-area .chat-field').left, b('#chat-input-area .chat-field').right],
+             owner: Math.min(...rows('user').map((r) => r.left)), ouroboros: Math.max(...rows('assistant').map((r) => r.right)),
+             layout: document.documentElement.dataset.layout }; }"""
+
+
+def test_a_wide_rtl_room_keeps_one_column_past_the_lights_and_a_narrow_one_its_clearance(subscription_ui):
+    """Mirrored, a wide room's margins already clear the lights: the bar's two insets stay equal (their clearance never
+    wins over a wider margin), the owner's message ends at the column's left edge and Ouroboros starts at its right. A
+    narrow window still starts the bar past the lights, the room's inset on its other side."""
+    page = shell_page(subscription_ui, 1800, 900, history=COLUMN_HISTORY)
+    page.wait_for_selector("#chat-messages .chat-bubble.assistant")
+    page.evaluate("document.documentElement.dir = 'rtl'")
+    apply(page)
+    page.wait_for_timeout(300)
+    page.evaluate("document.documentElement.dir = 'rtl'")  # again: the app may have re-applied its language's direction
+    page.wait_for_timeout(150)
+    wide = page.evaluate(COLUMN_FACTS)
+    assert wide["dir"] == "rtl" and wide["layout"] == "docked", wide
+    assert wide["pad"][0] == pytest.approx(wide["pad"][1], abs=1) and wide["pad"][0] > START + 12, ("equal insets", wide)
+    assert wide["owner"] == pytest.approx(wide["field"][0], abs=1), ("the owner's message ends at the column's edge", wide)
+    assert wide["ouroboros"] == pytest.approx(wide["field"][1], abs=1), ("Ouroboros starts at the column's start", wide)
+    # The search sheet keeps its side, the right, at the column's right edge, clear of a notice at the room's inline end.
+    page.evaluate("async () => { const {showToast} = await import('/static/modules/toast.js'); showToast('A notice', 'info', {ttl: 0}); }")
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    sheet, notice = box(page, "#page-chat .chat-find"), box(page, "#toast-stack")  # the whole stack takes presses
+    assert sheet["x"] + sheet["width"] == pytest.approx(wide["field"][1], abs=1), ("the sheet ends at the column", sheet, wide)
+    assert (sheet["x"] >= notice["x"] + notice["width"] or notice["x"] >= sheet["x"] + sheet["width"]
+            or sheet["y"] >= notice["y"] + notice["height"] or notice["y"] >= sheet["y"] + sheet["height"]), (sheet, notice)
+    page.keyboard.press("Escape")
+    capture(page, "window-chrome-rtl-column")
+    page.set_viewport_size({"width": 600, "height": 722})
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    page.wait_for_timeout(300)
+    narrow = page.evaluate(COLUMN_FACTS)
+    assert narrow["pad"][0] >= START + 12 and narrow["pad"][1] == pytest.approx(12, abs=0.5), ("past the lights", narrow)
 
 
 ROW = """() => { const b = (s) => document.querySelector(s).getBoundingClientRect();
@@ -390,13 +451,20 @@ def test_narrow_layouts_start_past_the_traffic_lights(subscription_ui):
     title = box(page, ".chat-page-header .app-page-title")
     assert title and clear_of_lights(title) and title["x"] >= START
     capture(page, "window-chrome-integrated-drawer")
+    # Read on an open room: a hidden panel's inset is still the room's formula, not a length (its width is unknown).
+    page.evaluate(OPEN_PANEL)
+    page.wait_for_selector("#project-panel.open:not([hidden])")
     bar = page.evaluate("getComputedStyle(document.querySelector('.project-panel-bar')).paddingLeft")
     assert float(bar.removesuffix("px")) >= START, "a full-width project panel starts past the lights too"
 
     wide = shell_page(ui, 1360)
     apply(wide)
+    wide.evaluate(OPEN_PANEL)
+    wide.wait_for_function("""() => { const p = document.getElementById('project-panel'), t = getComputedStyle(p).transform;
+        return p.classList.contains('open') && !p.hidden && (t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'); }""")
     bar = wide.evaluate("getComputedStyle(document.querySelector('.project-panel-bar')).paddingLeft")
-    assert bar == "14px", "a panel docked right keeps its own inset"
+    assert float(bar.removesuffix("px")) == pytest.approx(project_inset(wide), abs=0.5), \
+        "a panel docked right keeps the room's ordinary inset"
 
 
 def test_a_browser_without_the_shell_reserves_nothing(subscription_ui):

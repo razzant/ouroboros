@@ -4,6 +4,8 @@ Owner decisions 2026-10-05 (1A 2A 3A): the Nano target sizes the input; the repl
 the KNOWN route window; an unknown window is stood in for by the owner's Nano target; the
 slack on an approximate count is an eighth of the window; the reply never goes below the
 floor (8,192, or the caller's own ceiling when that is smaller) and never above the ceiling.
+Low and Max keep the reserve the fit charged (65,536) as their floor; a Main ceiling above it (#4392) exists only
+on a stated route maximum inside a known total window and follows that window down to the reserve.
 """
 
 import math
@@ -11,10 +13,14 @@ import math
 import pytest
 
 from ouroboros.context_budget import (
+    MAIN_REPLY_CEILING_TOKENS,
+    MAIN_REPLY_RESERVE_TOKENS,
     NANO_MIN_HEADROOM_TOKENS,
     OWNER_NANO_TARGET_TOKENS,
     RECLAIM_LOW_WATER_DIVISOR,
     exact_reply_shortfall,
+    main_reply_ceiling,
+    main_reply_may_grow,
     reply_allowance_tokens,
 )
 
@@ -89,10 +95,53 @@ def test_a_ceiling_below_the_floor_is_never_raised(ceiling):
     (127_000, 127_000, 1_000_000),
     (300_000, 400_000, None),
 ])
-def test_low_and_max_always_get_the_caller_ceiling(window, input_tokens, raw):
+def test_low_and_max_get_the_caller_ceiling_up_to_their_reserve(window, input_tokens, raw):
     for exact in (False, True):
         assert reply_allowance_tokens(caller_max_tokens=C, nano=False, owner_nano=False, input_tokens=input_tokens,
                                       raw_input_tokens=raw, window_tokens=window, exact=exact) == C
+
+
+@pytest.mark.parametrize(("window", "input_tokens", "expected"), [
+    (1_048_576, 110_000, MAIN_REPLY_CEILING_TOKENS),  # the benchmark's window: the whole raised ceiling
+    (262_144, 120_000, 109_376),  # the room the input left beside the slack: 262,144 - 120,000 - 32,768
+    (200_000, 110_000, MAIN_REPLY_RESERVE_TOKENS),  # a smaller window keeps the reserve its fit charged, as today
+    (128_000, 60_000, MAIN_REPLY_RESERVE_TOKENS),
+])
+def test_a_raised_low_max_ceiling_follows_the_known_window_and_never_takes_input_room(window, input_tokens, expected):
+    """The input keeps the room it has today on every window: the reply above the reserve is only what the window
+    leaves after the input and its slack, and the floor stays the reserve the fit kept for the reply."""
+    raised = main_reply_ceiling(C, 131_072, True)
+    assert raised == MAIN_REPLY_CEILING_TOKENS
+    reply = reply_allowance_tokens(caller_max_tokens=raised, nano=False, owner_nano=False,
+                                   input_tokens=input_tokens, window_tokens=window)
+    assert reply == expected and reply >= C
+    assert reply == C or input_tokens + reply + math.ceil(window / RECLAIM_LOW_WATER_DIVISOR) <= window
+    # The same rule at today's ceiling sends today's reply: nothing changes below the reserve.
+    assert reply_allowance_tokens(caller_max_tokens=C, nano=False, owner_nano=False, input_tokens=input_tokens,
+                                  window_tokens=window) == C
+
+
+@pytest.mark.parametrize(("reserve", "proof", "total", "expected"), [
+    (C, 0, True, C),  # no stated maximum (direct Anthropic, OpenAI, DeepSeek): what every route was sent
+    (C, 131_072, False, C),  # a stated maximum without a known total window
+    (C, 128_000, True, 128_000),  # an acknowledged 128,000 is asked whole
+    (C, 943_718, True, MAIN_REPLY_CEILING_TOKENS),  # never above the ceiling
+    (32_768, 32_768, True, 32_768),  # a route maximum below the reserve still lowers both
+    (4_096, 0, False, 4_096),  # a lower known limit (an owner's cap, a legacy ceiling) stays the reserve
+])
+def test_a_main_ceiling_rises_only_on_a_stated_maximum_inside_a_known_total(reserve, proof, total, expected):
+    assert main_reply_ceiling(reserve, proof, total) == expected
+
+
+@pytest.mark.parametrize(("book", "hinted", "basis", "grows"), [
+    (0, False, "fresh_route_usage", True),
+    (0, False, "refused_input", True),
+    (40_000, False, "fresh_route_usage", False),  # a required handbook keeps the reply it had without the book
+    (0, True, "fresh_route_usage", False),  # a hinted start keeps the reply its scope was learned with
+    (0, False, "cold_estimate", False),  # an unmeasured input does not measure a larger reply's room
+])
+def test_a_raised_ceiling_waits_for_the_facts_that_keep_the_input_whole(book, hinted, basis, grows):
+    assert main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis) is grows
 
 
 def test_the_slack_is_an_eighth_of_the_route_window_not_of_the_target():

@@ -566,11 +566,14 @@ html[data-layout="docked"] #primary-sidebar {
     min-height: var(--window-chrome-row);
     padding-block: min(10px, max(0px, calc((var(--window-chrome-row) - var(--control-h-float)) / 2)));
 }
-:root[data-window-chrome="integrated"][data-layout="stack"] .project-panel-bar { padding-left: max(14px, var(--window-chrome-clearance)); }
 :root[data-window-chrome="integrated"][data-layout="stack"] #primary-sidebar {
     --sidebar-top: max(calc(var(--chrome-inset) + var(--inset-top)), calc(var(--space-2) + var(--window-chrome-row)));
 }
-:root[data-window-chrome="integrated"][data-layout="stack"] .app-page-header { padding-left: max(12px, var(--window-chrome-clearance)); }
+/* Every header there starts past the lights; a room's bar keeps its room's inset beyond them (a Project's bar is a
+   page header too). */
+:root[data-window-chrome="integrated"][data-layout="stack"] .app-page-header {
+    padding-left: max(var(--room-gutter, 12px), var(--window-chrome-clearance));
+}
 /* A narrow window's (stack layout's) header row stands on the lights' line too: its 44px controls centred on their
    centre, the row as tall as that needs; a shell without the centre keeps the 56px row centred at 28 as before. */
 /* There the row (the press shield, the window's handle) is never shorter than that header's controls. */
@@ -588,13 +591,13 @@ html[data-layout="docked"] #primary-sidebar {
    does not inherit, so the panel mirrors its width for its bar. */
 :root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] :is(.chat-page-header, #content > .page > .app-page-header),
 :root[data-window-chrome="integrated"][data-layout="docked"][data-pointer="coarse"][dir="rtl"] .project-panel-bar {
-    padding-left: max(var(--page-header-padding-x), var(--window-chrome-clearance));
+    padding-left: max(var(--room-gutter, var(--page-header-padding-x)), var(--window-chrome-clearance));
 }
 :root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] .project-panel {
     --panel-w: var(--drag-width, var(--project-panel-width));
 }
 :root[data-window-chrome="integrated"][data-layout="docked"]:not([data-pointer="coarse"])[dir="rtl"] .project-panel-bar {
-    padding-left: max(14px, calc(var(--window-chrome-clearance)
+    padding-left: max(var(--room-gutter, var(--space-4)), calc(var(--window-chrome-clearance)
         - max(0px, var(--app-width) - var(--sidebar-effective-width) - var(--panel-w))));
 }
 
@@ -703,7 +706,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
    each voice colours its own objects): its picture with its dot, its name with a quiet "Main Chat" (the place it opens), Main's
    count and its room's mark in the Project rows' mark column, and under them what Main is doing now across the
    card's width; nothing under them while it rests, so the card is one line tall then. As the chosen place it takes
-   the crimson tone. */
+   the crimson tone; anywhere else it rests in the voice's calm note tint, so one place reads chosen (owner 27.11.2026). */
 .nav-ouro {
     flex: 0 0 auto;
     min-height: 56px;
@@ -711,7 +714,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     padding-block: var(--space-2);
     padding-inline: var(--space-2) calc(var(--nav-kebab-w) + var(--space-1) + 1px);
     border-radius: var(--radius-object);
-    --nav-ouro-fill: var(--voice-ouroboros);  /* the card's fill, named once: the picture's dot is ringed in it */
+    --nav-ouro-fill: var(--voice-ouroboros-note);  /* the card's fill, named once: the picture's dot is ringed in it */
     background: var(--nav-ouro-fill);
     box-shadow: var(--elev-rest);
     color: var(--text-primary);
@@ -741,8 +744,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
     border-radius: 50%;
     background: url("logo.jpg") center / cover no-repeat, #e6e0de;
 }
-/* The picture's dot says the owner's move in Main or a Project (app.js paintMainRow): the shared 7px fact dot on the
-   picture's top-right rim, ringed in the card's fill as the places control's dot is ringed in the room's. */
+/* The picture's dot says a Project's wait for the owner (app.js paintMainRow; Main's own is its room's mark): the shared
+   7px fact dot on the picture's top-right rim, ringed in the card's fill as the places control's dot is ringed in the room's. */
 .nav-ouro-ava > .nav-ava-mark { position: absolute; top: -1px; right: -1px; border-radius: 50%; box-shadow: 0 0 0 2px var(--nav-ouro-fill); }
 .nav-ouro-text {
     flex: 1 1 auto;
@@ -821,13 +824,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
         border-color: transparent;
         color: var(--text-primary);
     }
-    /* A hovered card keeps its own material: the hover tint lies over the voice instead of replacing it (on dark the
-       voice restates the tint as its opaque lighter step, so it reads as before). */
-    .nav-ouro:not(.active):hover {
-        background: linear-gradient(var(--tone-quiet-hover), var(--tone-quiet-hover)), var(--voice-ouroboros);
-    }
-    /* Its picture's dot stays ringed in what the card shows now: the same tint over the same fill. */
-    .nav-ouro:not(.active):hover .nav-ouro-ava > .nav-ava-mark { box-shadow: 0 0 0 2px var(--tone-quiet-hover), 0 0 0 2px var(--nav-ouro-fill); }
+    /* A hovered card keeps its own material, the note's one step deeper; its picture's dot stays ringed in that fill. */
+    .nav-ouro:not(.active):hover { --nav-ouro-fill: var(--voice-ouroboros-note-hover); background: var(--nav-ouro-fill); }
 }
 .nav-row.active {
     background: var(--tone-crimson);
@@ -846,6 +844,14 @@ html[data-layout="stack"] .resize-handle { display: none; }
    their ring restates the same token the same way. */
 :root .nav-project-pin:has(+ .nav-project-row.active),
 :root .nav-project-row.active ~ .nav-project-kebab { --focus-accent-border: var(--tone-crimson-ink); }
+/* Forced colours drop the fill that says where you are: the chosen place underlines its name instead (its name alone,
+   never a time, a line of words or a count), and a rail glyph, which shows no words, takes the system highlight as its
+   edge (owner 27.11.2026). Focus keeps its own ring. */
+@media (forced-colors: active) {
+    .nav-ouro.active :is(.nav-ouro-name, .nav-row-label),
+    .nav-project-row.active .nav-row-label { text-decoration: underline; }
+    .nav-rail .nav-row.active { border-color: Highlight; }
+}
 
 .nav-row:focus,
 .app-tab:focus,
@@ -1931,8 +1937,9 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
     pointer-events: auto;
 }
 
-/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its
-   trailing edge, over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
+/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its right
+   end, the column's edge in a wide room (in RTL too, clear of the notices at the inline end; the bar's width on a
+   phone), over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
    the composer field's: the sheet radius, half the height of the field alone in it, so the field alone is a capsule
    and a sheet grown by matches or a note is a card with the same corner, never an oval; the field inside is concentric
    (the sheet radius less the sheet's inset). Its field row is built as Find a project's is (the words' row has no
@@ -1943,13 +1950,13 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
 .chat-find {
     position: absolute;
     top: calc(var(--chat-header-bar, 56px) + var(--space-1));
-    right: var(--page-header-padding-x);
+    right: var(--room-gutter, var(--page-header-padding-x));
     z-index: var(--z-page-header);
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
-    width: min(440px, calc(100% - 2 * var(--page-header-padding-x)));
+    width: min(440px, calc(100% - 2 * var(--room-gutter, var(--page-header-padding-x))));
     padding: var(--space-1);
     border-radius: var(--radius-sheet);
     background: var(--popup-float);
@@ -1960,8 +1967,8 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
 }
 .chat-find[hidden] { display: none; }
 html[data-layout="stack"] .chat-find {
-    left: var(--space-3);
-    right: var(--space-3);
+    left: var(--room-gutter, var(--space-3));
+    right: var(--room-gutter, var(--space-3));
     width: auto;
 }
 .chat-find-bar {
@@ -2354,6 +2361,25 @@ html[data-layout="stack"] .chat-find {
     line-height: 1.5;
 }
 
+/* A wide room reads in one column (DESIGN "A wide room reads in one column"): the bar's contents, the conversation and
+   the composer share one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column
+   in the room (100% is the room's width wherever the inset is used, never the window's). The feed still spans the room,
+   scrolling in the margins with its scrollbar at the room's edge inside the inset: WebKit and Chromium draw it at the
+   feed's inline end (measured, in both directions), where its rows give back the lane chat.js measures
+   (--chat-feed-lane, none where scrollbars overlay the page). On a phone every room keeps the stack's smaller inset, so
+   its bar keeps every control at the touch minimum, and a lane wider than it (a classic 15-17 px bar) widens it to the
+   lane and a little air; a wider Project's adds the lane, so its focus corners keep their gutter beside the scrollbar
+   (§3 Focus). */
+:is(#page-chat, .project-panel, .chat-instance-panel) {
+    --room-gutter: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
+        calc((100% - var(--room-reading-width)) / 2));
+}
+html[data-layout="stack"] :is(#page-chat, .project-panel, .chat-instance-panel) {
+    --room-inset: var(--space-3);
+}
+:is(.project-panel, .chat-instance-panel) {
+    --room-inset: calc(var(--space-4) + var(--chat-feed-lane, 0px));
+}
 
 #chat-messages,
 .chat-messages {
@@ -2361,7 +2387,8 @@ html[data-layout="stack"] .chat-find {
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 20px;
+    /* A feed mounted outside a room (the card gallery's stand) keeps the ordinary inset. */
+    padding-inline: var(--room-gutter, var(--space-4)) calc(var(--room-gutter, var(--space-4)) - var(--chat-feed-lane, 0px));
     /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js). */
     padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
     padding-bottom: 0;
@@ -2531,7 +2558,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     border: 1px solid transparent;
     box-shadow: var(--elev-rest);
     align-self: flex-end;
-    margin-left: 20%;
+    margin-inline-start: 20%;
 }
 
 .chat-bubble.assistant {
@@ -2826,22 +2853,21 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-align: left;
 }
 
-/* Subdued progress messages. */
+/* Progress notes are quiet by their size and the meta ink, never faded as a whole: each keeps its voice's sender ink and
+   reads at the meta ink's contrast (DESIGN principle 5; owner 27.11.2026). */
 .chat-bubble.progress {
     border-left: 2px solid var(--accent-18);
     max-width: var(--feed-measure);
-    opacity: 0.72;
 }
 
 .chat-bubble.progress .sender {
     font-size: var(--type-meta);
-    color: var(--assistant-sender);
 }
 
 .chat-bubble.progress .message {
     font-size: var(--type-body);
     line-height: 1.45;
-    color: var(--text-secondary);
+    color: var(--text-meta);
 }
 
 .chat-live-card {
@@ -4996,6 +5022,9 @@ html[data-layout="stack"] .app-page-header {
     padding-top: calc(var(--chrome-inset) + var(--inset-top));
     column-gap: var(--space-2);
 }
+/* A room's bar takes the room's inset in either layout (above, "A wide room reads in one column"); Telegram's shared
+   row and the macOS lights keep their own clearance, their rules winning. */
+html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: var(--room-gutter, var(--page-header-padding-x)); }
 /* A page's row, and the drawer's rail (its ×) and head, stand at the bands' one inset, as on a desk (DESIGN "Page
    header"): 18px below a browser's top, or just under the system's band where the screen has one. A room keeps its
    own top, Telegram its row, a macOS window the traffic lights' line. */
@@ -5020,7 +5049,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     flex-direction: column;
     gap: 4px;
     --composer-air: 24px;  /* above the capsule row: the room's bottom edge clears at its end */
-    padding: var(--composer-air) 14px max(16px, var(--inset-bottom));
+    padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
     align-items: stretch;
     position: absolute;
     bottom: 0;
@@ -5249,10 +5278,9 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .ui-popup .voice-menu-item[aria-checked="true"] { background: var(--accent-12); }
 .voice-menu-item[aria-checked="true"] .voice-menu-name { color: var(--accent-light); }
 .voice-menu-name { font-weight: 500; }
-.voice-menu-line, .voice-menu-note { color: var(--text-meta); font-size: var(--type-meta); }
+.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); }
 .voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); font-weight: 600; }
 .voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
-.voice-menu-note { padding: 0 var(--space-3) var(--space-2); }
 .chat-composer-chips {
     display: flex;
     flex: 1 1 0;
@@ -5402,7 +5430,7 @@ textarea.chat-input[data-sizing="content"] { field-sizing: content; }
 #chat-input[data-sizing="fit"],
 textarea.chat-input[data-sizing="fit"] { overflow-y: hidden; }
 #chat-input::placeholder,
-textarea.chat-input::placeholder { color: var(--text-muted); }
+textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 
 .chat-send-group {
     flex: 0 0 auto;
@@ -5779,6 +5807,10 @@ textarea.chat-input::placeholder { color: var(--text-muted); }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: -2px;
 }
+/* Forced colours drop the thumb under the chosen mode: its word is underlined instead (owner 27.11.2026). */
+@media (forced-colors: active) {
+    :is(.chat-context-mode, .chat-subagents-mode) .chat-seg[aria-checked="true"] > .chat-seg-text { text-decoration: underline; }
+}
 @media (hover: hover) {
     :is(.chat-context-mode, .chat-subagents-mode) .chat-seg:not([aria-checked="true"]):not([data-disabled="true"]):hover {
         color: var(--text-primary);
@@ -6083,7 +6115,7 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 @media (pointer: coarse) {
     .chat-model-query { font-size: max(16px, 1em); }  /* a phone does not zoom the page into the field */
 }
-.chat-model-query::placeholder { color: var(--text-disabled); }
+.chat-model-query::placeholder { color: var(--text-meta); opacity: 1; }
 /* The list: a grid the field drives. A row is one model through one source: its pick cell (the source's mark, the
    model, then its window when known, the source and how it is paid or its price) and its Pin. Where a row cannot hold
    both on one line (a narrow pane, a long model name) the facts go under the name; wrapped lines share its start, and
@@ -6471,6 +6503,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     overflow-wrap: anywhere;
 }
 :is(.log-task, .log-count, .log-ts) { color: var(--text-meta); font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.log-task { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }  /* a task's name: one line, its end cut */
 .log-ts { grid-area: 1 / 3; }
 
 /* The words' line reads: body size, regular weight, primary ink, three lines at most while closed, a failure's chip first. */
@@ -6491,6 +6524,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .log-line > .log-failure { margin-inline-end: var(--space-2); }
 .log-title[hidden] ~ .log-line { grid-area: 1 / 2; }  /* a head without a name: its line stands in the name's place */
 .log-fold[open] > .log-head > .log-line { display: block; overflow: visible; }
+.log-fold[open] > .log-head .log-task { white-space: normal; overflow-wrap: anywhere; }  /* open, a task's name reads whole */
 
 /* The fold's sections: facts and notes in the meta ink, then the raw record. */
 :is(.log-facts, .log-note) {
@@ -7171,7 +7205,8 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .dashboard-shell:not(.section-shell) { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .dashboard-row-mark[hidden] { display: none; }
 @container sectionplace (min-width: 40rem) {
-    .dashboard-shell .dashboard-body { padding-inline-start: var(--space-4); }
+    /* Beside the list a page's first card stands on the line of the list's first row (ui.css --section-top). */
+    .dashboard-shell .dashboard-body { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
     /* An automatic page beside the list is shown by ui.css's shared rule, which draws a pane as a grid: the Dashboard's
        pane stays the flex column its panels fill (below), as on a chosen page. */
     .dashboard-shell[data-section-view="auto"] > .dashboard-panels { display: flex; }
@@ -7802,23 +7837,21 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Older WebViews isolate query containers; keep an open menu above siblings. */
 .skills-card:has(.skills-card-menu-dialog[open]) { position: relative; z-index: 1; }
+/* A skill's ⋮ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
+.skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
-.skills-card-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: var(--space-4);
-}
-.skills-card-title { flex: 1 1 auto; min-width: 0; display: grid; gap: var(--space-1); }
-.skills-card-toggle {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex-shrink: 0;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    min-width: 0;
-}
+.skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
+/* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
+   says what the switch cannot, then the switch and ⋮ at its end; the name wraps rather than push them off. A narrow card
+   gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
+   stand on the name's first line: the switch and ⋮, a small control taller than that line, are centred on it, so a name
+   or marks that wrap (under a finger their lines part further) never take them down between the lines. */
+.skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
+.skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
+.skills-card-status:empty,
+.skills-card-toggle:empty { display: none; }
+.skills-card-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-2);
+    margin-block-start: min(0px, (var(--type-section) * var(--line-title) - var(--control-h-sm)) / 2); }
 .skills-head-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; }
 /* A head that wraps (a long name, its marks on the next line) parts its lines under a finger by the two reaches between
    them (a name's and a mark's overshoot, together less than the touch minimum less --space-4), so neither covers the
@@ -7831,7 +7864,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     padding: 0;
     border: 0;
     background: none;
-    text-align: left;
+    text-align: start;
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-section);
@@ -7850,7 +7883,7 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
-.skills-card-name-more { margin-left: var(--space-1); color: var(--text-meta); font-weight: 400; }
+.skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
     align-items: center;
@@ -7876,6 +7909,10 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     overflow-wrap: anywhere;
 }
 .skills-card-purpose[data-browse-purpose-preview] { max-height: calc(8 * var(--line-body) * 1em); overflow: hidden; overflow: clip; }
+/* Two lines of an installed purpose; longer, its second fades on the shared edge (marked when measured to overflow) and
+   Details holds the whole. A queued install keeps its words whole: it has no Details. */
+.skills-installed-card:not([data-lifecycle-virtual]) .skills-card-purpose { max-height: calc(2 * var(--line-body) * 1em); overflow: hidden; overflow: clip; }
+.skills-installed-card .skills-card-purpose[data-fold-clipped] { --scroll-fade-edge: calc(var(--line-body) * 1em); }
 .skills-read-more {
     align-self: flex-start;
     padding: 0;
@@ -7939,8 +7976,8 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 [data-sign-in-permissions] { overflow-wrap: anywhere; }
 .skills-card-quiet-actions { display: flex; justify-content: flex-end; }
 @container skillcard (max-width: 560px) {
-    .skills-card-head { flex-direction: column; align-items: stretch; }
-    .skills-card-toggle { justify-content: flex-start; }
+    .skills-card-head-row { flex-wrap: wrap; }
+    .skills-card-status { order: 1; flex-basis: 100%; }
     .skills-tray-row { grid-template-columns: minmax(0, 1fr); }
     .skills-tray-actions { justify-content: flex-start; }
 }
@@ -10087,7 +10124,6 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
     border-bottom: none;
     background: transparent;
     pointer-events: none;
@@ -10157,7 +10193,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     justify-content: flex-end;
     align-items: center;
     flex: 0 0 auto;
-    padding: 8px 14px 0;
+    padding: 8px var(--room-gutter, var(--space-4)) 0;
 }
 
 .project-panel .chat-panel-statusbar {
@@ -10168,8 +10204,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     flex: 1;
     overflow-y: auto;
     min-height: 0;
-    padding: 8px 14px;
-    padding-bottom: 0;
+    padding-top: 8px;
 }
 .project-panel .chat-instance-panel .chat-messages {
     padding-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
@@ -10214,14 +10249,6 @@ html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .chat-pan
    reserve; preserve the panel's own reserve on narrow screens as well. */
 .chat-instance-panel .chat-messages::after {
     flex-basis: calc(var(--chat-input-reserve, 108px) - 8px);
-}
-
-/* Shared dock contract (v6.71.0): the panel composer docks exactly like the
-   main chat one — the base .chat-input-area rule supplies position:absolute
-   (anchored to the position:relative panel), the SAME room edge (chat.js
-   mounts it in every composer area) and the pointer-events pass-through. */
-.chat-instance-panel .chat-input-area {
-    padding: var(--composer-air) 14px max(16px, var(--inset-bottom));
 }
 
 /* Docked, the panel lies beside Main at its own width (its handle resizes it apart from the sidebar's), over the
@@ -12091,7 +12118,7 @@ html[data-layout="stack"] .project-panel {
 }
 .chat-quiz-comment[data-sizing="content"] { field-sizing: content; }
 .chat-quiz-comment[data-sizing="fit"] { overflow-y: hidden; }
-.chat-quiz-comment::placeholder { color: var(--text-meta); }
+.chat-quiz-comment::placeholder { color: var(--text-meta); opacity: 1; }
 /* Main's removal of an unknown late answer: a secondary action at its natural width. */
 .chat-quiz-card > .chat-quiz-dismiss { align-self: flex-start; }
 /* Send is the primary action's crimson capsule at the composer's control height; until there is something to send it
