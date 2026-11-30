@@ -49,9 +49,10 @@ OPTIONAL_REQUEST_FIELDS = OPTIONAL_SAMPLING_FIELDS + (
 )
 NESTED_REASONING_FIELD = "extra_body.reasoning"
 NESTED_THINKING_FIELD = "extra_body.thinking"
+NESTED_TEMPLATE_FIELD = "extra_body.chat_template_kwargs"  # a local server's template switch for ``none``
 ANTHROPIC_REASONING_FIELDS = ("thinking", "output_config")
 CACHE_HINT_FIELDS = ("cache_control.ttl", "tools.cache_control", "cache_control")  # narrowest first: cache_hint_holders
-DROP_FIELDS = frozenset((*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, *CACHE_HINT_FIELDS))
+DROP_FIELDS = frozenset((*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD, *CACHE_HINT_FIELDS))
 
 TOOL_DIALECTS = frozenset({
     "none",
@@ -238,6 +239,14 @@ def payload_effort(payload: Mapping[str, Any]) -> str:
     if isinstance(thinking, Mapping) and str(thinking.get("type") or "").lower() == "disabled":
         return "none"
     return ""
+
+
+def template_effort(payload: Mapping[str, Any]) -> str:
+    """``none`` where a local server's template switch (``NESTED_TEMPLATE_FIELD``) turns thinking off, else ``""``: the
+    effort a payload still states once its ``reasoning_effort`` is gone, and a part of its profile beside that field."""
+    extra_body = payload.get("extra_body")
+    switch = extra_body.get("chat_template_kwargs") if isinstance(extra_body, Mapping) else None
+    return "none" if isinstance(switch, Mapping) and switch.get("enable_thinking") is False else ""
 
 
 def infer_tool_dialect(payload: Mapping[str, Any]) -> str:
@@ -445,6 +454,7 @@ class RequestWireProfile:
     evidence_scope: str = "capability"
     value_fields: Tuple[str, ...] = ()
     value_sha256: str = ""
+    template_effort: str = ""  # the template switch's form: evidence learned with it binds to that form alone
     schema_version: int = REQUEST_WIRE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -480,6 +490,8 @@ class RequestWireProfile:
                 raise ValueError("value evidence requires fields and a value digest")
         elif self.value_fields or self.value_sha256:
             raise ValueError("capability evidence cannot carry value identity")
+        if self.template_effort not in ("", "none"):
+            raise ValueError(f"unsupported template effort: {self.template_effort}")
         for digest in (
             self.tool_choice_sha256,
             self.provider_routing_sha256,
@@ -507,6 +519,8 @@ class RequestWireProfile:
             "evidence_scope": self.evidence_scope,
             "value_fields": list(self.value_fields),
             "value_sha256": self.value_sha256,
+            # Named only when present, so every profile without the switch keeps its fingerprint.
+            **({"template_effort": self.template_effort} if self.template_effort else {}),
         }
 
     @property
@@ -570,6 +584,7 @@ def build_request_wire_profile(
         provider_routing_sha256=_routing_digest(payload),
         reasoning_options_sha256=_reasoning_options_digest(payload),
         contract_headers_sha256=_contract_headers_digest(target),
+        template_effort=template_effort(payload),
         evidence_scope=scope,
         value_fields=value_paths,
         value_sha256=canonical_sha256(values) if scope == "value" else "",

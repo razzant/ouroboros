@@ -8,7 +8,8 @@ fallback; automatic room creation asks for a model-only result:
   - ``admission_names`` (headless runs and chat promotion, no model call), also for the
     head a late answer or card press starts (``late_input_names``: by what it answers);
   - ``spawn_turn_namer`` (a direct Main turn, named once it starts working:
-    the first non-addressing tool call triggers one bounded Light call).
+    the first non-addressing tool call triggers one bounded Light call, none when
+    that call would share the turn's local model slot).
 
 Doctrine:
   - P5 LLM-first: the model COINS the name; post-processing is purely lexical
@@ -26,7 +27,7 @@ import pathlib
 import threading
 import time
 from dataclasses import replace
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 log = logging.getLogger("ouroboros.project_naming")
 
@@ -200,12 +201,14 @@ def llm_project_name(
     task_id: str = "",
     caller_deadline_ts: Optional[float] = None,
     single_attempt: bool = False,
+    model: Optional[str] = None,
 ) -> str:
     """Bounded Light title, or no title on failure.
 
     ``use_local=None`` (the default) takes the Light slot's lane (``route_choice.following_route``) so a
     local-only / local-light deployment names with its configured local model instead of a
-    remote provider. The provider call is wrapped in the #4 per-model concurrency slot so a
+    remote provider; ``model`` (default the Light slot's) is a binding a caller already checked
+    (``spawn_turn_namer``). The provider call is wrapped in the #4 per-model concurrency slot so a
     flurry of namers cannot storm one model's rate limit. One absolute deadline covers
     preparation, slot waiting and recovery; an earlier caller bound wins. Already-sent
     work retains settlement custody. When ``drive_root`` is given, the call
@@ -222,9 +225,10 @@ def llm_project_name(
             deadline_ts = min(deadline_ts, caller_deadline_ts)
         from ouroboros import model_concurrency
         from ouroboros.llm import LLMClient
+        from ouroboros.llm_openai_compatible import SERVICE_EFFORT
 
         client = llm_client or LLMClient()
-        model = _light_naming_model()
+        model = model or _light_naming_model()
         # Conversion uses the full input or refuses; the optional card namer still discloses its head view.
         naming_input = text if single_attempt or len(text) <= 4000 else text[:4000] + " …[request truncated for naming]"
         chat_kwargs = dict(
@@ -232,7 +236,7 @@ def llm_project_name(
             model=model,
             model_role="light",
             tools=None,
-            reasoning_effort="low",
+            reasoning_effort=SERVICE_EFFORT,
             max_tokens=256,
             use_local=use_local,
             timeout=max(0.0, deadline_ts - time.time()),
@@ -322,9 +326,65 @@ def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
         log.debug("project naming cost refresh failed for %s", task_id, exc_info=True)
 
 
+def _slot_address(endpoint: str) -> str:
+    """One spelling for a server's loopback names (``localhost``, ``127.0.0.1``, ``::1``; scheme, port and path kept),
+    for the naming slot comparison alone: request-wire evidence keeps each exact address."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    from ouroboros.server_window import host_address
+
+    try:
+        parts = urlsplit(endpoint)
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return endpoint
+    if host != "localhost" and str(host_address(host) or "") not in ("127.0.0.1", "::1"):
+        return endpoint
+    return urlunsplit((parts.scheme, f"127.0.0.1:{port}" if port else "127.0.0.1", parts.path, parts.query, ""))
+
+
+def _local_engine_stated(model: str) -> bool:
+    """Whether a local engine stated its own window for this route (capability evidence from ``server_metadata``:
+    llama.cpp, vLLM, Ollama or LM Studio answering for itself), read from the record without a fetch; an owner's window
+    acknowledgement keeps the statement beneath it (``server_window``). A gateway on a private address forwarding to a
+    cloud model states none."""
+    from ouroboros import capability_evidence as ce
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.server_window import SOURCE_SERVER_METADATA
+
+    target = resolve_target(model)
+    identity = target.get("capability_route") or target
+    evidence = ce.probe(ce.canonical_evidence_root(), provider=target.get("provider", ""),
+                        model=str(identity.get("model") or model), base_url=identity.get("base_url", ""),
+                        allow_fetch=False, target=target, api_key=target.get("api_key", ""))
+    return SOURCE_SERVER_METADATA in (evidence.source, (evidence.server_window or {}).get("source"))
+
+
+def _light_shares_turn_slot(light: Tuple[str, bool], turn_lead: Optional[Dict[str, Any]]) -> bool:
+    """Whether the Light naming call on ``light`` would queue on the local model the named turn runs on: one address
+    (``llm_openai_compatible.local_endpoint``, loopback names as one, ``_slot_address``) that is the built-in model's,
+    or a server whose local engine stated its own window (``_local_engine_stated``). A gateway on a private address
+    forwarding to a cloud model shares no model slot, and its name keeps the call.
+
+    The turn runs on the model it carries (``turn_lead``, ``route_choice.task_lead``: a Main chat's own choice),
+    else on Main's route, which an empty Light slot follows too. A route that cannot be read keeps the call."""
+    try:
+        from ouroboros.llm_openai_compatible import local_endpoint
+        from ouroboros.route_choice import following_route
+
+        turn = (str(turn_lead["model"]), bool(turn_lead["use_local"])) if turn_lead else following_route("main")
+        slot = _slot_address(local_endpoint(*light))
+        if not slot or slot != _slot_address(local_endpoint(*turn)):
+            return False
+        return light[1] or turn[1] or _local_engine_stated(turn[0]) or _local_engine_stated(light[0])
+    except Exception:
+        log.debug("the naming slot check failed; the call is kept", exc_info=True)
+        return False
+
+
 def spawn_turn_namer(
     drive_root: Any, task_id: str, text: str, *, broadcast: Optional[Callable[[dict], None]] = None,
-    fallback_candidates: Sequence[object] = (),
+    fallback_candidates: Sequence[object] = (), turn_lead: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Coin an LLM title for a direct turn that started working, in a DAEMON thread.
 
@@ -342,7 +402,13 @@ def spawn_turn_namer(
     context switch (or a test that swaps the supervisor drive) can't redirect this thread's
     write. Skips cleanly unless ``drive_root`` is a real directory (test safety: a stub /
     MagicMock drive must never materialise a stray path — chat_observed persists BEFORE the
-    LLM call). Fail-soft."""
+    LLM call). Fail-soft.
+
+    Light is not asked when its call would wait in, then hold, the local model slot the turn's next round needs:
+    the model the turn carries (``turn_lead``), else Main's (``_light_shares_turn_slot``; council 28.11: a local 9B
+    spent the name's whole budget reasoning and held the slot 6.2 s). That is decided here, before any thread starts,
+    on the Light binding the call itself then uses: a standing name stays, else the request's first words name the
+    turn (``fallback_project_name``), never over a name already saved."""
     from ouroboros.settings_integrity import copy_task_settings_context
 
     body = " ".join(str(text or "").split())
@@ -355,55 +421,68 @@ def spawn_turn_namer(
         return
 
     deadline_ts = time.time() + _naming_timeout_sec()
+    try:
+        light: Optional[Tuple[str, bool]] = (_light_naming_model(), _light_use_local(None))  # read once, used twice
+    except Exception:
+        light = None
+    asks_light = light is None or not _light_shares_turn_slot(light, turn_lead)
+    if not asks_light and any(fallback_candidates):
+        return  # the admission display name already stands
+
+    def _coined() -> Optional[str]:
+        """Light's title ("" when it gave none), or None when the call outlived the naming window."""
+        # Stop publishing after the naming window plus the existing settlement
+        # slack. A physical call may outlive that wait; keep its late cost refresh.
+        _result: list[str] = []
+        _detached = threading.Event()
+        _finished = threading.Event()
+        _refresh_lock = threading.Lock()
+        _refreshed = False
+
+        def _refresh_detached_once() -> None:
+            nonlocal _refreshed
+            with _refresh_lock:
+                if _refreshed:
+                    return
+                _refreshed = True
+            _refresh_root_cost_after_naming(drive_root, task_id)
+
+        def _call() -> None:
+            try:
+                _result.append(llm_project_name(
+                    body, drive_root=drive_root, task_id=task_id, caller_deadline_ts=deadline_ts,
+                    **({"model": light[0], "use_local": light[1]} if light else {}),
+                ))
+            except Exception:
+                log.debug("turn namer inner call failed for %s", task_id, exc_info=True)
+            finally:
+                _finished.set()
+                if _detached.is_set():
+                    _refresh_detached_once()
+
+        settings_context = contextvars.Context()
+        copy_task_settings_context(settings_context)
+        inner = threading.Thread(target=settings_context.run, args=(_call,), name=f"namer-call-{task_id}", daemon=True)
+        inner.start()
+        if not _finished.wait(timeout=max(0.0, deadline_ts + 30.0 - time.time())):
+            _detached.set()
+            # Close the race where settlement lands between wait() and
+            # the detached marker. The once-guard covers both interleavings.
+            if _finished.is_set():
+                _refresh_detached_once()
+            log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
+            return None
+        inner.join()
+        if not _result:
+            log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
+            return None
+        return _result[0]
 
     def _work() -> None:
         try:
-            # Stop publishing after the naming window plus the existing settlement
-            # slack. A physical call may outlive that wait; keep its late cost refresh.
-            _result: list[str] = []
-            _detached = threading.Event()
-            _finished = threading.Event()
-            _refresh_lock = threading.Lock()
-            _refreshed = False
-
-            def _refresh_detached_once() -> None:
-                nonlocal _refreshed
-                with _refresh_lock:
-                    if _refreshed:
-                        return
-                    _refreshed = True
-                _refresh_root_cost_after_naming(drive_root, task_id)
-
-            def _call() -> None:
-                try:
-                    _result.append(llm_project_name(
-                        body, drive_root=drive_root, task_id=task_id,
-                        caller_deadline_ts=deadline_ts,
-                    ))
-                except Exception:
-                    log.debug("turn namer inner call failed for %s", task_id, exc_info=True)
-                finally:
-                    _finished.set()
-                    if _detached.is_set():
-                        _refresh_detached_once()
-
-            settings_context = contextvars.Context()
-            copy_task_settings_context(settings_context)
-            inner = threading.Thread(target=settings_context.run, args=(_call,), name=f"namer-call-{task_id}", daemon=True)
-            inner.start()
-            if not _finished.wait(timeout=max(0.0, deadline_ts + 30.0 - time.time())):
-                _detached.set()
-                # Close the race where settlement lands between wait() and
-                # the detached marker. The once-guard covers both interleavings.
-                if _finished.is_set():
-                    _refresh_detached_once()
-                log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
+            coined = _coined() if asks_light else ""
+            if coined is None:
                 return
-            inner.join()
-            if not _result:
-                log.debug("turn namer exceeded its wall-clock bound for %s; skipped", task_id)
-                return
-            coined = _result[0]
             if not coined and any(fallback_candidates):
                 _refresh_root_cost_after_naming(drive_root, task_id)
                 return  # the admission display name already stands
@@ -428,8 +507,10 @@ def spawn_turn_namer(
             written = {"kept": False}
 
             def _unless_adopted(existing: Dict[str, Any], fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                """In the write itself: a Continue's adopted subject outranks this late cosmetic name."""
-                written["kept"] = not work_name_adopted(existing)
+                """In the write itself: a Continue's adopted subject outranks this late cosmetic name, and a fallback
+                never replaces a name already saved (a resumed turn's coined one)."""
+                written["kept"] = not work_name_adopted(existing) and bool(
+                    coined or not str(existing.get("suggested_name") or "").strip())
                 return fields if written["kept"] else None
 
             write_task_result(drive_root, task_id, status, suggested_name=name, model_coined_name=coined or None,

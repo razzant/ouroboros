@@ -160,7 +160,7 @@ ouroboros/ — agent core and shared runtime (§6)
   loop_tool_execution.py, tool_call_log.py, late_tool_results.py — tool dispatch, invocation logs, late settlements
   deadline_utils.py — deadline parsing, transport-vs-logical wait seam
   observability.py, redaction.py, source_retention.py, shared_values.py — private CAS (gzip-1, hardlinks), redaction, source retention, `$shared` dedupe (§10; PERSISTENCE)
-  evidence_packs.py, evidence_packer.py — per-task xz packs (§5); missing ≠ `evidence_corrupt` (PERSISTENCE)
+  evidence_packs.py, evidence_packer.py, unpack_evidence.py — per-task xz packs (§5), standalone restore; missing ≠ `evidence_corrupt` (PERSISTENCE)
   finalization_timing.py — `task_finalization_timing` (§6)
   model_send_seal.py, context_assembly_trace.py — `model-visible ⟺ logged` seal; proven source contributions (docs/MODEL_SEND_OBSERVABILITY.md)
   process_logging.py, browser_output.py — bounded `server.log`/`agent_stdout.log`; Playwright stderr joins buffer (stdout stays protocol)
@@ -264,7 +264,7 @@ ouroboros/ — agent core and shared runtime (§6)
   chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
   capability_evidence.py, response_limits.py, density_probe.py — sourced window/density/max-response evidence (windows grant no review authority), cold-start density probe (§6 Prompt size, density and windows)
   reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
-  local_model_server.py — owned server: input measurement, tool-argument retry, child env
+  local_model_server.py — owned server: input measurement, tool-argument retry, a request's template arguments, child env
   context_compaction.py, context_source_view.py, context_renewal.py, context_health.py, arrival_notes.py — atomic compaction (transactional apply), source recovery, same-task renewal, health (own delegated obligations full, foreign work one exact-source pointer), dated arrival notes (§6 Context fitting)
   headless.py, history_retention.py — child-drive isolation, adoption, patches, memory export, typed `sensitive_blocked` (§10)
   task_custody.py — sole child-drive deletion owner (`settle_child_drive`), custody lock (§6 Headless finalization)

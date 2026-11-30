@@ -55,6 +55,16 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
     return ctx_len, local_max
 
 
+def carry_template_effort(payload: Dict[str, Any], effort: Optional[str]) -> None:
+    """Add ``none``'s switch for a local chat template beside any effort field: Qwen-family templates reason unless
+    ``enable_thinking`` is false, and vLLM and SGLang hear it only in ``chat_template_kwargs`` (llama.cpp reads both;
+    the built-in server hands that field to its formatter, ``local_model_server``). Every other effort keeps the
+    template's own default. A server refusing the field loses it once
+    (``request_wire_contract.NESTED_TEMPLATE_FIELD``)."""
+    if str(effort or "").strip().lower() == "none":
+        payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": False}
+
+
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
     """The port an OpenAI-compatible base URL names, or None when it spells none."""
     try:
@@ -288,7 +298,9 @@ class _LocalLaneMixin:
         the inference lock like a generation, so it takes the server's slot first and opens no connection before it
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
-        in line behind the work it prices."""
+        in line behind the work it prices. Effort ``none`` carries its template switch, counted and sent alike
+        (``carry_template_effort``; ``local_model_server`` hands it to the formatter); any other effort keeps the
+        template's own default."""
         from ouroboros.send_clock import stamp_clock_note
 
         if base_url is None and not queued:
@@ -303,6 +315,7 @@ class _LocalLaneMixin:
                                                       processing_preference=processing_preference,
                                                       base_url=base_url)
         target["requested_reasoning_effort"] = reasoning_effort
+        carry_template_effort(payload, reasoning_effort)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with measurement_slot(target, wait=queued) as admitted:
             return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)
