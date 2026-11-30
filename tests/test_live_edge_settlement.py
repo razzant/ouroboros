@@ -436,8 +436,10 @@ def test_the_public_range_fallback_still_promises_a_fitting_range(host_world):
     view = {"result_source_ref": {"path": "state/tool_result_sources/example.txt"},
             "result_source_view": {"omitted_ranges": [[20, 2000]], "facts": {}}, "result_partial": True}
     host._tool_delivery_fallbacks = {"result": (result, view)}
-    host._held_input = 10 ** 8
     rows = [{"role": "tool", "tool_call_id": "result", "content": result["result"]}]
+    # The development branch's public range when it fits, with or without a reader (its text says none is loaded).
+    assert fallback_call_tool_results(host, rows, host.schemas) is not None, "EDGEREV3 Opus R2, Astra 3.6"
+    host._held_input = 10 ** 8
     schemas = [*host.schemas, {"type": "function", "function": {"name": "read_file"}}]  # a reader for the range
     assert fallback_call_tool_results(host, rows, schemas) is None
     host.state["serving_policy"] = True
