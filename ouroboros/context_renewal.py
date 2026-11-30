@@ -540,10 +540,12 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
 
     Search prefixes in order, bisecting only intervals with unchanged images.
     Batched image floors can raise the price when an image leaves. An expensive
-    last prefix proves nothing about an earlier interval. The lists are priced one
-    by one after every earlier unit (the first adds its words to the cut record): a
-    cheaper fitting prefix is never passed over, and a list that does not pay for
-    itself is not spent. Publish one exact cut.
+    last prefix proves nothing about an earlier interval. The lists are priced
+    together, the cut record's words paid once for all of them: the units before
+    them first, then the fewest lists that pay their share, then, where the window
+    still does not fit, the fewest later units with or without the lists (the lists
+    when they let fewer leave, and then the fewest of them). A cheaper fitting
+    prefix is never passed over. Publish one exact cut.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
     from ouroboros.review_resident_rows import decision_list_row
@@ -588,44 +590,41 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     from ouroboros.context_images import image_positions
     image_rows = {i for i, _ in image_positions(messages)}
 
-    def first_fit(fixed, units):
+    def first_fit(fixed, units, after=()):  # ``(count, trial)``: the shortest fitting prefix of ``units``
         starts = sorted({1, len(units) + 1, *(n for n, group in enumerate(units, 1) if image_rows.intersection(group))})
         for start, end in zip(starts, starts[1:]):
             low, high = start, end - 1
-            trial = candidate([*fixed, *units[:high]])
+            trial = candidate([*fixed, *units[:high], *after])
             if trial[-1] > usable:
                 continue
-            best = trial
+            best = high, trial
             while low < high:
                 middle = (low + high) // 2
-                trial = candidate([*fixed, *units[:middle]])
+                trial = candidate([*fixed, *units[:middle], *after])
                 if trial[-1] <= usable:
-                    high, best = middle, trial
+                    high, best = middle, (middle, trial)
                 else:
                     low = middle + 1
             return best
         return None
-    run = [n for n, group in enumerate(groups) if group[0] in lists]
+    run = [group for group in groups if group[0] in lists]
     if not run:
-        best = first_fit([], groups)
-    else:  # the units before the lists, then each list that pays for itself, then the units after them
-        head, tail = groups[:run[0]], groups[run[-1] + 1:]
-        best = first_fit([], head) if head else None
-        if best is None:
-            spent, size = list(head), (candidate(head)[-1] if head else before)
-            for _again in range(2):  # once a list paid the record's words, one skipped before may pay its own share
-                for unit in [groups[n] for n in run if groups[n] not in spent]:
-                    trial = candidate([*spent, unit])
-                    if trial[-1] < size:
-                        spent, size, best = [*spent, unit], trial[-1], trial
-                        if size <= usable:
-                            break
-                if size <= usable or best is None:
-                    break
-            if size > usable:
-                best = first_fit(spent, tail) if tail else None
-    if best is None:
+        found = first_fit([], groups)
+    else:  # the units before the lists, then the lists priced together, then the units after them
+        head, tail = groups[:groups.index(run[0])], groups[groups.index(run[-1]) + 1:]
+        found = first_fit([], head) if head else None
+        if found is None:
+            whole = candidate([*head, *run])[-1]  # a list pays its share when the run costs more without it
+            paying = run if len(run) == 1 else [unit for unit in run if candidate(
+                [*head, *(other for other in run if other is not unit)])[-1] > whole]
+            found = first_fit(head, paying)
+            if found is None and tail:
+                bare, shown = first_fit(head, tail), first_fit([*head, *paying], tail) if paying else None
+                found = (first_fit(head, paying, tail[:shown[0]]) if shown is not None
+                         and (bare is None or shown[0] < bare[0]) else bare)
+    if found is None:
         return messages, None
+    best = found[1]
     try:
         store_actor_source_bytes(drive_root, task_id, **args)
     except OSError:

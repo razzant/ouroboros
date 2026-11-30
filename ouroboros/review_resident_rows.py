@@ -583,6 +583,9 @@ def decision_list_row(row: Mapping[str, Any], *, source: Mapping[str, Any], posi
     record = dict(record)
     if "subject" not in record:  # the record's subject once, as its decisions state it
         record.update(next(({"subject": d["subject"]} for d in decisions if isinstance(d, Mapping) and "subject" in d), {}))
+    if isinstance(concluded, Mapping) and "rationale" in concluded:  # the author's words stay once, in the accounts
+        concluded = {**{key: value for key, value in concluded.items() if key != "rationale"},
+                     "rationale_at": "the task accounts' concluded"}
     view.update(review_record=record, decision_rows=[_listed_decision(d, record, addresses) or d for d in decisions],
                 whole_row={"checkpoint": dict(source), "position": position}, **({"concluded": concluded} if concluded else {}))
     text = LIST_HEADING + "\n" + json.dumps({"family": "commit", "review_record": meta["record"], "current": view,

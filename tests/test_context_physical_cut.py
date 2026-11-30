@@ -938,3 +938,62 @@ def test_a_list_is_offered_only_where_this_actor_can_read_its_words_again(tmp_pa
         assert (rows[2] in kept) is listed, readers
     whole = SimpleNamespace(task_id='t', drive_root=tmp_path, task_constraint={})
     assert {'read_file', 'query_data'} <= actor_readers(whole)
+
+
+def _sized_lists(monkeypatch, saving):
+    """The real decision lists, padded so each saves exactly ``saving[position]`` characters of its part."""
+    from ouroboros import review_resident_rows as resident
+    original = resident.decision_list_row
+
+    def sized(row, **kw):
+        listed = original(row, **kw)
+        return {**listed, 'content': listed['content'] + ' ' * (len(row['content']) - saving[kw['position']]
+                                                                  - len(listed['content']))}
+    monkeypatch.setattr(resident, 'decision_list_row', sized)
+    return sized
+
+
+def _chars(rows):
+    return sum(len(row['content']) for row in rows if isinstance(row.get('content'), str))
+
+
+def test_lists_that_pay_the_cut_records_words_only_together_are_spent_together(tmp_path, monkeypatch):
+    """RQ1D (Carbon F1, Astra D1), both directions: two concluded records whose lists each save less than the cut
+    record's words, with nothing before them to spend (the seed after a renewal): together they pay, so both are listed
+    and the owner's earlier words and the mind's prose stay (one by one, neither paid and the owner's words left); a
+    window that needs only one of them takes the first alone."""
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _review_index_identity
+    rows = _with_reviews(ended=('rec-1', 'rec-2'))
+    del rows[3:5]
+    rows[-3]['content'] = 'ok'
+    at = {_review_index_identity(row): i for i, row in enumerate(rows) if REVIEW_CONTEXT_INDEX_KEY in row}
+    first, second = at[('commit', 'record:rec-1')], at[('commit', 'record:rec-2')]
+    sized = _sized_lists(monkeypatch, {first: 800, second: 800})
+    both = _chars(_priced_cut(rows, [], [first, second], lists=sized))
+    one = _chars(_priced_cut(rows, [], [first], lists=sized))
+    assert one > _chars(rows) > both, 'the fixture: one list alone costs more than it saves, both save'
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='together', measure=_chars, usable=both)
+    assert receipt['positions'] == [] and receipt['listed_positions'] == [first, second]
+    assert rows[2] in kept and rows[-3] in kept
+
+
+def test_a_list_that_pays_only_beside_a_later_unit_keeps_the_newer_owner_turn(tmp_path, monkeypatch):
+    """RQ1D (Carbon F1 subcase C), both directions: one concluded record whose list saves more than its own clause but
+    less than the whole cut record, two earlier owner turns: where the older turn must leave anyway, the list goes with
+    it and the newer turn stays (without the list both turns left); where the turns alone fit, no list is spent."""
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, _review_index_identity
+    rows = _with_reviews()
+    del rows[3:5]
+    rows[-3]['content'] = 'ok'
+    rows.insert(3, bound_host_row('owner_words', 'Also keep the audit log for the reviewers. ' * 60))
+    at = {_review_index_identity(row): i for i, row in enumerate(rows) if REVIEW_CONTEXT_INDEX_KEY in row}
+    part, prose, older, newer = at[('commit', 'record:rec-1')], len(rows) - 3, 2, 3
+    sized = _sized_lists(monkeypatch, {part: 900})
+    assert _chars(_priced_cut(rows, [], [part], lists=sized)) > _chars(rows), 'the fixture: the list alone does not pay'
+    usable = _chars(_priced_cut(rows, [older, prose], [part], lists=sized))
+    assert usable < _chars(_priced_cut(rows, [older, prose])), 'the fixture: the older turn alone is not enough'
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='beside', measure=_chars, usable=usable)
+    assert receipt['positions'] == [older, prose] and receipt['listed_positions'] == [part] and rows[newer] in kept
+    usable = _chars(_priced_cut(rows, [older, newer, prose]))
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='turns', measure=_chars, usable=usable)
+    assert receipt['positions'] == [older, newer, prose] and 'listed_positions' not in receipt

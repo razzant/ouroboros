@@ -1912,3 +1912,19 @@ def test_a_list_whose_change_is_in_work_again_is_shown_whole_at_the_next_update(
     assert kept[:len(listed)] == listed and [view._review_index_identity(row) for row in kept[len(listed):]
                                              if view.REVIEW_CONTEXT_INDEX_KEY in row] == [
         ("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "accounts")]
+
+
+def test_the_authors_words_for_a_conclusion_stay_once_in_the_task_accounts():
+    """RQ1D (Astra D11), both directions: a list shows how its change ended without a second copy of the author's
+    rationale (the task accounts' ``concluded`` holds it, and the list says so), so the words never make the list
+    dearer; a receipt's fact is shown whole."""
+    _history, mandatory = concluded_history()
+    part = _record_part(view._change_rows(mandatory, TASK), "rec-1")
+    words = "We dropped this variant for the simpler design. " * 20
+    said = {"by": "author", "state": "abandoned", "rationale": words, "recorded_at": "2026-11-30T10:00:00+00:00"}
+    listed = resident.decision_list_row(part, source=ref("cut", {"rows": 1}), position=3, concluded=said)
+    assert words not in listed["content"] and view._resident_view(listed)["concluded"] == {
+        "by": "author", "state": "abandoned", "recorded_at": "2026-11-30T10:00:00+00:00",
+        "rationale_at": "the task accounts' concluded"}
+    receipt = resident.decision_list_row(part, source=ref("cut", {"rows": 1}), position=3, concluded=dict(ENDED))
+    assert view._resident_view(receipt)["concluded"] == ENDED
