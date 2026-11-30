@@ -1,0 +1,268 @@
+# Temporary diagnostic harness for G15 (#3492) — NOT for merge.
+# It lives only on qa/g15-windows-31011-eb282255, whose history is
+# base -> product commit -> this harness commit, and it adds exactly this
+# one file. It runs the two existing in-process fixture checks for the
+# history-read door on pinned CPython 3.10.11 (the Windows build whose run
+# saw 401) and writes sanitized evidence. The product test, the server, the
+# access rules and permanent CI stay untouched: synthetic data only, no
+# secrets, no external service, no attack or PoC.
+name: G15 Windows history-read check (CPython 3.10.11)
+
+on:
+  push:
+    branches: ['qa/g15-windows-31011-eb282255']
+    paths: ['.github/workflows/g15-windows-31011.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g15-win-31011-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The three values below are placeholders for the integrator: the base
+  # commit, the product tree and the product test blob.
+  G15_BASE_SHA: 'd64a8c3ca7d66850649f8412a1799123209bed40'
+  G15_TREE_SHA: '92f57209066f94027afbe4772edf2225b9bc68ff'
+  G15_TEST_BLOB: 'd2fd713a6acb313d9554434c913b4c3dcd49e04f'
+
+jobs:
+  history-read:
+    name: two history-read parameters, Windows, CPython 3.10.11
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3 # harness, product, base: the three commits this check reads
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10.11'
+          architecture: x64
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.1'
+          enable-cache: false
+
+      - name: Prove the checkout, run the two cases and verify the export
+        shell: python
+        env:
+          PYTHONUTF8: '1'
+          UV_PYTHON_DOWNLOADS: never
+        run: |
+          import json, os, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          NODEIDS = [
+              "tests/test_browser_boundary.py::test_the_recall_door_admits_only_a_raw_loopback_peer_and_is_never_more_open_than_history[::ffff:127.0.0.1-headers3-True-pw-*]",
+              "tests/test_browser_boundary.py::test_the_recall_door_admits_only_a_raw_loopback_peer_and_is_never_more_open_than_history[::ffff:127.0.0.1-headers3-True-pw-127.0.0.1]",
+          ]
+          RUN = r'''
+          import ipaddress, json, platform, sys
+          from pathlib import Path
+          facts = {
+              "implementation": platform.python_implementation(),
+              "version": platform.python_version(),
+              "sys_version": sys.version,
+              "system": platform.system(),
+              "machine": platform.machine(),
+              "bits": 64 if sys.maxsize > 2 ** 32 else 32,
+              "stdlib_is_loopback": ipaddress.ip_address("::ffff:127.0.0.1").is_loopback,
+          }
+          Path(sys.argv[1]).write_text(json.dumps(facts), encoding="utf-8")
+          expected = ("CPython", "3.10.11", "Windows", "AMD64", 64, False)
+          if tuple(facts[k] for k in ("implementation", "version", "system", "machine", "bits", "stdlib_is_loopback")) != expected:
+              raise SystemExit("incorrect interpreter or intended anonymous denial would not run")
+          import pytest
+          raise SystemExit(pytest.main(sys.argv[2:]))
+          '''
+
+          findings = []
+          facts = None
+          data = None
+          pytest_code = None
+          harness = product = base = tree = blob = ""
+          report_dir = Path(os.environ["RUNNER_TEMP"]) / "g15-report"
+          report_dir.mkdir(parents=True, exist_ok=True)
+
+          def note(text):
+              findings.append(text)
+
+          def need(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def check(condition, message):
+              if not condition:
+                  note(message)
+
+          def git(*args):
+              proc = subprocess.run(["git", *args], capture_output=True, text=True, timeout=30)
+              if proc.returncode != 0:
+                  raise RuntimeError("git " + " ".join(args) + " failed")
+              return proc.stdout.strip()
+
+          try:
+              need(git("status", "--porcelain") == "", "the checkout is not clean")
+              harness = git("rev-parse", "HEAD")
+              need(harness == os.environ["GITHUB_SHA"], "the checkout is not the pushed harness commit")
+              head = git("rev-list", "--parents", "-n", "1", harness).split()
+              need(len(head) == 2, "the harness commit must have exactly one parent")
+              product = head[1]
+              parents = git("rev-list", "--parents", "-n", "1", product).split()
+              need(len(parents) == 2, "the product commit must have exactly one parent")
+              base = parents[1]
+              need(base == os.environ["G15_BASE_SHA"], "the product commit's only parent is not the stated base")
+              need(git("cat-file", "-t", product) == "commit", "the product id is not a commit")
+              tree = git("rev-parse", f"{product}^{{tree}}")
+              need(git("cat-file", "-t", tree) == "tree", "the product tree id is not a tree")
+              need(tree == os.environ["G15_TREE_SHA"], "the product tree is not the stated tree")
+              blob = git("rev-parse", f"{product}:tests/test_browser_boundary.py")
+              need(git("cat-file", "-t", blob) == "blob", "the product test id is not a blob")
+              need(blob == os.environ["G15_TEST_BLOB"], "the product test blob is not the stated blob")
+              need(git("rev-parse", ":tests/test_browser_boundary.py") == blob,
+                   "the checkout index differs from the reviewed test blob")
+              need(git("diff", "--name-status", base, product).splitlines() == ["M\ttests/test_browser_boundary.py"],
+                   "the product commit must change exactly the test file")
+              need(git("diff", "--name-status", product, harness).splitlines() == ["A\t.github/workflows/g15-windows-31011.yml"],
+                   "the harness commit must add exactly this workflow")
+              sync = subprocess.run(["uv", "sync", "--locked", "--extra", "browser", "--group", "dev",
+                                     "--no-install-project", "--python", sys.executable],
+                                    capture_output=True, timeout=480)
+              need(sync.returncode == 0, "uv sync failed with exit " + str(sync.returncode))
+              venv = Path(os.environ["GITHUB_WORKSPACE"]) / ".venv" / "Scripts" / "python.exe"
+              need(venv.is_file(), "the venv interpreter is missing")
+          except Exception as error:
+              note("the checkout or environment proof failed (" + type(error).__name__ + ")")
+
+          if not findings:
+              try:
+                  evidence = Path(tempfile.mkdtemp(prefix="g15-evidence-", dir=os.environ["RUNNER_TEMP"]))
+                  runtime = evidence / "runtime.json"
+                  command = [str(venv), "-c", RUN, str(runtime), "-o", "addopts=", "-q", "--tb=no",
+                             "-p", "no:randomly", "--ci-evidence-dir", str(evidence)] + NODEIDS
+                  try:
+                      run = subprocess.run(command, cwd=os.environ["GITHUB_WORKSPACE"],
+                                           capture_output=True, timeout=540)
+                      pytest_code = run.returncode
+                  except subprocess.TimeoutExpired:
+                      note("the test subprocess did not finish within 540 seconds")
+                  if runtime.is_file():
+                      facts = json.loads(runtime.read_text(encoding="utf-8"))
+                  check(bool(facts), "the test interpreter did not record its facts")
+                  expected = ("CPython", "3.10.11", "Windows", "AMD64", 64, False)
+                  observed = tuple((facts or {}).get(k) for k in
+                                   ("implementation", "version", "system", "machine", "bits", "stdlib_is_loopback"))
+                  check(observed == expected, "the test interpreter did not prove Windows x64 CPython 3.10.11 and the expected fixture predicate")
+                  check(pytest_code == 0, "pytest exited " + str(pytest_code))
+                  results = evidence / "results.json"
+                  if not results.is_file():
+                      note("the evidence export is missing")
+                  else:
+                      try:
+                          parsed = json.loads(results.read_text(encoding="utf-8"))
+                          if (not isinstance(parsed, dict)
+                                  or not isinstance(parsed.get("environment"), dict)
+                                  or not isinstance(parsed.get("github"), dict)
+                                  or not isinstance(parsed.get("reports"), list)
+                                  or not all(isinstance(row, dict) for row in parsed["reports"])):
+                              raise ValueError("unexpected export shape")
+                          data = parsed
+                      except (ValueError, OSError):
+                          note("the evidence export could not be read")
+                      else:
+                          check(data.get("format") == 1, "the evidence export has an unknown format")
+                          check(data.get("session_exit_code") == 0,
+                                "the exported session exit code is " + repr(data.get("session_exit_code")))
+                          check(data.get("tests_collected") == 2,
+                                "the session collected " + repr(data.get("tests_collected")) + " tests, expected exactly 2")
+                          check(not data.get("collection_failures"), "the collection failed for at least one test")
+                          check(not data.get("collection_skips"), "the collection skipped at least one test")
+                          environment = data.get("environment") or {}
+                          check(environment.get("platform") == "Windows",
+                                "the session ran on " + repr(environment.get("platform")) + ", not Windows")
+                          check(environment.get("python") == "3.10.11",
+                                "the session ran CPython " + repr(environment.get("python")) + ", not 3.10.11")
+                          identity = data.get("github") or {}
+                          for key in ("sha", "run_id", "run_attempt"):
+                              expected_value = os.environ.get("GITHUB_" + key.upper())
+                              check(bool(expected_value) and identity.get(key) == expected_value,
+                                    "the export's github." + key + " does not match this job")
+                          rows = list(data.get("reports") or [])
+                          check(len(rows) == 6, "the export holds " + str(len(rows)) + " report rows, expected exactly 6")
+                          seen = set()
+                          for nodeid in NODEIDS:
+                              mine = [row for row in rows if row.get("nodeid") == nodeid]
+                              check(len(mine) == 3, nodeid + " has " + str(len(mine)) + " report rows, expected exactly 3")
+                              for phase in ("setup", "call", "teardown"):
+                                  check(sum(1 for row in mine if row.get("phase") == phase) == 1,
+                                        nodeid + " must have exactly one " + phase + " row")
+                              for row in mine:
+                                  key = (row.get("nodeid"), row.get("phase"))
+                                  check(key not in seen, "a duplicate phase row was recorded for " + str(row.get("phase")))
+                                  seen.add(key)
+                                  check(row.get("outcome") == "passed",
+                                        nodeid + " " + str(row.get("phase")) + " is " + repr(row.get("outcome")) + ", expected 'passed'")
+                                  check(row.get("is_subtest") is False, nodeid + " is not an ordinary test row")
+                                  check("wasxfail" not in row, nodeid + " " + str(row.get("phase")) + " carries an xfail or skip mark")
+                          for row in rows:
+                              check(row.get("nodeid") in NODEIDS, "an unexpected nodeid ran")
+              except Exception as error:
+                  note("the run or the verification failed (" + type(error).__name__ + ")")
+
+          cases = []
+          if data:
+              for nodeid in NODEIDS:
+                  mine = [row for row in (data.get("reports") or []) if row.get("nodeid") == nodeid]
+                  cases.append({"nodeid": nodeid,
+                                "phases": [{"phase": row.get("phase"), "outcome": row.get("outcome"),
+                                            "duration_seconds": row.get("duration_seconds")} for row in mine]})
+          github = {"sha": os.environ.get("GITHUB_SHA", ""),
+                    "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                    "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "")}
+          environment = (data or {}).get("environment") or {}
+          summary = {
+              "workflow": "g15-windows-31011",
+              "test_process_exit_code": pytest_code,
+              "session_exit_code": (data or {}).get("session_exit_code"),
+              "tests_collected": (data or {}).get("tests_collected"),
+              "environment": {key: environment.get(key) for key in ("python", "platform", "pytest")},
+              "interpreter": facts,
+              "github": github,
+              "product": {"harness_sha": harness, "commit": product,
+                          "base_sha": base, "tree": tree, "test_blob": blob},
+              "cases": cases,
+              "findings": findings,
+          }
+          (report_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+          provenance = dict(summary)
+          provenance.pop("cases", None)
+          provenance["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+          provenance["runner_os"] = os.environ.get("RUNNER_OS", "")
+          provenance["runner_arch"] = os.environ.get("RUNNER_ARCH", "")
+          (report_dir / "prov.json").write_text(json.dumps(provenance, indent=2, sort_keys=True), encoding="utf-8")
+          if findings:
+              for text in findings:
+                  print("::error::" + text)
+              raise SystemExit("the G15 history-read check did not prove the product (" + str(len(findings)) + " findings)")
+          print("OK: both history-read parameters passed setup+call+teardown on CPython 3.10.11 / Windows x64")
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as handle:
+                  handle.write("G15 Windows history-read: pytest exit " + str(pytest_code) +
+                              ", product " + (summary["product"]["commit"][:12] or "-") +
+                              ", CPython " + str((facts or {}).get("version")) + "\n")
+
+      - name: Upload the safe evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: g15-windows-31011-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/g15-report/prov.json
+            ${{ runner.temp }}/g15-report/summary.json
+          if-no-files-found: error
