@@ -34,6 +34,8 @@ _PRICE_ONLY = {
     "ouroboros.context_source_view.fresh_room_rows",
     "ouroboros.section_floor.predicted_section",
     "ouroboros.tools.process_facts.check_output_views",
+    "ouroboros.tools.review_brief_coupling._diff_page_preview",
+    "ouroboros.tools.review_brief_coupling.paged_brief_page",
 }
 # These helpers forward naming arguments; the call supplying the name is the
 # producer. The recipes below are read from their source, not copied signatures.
@@ -707,7 +709,7 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "attachments-*.json": "artifacts.attachment_manifest_projection",
         "completion-*.json": "task_finalization.build_completion_observations",
         "host-*-*.md": "section_floor.retain_section",
-        "host-state-*-*.json": "context_source_view.retire_superseded_at_departure",
+        "host-state-*-*.json": "context_source_view.retire_host_rows",
         "late-result{,-a*}-*.json": "history_retention.retain_late_result",
         "left-review-*-*-*.json": "review_pause._left_review_mark",
         "legacy_{blocks,meta}-*.json": "chronicle_import._import",
@@ -716,7 +718,8 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "plan-dialogue-*-*.jsonl": "tools.plan_dialogue.attach_own_dialogue",
         "plan-evidence-*.txt": "tools.plan_evidence.own_source_retention.retain",
         "plan-revision-*-*.json": "plan_record.retain_revision",
-        "review-complete-brief-*.txt": "tools.review_brief_coupling.build_retrieving_brief",
+        "review-complete-brief-*.txt": "tools.review_brief_coupling._retrieving_brief",
+        "{*,review-letter}-*.txt": "tools.review_brief_coupling._history_reader.reader",
         "review-ledger-*-*-{failure,pending,response}{,-*}-*.txt":
             "review_ledger.build_wave_record review_ledger.settle_from_collected._mutate",
         "review-ledger-*-*-response-intention-*.txt": "tools.plan_ask.record_reply",
@@ -727,8 +730,8 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "review-ledger-{*,rl-*-*}-panel-prompt{,-*}-*.txt": "review_ledger.build_wave_record",
         "review-ledger-rl-*-*-*-{failure,pending,response}{,-*}-*.txt": "review_ledger.build_wave_record",
         "review-ledger-rl-*-*-*-{prompt,response}-intention-*.txt": "tools.plan_ask.dispatch_ask",
-        "review-preimage-*-*.txt": "tools.review_brief_coupling.build_retrieving_brief",
-        "review-staged-diff-*.txt": "tools.review_brief_coupling.build_retrieving_brief",
+        "review-preimage-*-*.txt": "tools.review_brief_coupling._retrieving_brief",
+        "review-staged-diff-*.txt": "tools.review_brief_coupling._retrieving_brief",
         "review-turn-*-*.txt": "review_session_preparation.prepare_review_session_request",
         "task_input-*.json": "context_input_selection.task_input_pointer",
         "terminal-delivery-*.json": "supervisor.terminal_delivery._capture_emitted_answer",

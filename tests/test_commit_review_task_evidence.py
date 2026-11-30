@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.artifacts import read_actor_source_bytes
+from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
 from ouroboros.observability import persist_call, promote_child_task_refs, read_blob_ref
 from ouroboros.outcomes import collect_trace_refs
 from ouroboros.review_evidence import (
@@ -327,6 +327,101 @@ def test_session_copy_lifetime_follows_existing_review_custody(evidence_context,
     git_review_cycle._release_review_evidence_if_settled(ctx)
     assert path.exists() is pending
     assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, ctx._commit_review_evidence["source_ref"])
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_delegated_seats_history_copies_leave_the_checkout_at_settlement(evidence_context, monkeypatch, pending):
+    """Astra RA4D advisory and RA5F F10, both directions: the project copy of an earlier letter a delegated seat reads
+    in the author's own checkout (a synchronous reading) leaves at settlement with its last holder, stays while
+    custody is pending or another operation's reader still holds it; the canonical source stays either way."""
+    from ouroboros.tools import git_review_cycle
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _history_reader, history_views, release_history_views
+
+    ctx, letter = evidence_context, b"AN EARLIER CRITIC'S LETTER"
+    ref = store_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, category="context_checkpoints",
+                                   source_id="review-ledger-earlier", data=letter, extension="txt")
+    reader = _history_reader(ctx.repo_dir, BriefInputs(delegated=True, drive_root=ctx.budget_drive_root,
+                                                       task_id=ctx.task_id, source_root=str(ctx.budget_drive_root)))
+    path = ctx.repo_dir / reader({"role": "response", "status": "retained", "ref": ref, "task_id": ctx.task_id})["path"]
+    assert path.read_bytes() == letter
+    ctx._last_review_structured = {"retrieving_manifests": [{"history_views": history_views(
+        ctx.repo_dir, reader.stored, reader.token)}]}
+    # Astra RA5F F10: another operation's reader of the same letter is still in flight
+    other = _history_reader(ctx.repo_dir, BriefInputs(delegated=True, drive_root=ctx.budget_drive_root,
+                                                      task_id=ctx.task_id, source_root=str(ctx.budget_drive_root)))
+    other({"role": "response", "status": "retained", "ref": ref, "task_id": ctx.task_id})
+    monkeypatch.setattr(git_review_cycle, "_review_custody_pending", lambda c: pending)
+    git_review_cycle._release_review_evidence_if_settled(ctx)
+    assert path.exists() and path.read_bytes() == letter  # kept for the other reader either way
+    release_history_views(history_views(ctx.repo_dir, other.stored, other.token))  # its operation settles
+    assert path.exists() is pending  # the last holder gone: the copy leaves (kept while this wave is pending)
+    assert read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, ref) == letter
+
+
+def test_a_holder_mark_is_one_letters_and_the_copies_tree_ignores_itself(evidence_context, monkeypatch):
+    """Fable RA6D O1, Astra RA6D D5, both directions: a disk error writing one letter's holder mark makes that letter
+    "not readable by this seat" (its copy leaves with it) and never fails the wave — the next letter is read and held;
+    in a project whose own rules ignore only ``*.txt``, the copy, its holder mark and the tree's own ignore stay out of
+    ``git status`` and ``git add -A``, and the project's ``info/exclude`` is never edited."""
+    from ouroboros.review_history_brief import _HISTORY_WORDS
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _history_reader
+
+    ctx = evidence_context
+    (ctx.repo_dir / ".gitignore").write_text("*.txt\n", encoding="utf-8")
+    refs = [store_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, category="context_checkpoints",
+                                     source_id=f"review-ledger-{name}", data=f"{name.upper()} LETTER".encode(),
+                                     extension="txt") for name in ("first", "second")]
+    touch, failed = pathlib.Path.touch, []
+
+    def flaky_touch(self, *args, **kwargs):  # the first holder mark meets a full disk
+        if self.parent.name.endswith(".holders") and not failed:
+            failed.append(self)
+            raise OSError(28, "No space left on device")
+        return touch(self, *args, **kwargs)
+    monkeypatch.setattr(pathlib.Path, "touch", flaky_touch)
+    reader = _history_reader(ctx.repo_dir, BriefInputs(delegated=True, drive_root=ctx.budget_drive_root,
+                                                       task_id=ctx.task_id, source_root=str(ctx.budget_drive_root)))
+    first, second = (reader({"role": "response", "status": "retained", "ref": ref, "task_id": ctx.task_id}) for ref in refs)
+    assert first == _HISTORY_WORDS["not_readable"] and failed and not failed[0].parent.parent.joinpath(
+        failed[0].parent.name.removesuffix(".holders")).exists()
+    copy = ctx.repo_dir / second["path"]
+    assert copy.read_bytes() == b"SECOND LETTER" and (copy.parent / (copy.name + ".holders") / reader.token).is_file()
+    status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--ignored=no"], cwd=ctx.repo_dir,
+                            check=True, capture_output=True, text=True).stdout
+    staged = subprocess.run(["git", "add", "-A", "--dry-run"], cwd=ctx.repo_dir, check=True, capture_output=True,
+                            text=True).stdout
+    assert ".review-drive" not in status + staged, status + staged
+    exclude = pathlib.Path(subprocess.run(["git", "rev-parse", "--git-path", "info/exclude"], cwd=ctx.repo_dir,
+                                          check=True, capture_output=True, text=True).stdout.strip())
+    assert ".review-drive" not in ((ctx.repo_dir / exclude).read_text(encoding="utf-8") if (ctx.repo_dir / exclude).exists() else "")
+
+
+def test_a_brief_that_fails_to_build_lets_go_of_its_readers_copies(evidence_context, monkeypatch):
+    """Astra RA6D D10, both directions: the copy a delegated seat's reader took while its brief was being built leaves
+    with that reader when the brief fails (nothing names it in any manifest); a brief that builds names it."""
+    from ouroboros import review_history_brief
+    from ouroboros.tools import review_brief_coupling as brief_mod
+
+    ctx, letter = evidence_context, b"AN EARLIER CRITIC'S LETTER"
+    ref = store_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, category="context_checkpoints",
+                                   source_id="review-ledger-earlier", data=letter, extension="txt")
+    taken = []
+
+    def choice(_history, *, reader, **_kwargs):  # the seat's history reading takes the letter
+        taken.append(ctx.repo_dir / reader({"role": "response", "status": "retained", "ref": ref,
+                                            "task_id": ctx.task_id})["path"])
+        return {"whole": "", "choice": None}
+    monkeypatch.setattr(review_history_brief, "history_choice", choice)
+    inputs = brief_mod.BriefInputs(delegated=True, drive_root=ctx.budget_drive_root, task_id=ctx.task_id,
+                                   source_root=str(ctx.budget_drive_root), model="fake/model", parts=("change",))
+    bound = brief_mod.first_send_bound
+    monkeypatch.setattr(brief_mod, "first_send_bound", lambda brief: (_ for _ in ()).throw(OSError(28, "disk full")))
+    with pytest.raises(OSError):
+        brief_mod.build_retrieving_brief(ctx.repo_dir, inputs)
+    assert taken and not taken[0].exists() and not taken[0].with_name(taken[0].name + ".holders").exists()
+    monkeypatch.setattr(brief_mod, "first_send_bound", bound)
+    _text, manifest = brief_mod.build_retrieving_brief(ctx.repo_dir, inputs)
+    assert taken[1].read_bytes() == letter and [view["session_path"] for view in manifest["history_views"]] == [str(taken[1])]
 
 
 @pytest.mark.parametrize("delivery", ["native", "session"])

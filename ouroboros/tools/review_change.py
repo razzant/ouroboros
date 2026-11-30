@@ -803,7 +803,8 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     result["durable"] = durable
     if wave.request.surface not in SINGLE_QUESTION:
         from ouroboros.review_history_view import queue_review_history_context
-        queue_review_history_context(ctx, family="commit", repo_root=wave.root)
+        queue_review_history_context(ctx, family="commit", repo_root=wave.root,
+                                     record_id=str(payload.get("record_id") or ""))
     return result
 
 
@@ -1218,6 +1219,10 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                 forensic = _forensic(ctx)
                 forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
                 retention.update(_checkout_custody(ctx, forensic))
+                if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
+                    from ouroboros.tools.review_brief_coupling import release_wave_copies
+
+                    release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
                 from ouroboros import review_pause
 
                 kind = request.surface if request.surface in SINGLE_QUESTION else "change"
@@ -1460,7 +1465,9 @@ def get_tools() -> List[ToolEntry]:
         "reviewer_effort": {"type": "string", "enum": list(EFFORT_SCALE), "description": (
             "Panel strength for THIS wave; outranks each seat's effort (a compound route keeps its own). "
             "Omitted = the owner's settings.")},
-        "review_rebuttal": _string("Your answer to the previous wave's findings; buys a new wave."),
+        "review_rebuttal": _string("Your answer to earlier waves' findings; buys a new wave. Every later code "
+                                   "review of this task (this tool, the commit gate) reads it, whichever copy or "
+                                   "checkout it reviews; a result review takes its own."),
         "treat_as_body": {"type": "boolean", "default": False, "description": (
             "Raise a root whose body fact is unknown (git cannot place it: no remote, no copy binding) to the "
             "body layer. A recognized body and a recognized foreign root are unchanged; the record notes the raise.")},

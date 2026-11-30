@@ -426,10 +426,11 @@ def _build_preflight_staged(target_repo: str, fallback: str = "") -> str:
 
 # The api pack's guaranteed-fit ladder lives with the rest of the pre-dispatch
 # assembly machinery; the module-level name stays importable and patchable here.
-from ouroboros.tools.review_admission import fit_triad_prompt as _fit_triad_prompt
+from ouroboros.tools.review_admission import fit_triad_prompt as _fit_triad_prompt, packet_quorum_limit, packet_seats
+from ouroboros.tools.review_brief_coupling import release_wave_copies as _release_wave_copies
 
 
-def _triad_governance_usable_window(api_models: list, api_slots: list) -> int:
+def _triad_governance_usable_window(api_models: list, api_slots: list, votes=None) -> int:
     """The usable input window the packet's governance share is taken against.
 
     Every api row receives the SAME stable prefix, so the share is sized against
@@ -444,14 +445,14 @@ def _triad_governance_usable_window(api_models: list, api_slots: list) -> int:
         output_reserve, tokenizer_margin = window_scaled_reserves(
             window, output_reserve=_review_output_budget(), tokenizer_margin=50_000, model_id=model, binding=binding)
         usable[slot.slot_id] = max(0, reviewer_input_limit(window, output_reserve) - int(tokenizer_margin))
-    return _quorum_input_token_limit(list(usable), usable) if usable else 0
+    return packet_quorum_limit(list(usable), usable, votes) if usable else 0
 
 
 def _triad_governance_context(ctx: ToolContext, touched_paths: list,
                               checklist_section: str, api_models: list, api_slots: list,
                               *, delivery: str = "packet", governance_root=None,
                               layer: str = "body", subject_root: Optional[pathlib.Path] = None,
-                              review_words=None):
+                              review_words=None, votes=None):
     """The triad's shared governance tiers for either delivery class.
 
     ``governance_root`` is the installed body (a frozen subject names it; the
@@ -477,7 +478,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
         pathlib.Path(governance_root or ctx.repo_dir),
         surface="triad",
         touched_paths=touched_paths,
-        usable_window_tokens=_triad_governance_usable_window(api_models, api_slots),
+        usable_window_tokens=_triad_governance_usable_window(api_models, api_slots, votes),
         delivery=delivery,
         checklist_section_text=checklist_section,
         already_inline=already_inline,
@@ -545,12 +546,13 @@ def _subject_changed_paths(frozen: Any, target_repo) -> tuple[str, str]:
     return changed, _build_preflight_staged(target_repo, fallback=changed)
 
 
-def _review_history_brief(ctx: ToolContext, frozen: Any, rebuttal: str = "") -> str:
-    """Bind the shared cold dispute before any seat is prepared."""
+def _review_history_brief(ctx: ToolContext, frozen: Any, rebuttal: str = "") -> dict:
+    """Bind the shared cold dispute before any seat is prepared; its two renderings for the packet's fit ladder
+    (``review_history_brief.history_choice``)."""
     from ouroboros.review_history import prepare_history
-    from ouroboros.tools.review_helpers import review_history_brief
+    from ouroboros.review_history_brief import history_choice, packet_reader
 
-    return review_history_brief(
+    return history_choice(reader=packet_reader, history=
         prepare_history(ctx, frozen, rebuttal), drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
         repo_root=frozen.spec.root if frozen is not None else getattr(ctx, "repo_dir", None), task_id=str(ctx.task_id or ""))
 
@@ -641,7 +643,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         _handle_review_block_or_warning(ctx, blocked_msg, "Review checklist failed to load; nothing was reviewed and the outcome returns before Git. ")
         return None, None, True
 
-    review_history_section = _review_history_brief(ctx, frozen, review_rebuttal)
+    history = _review_history_brief(ctx, frozen, review_rebuttal)
+    review_history_section = history["whole"]  # every round whole unless the packet cannot hold them (A2_REWORK 12)
 
     touched_paths = [f.strip() for f in review_changed.strip().splitlines() if f.strip()]
 
@@ -670,10 +673,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     # the Q28-A yield arithmetic below.
     api_indices = [i for i in range(len(models)) if not row_plan_retrieves(row_plan, i)]
     api_models = [models[i] for i in api_indices]
-    from ouroboros.review_records import ReviewSlot
-    api_slots = [ReviewSlot(slot_id=row_plan["slot_ids"][i], model=models[i],
-                           session_profile=row_plan["session_profiles"][i], use_local=row_plan["use_local"][i])
-                 for i in api_indices]
+    api_slots, votes = packet_seats(row_plan, api_indices)  # ``votes``: who the packet is sized for (packet_quorum_limit)
 
     # Which governance documents this packet carries in full, and which arrive as
     # navigation: ONE decision for every review surface (governance_context).
@@ -685,9 +685,9 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
 
     words = (frozen.review_words if frozen is not None and frozen.diff_text == diff_text
              else words_for_diff(target_repo, diff_text))
-    words_section = words.render(section_budget(_triad_governance_usable_window(api_models, api_slots))) if api_models else ""
+    words_section = words.render(section_budget(_triad_governance_usable_window(api_models, api_slots, votes))) if api_models else ""
     governance = _triad_governance_context(
-        ctx, touched_paths, checklist_section, api_models, api_slots,
+        ctx, touched_paths, checklist_section, api_models, api_slots, votes=votes,
         governance_root=governance_root, layer=layer, subject_root=subject_root, review_words=words)
 
     # Build touched-file pack for full current context (managed: the reviewed
@@ -751,6 +751,12 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     if task_evidence or words_section:
         _assemble_prompt.compact_optional_evidence = _compact_task_evidence
 
+    def _shorten_history(reason: str) -> None:  # the fit ladder's measured unfit, or an unevidenced window
+        nonlocal review_history_section
+        from ouroboros.review_history_brief import shortened
+        review_history_section, _assemble_prompt.shorten_history = shortened(history, reason), None
+    _assemble_prompt.shorten_history = _shorten_history if history["choice"] else None
+
     def _fallback():  # the older selection, with evidence compaction undone: it may fit beside it whole
         nonlocal governance, task_evidence_compact, words_section
         governance, task_evidence_compact, words_section = governance.fallback, False, full_words
@@ -761,6 +767,13 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         nonlocal governance
         governance = candidate
     _assemble_prompt.governance, _assemble_prompt.settle = (lambda: governance), _settle
+    initial = (governance, review_history_section)
+    def _reset():  # the ladder again from the whole reading: a pass that fit no seat keeps none of its cuts
+        nonlocal governance, review_history_section, task_evidence_compact, words_section
+        (governance, review_history_section), task_evidence_compact, words_section = initial, False, full_words
+        _assemble_prompt.shorten_history = _shorten_history if history["choice"] else None
+        _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
+    _assemble_prompt.reset = _reset
 
     # P3 stays one-pass. The api pack, its fit ladder and the fixed_overflow
     # gate exist ONLY for the api rows (5.2/5.7): a retrieving row reads with
@@ -770,7 +783,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     if api_models:
         prompt, stable_prefix_len, fit_error = _fit_triad_prompt(
             api_models, _assemble_prompt, current_files_section, diff_text,
-            review_changed, target_repo, ctx=ctx, subject=subject,
+            review_changed, target_repo, ctx=ctx, subject=subject, votes=votes, layer=layer,
             slots=api_slots,  # a frozen non-index subject re-renders ITS pinned trees at -U0
             compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None and not frozen.is_system_index else None,
         )
@@ -825,6 +838,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         owner_words=owner_words, task_evidence=task_evidence, preflight_execution=execution, diff_pulse=pulse,
         review_words=words)
     if brief_failure is not None:
+        _release_wave_copies(retrieving_manifests)  # nothing is sent: the copies made for earlier seats go
         failed_slot, exc = brief_failure
         ctx._last_review_block_reason = "infra_failure"
         _handle_review_block_or_warning(
@@ -1111,7 +1125,8 @@ def _run_unified_review(ctx: ToolContext, commit_message: str,
     try:
         return _dispatch_unified_review(ctx, commit_message, prepared)
     finally:
-        queue_review_history_context(ctx, family="commit", repo_root=repo_dir or ctx.repo_dir)
+        queue_review_history_context(ctx, family="commit", repo_root=repo_dir or ctx.repo_dir,
+                                     record_id=str(getattr(ctx, "_current_review_record_id", "") or ""))
 
 
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported
