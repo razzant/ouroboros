@@ -72,6 +72,26 @@ def _assert_folders_are_trays_led_by_the_shared_caret(page):
     return rows
 
 
+# The whole painted tray is the folder's summary: points 4 px inside its start and end edges.
+_TRAY_EDGES = """(place) => {
+    const li = document.querySelector(`[data-storage-place="${place}"]`);
+    li.scrollIntoView({block: 'center'});
+    const box = li.getBoundingClientRect(), rtl = getComputedStyle(li).direction === 'rtl';
+    return {start: rtl ? box.right - 4 : box.left + 4, end: rtl ? box.left + 4 : box.right - 4, y: box.top + box.height / 2};
+}"""
+# The focused summary's ring: how far it stands outside the tray on each side, and what it leaves of the gaps around.
+_FOCUS_RING = """(place) => {
+    const li = document.querySelector(`[data-storage-place="${place}"]`), summary = li.querySelector(':scope > details > summary');
+    const look = getComputedStyle(summary), reach = parseFloat(look.outlineOffset) + parseFloat(look.outlineWidth);
+    const box = (node) => node.getBoundingClientRect(), tray = box(li), own = box(summary);
+    const ring = {top: own.top - reach, right: own.right + reach, bottom: own.bottom + reach, left: own.left - reach};
+    const before = li.previousElementSibling, after = li.nextElementSibling;
+    return {drawn: summary.matches(':focus-visible') && look.outlineStyle !== 'none',
+            around: [tray.top - ring.top, ring.right - tray.right, ring.bottom - tray.bottom, tray.left - ring.left],
+            clear: [before ? ring.top - box(before).bottom : null, after ? box(after).top - ring.bottom : null]};
+}"""
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_storage_dashboard_real_server_consumer(direct_server_with_data, request, engine):
     """GET is passive; an explicit click counts in a child and renders the grouped gauge."""
@@ -94,6 +114,7 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(bytes([size % 251]) * size)
     posts: list[str] = []
+    problems: list[str] = []  # the review's guards (DISP_w2-d1 D1-D6) say every miss at once
 
     def storage_get(response):
         return response.url.split("?")[0].endswith("/api/storage") and response.request.method == "GET"
@@ -155,13 +176,24 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         expect(page.locator('[data-storage-place="program"]')).to_contain_text("Ouroboros program")
         rows = _assert_folders_are_trays_led_by_the_shared_caret(page)
         assert {row["id"] for row in rows if row["open"]} == {"model_calls", "data_other"}, rows
-        # The keyboard opens and closes a folder from its name, as a pointer does.
+        # The whole painted tray opens and closes its folder: a press 4 px inside its start edge, then its end edge (D1).
+        edges, state = page.evaluate(_TRAY_EDGES, "app_state"), page.locator('[data-storage-place="app_state"] > .storage-folder-fold')
+        for x, opened in ((edges["start"], True), (edges["end"], False)):
+            page.mouse.click(x, edges["y"])
+            if state.evaluate("node => node.open") is not opened:
+                problems.append(f"a press 4 px inside app_state's tray at x={x:.0f} left it {'closed' if opened else 'open'}")
+        # The keyboard opens and closes a folder from its name, as a pointer does; the focus ring keeps an even margin
+        # round the tray inside its gaps (D1).
         program = page.locator('[data-storage-place="program"] > .storage-folder-fold')
         program.locator(":scope > summary").focus()
         page.keyboard.press("Enter")
         expect(program).to_have_attribute("open", "")
         page.keyboard.press("Space")
         expect(program).not_to_have_attribute("open", "")
+        ring = page.evaluate(_FOCUS_RING, "program")
+        gaps = [gap for gap in ring["clear"] if gap is not None]
+        if not ring["drawn"] or min(ring["around"]) < 0 or max(ring["around"]) - min(ring["around"]) > 1 or not gaps or min(gaps) < 0:
+            problems.append(f"the focus ring does not follow the folder's tray inside its gaps: {ring}")
         rendered = page.locator("#page-storage").inner_text()
         assert not any(word in rendered for word in AVOIDED), rendered
         assert page.locator(".storage-bar-seg").count() <= 5
@@ -212,6 +244,9 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
             page.emulate_media(color_scheme=theme)
             page.wait_for_function("theme => document.documentElement.dataset.theme === theme", arg=theme)
             page.screenshot(path=str(evidence / f"storage-desktop-{theme}.png"))
+
+        # Every guard of the review has measured by now: say all it found before the phone's own checks.
+        assert not problems, "\n".join(problems)
 
         page.set_viewport_size({"width": 390, "height": 844})
         if page.locator("body").evaluate("node => node.classList.contains('nav-drawer-open')"):

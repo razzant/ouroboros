@@ -7156,18 +7156,19 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .storage-legend b { color:var(--text-primary); font-weight:600; font-variant-numeric:tabular-nums; }
 /* A folder is a tray (Budget limits' row) holding the shared disclosure (ui.css): its caret, the key, the name, the size
    and the change on one line, the change on a fixed track so every size ends on one edge; what it opens stays in its
-   tray, under the name. The disclosure brings the caret, the focus ring and, under a finger, its height (the folder's
+   tray, under the name. The summary carries the tray's inset, so the whole painted tray opens the folder and its focus
+   ring follows the tray. The disclosure brings the caret, the focus ring and, under a finger, its height (the folder's
    own minimum is the weaker rule); the cells keep their own type. The two halves part as the folders do when stacked. */
 .storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-1) var(--space-5); margin-top:var(--space-2); }
 .storage-folders > ul { display:grid; align-content:start; gap:var(--space-1); padding:0; margin:0; list-style:none; }
-.storage-folder { padding-inline:var(--space-2); border:1px solid transparent; border-radius:var(--radius-inner); background:var(--surface-tray); }
+.storage-folder { border:1px solid transparent; border-radius:var(--radius-inner); background:var(--surface-tray); }
 .storage-folder-fold > summary { min-height:32px; }
-details.storage-folder-fold > summary { display:grid; grid-template-columns:var(--space-3) 8px minmax(0,1fr) auto 64px; padding-block:var(--space-1); font-weight:400; }
+details.storage-folder-fold > summary { display:grid; grid-template-columns:var(--space-3) 8px minmax(0,1fr) auto 64px; padding:var(--space-1) var(--space-2); font-weight:400; }
 .storage-folder-fold > summary > .storage-key { grid-column:2; }
 .storage-folder-fold > summary > .storage-place-label { grid-column:3; }
 .storage-folder-fold > summary > .storage-place-size { grid-column:4; }
 .storage-folder-fold > summary > .storage-place-delta { grid-column:5; }
-.storage-folder-open { display:grid; gap:2px; padding-block-end:var(--space-2); padding-inline-start:calc(var(--space-3) + 8px + 2 * var(--space-2)); }
+.storage-folder-open { display:grid; gap:2px; padding-block-end:var(--space-2); padding-inline:calc(var(--space-3) + 8px + 3 * var(--space-2)) var(--space-2); }
 .storage-folder-open > * { grid-column:1 / -1; }
 .storage-disk { margin-top:var(--space-3); }
 .storage-cleanup .storage-tray { margin-top:var(--space-3); padding-top:0; border:0; }
