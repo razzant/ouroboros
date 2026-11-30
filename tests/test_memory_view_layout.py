@@ -966,13 +966,15 @@ def test_resident_memory_stays_one_block_where_the_allocator_does_not_act(tmp_pa
     assert marks == [True] * (len(content) - 1) + [case == "child"] and not leaked
 
 
-def test_the_view_fact_reaches_the_cap_info_the_task_context_and_one_event(tmp_path):
+def test_the_view_fact_reaches_the_cap_info_the_task_context_and_one_event(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    from ouroboros import config as cfg
     from ouroboros.memory_inventory import VIEW_TRACE_KEY
     from ouroboros.tools.tool_context import ToolContext
 
     env, memory, _rooms = world(tmp_path)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", memory.drive_root / "settings.json")
     ctx = ToolContext(repo_dir=env.repo_dir, drive_root=memory.drive_root, task_id="tmain", task_metadata={},
                       current_chat_id=1)
     # A known window, pinned as the sibling max_room tests do: the default route's catalogue answer is
@@ -1545,6 +1547,9 @@ def test_a_measured_build_times_each_section_on_its_receipt(tmp_path, monkeypatc
     monkeypatch.setattr("shutil.disk_usage", lambda _path: SimpleNamespace(free=1, total=2))  # free space is dated too
 
     env, memory, _rooms = world(tmp_path)
+    from ouroboros import config as cfg
+
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", memory.drive_root / "settings.json")
     events = memory.drive_root / "logs" / "events.jsonl"
     # A work of the alpha Project is running and has authored its focus: the other conversations name it, and their
     # running-focus lookup has a task to read.

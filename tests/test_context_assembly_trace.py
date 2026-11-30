@@ -316,6 +316,39 @@ def test_the_opened_row_is_located_nowhere_when_another_item_carries_its_words(l
     assert (note['status'], note.get('path')) == ('position_unverified', None), (lane, note)
 
 
+@pytest.mark.parametrize("texts, scanned", [(31, True), (32, False)])
+def test_the_hosts_own_notice_part_takes_none_of_the_parts_the_report_reads(texts, scanned):
+    """Astra r7: before a first turn that opens with an image the host sends its notice as a part of its own
+    (``"own"``). That part takes none of the 32 parts the report reads: an image and 31 texts, and the person's later
+    words, are located on /v1 as on the canonical layout; 33 parts of the person's leave the scan incomplete on both."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm_messages import project_local_system_prefix, project_wire_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,QQ=='}}
+    first = {'role': 'user', 'content': [image, *({'type': 'text', 'text': f'Line {n}'} for n in range(texts))]}
+    later = {'role': 'user', 'content': 'Use the corrected dates.'}
+    system = {'role': 'system', 'content': [{'type': 'text', 'text': 'Guide'}, {'type': 'text', 'text': '## This room\n\nrow'}],
+              STABLE_PREFIX_BLOCKS_KEY: 1}
+    canonical = [system, first, {'role': 'assistant', 'content': 'Okay.'}, later]
+    slot = SimpleNamespace()
+    note_contribution(slot, first, 'attachment_manifest', form='opening_input')
+    note_contribution(slot, later, 'owner_input')
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    local, _moved, notice = project_local_system_prefix(copy.deepcopy(canonical))
+    assert notice['part'] == 'own'
+    layouts = []
+    for messages, fact in ((project_wire_messages(canonical), None), (project_wire_messages(local), notice)):
+        trace = verified_contributions({'messages': messages}, fit.contribution_input, notice=fact)
+        layouts.append(sorted((row['family'], row['status'], row.get('path')) for row in trace['entries']))
+        assert (trace['physical_position_scan'] == 'complete') is scanned, (fact, trace)
+    assert layouts[0] == layouts[1], layouts
+    assert (('owner_input', 'carrier_located', '$.messages[3]') in layouts[1]) is scanned, layouts[1]
+
+
 def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monkeypatch):
     """The local sender's insertion fact rides the per-call target (``wire_layout``) into the attempt's request and the
     sealed manifest (``llm_attempt._candidate_before_dispatch``), where the report locates C's rest inside the notice.

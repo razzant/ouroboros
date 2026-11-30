@@ -877,6 +877,17 @@ test('an unmarked page under a new core owns its refresh: core changes never rel
     }
 });
 
+test('the core\'s own page compares the built-in revision, an explicit unknown included; `sha` only without the field', () => {
+    for (const [prev, revision, connected] of SHA_CASES.filter(([, value]) => value !== undefined)) {
+        for (const sha of ['abc', 'def', '']) {  // the checkout's, deliberately apart from the page's own signal
+            assert.equal(decideServedPage(prev, { sha, served_ui: { source: 'builtin', revision } }, connected, true),
+                decide(prev, revision, connected), `prev=${prev} revision=${revision} sha=${sha}`);
+        }
+    }
+    assert.equal(decideServedPage('abc', { sha: 'def', served_ui: { source: 'builtin', revision: 'abc' } }, true, false), 'keep');
+    assert.equal(decideServedPage('abc', { sha: 'abc', served_ui: { source: 'directory', revision: 'abc' } }, true, true), 'reload_source');
+});
+
 const markedDocument = (content = 'core') => ({
     getElementById: () => null,
     querySelector: (selector) => (selector === 'meta[name="ouroboros-ui-owner"]' && content !== null
@@ -908,8 +919,66 @@ test('post-open: the marked page reloads once into the newly selected interface;
     }
 });
 
+test('post-open: the marked page remembers and compares its own revision while the checkout SHA differs from it', async () => {
+    const env = installEnv([{ body: { sha: 'old', served_ui: { source: 'builtin', revision: 'ui1' } } }]);
+    globalThis.document = markedDocument();
+    const ws = new WS('ws://unused');
+    const answer = async (body) => {
+        env.setFetch(async () => ({ ok: true, status: 200, json: async () => body }));
+        ws._refreshStateAfterOpen(true);
+        await settle();
+    };
+    try {
+        ws._refreshStateAfterOpen(false);
+        await settle();
+        assert.equal(ws._lastSha, 'ui1');
+        await answer({ sha: 'moved', served_ui: { source: 'builtin', revision: 'ui1' } });
+        assert.deepEqual(env.replaced, [], 'a checkout that serves no built-in file is no reload');
+        assert.equal(ws._lastSha, 'ui1');
+        await answer({ sha: 'moved', served_ui: { source: 'builtin', revision: 'ui2' } });
+        assert.match(env.replaced.at(-1), /_ouro_reason=sha-change/, 'new files under an unmoved stamp reload');
+        await answer({ sha: 'moved', served_ui: { source: 'builtin', revision: '' } });
+        assert.match(env.replaced.at(-1), /_ouro_reason=sha-unknown/, 'a known revision that became unknown');
+    } finally {
+        await teardown(ws);
+    }
+});
+
+test('post-open: an explicit unknown revision never borrows the checkout SHA, whatever it does', async () => {
+    const env = installEnv([{ body: { sha: 'abc', served_ui: { source: 'builtin', revision: '' } } }]);
+    globalThis.document = markedDocument();
+    const ws = new WS('ws://unused');
+    try {
+        ws._refreshStateAfterOpen(false);
+        await settle();
+        assert.equal(ws._lastSha, null);
+        env.setFetch(async () => ({ ok: true, status: 200, json: async () => ({ sha: 'def', served_ui: { source: 'builtin', revision: '' } }) }));
+        ws._refreshStateAfterOpen(true);
+        await settle();
+        assert.deepEqual(env.replaced, []);
+        assert.equal(ws._lastSha, null);
+    } finally {
+        await teardown(ws);
+    }
+});
+
+test('recovery: the probe decides on the built-in revision, not on the checkout SHA', async () => {
+    const env = installEnv([{ body: { sha: 'abc', served_ui: { source: 'builtin', revision: 'ui2' } } }]);
+    globalThis.document = markedDocument();
+    const ws = new WS('ws://unused');
+    try {
+        Object.assign(ws, { _wasConnected: true, _lastSha: 'abc' });
+        ws._scheduleUiRecovery('socket-disconnect', 0);
+        await waitFor(() => env.replaced.length === 1, 'revision reload');
+        assert.equal(env.fetchCalls(), 1);
+        assert.match(env.replaced[0], /_ouro_reason=sha-change/);
+    } finally {
+        await teardown(ws);
+    }
+});
+
 test('post-open: an unmarked page under a new core stays on a changed SHA and remembers it', async () => {
-    const env = installEnv([{ body: { sha: 'def', served_ui: { source: 'builtin' } } }]);
+    const env = installEnv([{ body: { sha: 'def', served_ui: { source: 'builtin', revision: 'ui9' } } }]);
     const ws = new WS('ws://unused');
     try {
         ws._lastSha = 'abc';

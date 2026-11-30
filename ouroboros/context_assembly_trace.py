@@ -620,9 +620,10 @@ def _indexed_contributions(candidate, notice=None):
         elif key := _carry(row):
             index[key].append(f'$.{field}[{i}]')
         content = row.get('content')
-        if isinstance(content, list):
-            omitted_parts += max(0, len(content) - _CONTRIBUTION_PARTS)
-            for j, part in enumerate(content[:_CONTRIBUTION_PARTS]):
+        if isinstance(content, list):  # the host's own notice part takes none of the task's parts (Astra r7)
+            own = int(opened is not None and opened[0] == i and notice.get('part') == 'own')
+            omitted_parts += max(0, len(content) - own - _CONTRIBUTION_PARTS)
+            for j, part in enumerate(content[own:own + _CONTRIBUTION_PARTS], start=own):
                 if isinstance(part, dict) and part.get('type') == 'tool_result' and (key := _carry(part)):
                     index[key].append(f'$.{field}[{i}].content[{j}]')
     return index, omitted_parts == 0, omitted_parts, opened

@@ -421,16 +421,30 @@ def get_context_mode() -> str:
 
     Future tasks see a new choice; an active TaskSettingsSnapshot stays captured.
     """
-    default_val = str(SETTINGS_DEFAULTS["OUROBOROS_CONTEXT_MODE"])
-    return normalize_context_mode(runtime_setting("OUROBOROS_CONTEXT_MODE", default_val) or default_val)
+    raw = runtime_setting("OUROBOROS_CONTEXT_MODE", "")
+    if raw:
+        return normalize_context_mode(raw)
+    snap = _settings_integrity._TASK_SETTINGS.get()
+    if snap is not None and snap.settings.get("OUROBOROS_CONTEXT_MODE"):
+        return normalize_context_mode(snap.settings["OUROBOROS_CONTEXT_MODE"])
+    default_val = str(defaults_for_settings_document(SETTINGS_PATH.exists())["OUROBOROS_CONTEXT_MODE"])
+    return normalize_context_mode(_settings_file_value("OUROBOROS_CONTEXT_MODE", default_val))
 
 
 def get_owner_context_mode() -> str:
-    """Keep legacy auto-Low provenance distinct from an explicit context choice."""
+    """Keep legacy auto-Low provenance distinct from an explicit or fresh-install context choice."""
     mode = get_context_mode()
     if mode != "low":
         return mode
-    return "low" if owner_declared_low(runtime_setting("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "")) else "max"
+    if owner_declared_low(runtime_setting("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "")):
+        return "low"
+    snap = _settings_integrity._TASK_SETTINGS.get()
+    if snap is not None:
+        return "low" if not snap.environ.get("OUROBOROS_CONTEXT_MODE") else "max"
+    if not runtime_setting("OUROBOROS_CONTEXT_MODE", ""):
+        present = SETTINGS_PATH.exists()
+        return "low" if owner_declared_low(_settings_file_value("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "" if present else "false")) else "max"
+    return "max"
 
 
 def _settings_file_value(key: str, default: str) -> str:
@@ -451,7 +465,9 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
     restores Max; Max+false is the non-lowering compatibility migration."""
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro"):
         return
-    previous_mode = normalize_context_mode(_settings_file_value("OUROBOROS_CONTEXT_MODE", "max"))
+    present = SETTINGS_PATH.exists()
+    default_mode = str(defaults_for_settings_document(present)["OUROBOROS_CONTEXT_MODE"])
+    previous_mode = normalize_context_mode(_settings_file_value("OUROBOROS_CONTEXT_MODE", default_mode))
     next_mode = normalize_context_mode(settings.get("OUROBOROS_CONTEXT_MODE", previous_mode))
     if VALID_CONTEXT_MODES.index(next_mode) < VALID_CONTEXT_MODES.index(previous_mode) and not allow_context_lowering:
         raise PermissionError(
@@ -460,7 +476,7 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
         )
     if allow_context_lowering or "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in settings:
         return
-    previous_flag = _settings_file_value("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "")
+    previous_flag = _settings_file_value("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "" if present else "false")
     if (next_mode == "low" and owner_declared_low(settings["OUROBOROS_CONTEXT_MODE_AUTO_LOW"])
             and not owner_declared_low(previous_flag)):
         raise PermissionError(
@@ -483,13 +499,29 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
     persist_write_receipts(DATA_DIR, settings, SETTINGS_PATH)  # the review-pool receipts THIS write owes, before the pre-image goes
     authored = set(authored_keys or ())
     unauthored = unauthored_saved_choices(settings, stored, authored)
+    doc_defaults = defaults_for_settings_document(True)
+    env_context = stored is None and "OUROBOROS_CONTEXT_MODE" not in authored and any(
+        k in os.environ for k in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW")
+    )
+    if "OUROBOROS_CONTEXT_MODE" not in settings:
+        if stored is None and not env_context:
+            settings = {"OUROBOROS_CONTEXT_MODE": "low", "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false", **settings}
+        elif isinstance(stored, dict) and "OUROBOROS_CONTEXT_MODE" in stored:
+            carried = {"OUROBOROS_CONTEXT_MODE": stored["OUROBOROS_CONTEXT_MODE"]}
+            if "OUROBOROS_CONTEXT_MODE_AUTO_LOW" in stored and "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in settings:
+                carried["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = stored["OUROBOROS_CONTEXT_MODE_AUTO_LOW"]
+            settings = {**carried, **settings}
+    carry_fresh_low = (stored is None and not env_context
+                       and settings.get("OUROBOROS_CONTEXT_MODE") == "low")
     prepared = {k: v for k, v in settings.items() if k not in unauthored and not (
+        env_context and k in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW")
+    ) and not (
         k in _DISK_AUTHORED_SETTINGS and k not in authored and not _settings_file_value(k, "")
         and not (
             k == "OUROBOROS_CONTEXT_MODE_AUTO_LOW"
-            and _settings_file_value("OUROBOROS_CONTEXT_MODE", "")
+            and (carry_fresh_low or "OUROBOROS_CONTEXT_MODE" in authored or _settings_file_value("OUROBOROS_CONTEXT_MODE", ""))
         )
-        and str(v) == str(SETTINGS_DEFAULTS.get(k, "")))}
+        and str(v) == str(doc_defaults.get(k, "")))}
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
     _guard_safety_configuration(prepared, owner_write=allow_safety_lowering)

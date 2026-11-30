@@ -440,7 +440,8 @@ def run_parallel_review(
                     # the tool boundary: it outlives the author's compaction of this
                     # raw return. The repository root is the one the wave's attempt binds.
                     queue_review_history_context(ctx, family="commit",
-                                                 repo_root=subject.spec.root if subject is not None else ctx.repo_dir)
+                                                 repo_root=subject.spec.root if subject is not None else ctx.repo_dir,
+                                                 record_id=str(getattr(ctx, "_current_review_record_id", "") or ""))
     block_reason = getattr(ctx, "_last_review_block_reason", "critical_findings")
     advisory_post = list(getattr(ctx, "_review_advisory", []))
     advisory = [a for a in advisory_post if a not in _advisory_snapshot_before]

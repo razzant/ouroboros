@@ -33,6 +33,9 @@ export function renderConfirmDialogDetails(details) {
 export function openConfirmDialog({
     title,
     body,
+    // With `bodyParams`, `body` is a template `fmt` fills (`Delete “{name}”?`): the translation memory is asked for the
+    // template, and the values (a name someone gave) stand in it as written.
+    bodyParams = null,
     details = null,
     // Caller-rendered rich content above the body: `mount(container, dialog)` fills the
     // container (the caller's own sanitizing renderer) and may return a disposer,
@@ -65,7 +68,7 @@ export function openConfirmDialog({
                 </div>
                 <div class="ui-modal-body">
                     ${content?.mount ? `<div class="confirm-dialog-content-frame"><section class="confirm-dialog-content" data-confirm-content tabindex="0" aria-label="${escapeHtml(String(content.label || 'Details'))}"></section></div>` : ''}
-                    <p>${escapeHtml(body || 'Continue?')}</p>
+                    <p data-confirm-body>${bodyParams ? '' : escapeHtml(body || 'Continue?')}</p>
                     ${renderConfirmDialogDetails(details)}
                     ${!input ? '' : Array.isArray(choices)
                         ? `<select class="ui-control files-modal-input confirm-dialog-input" data-confirm-input aria-labelledby="confirm-dialog-title">${choices.map((choice) => `<option value="${escapeHtml(String(choice?.value ?? ''))}">${escapeHtml(String(choice?.label ?? choice?.value ?? ''))}</option>`).join('')}</select>`
@@ -77,6 +80,14 @@ export function openConfirmDialog({
                 </div>
             </div>
         `;
+        // Words filled from a template (`bodyParams`, a content's label with `params`) are the dialog's own: the overlay
+        // never reads them, since they hold what someone named. Another interface language or dictionary says them
+        // again in place from the template and its values: only their text is written, so a field's words, its
+        // selection and the keyboard stay, and the translation memory is asked for the template, never the name.
+        const filled = new Map();  // element → [template, params]
+        const fill = (element, key, params) => { filled.set(element, [key, params]); fmtInto(element, key, params); };
+        const resay = () => { for (const [element, [key, params]] of filled) fmtInto(element, key, params); };
+        if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
         let settled = false;
         let disposeFocus = null;
         let disposeContent = null;
@@ -85,6 +96,7 @@ export function openConfirmDialog({
             if (settled) return;
             settled = true;
             document.removeEventListener('keydown', onKey);
+            globalThis.window?.removeEventListener?.('ouro:language-changed', resay);
             if (activeDialog === backdrop) activeDialog = null;
             if (activeClose === cancel) activeClose = null;
             disposeFocus?.();
@@ -118,12 +130,14 @@ export function openConfirmDialog({
             }
         };
         document.addEventListener('keydown', onKey);
+        globalThis.window?.addEventListener?.('ouro:language-changed', resay);
         document.body.appendChild(backdrop);
         if (content?.mount) {
             const ok = backdrop.querySelector('[data-confirm-ok]');
             const disposer = content.mount(backdrop.querySelector('[data-confirm-content]'), {
                 setConfirmLabel(words, params = null) {
-                    if (params) { fmtInto(ok, words, params); return; }
+                    if (params) { fill(ok, words, params); return; }
+                    filled.delete(ok);
                     delete ok.dataset.i18nFmt;  // plain words again: the overlay's, as the first label was
                     ok.textContent = String(words || confirmLabel);
                 },

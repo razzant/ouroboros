@@ -1769,22 +1769,22 @@ def test_terminal_bench_metadata_declares_all_assisting_models(monkeypatch):
     assert meta.count("model_name:") >= 3
 
 
-def test_terminal_bench_adapter_defaults_to_required_acceptance_review(tmp_path):
+def test_terminal_bench_adapter_defaults_to_auto_acceptance_review(tmp_path):
     import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
 
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path)
     env = agent._container_env()
-    assert env["OUROBOROS_TASK_REVIEW_MODE"] == "required"
+    assert env["OUROBOROS_TASK_REVIEW_MODE"] == "auto"
     assert env["OUROBOROS_MODEL_LIGHT"] == "google/gemini-3.5-flash"
 
     agent = tb_agent.OuroborosTerminalBenchAgent(
         logs_dir=tmp_path,
-        task_review_mode="auto",
+        task_review_mode="required",
         ouroboros_model="openai/gpt-5.5",
         ouroboros_light_model="google/gemini-3.5-flash",
     )
     env = agent._container_env()
-    assert env["OUROBOROS_TASK_REVIEW_MODE"] == "auto"
+    assert env["OUROBOROS_TASK_REVIEW_MODE"] == "required"
     assert env["OUROBOROS_MODEL"] == "openai/gpt-5.5"
     actor = json.loads(env["OUROBOROS_SUBAGENTS"])["items"][0]["route"]
     assert actor == {"kind": "api_model", "target_id": "openai/gpt-5.5"}
@@ -2089,10 +2089,10 @@ def test_terminal_bench_adapter_refuses_container_secret_injection_by_default(tm
 
 
 def test_terminal_bench_task_body_uses_top_level_actor_id():
-    adapter = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "harbor_installed_agent.py").read_text(encoding="utf-8")
-    assert '"actor_id": "harbor-terminal-bench"' in adapter
-    assert '"metadata": {{"source": "terminal-bench", "delegation_role": "root"}}' in adapter
-    assert '"metadata": {{"actor_id": "harbor-terminal-bench"' not in adapter
+    runner = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py").read_text(encoding="utf-8")
+    assert '"actor_id": "harbor-terminal-bench"' in runner
+    assert '"metadata": {"source": "terminal-bench", "delegation_role": "root"}' in runner
+    assert '"metadata": {"actor_id": "harbor-terminal-bench"' not in runner
 
 
 @pytest.mark.skipif(not _BASH_CAPTURE_AVAILABLE, reason="capture_patch.sh is a POSIX shell helper; Python wrappers are covered separately")
@@ -3358,12 +3358,15 @@ def test_terminal_bench_adapter_quotes_hostile_workspace_dir(tmp_path):
     assert f"workspace_dir={quoted}" in git_command
     assert "cd \"$workspace_dir\"" in git_command
     runner_command = environment.calls[-1]["command"]
-    runner = runner_command.split("cat > /tmp/run_ouroboros_task.py <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-    assert f'"workspace_root": {json.dumps(hostile)}' in runner
-    assert '"service_teardown": "keep"' in runner
-    assert 'task_body["timeout_sec"] = task_timeout' in runner
-    assert "task_timeout = 795" in runner  # 900 - _DEADLINE_SAFETY_SEC (105)
-    compile(runner, "run_ouroboros_task.py", "exec")
+    assert "container_task_runner.py run" in runner_command
+    assert hostile not in runner_command.splitlines()[-1]  # never shell-interpolated onto the runner command line
+    runner_cfg = json.loads((tmp_path / "runner-config.json").read_text(encoding="utf-8"))
+    assert runner_cfg["workspace_dir"] == hostile
+    assert 790 <= runner_cfg["task_timeout"] <= 795  # 900 - _DEADLINE_SAFETY_SEC (105)
+    runner_src = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py").read_text(encoding="utf-8")
+    assert '"service_teardown": "keep"' in runner_src
+    assert 'task_body["timeout_sec"] = task_timeout' in runner_src
+    compile(runner_src, "container_task_runner.py", "exec")
 
 
 def test_terminal_bench_run_tb_validates_leaderboard_methodology():
@@ -3412,7 +3415,7 @@ def test_terminal_bench_run_tb_builds_required_agent_kwargs(tmp_path, monkeypatc
     assert agent_cfg["import_path"] == AGENT_IMPORT
     assert agent_cfg["model_name"] == "ouroboros-openai-gpt-5.5"
     kw = agent_cfg["kwargs"]
-    assert kw["task_review_mode"] == "required"
+    assert kw["task_review_mode"] == "auto"
     assert kw["ouroboros_light_model"] == "google/gemini-3.5-flash"
     assert kw["disable_agent_web"] is True
     # Effort labeling: OUROBOROS_EFFORT_TASK becomes the declared submission
@@ -4274,6 +4277,15 @@ def test_bench_template_scaffold_defaults_v655(tmp_path):
     assert "view_image" not in web_off
     agent.disable_agent_web = False
     assert agent._disabled_tools() == ["claude_code_edit", "schedule_subagent"]
+    allowing = OuroborosTerminalBenchAgent(
+        logs_dir=tmp_path, model_name="test", allow_subagents="true",
+        host_settings_path=str(tmp_path / "settings.json"),
+    )
+    assert allowing._disabled_tools()[-1] == "claude_code_edit"
+    assert "schedule_subagent" not in allowing._disabled_tools()
+    assert set(_WEB_TOOLS) <= set(allowing._disabled_tools())
+    allowing.disable_agent_web = False
+    assert allowing._disabled_tools() == ["claude_code_edit"]
     assert OuroborosTerminalBenchAgent._DEADLINE_SAFETY_SEC == 105
 
     bench_root = _pathlib.Path(__file__).resolve().parents[1] / "devtools" / "benchmarks"
