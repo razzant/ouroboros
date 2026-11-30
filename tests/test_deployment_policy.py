@@ -636,6 +636,7 @@ def test_boot_autostart_starts_exactly_the_bound_local_server(install, monkeypat
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": LOCAL}}})
     starts: list = []
     manager = SimpleNamespace(is_running=False, get_status=lambda: "offline", check_runtime=lambda: True,
+                              claim_launch=lambda: True, release_launch=lambda: None,
                               download_model=lambda source, filename: f"/models/{filename}",
                               start_server=lambda path, **kw: starts.append((path, kw)))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
@@ -753,6 +754,7 @@ def test_only_the_bound_local_server_starts_for_a_local_checker(install, monkeyp
                                       "safety": {"min_coverage": "full", "checker": checker}})
     effects: list = []
     manager = SimpleNamespace(is_running=False, get_status=lambda: "offline",
+                              claim_launch=lambda: True, release_launch=lambda: None,
                               check_runtime=lambda: effects.append("probe") or True,
                               download_model=lambda source, _filename: effects.append(("download", source)) or source,
                               start_server=lambda path, **kw: effects.append(("start", path, kw["port"], kw["chat_format"])),

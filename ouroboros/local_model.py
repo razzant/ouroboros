@@ -157,24 +157,41 @@ class LocalModelManager:
         self._panic_requested = False
         self._stopping: set = set()  # children a stop detached and still awaits: Panic's request reaches them
         self._stop_pending: Optional[subprocess.Popen] = None  # the server a Stop ends: the manager's until it exits
+        self._starting: Optional[subprocess.Popen] = None  # the server whose start its health wait settles (A5)
+        self._launch_claim = threading.Lock()  # one launch at a time: Start and autostart hold it to its start (A5)
 
     def get_status(self) -> str:
         proc = self._proc
         # A start's end is its health wait's to record (and to start again on the processor), never a status read's.
-        if proc is not None and self._status != "loading" and proc.poll() is not None:
+        if proc is not None and proc is not self._starting and self._status != "loading" and proc.poll() is not None:
             self._record_process_exit(proc)
         return self._status
+
+    def claim_launch(self) -> bool:
+        """One launch at a time (Astra r7 A5): True lets its caller check the runtime, list and download the files and
+        start, and it calls ``release_launch`` once ``start_server`` has returned or failed; False while another
+        launch does any of that, loads or runs. It never waits for another launch: the gateway asks on its loop."""
+        if not self._launch_claim.acquire(blocking=False):
+            return False
+        if self.get_status() not in ("ready", "downloading", "loading"):
+            return True
+        self._launch_claim.release()
+        return False
+
+    def release_launch(self) -> None:
+        self._launch_claim.release()
 
     def _record_process_exit(self, proc: Optional[subprocess.Popen]) -> None:
         """The one record of an exited server, written only while ``proc`` is still the manager's (after a stop or a
         newer start nothing is): its code, the log its own drain read, for a start the words of ``exit_words``. Only a
         start, recorded by its health wait, waits for that drain (0.5 s at most); a later end, read on the event loop,
         keeps the log already read. An Auto start whose GPU start failed (``gpu_start_failed``) starts once more on the
-        processor, its reason in ``gpu.note``. The end of a server a Stop is ending is that Stop's (``stop_server``)."""
+        processor, its reason in ``gpu.note``: that right is this server's own start (``_starting``), whatever the
+        status says meanwhile (Astra r7 A5). The end of a server a Stop is ending is that Stop's (``stop_server``)."""
         with self._lock:
             if proc is None or self._proc is not proc or proc is self._stop_pending:
                 return
-            drain, starting = self._stderr_thread, self._status == "loading"
+            drain, starting = self._stderr_thread, proc is self._starting
         if starting and drain is not None:
             drain.join(timeout=0.5)  # the drain keeps the log only once it reads the end of the pipe
         with self._lock:
@@ -593,6 +610,7 @@ class LocalModelManager:
                            if isinstance(error, FileNotFoundError)
                            else f"Could not start the local model server: {error}")
             raise RuntimeError(self._error) from error
+        self._starting = proc  # its health wait records its end, and only that end may start it on the processor
         if self._panic_requested:
             self.panic_stop(request_only=True)
         try:  # the session's custody row; one that cannot be written never stops the start
@@ -651,7 +669,7 @@ class LocalModelManager:
                         except Exception:
                             self._service_binding = None
                             log.warning("Local model service binding unavailable; health remains ready", exc_info=True)
-                        self._status = "ready"
+                        self._status, self._starting = "ready", None
                         self._applied_settings = dict(self._launch_settings)
                         self._context_length = health.get("context_length") or self._serving_context_length
                         self._model_name = health.get("model_name", "")
@@ -675,6 +693,7 @@ class LocalModelManager:
             if self._proc is not proc or proc is self._stop_pending:
                 return  # a Stop took it over
             limit = f"The local model did not become ready within {timeout:.0f} seconds"
+            self._starting = None  # the limit ended its start: one that outlived the kill ends in a status read
             self._gpu_note = self._gpu_note.removesuffix(SKIP_GPU_STEP)  # an ended start needs no next step (C1, N1)
             if proc.poll() is None:  # it outlived the kill: it still holds its memory and port
                 self._status, self._error = "error", f"{limit} and did not stop when it was killed."
@@ -699,8 +718,9 @@ class LocalModelManager:
             self.stop_server()
         return requests
 
-    def stop_server(self) -> None:
-        """Stop the local model server subprocess and any ongoing install."""
+    def stop_server(self) -> Optional[str]:
+        """Stop the local model server subprocess and any ongoing install; the error when the server outlived its kill
+        (Stop then answers it, never ``stopped``: Astra r7), else None."""
         # Abort install even before _install_proc exists.
         self._install_cancelled.set()
         for child in self._stopping.copy():  # an earlier stop's child that exited after that stop's poll goes now
@@ -730,20 +750,24 @@ class LocalModelManager:
             self._forget_settled(install_proc)
 
         if proc is None:
-            return
+            return None
         self._end(proc)
         with self._lock:
+            if self._proc is proc and proc.poll() is None:  # it outlived the kill: it still holds its memory and port,
+                # and stays this Stop's, so a late answer of its readiness check never publishes it ready (Astra r7)
+                failure = "The local model server did not stop when it was killed"
+                self._status, self._error = "error", f"{failure}."
+                return failure
             if self._stop_pending is proc:
                 self._stop_pending = None
-            if self._proc is proc and proc.poll() is None:  # it outlived the kill: it still holds its memory and port
-                self._status, self._error = "error", "The local model server did not stop when it was killed."
-            elif self._proc is proc:
+            if self._proc is proc:
                 self._go_offline()
         if binding is not None and proc.poll() is not None:
             from ouroboros.config import DATA_DIR
             from ouroboros.server_process import clear_service_binding
 
             clear_service_binding(DATA_DIR, "local_model", binding)
+        return None
 
     def _go_offline(self) -> None:
         """Forget the launch: no process, offline, nothing of it shown (the caller holds the lock)."""

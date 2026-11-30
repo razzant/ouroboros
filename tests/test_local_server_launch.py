@@ -157,6 +157,7 @@ def test_a_caller_that_just_checked_the_runtime_starts_without_a_second_check(mo
     assert probes == [local_model.GPU_PROBE] and _served(launch) == "-1"
     checks, started = [], []
     manager = SimpleNamespace(is_running=False, get_status=lambda: "offline",
+                              claim_launch=lambda: True, release_launch=lambda: None,
                               check_runtime=lambda: checks.append(True) or True,
                               download_model=lambda source, filename: "/models/fixture.gguf",
                               start_server=lambda path, **kwargs: started.append(kwargs))
@@ -194,6 +195,7 @@ def test_a_blank_or_malformed_launch_number_reads_its_default_everywhere(monkeyp
 
     started = []
     manager = SimpleNamespace(is_running=False, get_status=lambda: "offline", check_runtime=lambda: True,
+                              claim_launch=lambda: True, release_launch=lambda: None,
                               download_model=lambda source, filename: source,
                               start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
@@ -219,6 +221,7 @@ def test_a_fresh_install_defaults_to_every_layer_on_a_gpu(monkeypatch):
 
     started = []
     manager = SimpleNamespace(is_running=False, get_status=lambda: "offline", check_runtime=lambda: True,
+                              claim_launch=lambda: True, release_launch=lambda: None,
                               download_model=lambda source, filename: "/models/fixture.gguf",
                               start_server=lambda path, **kwargs: started.append(kwargs))
     monkeypatch.setattr(local_model, "get_manager", lambda: manager)
@@ -854,6 +857,8 @@ def test_a_new_start_shows_nothing_of_the_last_launchs_gpu_while_it_starts(monke
 def test_the_log_is_kept_as_it_is_read_so_an_end_recorded_first_keeps_it(monkeypatch):
     """Astra r4 advisory 3: a ready server that crashes is recorded by the next status read, maybe before its pipe
     closes; what it already wrote is in that record."""
+    from ouroboros import server_process
+
     manager, _launches, _probes = _launch(monkeypatch)
     proc = manager._proc
     read_end, write_end = os.pipe()
@@ -864,7 +869,9 @@ def test_the_log_is_kept_as_it_is_read_so_an_end_recorded_first_keeps_it(monkeyp
     deadline = time.monotonic() + 5
     while b"GGML_ASSERT" not in manager._stderr_buf and time.monotonic() < deadline:
         time.sleep(0.01)
-    manager._status = "ready"
+    monkeypatch.setattr(manager, "health_check", _ready_health())  # ready as its health wait publishes it (r8)
+    monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: None)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
     proc.poll, proc.returncode = (lambda: -6), -6
     status = manager.status_dict()
     os.close(write_end)
@@ -1102,3 +1109,191 @@ def test_status_and_settings_reads_do_not_wait_for_a_starts_probes():
         read_while_held = list(answers)
     reader.join(5)
     assert read_while_held and read_while_held[0]["status"] == "loading", answers
+
+
+# --- r8: Astra r7 A5 and A4, and its Stop advisory ---
+
+class _Body:
+    def __init__(self, body):
+        self.body = body
+
+    async def json(self):
+        return self.body
+
+
+_REPO_START = {"source": "unsloth/Qwen3.5-9B-GGUF", "filename": "Qwen3.5-9B-Q4_K_M.gguf"}
+
+
+def _a_launch_that_lists_slowly(monkeypatch):
+    """A real manager whose Hugging Face file list waits until ``listed`` is set (``listing`` says it began), with no
+    network, a recording ``Popen`` and a GPU the probe reports; Start and autostart reach this manager."""
+    import sys
+
+    listing, listed, launches = threading.Event(), threading.Event(), []
+
+    def list_repo_files(source):  # the launch waits here, before its status says downloading
+        listing.set()
+        listed.wait(10)
+        return [_REPO_START["filename"]]
+
+    def popen(cmd, **kwargs):
+        launches.append({"cmd": list(cmd), "env": dict(kwargs["env"])})
+        return _StandIn(poll=lambda: None, returncode=None, stderr=None, pid=None, wait=lambda timeout=None: None)
+
+    hub = SimpleNamespace(list_repo_files=list_repo_files, hf_hub_download=lambda **kwargs: "/cache/model.gguf")
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "tqdm.auto", SimpleNamespace(tqdm=object))
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": popen}))
+    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script=local_model.RUNTIME_PROBE: _answer()())
+    manager = local_model.LocalModelManager()
+    for name in ("_drain_stderr", "_wait_for_healthy"):
+        monkeypatch.setattr(manager, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(manager, "check_runtime", lambda: True)
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    return manager, launches, listing, listed
+
+
+@pytest.mark.parametrize("first", ["start", "autostart"])
+def test_a_start_while_another_lists_its_files_gets_409_and_the_first_keeps_its_one_processor_start(
+        monkeypatch, tmp_path, first):
+    """Astra r7 A5: the first launch (a Start from Settings, or boot's autostart) waits for Hugging Face's file list
+    while its status still says offline. A second Start then gets 409 and launches nothing; the first launch's Metal
+    failure starts it once on the processor."""
+    import asyncio
+
+    from ouroboros.gateway import models
+    from ouroboros.local_model_autostart import auto_start_local_model
+
+    manager, launches, listing, listed = _a_launch_that_lists_slowly(monkeypatch)
+    answers = []
+    launcher = threading.Thread(daemon=True, target=(
+        (lambda: answers.append(asyncio.run(models.api_local_model_start(_Body(_REPO_START))))) if first == "start"
+        else (lambda: auto_start_local_model({"LOCAL_MODEL_SOURCE": _REPO_START["source"],
+                                              "LOCAL_MODEL_FILENAME": _REPO_START["filename"]}))))
+    launcher.start()
+    try:
+        assert listing.wait(10) and manager.status_dict()["status"] == "offline"
+        model = tmp_path / "other.gguf"
+        model.write_bytes(b"")
+        second = asyncio.run(models.api_local_model_start(_Body({"source": str(model)})))
+        assert second.status_code == 409 and "already starting" in json.loads(second.body)["error"], second.body
+        assert launches == []
+    finally:
+        listed.set()
+        launcher.join(10)
+    assert not launcher.is_alive() and [_served(launch) for launch in launches] == ["-1"]
+    assert [answer.status_code for answer in answers] == ([200] if first == "start" else [])
+    proc = manager._proc
+    proc.poll, proc.returncode, manager._stderr_buf = (lambda: 1), 1, _GPU_LOG
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1, proc=proc)
+    status = manager.status_dict()
+    assert [_served(launch) for launch in launches] == ["-1", "0"] and status["status"] == "loading", status
+    assert manager.claim_launch() is False  # the processor start loads: still one launch
+    manager._proc = None
+
+
+def test_a_start_whose_request_goes_away_keeps_its_launch_and_its_claim_to_the_end(monkeypatch, tmp_path):
+    """Astra r5 C4 with r7 A5: the request of the first Start goes away (its handler is cancelled) while its launch
+    lists the files. The launch still downloads and starts, and it holds the one launch until then: a second Start
+    meanwhile gets 409, and once the first has started nothing of its claim is left."""
+    import asyncio
+
+    from ouroboros.gateway import models
+
+    manager, launches, listing, listed = _a_launch_that_lists_slowly(monkeypatch)
+    model = tmp_path / "other.gguf"
+    model.write_bytes(b"")
+
+    async def two_starts():
+        first = asyncio.create_task(models.api_local_model_start(_Body(_REPO_START)))
+        try:
+            assert await asyncio.to_thread(listing.wait, 10)
+            first.cancel()  # its request went away while its launch lists the files
+            second = await models.api_local_model_start(_Body({"source": str(model)}))
+        finally:
+            listed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        return second
+
+    second = asyncio.run(two_starts())
+    assert second.status_code == 409 and "already starting" in json.loads(second.body)["error"], second.body
+    assert [_served(launch) for launch in launches] == ["-1"] and manager.status_dict()["status"] == "loading"
+    assert not manager._launch_claim.locked()
+    manager._proc = None
+
+
+def test_the_processor_start_belongs_to_the_launch_whatever_the_status_says(monkeypatch):
+    """Astra r7 A5: the right to the one processor start is the launch's own, never the status's. While the status
+    says something else (another launch's download wrote it), a status read records nothing of the starting server,
+    and its health wait still starts it once on the processor."""
+    manager, launches, _probes = _launch(monkeypatch, exits=True)
+    manager._stderr_buf, manager._status = _GPU_LOG, "downloading"
+    assert manager.status_dict()["status"] == "downloading" and manager._proc is not None
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    assert [_served(launch) for launch in launches] == ["-1", "0"], launches
+
+
+_RECOVERED_GPU_LOG = (b"ggml_metal_buffer_init: error: failed to allocate buffer, size = 9000.00 MiB\n"
+                      b"load_tensors: failed to allocate the layer input device buffer, using host copies\n"
+                      b"ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 9437184000\n")
+
+
+@pytest.mark.parametrize("log, again", [
+    (_RECOVERED_GPU_LOG, False),  # Astra r7 A4's probe: the engine went on after the Metal failure
+    (b"ggml_backend_metal_buffer_type_alloc_buffer: error: failed to allocate buffer, size = 2048.00 MiB\n"
+     b"llama_init_from_model: compute buffer allocation failed, retrying without pipeline parallelism\n"
+     b"ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 2147483648\n", False),
+    (_GPU_LOG, True),  # a fatal Metal failure: nothing after it says the engine went on
+    (b"load_tensors: failed to allocate the layer input device buffer, using host copies\n"
+     b"ggml_backend_metal_buffer_type_alloc_buffer: error: failed to allocate buffer, size = 2048.00 MiB\n"
+     b"llama_init_from_model: failed to allocate compute pp buffers\n", True),  # it failed again after going on
+], ids=["metal-then-host-copies", "metal-then-retrying-without-pipeline", "fatal-metal", "metal-after-going-on"])
+def test_a_gpu_failure_the_engine_went_on_from_starts_nothing_on_the_processor(monkeypatch, log, again):
+    """Astra r7 A4: a GPU failure followed by a line saying the engine went on without it (llama-cpp-python 0.3.38's
+    "using host copies", "retrying without pipeline parallelism") did not end the start. Its end is one attempt with
+    the processor's own error and no GPU words; a fatal GPU failure, with no such line after it, gets exactly one
+    processor start."""
+    manager, launches, _probes = _launch(monkeypatch, exits=True)
+    manager._stderr_buf = log
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    status = manager.status_dict()
+    if again:
+        assert [_served(launch) for launch in launches] == ["-1", "0"] and status["status"] == "loading", status
+        local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)  # the processor start ends too
+        assert len(launches) == 2 and manager.status_dict()["status"] == "error"
+    else:
+        assert len(launches) == 1 and status["status"] == "error" and status["gpu"]["note"] == "", status
+        assert log.decode().strip().splitlines()[-1] in status["error"] and "Layers on the GPU" not in status["error"]
+
+
+def test_a_stop_whose_server_outlives_its_kill_answers_an_error_and_no_late_readiness_publishes_it(monkeypatch):
+    """Astra r7 advisory: the server outlives both waits of a Stop. Stop answers an error, never stopped, and the
+    status says it; a readiness answer that arrives afterwards publishes nothing (no ready, no service binding, no
+    confirmed window). Once the server has exited, Stop again answers stopped."""
+    import asyncio
+
+    from ouroboros import server_process
+    from ouroboros.gateway import models
+
+    manager, _launches, _probes = _launch(monkeypatch)
+    proc, bindings = manager._proc, []
+
+    def outlives(timeout=None):
+        raise subprocess.TimeoutExpired("server", timeout)
+
+    proc.poll, proc.wait = (lambda: None), outlives
+    monkeypatch.setattr(local_model, "terminate_process_tree", lambda child: None)
+    monkeypatch.setattr(local_model, "kill_process_tree", lambda child: None)
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    answer = asyncio.run(models.api_local_model_stop(SimpleNamespace()))
+    assert answer.status_code == 500 and "did not stop when it was killed" in json.loads(answer.body)["error"]
+    assert manager.status_dict()["status"] == "error" and manager._proc is proc
+    monkeypatch.setattr(manager, "health_check", _ready_health())
+    monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: bindings.append(args))
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1, proc=proc)
+    status = manager.status_dict()
+    assert status["status"] == "error" and bindings == [] and not manager.serving_context_evidence()["confirmed"]
+    proc.poll, proc.wait = (lambda: -9), (lambda timeout=None: -9)
+    answer = asyncio.run(models.api_local_model_stop(SimpleNamespace()))
+    assert json.loads(answer.body) == {"status": "stopped"} and manager.status_dict()["status"] == "offline"

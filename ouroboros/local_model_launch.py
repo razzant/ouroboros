@@ -15,13 +15,14 @@ from typing import Any, Callable, Tuple
 GPU_PROBE = "import llama_cpp; print('gpu_offload=%d' % bool(llama_cpp.llama_supports_gpu_offload()))"
 
 # A fatal GPU-backend failure in a server's own log: one line names a GPU backend (llama.cpp's Metal, CUDA, Vulkan or
-# ROCm/HIP) and an allocation or initialisation failure. A processor buffer that could not be allocated
-# (``ggml_backend_cpu_buffer_type_alloc_buffer``) and a warning that goes on with host copies are no GPU failure
-# (Astra r6 A4).
+# ROCm/HIP) and an allocation or initialisation failure, and no line after it says the engine went on without what
+# failed (llama-cpp-python 0.3.38: "..., using host copies", "..., retrying without pipeline parallelism"). A
+# processor buffer that could not be allocated (``ggml_backend_cpu_buffer_type_alloc_buffer``) is no GPU failure
+# (Astra r6/r7 A4).
 _GPU_BACKEND = re.compile(r"metal|cuda|vulkan|vk::|rocm|(?<![a-z])hip", re.I)
 _GPU_FAILURE = re.compile(r"failed to (?:allocate|initiali[sz]e|init\b|create)|unable to allocate"
                           r"|out of (?:device )?memory|outofdevicememory|allocation of size \d+ failed|malloc failed", re.I)
-_GPU_FALLBACK = re.compile(r"host cop|through ram|falling back", re.I)
+_GPU_FALLBACK = re.compile(r"host cop|through ram|falling back|retrying without pipeline", re.I)
 _SHOWN_LOG_CHARS = 500
 
 
@@ -100,11 +101,17 @@ PROCESSOR_NOTE = "the GPU ran out of memory or failed to load it" + SKIP_GPU_STE
 
 
 def gpu_start_failed(log_text: str) -> bool:
-    """Whether a start that loaded layers onto the GPU failed because of the GPU: only a line of its own log that names
-    a GPU backend's allocation or initialisation failure says so. A signal (an external SIGTERM, a kill), an empty
-    log, a processor buffer and a host-copy warning are the errors they are, never a GPU failure."""
-    return any(_GPU_BACKEND.search(line) and _GPU_FAILURE.search(line) and not _GPU_FALLBACK.search(line)
-               for line in log_text.splitlines())
+    """Whether a start that loaded layers onto the GPU failed because of the GPU: a line of its own log names a GPU
+    backend's allocation or initialisation failure, and no line after it says the engine went on without what failed
+    (Astra r7 A4). A signal (an external SIGTERM, a kill), an empty log, a processor buffer and a GPU failure the engine
+    went on from are the errors they are, never a GPU failure."""
+    failed = False
+    for line in log_text.splitlines():  # the last GPU word decides
+        if _GPU_FALLBACK.search(line):
+            failed = False  # the engine went on: no failure before this line ended the start
+        elif _GPU_BACKEND.search(line) and _GPU_FAILURE.search(line):
+            failed = True
+    return failed
 
 
 def on_processor(cmd: list) -> list:
