@@ -123,7 +123,7 @@ def retained_run_facts(root: Any, row: Any) -> dict:
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.delegate_collection import capture_projection
     from ouroboros.delegate_continuation import terminal_continuity
-    from ouroboros.delegate_output import engine_locator, staged_source_path
+    from ouroboros.delegate_output import engine_locator, recorded_engine_locator, staged_source_path
 
     facts: dict = {"owner_task_id": row.task_id, "invocation_id": row.invocation_id,
         "route_id": row.route_id, "reason": row.terminal_reason, "superseded_by": row.superseded_by,
@@ -150,7 +150,7 @@ def retained_run_facts(root: Any, row: Any) -> dict:
             actor_tid = str(row.terminal_source.get("task_id") or row.task_id)
             detail = json.loads(read_actor_source_bytes(root, actor_tid, row.terminal_source))
             summary = custody.summary_of(detail)
-            if not row.engine_locator:  # SETTLED records its own; an unsettled run has only this read-back
+            if not recorded_engine_locator(row):  # no locator in settlement or its later collection receipt
                 facts["engine_locator"] = engine_locator(detail)
             continuity = terminal_continuity(row.run_id, summary)
             if continuity:
@@ -205,10 +205,10 @@ def _enriched(root: Any, rows: Any, state: Mapping[str, Any], *, owner_task_id: 
 
 def _merge_run_row(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict:
     """Keep published locators/digests and verified facts when a recapture degrades."""
+    from ouroboros.delegate_output import carried_locators, same_observation
     from ouroboros.delegate_terminal import _RECEIPT_LOCATOR_KEYS, _keep_published_outputs
 
-    merged = _keep_published_outputs(
-        {**new, **{key: old[key] for key in _RECEIPT_LOCATOR_KEYS if key in old and key not in new}}, old)
+    merged = _keep_published_outputs(carried_locators(new, old, _RECEIPT_LOCATOR_KEYS), old)
     # Locator preservation ignores malformed references; retain their diagnostics too.
     for key in ("other_staged_outputs", "other_terminal_observations"):
         kept = list(merged.get(key) or [])
@@ -225,12 +225,13 @@ def _merge_run_row(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict:
     gaps = list(merged.get("gaps") if isinstance(merged.get("gaps"), list) else [])
     if "custody_snapshot_unavailable" in gaps:
         # These facts were observed earlier, not reverified by the failed read.
-        for key, value in old.items():
-            merged.setdefault(key, value)
+        for key, value in old.items():  # an engine locator only beside the same observation
+            if key != "engine_locator" or same_observation(merged, old):
+                merged.setdefault(key, value)
     if "terminal_observation_unavailable" in gaps:
         for key in ("answer_preview", "answer_preview_omitted_chars", "engine_locator",
                     "engine_continuity", "output_terminal_sha256"):
-            if key in old and key not in merged:
+            if key in old and key not in merged and (key != "engine_locator" or same_observation(merged, old)):
                 merged[key] = old[key]
         if merged.get("output_state") in (None, "unknown", "not_captured") and old.get("output_state"):
             merged["output_state"] = old["output_state"]

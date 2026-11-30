@@ -320,6 +320,75 @@ test('a clean fallback refresh takes a new saved context window', async (t) => {
     } finally { editor.destroy(); }
 });
 
+test('a remote source the owner chose is kept while the local catalog and the computers arrive late, in either order', async (t) => {
+    // #3839: source pickers show sources as they arrive. A role on a computer's engine (`claudexor@<engine>::`, its one
+    // home) must stay chosen whichever read lands first, and a role page's Save body must not lose it or its pin.
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const value = 'claudexor@vps::codex=gpt-6-remote';
+    const local = (editor) => {
+        const sources = { read_state: 'ok', model_sources: [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }] };
+        editor.adoptSources(sources);
+        editor.adoptCatalog({ ...sources, items: [{ id: 'gpt-local', value: 'claudexor::codex=gpt-local' }] });
+    };
+    const remote = (editor) => editor.adoptRemoteEngines([{ name: 'vps', label: 'build-box', state: 'connected', accounts_state: 'ok',
+        accounts: [{ harness_id: 'codex', profile_id: 'remote-main', label: 'remote-main', enabled: true, verification: 'passed' }],
+        sources: [{ id: 'codex', label: 'Codex', credentialHarness: 'codex',
+            models: [{ id: 'gpt-6-remote', label: 'gpt-6-remote', value }] }] }]);
+    for (const [index, order] of [[local, remote], [remote, local]].entries()) {
+        const host = new Stub(); host.id = `roles-late-${index}`; env.document.body.append(host);
+        const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, only: { slot: 'main', index: 0 },
+            store: { snapshot: {}, accountsKnown: true } });
+        const chosen = () => host.querySelector('[data-model-role-source]').querySelectorAll('option')
+            .filter((node) => node.hasAttribute('selected')).map((node) => node.getAttribute('value'));
+        try {
+            editor.load({ OUROBOROS_MODEL: value, OUROBOROS_MODEL_ACCOUNTS: { main: 'remote-main' } }, contract);
+            assert.deepEqual(chosen(), ['remote:vps:codex'], 'before anything is read: kept, "not checked"');
+            for (const arrive of order) {
+                arrive(editor);
+                assert.deepEqual(chosen(), ['remote:vps:codex'], `${index}: still chosen after ${arrive === local ? 'the local' : 'the computers\''} read`);
+                // Its pin rides the save with it and no key of this computer binds it, so Main's Ultrafast save on it is
+                // never refused as a key that could not be verified.
+                assert.deepEqual([editor.entry().value, editor.entry().account, editor.entry().revision], [value, 'remote-main', '']);
+            }
+            const options = host.querySelector('[data-model-role-source]').querySelectorAll('option').map((node) => node.getAttribute('value'));
+            assert.ok(options.includes('subscription:codex') && options.filter((option) => option === 'remote:vps:codex').length === 1,
+                'the local source joins the list beside it, never in its place, and the remote one is listed once');
+            await settle();
+        } finally { editor.destroy(); }
+    }
+});
+
+test('a computer\'s engine is offered to Main alone, and Main\'s note says what it tries when that computer is unreachable', async (t) => {
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const engines = [{ name: 'vps', label: 'build-box', state: 'connected', sources: [{ id: 'codex', label: 'Codex', models: [] }] }];
+    let serial = 0;
+    const offered = (slot, settings) => {
+        const host = new Stub(); host.id = `roles-only-${slot}-${serial += 1}`; env.document.body.append(host);
+        const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, only: { slot, index: 0 }, store: { snapshot: {}, accountsKnown: true } });
+        editor.load(settings, contract);
+        editor.adoptRemoteEngines(engines);
+        const values = host.querySelector('[data-model-role-source]').querySelectorAll('option').map((node) => node.getAttribute('value'));
+        const status = host.querySelector('[data-model-role-status]')?.textContent || '';
+        editor.destroy();
+        return { values, status };
+    };
+    const main = offered('main', { OUROBOROS_MODEL: 'claudexor@vps::codex=gpt-6', OUROBOROS_MODEL_FALLBACKS: 'openai::gpt-5.5, openrouter::z-ai/glm-5.3' });
+    assert.ok(main.values.includes('remote:vps:codex'));
+    assert.match(main.status, /If build-box is unreachable, Main tries: gpt-5\.5, glm-5\.3\./);
+    const alone = offered('main', { OUROBOROS_MODEL: 'claudexor@vps::codex=gpt-6' });
+    assert.match(alone.status, /If build-box is unreachable, Main(&#39;|')s next turn is refused \(no fallback models set\)\./);
+    for (const slot of ['light', 'fallback']) {
+        assert.ok(!offered(slot, { OUROBOROS_MODEL: 'openai::m', OUROBOROS_MODEL_LIGHT: 'openai::l', OUROBOROS_MODEL_FALLBACKS: 'openai::f' })
+            .values.some((value) => String(value).startsWith('remote:')), `${slot}: the server refuses it there (remote_route_role_invalid)`);
+    }
+    const saved = offered('light', { OUROBOROS_MODEL: 'openai::m', OUROBOROS_MODEL_LIGHT: 'claudexor@vps::codex=x' });
+    assert.ok(saved.values.includes('remote:vps:codex'), 'a saved one stays chosen, never silently rewritten');
+    assert.match(saved.status, /^Only Main may answer on another computer/);
+    await settle();
+});
+
 /* --- a role's Processing follows its own route as it is bound (DESIGN "Composer owner controls", the tier strip) --- */
 
 // Codex with two accounts as one read gives them: `home` lists Ultrafast for gpt-6-astra, `work` does not; the
@@ -570,6 +639,57 @@ test('no other role may hold Ultrafast, and the whole list of roles keeps each r
     editor.load({ ...MAIN_ON_CODEX, OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'ultrafast', light: 'ultrafast' } }, contract);
     assert.match(editor.validate(), /^Light/, 'Main\'s stored Ultrafast is valid wherever the roles are edited');
     editor.destroy();
+});
+
+// One role's model field typed into as the chooser receives inputs: each a text, or [text, the event's own fields] (a
+// pick's `detail`, a paste's `inputType`). Back come the role's value and account as its Save writes them.
+function typingInto(page) {
+    const field = page.host.querySelector('[data-model-role-model]'), doc = field.ownerDocument;
+    // Every input opens the chooser; this stub has no layout, so its popup gets the room a browser would give it.
+    Object.assign(doc.getElementById(field.getAttribute('aria-controls')).closest('[data-model-popup]'),
+        { offsetWidth: 240, offsetHeight: 120, style: { setProperty() {} } });
+    Object.assign(doc.defaultView, { innerWidth: 800, innerHeight: 600 });
+    return async (...inputs) => {
+        for (const input of inputs) {
+            const [value, event] = typeof input === 'string' ? [input, {}] : input;
+            field.value = value;
+            await field.fire('input', { target: field, ...event });
+        }
+        await page.settle();
+        return [page.editor.entry().value, page.editor.entry().account];
+    };
+}
+
+test('a role keeps its own id whose head names a provider through edits, an emptied field, retyping and a new pick; a full route over it is a route', async (t) => {
+    // #3404: `openai::opaque` and `openai::picked` are fictitious Codex ids.
+    const value = 'claudexor::codex=openai::opaque';
+    const type = typingInto(await rolePage(t, 'main', { OUROBOROS_MODEL: value, OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } }));
+    assert.deepEqual(await type('openai::opaque (local)', 'openai::opaque', '', 'openai:', 'openai::', 'openai::opaque'), [value, 'work']);
+    assert.deepEqual(await type(['openai::picked', { detail: { selectionValue: 'claudexor::codex=openai::picked' } }], '', 'openai::', 'openai::picked'),
+        ['claudexor::codex=openai::picked', 'work'], 'a new pick from the list is what the role holds');
+    assert.deepEqual(await type(['anthropic::claude-fixture', { inputType: 'insertFromPaste' }]), ['anthropic::claude-fixture', ''],
+        'a head the role never held, pasted over its id, names its own source');
+});
+
+test('a remote role compares managed whitespace without rewriting its stored route', async (t) => {
+    const native = 'openai::fixture  keep=x::y';
+    const prefix = 'claudexor@vps::codex=', stored = `claudexor@vps:: codex =  ${native}`;
+    const page = await rolePage(t, 'main', { OUROBOROS_MODEL: stored, OUROBOROS_MODEL_ACCOUNTS: { main: 'remote-pin' },
+        OPENAI_API_KEY: 'fixture-key' });
+    const type = typingInto(page);
+    assert.equal(page.editor.collect().OUROBOROS_MODEL, stored);
+    assert.deepEqual(await type([native, { detail: { selectionValue: prefix + native } }]), [stored, 'remote-pin']);
+    assert.deepEqual(await type(`${native} (local)`, '', 'openai::', `${native}-edited`), [prefix + native + '-edited', 'remote-pin']);
+    assert.equal(page.editor.collect().OUROBOROS_MODEL, prefix + native + '-edited');
+    await page.put('[data-model-role-source]', 'api:openai');
+    await page.settle();
+    assert.deepEqual(await typingInto(page)('fixture-model'), ['openai::fixture-model', '']);
+});
+
+test('an optional role emptied still follows the role it follows; its own id vouches only in the source it then uses', async (t) => {
+    const type = typingInto(await rolePage(t, 'light', { OUROBOROS_MODEL: 'openai::gpt-main', OUROBOROS_MODEL_LIGHT: 'claudexor::codex=openai::opaque' }));
+    assert.equal((await type(''))[0], '', 'empty means: use Main');
+    assert.equal((await type('openai::opaque'))[0], 'openai::opaque', 'a refill starts in the source it followed (Main on an OpenAI key), where the text is a route');
 });
 
 test('an empty Safety Supervisor\'s page names the route it runs on as the runtime resolves it: Light, else Main, with account, tier and local', async (t) => {

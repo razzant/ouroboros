@@ -288,7 +288,8 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
     read a dialogue row held by reference, records the intent and moves nothing (the seam exports and
     switches at the restart exit the door requests next); any other runs the door's own reset now, after the
     accepted wake transitions are written in the form a target without their reader reads (best effort, its
-    outcome logged: ``_export_wake_transitions``). Returns ``(ok, message, deferred)``."""
+    outcome logged: ``_export_wake_transitions``). Remote handoff follows a confirmed checkout, not the intent.
+    Direct Replace keeps its restart check after smoke. Returns ``(ok, message, deferred)``."""
     if refusal := reset_profile_refusal(root, repo_dir, target_sha):
         return UnappliedSwitch(False, refusal, False)
     needs = switch_needs(repo_dir, target_sha)
@@ -306,6 +307,7 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
     if refusal := handoff.prepare(root) or _hand_off_stores(root):
         handoff.resume_inline(restored=True)  # the checkout never ran
         return UnappliedSwitch(False, f"switch refused: a store could not be handed off ({refusal})", False)
+    after_switch = None if door == "update_replace" else _prepare_remote_switch(root, repo_dir, target_sha, door)
     try:
         outcome = reset()
     except BaseException as exc:
@@ -317,6 +319,14 @@ def switch_or_reset(root: Any, repo_dir: Any, *, target_sha: str, target_ref: st
     if not ok and getattr(outcome, "before_tree_effects", False):
         handoff.resume_inline(restored=True)
         return UnappliedSwitch(False, message, False)
+    if ok and after_switch is not None:
+        try:
+            if rev_parse(repo_dir, "HEAD") == target_sha:
+                after_switch()
+            else:
+                log.warning("No remote handoff for %s: checkout of %s is unconfirmed", door, target_sha[:12])
+        except Exception:
+            log.warning("Remote handoff after %s could not be completed", door, exc_info=True)
     return ok, message, False
 
 
@@ -333,6 +343,30 @@ def inline_history_ready(root: pathlib.Path) -> bool:
         return no_switch_intent(root) and store.store_ready(root)
     except (OSError, sqlite3.OperationalError, store.StoreError):
         return False
+
+
+def _prepare_remote_switch(root: Any, repo_dir: Any, target_sha: str, door: str) -> Optional[Callable[[], Any]]:
+    """Bind the outgoing readers and current facts; the caller owns proof of checkout."""
+    try:
+        from functools import partial
+        from ouroboros import config, remote_deadline, remote_engines
+        from ouroboros.server_control import panic_termination_requested
+
+        # Settings, existing gateways and tunnels are scoped to this installation, not an arbitrary store.
+        if not target_sha or panic_termination_requested() or pathlib.Path(root).resolve() != pathlib.Path(config.DATA_DIR).resolve():
+            return None
+        kinds = remote_engines.target_kinds(repo_dir, target_sha)
+        if kinds == frozenset(remote_engines.BINDING_KINDS):
+            return None
+        sessions = (remote_deadline.current_sessions(root, read_only=True)
+                    if kinds is None or "remote_sessions" not in kinds else None)
+        report = remote_engines.downgrade_report(kinds, drive_root=root, session_records=sessions)
+        action = partial(remote_engines.before_next_generation, target_sha, kinds, door=door,
+                         drive_root=root, session_records=sessions, prepared_report=report)
+        return lambda: None if panic_termination_requested() else action()
+    except Exception:
+        log.warning("Could not prepare remote handoff for %s", door, exc_info=True)
+        return None
 
 
 def _export_wake_transitions(root: pathlib.Path) -> Dict[str, Any]:
@@ -631,6 +665,7 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
     refusal = _hand_off_stores(root)  # the older body also gets no WAL file (``switch_or_reset``)
     if refusal:
         return _refuse(root, intent, receipt, f"store hand-off: {refusal}")
+    after_switch = _prepare_remote_switch(root, repo_dir, intent["target_sha"], intent["door"])
     os.unlink(root / INTENT_REL)  # consumed BEFORE the switch: the old body never sees an intent
     store.fsync_directory(root / "state")
     receipt["retired"] = {str(drive): _retire(drive) for drive in roots}
@@ -642,8 +677,12 @@ def run_switch_seam(root: Any, *, repo_dir: Any, owner: Optional[Owner] = None, 
         ok, message = False, f"the switching owner returned but HEAD is {head[:12] or 'unreadable'}, not the target " \
                              f"{intent['target_sha'][:12]}: {message}"
     receipt["switched"] = {"ok": bool(ok), "message": str(message), "head": head, "at": utc_now_iso()}
-    _write_receipt(root, receipt)
-    _progress(root, "switched" if ok else "switch_failed", intent=intent, message=str(message))
+    try:
+        _write_receipt(root, receipt)
+        _progress(root, "switched" if ok else "switch_failed", intent=intent, message=str(message))
+    finally:
+        if ok and head and after_switch is not None:
+            after_switch()
     return {"status": "switched" if ok else "switch_failed", "message": str(message), "needs": needs, "exit": 42}
 
 

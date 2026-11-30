@@ -757,6 +757,31 @@ export const apiClient = {
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::ProviderTestResponse`.
      */
     providerTest: (payload) => jsonPost('/api/providers/test', payload),
+    /** Saved remote engines with this installation's last observation of each; no host contact, no token. `runs`: the
+     *  run ids a room's cards show, each answered by id with where its recorded run runs and its own session. */
+    engineConnections: ({ runs = [], signal = null } = {}) => fetchJson(`/api/engine-connections${runs.length
+        ? `?${new URLSearchParams({ runs: runs.join(',') })}` : ''}`, { cache: 'no-store', ...(signal ? { signal } : {}) }),
+    /** Attach-only Check of one saved remote engine; a refusal answers `ok: false` with its typed code. */
+    engineConnectionCheck: (name) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/check`, {}),
+    /** One tiny read-only session there: the owner's trust goes with it, bound to the store and SSH principal it proved. */
+    engineConnectionTestSession: (name, harness, store, principal) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/test-session`,
+        { harness, trusted: true, store, principal }),
+    /** Claudexor's own read of an install there: empty (with what it would install), installed or blocked. */
+    engineConnectionPreflight: (name) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/preflight`, {}),
+    /** Install Claudexor on an empty server: the owner's explicit press for the preflight shown (its digest). */
+    engineConnectionInstall: (name, digest) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/install`,
+        { confirm: true, digest }),
+    /** Request closure of the local tunnel without asking the remote engine or its runs to stop. */
+    engineConnectionDisconnect: (name) => jsonPost(`/api/engine-connections/${encodeURIComponent(name)}/disconnect`, {}),
+    /** A connected remote engine's sources, models and agent harnesses (`state: offline` while no tunnel is open). */
+    engineConnectionCatalog: (name) => fetchJson(`/api/engine-connections/${encodeURIComponent(name)}/catalog`, { cache: 'no-store' }),
+    /** Concrete Host aliases of this computer's ~/.ssh/config, for Add computer's Host field. */
+    engineSshHosts: () => fetchJson('/api/engine-connections/ssh-hosts', { cache: 'no-store' }),
+    /** A Project's computer for new agent sessions ('' as Settings, 'local' or a saved computer's name). */
+    /** "If MacBook Pro goes silent" for one running remote session: `{policy, finish_until?}`, applied at once. */
+    remoteSessionPermission: (invocation, payload) => jsonPost(`/api/remote-sessions/${encodeURIComponent(invocation)}/permission`, payload),
+    /** Let a remote session's files still on its computer go. */
+    remoteSessionReleaseCopy: (invocation) => jsonPost(`/api/remote-sessions/${encodeURIComponent(invocation)}/release-copy`, {}),
     extensions: (init = {}) => fetchJson('/api/extensions', { cache: 'no-store', ...init }),
     /**
      * Widgets page cards: live extension UI tabs projected from the loader
@@ -898,6 +923,8 @@ export const apiClient = {
     },
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdatePreflightResponse`. */
     updatePreflight: () => jsonPost('/api/update/preflight', {}),
+    /** What a version change does to sessions on connected computers: `{supported, lines}`; no `target` = the update's. */
+    updateRemoteImpact: (target = '') => fetchJson(`/api/update/remote-impact${target ? `?${new URLSearchParams({ target })}` : ''}`, { cache: 'no-store' }),
     /**
      * The owner's Write/Rewrite: one ordinary Main task describes this exact range.
      * An answer that arrives unreadable is an unknown outcome (no HTTP status), never a reply: the server may

@@ -487,8 +487,11 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
 
     def fake_reconcile(
         drive_root, *, running_task_ids, gateway_factory, recoverable_handles, replay_pending, observe_pending,
+        remote_engines, attach_remote,
     ):
         captured["factory"] = gateway_factory
+        captured["remote_engines"] = remote_engines
+        captured["attach_remote"] = attach_remote
         captured["recoverable_handles"] = set(recoverable_handles)
         captured["replay_pending"] = replay_pending
         captured["observe_pending"] = observe_pending
@@ -504,10 +507,12 @@ def test_supervisor_sweep_wiring_passes_a_zero_wait_factory(monkeypatch):
     monkeypatch.setattr(daemon_mod, "ensure_owned_gateway", fake_ensure)
     server_mod._reconcile_delegated_runs(set())
     assert "factory" in captured, "the sweep never reached the reconciler"
+    assert captured["remote_engines"] is True, "the periodic sweep, off the loop, is the one that reaches remote engines"
     assert captured["recoverable_handles"] == set()
     with pytest.raises(ClaudexorUnavailable):
         captured["factory"]()
     assert ensure_calls == [0]  # the sweep's posture: skip until the next tick
     assert captured["replay_pending"]() is True  # an admitted sweep may replay an ended task's pending start
-    # #3138: the same one not-stopping predicate admits the noncreating read of accepted starts.
-    assert captured["observe_pending"] is captured["replay_pending"]
+    # #3138: the same one not-stopping predicate admits the noncreating read of accepted starts,
+    # and opening a remote engine's connection: a stop in flight attaches to nothing new.
+    assert captured["observe_pending"] is captured["replay_pending"] is captured["attach_remote"]

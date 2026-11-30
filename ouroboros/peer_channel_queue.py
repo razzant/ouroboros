@@ -951,4 +951,4 @@ def accept_verified_cancel(root: Any, engine_ref: Any, receipt: Any, *, require_
         return False, "The engine returned no cancellation verdict."
     if accepted is True and isinstance(engine_ref, Mapping) and engine_ref.get("kind") == "peer":
         note_verified_exchange(root, str(engine_ref.get("link_id") or ""))
-    return bool(accepted), ""
+    return accepted is True, ""
