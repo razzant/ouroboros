@@ -155,13 +155,13 @@ One row per key (`settings_defaults.py`). `unset`-default rows (plus `Env-only` 
 | OUROBOROS_REVIEW_MAX_CYCLES | "2" | Shared result/code/skill review cap (`unlimited` = no count cap; `review_cycles.py`, §6) |
 | OUROBOROS_ACCEPTANCE_MAX_IMPROVEMENT_PASSES | (none) | Alias → `OUROBOROS_REVIEW_MAX_CYCLES` (passes + 1) |
 | OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC | unset | Logical review window (late results stay in custody) |
-| OUROBOROS_REVIEW_MAX_TOKENS | 65536 | Env-only: reviewer output budget (floor 8192) |
+| OUROBOROS_REVIEW_MAX_TOKENS | 65536 | Env-only: reviewer output budget (floor 8192; proven >=262k routes grow up to 131072 unless lowered) |
 | OUROBOROS_PREFLIGHT_TIMEOUT_SEC | unset | Bounded preflight budget (`preflight_runner.py`; unset 1800, Android 3600, full none) |
 | OUROBOROS_PREFLIGHT_SERIAL | unset | `1` serial pytest; scrubbed from candidate |
 | OUROBOROS_PREFLIGHT_TEST_WORKERS | unset | Env-only: requested xdist workers, capped by memory and other runs (`test_parallelism.py`); scrubbed from candidate |
 | OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS | true | Auto-grant manifest requests to hash-bound accepted bytes (§13) |
 | OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS | true | Derived Built-in trust (`false` = review) until sources saved |
-| OUROBOROS_CONTEXT_MODE | max | Main `nano`/`low`/`max` (owner-only outside Cyber; §6) |
+| OUROBOROS_CONTEXT_MODE | low | Main `nano`/`low`/`max` (brand-new installs `low`; existing unauthored `settings.json` `max`; owner-only outside Cyber; §6) |
 | OUROBOROS_CONTEXT_MODE_AUTO_LOW | false | Tombstone: normalization writes `false`; persisted `low` honoured only beside it (`context_mode_compat.py`) |
 | OUROBOROS_RUNTIME_MODE | advanced | Access `light`/`advanced`/`pro`/`cyber_pro`, next boot (§6) |
 | OUROBOROS_SKILLS_REPO_PATH | "" | My folder (`my-folder`) in place even with saved sources; removing row clears it, other folders stay |

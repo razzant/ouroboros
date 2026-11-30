@@ -6225,6 +6225,7 @@
               "source_key": null,
               "submit_hub": {
                 "disabled": true,
+                "needs_key": "GITHUB_TOKEN",
                 "publication_ready": false,
                 "reason": "Configure GITHUB_TOKEN in Settings → Accounts and keys",
                 "state": "hard_block",

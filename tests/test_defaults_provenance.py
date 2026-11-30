@@ -448,7 +448,11 @@ def test_an_incidental_writer_creating_the_document_authors_no_other_choice(inst
     _running_in(monkeypatch, "light")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-key")
     _incidental_write(writer, value)
-    bounds = {bound: SETTINGS_DEFAULTS[bound] for bound in ("OUROBOROS_MAX_ROUNDS", "OUROBOROS_TASK_ABS_CEILING_SEC")}
+    bounds = {
+        **{bound: SETTINGS_DEFAULTS[bound] for bound in ("OUROBOROS_MAX_ROUNDS", "OUROBOROS_TASK_ABS_CEILING_SEC")},
+        "OUROBOROS_CONTEXT_MODE": "low",
+        "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
+    }
     assert json.loads(install.read_text(encoding="utf-8")) == {**bounds, key: value}
     settings = cfg.load_settings()
     assert {bound: settings[bound] for bound in bounds} == bounds

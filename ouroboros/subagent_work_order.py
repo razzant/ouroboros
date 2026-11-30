@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import contextlib, json
 import logging
 from hashlib import sha256
 from typing import Any, Mapping, NamedTuple
@@ -490,23 +490,17 @@ def _context_task(ctx: Any) -> dict[str, Any]:
 
 
 def session_design_navigation(ctx: Any, *, target_root: str, source_root: str) -> str:
-    """Pin the body's DESIGN in the prepared session request, beside its work order: the author's view, its
-    design bible whole and the rest by headings (``context_layout.design_bible_view``), with the bytes' digest.
-
-    The canonical work order is reconstructed for source-range validation and
-    cannot depend on mutable files. Session instructions instead ride the durable
-    start request and its byte-identical retry (``_own_body_source`` selects the bytes).
-    A session on the task's own working folder that is not the body takes the author's wider choice (item 97, RV1):
-    the installed book for a true ``context_requires_self_body_docs`` or an unknown body. The BIBLE pointer and the
-    environment facts keep ``_own_body_source``.
-    """
+    """Pin the body's DESIGN in the prepared session request (``design_bible_view`` + digest).
+    Sessions on a non-body working folder take ``author_design_source`` (declared self-work or folderless room)."""
     from ouroboros.context_layout import author_design_source, design_bible_view, read_design_source
     from ouroboros.tools.tool_resolution import active_repo_dir_for
     from ouroboros.workspace_copies import same_directory
 
     source, prepared = _own_body_source(ctx, target_root, source_root)
-    installed = False
-    if not prepared and same_directory(target_root, active_repo_dir_for(ctx)):
+    installed, same_active = False, False
+    with contextlib.suppress(ValueError):
+        same_active = same_directory(target_root, active_repo_dir_for(ctx))
+    if not prepared and same_active:
         source, installed = author_design_source(ctx, _context_task(ctx))
     if source is None:
         return ""

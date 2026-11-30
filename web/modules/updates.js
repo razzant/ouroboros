@@ -118,8 +118,8 @@ export function applyFailureText(err) {
 // humanizeCheckedAt reads Date.now for the "checked N ago" age). The button is always a real next action; facts
 // travel as status line, hint, and chips (ARCHITECTURE §3: unavailable,
 // divergent, dirty, unsafe, failed-check, rollback, and restart-required
-// states stay visible — they are just not buttons). `appVersion` is the app (host) version About shows: the
-// headline names the code an update changes, the App chip the app that a new download changes.
+// states stay visible — they are just not buttons). `appVersion` is the stamp of the app that launched the server,
+// '' when none did: the headline names the code an update changes, the App chip the app a new download changes.
 export function updateVerdict(data = {}, phase = '', appVersion = '') {
     const checkedAgo = humanizeCheckedAt(data.checked_at);
     const chips = appVersion ? [{ label: 'App', value: appVersion }] : [];

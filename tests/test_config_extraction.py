@@ -193,6 +193,7 @@ _ADDED_OWNERS = {
     "_WARNED_OPTIONAL_BOUNDS": settings_scales,
     "optional_bound_value": settings_scales,
     "defaults_for_settings_document": settings_scales,
+    "EXISTING_DOCUMENT_DEFAULTS": settings_scales,
     "_optional_bound_setting": runtime_limits,
     "get_max_rounds": runtime_limits,
     "IDLE_LEASE_MAX_SEC": runtime_limits,

@@ -898,29 +898,43 @@ def retain_stream(raw, partial, facts, error=None):
 
 def consume_stream(stream: Any, *, native: bool = False, expected_choices: int = 1,
                    responses: bool = False, opencode_go: bool = False) -> AssembledResponse:
+    from ouroboros.deadline_utils import accepted_stream_window, arm_stream_watchdog
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
     response = stream if native else getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go)
+    interrupted, cancel_timers, reason = arm_stream_watchdog(response.close)
     try:
+        if reason:
+            raise PhysicalDispatchInterrupted(reason)
         chunks = response.iter_content(chunk_size=8192) if native else response.iter_bytes()
         for chunk in chunks:
+            _rem, reason = accepted_stream_window()
+            if reason:
+                raise PhysicalDispatchInterrupted(reason)
             if assembly.feed(chunk):
                 break
         body = assembly.result()
         response.close()
     except BaseException as exc:
+        if interrupted and not assembly.accumulator.done and not isinstance(exc, PhysicalDispatchInterrupted):
+            exc = PhysicalDispatchInterrupted(interrupted[0])
         # A rejected body that reached its terminal frame is complete wire.
         assembly.retain(complete=assembly.accumulator.done, error=exc)
         try:
             response.close()
         except BaseException:
             pass  # Cleanup cannot replace the original stream/cancellation cause.
-        raise
+        raise exc
+    finally:
+        cancel_timers()
     return assembly.completed_response(body)
 
 
 async def consume_stream_async(stream: Any, *, expected_choices: int = 1, responses: bool = False,
                                opencode_go: bool = False) -> AssembledResponse:
     from ouroboros._usage_wait import presend_off_loop
+    from ouroboros.deadline_utils import next_stream_chunk_async
 
     response = getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
@@ -928,7 +942,11 @@ async def consume_stream_async(stream: Any, *, expected_choices: int = 1, respon
     try:
         if assembly.pending_generations:
             await presend_off_loop(assembly.bind_pending_generations)
-        async for chunk in response.aiter_bytes():
+        aiter = response.aiter_bytes().__aiter__()
+        while True:
+            ok, chunk = await next_stream_chunk_async(aiter)
+            if not ok:
+                break
             done = assembly.feed(chunk)
             if assembly.pending_generations:
                 await presend_off_loop(assembly.bind_pending_generations)

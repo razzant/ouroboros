@@ -92,6 +92,30 @@ def test_local_override_emits_multiplier_flags(tmp_path):
     assert "--environment-build-timeout-multiplier" in cmd and "2.0" in cmd
 
 
+def test_allow_subagents_and_frontier_harness_methodology_preset(tmp_path):
+    run_tb.harbor_command(_cfg(jobs_dir=tmp_path / "default"))
+    default = json.loads((tmp_path / "default" / "agent_job_config.json").read_text(encoding="utf-8"))
+    assert "allow_subagents" not in default["agents"][0]["kwargs"]
+    assert default["agents"][0]["kwargs"]["task_review_mode"] == "auto"
+    run_tb.harbor_command(_cfg(
+        jobs_dir=tmp_path / "fh", allow_subagents=True, context_mode="low",
+        websearch_backend="ddgs", disable_agent_web=False,
+    ))
+    fh_cfg = json.loads((tmp_path / "fh" / "agent_job_config.json").read_text(encoding="utf-8"))
+    kw = fh_cfg["agents"][0]["kwargs"]
+    assert kw["allow_subagents"] is True
+    assert kw["context_mode"] == "low"
+    assert kw["websearch_backend"] == "ddgs"
+    assert kw["disable_agent_web"] is False
+    assert run_tb._build_arg_parser().parse_args(["--allow-subagents"]).allow_subagents is True
+    assert run_tb._build_arg_parser().parse_args([]).allow_subagents is False
+    # ddgs uses zero extra LLM, so leaderboard_metadata declares no web_search helper model
+    roles = dict(run_tb._effective_helper_models(
+        "z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", disable_agent_web=False, websearch_backend="ddgs",
+    ))
+    assert not any("web_search" in r for r in roles.values())
+
+
 def test_allow_agent_web_flips_kwarg(tmp_path):
     run_tb.harbor_command(_cfg(jobs_dir=tmp_path, disable_agent_web=False))
     config = json.loads((tmp_path / "agent_job_config.json").read_text(encoding="utf-8"))

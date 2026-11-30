@@ -632,6 +632,7 @@ class ProjectEntry(TypedDict, total=False):
     created_at: str
     last_active_at: str  # technical activity: any row, journal, binding (the agent's list order)
     last_message_at: str  # the order a client lists by: newest message, else created_at; absent while undated
+    last_message_source: Literal["message", "created"]  # which of the two last_message_at is; absent with it
     lifecycle: Literal["active", "deleting", "tombstoned"]
     closed: ProjectClosure  # independent of lifecycle; room, history and routing stay available; absent means open
     routing_generation: int
@@ -820,7 +821,7 @@ class StateResponse(WorkStateFields, ComputersFields):
     accounting: Dict[str, Any]  # physical-attempt ledger projection.
     # Multi-project sidebar feed: the pins and the 50 newest others by last_message_at (ProjectEntry rows).
     projects: list
-    project_messages_revision: Optional[str]  # moves with any Project's last_message_at; null until history is dated
+    project_messages_revision: Optional[str]  # moves with any Project's last_message_at or source; null while undated
     project_listable_count: Optional[int]  # Projects the sidebar can list; null when unavailable or rooms unknown
     project_chat_ids: Optional[list]  # COMPLETE (uncapped) registered chat_ids, the live WS fan-out isolation SSOT; null: unknown, keep the previously observed set
     # Main's room revision (its standalone messages, the kind a Project's visible_revision counts); null while unreadable.

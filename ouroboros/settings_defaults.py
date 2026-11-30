@@ -270,10 +270,11 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # Runtime mode: light | advanced | pro; pro still requires review gates.
     "OUROBOROS_RUNTIME_MODE": "advanced",
     # Context mode: nano | low | max, the owner-only working-context size (BIBLE P1: the agent cannot lower it).
-    # max: memory under no mode target; low: memory held under the 250k target; nano: the same under 85k with a
-    # tool selection; the Body Map rides every mode. It never changes the model or reasoning effort; the reply follows the route window
-    # (context_budget.reply_allowance_tokens: Nano floor 8,192, its target stands in for an unknown window).
-    "OUROBOROS_CONTEXT_MODE": "max",
+    # Shipped default for brand-new installs without settings.json is low (existing unauthored documents keep max via
+    # settings_scales.EXISTING_DOCUMENT_DEFAULTS). max: memory under no mode target; low: memory held under the 250k
+    # target; nano: the same under 85k with a tool selection; the Body Map rides every mode. It never changes the model
+    # or reasoning effort; the reply follows the route window (context_budget.reply_allowance_tokens: Nano floor 8,192).
+    "OUROBOROS_CONTEXT_MODE": "low",
     # One-window compatibility tombstone for the retired persistent auto-Low mechanism.
     # It never sizes or routes context and no runtime writer may set it true.  An explicit
     # false still distinguishes owner-authored Low from a bare forwarded env Low for P3.

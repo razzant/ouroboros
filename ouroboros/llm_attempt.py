@@ -68,7 +68,7 @@ PROVIDER_POLICY_REFUSAL = "provider_policy_refusal"
 
 
 class PhysicalDispatchInterrupted(PhysicalAttemptPreconditionFailed):
-    """The existing caller control/deadline refused a send before request bytes."""
+    """The existing caller control/deadline refused or interrupted a physical send."""
 
     code = "model_operation_interrupted"
 
@@ -689,6 +689,7 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, LocalContextTooLargeError
     from ouroboros.llm_helper_window import main_wire_ceiling, window_reply_candidate
     from ouroboros.response_limits import response_limit_for_target
+    from ouroboros.transport_custody import sealed_provider_routing
 
     context = current_physical_attempt_context()
     helper = context is None
@@ -697,7 +698,7 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     if field is None:
         return payload
     limit = response_limit_for_target(target)
-    payload = {**payload, field: limit.ceiling(payload[field]) if helper else main_wire_ceiling(payload[field], limit, context, target, payload)}
+    payload = {**payload, field: limit.route_ceiling(payload[field], target, sealed_provider_routing(payload) or {}) if helper else main_wire_ceiling(payload[field], limit, context, target, payload)}
     context = context or _helper_attempt_context(target, payload)
     if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
         return priced_for(payload, context) if helper else payload  # only a context built here is bound

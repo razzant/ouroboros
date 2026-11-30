@@ -87,10 +87,10 @@ def _counting(monkeypatch, target, name):
 def _gated_production(monkeypatch):
     calls, gate, real = [], threading.Event(), gateway_state._state_snapshot
 
-    def gated(request, direct=None):
+    def gated(request, direct=None, checkout=None):
         calls.append(1)
         assert gate.wait(30), "the test never released the production"
-        return real(request, direct=direct)
+        return real(request, direct=direct, checkout=checkout)
 
     monkeypatch.setattr(gateway_state, "_state_snapshot", gated)
     return calls, gate
@@ -115,8 +115,8 @@ def test_panic_recovery_completeness_matches_census_and_response_readiness(servi
     serving.app.state.supervisor_ready_event = ready
     snapshot = gateway_state._state_snapshot
 
-    def changes_readiness(request, direct=None):
-        payload = snapshot(request, direct=direct)
+    def changes_readiness(request, direct=None, checkout=None):
+        payload = snapshot(request, direct=direct, checkout=checkout)
         if starts_ready:
             ready.clear()
         else:
@@ -278,8 +278,8 @@ def test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production(servi
     captured, release = threading.Event(), threading.Event()
     real, calls = gateway_state._state_snapshot, []
 
-    def gated(request, direct=None):
-        snapshot = real(request, direct=direct)
+    def gated(request, direct=None, checkout=None):
+        snapshot = real(request, direct=direct, checkout=checkout)
         calls.append(snapshot["computers"]["new_sessions"] == "vps")
         if len(calls) == 1:
             captured.set()
@@ -442,7 +442,7 @@ def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, 
     def fake_probe(_root, roots=frozenset(), **_kwargs):
         return (tuple(sorted(roots)), revision[0])
 
-    def produce(_direct):
+    def produce(_direct, _checkout):
         productions.append(1)
         return {"fields": {}, "task_bindings": {}, "roots": [child], "jobs": {}}
 

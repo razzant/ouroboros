@@ -32,6 +32,8 @@ class ServedUiState(TypedDict):
 
     source: Literal["builtin", "directory", "none"]
     error: NotRequired[str]
+    # Builtin only: first 8 characters of the commit its files come from, "" when unknown; absent on older cores.
+    revision: NotRequired[str]
 
 
 class SetupStep(TypedDict):
@@ -740,7 +742,8 @@ class ProjectListResponse(TypedDict):
     """``GET /api/projects``: up to 200 active/deleting projects by newest message (``?all=1``: all).
     ``?id=`` selects an active/deleting project, ``?chat_id=`` the room's active project; no match returns none.
     Same compact rows as ``GET /api/state``: id, name, pinned, chat_id, working_dir, provenance, last_active_at,
-    last_message_at, lifecycle, optional closed, routing_generation, visible_revision, delete_error, has_thread_activity."""
+    last_message_at with last_message_source, lifecycle, optional closed, routing_generation, visible_revision,
+    delete_error, has_thread_activity."""
 
     projects: List[ProjectEntry]
     complete: NotRequired[bool]  # ``?all=1`` only: its registry read covered every row; only true proves an absence

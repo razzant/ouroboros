@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import pytest
 from starlette.applications import Starlette
+from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from ouroboros import get_version
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.state import api_health
 
@@ -29,3 +32,17 @@ def test_gateway_core_routes_and_health_shape(tmp_path):
     assert payload["status"] == "ok"
     assert payload["version"] == payload["runtime_version"]
     assert callable(api_health)
+
+
+@pytest.mark.parametrize("launcher_stamp, app_version", [(None, ""), ("  ", ""), (f" {get_version()} ", get_version())],
+                         ids=["absent", "blank", "equal-to-runtime"])
+def test_health_app_version_is_the_launchers_stamp_or_empty(monkeypatch, launcher_stamp, app_version):
+    """#1795: ``app_version`` is the ``OUROBOROS_APP_VERSION`` a launcher stamped, stripped, also when it equals the
+    runtime version; absent or blank (a server no launcher started) it is ``""``, never the runtime version."""
+    if launcher_stamp is None:
+        monkeypatch.delenv("OUROBOROS_APP_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("OUROBOROS_APP_VERSION", launcher_stamp)
+    with TestClient(Starlette(routes=[Route("/api/health", api_health)])) as client:
+        payload = client.get("/api/health").json()
+    assert (payload["runtime_version"], payload["app_version"]) == (get_version(), app_version)
