@@ -330,6 +330,19 @@ def test_nothing_measured_is_not_run_and_never_clean():
     assert "not walked: skills" in checks.judge_cover([clear, door])["reason"]
 
 
+def test_a_page_whose_cover_read_failed_leaves_the_walk_incomplete_and_names_the_error():
+    # measure_pages keeps the line's reading of such a page and records why its cover was not read.
+    failed = {"page": "files", "viewport": "v", "bands": [], "cover_error": "Error: Page.evaluate: Error: injected"}
+    found = checks.judge_cover([_screen(_layer("notice", "Saved")), failed])
+    assert found["status"] == "not_run" and found["reason"].startswith("incomplete:"), found
+    assert "1 page view(s) not measured (Error: Page.evaluate: Error: injected)" in found["reason"], found
+    assert {"page": "files", "viewport": "v", "cover_error": failed["cover_error"]} in found["observations"]
+    alone = checks.judge_cover([failed])
+    assert alone["status"] == "not_run" and "injected" in alone["reason"], alone
+    # Something already lying on a control still warns, whatever another page could not read.
+    assert checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Close"))), failed])["status"] == "warn"
+
+
 def test_the_run_reports_every_check_and_exits_zero_on_warn_and_not_run(tmp_path, capsys):
     web = _web(tmp_path, ".a { padding: 13px; }\n")
     out = tmp_path / "report.json"

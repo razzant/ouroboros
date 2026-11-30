@@ -6,7 +6,8 @@ layout keeps on it (the drawer picture, and the action where the row has room), 
 it is said and not compared, and either one moved off the row warns. The cover check's browser side (COVER_JS; DESIGN §10
 "Layers and dismissal", owner decision 30.11.2026) reads what a press meets: a notice or a floating command lying on
 another control warns, also a stack that takes the pointer itself and a ••• lifted in its own box, while a held notice,
-a floating command on its own bar's pad and a sheet over what lies under it do not. WebKit is the engine of the desktop
+a floating command on its own bar's pad and a sheet over what lies under it do not; a cover read that fails on a page
+leaves that page's line measured and the cover not_run with the error. WebKit is the engine of the desktop
 app's window, Chromium the bundled one; a missing engine skips unless OUROBOROS_EXPECT_BROWSER_ENGINES is set."""
 from __future__ import annotations
 
@@ -206,3 +207,33 @@ def test_a_notice_or_a_floating_command_on_a_control_warns_and_a_sheet_may_cover
         sheet = cover(instance, ".sheet { display: block; }")
         assert sheet["status"] == "clean" and layers(sheet) == [(*notice, 0), (*latest, 0), ("sheet", "Search this chat", 1)], (
             engine, sheet)
+
+
+# A page as the walk meets it (measure_pages): a sidebar row that opens it, its header's two controls on one line, and
+# a notice over the row's control; a script on the page may break the cover read, never the line's.
+WALK = """<!doctype html><html><head><style>
+  body { margin: 0; font: 14px sans-serif; }
+  .page-header { display: flex; align-items: center; height: 60px; } .page-header button { height: 30px; }
+  .toast-stack { position: fixed; left: 0; top: 0; pointer-events: none; }
+  .toast { width: 160px; height: 60px; background: #fff; pointer-events: auto; }
+</style></head><body><nav><button data-nav-page="files">Files</button></nav>
+  <main id="content"><section class="page active" id="page-files"><div class="page-header app-page-header">
+    <button>Open</button><button>New</button></div></section></main>
+  <div class="toast-stack"><div class="toast" role="status">Saved</div></div>%s</body></html>"""
+BROKEN_READ = "<script>document.elementsFromPoint = () => { throw new Error('injected cover read failure'); };</script>"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_cover_read_that_fails_leaves_the_line_measured_and_names_the_error(engine):
+    with browser(engine) as instance:
+        readings = []
+        for script in ("", BROKEN_READ):
+            page = instance.new_page(viewport={"width": 800, "height": 600})
+            page.set_content(WALK.replace("%s", script))
+            measured = checks.measure_pages(page, "fixture")
+            page.close()
+            readings.append((checks.judge_band(measured), checks.judge_cover(measured)))
+        (line, cover), (kept, unread) = readings
+        assert line["status"] == kept["status"] == "clean" and line["observations"] == kept["observations"], (engine, readings)
+        assert cover["status"] == "warn", (engine, cover)
+        assert unread["status"] == "not_run" and "injected cover read failure" in unread["reason"], (engine, unread)
