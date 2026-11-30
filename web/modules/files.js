@@ -249,10 +249,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             : 'Paste';
     }
 
-    function setPreview({ path, meta, html, node, readOnly = false }) {
+    function setPreview({ path, meta, html, node, readOnly = false, keepStatus = false }) {
         previewFade();
         previewFade = bindScrollFade(previewContentEl, readOnly ? { region: 'File contents' } : undefined);
-        showStatus('');
+        if (!keepStatus) showStatus('');
         previewPathEl.textContent = path || '';
         previewMetaEl.textContent = meta || '';
         // Nothing chosen: the header has nothing to say and takes no room.
@@ -580,7 +580,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             setPreview({
                 path: '',
                 meta: data.truncated ? 'Only part of this folder is listed.' : '',
-                node: chooseNote(),
+                node: chooseNote(), keepStatus: options.keepStatus,
             });
         }
     }

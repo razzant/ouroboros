@@ -990,6 +990,30 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     assert first.evaluate(LIST_STATE)["names"] == [".assets"], asked
 
 
+def test_a_filter_typed_in_a_folder_longer_than_its_list_keeps_the_status(files_ui):
+    """A filter asks the host again in a folder longer than its list (the Files order, owner decision 27.11.2026, #4372
+    item 2); with nothing chosen that read redraws the preview's note, and it keeps the folder's status as the filter
+    did before (a copy waiting for Paste still says so). Opening another folder still clears it."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    asked, held, answer = _held_folders(page, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"]})
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    answer()
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.click('#files-list .files-entry[data-path="Projects"]', button="right")
+    page.click('#files-context-menu [data-action="copy"]')
+    waiting = page.evaluate(LIST_STATE)["status"]
+    assert waiting.startswith("Copy ready: Projects"), waiting
+    page.fill("#files-search", "pro")
+    answer()
+    assert page.evaluate(LIST_STATE) == {"names": ["Projects"], "note": None, "status": waiting}, asked
+    page.click('#files-list .files-entry[data-path="Projects"]')
+    answer()
+    assert page.evaluate(LIST_STATE)["status"] == "", "opening a folder clears it, as before"
+
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
