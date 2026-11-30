@@ -14,10 +14,10 @@
 # A lint finding or a red size test is red without a retry. A red test runs once more (passing
 # then = flaky: reported, never handed over); a red again is bisected over the first-parent merges
 # to the merge that broke it and handed to that pull request's author (one comment) and to
-# Ouroboros (an issue labelled `post-merge-red` for that leg's system, which a later run of the
-# same leg closes once the tests pass and the findings are gone). The check blocks nothing,
-# reverts nothing, runs on no schedule and uses no secret: only this workflow's own GITHUB_TOKEN
-# with the permissions below. scripts/post_merge_check.py documents each step.
+# Ouroboros (a `post-merge-red` issue for that leg's system). The same leg retires settled rows:
+# passes, eligible removals and exact expected failures that ran (not passes). The check never
+# blocks merges, reverts, or runs on a schedule. It uses only this workflow's own GITHUB_TOKEN
+# with the permissions below; see scripts/post_merge_check.py --help and ARCHITECTURE §8.
 # A window that touches the interface also starts .github/workflows/post-merge-browser.yml (owner choice 1,
 # 2026-11-25, a pilot until PILOT_UNTIL or the first release after PILOT_RELEASE): a run of its own, which nothing
 # here waits for or reads. Only the `browser-dispatch` job, which checks out and runs no repository code, holds
@@ -209,7 +209,7 @@ jobs:
         run: python scripts/post_merge_check.py attribute --evidence-dir "$RUNNER_TEMP/$EVIDENCE_NAME" --base "$BASE" --head "$GITHUB_SHA"
       # Also after a retry or bisection cut short by its timeout: what they recorded is handed over,
       # and only a finished bisection ever names a pull request.
-      - name: Hand each red to its author and to Ouroboros; close this system's issues that are green again
+      - name: Hand each red to its author and to Ouroboros; retire settled failures for this system
         id: route
         if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         timeout-minutes: 10
