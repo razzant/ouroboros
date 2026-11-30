@@ -90,6 +90,32 @@ _FOCUS_RING = """(place) => {
             around: [tray.top - ring.top, ring.right - tray.right, ring.bottom - tray.bottom, tray.left - ring.left],
             clear: [before ? ring.top - box(before).bottom : null, after ? box(after).top - ring.bottom : null]};
 }"""
+# Folders of deleted projects: its step below the trays, where its name starts against the card's content edge, its lines.
+_DELETED_FOLD = """() => {
+    const fold = document.querySelector('[data-storage-deleted]');
+    if (!fold || !fold.getClientRects().length) return null;
+    const box = (node) => node.getBoundingClientRect(), card = fold.closest('.ui-card'), look = getComputedStyle(card);
+    const label = fold.querySelector('.storage-deleted-label'), name = box(label), frame = box(card);
+    const rtl = getComputedStyle(fold).direction === 'rtl';
+    const edge = rtl ? frame.right - parseFloat(look.borderRightWidth) - parseFloat(look.paddingRight)
+        : frame.left + parseFloat(look.borderLeftWidth) + parseFloat(look.paddingLeft);
+    return {gap: box(fold).top - box(fold.previousElementSibling).bottom, rtl, card: frame.width,
+            step: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-3')),
+            start: rtl ? edge - name.right : name.left - edge,
+            lines: Math.round(name.height / parseFloat(getComputedStyle(label).lineHeight))};
+}"""
+
+
+def _check_deleted_fold(fold, problems, where):
+    """Folders of deleted projects is not a folder and not a tray: it starts at the card's own edge (as Folders and This
+    disk: do), a step below the last tray (review D2)."""
+    if fold is None:
+        problems.append(f"{where}: no Folders of deleted projects under the folders")
+        return
+    if fold["gap"] < fold["step"] - 0.5:
+        problems.append(f"{where}: Folders of deleted projects stands {fold['gap']:.1f}px under the trays, less than a step: {fold}")
+    if abs(fold["start"]) > 1:
+        problems.append(f"{where}: its name starts {fold['start']:.1f}px off the card's edge: {fold}")
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -194,6 +220,12 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         gaps = [gap for gap in ring["clear"] if gap is not None]
         if not ring["drawn"] or min(ring["around"]) < 0 or max(ring["around"]) - min(ring["around"]) > 1 or not gaps or min(gaps) < 0:
             problems.append(f"the focus ring does not follow the folder's tray inside its gaps: {ring}")
+        # Folders of deleted projects starts at the card's edge a step under the trays, in either direction (D2).
+        _check_deleted_fold(page.evaluate(_DELETED_FOLD), problems, "1100 left to right")
+        was = page.evaluate("() => document.documentElement.getAttribute('dir')")
+        page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
+        _check_deleted_fold(page.evaluate(_DELETED_FOLD), problems, "1100 right to left")
+        page.evaluate("(was) => was === null ? document.documentElement.removeAttribute('dir') : document.documentElement.setAttribute('dir', was)", was)
         rendered = page.locator("#page-storage").inner_text()
         assert not any(word in rendered for word in AVOIDED), rendered
         assert page.locator(".storage-bar-seg").count() <= 5
@@ -201,6 +233,25 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         _assert_bar_fills_its_card(page)
         page.locator('[data-storage-place="model_calls"] .storage-parts > summary').click()
         expect(page.locator('[data-storage-place="model_calls"] .storage-parts-list')).to_be_visible()
+
+        # A tablet under a finger, in a touch context of its own: on the narrow tablet card (820 x 1180) Folders of deleted
+        # projects keeps its name on one or two lines (D2).
+        fingers = page.context.browser.new_context(viewport={"width": 820, "height": 1180}, has_touch=True, color_scheme="dark")
+        try:
+            touch = fingers.new_page()
+            # The owner's tablet keeps a widened sidebar (466 px), which leaves the Storage card about 314 px wide.
+            touch.route("**/api/ui/preferences", lambda route: route.continue_() if route.request.method != "GET"
+                        else route.fulfill(response=(answer := route.fetch()), json={**answer.json(), "sidebar_width": 466}))
+            touch.goto(server["url"], wait_until="domcontentloaded")
+            touch.locator('[data-nav-page="dashboard"]').click()
+            touch.locator('[data-dashboard-tab="storage"]').click()
+            touch.locator("[data-storage-deleted]").wait_for(state="visible", timeout=30_000)
+            tablet = touch.evaluate(_DELETED_FOLD)
+        finally:
+            fingers.close()
+        _check_deleted_fold(tablet, problems, "820 touch")
+        if tablet and tablet["lines"] > 2:
+            problems.append(f"820 touch: Folders of deleted projects stacks into {tablet['lines']} lines: {tablet}")
 
         # Free temporary space: the door previews without side effects over the real server; with no
         # finished work in this install the list is empty and the door stays.
