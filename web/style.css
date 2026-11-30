@@ -7777,8 +7777,10 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Cut (toast.js names it a region), the column takes the pointer itself, as any scrolling box does: a wheel or a finger
    anywhere over it scrolls it in every engine (Linux WebKit finds a scroller only where it takes pointer events).
-   Uncut, its empty box lets the page through. */
+   Uncut, its empty box lets the page through and it does not scroll: a wheel or a finger over a whole notice would
+   carry it into its shadow's room. */
 #toast-stack[tabindex] { pointer-events: auto; }
+#toast-stack:not([tabindex]) { overflow-y: hidden; }
 /* A notice taller than the column shows keeps its close button on screen, at the nearer edge. */
 #toast-stack .toast-dismiss { position: sticky; top: 0; bottom: 0; }
 /* The focused scroll region uses the same ring as other keyboard controls. */

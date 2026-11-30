@@ -2424,12 +2424,31 @@ COMPOSER_REACH = """() => ['chat-input', 'chat-send'].map((id) => { const el = d
     return { name: id, x, y, reached: Boolean(at) && el.contains(at), at: at?.closest('#toast-stack') ? 'toast-stack' : at?.id || null }; })"""
 
 
+# The page's column, its offset and whether it is a scroll region, with what a press at Send and the field reaches.
+COLUMN = """() => { const stack = document.getElementById('toast-stack');
+    return { scroll: stack.scrollTop, region: stack.getAttribute('role'), notices: stack.querySelectorAll('.toast:not(.is-hiding)').length }; }"""
+
+
+def _over_notice(page, index=0):
+    """The centre of a notice's words: where a wheel or a finger trying to scroll the conversation lands."""
+    box = page.locator('#toast-stack .toast-words').nth(index).bounding_box()
+    return box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+
+
+def _finger(page, x, y, rise=38):
+    """A finger dragged up over (x, y), the engine's own touch input (Chromium's protocol; WebKit offers none here)."""
+    session = page.context.new_cdp_session(page)
+    for kind, dy in (('touchStart', 0), ('touchMove', -8), ('touchMove', -20), ('touchMove', -rise), ('touchEnd', 0)):
+        session.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': [] if kind == 'touchEnd' else [{'x': x, 'y': y + dy}]})
+
+
 @pytest.mark.parametrize('direction', ['ltr', 'rtl'])
 def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, tmp_path, direction):
     """A phone held sideways with its keyboard up leaves the room 180 px of the screen: a page notice (the composer's own
     offline-attachment error) stands whole above the field, and a press at the centre of Send and of the field reaches
-    them, in either writing direction (owner 30.11.2026: a notice leaves other available controls reachable; toast.js
-    `markCut`: a column of whole notices is no region, so its padding takes no press)."""
+    them, in either writing direction (owner 30.11.2026: a notice leaves other available controls reachable), also after
+    a wheel or a finger over the notice (a column whose notices fit does not scroll into its shadow's room) and after a
+    cut pair of notices, which scrolls, shrinks back to one (its offset back at the start). toast.js `markCut`."""
     page = _room(toast_ui, 667, 375, VIEWPORT, touch=True)
     name = f'toast-short-room-{direction}-{toast_ui["engine"]}'
     facts = {}
@@ -2447,6 +2466,24 @@ def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, 
         facts['shown'] = {**page.evaluate(PLACED), 'reach': page.evaluate(COMPOSER_REACH), 'waits': page.evaluate(WAITS),
                           'region': page.evaluate("() => document.getElementById('toast-stack').getAttribute('role')")}
         setup_browser.capture(page, name)
+        x, y = _over_notice(page)
+        page.mouse.move(x, y)
+        page.mouse.wheel(0, 80)
+        page.wait_for_timeout(300)
+        facts['wheeled'] = {**page.evaluate(COLUMN), 'reach': page.evaluate(COMPOSER_REACH)}
+        if toast_ui['engine'] == 'chromium':
+            _finger(page, x, y)
+            page.wait_for_timeout(300)
+            facts['swiped'] = {**page.evaluate(COLUMN), 'reach': page.evaluate(COMPOSER_REACH)}
+        _notice(page, 'A second item to read. ' * 12)
+        page.evaluate(FRAMES)
+        page.mouse.move(*_over_notice(page))
+        page.mouse.wheel(0, 80)
+        page.wait_for_timeout(300)
+        facts['cut'] = page.evaluate(COLUMN)
+        page.evaluate("() => document.querySelector('#toast-stack .toast:last-child').dispose()")
+        page.evaluate(FRAMES)
+        facts['back'] = {**page.evaluate(COLUMN), 'reach': page.evaluate(COMPOSER_REACH)}
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
@@ -2454,6 +2491,16 @@ def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, 
     assert not shown['waits'], ('no sheet is open: the notice shows', facts)
     _whole_on_screen(shown)
     assert all(control['reached'] for control in shown['reach']), ('Send and the field take their presses', facts)
+    for gesture in ('wheeled', 'swiped'):
+        if gesture in facts:
+            moved = facts[gesture]
+            assert moved['scroll'] == 0 and moved['region'] is None, ('a whole notice does not scroll', gesture, facts)
+            assert all(control['reached'] for control in moved['reach']), ('Send and the field still answer', gesture, facts)
+    assert facts['cut']['region'] == 'region' and facts['cut']['scroll'] > 0, ('a cut column still scrolls', facts)
+    back = facts['back']
+    assert back['notices'] == 1 and back['scroll'] == 0 and back['region'] is None, ('one whole notice again: at its start', facts)
+    assert all(control['reached'] for control in back['reach']), ('Send and the field answer again', facts)
+
 
 def test_an_arriving_notice_keeps_the_readers_place_in_a_lowered_column(toast_ui, tmp_path):
     """A reader scrolled down the page's column of notices, lowered below an open search, keeps their place when
