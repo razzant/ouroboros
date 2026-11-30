@@ -349,16 +349,16 @@ def project_binding_for_task(drive_root: Any, task_id: str, *, strict: bool = Fa
     if not tid:
         return None
     if bindings_snapshot is not None:
-        row = bindings_snapshot.get(tid)
+        held, row = tid in bindings_snapshot, bindings_snapshot.get(tid)
     else:
         try:
-            row = store_bindings.task_row(drive_root, tid)
+            held, row = store_bindings.task_row(drive_root, tid)
         except StoreError:
             if strict:
                 raise
             log.debug("task binding unreadable now; a display takes the last map", exc_info=True)
-            row = _last_known(drive_root).get(tid)
-    if strict and row is not None:
+            held, row = False, _last_known(drive_root).get(tid)
+    if strict and held:  # a held malformed value (a legacy null too) is unavailable, never unbound
         _checked(row)
     return dict(row) if isinstance(row, dict) else None
 
@@ -382,12 +382,12 @@ def _binding_chat(row: Any) -> int:
 def _slim(drive_root: Any, task_id: str, strict: bool) -> Any:
     """The task's row of the whole map read now; a display takes the last map while the store cannot answer."""
     try:
-        row = store_bindings.projection(drive_root).get(task_id)
+        rows = store_bindings.projection(drive_root)
     except StoreError:
         if strict:
             raise
-        row = _last_known(drive_root).get(task_id)
-    return _checked(row) if strict and row is not None else row
+        rows = _last_known(drive_root)
+    return _checked(rows.get(task_id)) if strict and task_id in rows else rows.get(task_id)
 
 
 def project_chat_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> int:

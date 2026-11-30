@@ -896,7 +896,7 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
     try:
         # A recorded claim keeps the room it froze, even if the work was converted since.
         room = {} if claim else continuation_room(q.DRIVE_ROOT, predecessor, result)
-    except (OSError, ValueError):
+    except (OSError, ValueError, StoreError):  # bindings the store cannot read now name no room either
         return {"ok": False, "error": "project_routing_fence_lookup_failed"}
     binding = dict(claim.get("binding") or {}) if claim else {
         "verb": VERB, "binding_version": BINDING_VERSION, "predecessor_task_id": predecessor,

@@ -213,9 +213,10 @@ class _Rows:
         return out
 
 
-def task_row(root: Any, task_id: str) -> Optional[Any]:
-    """One task's binding as written (its copy joined), ``None`` when it has none. Typed store errors propagate; a
-    copy that is missing or damaged leaves the row without it (named in the log: the export names it too)."""
+def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
+    """``(held, value)``: whether the store holds a binding for the task and its value as written (its copy joined;
+    a held value can be a malformed legacy ``None``). Typed store errors propagate; a copy that is missing or
+    damaged leaves the row without it (named in the log: the export names it too)."""
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
@@ -224,8 +225,8 @@ def task_row(root: Any, task_id: str) -> Optional[Any]:
     for tid, row, intact in rows.full():
         if not intact:
             log.warning("The retained opening of task %s's binding is missing or damaged", tid)
-        return row
-    return None
+        return True, row
+    return False, None
 
 
 def room_rows(root: Any, chat_id: int) -> List[Dict[str, Any]]:
