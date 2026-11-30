@@ -2329,11 +2329,15 @@ def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):
     assert facts['uncovered']['stack']['top'] >= facts['uncovered']['sheet']['bottom'], ('below it again once seen', facts)
 
 
-def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back(toast_ui, tmp_path):
+@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
+def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back(toast_ui, tmp_path, reduce):
     """A notice that arrives while the phone's drawer makes the room inert stands at its corner; once Back returns the
-    room, it stands below the room's open search, whose close it never covers (toast.js re-reads a layer's inert)."""
+    room, it stands below the room's open search, whose close it never covers (toast.js re-reads a layer's inert, the
+    one sign of the room's return when reduced motion slides nothing)."""
     page = _room(toast_ui, 390, 844)
-    name = f'toast-after-drawer-{toast_ui["engine"]}'
+    if reduce:
+        page.emulate_media(reduced_motion='reduce')
+    name = f'toast-after-drawer-{"reduced" if reduce else "motion"}-{toast_ui["engine"]}'
     facts = {}
     try:
         _search(page)
