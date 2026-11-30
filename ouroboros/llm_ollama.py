@@ -620,6 +620,9 @@ def _result(response, target):
                  cost=None, cost_final=False)
     if "_stream_receipt" in response:
         usage["stream_receipt"] = response["_stream_receipt"]
+    usage.pop("wire_layout", None)  # host-owned: the shape this call's payload took (``llm_ollama_wire.payload_for``)
+    if isinstance(target.get("wire_layout"), dict):
+        usage["wire_layout"] = dict(target["wire_layout"])
     attach_processing_receipt(target, usage)
     return response["choices"][0]["message"], usage
 

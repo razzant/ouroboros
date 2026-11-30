@@ -283,6 +283,7 @@ class AttemptRequest:
     opencode_go: bool = False  # the exact dispatched route, not a response-supplied billing claim
     candidate_image_digests: Optional[tuple[str, ...]] = None
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
+    local_notice: Optional[Dict[str, Any]] = None  # the local projection's insertion fact (``wire_layout``)
 
     def settlement_policy(self) -> dict:
         return {key: True for key in ("provider_reported_cost_only", "unpriced_add_on") if getattr(self, key)}

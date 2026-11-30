@@ -199,6 +199,7 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     # other task spends no breakpoint on it. The mode picks the connections map's form in B. Never create an empty
     # cache boundary.
     # B declares what of it other works share (``SHARED_HEAD_KEY``): its head, and its story when that is whole.
+    # C declares its head (``STABLE_HEAD_KEY``): overview, knowledge, a project's journal and workpad, DESIGN map.
     addressed = addressed or {}
     common, *handbook = render_governance(governance, addressed)
     semi = render_sections(core.semi_stable_sections, core.semi_stable_text, addressed)
@@ -215,7 +216,28 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     changing = "\n\n".join(part for part in (head, room, dynamic) if part)
     if trace is not None:
         trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
-    return blocks + [{"type": "text", "text": changing}]
+    tail = {"type": "text", "text": changing}
+    if head.strip() and len(changing) > len(head):
+        from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+        tail[STABLE_HEAD_KEY] = {"chars": len(head)}
+    return blocks + [tail]
+
+
+def reheaded(block: Dict[str, Any], head: str, new_head: str) -> Dict[str, Any]:
+    """The changing block with its leading ``head`` replaced by ``new_head``; its declared head moves with it.
+    An empty new head takes the blank line that joined it and the declaration away; nothing then stays apart."""
+    from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+    after = block["text"][len(head):]
+    if head and not new_head:
+        after = after.removeprefix("\n\n")
+    changed = {**block, "text": new_head + after}
+    if isinstance(changed.get(STABLE_HEAD_KEY), dict) and new_head.strip() and len(changed["text"]) > len(new_head):
+        changed[STABLE_HEAD_KEY] = {**changed[STABLE_HEAD_KEY], "chars": len(new_head)}
+    else:
+        changed.pop(STABLE_HEAD_KEY, None)
+    return changed
 
 
 def capture_system_projection(core, governance, story, room, mode, addressed, receipts, whole, *, shown, facts):

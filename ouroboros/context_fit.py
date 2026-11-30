@@ -232,7 +232,7 @@ class ContextFitPlan:
             rows = _request_rows(json.loads(shown.system_content_json), shown.user_content_json or self.user_content_json,
                                  self.core.supplementary_messages_json, current_messages, room_data=shown.room_data)
             raw = estimate_context_prompt_tokens([*rows, *extra] if extra else rows, list(sent),
-                                                 provider=self.provider, reasoning_effort=reasoning_effort)
+                                                 provider=self.provider, reasoning_effort=reasoning_effort, base_url=self.route_base_url)
             overhead = int(measured_input_tokens) - raw if measured_input_tokens is not None else 0
             book = required_book_addition(self, start)  # nothing narrows to pay for this book
             request = math.ceil((raw + overhead) * ratio) + reserve - math.ceil(book * ratio)
@@ -246,7 +246,7 @@ class ContextFitPlan:
             walk = deficit > 0 or bool(select_mode)
             if (restoring_held or not walk) and any(isinstance(part, HeldNoteSection) for part in self.core.dynamic_sections):
                 held_cost = _held_request_cost(self.core, start, list(sent), current_messages,
-                                               provider=self.provider, reasoning_effort=reasoning_effort)
+                                               provider=self.provider, reasoning_effort=reasoning_effort, base_url=self.route_base_url)
                 # The cold build priced the saved request. Restore can add rows or adopt current schemas before sending.
                 refit = restoring_held and (held_cost != shown.memory_facts.get("held_note_request_tokens")
                                             or ratio != shown.calibration_ratio)
@@ -259,7 +259,7 @@ class ContextFitPlan:
                     window_tokens=frame, known_window=known_window, output_reserve=output_reserve, ratio=ratio,
                     window_record=own, admitted=admitted,  # each mode's frame is read off the window (its reserve differs)
                     envelope_overhead_tokens=overhead, provider=self.provider, reasoning_effort=reasoning_effort,
-                    start_work=start_work,
+                    start_work=start_work, base_url=self.route_base_url,
                     resident=True, current_messages=current_messages,  # actual running tail, enable_tools included
                     kept=None if refit else {mode: memory_floor.kept_level(snapshot, self.projection(mode).memory_facts) if snapshot else None
                           for mode in memory_floor.MODES},
@@ -279,7 +279,7 @@ class ContextFitPlan:
             def stored_price(mode):
                 return _request_tokens(json.loads(self.projection(mode).system_content_json), self.user_content_json,
                     current_messages=current_messages, tools=tool_schemas, provider=self.provider, reasoning_effort=reasoning_effort,
-                    room_data=self.projection(mode).room_data)
+                    room_data=self.projection(mode).room_data, base_url=self.route_base_url)
             if stored_price(select_mode) >= stored_price(start):
                 select_mode = None
 
@@ -308,12 +308,13 @@ class ContextFitPlan:
                                      continuation_messages_json=tail_json, room_data=data,
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,
-                                         current_messages=current_messages, room_data=data))
+                                         current_messages=current_messages, room_data=data,
+                                         provider=self.provider, base_url=self.route_base_url))
             elif projection is not None and current_messages is not None:
                 projection = replace(projection, continuation_messages_json=tail_json,
                     estimated_tokens=_request_tokens(json.loads(projection.system_content_json),
                         projection.user_content_json or self.user_content_json, current_messages=current_messages,
-                        room_data=projection.room_data))
+                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url))
             if projection is not None and projection.mode == start and held_cost is not None:
                 projection = replace(projection, memory_facts={**projection.memory_facts,
                                                                "held_note_request_tokens": held_cost})
@@ -359,10 +360,10 @@ class ContextFitPlan:
         provider: str = "",
         reasoning_effort: str = "",
     ) -> int:
-        """Calibrated physical prompt projection after schemas are available: the estimator's one count of this
-        mode's messages and ``tools`` in their longest shape for ``provider`` and ``reasoning_effort``."""
-        return int(estimate_context_prompt_tokens(self.messages_for(mode), tools, provider=provider,
-                                                  reasoning_effort=reasoning_effort) * self.projection(mode).calibration_ratio)
+        """Calibrated physical prompt projection after schemas are available: the estimator's one count of this mode's messages
+        and ``tools`` in their longest shape for ``provider`` (unnamed: this plan's own; its own at its address) and ``reasoning_effort``."""
+        return int(estimate_context_prompt_tokens(self.messages_for(mode), tools, provider=provider or self.provider, reasoning_effort=reasoning_effort,
+                                                  base_url=self.route_base_url if provider in ("", self.provider) else "") * self.projection(mode).calibration_ratio)
 
 @dataclass(frozen=True)
 class ContextCore:
@@ -740,17 +741,18 @@ def _request_rows(system_content: List[Dict[str, Any]], user_content_json: str, 
                   current_messages: Optional[List[Dict[str, Any]]] = None, *, room_data: str = "") -> List[Dict[str, Any]]:
     tail = (_request_tail(current_messages) if current_messages is not None else
             [{"role": "user", "content": json.loads(user_content_json)}, *json.loads(supplementary_messages_json)])
-    return [{"role": "system", "content": system_content}, *with_program_history(tail, room_data)]
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY as declared  # as the send declares it: a local lane splits
+    return [{"role": "system", "content": system_content, declared: max(1, len(system_content) - 1)}, *with_program_history(tail, room_data)]
 
 
 def _request_tokens(system_content: List[Dict[str, Any]], user_content_json: str, *,
                     supplementary_messages_json: str = "[]", current_messages: Optional[List[Dict[str, Any]]] = None,
                     chars: bool = False, tools: Optional[List[Dict[str, Any]]] = None, provider: str = "",
-                    reasoning_effort: str = "", room_data: str = "") -> int:
+                    reasoning_effort: str = "", room_data: str = "", base_url: str = "") -> int:
     """The request estimator's one count of this view: its messages and, given ``tools``, their schemas."""
     return estimate_context_prompt_tokens(_request_rows(system_content, user_content_json, supplementary_messages_json,
                                                         current_messages, room_data=room_data), tools, provider=provider,
-                                          reasoning_effort=reasoning_effort, chars=chars)
+                                          reasoning_effort=reasoning_effort, chars=chars, base_url=base_url)
 
 
 class MinimumViewUnfit(ValueError):
@@ -782,7 +784,7 @@ class MinimumViewUnfit(ValueError):
 
 
 def _wire_measure(core, governance, sections, form, user, current, *, provider, effort, sized, overhead, required, tool_frames,
-                  snapshot):
+                  snapshot, base_url=""):
     """Price a walk by deltas; a mode decision with a required handbook compares the complete rendered requests.
 
     A walk prices each selected program line with the room beside the one data envelope it reserves; a complete
@@ -809,7 +811,7 @@ def _wire_measure(core, governance, sections, form, user, current, *, provider, 
             whole = sized[2] if sized is not None and sized[:2] == (rows, schemas) else None
             if whole is None:
                 counted("request_forms")
-                whole = estimate_context_prompt_tokens(rows, schemas, provider=provider, reasoning_effort=effort, chars=True)
+                whole = estimate_context_prompt_tokens(rows, schemas, provider=provider, reasoning_effort=effort, chars=True, base_url=base_url)
             shapes[key] = whole - bool(story) - bool(room)
         forms = sum(escaped(short) - escaped(full[mode][name]) for name, short in addressed.items())
         return max(1, (shapes[key] + forms + story + room + 3) // 4) + overhead
@@ -821,7 +823,7 @@ def _wire_measure(core, governance, sections, form, user, current, *, provider, 
         room, data = fit.model_parts(whole_core.opening_program_address) if fit.level is not None else ("", "")
         system = _system_blocks(whole_core, whole_governance[form[mode]], fit.story, room, mode, forms)
         return overhead + estimate_context_prompt_tokens(rows_for(mode, system, data), list(sent.schemas),
-                                                         provider=provider, reasoning_effort=effort)
+                                                         provider=provider, reasoning_effort=effort, base_url=base_url)
 
     return measure, complete_price
 
@@ -935,7 +937,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                       select: Optional[str] = None, kept_sections: Optional[Mapping[str, Iterable[Mapping]]] = None,
                       working_reserve_tokens: Optional[int] = None, window_record: Optional[WindowRecord] = None, work_room_levels: int = 1,
                       envelope_overhead_tokens: int = 0, start_work: bool = False, slack: int = 0, retain: Any = None,
-                      admitted: bool = False, provider: str = "", reasoning_effort: str = "",
+                      admitted: bool = False, provider: str = "", reasoning_effort: str = "", base_url: str = "",
                       sized: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]] = None,
                       nano_base: Optional[Tuple[str, ...]] = None, start_saving: int = 0,
                       running_limit: Optional[int] = None, books_must_save: bool = False, books_rung: bool = False,
@@ -985,7 +987,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 
     measure, complete_price = _wire_measure(core, governance, sections, shape, user_content_json, current_messages,
         provider=provider, effort=reasoning_effort, sized=sized, overhead=envelope_overhead_tokens, tool_frames=tool_frames,
-        required=(whole_core, whole_governance) if whole_core.development_required else None, snapshot=snapshot)
+        required=(whole_core, whole_governance) if whole_core.development_required else None, snapshot=snapshot, base_url=base_url)
 
     def request_cost(selected, sent):
         return measure(selected, sent, {}, *whole_memory) - envelope_overhead_tokens
@@ -1245,12 +1247,12 @@ def _whole_request(core, governance, mode, current_messages=None):
     return messages, story + room - bool(story) - bool(room)
 
 
-def _held_request_cost(core, mode, schemas, current_messages, *, provider, reasoning_effort):
+def _held_request_cost(core, mode, schemas, current_messages, *, provider, reasoning_effort, base_url=""):
     """Price the uncut ordinary view even when a fitting rebind keeps the shown system row."""
     if core.development_required:
         core = replace(core, development_required=False)
     rows, memory = _whole_request(core, None, mode, current_messages)
-    size = estimate_context_prompt_tokens(rows, schemas, provider=provider, reasoning_effort=reasoning_effort, chars=True)
+    size = estimate_context_prompt_tokens(rows, schemas, provider=provider, reasoning_effort=reasoning_effort, chars=True, base_url=base_url)
     return (size + memory + 3) // 4
 
 
@@ -1290,8 +1292,7 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
     returns ``normal``."""
     from ouroboros.context_measurement import BOOK_NOTE_KEY
     from ouroboros.context_window import text_chat_rows
-    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
-    from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin, _project_openai_family_system
+    from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin, project_route_system
     from ouroboros.memory_floor import TEMPORARY_LOW
     from ouroboros.tool_policy import select_tool_schemas
 
@@ -1300,9 +1301,8 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
         rows = _request_rows(system, core.user_content_json, core.supplementary_messages_json, room_data=data)
         if not text_chat_rows(rows):
             return 0
-        rows[0][STABLE_PREFIX_BLOCKS_KEY] = max(1, len(system) - 1)
         schemas = list(select_tool_schemas(tool_schemas or [], context_mode=mode).schemas)
-        return bounded_prompt_tokens_for_payload({"messages": _project_openai_family_system(dict(target), rows),
+        return bounded_prompt_tokens_for_payload({"messages": project_route_system(dict(target), rows),
                                                   "tools": schemas}, 0) if schemas else 0
 
     def noted(contents, mode, maps=False):
@@ -1412,13 +1412,13 @@ def build_context_fit_plan(
 
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's
-        shape (``context_measurement._request_shapes``: its provider matters only where it opens the custom ladder)."""
+        shape (its provider where it opens the custom ladder, its address where it is a local server's: the estimator)."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
-        provider = str(route.get("provider") or "")
-        if provider not in sized:  # the whole request measured once per provider, however many answers are framed
-            sized[provider] = estimate_context_prompt_tokens(rows, schemas, provider=provider,
-                                                             reasoning_effort=reasoning_effort, chars=True)
-        sendable = min(max(1, (sized[provider] + memory_chars + 3) // 4), window_record.usable or math.inf)
+        provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
+        if (provider, base_url) not in sized:  # the whole request measured once per send shape, however many answers are framed
+            sized[provider, base_url] = estimate_context_prompt_tokens(rows, schemas, provider=provider,
+                                                                       reasoning_effort=reasoning_effort, chars=True, base_url=base_url)
+        sendable = min(max(1, (sized[provider, base_url] + memory_chars + 3) // 4), window_record.usable or math.inf)
         ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(
             None, str(evidence.route_fp or ""), str(route["model"] or ""), sendable, view_kind=view_kind)
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
@@ -1426,16 +1426,16 @@ def build_context_fit_plan(
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
                                known_window=window_record.usable is not None,
                                walked=(limits, window_record.usable is not None, output_reserve, working_reserve, ratio,
-                                       _custom_ladder(provider, reasoning_effort)))
+                                       _custom_ladder(provider, reasoning_effort), provider, base_url))  # what the copy sent there counts
 
     def project(state, user_content_json, **options):
-        provider = str(state.route.get("provider") or "")
+        provider, base_url = str(state.route.get("provider") or ""), str(state.route.get("base_url") or "")
         try:
             return _view_projections(core, governance, user_content_json,
                 preferred=preferred, tool_schemas=tool_schemas, window_tokens=state.window_record.total_equivalent,
                 known_window=state.known_window, output_reserve=state.output_reserve, window_record=state.window_record,
                 working_reserve_tokens=state.working_reserve, provider=provider, reasoning_effort=reasoning_effort,
-                sized=(rows, schemas, sized[provider]), nano_base=nano_base, current_messages=current_messages,
+                sized=(rows, schemas, sized[provider, base_url]), base_url=base_url, nano_base=nano_base, current_messages=current_messages,
                 ratio=state.ratio, work_room_levels=levels, **options)
         except MinimumViewUnfit as unfit:  # the refusal names its serving program and window in effect
             from ouroboros.context_view_facts import refusal_route
@@ -1512,7 +1512,9 @@ def build_context_fit_plan(
             counted("request_forms")
             estimates[form] = _request_tokens(system_content, user_projection or core.user_content_json,
                                               supplementary_messages_json=core.supplementary_messages_json,
-                                              current_messages=current_messages, room_data=data)
+                                              current_messages=current_messages, room_data=data,
+                                              provider=str(route.get("provider") or ""),
+                                              base_url=str(route.get("base_url") or ""))
         estimated = estimates[form]
         return ContextFitProjection(
             mode=mode,
