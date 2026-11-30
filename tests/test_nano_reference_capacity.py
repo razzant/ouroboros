@@ -699,6 +699,8 @@ def test_moved_work_is_a_source_the_lane_reads_back(tmp_path):
     rows = [{"role": "system", "content": "Frame."}, {"role": "user", "content": pointer}]
     source = reference.work_source(rows, start, WORK)
     assert source and source["bytes"] == len(whole.encode())
+    opened = [rows[0], {"role": "user", "content": f"[SYSTEM NOTICE]\nHost context.\n[END SYSTEM NOTICE]\n\n{pointer}"}]
+    assert reference.work_source(opened, start, WORK) == source  # #4571: the local notice opens the task's own row
     assert reference.work_source([rows[0], {"role": "user", "content": "Work: a summary."}], start, WORK) is None
     other = {**start, "plan": SimpleNamespace(user_content_json=json.dumps("Another input."))}
     assert reference.work_source(rows, other, WORK) is None  # its source holds another input

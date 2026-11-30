@@ -102,15 +102,16 @@ def memory_limit(window: int, frame: int, extra: int = 0) -> int:
 
 FRAME_LIMIT = WINDOW - REPLY_FLOOR - work_floor(WINDOW) - MEMORY_CHOICE  # 36 808: the frame that leaves 20 000
 PROMISED_M = memory_limit(WINDOW, FRAME_LIMIT)  # 20 000: the memory promised beside a frame at its allowance
-# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r11: 30.11.2026,
-# ouroboros 199720c3, three runs (spread 0). It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most
-# 150); a change growing it more takes the tokens from M(W) and re-measures these numbers, date and commit, in its PR.
+# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r12: 30.11.2026,
+# ouroboros d9ee5125 merged in 4cd959eb, three runs (spread 0): #4571's local notice opening the task added 92 to rest.
+# It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150); a change growing it more takes the
+# tokens from M(W) and re-measures these numbers, date and commit, in its PR.
 FRAME_PARTS = ("governance", "round_facts", "notices", "extension_tools", "rest")
 FRAME_REFERENCE = {
-    "qwen35": {"F": 35_356, "governance": 17_989, "round_facts": 554, "notices": 54, "extension_tools": 323,
-               "rest": 16_436},
-    "gemma4": {"F": 36_203, "governance": 18_338, "round_facts": 591, "notices": 60, "extension_tools": 450,
-               "rest": 16_764},
+    "qwen35": {"F": 35_452, "governance": 17_993, "round_facts": 554, "notices": 54, "extension_tools": 323,
+               "rest": 16_528},
+    "gemma4": {"F": 36_298, "governance": 18_341, "round_facts": 591, "notices": 60, "extension_tools": 450,
+               "rest": 16_856},
 }
 FRAME_TOLERANCE = 50
 
@@ -651,12 +652,16 @@ def measure_governance(count, rows, tools, governance, grow=False):
 
 def machine_free(rows):
     """The request with this machine's own strings (paths, git head and branch, platform, disk numbers, runtime
-    versions, SQLite gate, hashes: known facts, any other stays compared, r6) as stand-ins: frames compare across machines."""
+    versions, SQLite gate, hashes: known facts, any other stays compared, r6) as stand-ins: frames compare across machines.
+    They stand in the system row and the row after it: the local notice that opens the task carries the runtime facts
+    since #4571 (``llm_messages.project_local_system_prefix``)."""
     index = next(i for i, row in enumerate(rows) if row["role"] == "system")
-    lines = rows[index]["content"].split("\n")
-    at = next((i for i, line in enumerate(lines) if line.startswith('{"context_captured_at"')), None)
+    held = {i: rows[i]["content"] for i in (index, index + 1) if i < len(rows) and isinstance(rows[i]["content"], str)}
+    row_at, at = next(((i, j) for i, text in held.items() for j, line in enumerate(text.split("\n"))
+                       if line.startswith('{"context_captured_at"')), (None, None))
     if at is None:
         return rows
+    lines = held[row_at].split("\n")
     facts = json.loads(lines[at])
     if json.dumps(facts, ensure_ascii=False, separators=(",", ":")) != lines[at]:
         raise ValueError("the runtime facts row does not read back; its machine strings cannot be told apart")
@@ -668,17 +673,18 @@ def machine_free(rows):
     if isinstance(facts.get("vitals"), dict):  # r11: no SQLite gate (whether its WAL-reset fix is there; CI's lacks it)
         facts["vitals"] = {k: "python, sqlite" if k == "runtime" else v for k, v in facts["vitals"].items() if k != "wal_gate"}
     lines[at] = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
-    text = "\n".join(lines)
-    for value, stand_in in sorted(found, key=lambda pair: -len(pair[0])):
-        text = text.replace(value, stand_in) if value else text
-    text = re.sub(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", "0" * 64, text)  # r11: hashes of paths, OS, user, date
-    return [*rows[:index], {**rows[index], "content": text}, *rows[index + 1:]]
+    held[row_at] = "\n".join(lines)
+    for i, text in held.items():
+        for value, stand_in in sorted(found, key=lambda pair: -len(pair[0])):
+            text = text.replace(value, stand_in) if value else text
+        held[i] = re.sub(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", "0" * 64, text)  # r11: hashes of paths, OS, user, date
+    return [{**row, "content": held[i]} if i in held else row for i, row in enumerate(rows)]
 
 
 def frame_parts(count, rows, tools, host_rows, extension_tools):
     """The frame after its governance prefix by part, each removed in turn so the parts add back to the whole: this
     machine's own strings (``machine_free``, left out of the ratchet), the host notices (capability notice, the facts
-    row's closing subagents line), the round's facts row, the system lines naming an extension tool."""
+    row's closing subagents line), the round's facts row, the system and local notice lines naming an extension tool."""
     parts, previous = {}, count(rows, tools)
 
     def take(name, kept):
@@ -701,8 +707,9 @@ def frame_parts(count, rows, tools, host_rows, extension_tools):
     def unnamed(text):
         return "\n".join(line for line in text.split("\n") if not any(name in line for name in extension_tools))
 
-    take("extension_tools", [{**row, "content": unnamed(row["content"])} if row["role"] == "system" else row
-                             for row in rows])
+    index = next(i for i, row in enumerate(rows) if row["role"] == "system")  # and the local notice after it (#4571)
+    take("extension_tools", [{**row, "content": unnamed(row["content"])} if i in (index, index + 1) else row
+                             for i, row in enumerate(rows)])
     parts["rest"] = previous
     return parts
 
@@ -720,7 +727,9 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
     observed = start["observed"]
     spans = memory_spans(observed)
     system_index = next(i for i, row in enumerate(rows) if row["role"] == "system")
-    missing = missing_parts(start["seeded"], rows[system_index]["content"])  # before their size is believed
+    # Memory stands in the system row and, since #4571, in the local notice that opens the task, the row after it.
+    held = "\n".join(row["content"] for row in rows[system_index:system_index + 2])
+    missing = missing_parts(start["seeded"], held)  # before their size is believed
     w = prepared["input_tokens"]
     if not any(row["role"] == "user" and text in row["content"] for row in rows):  # not whole in the sent request
         source = work_source(rows, start, text)  # moved only to a source that reads back the whole input (r12)
@@ -729,8 +738,8 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
                 "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
     wb = rows
     for name in MEMORY_PARTS:
-        if name in spans:
-            wb, _ = remove_span(wb, spans[name], role="system", index=system_index)
+        if name in spans:  # once in the whole request, in the system row or the local notice
+            wb, _ = remove_span(wb, spans[name], role="system" if spans[name] in rows[system_index]["content"] else "user")
     w0, work_index = remove_span(rows, text, role="user")
     b0, _ = remove_span(wb, text, role="user")
     if work_index == len(rows) - 1:
@@ -762,20 +771,20 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
 
 
 def work_source(rows, start, text):
-    """The source the sent request's exact input pointer names, read back (``read_actor_source_bytes``): its size and
-    digest when it holds the start's whole input with the work in it, else None (a request without the work and without
-    such a source lost it; r12, Astra 2)."""
+    """The source the sent request's exact input pointer names (the task's own content, after the local notice that
+    opens it since #4571), read back (``read_actor_source_bytes``): its size and digest when it holds the start's whole
+    input with the work in it, else None (a request without the work and without such a source lost it; r12, Astra 2)."""
     from ouroboros.artifacts import read_actor_source_bytes
 
     marker = "[Exact task input source]\n"
-    pointers = [row["content"] for row in rows if row["role"] == "user" and str(row["content"]).startswith(marker)]
+    pointers = [row["content"] for row in rows if row["role"] == "user" and marker in str(row["content"])]
     try:
         data = read_actor_source_bytes(start["drive"], start["task_id"], json.loads(pointers[0].rsplit("\n", 1)[1]))
     except (IndexError, KeyError, OSError, TypeError, ValueError):
         return None
     whole = start["plan"].user_content_json
-    return {"bytes": len(data), "sha256": sha(data)} if len(pointers) == 1 and data == whole.encode() and \
-        text in json.loads(whole) else None
+    return {"bytes": len(data), "sha256": sha(data)} if len(pointers) == 1 and pointers[0].count(marker) == 1 and \
+        data == whole.encode() and text in json.loads(whole) else None
 
 
 def index_outline(observed):
