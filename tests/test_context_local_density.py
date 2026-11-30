@@ -930,3 +930,69 @@ def test_a_start_asks_at_most_one_exact_count_of_a_refused_view(monkeypatch):
 
     with pytest.raises(KeyError, match="the view's own walk"):
         context_measurement.exact_view_fits(broken, [], 71_808, SimpleNamespace())
+
+
+@pytest.mark.parametrize("counted,fits", [(71_808, True), (71_809, False)])
+def test_a_first_exact_count_admits_its_view_up_to_the_usable_input_and_not_a_token_over(monkeypatch, counted, fits):
+    """Opus A2 r12: the first count's own boundary, pinned (a tolerance on it passed every other test); one rule
+    answers the first count and its reuse."""
+    monkeypatch.setattr(context_measurement, "_instance_count", lambda rows, _schemas: counted if rows() else 0)
+    start, rows = SimpleNamespace(), [{"role": "user", "content": "work"}]
+    assert context_measurement.exact_view_fits(lambda: rows, [], 71_808, start) is fits
+    assert start.exact_view == (rows, counted)
+    assert context_measurement.exact_view_fits(lambda: rows, [], 71_808, start) is fits  # the same count, reused
+
+
+@pytest.mark.parametrize("configured", [1, None], ids=["owner-number", "none-chosen"])
+def test_a_generation_on_the_servers_slot_leaves_the_view_unwalked(routes, monkeypatch, tmp_path, configured):
+    """Astra r12: the slot an owner's number gives was tried before the view was walked, the one the server computes
+    with when none is chosen only inside the count's preparation, after the walk: a generation holding it cost a walk
+    for a count that could not open. Both are tried first now, and the pointer rescue stands as before."""
+    from ouroboros import model_concurrency as slots
+
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted, density = [], (usable + 100) / view
+    _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.98)))
+    monkeypatch.setattr(slots, "_chosen_cap", lambda: configured)
+    queue, ordinary = slots.built_in_route(), context_measurement.exact_view_fits
+
+    def beside_a_generation(*args):
+        with slots.model_call_slot(queue["usage_model"], True, route=queue):
+            return ordinary(*args)
+
+    monkeypatch.setattr(context_measurement, "exact_view_fits", beside_a_generation)
+    walks = _walks(monkeypatch)
+    plan = _start(env, core, task, local)()
+    assert plan.projection("nano").user_content_json.startswith('"[Exact task input source]')
+    assert len(counted) == 1 and walks.count(False) == 0  # the cold count alone; no walk for the count
+
+
+def test_a_cold_counts_work_stays_in_the_build_receipt_as_calibration(routes, monkeypatch, tmp_path):
+    """Astra r12: a cold local start's count renders and seals a sample of what the build renders again by design;
+    r12 kept that work out of the build's receipt (a window nobody read). It now stands there under
+    ``calibration.<verb>``, apart from the pass's own verbs and repeats: no false HOST WORK BEYOND ONE PASS."""
+    from collections import Counter
+
+    from ouroboros import context_health, memory_view
+    from ouroboros.context_timing import counted as count_work, measured_sections, section_spans
+    from ouroboros.transcript_prefix import _running_code
+
+    local, _remote, _foreign = routes
+    env, core, task, _lines = _seeded(tmp_path)
+    _instance(monkeypatch, _exact(lambda _payload: 30_000))
+    operations = Counter()
+
+    def observed(verb, n=1, key=None):
+        operations[verb] += n
+        return count_work(verb, n, key)
+
+    monkeypatch.setattr(context_measurement, "counted", observed)
+    monkeypatch.setattr(memory_view, "counted", observed)
+    with measured_sections():
+        _start(env, core, task, local)()
+        work = section_spans()["work"]
+    assert work["calibration.request_serializations"] and work["calibration.view_renders"]  # its sample, sealed
+    for verb in ("request_serializations", "view_renders"):
+        assert work[verb] + work[f"calibration.{verb}"] == operations[verb]
+    assert context_health._host_work_line([{"type": "context_memory_view", "code": _running_code(), "work": work}]) == ""

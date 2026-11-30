@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import deque
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.deadline_utils import physical_dispatch_timeout
@@ -281,14 +282,15 @@ class _LocalLaneMixin:
         return _finalized_physical_candidate(target, payload, "chat.completions")
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                                  *, queued=False, base_url=None):
+                                  *, queued=False, base_url=None, held=False):
         """The measured, sealed request shared by the built-in sender and its budget lookahead.
 
         ``queued`` is the sender's own preparation: its count is a request to the built-in server that waits on
         the inference lock like a generation, so it takes the server's slot first and opens no connection before it
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
-        in line behind the work it prices."""
+        in line behind the work it prices. ``held``: the caller already holds that slot for this count
+        (``context_measurement._instance_count``), which is never tried again."""
         from ouroboros.send_clock import stamp_clock_note
 
         if base_url is None and not queued:
@@ -304,7 +306,7 @@ class _LocalLaneMixin:
                                                       base_url=base_url)
         target["requested_reasoning_effort"] = reasoning_effort
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
-        with measurement_slot(target, wait=queued) as admitted:
+        with nullcontext(True) if held else measurement_slot(target, wait=queued) as admitted:
             return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)
 
     def _chat_local(
