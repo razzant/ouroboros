@@ -721,14 +721,20 @@ function undiscoveredLabel(value, known) {
  * @param {string} [args.currentChoice] the saved choice, so it survives a read gap
  * @param {boolean} [args.catalogKnown] whether discovery actually answered
  * @param {boolean} [args.accountsKnown] whether the accounts store actually answered
+ * @param {boolean} [args.retryHere] the editor's own Read again under the row reads the sources again
+ * @param {string} [args.sourcesState] the sources' read state, so a list not read whole says how far it was read
  * @param {boolean} [args.includeSessions] false where an agent session cannot be delivered
  * @param {boolean} [args.includeSubscriptions] false where a subscription model cannot be delivered
  * @param {object} [args.providerProfiles] setup-contract profiles, for a saved provider's label
  */
+// A source list not read whole, as far as its read went; a read still out, or not started, is "not read yet".
+const SOURCES_UNREAD = { failed: 'Model sources could not be read', transport: 'Model sources could not be read',
+    partial: 'Some model sources could not be read', stale: 'Model sources are last known' };
+
 export function routeChoiceGroups({
     harnesses = [], modelSources = [], sourceDescriptors = modelSources, providers = [], connections = [], currentChoice = '',
     catalogKnown = true, sourcesKnown = catalogKnown, accountsKnown = true, includeSessions = true,
-    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false,
+    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesState = '',
 } = {}) {
     const sessionValues = (harnesses || [])
         .filter((harness) => harness && harness.id)
@@ -777,7 +783,7 @@ export function routeChoiceGroups({
                     ? 'No model sources listed: press Read again in Models'
                     : 'No model sources listed: connect one in Accounts')
                 : sourcesKnown ? 'No model sources listed; accounts have not been checked'
-                    : 'Model sources not read yet: press Read again in Models' }] }] : []),
+                    : `${SOURCES_UNREAD[sourcesState] || 'Model sources not read yet'}: press Read again ${retryHere ? 'below' : 'in Models'}` }] }] : []),
         { label: 'API keys', options: apiValues },
         ...(includeSessions ? [sessionValues.length
             ? { label: 'Agents · sessions', options: sessionValues }
@@ -919,6 +925,9 @@ export function selectHtml(attrs, groups, selected) {
     }).join('');
     return `<select class="ui-control" ${attrs}>${options}</select>`;
 }
+
+/** The options of a drawn select (`selectHtml`), to repaint one already on the page: its attributes and listeners stay. */
+export const optionsOf = (html) => html.slice(html.indexOf('>') + 1, html.lastIndexOf('</select>'));
 
 export function effortSelectHtml(attrs, selected, surfaceDefault = 'the chat range', defaultLabel = 'Auto (chat range)') {
     const options = [

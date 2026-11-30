@@ -1106,22 +1106,24 @@ function patchProjectActivityMarkers(activityIndex = projectActivityIndex) {
 }
 
 // Main's row carries its room's mark in the ink of the row; its own new messages stay its number badge
-// (updateUnreadBadge). Ouroboros's picture on it carries the amber dot while Main or a Project the list holds waits
-// for the owner (owner 15.11, 6A: the list may hold that Project's row out of sight), never the crimson of new
-// messages: Main's count and each row's own mark say those. Its words are a text for readers inside the row, so the
-// row keeps the name the interface's language gives its label (a Project row is named by its owner, so its name is
-// an attribute); they say a Project's wait too, since the dot is decorative.
+// (updateUnreadBadge). Ouroboros's picture on it carries the amber dot while a Project the list holds waits for the
+// owner (owner 15.11, 6A: the list may hold that Project's row out of sight); Main's own wait is its room's mark alone,
+// one mark for one request (owner 27.11.2026). Never the crimson of new messages: Main's count and each row's own mark
+// say those. Its words are a text for readers inside the row, so the row keeps the name the interface's language gives
+// its label (a Project row is named by its owner, so its name is an attribute); they say a Project's wait too, since
+// the dot is decorative.
 function paintMainRow() {
     const summary = projectRooms.get('1') || IDLE_SUMMARY;
     const waits = pictureOwner(projectRooms, projectActivityIndex);
     paintStatusMark(navMainRow?.querySelector('.nav-mark'), markView({ mark: summary.mark, owner: summary.owner }));
-    paintStatusMark(navMainRow?.querySelector('.nav-ava-mark'), markView({ owner: waits.any }));
+    paintStatusMark(navMainRow?.querySelector('.nav-ava-mark'), markView({ owner: waits.projects }));
     const words = navMainRow?.querySelector('.nav-row-words');
     const said = [summary.label, waits.projects ? tr('nav.projects_wait', 'Something in a project waits for you') : '']
         .filter(Boolean);
     const text = said.length ? ` · ${said.join(' · ')}` : '';
     if (words && words.textContent !== text) words.textContent = text;
-    // The card's tooltip says what the dot stands for, as the ☰'s name does; written only when it changes.
+    // The card's tooltip says that something waits behind it (Main's own question or a Project's), as the ☰'s name
+    // does; written only when it changes.
     const title = waits.any ? `${MAIN_ROW_TITLE} · something waits for you` : MAIN_ROW_TITLE;
     if (navMainRow && mainRowTitle !== title) navMainRow.title = mainRowTitle = title;
     // The card's second line: what Main is doing now, the title of its running work; none while it rests.

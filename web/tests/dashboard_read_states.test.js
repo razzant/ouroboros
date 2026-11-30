@@ -636,6 +636,8 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     const chips = mount.querySelectorAll('.filter-chip');
     const label = (chip) => chip.textContent.slice(0, chip.textContent.length - chip.lastChild.textContent.length);
     assert.deepEqual(chips.map(label), ['All', 'Tools', 'LLM', 'Errors', 'Tasks', 'System', 'Consciousness']);
+    // A kind's words are its label, its count beside them (forced colours underline the chosen one's words alone).
+    assert.deepEqual(chips.map((chip) => chip.querySelector('.filter-chip-label').textContent), chips.map(label));
     // Skills' strip whole (owner 14.11: every rule reused, not duplicated): its chip and its count, and no chip size,
     // padding or touch rule of Logs' own. Each kind says how many entries the list holds of it, as "All 82" does on
     // Skills, and one it holds none of is hidden until chosen: at rest the strip says what the list holds, a failure too.

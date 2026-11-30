@@ -1,0 +1,407 @@
+"""Advisory checks of physical facts on the finished screen (docs/DESIGN.md "How to build a screen").
+
+The owner's decision of 27.11.2026 (#4383, mechanism 1): a few cheap checks that measure what can be measured and
+judge nothing. Each answers ``clean``, ``warn`` or ``not_run`` with its reason and the facts it saw, and the exit code
+is 0 whatever they find: the report sits beside review and never gates a commit. Where a page cannot be drawn (no
+Playwright, no browser, no page given) the browser check says ``not_run`` and why, never ``clean``.
+
+1. ``top_band_line``: the visible controls of a page's top band stand on one line. A band's controls are every control
+   its header holds (in the macOS window the sidebar's first row too), by structure, so a control that left the line is
+   measured, never dropped. In the macOS window the line is the one the window reports (the shell's
+   ``--window-chrome-mid``), lower only where the row has no room for its controls (a large Interface size, a narrow
+   window: the row starts at the window's top and holds its tallest control); a shell that reports no centre, a
+   browser and a phone compare each band's controls with its leading control. In Telegram's fullscreen a room's bar
+   stands on Telegram's row, and so do the drawer picture and the one action a section's header keeps there; what that
+   layout puts under the row (a narrow row's action, rails, other actions) is counted and said, not compared with the
+   row. A centre more than one device pixel off is reported with the control, its box and the delta; the reported
+   centre stays beside each band's line. A band with one control and no line to stand on compares nothing; a page that
+   does not open makes the walk incomplete (``not_run`` unless something already stands off); a page no sidebar row
+   opens (Extensions, behind a Settings door) is named as not walked, and an open Project panel or a page's inner
+   levels are not opened. The window-chrome browser tests keep their own guarantee for Main and Find a project; this
+   walks every page the sidebar offers, at each viewport given.
+2. ``scale``: box shadows, corner radii, font weights, spacing, and the blur and shadows of filters in the first-party
+   sheets come from the scale: a token (or a calc of tokens), zero, a percentage or a length relative to the window, a
+   keyword, and the weights 400, 500 and 600. A value written through ``var()`` is taken as the scale: the custom
+   property's own definition is not followed, and the report says so. Today's literals outside it are the recorded
+   debt (``ui_scale_debt.json``: per sheet, property and value, how many declarations carry it). The debt only
+   shrinks: a literal beyond the record warns with its places; a record larger than the sheets is reported, to be
+   rewritten with ``--write-debt`` (which is also how a literal someone accepts enters it: never by itself). With no
+   sheet to read the check is ``not_run`` and ``--write-debt`` refuses, leaving the record as it is. Type sizes, the
+   edge's curve, and the floating objects' named material have their own tests and are not read here.
+3. ``floating_cover``: toasts and floating buttons lying on other controls. ``not_run`` until docs/DESIGN.md says in
+   one line what may cover what (a menu or a sheet covers what it owns on purpose); the measurement starts with it.
+
+    python devtools/ui_physical_checks.py [--url http://127.0.0.1:8765] [--engine chromium|webkit]
+        [--viewport 1280x860 --viewport 390x844] [--window-chrome TOP,START[,MID]] [--out report.json]
+        [--web DIR] [--debt FILE] [--write-debt]
+
+``--window-chrome`` writes what the macOS shell writes (its band's height, the lights' far edge and their centre, in
+CSS px) into a page served without the shell; the numbers come from a real window. ``measure_pages`` takes a page a
+caller has already opened (a stand over frozen data, a test's fixture) and ``report`` turns measurements into the
+three results.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import sys
+from collections import Counter
+from typing import Any, Iterable
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+WEB = REPO / "web"
+DEBT_PATH = pathlib.Path(__file__).with_name("ui_scale_debt.json")
+CLEAN, WARN, NOT_RUN = "clean", "warn", "not_run"
+COVER_RULE_MISSING = ("docs/DESIGN.md does not say yet in one line what may cover what; the line waits for the owner's "
+                      "wording, and this check starts with it")
+
+
+def result(check: str, status: str, reason: str, observations: Iterable[dict] = ()) -> dict:
+    return {"check": check, "status": status, "reason": reason, "observations": list(observations)}
+
+
+# ---- 2. the scale ----------------------------------------------------------------------------------------------------
+
+# A declaration starts a rule's body or follows another one: a feature query's condition is not one.
+_DECLARATION = re.compile(r"(?<=[{;}])\s*(box-shadow|border(?:-[a-z]+)*-radius|font-weight|padding(?:-[a-z]+)*"
+                          r"|margin(?:-[a-z]+)*|gap|row-gap|column-gap|(?:-webkit-)?(?:backdrop-)?filter)\s*:\s*([^;{}]+)")
+_VAR = re.compile(r"var\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
+# Absolute and font-relative lengths; a length relative to the window or a container counts as a percentage does.
+_LENGTH = re.compile(r"(?<![\w.#-])(-?(?:\d+\.?\d*|\.\d+))(?:px|rem|em|ex|ch|rlh|lh|cap|ic|pt|pc|cm|mm|in|q)\b")
+_WEIGHTS = {"400", "500", "600", "normal", "inherit", "initial", "unset", "revert"}
+
+
+def _value(raw: str) -> str:
+    return re.sub(r"\s*!important$", "", " ".join(raw.split()))
+
+
+def off_scale(prop: str, value: str) -> bool:
+    """Whether a declared value carries a literal outside the scale: a fact of the sheet, never a judgment of it."""
+    value = _value(value)
+    if prop == "font-weight":
+        return value not in _WEIGHTS and not value.startswith("var(")
+    return any(float(number) != 0 for number in _LENGTH.findall(_VAR.sub("", value)))
+
+
+def first_party_sheets(web: pathlib.Path = WEB) -> list[pathlib.Path]:
+    return sorted(path for path in web.rglob("*.css") if "vendor" not in path.relative_to(web).parts)
+
+
+def scale_literals(sheets: Iterable[pathlib.Path], root: pathlib.Path) -> dict[tuple[str, str, str], list[int]]:
+    """Every off-scale literal of the sheets: (sheet, property, value) -> the lines that declare it."""
+    found: dict[tuple[str, str, str], list[int]] = {}
+    for path in sheets:
+        text = path.read_text(encoding="utf-8")
+        text = re.sub(r"/\*.*?\*/", lambda comment: re.sub(r"[^\n]", " ", comment.group()), text, flags=re.S)
+        sheet = path.relative_to(root).as_posix()
+        for match in _DECLARATION.finditer(text):
+            prop, value = match.group(1), _value(match.group(2))
+            if off_scale(prop, value):
+                found.setdefault((sheet, prop, value), []).append(text.count("\n", 0, match.start(1)) + 1)
+    return found
+
+
+def read_debt(path: pathlib.Path) -> Counter | None:
+    """The recorded debt, or None when there is no readable list (then the check is not_run, never clean)."""
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))["entries"]
+        return Counter({(sheet, prop, value): int(count) for sheet, prop, value, count in rows})
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def write_debt(path: pathlib.Path, literals: dict[tuple[str, str, str], list[int]]) -> int:
+    """One entry a line, sorted, so a change of the debt reads as the lines it adds or drops."""
+    entries = [[sheet, prop, value, len(lines)] for (sheet, prop, value), lines in sorted(literals.items())]
+    about = ("Box shadows, blur, radii, font weights and spacing declared outside the scale in the first-party sheets, as "
+             "devtools/ui_physical_checks.py found them: [sheet, property, value, declarations]. The list only "
+             "shrinks; rewrite it with --write-debt when a literal leaves or an accepted one enters.")
+    rows = ",\n  ".join(json.dumps(entry, ensure_ascii=False) for entry in entries)
+    path.write_text(f'{{\n "about": {json.dumps(about)},\n "entries": [\n  {rows}\n ]\n}}\n', encoding="utf-8")
+    return len(entries)
+
+
+def check_scale(web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) -> dict:
+    sheets = first_party_sheets(web)
+    if not sheets:
+        return result("scale", NOT_RUN, f"no first-party style sheet under {web}: nothing was read")
+    debt = read_debt(debt_path)
+    if debt is None:
+        return result("scale", NOT_RUN, f"no readable debt list at {debt_path}: record today's with --write-debt")
+    literals = scale_literals(sheets, web.parent)
+    now = Counter({key: len(lines) for key, lines in literals.items()})
+    grown = [{"sheet": sheet, "property": prop, "value": value, "lines": literals[(sheet, prop, value)],
+              "recorded": debt[(sheet, prop, value)], "now": now[(sheet, prop, value)]}
+             for sheet, prop, value in sorted(now) if now[(sheet, prop, value)] > debt[(sheet, prop, value)]]
+    shrunk = [{"sheet": sheet, "property": prop, "value": value, "recorded": debt[(sheet, prop, value)],
+               "now": now[(sheet, prop, value)], "shrunk": True}
+              for sheet, prop, value in sorted(debt) if now[(sheet, prop, value)] < debt[(sheet, prop, value)]]
+    note = f"; the record is larger than the sheets in {len(shrunk)} place(s): rewrite it with --write-debt" if shrunk else ""
+    read = f"; {len(sheets)} sheet(s) read, a value through var() taken as the scale without following its definition"
+    if grown:
+        return result("scale", WARN, f"{len(grown)} literal(s) outside the scale beyond the recorded debt{note}{read}", grown + shrunk)
+    return result("scale", CLEAN, f"no literal outside the scale beyond the recorded debt{note}{read}", shrunk)
+
+
+# ---- 1. the top band's line --------------------------------------------------------------------------------------------
+
+# One page as drawn, read-only: what its line comes from (the macOS window's reported centre and the row it keeps,
+# Telegram's row in its fullscreen), then each band (a page header; in the macOS window the sidebar's first row, Find a
+# project and +) with every visible control it holds. Controls belong to a band by structure, never by where they
+# stand, so one that left the line is still measured. An input inside its label is the label's box, the capsule the
+# person sees. The sidebar's row says when the product keeps it off the window's row: the head scrolls with its list
+# (a short window), or Find a project starts under the lights (they keep their row, the field wraps under it). A
+# section's header in Telegram's fullscreen shares Telegram's row with its drawer picture (the leading slot) and the
+# one action the layout pins there; a narrow row puts that action under it, with the rails and other actions
+# (DESIGN "Telegram"): those are counted, not of the band.
+BAND_JS = r"""() => {
+  const root = document.documentElement, integrated = root.dataset.windowChrome === 'integrated';
+  const round = (v) => Math.round(v * 100) / 100;
+  const length = (value, host = root) => {
+    const probe = document.createElement('div');
+    probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;height:${value}`;
+    host.append(probe);
+    const height = probe.getBoundingClientRect().height;
+    probe.remove();
+    return round(height);
+  };
+  const shown = (n) => {
+    if (!n.getClientRects().length || n.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const b = n.getBoundingClientRect(), s = getComputedStyle(n);
+    return b.width > 0 && b.height > 0 && s.visibility !== 'hidden' && b.bottom > 0 && b.top < innerHeight
+      && b.right > 0 && b.left < innerWidth;
+  };
+  const CONTROLS = 'button, a[href], input:not([type="hidden"]), select, summary, [role="button"], [role="tab"], [role="switch"]';
+  const name = (n) => (n.getAttribute('aria-label') || n.getAttribute('title') || n.textContent || n.getAttribute('placeholder')
+    || n.tagName.toLowerCase()).trim().replace(/\s+/g, ' ').slice(0, 60);
+  const mid = parseFloat(getComputedStyle(root).getPropertyValue('--window-chrome-mid'));
+  const fullscreen = root.dataset.telegramFullscreen === 'active';
+  const bands = [...document.querySelectorAll('.page.active .page-header')].filter(shown).map((node) => {
+    const room = node.matches('.chat-page-header, .project-panel-bar');
+    const section = fullscreen && !room && node.matches('#content > .page > .app-page-header');
+    return [node, room ? 'room bar' : 'page header', '', section ? { top: length('var(--telegram-row-top, 0px)', node) } : null];
+  });
+  const sidebar = document.getElementById('primary-sidebar'), head = sidebar?.querySelector('.sidebar-head > .nav-projects-header');
+  if (integrated && head && shown(head)) {
+    const find = head.querySelector('.nav-projects-find');
+    bands.push([head, 'sidebar head', sidebar.hasAttribute('data-bars-crowd') ? 'crowd'
+      : find && root.dataset.layout !== 'stack' && root.getAttribute('dir') !== 'rtl'
+        && find.getBoundingClientRect().left < length('var(--window-chrome-start, 0px)') ? 'wrapped' : '', null]);
+  }
+  const telegram = fullscreen && root.dataset.layout === 'stack';
+  return { devicePx: round(1 / (window.devicePixelRatio || 1)),
+    window: integrated ? { mid: Number.isFinite(mid) ? mid : null, row: length('var(--window-chrome-row, 0px)') } : null,
+    telegram: telegram ? { top: length('var(--tg-row-top, 0px)'), height: length('var(--tg-row-h, 0px)') } : null,
+    bands: bands.map(([node, band, own, row]) => {
+      const all = [...node.querySelectorAll(CONTROLS)].filter(shown).filter((n) => !n.parentElement.closest(CONTROLS));
+      const kept = row ? all.filter((n) => node.contains(n.closest('.app-page-leading')) || getComputedStyle(n).position === 'absolute') : all;
+      return { band, own, ...(row ? { telegram_row: row, below: all.length - kept.length } : {}), controls: kept.map((n) => {
+        const label = n.matches('input, select') ? n.closest('label') : null;
+        const b = (label && node.contains(label) ? label : n).getBoundingClientRect();
+        return { control: name(n), box: [b.left, b.top, b.width, b.height].map(round) };
+      }) };
+    }) };
+}"""
+
+# Settled: the fonts loaded and every finite animation done (live work's dots loop forever), then two frames for the
+# layout after them; a page that never settles is measured after the transport's own bound.
+SETTLE_JS = """() => Promise.race([document.fonts.ready.then(() => Promise.all(document.getAnimations()
+        .filter((a) => a.effect && a.effect.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => null))))
+    .then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))),
+    new Promise((done) => setTimeout(done, 5000))])"""
+
+
+PLACES_JS = "() => [...new Set([...document.querySelectorAll('[data-nav-page]')].map((n) => n.dataset.navPage))]"
+UNWALKED_JS = "(walked) => [...document.querySelectorAll('#content > .page[id^=\"page-\"]')].map((n) => n.id.slice(5)).filter((id) => !walked.includes(id))"
+
+
+def measure_pages(page: Any, viewport: str) -> list[dict]:
+    """Every page the sidebar offers, opened by its row in an already drawn UI, as BAND_JS reads it; a page no row opens
+    (a place behind another's door) is listed as not walked."""
+    measured = []
+    places = page.evaluate(PLACES_JS)
+    for place in places:
+        page.evaluate("id => document.querySelector(`[data-nav-page=\"${id}\"]`).click()", place)
+        try:
+            page.wait_for_selector(f"#page-{place}.active", timeout=15_000)
+        except Exception as exc:  # a page that does not show is a fact of the run, not of the line
+            reason = f"{type(exc).__name__}: {(str(exc).splitlines() or [''])[0][:160]}"
+            measured.append({"page": place, "viewport": viewport, "bands": [], "missing": reason})
+            continue
+        page.evaluate(SETTLE_JS)
+        measured.append({"page": place, "viewport": viewport, **page.evaluate(BAND_JS)})
+    return measured + [{"page": place, "viewport": viewport, "bands": [], "not_walked": "no sidebar row opens it"}
+                       for place in page.evaluate(UNWALKED_JS, places)]
+
+
+OFF_ROW = {"crowd": "the leading control: the column's head scrolls with its list in a short window",
+           "wrapped": "the leading control: Find a project wrapped under the lights, which keep their row"}
+
+
+def band_line(view: dict, band: dict) -> tuple[float | None, str]:
+    """Where a band's controls stand (CSS px from the page's top) and where that line comes from; None when a band
+    without a line to stand on holds one control, which nothing can be compared with. The macOS window's line is the
+    lights' centre, lowered only where the row has no room for its controls: a row starts at the window's top and is
+    never shorter than its tallest control nor than the row the window keeps (``--window-chrome-row``). Telegram's
+    fullscreen row holds a room's bar the same way; a section's header keeps its drawer picture and its pinned action
+    on that row, at the row's top under the status bar. Elsewhere, and where the window reports no centre (an older
+    shell), the band's controls stand on its leading control's line."""
+    controls, window, telegram = band["controls"], view.get("window"), view.get("telegram")
+    tallest = max(control["box"][3] for control in controls)
+    if window and window.get("mid") is not None and not band.get("own"):
+        line = max(window["mid"], window["row"] / 2, tallest / 2)
+        return line, ("the window: --window-chrome-mid" if line == window["mid"]
+                      else f"the window's row, as tall as its controls need: the lights' centre {window['mid']} lies higher")
+    if telegram and band["band"] == "room bar":
+        return telegram["top"] + max(telegram["height"], tallest) / 2, "Telegram's row under the status bar"
+    if band.get("telegram_row"):
+        return band["telegram_row"]["top"] + tallest / 2, "Telegram's row: the controls a section keeps on it"
+    if len(controls) < 2:
+        return None, ""
+    first = controls[0]["box"]
+    source = OFF_ROW.get(band.get("own") or "") or (
+        "the leading control: the window reports no centre" if window else "the leading control: no window line")
+    return first[1] + first[3] / 2, source
+
+
+def judge_band(measured: list[dict] | None, unavailable: str = "") -> dict:
+    """The line check from measurements: a centre more than one device pixel off its band's line warns. Every band
+    measured is in the observations with its line and where the line comes from (a page's line beside another page's
+    is a fact for the reader, not a verdict here); a control off its line follows with its box and delta. What was not
+    measured is said: a band with nothing to compare, a page that did not open (the check is then incomplete, not_run,
+    unless something already stands off), a page no row opens."""
+    if unavailable:
+        return result("top_band_line", NOT_RUN, unavailable)
+    views = measured or []
+    seen, off, alone = [], [], []
+    for view in views:
+        for band in view.get("bands", []):
+            where = {"page": view["page"], "viewport": view["viewport"], "band": band["band"]}
+            line, source = band_line(view, band) if band["controls"] else (None, "")
+            if line is None:
+                alone.append({**where, "controls": len(band["controls"]), "compared": "nothing to compare"})
+                continue
+            row = {**where, "source": source, "line": round(line, 2)}
+            seen.append({**row, "controls": len(band["controls"]), **({"window": view["window"]["mid"]} if view.get("window") else {}),
+                         **({"below": band["below"]} if band.get("below") else {})})
+            for control in band["controls"]:
+                delta = round(control["box"][1] + control["box"][3] / 2 - line, 2)
+                if abs(delta) > view["devicePx"]:
+                    off.append({**row, "control": control["control"], "box": control["box"], "delta": delta, "off": True})
+    missing = [{"page": v["page"], "viewport": v["viewport"], "missing": v["missing"]} for v in views if v.get("missing")]
+    unwalked = [{"page": v["page"], "viewport": v["viewport"], "not_walked": v["not_walked"]} for v in views if v.get("not_walked")]
+    walked = (f"{sum(row['controls'] for row in seen)} control(s) in {len(seen)} band(s) on "
+              f"{len({(row['page'], row['viewport']) for row in seen})} page view(s)")
+    below = sum(band.get("below", 0) for view in views for band in view.get("bands", []))
+    notes = "".join(f"; {note}" for note in (
+        below and f"{below} control(s) the layout keeps under Telegram's row are not of the band",
+        alone and f"{len(alone)} band(s) without a line to stand on hold fewer than two controls: nothing to compare",
+        missing and f"{len(missing)} page view(s) did not open",
+        unwalked and f"not walked: {', '.join(sorted({row['page'] for row in unwalked}))} (no sidebar row opens it)") if note)
+    facts = off + seen + alone + missing + unwalked
+    if off:
+        return result("top_band_line", WARN, f"{len(off)} of {walked} stand off their band's line{notes}", facts)
+    if not seen:
+        return result("top_band_line", NOT_RUN, f"no band with a line to measure on the pages walked{notes}", facts)
+    if missing:
+        return result("top_band_line", NOT_RUN, f"incomplete: {walked} stand on their band's line{notes}", facts)
+    return result("top_band_line", CLEAN, f"{walked} stand on their band's line{notes}", facts)
+
+
+def chrome_script(spec: tuple[float, ...]) -> str:
+    """The attributes the macOS shell writes (launcher_window_chrome.py), for a page served without it."""
+    top, start, *mid = spec
+    props = [("--window-chrome-top", top), ("--window-chrome-start", start)] + ([("--window-chrome-mid", mid[0])] if mid else [])
+    sets = "".join(f"r.style.setProperty('{name}', '{value}px');" for name, value in props)
+    return ("(() => { const set = () => { const r = document.documentElement; r.dataset.windowChrome = 'integrated';"
+            f"{sets} }}; if (document.documentElement) set(); else new MutationObserver((_, o) => {{"
+            " if (document.documentElement) { o.disconnect(); set(); } }).observe(document, { childList: true }); })();")
+
+
+def run_top_band(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]] = ((1280, 860), (390, 844)),
+                 window_chrome: tuple[float, ...] | None = None) -> dict:
+    if not url:
+        return judge_band(None, "no page to draw: give --url of a running Ouroboros UI")
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        return judge_band(None, f"Playwright is not installed here ({exc})")
+    measured: list[dict] = []
+    try:
+        with sync_playwright() as pw:
+            browser = getattr(pw, engine).launch(headless=True)
+            try:
+                for width, height in viewports:
+                    page = browser.new_page(viewport={"width": width, "height": height})
+                    if window_chrome:
+                        page.add_init_script(chrome_script(window_chrome))
+                    page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                    page.wait_for_selector("[data-nav-page]", timeout=60_000)
+                    measured += measure_pages(page, f"{width}x{height} {engine}")
+                    page.close()
+            finally:
+                browser.close()
+    except Exception as exc:  # no browser, no server, a closed target: the screen was not drawn, so nothing is known
+        return judge_band(None, f"the page could not be drawn: {type(exc).__name__}: {str(exc).splitlines()[0][:200]}")
+    return judge_band(measured)
+
+
+# ---- 3. what covers what -----------------------------------------------------------------------------------------------
+
+def check_floating_cover() -> dict:
+    return result("floating_cover", NOT_RUN, COVER_RULE_MISSING)
+
+
+# ---- the report ----------------------------------------------------------------------------------------------------------
+
+def report(band: dict, web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) -> dict:
+    checks = [band, check_scale(web, debt_path), check_floating_cover()]
+    return {"advisory": True, "checks": checks, "summary": {c["check"]: c["status"] for c in checks}}
+
+
+def _viewport(text: str) -> tuple[int, int]:
+    width, height = text.lower().split("x")
+    return int(width), int(height)
+
+
+def _chrome(text: str) -> tuple[float, ...]:
+    values = tuple(float(part) for part in text.split(","))
+    if len(values) not in (2, 3):
+        raise argparse.ArgumentTypeError("TOP,START or TOP,START,MID in CSS px")
+    return values
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--url", default="", help="a running Ouroboros UI to draw (without it the line check is not_run)")
+    parser.add_argument("--engine", default="chromium", choices=("chromium", "webkit"))
+    parser.add_argument("--viewport", action="append", type=_viewport, help="WIDTHxHEIGHT in CSS px; repeatable")
+    parser.add_argument("--window-chrome", type=_chrome, help="TOP,START[,MID]: what the macOS shell writes, in CSS px")
+    parser.add_argument("--web", type=pathlib.Path, default=WEB, help="the web folder whose sheets are read")
+    parser.add_argument("--debt", type=pathlib.Path, default=DEBT_PATH, help="the recorded scale debt")
+    parser.add_argument("--out", type=pathlib.Path, help="write the JSON report here (else it is printed)")
+    parser.add_argument("--write-debt", action="store_true", help="record today's off-scale literals as the debt and stop")
+    args = parser.parse_args(argv)
+    if args.write_debt:
+        sheets = first_party_sheets(args.web)
+        if not sheets:  # an empty measurement never rewrites the record
+            parser.error(f"no first-party style sheet under {args.web}: {args.debt} is left as it is")
+        count = write_debt(args.debt, scale_literals(sheets, args.web.parent))
+        print(f"recorded {count} off-scale literal(s) in {args.debt}")
+        return 0
+    band = run_top_band(args.url, args.engine, args.viewport or ((1280, 860), (390, 844)), args.window_chrome)
+    data = report(band, args.web, args.debt)
+    text = json.dumps(data, indent=1, ensure_ascii=False)
+    if args.out:
+        args.out.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    for check in data["checks"]:
+        print(f"{check['check']}: {check['status']} - {check['reason']}", file=sys.stderr)
+    return 0  # advisory: whatever the checks found
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

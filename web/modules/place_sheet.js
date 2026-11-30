@@ -107,7 +107,7 @@ function descriptionHtml(place, ui) {
     const author = place.description ? ` ${capitalized(writtenByWord(place.description.author))}.` : '';
     return `<div class="place-field-row">
             <input class="ui-control" data-place-draft="description" data-i18n-authored value="${escapeHtml(value)}" maxlength="240" spellcheck="false" autocomplete="off" aria-label="${escapeHtml(tr('places.description', 'Description'))}" aria-describedby="place-description-help" placeholder="${escapeHtml(tr('places.description.placeholder', 'Description: what this place is for, in one line'))}">
-            <button type="button" class="btn btn-default btn-sm" data-place-act="save-description">${tr('places.description.save', 'Save')}</button>
+            <button type="button" class="btn btn-save btn-sm" data-place-act="save-description">${tr('places.description.save', 'Save')}</button>
         </div>
         <div class="ui-field-help" id="place-description-help">${escapeHtml(tr('places.description.help', 'Shown under its name in Circles. It says what the place is for and adds no rule.') + author)}</div>`;
 }
@@ -221,7 +221,7 @@ function accountsHtml(place, ui) {
     const rows = place.ownerAccounts.map((account) => `<div class="harness-account-row place-account">
             <div class="harness-account-main"><strong data-i18n-authored>${escapeHtml(named(account))}</strong></div>
             <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: shortDate(account.confirmedAt) }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}</div>
-            <div class="harness-account-actions"><button type="button" class="btn btn-ghost btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" aria-label="Not my account: remove ${escapeHtml(named(account))}">Remove</button></div>
+            <div class="harness-account-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" aria-label="Not my account: remove ${escapeHtml(named(account))}">Remove</button></div>
         </div>`).join('');
     // Confirmed in another place of this bot or app: it counts here too, and is removed where it was confirmed.
     const own = new Set(place.ownerAccounts.map((account) => account.actorId));
@@ -261,7 +261,7 @@ function notesHtml(place, ui) {
     const items = place.notes.map((note) => `<li class="place-note${OWNER_VOICE.has(note.author) ? ' is-owner' : ''}">
             <p data-i18n-authored>${escapeHtml(note.text)}</p>
             <div class="place-note-foot">${chipHtml(authorWord(note.author), 'neutral')}${note.id
-                ? `<button type="button" class="btn btn-ghost btn-sm" data-place-act="remove-note" data-note="${escapeHtml(note.id)}">Remove</button>` : ''}</div>
+                ? `<button type="button" class="btn btn-danger btn-sm" data-place-act="remove-note" data-note="${escapeHtml(note.id)}">Remove</button>` : ''}</div>
         </li>`).join('');
     return `${honesty ? '' : '<p class="place-sheet-note">It reads them at every wake here; the Safety Supervisor treats yours as your instructions.</p>'}
         ${items ? `<ul class="place-note-list">${items}</ul>` : ''}
@@ -274,7 +274,7 @@ function folderHtml(place, ui) {
     const value = ui.drafts.folder ?? place.workingFolder;
     return `<div class="place-field-row">
             <input class="ui-control ui-control-code" data-place-draft="folder" value="${escapeHtml(value)}" spellcheck="false" autocomplete="off" aria-label="Working folder" aria-describedby="place-folder-help" placeholder="No folder">
-            <button type="button" class="btn btn-default btn-sm" data-place-act="save-folder">Save</button>
+            <button type="button" class="btn btn-save btn-sm" data-place-act="save-folder">Save</button>
         </div>
         <div class="ui-field-help" id="place-folder-help">An address, not a fence: work for this place starts here.</div>`;
 }
@@ -309,7 +309,7 @@ function moreHtml(place, ui) {
                 <label class="ui-field">Model
                     <div class="place-field-row">
                         ${modelChooserHtml(`data-place-draft="model" aria-label="${escapeHtml(tr('places.model', 'Model'))}" aria-describedby="place-model-help"`, value, 'place-model-options', ui.models || [], { placeholder: words.placeholder, programs: catalogPrograms(ui.catalog, {sources: ui.catalog?.model_sources}) })}
-                        <button type="button" class="btn btn-default btn-sm" data-place-act="save-model">Save</button>
+                        <button type="button" class="btn btn-save btn-sm" data-place-act="save-model">Save</button>
                     </div>
                 </label>
                 <div class="ui-field-help" id="place-model-help" data-i18n-fmt="places.model.help">${escapeHtml(words.help)}</div>
