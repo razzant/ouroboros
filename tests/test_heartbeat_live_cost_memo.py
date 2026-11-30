@@ -55,19 +55,25 @@ class _Reads:
         monkeypatch.setattr(pathlib.Path, "resolve", counted_resolve)
 
     def beat(self, handler, evt, ctx):
-        """One heartbeat under the store meter; returns the meter it filled."""
-        from ouroboros import store_timing
+        """One heartbeat under the store meter; returns the meter it filled, less the reads of the bindings' current
+        revision the room rule makes (``store_bindings.projection``: one per resolver, a map served only after it)."""
+        from ouroboros import store_bindings, store_timing
 
         before = (len(self.breakdowns), len(self.snapshots))
+        revisions, real = [], store_bindings.projection
         self.armed = True
         try:
+            store_bindings.projection = lambda *a, **k: revisions.append(a) or real(*a, **k)
             with store_timing.metered() as meter:
                 handler(evt, ctx)
         finally:
+            store_bindings.projection = real
             self.armed = False
         assert (len(self.breakdowns), len(self.snapshots)) == before, "a heartbeat read money or custody"
         assert self.resolves == [], "a heartbeat resolved a path"
-        return store_timing.snapshot(meter)
+        metered = store_timing.snapshot(meter)
+        assert metered.get("current.read", 0) == len(revisions), f"a store read beside the bindings revision: {metered}"
+        return {key: value for key, value in metered.items() if not key.startswith("current.read")}
 
 
 def test_root_heartbeats_read_no_store_and_the_flush_reads_only_a_changed_root(data_root, monkeypatch):
@@ -104,7 +110,7 @@ def test_root_heartbeats_read_no_store_and_the_flush_reads_only_a_changed_root(d
     def beat(task_id):
         meter = reads.beat(_handle_task_heartbeat, {"task_id": task_id, "phase": "running",
                                                     "ts": _iso(time.time())}, ctx)
-        assert meter == {}, f"the heartbeat opened a store transaction: {meter}"
+        assert meter == {}, f"the heartbeat opened a store transaction beside the bindings revision: {meter}"
         return pushed[-1]
 
     # First sight: no figure yet (absent, never zero) and still no read on the drain.
