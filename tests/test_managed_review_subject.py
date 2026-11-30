@@ -792,9 +792,11 @@ def test_the_gate_sizes_the_packet_and_its_governance_for_the_votes_it_owes(tmp_
     seen, real_window = [], review_mod._triad_governance_usable_window
     monkeypatch.setattr(review_mod, "_triad_governance_usable_window",
                         lambda models, slots, votes=None: seen.append(("governance", votes)) or real_window(models, slots, votes))
-    monkeypatch.setattr(review_mod, "_fit_triad_prompt", lambda *_a, **k: seen.append(("fit", k.get("votes"))) or ("p", 0, ""))
+    layers = []  # the gate also names its checklist layer, so the final disclosure prices the request (Astra RA6D D6)
+    monkeypatch.setattr(review_mod, "_fit_triad_prompt",
+                        lambda *_a, **k: seen.append(("fit", k.get("votes"))) or layers.append(k.get("layer")) or ("p", 0, ""))
     review_mod._prepare_unified_review(ctx, "resolve the managed update")
-    assert seen == [("governance", votes), ("governance", votes), ("fit", votes)]
+    assert seen == [("governance", votes), ("governance", votes), ("fit", votes)] and layers in (["body"], ["core"])
     keys = list(limits)
     assert (packet_quorum_limit(keys, limits, votes), packet_quorum_limit(keys, limits)) == (sized, unsized)
 

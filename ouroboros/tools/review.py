@@ -783,7 +783,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     if api_models:
         prompt, stable_prefix_len, fit_error = _fit_triad_prompt(
             api_models, _assemble_prompt, current_files_section, diff_text,
-            review_changed, target_repo, ctx=ctx, subject=subject, votes=votes,
+            review_changed, target_repo, ctx=ctx, subject=subject, votes=votes, layer=layer,
             slots=api_slots,  # a frozen non-index subject re-renders ITS pinned trees at -U0
             compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None and not frozen.is_system_index else None,
         )

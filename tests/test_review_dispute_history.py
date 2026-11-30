@@ -1725,6 +1725,34 @@ def test_a_native_seat_is_priced_with_its_route_confirmed_reply_maximum(monkeypa
     assert _usable_input(BriefInputs(model="fake/native", slot_id="native")) == usable
 
 
+@pytest.mark.parametrize("layer", [None, "body", "core"], ids=["the packet alone", "body review", "core review"])
+def test_the_final_disclosure_names_every_seat_the_request_it_is_handed_exceeds(monkeypatch, layer):
+    """Astra RA6D D6, both directions: a packet that fits a seat's limit by its own measure while the request the seat
+    is handed (``triad_api_messages``: the constitutional head — BIBLE.md on a body review — and the user turn beside
+    the packet) does not, names that seat; a seat that holds the whole request is not named."""
+    from types import SimpleNamespace
+
+    from ouroboros.review_records import ReviewSlot
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.review_admission import fit_triad_prompt, packet_request_tokens
+
+    models = ["fake/m0", "fake/m1"]
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda model, **_k: (ROOMY, SMALL)[models.index(model)])
+    packet = "x" * (4 * (27_272 - 10))  # ten tokens under the small seat's limit
+    ctx = SimpleNamespace(_review_degraded_reasons=[])
+    prompt, stable, error = fit_triad_prompt(models, lambda *_a: (packet, 0), "files", "diff", "changed", ".", ctx=ctx,
+                                             slots=[ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)],
+                                             compact_diff=lambda: "", layer=layer)
+    notes = " ".join(ctx._review_degraded_reasons)
+    assert prompt == packet and not error
+    if layer is None:  # nothing priced beyond the packet: no seat is crossed
+        assert not notes
+        return
+    sent = packet_request_tokens(prompt, stable, layer)
+    assert sent > 27_272 and f"the request sent is {sent} tokens" in notes and "s1 (27272 tokens)" in notes, notes
+    assert "s0 (" not in notes
+
+
 def test_a_seat_entry_is_named_in_the_index_only_where_the_shown_row_holds_it_and_shared_bytes_stay_exact(tmp_path):
     """Fable F1, Carbon RA3-F4, Astra RA3 (author attribution), both directions. An entry is named `in_index` only
     where the row the brief shows still holds the critic's words: an author's note on a current FAIL keeps the

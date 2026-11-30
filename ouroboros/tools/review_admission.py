@@ -139,7 +139,7 @@ def triad_fit_note() -> str:
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
                      subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None,
-                     limits=None, seat_history=True, votes=None) -> tuple:
+                     limits=None, seat_history=True, votes=None, layer=None) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
     duplicated by the complete staged diff — full snapshots first, then unchanged
     diff context. Each api slot's limit uses its REAL window from Capability
@@ -152,8 +152,9 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     the lead's RA5F decision); every subject rung, the settlement and the admission
     keep the review QUORUM rule — the same SSOT plan review uses — so one small
     slot degrades its OWN seat rather than shrinking the panel's evidence or
-    blocking the gate, and the degraded reasons name every seat the final packet
-    exceeds. A recalibrated window restarts the ladder from the whole reading
+    blocking the gate, and the degraded reasons name every seat the request it is
+    handed exceeds (``layer``: ``packet_request_tokens``, the constitutional head
+    and user turn beside the packet). A recalibrated window restarts the ladder from the whole reading
     (``assemble.reset``). Session rows are not constrained by
     this pack at all (5.2/5.7): they retrieve with their own tools.
     ``compact_diff`` is a frozen subject's own -U0 rendering (a zero-argument
@@ -249,7 +250,8 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                 assemble.reset()
                 return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo,
                                         ctx=ctx, subject=subject, slots=slots, compact_diff=compact_diff,
-                                        calibrated=input_limit, limits=slot_limits, seat_history=seat_history, votes=votes)
+                                        calibrated=input_limit, limits=slot_limits, seat_history=seat_history,
+                                        votes=votes, layer=layer)
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         rung = (fit_note, diff_text)
@@ -277,7 +279,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.fallback = None
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
                                 subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit, limits=caps,
-                                seat_history=seat_history, votes=votes)
+                                seat_history=seat_history, votes=votes, layer=layer)
     if input_limit and getattr(assemble, "settle", None):
         # The inline share was provisional; this rendering's own size settles it (``settled_by_fit``, #4419).
         from ouroboros.tools.governance_context import settled_by_fit
@@ -295,11 +297,13 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.reset()
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
                                 subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit,
-                                limits=caps, seat_history=False, votes=votes)
-    below = [f"{key} ({cap} tokens)" for key, cap in caps.items() if cap < prompt_tokens]
+                                limits=caps, seat_history=False, votes=votes, layer=layer)
+    sent = packet_request_tokens(prompt, stable_prefix_len, layer) if layer else prompt_tokens  # Astra RA6D D6
+    below = [f"{key} ({cap} tokens)" for key, cap in caps.items() if cap < sent]
     if below and input_limit and prompt_tokens <= input_limit and isinstance(getattr(ctx, "_review_degraded_reasons", None), list):
-        ctx._review_degraded_reasons.append(f"triad_packet_seat_exceeded: the packet sent is {prompt_tokens} tokens, above the "
-                                            f"input limit of {', '.join(below)}; each degrades its own seat")
+        ctx._review_degraded_reasons.append(
+            f"triad_packet_seat_exceeded: the request sent is {sent} tokens (its packet {prompt_tokens}), above the "
+            f"input limit of {', '.join(below)}; each degrades its own seat")
     if not input_limit or prompt_tokens > input_limit:
         # The split imperative is structurally impossible for a managed
         # resolution — its terminal REPLACES the clause (never appends the
@@ -391,6 +395,20 @@ def drop_api_rows(row_plan: dict) -> dict:
     return filtered
 
 
+def packet_request_tokens(prompt: str, stable_prefix_len: int, layer: str) -> int:
+    """The estimated tokens of the request a packet seat is handed: the exact messages the fan-out sends
+    (``review_multi_model.triad_api_messages``: the constitutional head — BIBLE.md on a body review — the packet and
+    the user turn), so a disclosure never misses a seat the head and the turn push past its limit."""
+    from ouroboros.tools import review as _rv
+    from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
+
+    messages, _bible = triad_api_messages(prompt, stable_prefix_len, TRIAD_USER_TURN, layer=layer)
+    return _rv.estimate_tokens("".join(str(block.get("text") or "") if isinstance(block, dict) else str(block)
+                                       for message in messages for block in (
+                                           message["content"] if isinstance(message["content"], list)
+                                           else [message["content"]])))
+
+
 def packet_seats(row_plan: dict, api_indices: Sequence[int]) -> tuple:
     """``(a ReviewSlot per packet row, votes)``. ``votes`` is ``(the packet rows that vote, the counted votes the
     packet must supply)``: an adviser the author added beside the pool never sizes the voters' packet, and the counted
@@ -402,7 +420,8 @@ def packet_seats(row_plan: dict, api_indices: Sequence[int]) -> tuple:
     slots = [ReviewSlot(slot_id=row_plan["slot_ids"][i], model=row_plan["models"][i],
                         session_profile=row_plan["session_profiles"][i], use_local=row_plan["use_local"][i])
              for i in api_indices]
-    return slots, ([s.slot_id for i, s in zip(api_indices, slots) if not (i < len(extra) and extra[i])], required - retrieving)
+    voters = [slot.slot_id for i, slot in zip(api_indices, slots) if not (i < len(extra) and extra[i])]
+    return slots, (voters, required - retrieving)
 
 
 def packet_quorum_limit(keys: Sequence[str], limits: dict, votes=None) -> int:
