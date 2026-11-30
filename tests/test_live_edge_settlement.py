@@ -614,3 +614,53 @@ def test_a_typed_refusal_of_another_open_is_settled_only_while_the_incumbent_can
                 await call.check_preparation()
                 assert call.preparing is None and not call.renewing
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["no-end", "owner-ended"])
+def test_the_owners_end_is_read_before_a_failed_candidate(host_world, ended):
+    """End accepted while a candidate fails (EDGEREV2 Neon F3, Astra 3.4): the peers worker returns, nothing is told
+    after End, no refusal speaks for the call and nothing new opens. Without End the refusal keeps its own path."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from types import SimpleNamespace
+    from skills.live_conversation.driver import _Call
+    from tests.test_live_conversation_driver import Host, until
+    host = host_world.host
+
+    async def exercise():
+        for lost in (False, True):
+            call = _call(host)
+            call.renewing = True
+            if lost:
+                call.lost_connection(resuming=False)
+            facts = len(host.messages)
+
+            async def refuse():
+                raise RealtimeSetupError("authentication", "synthetic refusal of one more open")
+            call.preparing = asyncio.create_task(refuse())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            call.hub = SimpleNamespace(closed=False, ended_by_owner=ended, ended_by_ouroboros=False)
+            if ended or not lost:
+                await asyncio.wait_for(call.peers() if ended else call.check_preparation(), 5)
+            else:
+                with pytest.raises(RealtimeSetupError):
+                    await call.check_preparation()
+            assert (len(host.messages) - facts) == (0 if ended or lost else 1), (ended, lost)
+
+        stub = Host()
+        call = _Call(stub)
+
+        async def late_capacity():
+            await asyncio.sleep(0)
+            stub.hub.ended_by_owner = ended  # the owner's End arrives while the old candidate is awaited
+            raise RealtimeSetupError("context_capacity", "synthetic late refusal")
+        call.preparing = asyncio.create_task(late_capacity())
+        task = asyncio.create_task(call.connections())
+        if ended:
+            await asyncio.wait_for(task, 5)
+            assert not stub.sessions, "nothing new opens after End"
+        else:
+            await until(lambda: stub.sessions)
+            stub.hub.ended_by_owner = True
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(exercise())

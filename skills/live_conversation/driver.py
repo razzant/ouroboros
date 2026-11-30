@@ -223,12 +223,19 @@ class _Call:
                 except Exception as exc:
                     # The serving one is gone: a lost route, a stale or a late capacity refusal leaves one sequential
                     # fit with current values; the engine's typed refusal of this open ends the call, buying no attempt.
+                    # An End accepted meanwhile is the call's ending, whatever the candidate met.
                     from ouroboros.realtime_session import transport_loss
+                    if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
+                        return
                     if isinstance(exc, ConnectionClosed) and not transport_loss(exc):
                         raise RealtimeSetupError('provider_closed', 'provider refused the prepared connection') from exc
                     if not (isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
                             or getattr(exc, 'code', None) in ('prepared_stale', 'context_capacity')):
                         raise
+            if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
+                if lease is not None:
+                    await lease.close()
+                return  # an End accepted while the candidate finished opening: nothing new opens
             if lease is not None and self.preparing_options != session_options(self.host, handle):
                 await lease.close()
                 lease = None  # promised options changed: one sequential fit with current values
@@ -1303,6 +1310,8 @@ class _Call:
         # Awaiting those store reads here makes owner audio queue and overflow.
         while True:
             self.track_offer_wait()
+            if self.hub.closed or self.hub.ended_by_owner:
+                return  # read before a failed candidate can speak for the call, write a fact or ask another open
             await self.check_preparation()
             if self.hub.closed or self.hub.ended_by_owner:
                 return
