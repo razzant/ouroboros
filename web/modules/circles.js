@@ -389,6 +389,9 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
             if (current !== generation) return;
             if (!Array.isArray(data.circles)) throw new Error(tr('circles.unavailable', 'Circles could not be read.'));
             view = data;
+            // More and Less end with the words they were set on: a read that shows other words, or no such circle, drops
+            // them, so new or restored words open folded; the same words keep them.
+            for (const marks of [ui.long, ui.unfolded]) for (const [id, text] of marks) if (circleById(id)?.text !== text) marks.delete(id);
             readError = '';
         } catch (error) {
             if (current !== generation) return;

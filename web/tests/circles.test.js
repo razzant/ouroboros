@@ -223,7 +223,11 @@ test('the page measures an open circle\'s words, keeps More or Less per circle a
     assert.ok(observer.disconnected >= 1 && observer.targets.length === 0, 'the page lets go of the words it watched');
 });
 
-test('new words, saved here or written elsewhere, open folded and are measured again; the same words keep More or Less', async (t) => {
+// Team's words on the page, as read from `answer(text, revision)`, measured through a stub observer the test fires
+// (line boxes 21px tall): `opened()` measures them long and presses More; `fresh(why)` says they show folded, with More.
+const LONG = 'Help the team by the facts. '.repeat(12).trim();
+const answer = (text, revision) => ({ ...RESPONSE, circles: [{ ...RESPONSE.circles[0], text, revision }, RESPONSE.circles[1]] });
+async function teamWords(t, response, writes = {}) {
     const observers = [];
     const priorObserver = globalThis.ResizeObserver, priorStyle = globalThis.getComputedStyle;
     globalThis.ResizeObserver = class {
@@ -233,9 +237,7 @@ test('new words, saved here or written elsewhere, open folded and are measured a
     };
     globalThis.getComputedStyle = () => ({ lineHeight: '21px', getPropertyValue: (name) => (name === '--circle-words-lines' ? ' 3' : '') });
     t.after(() => { globalThis.ResizeObserver = priorObserver; globalThis.getComputedStyle = priorStyle; });
-    const long = 'Help the team by the facts. '.repeat(12).trim();
-    const answer = (text, revision) => ({ ...RESPONSE, circles: [{ ...RESPONSE.circles[0], text, revision }, RESPONSE.circles[1]] });
-    const view = page(t, { response: answer(long, 3), writes: { updateCircle: async (id, change, revision) => ({ ...team, ...change, revision: revision + 1 }) } });
+    const view = page(t, { response, writes });
     await settled();
     const [observer] = observers;
     const words = () => view.body.querySelector('[data-circle-words="team"]');
@@ -250,6 +252,14 @@ test('new words, saved here or written elsewhere, open folded and are measured a
         assert.ok(!words().hasAttribute('data-unfolded'), `${why}: never open by an earlier More`);
         assert.equal(door().textContent, 'More', why);
     };
+    const read = async (response) => { view.serve(response); await view.controller.refresh(); };
+    return { view, words, door, measure, opened, fresh, read };
+}
+
+test('new words, saved here or written elsewhere, open folded and are measured again; the same words keep More or Less', async (t) => {
+    const long = LONG;
+    const { view, words, door, measure, opened, fresh } = await teamWords(t, answer(long, 3),
+        { updateCircle: async (id, change, revision) => ({ ...team, ...change, revision: revision + 1 }) });
     await opened();
     await view.controller.refresh();  // the same words: still open, with Less (a repaint)
     assert.ok(words().hasAttribute('data-unfolded') && door().textContent === 'Less');
@@ -274,6 +284,29 @@ test('new words, saved here or written elsewhere, open folded and are measured a
     view.serve(answer(long, 6));
     await view.press('[data-circles-act="save"][data-circle="team"]');
     fresh('long words saved again');
+});
+
+// The delta review of the circle fold (owner decision 27.11.2026, #4372 item 1): More on rule A, rule B read, rule A
+// restored, and A opened in full without a press.
+test('restored words open folded: a read that shows other words, or no such circle, ends More and Less; the same words keep them', async (t) => {
+    const { words, door, measure, opened, fresh, read } = await teamWords(t, answer(LONG, 3));
+    await opened();
+    await read(answer('Help the team.', 4));
+    fresh('short words read');
+    measure(21);
+    await read(answer(LONG, 5));
+    fresh('the earlier words restored');
+    measure(147);
+    assert.ok(words().hasAttribute('data-fold-clipped') && !door().hidden, 'measured long again: folded, with More');
+    // The same words read again keep what the owner opened.
+    await opened();
+    await read(answer(LONG, 5));
+    assert.ok(words().hasAttribute('data-unfolded') && door().textContent === 'Less');
+    // A read without the circle ends it too: back with the same words, they open folded.
+    await read({ ...RESPONSE, circles: [RESPONSE.circles[1]] });
+    assert.equal(words(), null);
+    await read(answer(LONG, 6));
+    fresh('the same words back after the circle was gone');
 });
 
 test('the directory: places grouped by their circle in the owner\'s order; a lost circle\'s place is in no circle', () => {
