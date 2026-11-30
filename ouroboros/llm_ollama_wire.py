@@ -153,6 +153,7 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     from ouroboros.llm_messages import project_local_system_prefix
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
     messages, moved, notice = project_local_system_prefix(messages)  # a local server: its cache resumes at message boundaries
+    target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
     if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
         target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}

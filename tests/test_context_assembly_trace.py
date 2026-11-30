@@ -229,6 +229,52 @@ def test_a_notice_quoted_where_the_host_moved_nothing_is_the_persons_words(kept)
     assert found[-1]['status'] == 'located' and found[-1]['prepared_text']['path'].startswith('$.messages[0]'), found
 
 
+@pytest.mark.parametrize("lane,reads", [('built-in', 'rest'), ('Ollama', 'rest'), *(
+    (lane, reads) for reads in ('whole', 'alone') for lane in ('/v1', 'Ollama', 'built-in'))])
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_row_reading_like_the_item_the_host_opened_is_located_only_at_its_own(lane, reads, kept):
+    """The item a local notice opened holds host text before the task's own part. A later marked row that reads like
+    that part once the lane folds the first turn's parts (``rest``), like the opened item whole (``whole``), or like
+    the notice the host sent as an item of its own before an answer (``alone``) is located at its own item when the
+    send keeps it (``kept``) and nowhere when the send left that row empty: neither the notice's bytes nor the task's
+    part after it carry another row."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import project_local_system_prefix, project_wire_messages
+    from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    def sent(rows):
+        local, _moved, notice = project_local_system_prefix(copy.deepcopy(rows))
+        if lane == 'built-in':
+            target, built = LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(rows), None, 512, 'auto')
+            return built['messages'], target['wire_layout']['notice']
+        return project_wire_messages(local) if lane == '/v1' else native_messages(local, notice=notice), notice
+
+    blocks = [{'type': 'text', 'text': 'Guide'}, {'type': 'text', 'text': '## This room\n\nrow'}]
+    system = {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: 1}
+    first = ({'role': 'assistant', 'content': 'An earlier answer.'} if reads == 'alone'
+             else {'role': 'user', 'content': [{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': 'B'}]})
+    opened = sent([system, first, {'role': 'user', 'content': 'Later.'}])[0][1]['content']
+    folded = 'A\nB' if lane == 'Ollama' else 'A\n\nB'  # the first turn's parts as the lane joins them
+    marked = {'role': 'user', 'content': folded if reads == 'rest' else copy.deepcopy(opened)}
+    canonical = [system, first, marked]
+    slot = SimpleNamespace()
+    note_contribution(slot, marked, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    messages, fact = sent(canonical)
+    assert fact['part'] == ('alone' if reads == 'alone' else 'lead') and messages[1]['content'] == opened
+    if not kept:
+        messages[-1]['content'] = ''
+    entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=fact)['entries']
+    note = next(row for row in entries if row['family'] == 'attachment_manifest')
+    assert (note['status'], note.get('path')) == (
+        ('carrier_located', f'$.messages[{len(messages) - 1}]') if kept else ('position_unverified', None)), lane
+
+
 def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monkeypatch):
     """The local sender's insertion fact rides the per-call target (``wire_layout``) into the attempt's request and the
     sealed manifest (``llm_attempt._candidate_before_dispatch``), where the report locates C's rest inside the notice.

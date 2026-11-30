@@ -1393,7 +1393,8 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
     tail = json.loads(shown.continuation_messages_json) if shown.continuation_messages_json is not None else None
     old, size = (_request_tokens(blocks, shown.user_content_json or plan.user_content_json, current_messages=tail,
                                  supplementary_messages_json=core.supplementary_messages_json,
-                                 room_data=shown.room_data) for blocks in (system, new))
+                                 room_data=shown.room_data, provider=plan.provider, base_url=plan.route_base_url)
+                 for blocks in (system, new))
     if size >= old:
         return None
     return dataclasses.replace(plan, **{f"{mode}_projection": dataclasses.replace(

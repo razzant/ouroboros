@@ -83,22 +83,25 @@ def _turns(tmp_path, monkeypatch, **options):
 _ROOTS = itertools.count()
 
 
-def _start(tmp_path, monkeypatch, window, base_url):
+def _start(tmp_path, monkeypatch, window, base_url, *, mode="max", required=False):
     """One real Main start on a compatible connection at ``base_url`` with a ``window``-token window, in a fresh
-    installation of its own."""
+    installation of its own (``required``: the task directly requires the handbook, as ``_plans`` takes it)."""
     from ouroboros import context
     from tests._memory_inventory_shared import append, msg
     from tests.test_cache_optimization import _make_env_and_memory
 
     env, memory = _make_env_and_memory(tmp_path / f"start-{next(_ROOTS)}")
+    if required:
+        (pathlib.Path(env.repo_dir) / "docs" / "DESIGN.md").write_text(DESIGN, encoding="utf-8")
     monkeypatch.setattr(context, "build_health_invariants", lambda *_a, **_kw: "")
     monkeypatch.setattr("ouroboros.context_runtime_facts.disk_view", lambda *_a, **_kw: {})
     monkeypatch.setattr(context, "utc_now_iso", lambda: WHEN[0])
     append(memory.drive_root / "logs" / "chat.jsonl", msg(WHEN[0].replace("Z", "+00:00"), SAID[0], client_message_id="m1"))
     evidence = SimpleNamespace(route_fp="local-edge", status="confirmed", stale=False, window_tokens=window)
     route = {"model": "fixture", "provider": "openai-compatible", "base_url": base_url}
-    return context.build_context_fit_plan(env, memory, {"id": "turn-1", "type": "task", "chat_id": 1, "text": SAID[0]},
-                                          preferred_mode="max", tool_schemas=TOOLS,
+    task = {"id": "turn-1", "type": "task", "chat_id": 1, "text": SAID[0],
+            **({"task_contract": {"context_requires_development": True}} if required else {})}
+    return context.build_context_fit_plan(env, memory, task, preferred_mode=mode, tool_schemas=TOOLS,
                                           route_resolver=lambda *_a, **_kw: (route, evidence))
 
 
@@ -518,6 +521,89 @@ def test_an_image_then_input_text_keeps_every_part_on_every_local_lane(install_h
                                                  {"role": "user", "content": "Describe it."}]
     built = LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(rows), None, 512, "auto")[1]
     assert built["messages"][1]["content"] == "\n\n".join((notice, own_lane_image_marker("local llama.cpp"), "Describe it."))
+
+
+_IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}
+
+
+@pytest.mark.parametrize("content,after", [
+    ("Hi", "Hi"),
+    ([{"type": "text", "text": "Look"}, _IMAGE], "Look\n\n{marker}"),
+    ([_IMAGE, {"type": "text", "text": "What is on it?"}], "{marker}\n\nWhat is on it?"),
+    ([{**_IMAGE, "_caption": "a red sign"}], "{marker}"),
+    ([{"type": "text", "text": ""}, {"type": "text", "text": "Hi"}], "\n\nHi"),
+    ([{"type": "text", "text": ""}, _IMAGE], "\n\n{marker}"),
+])
+def test_the_built_in_model_sends_the_persons_turn_one_blank_line_after_the_notice(content, after):
+    """The built-in model folds the first user turn into one string: the notice, one blank line, then the turn exactly
+    as that lane sends it when nothing moved. A notice leading as a part of its own (``"own"``, before an image) adds
+    no blank line of its own (ef0d63a6 sent two); a person's empty first text part (``"lead"``) keeps the blank line
+    its fold gives it, the bytes ef0d63a6 sent (15bec27a dropped it)."""
+    from ouroboros.llm_messages import own_lane_image_marker
+
+    build = LLMClient.__new__(LLMClient)._build_local_candidate
+    rows = [{"role": "system", "content": [{"type": "text", "text": "governance"}, {"type": "text", "text": "room"}],
+             STABLE_PREFIX_BLOCKS_KEY: 1}, {"role": "user", "content": copy.deepcopy(content)}]
+    plain = build([{"role": "system", "content": "governance"}, {"role": "user", "content": copy.deepcopy(content)}],
+                  None, 512, "auto")[1]["messages"][1]["content"]
+    sent = build(rows, None, 512, "auto")[1]["messages"][1]["content"]
+    assert sent == local_notice("room") + "\n\n" + after.format(marker=own_lane_image_marker("local llama.cpp")) == (
+        local_notice("room") + "\n\n" + plain)
+
+
+@pytest.mark.parametrize("lane", ["OpenAI split", "/v1", "Ollama"])
+def test_a_reused_target_keeps_no_earlier_builds_shape(lane):
+    """Each send copy stamps its own shape on the per-call target (``wire_layout``). Built again where nothing moves, a
+    reused target keeps none of an earlier build's, so the attempt it records names no notice
+    (``llm_attempt._attempt_request``): the OpenAI-family split, a person's own server on /v1 and native Ollama."""
+    from ouroboros.llm_attempt import _attempt_request
+    from ouroboros.llm_messages import project_declared_system_prefix
+    from ouroboros.llm_ollama import _prepare
+    from ouroboros.llm_openai_compatible import project_route_system
+    from tests._ollama import TARGET
+
+    blocks = [{"type": "text", "text": "governance"}, {"type": "text", "text": "room"}]
+    declared = [{"role": "system", "content": blocks, STABLE_PREFIX_BLOCKS_KEY: 1}, {"role": "user", "content": "Hi"}]
+    plain = [{"role": "system", "content": "governance"}, {"role": "user", "content": "Hi"}]
+    target = {"OpenAI split": {"provider": "openai", "resolved_model": "gpt-x"},
+              "/v1": {**TARGET, "base_url": "http://127.0.0.1:8080/v1"}, "Ollama": dict(TARGET)}[lane]
+    for rows, moved in ((declared, True), (plain, False)):
+        if lane == "OpenAI split":
+            project_declared_system_prefix(target, copy.deepcopy(rows))
+            assert target.get("wire_layout") == ({"system_prefix_split": True, "moved_blocks": 1} if moved else None)
+            continue
+        if lane == "/v1":
+            sent = project_route_system(target, copy.deepcopy(rows))
+            request = _attempt_request(target, {"model": "mock-model", "messages": sent, "max_tokens": 64})
+        else:
+            request = _prepare(target, copy.deepcopy(rows), None, "high", 64, "auto", None, False, None)[1]
+        assert ("wire_layout" in target, request.local_notice is not None) == (moved, moved)
+
+
+@pytest.mark.parametrize("view", ["start", "rebound", "book map step"])
+def test_every_view_count_prices_the_notice_its_route_is_sent(tmp_path, monkeypatch, view):
+    """A plan's view is counted as its own route sends it: on the person's own server the start's projections
+    (``estimated_tokens``, ``calibrated_tokens``, ``cap_info["context_fit"]``), a rebound projection
+    (``reproject_for_route``) and a handbook map step (``memory_floor.step_book_map``) price the notice that opens
+    the task; on a public gateway speaking the same API none does."""
+    from ouroboros import memory_floor
+    from ouroboros.context_fit import _request_tokens
+
+    for base_url, local in (("http://127.0.0.1:8080/v1", True), ("https://compat.invalid/v1", False)):
+        plan = _start(tmp_path, monkeypatch, 80_000, base_url, mode="nano", required=True)
+        assert plan.initial_mode == "nano", base_url
+        rows = plan.messages_for("nano") if view == "rebound" else None
+        shown = (plan if view == "start" else memory_floor.step_book_map(plan, "nano") if view == "book map step"
+                 else plan.reproject_for_route(window_tokens=plan.window_tokens, known_window=True, ratio=1.0,
+                                               output_reserve=plan.output_reserve_tokens, tool_schemas=TOOLS,
+                                               start_mode="nano", current_messages=rows)).projection("nano")
+        args = (json.loads(shown.system_content_json), shown.user_content_json or plan.user_content_json)
+        options = {"supplementary_messages_json": plan.core.supplementary_messages_json, "current_messages": rows,
+                   "room_data": shown.room_data}
+        priced = _request_tokens(*args, **options, provider=plan.provider, base_url=plan.route_base_url)
+        unpriced = _request_tokens(*args, **options)
+        assert shown.estimated_tokens == priced and (priced > unpriced if local else priced == unpriced), base_url
+        assert shown.calibrated_tokens == int(priced * shown.calibration_ratio), base_url
 
 
 def test_an_images_caption_counts_in_the_end_lines_choice():

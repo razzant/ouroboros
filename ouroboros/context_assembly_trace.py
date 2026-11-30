@@ -571,50 +571,63 @@ def _carry(row):
     return (role, *parts)
 
 
+def _opening_text(row):
+    """The text an item opens with: its string, or its first part's text when that part is text."""
+    content = row.get('content')
+    first = content[0] if isinstance(content, list) and content and isinstance(content[0], dict) else None
+    return content if isinstance(content, str) else first.get('text') if first and first.get('type') == 'text' else None
+
+
+def _holds_local_notice(row, notice):
+    """Whether the user item ``row`` opens with the local notice its insertion fact ``notice`` describes."""
+    from ouroboros.llm_messages import local_notice_body
+
+    return row.get('role') == 'user' and local_notice_body(_opening_text(row), notice) is not None
+
+
 def _after_local_notice(row, notice):
     """The user item the host opened with a local notice (``notice``, its insertion fact), as the task's own content
     after the notice and its blank line: the row a producer noted. The fact says how the notice entered: leading the
     first text part, which keeps the rest of its text, even none (``"lead"``), or as a part of its own, dropped
     (``"own"``; a lane that folded or split the item leaves no such row). None for a notice of its own."""
-    from ouroboros.llm_messages import local_notice_body
-
     content, part = row.get('content'), notice.get('part')
-    first = content[0] if isinstance(content, list) and content and isinstance(content[0], dict) else None
-    text = content if isinstance(content, str) else first.get('text') if first and first.get('type') == 'text' else None
-    if row.get('role') != 'user' or part not in {'lead', 'own'} or local_notice_body(text, notice) is None:
+    if part not in {'lead', 'own'} or not _holds_local_notice(row, notice):
         return None
-    after = text[notice['chars']:]
+    after = _opening_text(row)[notice['chars']:]
     if not after.startswith('\n\n') or isinstance(content, str) and part != 'lead':
         return None
     if isinstance(content, str):
         return {**row, 'content': after[2:]}
-    return {**row, 'content': [*([{**first, 'text': after[2:]}] if part == 'lead' else []), *content[1:]]}
+    return {**row, 'content': [*([{**content[0], 'text': after[2:]}] if part == 'lead' else []), *content[1:]]}
 
 
 def _indexed_contributions(candidate, notice=None):
+    """Each physical item's carriers by key, and ``opened``: where the item a local notice's insertion fact ``notice``
+    names holds that notice, ``(index, key, path)`` of the task's own part after it. That item is host text: its bytes
+    locate no row, and its rest only the row the host opened (``verified_contributions``), never one reading alike."""
     from collections import defaultdict
 
     field = 'messages' if 'messages' in candidate else 'input'
     rows = candidate.get(field)
-    index = defaultdict(list)
+    index, opened = defaultdict(list), None
     if not isinstance(rows, list) or len(rows) > _CONTRIBUTION_ROWS + 8:
-        return index, False, len(rows) if isinstance(rows, list) else None
+        return index, False, len(rows) if isinstance(rows, list) else None, opened
     omitted_parts = 0
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
-        if key := _carry(row):
+        if isinstance(notice, dict) and i == notice.get('message') and _holds_local_notice(row, notice):
+            if (after := _after_local_notice(row, notice)) is not None and (key := _carry(after)):
+                opened = (i, key, f'$.{field}[{i}]')
+        elif key := _carry(row):
             index[key].append(f'$.{field}[{i}]')
-        if (isinstance(notice, dict) and i == notice.get('message')
-                and (opened := _after_local_notice(row, notice)) is not None and (key := _carry(opened))):
-            index[key].append(f'$.{field}[{i}]')  # the task's own part, after a local server's notice
         content = row.get('content')
         if isinstance(content, list):
             omitted_parts += max(0, len(content) - _CONTRIBUTION_PARTS)
             for j, part in enumerate(content[:_CONTRIBUTION_PARTS]):
                 if isinstance(part, dict) and part.get('type') == 'tool_result' and (key := _carry(part)):
                     index[key].append(f'$.{field}[{i}].content[{j}]')
-    return index, omitted_parts == 0, omitted_parts
+    return index, omitted_parts == 0, omitted_parts, opened
 
 
 def _row_contributions(row, image_forms):
@@ -665,11 +678,12 @@ def _schema_occurrences(tools):
 
 def verified_contributions(candidate, captured, *, notice=None):
     """A logical producer observation and a verified prepared location are independent. ``notice``: as
-    ``verified_layout`` takes it; only the item it names has the task's own part after a host notice."""
+    ``verified_layout`` takes it; the task's own part after the notice in the item it names locates only the row the
+    host opened, the one at that index, and only when no other item carries it."""
     from collections import Counter
 
     rows, tools, total, notes, origins, image_forms = captured
-    physical, inspected, omitted = _indexed_contributions(candidate, notice)
+    physical, inspected, omitted, opened = _indexed_contributions(candidate, notice)
     keys = [_carry(row) if isinstance(row, dict) else None for row in rows]
     counts = Counter(key for key in keys if key is not None)
     entries = []
@@ -687,6 +701,8 @@ def verified_contributions(candidate, captured, *, notice=None):
             facts = [*row_notes, *(fact for fact in facts if fact['family'] not in superseded)]
         matches = physical.get(key, ()) if key and inspected and len(rows) == total else ()
         path = matches[0] if len(matches) == 1 and counts[key] == 1 else None
+        if opened and inspected and len(rows) == total and (i, key) == opened[:2] and counts[key] == 1 and not matches:
+            path = opened[2]
         entries.extend({**fact, **({'path': path} if path else {}), 'status': 'carrier_located' if path else 'position_unverified'}
                        for fact in facts)
     logical_catalog = _schema_occurrences(tools)

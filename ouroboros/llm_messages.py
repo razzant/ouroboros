@@ -331,6 +331,7 @@ def project_declared_system_prefix(
     cached prefix only up to the end of the leading system group.
     """
     projected, moved_blocks = split_leading_system_prefix(messages, keep_marked=keep_marked)
+    target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape
     if moved_blocks:
         target["wire_layout"] = {"system_prefix_split": True, "moved_blocks": moved_blocks}
     return projected

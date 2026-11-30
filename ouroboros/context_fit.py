@@ -303,12 +303,13 @@ class ContextFitPlan:
                                      continuation_messages_json=tail_json, room_data=data,
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,
-                                         current_messages=current_messages, room_data=data))
+                                         current_messages=current_messages, room_data=data,
+                                         provider=self.provider, base_url=self.route_base_url))
             elif projection is not None and current_messages is not None:
                 projection = replace(projection, continuation_messages_json=tail_json,
                     estimated_tokens=_request_tokens(json.loads(projection.system_content_json),
                         projection.user_content_json or self.user_content_json, current_messages=current_messages,
-                        room_data=projection.room_data))
+                        room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url))
             if projection is not None and projection.mode == start and held_cost is not None:
                 projection = replace(projection, memory_facts={**projection.memory_facts,
                                                                "held_note_request_tokens": held_cost})
@@ -1513,7 +1514,9 @@ def build_context_fit_plan(
             counted("request_forms")
             estimates[form] = _request_tokens(system_content, user_projection or core.user_content_json,
                                               supplementary_messages_json=core.supplementary_messages_json,
-                                              current_messages=current_messages, room_data=data)
+                                              current_messages=current_messages, room_data=data,
+                                              provider=str(route.get("provider") or ""),
+                                              base_url=str(route.get("base_url") or ""))
         estimated = estimates[form]
         return ContextFitProjection(
             mode=mode,

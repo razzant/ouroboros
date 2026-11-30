@@ -215,8 +215,9 @@ class _LocalLaneMixin:
                 msg["content"] = ""
             if isinstance(content, list):
                 texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-                if notice and index == notice["message"] and len(texts) > 1 and len(texts[0]) == notice["chars"] + 2:
-                    texts[0] = texts[0][:-2]  # the part holding the notice alone: the join below puts its blank line
+                if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
+                        and len(texts[0]) == notice["chars"] + 2):
+                    texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
                 msg["content"] = "\n\n".join(texts)
         clean_tools = None
         if tools:
