@@ -762,3 +762,38 @@ def test_a_language_answer_still_within_its_wait_is_not_a_wedge(host_world):
                 await call.check_preparation()
                 assert not call.renewing and call.preparing is None
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("dead", [False, True], ids=["adoptable", "reader-died"])
+def test_only_an_adoptable_candidates_tail_is_measured(host_world, dead):
+    """A candidate whose waiting reader already failed is judged at once, with no wire measurement of a tail it will
+    never write (EDGEREV2 Neon F4); an otherwise adoptable one's unmeasured tail is measured before the incumbent retires."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from skills.live_conversation.call_setup import session_options
+    host = host_world.host
+
+    class Unmeasured(_Lease):
+        measured = 0
+
+        def catch_up(self):
+            return True if self.measured else None
+
+        def stale(self):
+            return self.reader is not None and self.reader.task.done()
+
+        async def measure_catch_up(self):
+            self.measured += 1
+
+    async def exercise():
+        call = _call(host)
+        call.renewing = True
+        lease = Unmeasured(reader_error=RealtimeSetupError("budget_exhausted", "shared limit") if dead else None)
+        call.preparing = await _ready(lease)
+        call.preparing_options = session_options(host, "")
+        if dead:
+            with pytest.raises(RealtimeSetupError):
+                await call.settle_stale_successor()
+        else:
+            assert await call.settle_stale_successor() is True
+        assert lease.measured == int(not dead)
+    asyncio.run(exercise())

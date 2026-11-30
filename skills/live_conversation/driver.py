@@ -599,10 +599,10 @@ class _Call:
         serves what is owed. True when the candidate was stale."""
         task = self.preparing
         lease = task.result() if task is not None and task.done() and not task.cancelled() and task.exception() is None else None
-        if lease is not None and getattr(lease, 'catch_up', lambda: True)() is None:
-            await lease.measure_catch_up()  # the tail it would write, measured while this connection serves
-            return True  # re-read everything at the next quiet boundary
         if lease is None or not (self.preparing_options != session_options(self.host, '') or getattr(lease, 'stale', lambda: False)()):
+            if lease is not None and getattr(lease, 'catch_up', lambda: True)() is None:  # only an adoptable one's tail
+                await lease.measure_catch_up()  # the tail it would write, measured while this connection serves
+                return True  # re-read everything at the next quiet boundary
             return False
         reader = getattr(lease, 'reader', None)
         failed = reader is not None and reader.task.done()
