@@ -92,14 +92,14 @@ _CALL_STEPS = ("requested", "dispatched")  # its Main call started (supervisor.a
 # and says so, and the one task it names, chosen as its sender too, finishes or writes. A record that saved no selection
 # keeps STOP_TEXT's "until it is woken". Browser twin: work_status.js SLEEP_CLAUSES (the web fixture pins both).
 SLEEP_CLAUSES = {
-    "task": "{name} finishes",
-    "task_or_writes": "{name} finishes or writes",
+    "task": "“{name}” finishes",
+    "task_or_writes": "“{name}” finishes or writes",
     "tasks": ("the task it chose finishes", "one of {count} tasks finishes"),
     "all_tasks": "all {count} tasks it chose finish",
     "runs": ("its external run finishes", "one of {count} external runs finishes"),
     "service": "a service it started stops",
     "reviewer": "a reviewer answers",
-    "sender": "{name} writes",
+    "sender": "“{name}” writes",
     "mail": "a message arrives",
     "time": "{time}",
 }
@@ -133,11 +133,17 @@ def sleep_wake(sleep: Any, names: Mapping[str, str]) -> List[Dict[str, Any]]:
     return wake
 
 
+def isolated(name: Any) -> str:
+    """A work's name inside a sentence, set apart in its own direction (U+2068 first-strong isolate … U+2069): a title
+    in another script or direction never breaks the sentence around it. Browser twin: work_status.js ``isolated``."""
+    return f"\u2068{name}\u2069"
+
+
 def _clause(wake: Mapping[str, Any]) -> str:
     phrase = SLEEP_CLAUSES[wake["kind"]]
     if isinstance(phrase, tuple):
         phrase = phrase[0] if wake["count"] == 1 else phrase[1]
-    return phrase.format(name=wake.get("name"), count=wake.get("count"), time=wake.get("at"))
+    return phrase.format(name=isolated(wake.get("name")), count=wake.get("count"), time=wake.get("at"))
 
 
 def sleep_reason(sleep: Any, names: Mapping[str, str], **base: Any) -> Dict[str, Any]:
@@ -164,7 +170,7 @@ def queued_reason(wait: Any, names: Mapping[str, str]) -> Dict[str, Any]:
     name = names.get(holder, "") if holder else ""
     if name:
         folder = str(wait.get("folder") or "") if lane == "folder" else ""
-        entry.update(text=QUEUED_BEHIND.format(name=name),
+        entry.update(text=QUEUED_BEHIND.format(name=isolated(name)),
                      behind={"task_id": holder, "lane": lane, "name": name, **({"folder": folder} if folder else {})})
     return entry
 

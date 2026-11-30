@@ -1,9 +1,9 @@
-import { escapeHtml, escapeHtmlAttr, formatMsgTime, machineWords } from './utils.js';
+import { escapeHtml, escapeHtmlAttr, formatMsgTime, machineWords, plainActivityText } from './utils.js';
 import { apiFetch } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
 import { coordinatorLine, harnessIdentityMarkup } from './harness_presentation.js';
 import { executorChip } from './executor_card_facts.js';
-import { plainActivityText, selectionInside as selectionWithin } from './chat_activity.js';
+import { selectionInside as selectionWithin } from './chat_activity.js';
 import {
     ERROR_LOG_PHASES as FAILED_PHASES,
     LOG_CATEGORIES,
@@ -21,6 +21,7 @@ import { bindScrollFade } from './scroll_fade.js';
 import { revealStripChoice } from './page_header.js';
 import { createLogRaw, LOG_RAW_HTML } from './logs_raw.js';
 import { bindLocalContextReport } from './context_report_host.js';
+import { fmt } from './i18n.js';
 
 /** Dashboard › Logs (docs/ARCHITECTURE.md §3 "Dashboard"). The panel's entries are data first: every live frame and
  * backfilled row updates its entry (task grouping, ×N collapse, the sticky Errors filter, the settled headline) whether
@@ -40,10 +41,14 @@ const GAP_WORDS = { malformed_jsonl: 'malformed line', incomplete_live_line: 'un
 // An event's time, said by this one function: Main's clock at its head's end (utils.js formatMsgTime), its tooltip the
 // exact moment to the second, as a Main message's time carries its date (chat_text_bubble.js), which leads its facts.
 const timeOf = (ts) => formatMsgTime(ts) || { short: '', exact: '' };
-// A task's id said short: its first eight characters, past the `presence-` its live turns' ids begin with.
-const shortTaskId = (id) => String(id || '').replace(/^presence-/, '').slice(0, 8);
-// Words an author wrote (narration, an executor's message) read as text, without Markdown's marks (chat_activity.js).
+// A task's id is a fact of its event, said whole where the event opens; its head says what happened (owner 27.11.2026).
+const taskFact = (id) => (id ? fmt('task {id}', { id: String(id) }) : '');
+// Words an author wrote (narration, an executor's message) read as text, without Markdown's marks (utils.js).
 const wordsOf = (view, text) => (view.markdown && text ? plainActivityText(text) : text);
+// A task card's words: its latest event's name, else its words; a failure's: its own words, else its name (a failed
+// ending's name is its chip). Each card keeps the event that said them, so a language change says them again.
+const cardWords = (view) => wordsOf(view, view.headline || view.body) || 'Task activity';
+const failureWords = (view, settles) => wordsOf(view, view.body) || (settles ? '' : view.headline);
 
 // What a compact row's view leaves out (`_raw.omitted_fields`, at most 64 names of `omitted_field_count`); its record has it.
 function omittedNote(evt) {
@@ -55,7 +60,7 @@ function omittedNote(evt) {
     return `Left out of this view: ${left}. The record below reads the whole row.`;
 }
 
-export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) {
+export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, stateSnapshots = null }) {
     const MAX_LOGS = 500;
     const MAX_TASK_EVENTS = 30;
     // Entries placed per frame while a shown panel catches up with what changed while it was hidden.
@@ -311,10 +316,11 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         }
 
         const view = summarizeLogEvent(evt);
+        const subject = view.subject || evt.subagent_task_id || evt.task_id || '';
         // An event of a task with no card of its own says its task after its name, as a card does: runs side by side part.
         const entry = addEntry({
             kind: 'standalone', evt, view, ts, repeat: 1, dedupeKey, at: now, omitted: omittedNote(evt),
-            category: categorizeLogEvent(evt, view), execution: executorChip(evt), task: shortTaskId(evt.subagent_task_id || evt.task_id),
+            category: categorizeLogEvent(evt, view), execution: executorChip(evt), subject, title: taskNames.get(subject) || '',
         });
         if (dedupeKey) duplicateState.set(dedupeKey, { entry, ts: now, count: 1 });
     }
@@ -363,11 +369,11 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         // A task's words are its latest event's (a settled task's are its outcome). While it holds a failure they are its
         // newest failure's own words under every filter (its error, or its name where it has none; a failed ending's
         // name is its chip), kept even after the failure's row leaves the timeline.
-        if (settles || (!record.terminal && !behind)) record.words = wordsOf(view, view.headline || view.body) || 'Task activity';
+        if (settles || (!record.terminal && !behind)) { record.said = evt; record.words = cardWords(view); }
         if (settles) { record.terminal = true; record.failed = view.phase === 'error'; }
         const failed = FAILED_PHASES.has(view.phase);
         if (failed && !settles) record.failures = (record.failures || 0) + 1;
-        if (failed && at >= (record.failure?.at || 0)) record.failure = { at, words: wordsOf(view, view.body) || (settles ? '' : view.headline) };
+        if (failed && at >= (record.failure?.at || 0)) record.failure = { at, evt, words: failureWords(view, settles) };
         const execution = executorChip(evt), review = formatReviewProjection(evt.review_projection);
         record.execution = (behind ? record.execution || execution : execution || record.execution);
         record.review = (behind ? record.review || review : review || record.review);
@@ -389,7 +395,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
     }
 
     function createTaskGroupCard(groupId) {
-        const record = { kind: 'group', groupId, events: 0, recent: [], terminal: false, at: 0 };
+        const record = { kind: 'group', groupId, events: 0, recent: [], terminal: false, at: 0, title: taskNames.get(groupId) || '' };
         taskGroups.set(groupId, record);
         return addEntry(record);
     }
@@ -397,10 +403,11 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
     // ---- The panel (DOM): only while shown ------------------------------------------------------------------------
 
     // One anatomy for every event, a task card and a timeline row alike (U027, U028): one shared fold
-    // (details.ui-disclosure) whose summary is its head: its name right after the caret, its task's short id and its count,
-    // its time at the line's end as a sidebar row's; then its line of words from the name's edge, at most three lines, led
-    // by a failure's chip. Open, the words are whole (their whole text where the view cut them) over its facts and its
-    // record, or a task's timeline. A head without a name says its line in the name's place (style.css).
+    // (details.ui-disclosure) whose summary is its head: its name right after the caret, its task's name where the state
+    // read holds one (a task card is named by it) and its count, its time at the line's end as a sidebar row's; then its
+    // line of words from the name's edge, at most three lines, led by a failure's chip. Open, the words are whole (their
+    // whole text where the view cut them) over its facts, its task's id among them, and its record, or a task's timeline.
+    // A head without a name says its line in the name's place (style.css).
     const HEAD_HTML = '<summary class="log-head"><span class="log-title"><span class="log-name"></span>'
         + '<span class="log-task" hidden></span><span class="log-count" hidden></span></span><time class="log-ts"></time>'
         + '<span class="log-line" hidden><span class="chat-live-phase log-failure" data-chip-tone="failed" hidden>'
@@ -430,10 +437,38 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
     const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
     // An event's own head and fold: its name, a failure's chip (the outcome family's word), its words, and its facts
-    // after the exact moment.
-    const eventParts = (view, ts) => ({ ts, name: view.headline, failure: FAILED_PHASES.has(view.phase) ? taskPresentation(view.phase).headline : '',
-        words: wordsOf(view, view.body), whole: wordsOf(view, view.full), facts: [timeOf(ts).exact, ...view.meta],
+    // after the exact moment, its task's id last.
+    const eventParts = (view, ts, subject = '') => ({ ts, name: view.headline, failure: FAILED_PHASES.has(view.phase) ? taskPresentation(view.phase).headline : '',
+        words: wordsOf(view, view.body), whole: wordsOf(view, view.full), facts: [timeOf(ts).exact, ...view.meta, taskFact(subject)],
         serviceStop: view.serviceStop });
+
+    // The names of the tasks the newest state read holds: the work each leads (never the work a subagent belongs to),
+    // '' for a work named only by its id. No read per row. A retired or failed read (a reconnect) holds no works and
+    // changes nothing; each entry keeps the name a read last gave its task (`title`), until a read names it anew.
+    const taskNames = new Map();
+    function readTaskNames() {
+        const works = stateSnapshots?.latest?.()?.works;
+        if (!Array.isArray(works)) return false;
+        taskNames.clear();
+        for (const work of works) {
+            const id = String(work?.work_id || ''), name = String(work?.name || '').trim();
+            for (const key of [String(work?.episode?.task_id || ''), id]) if (key && !taskNames.has(key)) taskNames.set(key, name === id ? '' : name);
+        }
+        return true;
+    }
+    readTaskNames();
+    // Every read applied says the names again: a head whose name changed (one that came after its event, a work
+    // renamed) is drawn again in place, its fold, its timeline and the focus as they were.
+    const unwatchTaskNames = stateSnapshots?.watch?.(() => {
+        if (!readTaskNames()) return;
+        for (const entry of entries.values()) {
+            const id = entry.kind === 'group' ? entry.groupId : entry.subject;
+            if (!taskNames.has(id) || taskNames.get(id) === entry.title) continue;
+            entry.title = taskNames.get(id);
+            stale.add(entry);
+        }
+        paint();
+    });
 
     // An event's parts, each written only when it changed. A delegated executor is a quiet chip among its facts, and its
     // detail sentence is text in the fold (#360 A).
@@ -451,9 +486,8 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         parts.title.hidden = !name && !task && !count;
         setText(parts.failureWord, failure);
         parts.failure.hidden = !failure;
-        wordsOfNode.set(node, { words, whole });
+        wordsOfNode.set(node, { words, whole, failure: Boolean(failure) });
         showWords(node);
-        parts.line.hidden = !words && !failure;
         // The sentence keeps the supervising agent's route and billing beside the executor's, as the card's Coordinator row says them.
         const coordinator = coordinatorLine({ ...execution?.coordinator, provenance: execution?.coordinatorProvenance });
         const detail = [execution?.title, coordinator && `Coordinator: ${coordinator}`].filter(Boolean).join('. ');
@@ -469,10 +503,13 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         if (parts.omitted) { setText(parts.omitted, omitted); parts.omitted.hidden = !omitted; }
     }
 
-    // Open, an event's words are whole: the CSS clamp lets go, and words its view cut read in full.
+    // Open, an event's words are whole: the CSS clamp lets go, and words its view cut, or kept for its opened row alone
+    // (a refusal's diagnostic), read in full.
     function showWords(node) {
-        const { words = '', whole = '' } = wordsOfNode.get(node) || {};
-        setText(partsOf.get(node).words, node.open && whole ? whole : words);
+        const { words = '', whole = '', failure = false } = wordsOfNode.get(node) || {};
+        const parts = partsOf.get(node), said = node.open && whole ? whole : words;
+        setText(parts.words, said);
+        parts.line.hidden = !said && !failure;
     }
 
     function renderStandalone(entry) {
@@ -484,7 +521,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         const { node, view } = entry;
         setAttr(node, 'data-category', entry.category);
         setAttr(node, 'data-log-time', String(entry.at));
-        paintEvent(node, { ...eventParts(view, entry.ts), task: entry.task, count: entry.repeat > 1 ? `×${entry.repeat}` : '',
+        paintEvent(node, { ...eventParts(view, entry.ts, entry.subject), task: entry.title, count: entry.repeat > 1 ? `×${entry.repeat}` : '',
             execution: entry.execution, omitted: entry.omitted });
         raw.changed(node);
     }
@@ -504,8 +541,12 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
         // A task that failed says the outcome's word; one that holds failed steps while it works says how many, never
         // Failed (DESIGN §4: a local failure does not relabel a working task). Its count is its events, not repeats.
         const failed = entry.failed ? taskPresentation('error').headline : entry.failures ? `${plural(entry.failures, 'step')} failed` : '';
-        paintEvent(node, { ts: entry.ts, name: entry.name, task: shortTaskId(entry.groupId), failure: failed,
-            count: plural(entry.events, 'event'), words: failed ? entry.failure.words : entry.words, execution: entry.execution });
+        // Its work's name takes the generic Task's place; a wake or a typed run keeps its origin (Consciousness, Review)
+        // and says the name beside it.
+        const typed = entry.wake || (Boolean(entry.taskType) && entry.taskType !== 'task');
+        paintEvent(node, { ts: entry.ts, name: (!typed && entry.title) || entry.name, task: typed ? entry.title : '', failure: failed,
+            facts: [taskFact(entry.groupId)], count: plural(entry.events, 'event'), words: failed ? entry.failure.words : entry.words,
+            execution: entry.execution });
         // The task's review sentence opens with its timeline.
         setText(dom.review, entry.review || '');
         dom.review.hidden = !entry.review;
@@ -804,8 +845,23 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave }) 
     // listens to both events the same way): the panel catches up and the reader's
     // place is set again, the newest entry or the one being read.
     window.addEventListener('ouro:page-shown', show);
+    // Logs is outside the page's translation (i18n.js SKIP_ROOTS): its words are chosen as an event is summarized. A
+    // language chosen, or a translation that arrives, after rows were drawn has every row say its event again, in place.
+    window.addEventListener('ouro:language-changed', () => {
+        for (const entry of entries.values()) {
+            if (entry.kind !== 'group') entry.view = summarizeLogEvent(entry.evt);
+            else {
+                for (const item of entry.recent) { item.view = summarizeLogEvent(item.evt); item.rev += 1; }
+                if (entry.said) entry.words = cardWords(summarizeLogEvent(entry.said));
+                const { failure } = entry;
+                if (failure?.evt) failure.words = failureWords(summarizeLogEvent(failure.evt), failure.evt.type === 'task_done');
+            }
+            stale.add(entry);
+        }
+        paint();
+    });
     window.addEventListener('pagehide', (event) => {
-        if (!event?.persisted) disposeLocalReport();
+        if (!event?.persisted) { disposeLocalReport(); unwatchTaskNames?.(); }
     });
     document.addEventListener('visibilitychange', show);
     setControls?.('logs', page.querySelector('.logs-filters'));

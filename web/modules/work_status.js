@@ -238,12 +238,16 @@ const COUNTED_REASONS = {
         : fmt('{count} subagents it waits for are paused', { count: n, n })),
 };
 
+// A work's name inside a sentence: quoted, and set apart in its own direction (U+2068 first-strong isolate … U+2069),
+// so a title in another script or direction never breaks the sentence around it (gateway/work_status.py isolated).
+const isolated = (name) => `\u2068${name}\u2069`;
+
 // What a sleep waits for, one clause per kind the server named (gateway/work_status.py SLEEP_CLAUSES; the web fixture
-// pins both), joined by "or" in its order, its time last: a name stays as written, a count stays a parameter and a
-// chosen time reads in the viewer's clock.
+// pins both), joined by "or" in its order, its time last: a name stays as written inside its quotes, a count stays a
+// parameter and a chosen time reads in the viewer's clock.
 const SLEEP_CLAUSES = {
-    task: ({ name }) => fmt('{name} finishes', { name }),
-    task_or_writes: ({ name }) => fmt('{name} finishes or writes', { name }),
+    task: ({ name }) => fmt('“{name}” finishes', { name: isolated(name) }),
+    task_or_writes: ({ name }) => fmt('“{name}” finishes or writes', { name: isolated(name) }),
     tasks: ({ count: n }) => (n === 1 ? tr('work.sleep.task', 'the task it chose finishes')
         : fmt('one of {count} tasks finishes', { count: n, n })),
     all_tasks: ({ count: n }) => fmt('all {count} tasks it chose finish', { count: n, n }),
@@ -251,7 +255,7 @@ const SLEEP_CLAUSES = {
         : fmt('one of {count} external runs finishes', { count: n, n })),
     service: () => tr('work.sleep.service', 'a service it started stops'),
     reviewer: () => tr('work.sleep.reviewer', 'a reviewer answers'),
-    sender: ({ name }) => fmt('{name} writes', { name }),
+    sender: ({ name }) => fmt('“{name}” writes', { name: isolated(name) }),
     mail: () => tr('work.sleep.mail', 'a message arrives'),
     time: ({ at }) => clock(at),
 };
@@ -293,7 +297,7 @@ export function reasonText(reason) {
     if (code === 'technical_pause' && text !== 'After a technical problem') return tx(text);
     if (code === 'sleeping' && Array.isArray(reason.wake)) return sleepText(reason.wake) || text;
     // The work a queued one stands behind, by its census name (gateway/work_status.py QUEUED_BEHIND; fixture pins both).
-    if (code === 'queued' && reason.behind?.name) return fmt('behind “{name}”', { name: String(reason.behind.name) });
+    if (code === 'queued' && reason.behind?.name) return fmt('behind “{name}”', { name: isolated(String(reason.behind.name)) });
     // A silence dated by the host reads with its time: the date is the fact (owner 09.11).
     if (code === 'no_progress' && clock(reason.since)) return fmt('No recorded progress since {time}', { time: clock(reason.since) });
     return tr(`work.because.${code}`, text);

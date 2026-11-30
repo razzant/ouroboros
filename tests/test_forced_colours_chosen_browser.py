@@ -1,7 +1,7 @@
 """What marks the chosen place, page, tab, filter, segment or option when forced colours drop every fill (docs/DESIGN.md
-principle 4 and the column, owner 27.11.2026): its words are underlined, and only its words: never the time, line of
-words, count, badge or note beside them, and nothing that is not chosen. An icon-only rail glyph, which shows no words,
-takes the system highlight as its edge.
+"A selected state is not exempt from contrast" and the column, owner 27.11.2026): its words are underlined, and only
+its words: never the time, line of words, count, badge or note beside them, and nothing that is not chosen. An
+icon-only rail glyph, which shows no words, takes the system highlight as its edge.
 
 Read by paint, so a rule's spelling, grouping or order neither fools nor trips it: each part is shot, then shot again
 with every underline switched off, and a part whose pixels change is underlined. The sidebar and Settings are the real

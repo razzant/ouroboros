@@ -85,7 +85,7 @@ def test_masked_pass_reconciliation_cannot_use_the_check_text_identity():
     remediation the host prescribes ("drop the masking pipe"). Rule: equal criterion_id
     when the MASKED receipt carries one — a later clean receipt that omits its id does
     not clear it — else ANY later clean grounding."""
-    from ouroboros import outcomes as O
+    from ouroboros import _outcome_receipts as R
     from ouroboros.tools.verify import _check_has_exit_masking
 
     # WHY text identity cannot bind here: remediation necessarily changes the text.
@@ -93,25 +93,25 @@ def test_masked_pass_reconciliation_cannot_use_the_check_text_identity():
     assert _check_has_exit_masking(["sh", "-c", "make test"])[0] is False
 
     masked = {"status": "pass", "check": "sh -c make test | tail", "check_exit_masking": True}
-    assert O.latest_unreconciled_masked_pass([masked]) is not None
+    assert R.unreconciled_masked([masked])
     # the PRESCRIBED remediation (same run, masking pipe dropped) clears it
-    assert O.latest_unreconciled_masked_pass(
-        [masked, {"status": "pass", "check": "sh -c make test"}]) is None
+    assert not R.unreconciled_masked(
+        [masked, {"status": "pass", "check": "sh -c make test"}])
     # so does any other later clean grounding, as before v6.78.0
-    assert O.latest_unreconciled_masked_pass(
-        [masked, {"status": "pass", "check": "make lint"}]) is None
+    assert not R.unreconciled_masked(
+        [masked, {"status": "pass", "check": "make lint"}])
     # a later receipt that is ITSELF masked never reconciles
-    assert O.latest_unreconciled_masked_pass(
-        [masked, {"status": "pass", "check": "make lint | tail", "check_exit_masking": True}]) is not None
+    assert R.unreconciled_masked(
+        [masked, {"status": "pass", "check": "make lint | tail", "check_exit_masking": True}])
     # criterion_id still binds when BOTH receipts carry one
-    assert O.latest_unreconciled_masked_pass([
+    assert not R.unreconciled_masked([
         dict(masked, criterion_id="c1"),
         {"status": "pass", "criterion_id": "c1", "check": "sh -c make test"},
-    ]) is None
-    assert O.latest_unreconciled_masked_pass([
+    ])
+    assert R.unreconciled_masked([
         dict(masked, criterion_id="c1"),
         {"status": "pass", "criterion_id": "c2", "check": "sh -c make test"},
-    ]) is not None
+    ])
 
 
 def test_artifact_observation_class_reconciles_on_its_observed_path_set():
@@ -122,7 +122,6 @@ def test_artifact_observation_class_reconciles_on_its_observed_path_set():
     unreconciled red and a nudge on a task that DID verify itself. The observed path
     SET is that class's real identity."""
     from ouroboros import _outcome_receipts as R
-    from ouroboros import outcomes as O
 
     red = {"status": "fail", "contract_kind": "artifact_observation", "paths": ["report.md"]}
     green = {"status": "observed", "contract_kind": "artifact_observation", "paths": ["report.md"]}
@@ -133,36 +132,36 @@ def test_artifact_observation_class_reconciles_on_its_observed_path_set():
     assert R.receipt_identity(red) == ("artifact_paths", '["report.md"]')
     assert R.receipt_identity({"paths": ["a\nb"]}) != R.receipt_identity({"paths": ["a", "b"]})
     # same path set -> reconciled (order-insensitive; the SET is the identity)
-    assert O.latest_unreconciled_failed_receipt([red, green]) is None
-    assert O.latest_unreconciled_failed_receipt([
+    assert not R.unreconciled_failed([red, green])
+    assert not R.unreconciled_failed([
         {"status": "fail", "paths": ["b.md", "a.md"]},
         {"status": "observed", "paths": ["a.md", "b.md"]},
-    ]) is None
+    ])
     # a DIFFERENT path does not reconcile it
-    assert O.latest_unreconciled_failed_receipt([red, other]) is not None
+    assert R.unreconciled_failed([red, other])
     # a green COMMAND check does not reconcile an observation (different identity)
-    assert O.latest_unreconciled_failed_receipt(
-        [red, {"status": "pass", "check": "ls report.md"}]) is not None
+    assert R.unreconciled_failed(
+        [red, {"status": "pass", "check": "ls report.md"}])
     # criterion_id still wins when present
-    assert O.latest_unreconciled_failed_receipt([
+    assert not R.unreconciled_failed([
         {"status": "fail", "criterion_id": "c1", "paths": ["report.md"]},
         {"status": "observed", "criterion_id": "c1", "paths": ["elsewhere.md"]},
-    ]) is None
+    ])
     # an identity-LESS red keeps the pre-v6.78.0 rule (any later green clears it): it has
     # no identity to protect, and verify.py writes exactly this shape for a malformed
     # `artifact_observation` call with no artifact_paths — under the narrowing that one
     # mistake poisoned `unreconciled_red` for the rest of the task.
     assert R.receipt_identity({}) == ("none", "")
     assert R.receipt_identity({"paths": []}) == ("none", "")
-    assert O.latest_unreconciled_failed_receipt([{"status": "fail"}, {"status": "observed"}]) is None
+    assert not R.unreconciled_failed([{"status": "fail"}, {"status": "observed"}])
     malformed = {"status": "fail", "contract_kind": "artifact_observation",
                  "paths": [], "summary": "no artifact_paths given"}
-    assert O.latest_unreconciled_failed_receipt(
-        [malformed, {"status": "pass", "check": "pytest -q"}]) is None
-    assert O.latest_unreconciled_failed_receipt([malformed]) is not None
+    assert not R.unreconciled_failed(
+        [malformed, {"status": "pass", "check": "pytest -q"}])
+    assert R.unreconciled_failed([malformed])
     # a `declared` escape hatch still does not reconcile it
-    assert O.latest_unreconciled_failed_receipt(
-        [malformed, {"status": "declared", "check": "c"}]) is not None
+    assert R.unreconciled_failed(
+        [malformed, {"status": "declared", "check": "c"}])
 
 
 def test_receipt_identity_and_disclosed_whitespace_flag():

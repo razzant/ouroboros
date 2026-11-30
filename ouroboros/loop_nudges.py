@@ -480,12 +480,6 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     return text, unexamined or len(lines) > count, red_due
 
 
-def _pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],
-                         receipt_rows: List[Dict[str, Any]]) -> str:
-    """The whole finish-door notice of this moment, nothing told yet (``_pre_delivery_facts``)."""
-    return _pre_delivery_facts(tools, drive_root, task_id, llm_trace, receipt_rows)[0]
-
-
 def _claim_pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],
                                receipt_rows: Optional[List[Dict[str, Any]]] = None) -> str:
     """The notice at this door: each of its two parts returns an answer once per execution, and the door that shows a
