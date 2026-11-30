@@ -311,9 +311,12 @@ def main_cognition(settings: Mapping[str, Any] | None = None) -> dict:
     with SETTINGS_ENV_LOCK:
         projected = dict(os.environ)
         config.apply_settings_to_env(settings, environ=projected)
-    cognition = cognition_from_settings(projected)
-    # A retired auto-Low view is not an owner choice to copy into a new room.
-    if cognition["context_mode"] == "low" and not owner_declared_low(projected.get("OUROBOROS_CONTEXT_MODE_AUTO_LOW")):
+    raw_mode = projected.get("OUROBOROS_CONTEXT_MODE") or settings.get("OUROBOROS_CONTEXT_MODE", "max")
+    cognition = {**cognition_from_settings(projected), "context_mode": normalize_context_mode(raw_mode)}
+    # A retired auto-Low or bare-env Low view is not an owner choice; a fresh unconfigured install's Low is.
+    if (cognition["context_mode"] == "low"
+            and not owner_declared_low(projected.get("OUROBOROS_CONTEXT_MODE_AUTO_LOW"))
+            and (projected.get("OUROBOROS_CONTEXT_MODE") or config.SETTINGS_PATH.exists())):
         cognition["context_mode"] = "max"
     return cognition
 
@@ -374,8 +377,9 @@ def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path,
     if saved is not None and all(saved.get(key) == settings.get(key) for key in (
             *COGNITION_KEYS, "OUROBOROS_CONTEXT_MODE_AUTO_LOW", EFFORT_FORMAT_KEY)):
         return
-    current = main_cognition(config.load_settings_lock_held())
-    if current != cognition_from_settings(settings):
+    loaded = config.load_settings_lock_held()
+    current = main_cognition(loaded)
+    if current != cognition_from_settings({**loaded, **settings}):
         # The file's parent is its actual data root, including isolated readers
         # that replace SETTINGS_PATH without replacing the module's DATA_DIR.
         ensure_project_cognition(settings_path.parent, baseline=current)
