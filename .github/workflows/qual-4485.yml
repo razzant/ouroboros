@@ -1,0 +1,256 @@
+# .github/workflows/qual-4485.yml — add only on qual/4485, directly above the reviewed product commit.
+name: Remote Claudexor qualification
+on:
+  push:
+    branches: [qual/4485]
+permissions:
+  contents: read
+
+env:
+  PRODUCT_SHA: 94a72e96a96b203acde1ddb30661130e897530b7
+  PYTHON_WINDOWS: '3.10.11'
+  OURO_SIZE_RATCHET_BASE_REF: 'e12a4ef6c2b305d30b935ab1d676731fc1f1996d'
+
+jobs:
+  qualify:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY: ${{ matrix.os == 'windows-latest' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
+      NODEIDS: >-
+        tests/test_remote_recipients_contract.py::test_work_card_return_wait_keep_and_apply_current
+        tests/test_remote_recipients.py::test_who_receives_is_the_recipient_reached_and_a_refused_purpose_sends_nothing
+        tests/test_remote_downgrade.py::test_the_report_names_only_the_bindings_in_use_that_the_next_body_does_not_read
+        tests/test_manual_restart_execution.py::test_restart_checks_out_first_then_stops_owned_work_in_order
+        tests/test_remote_returns.py::test_an_ordinary_file_comes_back_verified_and_a_missing_one_is_a_named_debt
+        tests/test_remote_returns.py::test_evidence_short_of_room_here_keeps_the_capture_owed_until_it_is_in
+        tests/test_remote_readonly_folder.py::test_a_starting_folders_result_comes_home_at_once_and_what_its_project_ignores_follows_when_there_is_room
+        tests/test_remote_returns.py::test_below_the_tar_floor_the_patch_the_evidence_and_an_ignored_output_all_come_home
+        tests/test_remote_returns.py::test_a_room_retry_below_the_tar_floor_brings_the_files_very_bytes
+        tests/test_remote_returns.py::test_a_returned_file_keeps_the_permissions_its_host_gave_it_in_either_envelope
+        tests/test_remote_returns.py::test_the_same_evidence_in_the_other_envelope_keeps_its_delivery_date
+        tests/test_delegate_body_collection.py::test_late_remote_fact_mirror_reaches_receipt_without_resettling
+        tests/test_delegate_body_collection.py::test_a_finished_tasks_stored_result_names_the_late_local_folder_beside_the_retained_answer
+        tests/test_delegate_body_collection.py::test_an_earlier_answers_pass_records_the_late_folder_without_making_its_attempt_again
+        tests/test_delegate_body_collection.py::test_a_fact_snapshot_joins_only_the_attempt_made_for_its_own_observation
+        tests/test_delegate_body_collection.py::test_an_audit_read_before_the_folder_was_recorded_cannot_take_it_out_of_the_stored_result
+        tests/test_delegate_terminal_receipt_merge.py::test_a_later_audit_keeps_the_run_folder_published_beside_the_same_observation_only
+        tests/test_remote_permission_boundaries.py::test_an_unreadable_panic_input_is_a_proven_no_send_never_a_panic_or_a_bare_error
+        tests/test_remote_permission_boundaries.py::test_a_retried_unsent_start_whose_panic_input_is_not_text_is_refused_typed_too
+        tests/test_remote_permission_boundaries.py::test_the_local_panic_latch_answers_before_the_input_is_read
+        tests/test_remote_permission_boundaries.py::test_a_renewal_pass_asks_no_engine_while_the_panic_input_is_unreadable
+        tests/test_remote_returns.py::test_a_file_placed_before_its_row_could_be_written_stays_as_it_came_and_is_not_dated_again
+        tests/test_remote_returns.py::test_a_first_output_already_here_is_never_written_over_and_its_recorded_debt_keeps_it_named
+        tests/test_remote_returns.py::test_a_file_cut_short_after_its_header_waits_by_name_and_size_once_its_folder_is_gone
+        tests/test_delegate_body_collection.py::test_a_refused_late_journal_cannot_lose_the_folder_the_answer_was_published_with
+        tests/test_delegate_body_collection.py::test_a_refused_answer_row_is_not_collected_and_its_retry_publishes_answer_and_folder_once
+        tests/test_delegate_body_collection.py::test_a_refused_new_answer_row_is_not_collected_while_unchanged_bytes_are
+        tests/test_delegate_body_collection.py::test_a_refused_record_of_a_folder_nothing_else_carries_is_owed_not_collected
+        tests/test_delegate_body_collection.py::test_an_answer_row_holds_a_folder_only_for_the_observation_it_was_read_for
+        tests/test_custody_fold_equivalence.py::test_required_chain_matches_at_every_prefix_and_at_import
+        tests/test_remote_returns.py::test_a_report_whose_row_and_debt_a_full_disk_refused_is_kept_as_it_came_though_the_host_names_nothing
+        tests/test_remote_returns.py::test_a_late_file_a_sweep_placed_before_its_row_failed_is_kept_once_the_host_no_longer_names_it
+        tests/test_remote_returns.py::test_a_capture_folder_yields_only_what_a_return_placed_there_never_its_scratch_or_another_captures_files
+        tests/test_remote_returns.py::test_a_file_found_only_in_the_capture_that_cannot_be_proven_again_keeps_the_capture_owed
+        tests/test_remote_returns.py::test_an_unreadable_debt_record_is_never_rewritten_and_stops_a_return_with_names_to_keep
+        tests/test_remote_returns.py::test_a_nested_runs_outputs_come_home_by_the_git_roots_names_and_its_evidence_stays_out
+        tests/test_remote_returns.py::test_sibling_returns_while_nested_repository_remains_owed
+        tests/test_remote_returns.py::test_apply_checks_receiving_disk_and_charges_only_the_write
+        tests/test_remote_returns.py::test_names_survive_a_failed_evidence_step_and_an_unwritable_debt_record_stops_the_capture
+        tests/test_remote_returns.py::test_a_local_file_in_the_evidence_way_refuses_the_return_and_its_names_outlive_an_empty_next_answer
+        tests/test_remote_returns.py::test_a_connection_lost_right_after_a_known_name_keeps_that_name_and_owes_the_unread_rest
+        tests/test_remote_returns.py::test_mirror_result_keeps_patch_on_folded_or_unverified_names_and_applies_distinct_ones
+        tests/test_remote_returns.py::test_a_room_retry_counts_kept_files_and_recovers_a_nested_ordinary_output
+        tests/test_remote_returns.py::test_delivery_recovery_reuses_its_durable_receipt
+        tests/test_remote_returns.py::test_a_repeat_reports_only_outstanding_holds_after_release
+        tests/test_remote_downgrade.py::test_a_mac_without_a_local_claudexor_still_runs_the_check
+        tests/test_remote_downgrade.py::test_a_room_on_a_computer_follows_main_on_a_key_or_this_macs_subscription
+        tests/test_remote_downgrade.py::test_a_target_that_reads_every_binding_has_no_report_and_no_stop
+        tests/test_remote_downgrade.py::test_a_tree_without_a_marker_is_read_by_what_it_holds_one_projection
+        tests/test_remote_downgrade.py::test_an_idle_tunnel_closes_when_the_next_body_does_not_manage_remote_work
+        tests/test_remote_downgrade.py::test_an_old_record_without_its_whole_binding_is_named_never_stopped_through_todays_connection
+        tests/test_remote_downgrade.py::test_an_unreadable_marker_gives_no_guarantee
+        tests/test_remote_downgrade.py::test_only_the_engines_own_yes_is_a_stop_accepted_and_the_stop_kept_here_rides_beside_it
+        tests/test_remote_downgrade.py::test_remote_sessions_are_asked_to_stop_before_this_installations_tunnels_close
+        tests/test_remote_downgrade.py::test_the_next_body_is_resolved_like_the_engine_pin
+        tests/test_remote_downgrade.py::test_the_stop_is_bounded_and_an_unanswered_one_names_its_deadline
+        tests/test_remote_downgrade.py::test_vcs_rollback_shows_the_report_before_and_after_confirmation
+        tests/test_remote_deadline.py::test_a_renewal_pass_reuses_only_the_exact_failed_binding
+        tests/test_manual_restart_execution.py::test_the_restart_notice_claims_a_stopped_task_only_when_one_was_owned
+        tests/test_manual_restart_execution.py::test_unconfirmed_worker_shutdown_is_a_diagnostic_and_the_restart_proceeds
+        tests/test_place_focus.py::test_focus_aliases_remain_admission_snapshots
+        tests/test_place_projection.py::test_model_route_is_shared_by_brief_full_and_inspect
+        tests/test_processing_claudexor.py::test_a_found_source_list_serves_its_engine_build_and_anything_else_is_asked_again
+        tests/test_available_subagents_ui_static.py::test_the_per_row_switch_is_a_draft_in_setup_and_one_roster_write_in_settings
+        tests/test_claudexor_admission_wait.py::test_supervisor_sweep_wiring_passes_a_zero_wait_factory
+        tests/test_remote_engines.py::test_evidence_return_accepts_another_report_without_replacing_a_file_with_link_metadata
+        tests/test_remote_engines.py::test_evidence_preflight_refuses_the_whole_batch_before_placement
+        tests/test_remote_returns.py::test_a_report_named_like_scratch_comes_back_by_the_row_written_before_it_took_its_place
+        tests/test_remote_returns.py::test_a_capture_folder_yields_a_file_named_like_its_scratch_only_by_the_row_written_before_it_took_its_place
+        tests/test_remote_returns.py::test_a_name_like_scratch_the_host_still_lists_is_placed_or_taken_only_as_its_row_proves_it
+        tests/test_remote_returns.py::test_a_report_named_like_scratch_whose_metadata_is_unread_keeps_its_placing_row_and_the_capture_owed
+        tests/test_remote_returns.py::test_a_momentarily_unreadable_record_of_kept_outputs_never_ends_the_return_empty
+        tests/test_delegate_body_collection.py::test_an_answer_kept_from_an_earlier_observation_keeps_its_own_folder_when_a_newer_attempt_replaces_it
+        tests/test_delegate_terminal_receipt_merge.py::test_a_newer_observation_never_takes_the_folder_of_the_answer_kept_from_an_earlier_one
+        tests/test_delegated_directory.py::test_one_capture_fetches_and_keeps_each_content_identity_once
+        tests/test_delegate_retry_disposition.py::test_a_partial_refusal_survives_restart_and_its_writes_are_never_sent_again
+        tests/test_delegate_sweep_refresh.py::test_same_boot_sweep_settlement_is_cleared_in_the_same_generation
+        tests/test_delegated_run_profile.py::test_the_model_has_no_argument_that_could_widen_the_profile
+        tests/test_host_message_voice.py::test_a_new_site_of_a_known_type_or_a_new_type_is_red
+        tests/test_host_message_voice.py::test_every_host_row_type_sits_in_one_closed_class_with_its_counted_sites
+        tests/test_owner_wait_model_context.py::test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on
+        tests/test_panic_scope_census.py::test_the_imported_asgi_lifespan_initializes_the_installation_scope_after_admission_before_children
+        tests/test_presence_admission.py::test_migrated_main_is_a_place_override_until_cleared
+        tests/test_settings_addresses_static.py::test_written_settings_addresses_name_living_pages
+        tests/test_state_authority.py::test_a_delegated_start_its_own_custody_has_not_settled_holds_the_reset
+        tests/test_state_authority.py::test_the_hand_off_waits_for_the_custody_owners_records_not_for_an_empty_census
+        tests/test_subagent_handles.py::test_a_processing_only_save_may_create_effective_twins_by_decision
+        tests/test_subagent_handles.py::test_every_save_path_refuses_identical_engines_and_accepts_a_near_duplicate
+        tests/test_subagent_handles.py::test_stored_twins_never_block_an_unrelated_save_but_any_roster_edit_is_judged
+        tests/test_subagent_handles.py::test_the_row_switch_is_not_an_engine_facet_one_engine_one_seat
+        tests/test_subagent_handles.py::test_the_shared_table_pins_handles_roster_labels_and_refused_twins
+        tests/test_tool_visibility_golden.py::test_what_every_context_sees_and_may_call_is_pinned
+        tests/test_transport_unknown_continuation.py::test_subscription_requires_fresh_typed_upstream_observation
+        tests/test_web_dialogs_static.py::test_no_native_dialog_calls_in_web_modules
+        tests/test_remote_engines.py::test_declared_input_refuses_an_outside_resolution_before_read_or_delivery
+        tests/test_remote_review_seats.py::test_the_pools_remote_seat_keeps_its_engine_through_the_vectors_to_its_gateway
+        ${{ matrix.os == 'ubuntu-latest' && 'tests/test_remote_returns.py::test_this_computers_own_shell_as_the_host_brings_a_0600_report_and_its_evidence_in_either_envelope tests/test_smoke.py::test_no_oversized_modules tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base tests/test_smoke.py::test_no_extremely_oversized_functions tests/test_repo_health_smoke.py::test_checked_in_manifest_generator_check_is_exact tests/test_reference_book_budgets.py::test_a_change_does_not_grow_the_body_map tests/test_reference_book_budgets.py::test_every_book_chapter_fits_one_default_read tests/test_reference_book_budgets.py::test_a_change_does_not_grow_bible_or_the_prompts' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 3, persist-credentials: false}
+      - name: Verify wrapper and detach to its sole parent
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/qual/4485 ]] || fail 'wrong branch'
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]] || fail 'wrong wrapper or product parent'
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" == $'A\t.github/workflows/qual-4485.yml' ]] || fail 'not a workflow-only addition'
+          git switch --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]] || fail 'wrong product checkout'
+          [[ "$(git rev-parse HEAD^)" == "$OURO_SIZE_RATCHET_BASE_REF" ]] || fail 'wrong product parent'
+          [[ "$(git rev-parse HEAD^{tree})" == '304219674cfa4dcf27c7841e33fc45719f320961' ]] || fail 'wrong product tree'
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-python-env
+        with: {interpreter: shipped, install-project: 'false'}
+      - id: py
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '${{ env.PYTHON_WINDOWS }}'}
+      - if: runner.os == 'Windows'
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with: {version: '0.12.1'}
+      - if: runner.os == 'Windows'
+        env:
+          WINDOWS_PY: ${{ steps.py.outputs.python-path }}
+        run: |
+          uv sync --locked --extra browser --group dev --no-install-project --python "$WINDOWS_PY"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Check and record the interpreter before pytest
+        id: preflight
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os, platform, re, sys, tarfile
+          from pathlib import Path
+          e, real = os.environ, os.path.realpath
+          linux = e['RUNNER_OS'] == 'Linux'
+          text = Path('scripts/download_python_standalone.sh').read_text(encoding='utf-8')
+          pin = re.search(r'^PY_VERSION="(\d+\.\d+\.\d+)"', text, re.M)
+          shipped = e.get('OUROBOROS_CI_INTERPRETER', '')
+          got = dict(system=platform.system(), implementation=platform.python_implementation(),
+                     python=platform.python_version(), data_filter=hasattr(tarfile, 'data_filter'),
+                     venv_from_shipped=bool(shipped) and real(sys.base_prefix) == real(os.path.dirname(os.path.dirname(shipped))))
+          want = dict(system=e['RUNNER_OS'], implementation='CPython', python=(pin and pin[1]) if linux else e['PYTHON_WINDOWS'],
+                      data_filter=linux, venv_from_shipped=linux)
+          Path(e['RUNNER_TEMP'], 'environment.json').write_text(json.dumps({**got, 'product_sha': e['PRODUCT_SHA'],
+              'wrapper_sha': e['GITHUB_SHA']}) + '\n', encoding='utf-8')
+          if got != want:
+              sys.exit(f'interpreter mismatch: got {got}, expected {want}')
+          PY
+      - name: Verify the selected reviewer and votes survive packet construction
+        if: ${{ !cancelled() && steps.preflight.outcome == 'success' }}
+        run: |
+          "$PY" -B - <<'PY'
+          from ouroboros.tools.review_admission import packet_seats, packet_quorum_limit
+          plan = dict(slot_ids=['one','two'], models=['fixture/m','fixture/n'], session_profiles=['',''],
+                      use_local=[False,False], additional=[False,True], subagent_ids=['one','two'])
+          slots, votes = packet_seats(plan, [0,1])
+          assert [(s.slot_id,s.subagent_id) for s in slots] == [('one','one'),('two','two')]
+          assert votes == (['one'],1) and packet_quorum_limit(['one','two'],{'one':32000,'two':8000},votes)==32000
+          PY
+      - name: Run only the listed functions
+        id: producer
+        run: |
+          read -r -a ids <<< "$NODEIDS"
+          (( ${#ids[@]} > 0 )) || { echo '::error::empty test selection'; exit 1; }
+          for node in "${ids[@]}"; do
+            [[ "$node" =~ ^tests/test_[a-z0-9_]+\.py::test_[a-z0-9_]+$ ]] || { echo '::error::expected a test function'; exit 1; }
+          done
+          set +e
+          "$PY" -B -m pytest -o addopts= -q "${ids[@]}" --ci-evidence-dir "$RUNNER_TEMP/qual"
+          rc=$?
+          echo "code=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+      - name: Verify collection and each reported call
+        if: ${{ !cancelled() && steps.producer.outcome != 'skipped' }}
+        env:
+          PRODUCER_EXIT: ${{ steps.producer.outputs.code }}
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          e = os.environ
+          data = json.loads(Path(e['RUNNER_TEMP'], 'qual', 'results.json').read_text(encoding='utf-8'))
+          assert data['github'] == {k: e['GITHUB_' + k.upper()] for k in ('sha', 'run_id', 'run_attempt')}, 'wrong run'
+          assert str(data['session_exit_code']) == e['PRODUCER_EXIT'], 'pytest and process exits disagree'
+          chosen, rows = data['selected_nodeids'], data['reports']
+          assert {n.split('[', 1)[0] for n in chosen} == set(e['NODEIDS'].split()), 'wrong selection'
+          assert data['tests_collected'] == len(chosen) == len(set(chosen)), 'missing or duplicate collection'
+          assert not data['collection_failures'] and not data['collection_skips'], 'incomplete collection'
+          once = sorted((n, phase, 'passed') for n in chosen for phase in ('setup', 'call', 'teardown'))
+          extras = [r for r in rows if r.get('is_subtest')]
+          assert len(extras) == 9 and all((r['nodeid'], r['phase'], r['outcome']) == ('tests/test_subagent_handles.py::test_the_shared_table_pins_handles_roster_labels_and_refused_twins', 'call', 'passed') for r in extras), 'missing or nonpassing roster subtest'
+          assert sorted((r['nodeid'], r['phase'], r['outcome']) for r in rows if not r.get('is_subtest')) == once, 'missing, extra or nonpassing phase'
+          assert not any('wasxfail' in r for r in rows), 'xfail or xpass is not a qualification pass'
+          PY
+      - name: Lint the changed Python sources
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.preflight.outcome == 'success' }}
+        run: |
+          git diff --diff-filter=ACMR --name-only -z "$OURO_SIZE_RATCHET_BASE_REF" "$PRODUCT_SHA" -- '*.py' | xargs -0 -r "$PY" -m ruff check --no-cache --select F --
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: ${{ !cancelled() && steps.preflight.outcome == 'success' }}
+        id: node
+        with: {node-version: '24.22.3'}
+      - name: Check the shared parts register and the two model pickers
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: |
+          "$PY" -I - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          cases = ['ui.css lists every shared part once, and the list and the sheet agree both ways', 'a role alone on its page says why its catalogue could not be read, and its Read again reads that again with the typed model kept', "Read again reads again only what failed: the sources, the row's own catalogue, neither when both answered", "the Models step takes a Main on a remote engine with no account or key here; this computer's routes without access are refused"]
+          files = ['web/tests/ui_primitives.test.js', 'web/tests/model_roles.test.js', 'web/tests/onboarding_wizard_render.test.js']
+          pat = '^(?:' + '|'.join(re.escape(n) for n in cases) + ')$'
+          version = subprocess.check_output(['node', '--version'], text=True).strip()
+          assert version == 'v24.22.3'
+          run = subprocess.run(['node', '--test', '--test-concurrency=1', '--test-reporter=tap', '--test-name-pattern', pat, *files], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8', errors='replace')
+          seen = [m[1] for l in run.stdout.splitlines() if (m := re.fullmatch(r'ok \d+ - (.*)', l)) and m[1] in cases]
+          Path(os.environ['RUNNER_TEMP'], 'node.json').write_text(json.dumps({'node':version,'expected':cases,'passed':seen,'exit':run.returncode})+'\n', encoding='utf-8')
+          print(run.stdout)
+          if run.returncode or sorted(seen) != sorted(cases): raise SystemExit('Node producer failed or did not pass all four named tests')
+          PY
+      - name: Save normalized evidence only
+        if: ${{ !cancelled() && steps.preflight.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-4485-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual/results.json
+            ${{ runner.temp }}/environment.json
+            ${{ runner.temp }}/node.json
+          if-no-files-found: error
