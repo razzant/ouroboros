@@ -1756,6 +1756,11 @@ test('settling with nothing to leave holds nothing; a held waiting line\'s box i
 test('shown at rest, a held box closes to its record and opens once its own motion ends with the record unchanged; a longer record keeps it', async () => {
     const owner = restingOwner();
     const writes = [];
+    // The engine's resize observer, driven by hand: what a box growing back watches.
+    const observers = [], priorObserver = globalThis.ResizeObserver;
+    let reflows = 0;
+    globalThis.ResizeObserver = class { constructor(fn) { this.fn = fn; this.nodes = []; observers.push(this); }
+        observe(node) { this.nodes.push(node); } disconnect() { this.nodes = []; } };
     const fx = fixture({ reading: () => owner, onDomWrite: (mutate) => { writes.push(mutate); return mutate(); } });
     // The page as an engine lays it out: the card's 12px gap, and the slot's height transition from the stylesheet.
     const view = { setTimeout, clearTimeout, requestAnimationFrame: (fn) => setImmediate(fn),
@@ -1847,9 +1852,13 @@ test('shown at rest, a held box closes to its record and opens once its own moti
         await turn();
         assert.equal(grew.isConnected, false, 'and then it opens');
         // Grown past the box (its full words read later), it never opens on screen: the next rest gives the box its held
-        // extent back, where the record scrolls until the box opens unseen.
+        // extent back, where the record scrolls until the box opens unseen. The reader follows the newest message: the
+        // shrink needs nothing (the feed's end comes down by itself), the growth is followed by the room's reflow on each
+        // change of the box, and the reader's own move ends that.
+        Object.assign(owner, { stick: true, resting: true, nearBottom: () => true, reflow: () => { reflows += 1; } });
         const [, late] = held('late', 'Words.', 324);
         owner.rest();
+        assert.equal(observers.length, 0, 'a closing box is followed by the feed\'s own end');
         layOut(late.querySelector('.chat-quiz-answer'), 300, 900, feed);
         writes.length = 0;
         end(late, 'height');
@@ -1858,8 +1867,14 @@ test('shown at rest, a held box closes to its record and opens once its own moti
         owner.rest();
         assert.deepEqual([late.style.props.get('--settle-slot-block'), late.style.props.get('--settle-slot-end'), writes.length],
             ['40px', '0px', 1], 'the next rest gives the box its held extent back');
+        assert.deepEqual(observers.map((o) => o.nodes), [[late]], 'the growing box is watched');
+        observers[0].fn();
+        owner.stick = false;  // the reader scrolls away from the newest message
+        observers[0].fn();
+        assert.equal(reflows, 1, 'followed while the reader follows, never after his own move');
         end(late, 'height');
         await turn();
+        assert.deepEqual(observers[0].nodes, [], 'its motion over, the watch ends');
         owner.rest();
         owner.rest();
         assert.deepEqual([late.isConnected, late.style.props.get('--settle-slot-block'), writes.length], [true, '40px', 1],
@@ -1867,7 +1882,7 @@ test('shown at rest, a held box closes to its record and opens once its own moti
         owner.shown.delete(late);
         owner.rest();
         assert.equal(late.isConnected, false, 'unseen at rest it opens');
-    } finally { fx.restore(); }
+    } finally { fx.restore(); globalThis.ResizeObserver = priorObserver; }
 });
 
 test('a held box that opens hands focus back to the part it held; focused itself, its going focuses the question', () => {

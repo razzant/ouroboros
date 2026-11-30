@@ -1119,3 +1119,106 @@ def test_routing_receipt_keeps_its_message_time_while_the_visible_picker_settles
     assert not rested['slot'] and abs(rested['time'] - before['time']) <= 2 and rested['line'] > before['line'] + 8, samples
     assert abs(rested['time'] - rested['receipt'] - float(rested['margin'].removesuffix('px'))) <= 1, samples
     assert len({(step['margin'], step['lineHeight']) for step in samples.values()}) == 1, samples
+
+
+LATE_ANSWER = '\n'.join(f'{n:02d}. A later line of the full answer, read after the choice.' for n in range(1, 41))
+# Sends the settlement `frame` on the page's socket and answers, in the settlement's own task, the held box's block
+# (null once the card shows answered with no box held), so the box's later closing is not mistaken for it.
+SETTLE_HOLDING = """([frame, quiz]) => new Promise(done => {
+    const card = document.querySelector(`#chat-messages [data-quiz-id="${quiz}"]`);
+    const seen = new MutationObserver(() => {
+        const slot = card.querySelector('.chat-settle-slot');
+        if (!slot && card.dataset.state !== 'answered') return;
+        seen.disconnect();
+        done(slot ? slot.style.getPropertyValue('--settle-slot-block') : null);
+    });
+    seen.observe(card, {childList: true, subtree: true, attributes: true, attributeFilter: ['data-state']});
+    const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+    socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
+})"""
+# In the first frame the card's held box is seen closing (a running height transition): with `by`, the reader scrolls
+# on that far (a wheel), and the full answer `late` arrives on the page's socket. Answers the box's height then.
+LATE_IN_CLOSE = """([quiz, late, by]) => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), card = feed.querySelector(`[data-quiz-id="${quiz}"]`);
+    let frames = 0;
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        if (slot?.getAnimations().some(a => a.transitionProperty === 'height' && a.playState === 'running')) {
+            if (by) {
+                feed.dispatchEvent(new WheelEvent('wheel', {deltaY: by, bubbles: true}));
+                feed.scrollTop += by;
+            }
+            const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+            socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(late)}));
+            done(slot.getBoundingClientRect().height);
+        } else if (++frames < 240) requestAnimationFrame(look); else done(null);
+    };
+    look();
+})"""
+# Each frame until the box has grown back to `block` and rested (or is gone) for four frames: the feed's distance from
+# its end. With `away`, the reader turns back up (a wheel, 240px) in the first frame the box is seen growing back.
+REGROWING = """([quiz, block, away]) => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), card = feed.querySelector(`[data-quiz-id="${quiz}"]`);
+    const steps = [];
+    let turned = !away, still = 0;
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        const back = !!slot && slot.style.getPropertyValue('--settle-slot-block') === block;
+        const running = !!slot?.getAnimations().some(a => a.playState === 'running');
+        steps.push({height: slot ? slot.getBoundingClientRect().height : null, back, running,
+            end: feed.scrollHeight - feed.clientHeight - feed.scrollTop});
+        if (!turned && back && running) {
+            turned = true;
+            feed.dispatchEvent(new WheelEvent('wheel', {deltaY: -240, bubbles: true}));
+            feed.scrollTop -= 240;
+        }
+        still = (back || !slot) && !running ? still + 1 : 0;
+        if (still < 4 && steps.length < 360) requestAnimationFrame(look); else done(steps);
+    };
+    look();
+})"""
+# The newest message's place: the feed's distance from its end, the composer's top and the given row's box.
+NEXT_ROW = """id => {
+    const feed = document.querySelector('#chat-messages'), room = feed.closest('#page-chat');
+    const row = feed.querySelector(`[data-client-message-id="${id}"]`)?.getBoundingClientRect();
+    return {end: feed.scrollHeight - feed.clientHeight - feed.scrollTop, scroll: feed.scrollTop,
+        composer: room.querySelector('#chat-input-area').getBoundingClientRect().top,
+        row: row ? {top: row.top, bottom: row.bottom} : null};
+}"""
+
+
+@pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
+@pytest.mark.parametrize('reader', ['follows', 'turns-back'])
+def test_a_full_answer_outgrowing_the_closing_box_keeps_the_newest_message_followed(quiz_lab, browser_engine, reader, tmp_path):
+    page, source, frame, card = quiz_lab('late-tail', '2026-09-01T12:30:00Z', '', 'Which layout ships?')
+    _settle_composer(page, folded=False)
+    _place(card, 'end')
+    source.update(quiz_state='answered', answered_index=1, comment='')
+    held = page.evaluate(SETTLE_HOLDING, [frame, 'late-tail'])
+    assert held, 'the answer field gave its box to the record'
+    # While the empty box closes, the full answer arrives: longer than the box, it takes the held box back.
+    source.update(comment=LATE_ANSWER)
+    caught = page.evaluate(LATE_IN_CLOSE, ['late-tail', {**frame, 'comment': LATE_ANSWER}, 0])
+    steps = page.evaluate(REGROWING, ['late-tail', held, reader == 'turns-back'])
+    before = page.evaluate(NEXT_ROW, 'late-tail-next')
+    question = card.locator('.chat-quiz-question').evaluate('n => n.getBoundingClientRect().top')
+    _emit_ws_frame(page, {'type': 'chat', 'role': 'user', 'chat_id': 1, 'content': 'The next note in Main.',
+                          'ts': '2026-09-01T12:31:00Z', 'client_message_id': 'late-tail-next',
+                          'sender_session_id': 'other-tab'})
+    page.get_by_text('The next note in Main.', exact=True).wait_for()
+    page.evaluate(_FRAMES)
+    after = page.evaluate(NEXT_ROW, 'late-tail-next')
+    moved = card.locator('.chat-quiz-question').evaluate('n => n.getBoundingClientRect().top') - question
+    _screenshot(page, tmp_path, f'late-tail-{reader}-{browser_engine}')
+    (_evidence_dir(tmp_path) / f'late-tail-{reader}-{browser_engine}.json').write_text(json.dumps(
+        {'held': held, 'caught': caught, 'steps': steps, 'before': before, 'after': after, 'moved': moved}, indent=1),
+        encoding='utf-8')
+    assert caught is not None and any(step['back'] and step['running'] for step in steps), (caught, steps[:8])
+    if reader == 'follows':
+        # The reader never left the newest message: the box grew back at the feed's end, the end followed it, and the
+        # next message lands in view above the composer.
+        assert steps[-1]['end'] <= 2 and before['end'] <= 2, (steps[-6:], before)
+        assert after['end'] <= 2 and after['row']['bottom'] <= after['composer'] + 1, after
+    else:
+        # The reader turned back up while it grew: the follow is his to end, so the next message changes nothing read.
+        assert before['end'] > 48 and after['end'] > 48 and abs(moved) <= 2, (before, after, moved)
