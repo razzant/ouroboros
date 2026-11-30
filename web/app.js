@@ -10,7 +10,7 @@ import { bindChatSearchKeys } from './modules/chat_search.js';
 import { createStateSnapshotSequencer, heldProjectChatIds, readStateSnapshot } from './modules/state_snapshots.js';
 import { IDLE_SUMMARY, buildProjectActivityIndex, markWords, pictureOwner, reconcileProjectRooms } from './modules/project_activity.js';
 import { markView, paintStatusMark, syncMarkPhases } from './modules/status_mark.js';
-import { createProjectsNav } from './modules/projects_nav.js';
+import { createProjectsNav, whenWords } from './modules/projects_nav.js';
 import { bindRowMenuGesture } from './modules/row_menu_gesture.js';
 import { initFiles } from './modules/files.js';
 import { initCircles } from './modules/circles.js';
@@ -189,6 +189,9 @@ let lastProjectRows = [];
 let projectsFeedOrder = 0;  // the generation of the state read that carried `projects`, set with those rows
 const pendingProjectPins = new Set();
 let projectRooms = new Map();
+// The facts the rooms were last read from (`{}` while unconfirmed), read again for a new interface language (below): not
+// the sequencer's latest(), which a confirmed pin's retire() clears while the rooms stand.
+let projectRoomFacts = {};
 let projectActivityIndex = buildProjectActivityIndex();
 let activitySocketDisconnected = false;
 const navToggleNames = new WeakMap();  // each ☰'s last written name (paintNavToggles)
@@ -606,7 +609,8 @@ const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generati
     // A complete REST body cannot prove absence while the socket is in a
     // disconnect episode. Keep the previous rooms and render them unknown until
     // a post-reconnect snapshot is sequenced.
-    projectRooms = reconcileProjectRooms(projectRooms, activitySocketDisconnected ? {} : data).rooms;
+    projectRoomFacts = activitySocketDisconnected ? {} : data;
+    projectRooms = reconcileProjectRooms(projectRooms, projectRoomFacts).rooms;
     const projectListableCount = data.project_listable_count;
     state.projectListableCount = Number.isSafeInteger(projectListableCount) && projectListableCount >= 0
         ? projectListableCount : null;
@@ -1063,7 +1067,7 @@ function renderProjectsNav(projects, projectChatIds, activityIndex = projectActi
     const going = rows.filter(p => p.lifecycle === 'deleting').map(p => p.id);
     rooms.forget(...going);
     const json = JSON.stringify([state.projectMessagesRevision, ...rows.map(p => [p.id, p.name, p.chat_id, p.lifecycle,
-        p.visible_revision, p._unread, p.delete_error, p.pinned === true, p.last_message_at])]);  // a moved time repaints
+        p.visible_revision, p._unread, p.delete_error, p.pinned === true, p.last_message_at, p.last_message_source])]);  // a moved time repaints
     if (readOrder) projectsFeedOrder = readOrder;  // with its rows: nothing reads the one under the other's order
     // Activity is a projection over the existing census and must not rebuild
     // the keyed menu: replacing rows here would steal focus from an open menu,
@@ -1090,7 +1094,8 @@ function renderProjectsNav(projects, projectChatIds, activityIndex = projectActi
 // ended. Retain its row for the next complete census, but stop motion and make
 // the marker explicitly unknown rather than quietly showing stale liveness.
 function markProjectActivityUnknown() {
-    projectRooms = reconcileProjectRooms(projectRooms).rooms;
+    projectRoomFacts = {};
+    projectRooms = reconcileProjectRooms(projectRooms, projectRoomFacts).rooms;
     projectActivityIndex = buildProjectActivityIndex(projectRooms, [...state.projectChatIds], lastProjectRows);
     patchProjectActivityMarkers(projectActivityIndex);
 }
@@ -1126,12 +1131,12 @@ function paintMainRow() {
     // does; written only when it changes.
     const title = waits.any ? `${MAIN_ROW_TITLE} · something waits for you` : MAIN_ROW_TITLE;
     if (navMainRow && mainRowTitle !== title) navMainRow.title = mainRowTitle = title;
-    // The card's second line: what Main is doing now, the title of its running work; none while it rests.
+    // The card's second line: what Main is doing now, the title of its running work, paused or not (its two bars and
+    // the card's words say Paused); none while it rests.
     const work = navMainRow?.querySelector('.nav-ouro-work');
     if (work) {
         const busy = summary.mark !== 'none' && summary.mark !== 'ring';
-        const said = busy ? (summary.name || summary.focus || summary.line || '') : '';
-        const line = said && summary.mark === 'pause' ? `${summary.word} · ${said}` : said;
+        const line = busy ? (summary.name || summary.focus || summary.line || '') : '';
         if (work.textContent !== line) work.textContent = line;
         work.hidden = !line;
     }
@@ -1217,17 +1222,25 @@ function paintProjectsNav() {
 
 // A Project row's one menu (project_create.js), from its ⋯ or by the row gesture bound once on the list below (a
 // right-click, a long press, Shift+F10 or the ContextMenu key). It reads the row's Project as the menu opens, never a
-// copy a closure kept, and opens with the row's mark and its words. Only the ⋯ says it has a popup. Says whether it opened.
+// copy a closure kept, and opens with the row's mark and its words, then what its time stands for, read again from the
+// row each time the open menu follows it (a first message, work that starts). Only the ⋯ says it has a popup. Says
+// whether it opened.
 function openProjectMenu(item, { anchor = null, point = null } = {}) {
-    const project = projectsNav.row(item?.dataset.navProjectId);
+    const id = item?.dataset.navProjectId;
+    const project = projectsNav.row(id);
     if (!project || String(project.lifecycle || 'active') !== 'active') return false;
-    const summary = projectActivityIndex.byChat.get(String(project.chat_id)) || IDLE_SUMMARY;
+    // What the menu says of its row as now read: its name (renamed meanwhile in another window, the same id), its mark
+    // and its words, and what its time stands for.
+    const said = (row) => {
+        const summary = projectActivityIndex.byChat.get(String(row.chat_id)) || IDLE_SUMMARY;
+        return { name: String(row.name || ''), status: { view: markView({ mark: summary.mark, owner: summary.owner,
+            unread: row._unread }), word: summary.word, text: markWords(summary, row._unread) }, when: whenWords(row) };
+    };
     const kebab = item.querySelector('.nav-project-kebab');
     return openProjectRowMenu(project, {
         apiClient, anchorEl: anchor || item.querySelector('.nav-project-row'), point,
         menuButton: anchor === kebab ? kebab : null, fallbackFocus: projectsNav.keyboardHome(),
-        status: { view: markView({ mark: summary.mark, owner: summary.owner, unread: project._unread }),
-            word: summary.word, text: markWords(summary, project._unread) },
+        ...said(project), follow: () => { const row = projectsNav.row(id); return row && said(row); },
         isPinPending: () => pendingProjectPins.has(project.id),
         onPin: (pinned) => setProjectPin(project, pinned),
         onChanged: (change = {}) => {
@@ -1379,6 +1392,14 @@ markBootRead(apiClient.uiI18n()
     .catch(() => setLanguage(storedLanguage()).then(() => null)));
 ws.on('ui_language_changed', () => { refreshDictionary(); });
 ws.on('ui_i18n_updated', () => { refreshDictionary(); });
+// Another interface language or dictionary (i18n.js applyPayload) is said again in the sidebar's own words, in place and
+// from what it last read: the rooms' states, the Projects' rows, an open row's menu, Ouroboros's card and the ☰.
+window.addEventListener('ouro:language-changed', () => {
+    projectRooms = reconcileProjectRooms(projectRooms, projectRoomFacts).rooms;
+    projectActivityIndex = buildProjectActivityIndex(projectRooms, [...state.projectChatIds], lastProjectRows);
+    projectsNav.paint();
+    patchProjectActivityMarkers(projectActivityIndex);
+});
 
 ws.on('open', () => {
     activitySocketDisconnected = false;

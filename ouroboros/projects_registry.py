@@ -1420,11 +1420,13 @@ def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
 def _with_dialogue_facts(project: Dict[str, Any], room: Optional[dict],
                          messages: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
     """Room facts over the registry row; with dated ``messages`` (``room_messages.read``) also its newest
-    message's time, or its creation while it has none (a registry row made again today keeps its old time)."""
+    message's time, or its creation while it has none (a registry row made again today keeps its old time), with
+    which of the two it is (``room_messages.dated``): a client says "Last message" or "Created" from that fact."""
+    from ouroboros.room_messages import dated
+
     facts = room or {}
-    dated = {} if messages is None else {"last_message_at": messages.get(int(project.get("chat_id") or 0))
-                                         or str(project.get("created_at") or "")}
-    return {**project, "visible_revision": int(facts.get("revision") or 0), **dated,
+    when = {} if messages is None else dict(zip(("last_message_at", "last_message_source"), dated(project, messages)))
+    return {**project, "visible_revision": int(facts.get("revision") or 0), **when,
             "last_active_at": max(str(project.get("last_active_at") or ""), str(facts.get("activity_at") or ""))}
 
 
@@ -1511,7 +1513,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
             "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project),
             "provenance": project.get("provenance") or "",
             "last_active_at": project.get("last_active_at") or "",
-            **({"last_message_at": project["last_message_at"]} if "last_message_at" in project else {}),
+            **({key: project[key] for key in ("last_message_at", "last_message_source")} if "last_message_at" in project else {}),
             **({"closed": dict(project["closed"])} if "closed" in project else {}),
             "lifecycle": project.get("lifecycle") or PROJECT_ACTIVE,
             "routing_generation": int(project.get("routing_generation") or 0),

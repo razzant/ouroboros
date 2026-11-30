@@ -655,7 +655,7 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     assert.equal(head.tagName, 'summary');
     assert.deepEqual(head.children.map((part) => part.className), ['log-title', 'log-ts', 'log-line'], 'the head ends in its time');
     const time = head.querySelector('.log-ts');
-    assert.match(time.textContent, /^(Yesterday, |[A-Z][a-z]{2} \d+, )?\d\d:\d\d$/, 'Main\'s clock');
+    assert.match(time.textContent, /^(Yesterday, |[A-Z][a-z]{2} \d+, (\d{4}, )?)?\d\d:\d\d$/, 'Main\'s clock (a year off this one)');
     assert.equal(time.getAttribute('datetime'), earlier.ts, 'the exact moment stays with it');
     assert.match(time.getAttribute('title'), /^Sep 9, 2026 at \d\d:59:00$/, 'and is its tooltip, to the second, as a Main message\'s');
     assert.equal(head.querySelector('.log-name').textContent, 'Test earlier event');
