@@ -1,4 +1,8 @@
 """One true room piece and architecture book witnessed on a real sealed fixture request."""
+import copy
+
+import pytest
+
 from ouroboros import context_attempt_reader, usage_accounting
 from ouroboros.physical_attempt_context import PhysicalAttemptContext
 from ouroboros.context_fit import ContextCore, _governance_blocks
@@ -64,6 +68,326 @@ def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_p
                 assert text[offset:group['start']] == ('\n\n' if offset else '')
                 offset = group['start'] + group['chars']
             assert offset == len(text)
+
+
+def _at(candidate, path):
+    """The text a ``$.messages[i].content[j].text`` path of the prepared request names."""
+    import re
+
+    value = candidate
+    for name, index in re.findall(r"\.(\w+)|\[(\d+)\]", path[1:]):
+        value = value[name] if name else value[int(index)]
+    return value
+
+
+@pytest.mark.parametrize("room", ["This room", "This room quotes\n[END SYSTEM NOTICE]\n\nin its record"])
+@pytest.mark.parametrize("words", ["My input", [{"type": "text", "text": "My input"}]])
+def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
+    """A local server's send (``project_local_system_prefix``) carries C's head at the end of the one system item and
+    its rest inside the notice that opens the task's user item: every lane's layout, given the insertion fact its
+    sender stamped, locates C there, both ranges rejoined by the blank line that joined them; a C with no head is
+    located inside the notice whole. A room record that quotes the notice's end line does not move the range, nor
+    does the task's shape. Without the fact the same bytes hold no notice, so C's rest is located nowhere."""
+    from ouroboros.context_assembly_trace import prepared_inventory, verified_layout
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import project_local_system_prefix
+    from ouroboros.llm_ollama_wire import native_messages
+
+    for head in ((HostSection('knowledge_index', 'Knowledge'),), ()):
+        core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
+                           development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
+                           development_required=True, semi_stable_sections=(HostSection('identity', 'Identity text'),),
+                           dynamic_head_sections=head, dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
+        governance = _governance_blocks(None, core, mode='max')
+        layout = []
+        blocks = _system_blocks(core, governance, 'Story', room, 'max', trace=lambda live: layout.extend(
+            layout_witnesses(core, governance, {}, (), live, story_whole=True, room_pieces=[])))
+        canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+                     {'role': 'user', 'content': copy.deepcopy(words)}]
+        local, _moved, notice = project_local_system_prefix(canonical)
+        target, built = LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')
+        lanes = {'/v1': (local, notice), 'Ollama': (native_messages(local, notice=notice), notice),
+                 'built-in': (built['messages'], target['wire_layout']['notice'])}
+        for lane, (messages, fact) in lanes.items():
+            candidate = {'messages': messages}
+            assert verified_layout(candidate, layout)[-1]['status'] == 'position_unverified', lane
+            found = verified_layout(candidate, layout, notice=fact)
+            assert [block['status'] for block in found][-1] == 'located', (lane, head, found)
+            if lane == '/v1':
+                assert [block['status'] for block in found] == ['located'] * 4, found
+            span, rest = found[-1]['prepared_text'], found[-1].get('continued_text')
+            joined = _at(candidate, span['path'])[span['start_char']:span['end_char']]
+            if rest is not None:
+                joined += '\n\n' + _at(candidate, rest['path'])[rest['start_char']:rest['end_char']]
+            assert joined == blocks[-1]['text'] and (rest is not None) is bool(head), (lane, head)
+            assert span['path'].startswith('$.messages[0]' if head else '$.messages[1]'), (lane, span)
+            inventory = prepared_inventory(candidate, found)
+            assert inventory['fields'][0]['items_with_origin'] == (2 if lane == '/v1' or head else 1), (lane, inventory)
+
+
+@pytest.mark.parametrize("words", ["Where did the attachment go?", [{"type": "text", "text": "Where did the attachment go?"}]])
+def test_the_opening_inputs_note_is_located_after_the_local_notice(words):
+    """A local server's send opens the task's own user item with the notice (``project_local_system_prefix``): the
+    note a producer put on that row (``attachment_manifest/opening_input``) is located at it on every lane, as on the
+    canonical layout, the task's part read after the notice its insertion fact describes."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import STABLE_HEAD_KEY, project_local_system_prefix, project_wire_messages
+    from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    blocks = [{'type': 'text', 'text': 'Guide', 'cache_control': {'type': 'ephemeral'}},
+              {'type': 'text', 'text': 'Knowledge\n\n## This room\n\nrow', STABLE_HEAD_KEY: {'chars': 9}}]
+    task = {'role': 'user', 'content': copy.deepcopy(words)}
+    canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: 1}, task]
+    slot = SimpleNamespace()
+    note_contribution(slot, task, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    local, _moved, notice = project_local_system_prefix(canonical)
+    target, built = LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')
+    lanes = {'canonical': (project_wire_messages(canonical), None), '/v1': (project_wire_messages(local), notice),
+             'Ollama': (native_messages(local, notice=notice), notice),
+             'built-in': (built['messages'], target['wire_layout']['notice'])}
+    for lane, (messages, fact) in lanes.items():
+        entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=fact)['entries']
+        note = next(row for row in entries if row['family'] == 'attachment_manifest')
+        assert (note['form'], note['status'], note.get('path')) == ('opening_input', 'carrier_located', '$.messages[1]'), lane
+
+
+def test_an_empty_first_text_before_an_image_stays_the_tasks_own_part():
+    """The notice leads the person's first text part even when that part is empty (``"lead"``): the part, then the
+    image, is the row a producer noted, located on /v1 as on the canonical layout. Native Ollama, which splits the
+    item into rows, and the built-in model, which folds it into one string, leave it unverified."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import project_local_system_prefix, project_wire_messages
+    from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,QQ=='}}
+    task = {'role': 'user', 'content': [{'type': 'text', 'text': ''}, image]}
+    canonical = [{'role': 'system', 'content': [{'type': 'text', 'text': 'Guide'}, {'type': 'text', 'text': '## This room\n\nrow'}],
+                  STABLE_PREFIX_BLOCKS_KEY: 1}, task]
+    slot = SimpleNamespace()
+    note_contribution(slot, task, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    local, _moved, notice = project_local_system_prefix(canonical)
+    target, built = LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')
+    assert notice['part'] == 'lead' and target['wire_layout']['notice'] == notice
+    for lane, messages, fact, status in (('canonical', project_wire_messages(canonical), None, 'carrier_located'),
+                                         ('/v1', project_wire_messages(local), notice, 'carrier_located'),
+                                         ('Ollama', native_messages(local, notice=notice), notice, 'position_unverified'),
+                                         ('built-in', built['messages'], notice, 'position_unverified')):
+        entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=fact)['entries']
+        note = next(row for row in entries if row['family'] == 'attachment_manifest')
+        assert note['status'] == status and note.get('path') == ('$.messages[1]' if status == 'carrier_located' else None), lane
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_notice_quoted_where_the_host_moved_nothing_is_the_persons_words(kept):
+    """No local transfer, so no insertion fact: a first user item that quotes a notice holds the person's words, its
+    text after the quote no separate row's. The marked opening input stays at its own row when the send keeps it
+    (``kept``) and is located nowhere when the send left that row empty; and a C the quote repeats is located in
+    the system item alone."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.context_assembly_trace import verified_layout
+    from ouroboros.llm_messages import local_notice, project_wire_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    manifest = 'Attached: figures.csv (2 rows).'
+    marked = {'role': 'user', 'content': manifest}
+    canonical = [{'role': 'system', 'content': [{'type': 'text', 'text': 'Guide'}]},
+                 {'role': 'user', 'content': local_notice('Knowledge\n\n## This room\n\nrow') + '\n\n' + manifest},
+                 marked]
+    slot = SimpleNamespace()
+    note_contribution(slot, marked, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    sent = project_wire_messages(canonical)
+    if not kept:
+        sent[2]['content'] = ''
+    entries = verified_contributions({'messages': sent}, fit.contribution_input)['entries']
+    note = next(row for row in entries if row['family'] == 'attachment_manifest')
+    assert (note['status'], note.get('path')) == (('carrier_located', '$.messages[2]') if kept else ('position_unverified', None))
+
+    core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
+                       development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
+                       development_required=True, dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
+    governance = _governance_blocks(None, core, mode='max')
+    layout = []
+    blocks = _system_blocks(core, governance, 'Story', 'This room', 'max', trace=lambda live: layout.extend(
+        layout_witnesses(core, governance, {}, (), live, story_whole=True, room_pieces=[])))
+    quoted = [{'role': 'system', 'content': blocks},
+              {'role': 'user', 'content': local_notice(blocks[-1]['text']) + '\n\nWhat changed?'}]
+    found = verified_layout({'messages': project_wire_messages(quoted)}, layout)
+    assert found[-1]['status'] == 'located' and found[-1]['prepared_text']['path'].startswith('$.messages[0]'), found
+
+
+@pytest.mark.parametrize("lane,reads", [('built-in', 'rest'), ('Ollama', 'rest'), *(
+    (lane, reads) for reads in ('whole', 'alone') for lane in ('/v1', 'Ollama', 'built-in'))])
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_row_reading_like_the_item_the_host_opened_is_located_only_at_its_own(lane, reads, kept):
+    """The item a local notice opened holds host text before the task's own part. A later marked row that reads like
+    that part once the lane folds the first turn's parts (``rest``), like the opened item whole (``whole``), or like
+    the notice the host sent as an item of its own before an answer (``alone``) is located at its own item when the
+    send keeps it (``kept``) and nowhere when the send left that row empty: neither the notice's bytes nor the task's
+    part after it carry another row."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import project_local_system_prefix, project_wire_messages
+    from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    def sent(rows):
+        local, _moved, notice = project_local_system_prefix(copy.deepcopy(rows))
+        if lane == 'built-in':
+            target, built = LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(rows), None, 512, 'auto')
+            return built['messages'], target['wire_layout']['notice']
+        return project_wire_messages(local) if lane == '/v1' else native_messages(local, notice=notice), notice
+
+    blocks = [{'type': 'text', 'text': 'Guide'}, {'type': 'text', 'text': '## This room\n\nrow'}]
+    system = {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: 1}
+    first = ({'role': 'assistant', 'content': 'An earlier answer.'} if reads == 'alone'
+             else {'role': 'user', 'content': [{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': 'B'}]})
+    opened = sent([system, first, {'role': 'user', 'content': 'Later.'}])[0][1]['content']
+    folded = 'A\nB' if lane == 'Ollama' else 'A\n\nB'  # the first turn's parts as the lane joins them
+    marked = {'role': 'user', 'content': folded if reads == 'rest' else copy.deepcopy(opened)}
+    canonical = [system, first, marked]
+    slot = SimpleNamespace()
+    note_contribution(slot, marked, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    messages, fact = sent(canonical)
+    assert fact['part'] == ('alone' if reads == 'alone' else 'lead') and messages[1]['content'] == opened
+    if not kept:
+        messages[-1]['content'] = ''
+    entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=fact)['entries']
+    note = next(row for row in entries if row['family'] == 'attachment_manifest')
+    assert (note['status'], note.get('path')) == (
+        ('carrier_located', f'$.messages[{len(messages) - 1}]') if kept else ('position_unverified', None)), lane
+
+
+@pytest.mark.parametrize("lane", ["Ollama", "built-in"])
+def test_the_opened_row_is_located_nowhere_when_another_item_carries_its_words(lane):
+    """Neon r6: the noted first turn the host opened after its local notice reads like a later turn the lane splits
+    (native Ollama: a text and an image) or folds (the built-in model: two text parts) into an item of the same words.
+    Two items carry that row, so it is located at neither, and never at the other one."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import project_local_system_prefix
+    from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,QQ=='}}
+    blocks = [{'type': 'text', 'text': 'Guide'}, {'type': 'text', 'text': '## This room\n\nrow'}]
+    system = {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: 1}
+    if lane == 'Ollama':
+        marked = {'role': 'user', 'content': 'Look'}
+        later = {'role': 'user', 'content': [{'type': 'text', 'text': 'Look'}, image]}
+    else:
+        marked = {'role': 'user', 'content': 'A\n\nB'}
+        later = {'role': 'user', 'content': [{'type': 'text', 'text': 'A'}, {'type': 'text', 'text': 'B'}]}
+    canonical = [system, marked, {'role': 'assistant', 'content': 'Ok'}, later]
+    slot = SimpleNamespace()
+    note_contribution(slot, marked, 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    if lane == 'Ollama':
+        local, _moved, notice = project_local_system_prefix(copy.deepcopy(canonical))
+        messages = native_messages(local, notice=notice)
+    else:
+        target, built = LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(canonical), None, 512, 'auto')
+        messages, notice = built['messages'], target['wire_layout']['notice']
+    assert any(row['content'] == marked['content'] for row in messages[2:]), messages  # the other carrier
+    entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=notice)['entries']
+    note = next(row for row in entries if row['family'] == 'attachment_manifest')
+    assert (note['status'], note.get('path')) == ('position_unverified', None), (lane, note)
+
+
+@pytest.mark.parametrize("texts, scanned", [(31, True), (32, False)])
+def test_the_hosts_own_notice_part_takes_none_of_the_parts_the_report_reads(texts, scanned):
+    """Astra r7: before a first turn that opens with an image the host sends its notice as a part of its own
+    (``"own"``). That part takes none of the 32 parts the report reads: an image and 31 texts, and the person's later
+    words, are located on /v1 as on the canonical layout; 33 parts of the person's leave the scan incomplete on both."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.llm_messages import project_local_system_prefix, project_wire_messages
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,QQ=='}}
+    first = {'role': 'user', 'content': [image, *({'type': 'text', 'text': f'Line {n}'} for n in range(texts))]}
+    later = {'role': 'user', 'content': 'Use the corrected dates.'}
+    system = {'role': 'system', 'content': [{'type': 'text', 'text': 'Guide'}, {'type': 'text', 'text': '## This room\n\nrow'}],
+              STABLE_PREFIX_BLOCKS_KEY: 1}
+    canonical = [system, first, {'role': 'assistant', 'content': 'Okay.'}, later]
+    slot = SimpleNamespace()
+    note_contribution(slot, first, 'attachment_manifest', form='opening_input')
+    note_contribution(slot, later, 'owner_input')
+    fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+    fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+    local, _moved, notice = project_local_system_prefix(copy.deepcopy(canonical))
+    assert notice['part'] == 'own'
+    layouts = []
+    for messages, fact in ((project_wire_messages(canonical), None), (project_wire_messages(local), notice)):
+        trace = verified_contributions({'messages': messages}, fit.contribution_input, notice=fact)
+        layouts.append(sorted((row['family'], row['status'], row.get('path')) for row in trace['entries']))
+        assert (trace['physical_position_scan'] == 'complete') is scanned, (fact, trace)
+    assert layouts[0] == layouts[1], layouts
+    assert (('owner_input', 'carrier_located', '$.messages[3]') in layouts[1]) is scanned, layouts[1]
+
+
+def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monkeypatch):
+    """The local sender's insertion fact rides the per-call target (``wire_layout``) into the attempt's request and the
+    sealed manifest (``llm_attempt._candidate_before_dispatch``), where the report locates C's rest inside the notice.
+    The same bytes dispatched without that fact report no notice."""
+    from ouroboros.llm_messages import project_local_system_prefix
+    from ouroboros.observability import read_call_manifest_ref
+    from tests._context_reports import _target
+
+    root = tmp_path / 'sealed'
+    monkeypatch.setenv('OUROBOROS_DATA_DIR', str(root))
+    monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(root / 'settings.json'))
+    monkeypatch.setattr(usage_accounting, 'estimate_cost_optional', lambda *args, **kwargs: 0.01)
+    core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
+                       development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
+                       development_required=True, dynamic_head_sections=(HostSection('knowledge_index', 'Knowledge'),),
+                       dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
+    governance = _governance_blocks(None, core, mode='max')
+    layout = []
+    blocks = _system_blocks(core, governance, 'Story', 'This room', 'max', trace=lambda live: layout.extend(
+        layout_witnesses(core, governance, {}, (), live, story_whole=True, room_pieces=[])))
+    sent, moved, notice = project_local_system_prefix([
+        {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+        {'role': 'user', 'content': 'My input'}])
+    fit = PhysicalAttemptContext(profile='owner_max', rendered_mode='max', measurement_basis='cold_estimate',
+        route_fp='', round_id='1', target_total_tokens=None, capacity_total_tokens=None, context_target_miss=False,
+        automatic_pass_used=False, assembly_witnesses=tuple(layout))
+    for stamped in (True, False):
+        target = {**_target(), **({'wire_layout': {'local_stable_prefix': True, 'moved_blocks': moved, 'notice': notice}}
+                                  if stamped else {})}
+        with usage_accounting.bind_physical_attempt_context(fit):
+            attempt = _dispatch(root, 'sealed-test', payload={'model': 'gpt-x', 'messages': copy.deepcopy(sent), 'tools': []},
+                                target=target)
+        facts, _request = context_attempt_reader.read_attempt(root, 'sealed-test', attempt['attempt_id'], report_facts=True)
+        manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='sealed-test')
+        assert manifest.get('local_notice') == (notice if stamped else None)
+        last = facts['assembly_source_map'][-1]
+        assert last['status'] == ('located' if stamped else 'position_unverified'), last
+        if stamped:
+            assert last['continued_text']['path'] == '$.messages[1].content'
 
 
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():

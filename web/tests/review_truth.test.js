@@ -8,7 +8,7 @@ import {
     summarizeChatLiveEvent,
     taskOutcomeSeverity,
 } from '../modules/log_events.js';
-import { apiRouteParts, displayApiModelTarget, compactModel, executorTitle, modelWords, recordedCoordinator, selectionLane } from '../modules/harness_presentation.js';
+import { apiRouteParts, displayApiModelTarget, compactModel, executorTitle, modelWords, recordedCoordinator, routeEngine, routeIdentity, selectionLane } from '../modules/harness_presentation.js';
 import { admissionRefusalRow, cardExecutorChip, executorChip, executorModelText, keepStickyExecutorChip, requestedExecutor, requestedFact } from '../modules/executor_card_facts.js';
 import { terminalChildFrame } from '../modules/settled_card.js';
 import { routeConnectionId } from '../modules/connection_labels.js';
@@ -984,10 +984,11 @@ test('a stored detail names a named API connection\'s model only: its carrier ho
     }
     // Every reader of the route grammar agrees on it (apiRouteParts): the card's display, the key's label and the Models
     // editor's source, which keeps a refused name's spelling (it never rewrites a stored route) and says it is not valid.
-    for (const { raw, shown, connection, valid } of cases) {
+    for (const { raw, shown, connection, valid, engine } of cases) {
         const head = raw.replace(/ \(local\)$/, '');
         assert.equal(displayApiModelTarget(raw), shown ?? '', raw);
         assert.equal(routeConnectionId(raw), connection, raw);
+        assert.equal(routeEngine(raw), engine ?? '', raw);
         assert.equal(apiRouteParts(head).valid, valid, raw);
         const parsed = parseModelSource(head);
         assert.equal(parsed.valid !== false, valid, raw);
@@ -998,11 +999,34 @@ test('a stored detail names a named API connection\'s model only: its carrier ho
         if (connection) assert.deepEqual(parsed, { source: connection, model: apiRouteParts(head).model }, raw);
     }
     assert.deepEqual(parseModelSource('openai@Bad_Name::m'), { source: 'openai@Bad_Name', model: 'm', valid: false });
-    for (const refused of ['openai@::m', 'claudexor@x::codex=m', 'openai@default@x::m']) {
+    assert.deepEqual(parseModelSource('claudexor@build::codex=m'), { source: 'remote:build:codex', model: 'm' });
+    assert.deepEqual(parseModelSource('claudexor@default::codex=m'), { source: 'subscription:codex', model: 'm' });
+    for (const refused of ['openai@::m', 'claudexor@Bad_Name::codex=m', 'openai@default@x::m']) {
         const parsed = parseModelSource(refused);
         assert.equal(parsed.valid, false, refused);
         assert.equal(composeModelSource(parsed.source, parsed.model), refused, refused);
     }
+});
+
+test('the chosen engine and the engine that answered stay distinct', () => {
+    const [build, lab, owned] = ['claudexor@build::codex=gpt-5', 'claudexor@lab::codex=gpt-5', 'claudexor::codex=gpt-5'];
+    const request = (target) => requestedExecutor({ requested_executor_route: { kind: 'api_model', target_id: target } });
+    const line = (target) => executorModelText(null, request(target));
+    assert.deepEqual([build, lab, owned].map(routeIdentity), [build, lab, owned]);
+    assert.equal(line(build), 'requested codex=gpt-5');
+    assert.equal(requestedFact(request(build), null, line(build)), build);
+    assert.equal(requestedFact(request(owned), null, line(owned)), '');
+    const solve = (requested_model, used_model, extra = {}) => ({ source: 'usable_solve_response', requested_model, used_model,
+        requested_use_local: false, used_local: false, provider: 'claudexor', llm_call_id: 'c', ...extra });
+    const view = (...args) => modelExecutionView(solve(...args), true);
+    assert.equal(view(build, build).value, 'codex=gpt-5 · claudexor · route: claudexor@build::codex=gpt-5');
+    assert.equal(view(build, build).model, 'codex=gpt-5');
+    assert.equal(view(owned, owned).value, 'codex=gpt-5 · claudexor');
+    assert.equal(view(build, lab).value, 'claudexor@lab::codex=gpt-5 (initial request: claudexor@build::codex=gpt-5) · claudexor');
+    assert.equal(view(build, 'claudexor@lab::codex=gpt-6').value, 'codex=gpt-6 (initial request: claudexor@build::codex=gpt-5) · claudexor · route: claudexor@lab::codex=gpt-6');
+    assert.equal(view(build, build, { used_local: true, requested_use_local: true, reported_model: 'local-runtime-x' }).value,
+        'local-runtime-x (local) · claudexor · route: claudexor::codex=gpt-5');
+    assert.equal(modelExecutionView({ source: 'not_observed', requested_model: build }, true).value, 'Requested claudexor@build::codex=gpt-5 · execution not observed');
 });
 
 test('a frame records only the coordinator facts it states', () => {

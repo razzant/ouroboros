@@ -290,6 +290,76 @@ def engine_locator(detail: Any) -> Dict[str, Any]:
     return locator
 
 
+def observation_folder(entry, sha: Any) -> str:
+    """The local folder of the run's remote facts mirrored for the terminal observation ``sha``: the one the attempt
+    holds (``fact_snapshot``), else the one the retained answer of that very observation keeps (``output_run_dir``,
+    pinned by its own rows apart from the attempt a later observation replaces); bound by the SHA, never by the
+    run's name or a path that looks alike; "" while neither is known."""
+    snapshot = entry.collection_attempt.get("fact_snapshot")
+    folder = (snapshot.get("run_dir") if sha and isinstance(snapshot, dict)
+              and snapshot.get("terminal_sha") == sha else "")
+    if not (isinstance(folder, str) and folder) and sha and sha == getattr(entry, "output_terminal_sha", ""):
+        folder = getattr(entry, "output_run_dir", "")
+    return folder if isinstance(folder, str) else ""
+
+
+def recorded_engine_locator(entry) -> Optional[Dict[str, Any]]:
+    """Settlement facts plus the exact terminal observation's later, complete local fact mirror, if any."""
+    folder = observation_folder(entry, entry.terminal_source.get("sha256"))
+    if folder:
+        return {**(entry.engine_locator or {}), "run_dir": folder}
+    return entry.engine_locator
+
+
+def earlier_answer(entry) -> Dict[str, Any]:
+    """What a receipt's ``staged_output`` adds when the retained answer materializes an earlier terminal observation
+    than the current one: that observation (``terminal_sha``) and, once known, its own folder (``run_dir``); ``{}``
+    for the current observation's answer, whose folder ``recorded_engine_locator`` publishes."""
+    sha, current = entry.output_terminal_sha, entry.terminal_source.get("sha256")
+    if not (sha and current and sha != current):
+        return {}
+    folder = observation_folder(entry, sha)
+    return {"terminal_sha": sha, **({"run_dir": folder} if folder else {})}
+
+
+def same_observation(row: Dict[str, Any], old: Dict[str, Any]) -> bool:
+    """Whether two receipts of one run may share engine locators: False only when both name a terminal observation
+    and those differ (a receipt naming none is not another observation)."""
+    seen, shown = row.get("terminal_observation"), old.get("terminal_observation")
+    return not (isinstance(seen, dict) and isinstance(shown, dict) and seen.get("sha256") != shown.get("sha256"))
+
+
+def carried_locators(row: Dict[str, Any], old: Dict[str, Any], keys: tuple) -> Dict[str, Any]:
+    """``row`` plus each of ``keys`` its stored receipt ``old`` published and it lacks (an audit without one is older
+    than the row that has it, never proof of removal), the engine's locator only beside the same observation
+    (``same_observation``): an audit of a newer one that names no locator never takes an earlier one's folder."""
+    keep = same_observation(row, old)
+    return {**row, **{key: old[key] for key in keys
+                      if key in old and key not in row and (keep or key != "engine_locator")}}
+
+
+def kept_run_folder(row: Dict[str, Any], old: Dict[str, Any]) -> Dict[str, Any]:
+    """``row``, one run's receipt after an audit's merge, with the folder its stored receipt ``old`` published when the
+    audit names none: it read custody before the local copy of the run's remote facts was recorded
+    (``recorded_engine_locator``). Only beside the same terminal observation: another's never takes the path.
+    An answer kept from an earlier observation (``earlier_answer``) keeps the folder ``old`` published for that
+    very answer, on it or beside the observation it names, as its own ``run_dir``: bound by digests, never by name."""
+    locator, kept = row.get("engine_locator"), old.get("engine_locator")
+    seen, shown = row.get("terminal_observation"), old.get("terminal_observation")
+    if (all(isinstance(part, dict) for part in (locator, kept, seen, shown)) and kept.get("run_dir")
+            and not locator.get("run_dir") and seen.get("sha256") and seen.get("sha256") == shown.get("sha256")):
+        row = {**row, "engine_locator": {**locator, "run_dir": kept["run_dir"]}}
+    answer, before = row.get("staged_output"), old.get("staged_output")
+    if not (isinstance(answer, dict) and answer.get("terminal_sha") and not answer.get("run_dir")
+            and isinstance(before, dict) and before.get("sha256") == answer.get("sha256")):
+        return row
+    observed = answer["terminal_sha"]
+    folder = (before.get("run_dir") if before.get("terminal_sha") == observed else None) or (
+        kept.get("run_dir") if isinstance(kept, dict) and isinstance(shown, dict)
+        and shown.get("sha256") == observed else None)
+    return {**row, "staged_output": {**answer, "run_dir": folder}} if isinstance(folder, str) and folder else row
+
+
 # Proven-coverage ledger for staged artifacts: merged, sorted character intervals
 # actually SERVED to the reader, keyed by path, content hash and successor identity. A re-wait
 # re-stages the identical payload and must not void an honest reader's partial proof,

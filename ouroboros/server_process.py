@@ -11,6 +11,9 @@ At server start ``raise_open_file_limit`` raises the open-file limit (platform r
 """
 
 from __future__ import annotations
+# Imported with this generation's own code: Restore and vcs_pull_ff change the files on disk before it ends, and
+# the check before the next generation must be this body's (``remote_engines.check_next_generation``).
+from ouroboros import remote_deadline, remote_engines, remote_placement, remote_returns  # noqa: F401,E402
 
 import functools
 import ipaddress

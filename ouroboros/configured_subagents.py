@@ -312,6 +312,7 @@ def configured_subagents_dict(config: ConfiguredSubagents) -> dict[str, Any]:
                 row.route,
                 api_kind=ROUTE_KIND_API_MODEL,
                 pin_key="credential_profile_id",
+                placement=False,
             ),
         }
         if row.effort:
@@ -386,6 +387,8 @@ def engine_identity(row: ConfiguredSubagent, settings: Mapping[str, Any]) -> dic
         "processing_preference": resolve_processing_preference(
             override=row.processing_preference or None, settings=dict(settings)),
         **({"access": row.access} if row.route.is_session else {}),
+        # Where a session runs is execution identity; a local row's identity keeps its old shape.
+        **{key: value for key, value in (("engine", row.route.engine), ("workspace", row.route.workspace)) if value},
     }
 
 
@@ -394,14 +397,18 @@ def engine_handle(identity: Mapping[str, Any]) -> str:
 
     A pure function of one identity (a live row, a frozen snapshot or a history
     record), so a neighbour row can never rename it and the past is never
-    relabelled from the live roster. Facets, in fixed order: effort, session
-    access, account pin as ``@<profile>``, processing — each omitted at its
-    baseline (``full`` access, ``standard`` processing). Compared, never parsed.
+    relabelled from the live roster. Facets, in fixed order: a remote session's
+    place (``on:<engine>[:<workspace>]``), effort, session access, account pin
+    as ``@<profile>``, processing — each omitted at its baseline (the owned
+    engine, ``full`` access, ``standard`` processing). Compared, never parsed.
     """
     access = str(identity.get("access") or "") if identity.get("kind") == ROUTE_KIND_AGENT_SESSION else ""
     pin = str(identity.get("credential_profile_id") or "")
     processing = str(identity.get("processing_preference") or "")
+    engine, workspace = str(identity.get("engine") or ""), str(identity.get("workspace") or "")
     facets = (
+        # Where a session runs: a named remote engine (``on:<engine>``), in one of its declared workspaces when set.
+        f"on:{engine}" + (f":{workspace}" if workspace else "") if engine else "",
         str(identity.get("effort") or ""),
         "" if access == "full" else access,
         f"@{pin}" if pin else "",
@@ -457,6 +464,18 @@ def resolve_roster_selector(
     return row, "", ""
 
 
+def roster_engine_keys(config: ConfiguredSubagents, settings: Mapping[str, Any], *,
+                       review: bool = False) -> tuple[Optional[tuple[str, str]], ...]:
+    """Compare effective assignments in row order; a review seat does not inherit the session default."""
+    from ouroboros.remote_placement import assignment_facets, with_computers
+
+    def key(row):
+        facets = assignment_facets(row.subagent_id, row.route, settings, review=review)
+        return None if facets is None else (row.route.kind, engine_handle({**engine_identity(row, settings), **facets}))
+
+    return tuple(key(row) for row in with_computers(config, settings, for_comparison=True).items)
+
+
 def validate_unique_engines(config: ConfiguredSubagents, settings: Mapping[str, Any]) -> None:
     """SAVE-path rule: two rows of one kind may not share a handle (reads stay tolerant).
 
@@ -475,8 +494,9 @@ def validate_unique_engines(config: ConfiguredSubagents, settings: Mapping[str, 
     ``<handle>~<id>``.
     """
     seen: dict[tuple[str, str], tuple[int, ConfiguredSubagent]] = {}
-    for index, row in enumerate(config.items):
-        key = (row.route.kind, subagent_handle(row, settings))
+    for index, (row, key) in enumerate(zip(config.items, roster_engine_keys(config, settings))):
+        if key is None:
+            continue
         if key in seen:
             first_index, first = seen[key]
             if (row.review_eligible and first.review_eligible) or row.minted_from or first.minted_from:
@@ -491,17 +511,20 @@ def validate_unique_engines(config: ConfiguredSubagents, settings: Mapping[str, 
 def roster_save_error(raw: Any, stored_settings: Mapping[str, Any], body: Mapping[str, Any]) -> str:
     """The one SAVE-path judge of engine uniqueness; ``""`` means acceptable.
 
-    Judged only when THIS save changes the roster: every Settings save re-posts
-    the roster, so twins stored before the rule must never block an unrelated
-    save. A posted roster whose canonical form equals the stored one is accepted
-    as it was; any roster edit is judged whole, under the facts this save leaves.
+    Judge a changed roster or a changed Engine assignment. Reposting unchanged
+    rows and assignments never blocks an unrelated save on older twins.
     """
+    from ouroboros.remote_placement import PLACEMENT_KEYS
+
     if raw in (None, ""):
         return ""
     try:
         config = parse_configured_subagents(raw)
         # Nothing valid stored ("") means this save authors the roster.
-        if serialize_configured_subagents(config) != canonical_subagents(stored_settings.get(SUBAGENTS_SETTING)):
+        changed = serialize_configured_subagents(config) != canonical_subagents(stored_settings.get(SUBAGENTS_SETTING))
+        if not changed and any(key in body for key in PLACEMENT_KEYS):
+            changed = roster_engine_keys(config, stored_settings) != roster_engine_keys(config, {**stored_settings, **body})
+        if changed:
             validate_unique_engines(config, {**stored_settings, **body})
     except ValueError as exc:
         return str(exc)
@@ -586,7 +609,9 @@ def resolve_configured_subagents(
     raw_new = settings.get(SUBAGENTS_SETTING)
     if raw_new not in (None, ""):
         try:
-            config = parse_configured_subagents(raw_new)
+            from ouroboros.remote_placement import with_computers
+
+            config = with_computers(parse_configured_subagents(raw_new), settings)
             return ConfiguredSubagentsResolution(
                 config,
                 _materialized_source(settings, config),

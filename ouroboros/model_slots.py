@@ -125,12 +125,60 @@ def processing_tiers(settings: dict) -> dict:
     return {"main": main, "default": default}
 
 
-def model_role_option(key: str, role: str, *, settings: dict | None = None) -> str | int:
+def model_role_option(key: str, role: str, *, settings: dict | None = None, model: str | None = None) -> str | int:
     """Read one explicit role (``fallback:<index>`` for a chain entry).
 
     Unlabelled calls use Auto, not Main inferred by string equality. Reviewers
     and configured agents carry their own existing route credential field.
+    ``model`` is the route a send of the role uses: an account pin and an
+    acknowledged window are the own facts of the engine the role's configured
+    route names (``_configured_engine``). On another engine a window reads Auto
+    (0: unknown, discovered there, never a capacity); an account pin is refused
+    typed (``account_pinned_on_another_engine``): it names an account of another
+    computer, and quietly sending under that engine's Auto account instead would
+    spend an account the owner did not choose. A model of another kind (an API key, the local runtime) is no
+    engine of the configured route either: its pin reads Auto, never the configured engine's. Processing is no
+    engine fact.
     """
+    value = _authored_role_option(key, role, settings=settings)
+    if model is None or key == MODEL_PROCESSING_PREFERENCES_KEY or not value:
+        return value
+    from ouroboros.provider_models import claudexor_engine, provider_for_model
+
+    if key == MODEL_ACCOUNTS_KEY and provider_for_model(str(model)) != "claudexor":
+        return ""
+    if claudexor_engine(str(model)) == _configured_engine(role, settings):
+        return value
+    if key == MODEL_ACCOUNTS_KEY:
+        from ouroboros.llm_attempt import ConnectionUnavailable
+
+        raise ConnectionUnavailable(str(model)[:120], "account_pinned_on_another_engine")
+    return 0
+
+
+def _configured_engine(role: str, settings: dict | None) -> str:
+    """The remote engine the route ``role`` is configured with names ("" for this computer's engine or another kind):
+    the role's own slot, an empty one Main's (the Supervisor's through Light), a chain entry its own."""
+    from ouroboros.provider_models import claudexor_engine
+
+    def read(key: str) -> str:
+        default = SETTINGS_DEFAULTS.get(key, "")
+        return str((settings.get(key, default) if settings is not None else runtime_setting(key, default)) or "").strip()
+
+    family, separator, position = role.partition(":")
+    if family == "fallback" and separator:
+        chain = _parse_model_list(read("OUROBOROS_MODEL_FALLBACKS")) if settings is not None else parse_fallback_chain()
+        index = int(position) if position.isdigit() else -1
+        return claudexor_engine(chain[index]) if 0 <= index < len(chain) else ""
+    for candidate in (("safety", "light", "main") if family == "safety" else (family, "main")):
+        model = read(MODEL_ROLE_SETTINGS[candidate]) if candidate in MODEL_ROLE_SETTINGS else ""
+        if model:
+            return claudexor_engine(model)
+    return ""
+
+
+def _authored_role_option(key: str, role: str, *, settings: dict | None = None) -> str | int:
+    """The role's authored option as saved (``model_role_option`` without a route)."""
     default = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
     raw = (settings or {}).get(key, "") if settings is not None else runtime_setting(key, "")
     options, _canonical = normalize_model_role_options(key, raw)
@@ -209,8 +257,12 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
         pin = ""
     elif pin is None and role == actor_role and actor_role != "main":
         followed = str((cognitive or {}).get("follows_role") or "")  # a nanny following its parent's role: that role's current pin
-        pin = (str(model_role_option(MODEL_ACCOUNTS_KEY, followed) or "") if followed
-               else str((cognitive or route).get("credential_profile_id") or ""))
+        if followed:  # on the engine that role runs on now (a pin is its engine's own)
+            from ouroboros.route_choice import following_route
+
+            pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, model=following_route(followed)[0]) or "")
+        else:
+            pin = str((cognitive or route).get("credential_profile_id") or "")
     pin = (overrides or {}).get(role, {}).get("model_account_override", pin)
     return role, pin
 
@@ -222,7 +274,8 @@ def route_binding(model: str, use_local: bool, role: str, *,
     A live owner choice for the role (a wait-card switch) replaces the configured
     route exactly as the send applies it; the account is the configured pin or
     empty Auto, never an observed Auto account, and routes without accounts have
-    none. Equal model strings with different accounts are different routes.
+    none; a pin binds only on its own engine (``model_role_option``). Equal model
+    strings with different accounts are different routes.
     """
     from ouroboros.provider_models import provider_for_model
 
@@ -230,7 +283,7 @@ def route_binding(model: str, use_local: bool, role: str, *,
     model, use_local = str(chosen.get("model", model) or ""), bool(chosen.get("use_local", use_local))
     account = chosen.get("model_account_override")
     if account is None:
-        account = model_role_option(MODEL_ACCOUNTS_KEY, role) if role else ""
+        account = model_role_option(MODEL_ACCOUNTS_KEY, role, model=model) if role else ""
     if use_local or provider_for_model(model) != "claudexor":
         account = ""
     return model, use_local, str(account or "").strip()
@@ -324,10 +377,18 @@ def moved_send_processing_options(task_metadata: object, captured: object, model
     return send_processing_options(task_metadata, model, use_local, role, overrides=overrides)
 
 
+_CATALOG_MAIN_REVIEW_ROLE = "reviewer:catalog:main"  # ':' cannot occur in a stored catalog id
+
+
+def reviewer_model_role(slot_id: str, subagent_id: str = "") -> str:
+    """A frozen seat's send role; only the direct Main seat keeps the legacy ``reviewer:main`` spelling."""
+    return _CATALOG_MAIN_REVIEW_ROLE if slot_id == subagent_id == "main" else f"reviewer:{slot_id}"
+
+
 def _persisted_role(role: str) -> tuple[str, str]:
-    """``role`` as a wait card persists it: ``(family, identity)``. ``/review`` with no reviewer named
-    and an empty pool run on the direct Main row (reviewer_slot_config.main_review_row): there
-    is no catalog row behind ``reviewer:main``, so its card persists as Main's own role."""
+    """A wait card persists the configured row, or Main's role for the built-in reviewer without a row."""
+    if role == _CATALOG_MAIN_REVIEW_ROLE:
+        return "reviewer", "main"
     family, _, identity = role.partition(":")
     return ("main", "") if (family, identity) == ("reviewer", "main") else (family, identity)
 
@@ -349,9 +410,12 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
     The gateway owns locking and writes. A ``reviewer:<id>`` or ``subagent:<id>``
     role names ONE catalog row by its stored id (a review pool seat's identity is
     its row), and the override changes that row's route — its mark, delivery,
-    effort and every other field stay as the owner saved them.
+    effort and every other field stay as the owner saved them. A model on another
+    computer is saved only for Main, as Settings saves it (``remote_placement.remote_route_error``,
+    judged on this choice alone): an agent's computer is its own setting.
     """
     from ouroboros.provider_models import provider_for_model, parse_claudexor_model
+    from ouroboros.remote_placement import remote_route_error
 
     if not isinstance(model, str) or not model.strip():
         raise ValueError("A model is required")
@@ -367,6 +431,8 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
     family, identity = _persisted_role(role)
     if family in MODEL_ROLE_SETTINGS:
         key = MODEL_ROLE_SETTINGS[family]
+        if error := remote_route_error({key: model}):
+            raise ValueError(error)
         accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, result.get(MODEL_ACCOUNTS_KEY))
         if family == "fallback":
             values = _parse_model_list(result.get(key, ""))
@@ -411,6 +477,8 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
     if family == "subagent" and (actor.get("route") or {}).get("kind") == "agent_session":
         raise ValueError("This supervisor inherited cognition; switch for this task only, or select an API-model supervisor row to persist its model.")
     actor["route"] = {"kind": "api_model", "target_id": routed_model, "credential_profile_id": pin}
+    if error := remote_route_error({"OUROBOROS_SUBAGENTS": {"enabled": True, "items": [actor]}}):
+        raise ValueError(error)
     actor.pop("access", None)  # Native/API rows have no session access profile.
     result["OUROBOROS_SUBAGENTS"] = normalize_configured_subagents(roster)[1]
     return result

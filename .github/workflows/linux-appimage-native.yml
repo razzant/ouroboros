@@ -55,6 +55,11 @@ jobs:
         timeout-minutes: 18
         run: |
           set -euo pipefail
+          # The build container ran as root and wrote the AppImage and its
+          # evidence into this directory, so the runner user cannot chmod what
+          # it does not own. Hand ownership back before widening permissions
+          # for the unprivileged qualifier user in the desktop container.
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/ob688-evidence"
           chmod -R a+rwX "$RUNNER_TEMP/ob688-evidence"
           # No GTK from the builder, no display socket from the runner, no secrets,
           # no network and no privilege flag. Unconfined seccomp only lets a bwrap

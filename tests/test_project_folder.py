@@ -729,14 +729,18 @@ def test_a_folder_the_filesystem_will_not_let_one_look_at_reads_as_unusable_and_
         assert folder.is_symlink() and pathlib.Path(os.readlink(folder)) == folder
 
 
-@pytest.mark.parametrize("moment", ["before_registration", "before_choice"])
+@pytest.mark.parametrize(("source", "moment"), [
+    ("no_folder", "before_registration"), ("no_folder", "before_choice"),
+    ("with_workspace", "before_registration"),  # the route waits off the loop now, so another create can land first
+])
 def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_meanwhile(
-        client, data, tmp_path, monkeypatch, moment):
+        client, data, tmp_path, monkeypatch, source, moment):
     """Astra 15.11.2026: the supported promote ``source=`` path registers and attaches the same id after the route's
     absent-row check (``before_registration``: the route's registration then finds the row), or between the route's
     own registration and its folder choice (``before_choice``). Either way the route answers 409 and writes nothing
-    more: the attached folder, its provenance and its generation stand, no No folder is recorded. Without such
-    interleaving a No-folder create records its choice and a source-less create stays a lookup."""
+    more: the attached folder, its provenance and its generation stand, no No folder is recorded and no workspace
+    relabels it ``genesis``. Without such interleaving a No-folder create records its choice and a source-less
+    create stays a lookup."""
     from ouroboros import projects_registry
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import get_project
@@ -765,7 +769,7 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
 
     monkeypatch.setattr(projects_registry, "create_project", create)
     monkeypatch.setattr(projects_registry, "update_project", update)
-    refused = client.post("/api/projects", json={"name": "Research", "no_folder": True})
+    refused = client.post("/api/projects", json={"name": "Research", source: True})
     assert not armed[0], "the promoted source ran inside the route"
     assert refused.status_code == 409, refused.text
     row = get_project(data, pid)
@@ -781,6 +785,51 @@ def test_a_no_folder_create_never_clears_a_folder_a_promoted_source_attached_mea
     assert alone.status_code == 200, alone.text
     assert alone.json()["project"]["no_folder"]["by"] == "owner" and alone.json()["project"]["working_dir"] == ""
     assert _view(data, alone.json()["project"]["id"])["state"] == "none"
+
+
+@pytest.mark.parametrize(("source", "moment"), [
+    ("", "stamp"), ("with_workspace", "replay"),
+    ("with_workspace", "binding"),  # the workspace helper swallows its refused bind: the route's own stamp refuses
+])
+def test_a_create_never_overwrites_a_folder_chosen_after_its_registration(
+        client, data, tmp_path, monkeypatch, source, moment):
+    """Astra 29.11.2026: the create route waits off the loop, so the owner's other tab can choose a Working folder
+    between the route's registration and its source stamp. That choice stands, its provenance and trust kept: a
+    source-less create fills only blanks and answers 200; a workspace create answers 409, whether the choice lands
+    before its provisioning re-reads the row or while it binds the new folder."""
+    from ouroboros import project_folder, projects_registry
+    from ouroboros.project_facts import project_id_from_display_name
+
+    pid = project_id_from_display_name("Research")
+    attached = _folder(tmp_path, "attached")
+    armed = [True]
+    real_create, real_update = projects_registry.create_project, projects_registry.update_project
+
+    def choose_attached(drive_root, project_id):
+        armed[0] = False
+        view = project_folder.folder_view(drive_root, project_id, repo_dir=REPO)
+        chosen = project_folder.change_folder(drive_root, project_id, action="choose", expected=view["expected"],
+                                              actor="owner", repo_dir=REPO, path=str(attached))
+        assert chosen["status"] == "changed", chosen
+
+    def create(drive_root, project_id, **kwargs):
+        if armed[0] and moment == "replay" and "admission_basis" in kwargs:  # the workspace step re-reads the row
+            choose_attached(drive_root, project_id)
+        return real_create(drive_root, project_id, **kwargs)
+
+    def update(drive_root, project_id, **kwargs):
+        if armed[0] and (moment == "stamp" and "provenance" in kwargs  # the route's own source stamp
+                         or moment == "binding" and kwargs.get("only_if_empty") == ("working_dir",)):
+            choose_attached(drive_root, project_id)
+        return real_update(drive_root, project_id, **kwargs)
+
+    monkeypatch.setattr(projects_registry, "create_project", create)
+    monkeypatch.setattr(projects_registry, "update_project", update)
+    created = client.post("/api/projects", json={"name": "Research", **({source: True} if source else {})})
+    assert not armed[0], "the other tab's choice ran inside the route"
+    assert created.status_code == (409 if source else 200), created.text
+    row = projects_registry.get_project(data, pid)
+    assert (row["working_dir"], row["provenance"]) == (str(attached), "attached") and row["trusted_at"], row
 
 
 def test_the_folder_listing_types_live_in_the_folder_leaf_and_stay_importable_from_contracts():

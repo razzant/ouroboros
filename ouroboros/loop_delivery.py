@@ -178,7 +178,7 @@ def _unread_review_updates(tool_ctx: Any, messages: List[Dict[str, Any]], *, sel
     queued: list = []
     try:
         if getattr(tool_ctx, "_pending_review_context", None):
-            queued, _ = history.review_context_updates(tool_ctx, messages=messages)
+            queued = history.review_context_updates(tool_ctx, messages=messages)
             tool_ctx._pending_review_context = {}
     except Exception:  # an unreadable history delivers as before
         log.debug("Failed to read review updates before delivery", exc_info=True)

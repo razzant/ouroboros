@@ -121,13 +121,15 @@ def test_selected_copy_bytes_win_and_default_false_cannot_hide_body(tmp_path):
 @pytest.mark.parametrize(("kind", "declared", "delivered"), [
     ("proven_foreign", None, False), ("proven_foreign", False, False), ("proven_foreign", True, True),
     ("foreign_copy", True, True), ("foreign_room", None, False), ("foreign_room", True, True),
-    ("unknown_folder", None, True), ("folderless", None, True), ("folderless", False, True),
+    ("unknown_folder", None, False), ("unknown_folder", True, True),
+    ("unknown_room", None, False), ("unknown_room", True, True),
+    ("folderless", None, True), ("folderless", False, True),
 ])
 def test_the_bible_follows_body_identity_and_a_true_declaration(tmp_path, kind, declared, delivered):
     env, _memory = _make_env_and_memory(tmp_path)
     (env.repo_dir / "docs/DESIGN.md").write_text(DESIGN)
     foreign = tmp_path / "another-project"
-    if kind == "unknown_folder":  # no Git, no remote: its body is unknown, not proven foreign
+    if kind in {"unknown_folder", "unknown_room"}:  # no Git, no remote: external folder, not folderless
         foreign.mkdir()
     elif kind != "folderless":
         foreign_tree(foreign)
@@ -136,6 +138,7 @@ def test_the_bible_follows_body_identity_and_a_true_declaration(tmp_path, kind, 
         (foreign / "docs/DESIGN.md").write_text("## Foreign lookalike\nFOREIGN_RULE\n")
     ctx = {"proven_foreign": dict(workspace_root=foreign, workspace_mode="external", task_metadata={}),
            "unknown_folder": dict(workspace_root=foreign, workspace_mode="external", task_metadata={}),
+           "unknown_room": dict(is_direct_chat=True, project_id="room", task_metadata={"_project_room_dir": str(foreign)}),
            "foreign_copy": dict(workspace_root=foreign, workspace_mode="self_worktree", task_metadata={
                "workspace_copy": {"execution_root": str(foreign), "source_is_system_repo": False}}),
            "foreign_room": dict(is_direct_chat=True, project_id="room", task_metadata={"_project_room_dir": str(foreign)}),

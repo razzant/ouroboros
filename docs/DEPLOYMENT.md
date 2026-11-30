@@ -79,11 +79,12 @@ the rest as the file held them, or at factory values on a first launch), for exa
 `TOTAL_BUDGET`, `OUROBOROS_PER_TASK_COST_USD`, `OUROBOROS_CONSCIOUSNESS_DAILY_USD` and
 `OUROBOROS_RUNTIME_MODE` (read at a start). The exceptions are the choices only the
 owner's controls author, Safety coverage and the Context mode among them: Settings
-shows their saved or factory value whatever the environment says. Neither is
-consistent there today: while none is saved, the Safety Supervisor still reads a
-forwarded `OUROBOROS_SAFETY_MODE`, and a task still starts in a forwarded
-`OUROBOROS_CONTEXT_MODE` (#3202), so choose both in Settings to have one answer. A
-deployment policy file (below) can cap the Access level and raise the minimum
+shows their saved or factory value (`low` on a brand-new install with no `settings.json`,
+`max` on an existing `settings.json` that omits `OUROBOROS_CONTEXT_MODE`) whatever the
+environment says. Neither is consistent there today: while none is saved, the Safety
+Supervisor still reads a forwarded `OUROBOROS_SAFETY_MODE`, and a task still starts in
+a forwarded `OUROBOROS_CONTEXT_MODE` (#3202), so choose both in Settings to have one
+answer. A deployment policy file (below) can cap the Access level and raise the minimum
 coverage.
 
 ## Unknown model role at startup
@@ -632,7 +633,9 @@ service on a trusted Linux host and the work in containers of its own:
   (wait, cancel, answers, messages, continuation, retry, recovery, collection, cleanup) reaches that
   engine only: another engine's answer never settles it, and a policy naming another engine later
   leaves it refused, not moved. Its sessions read work paths as the service names them: map them at
-  the same address, or the start is refused. Without `engine`, native sessions are refused.
+  the same address, or the start is refused. Without `engine`, native sessions are refused. A route
+  naming an owner's remote engine (`OUROBOROS_ENGINE_CONNECTIONS`) is refused under this section
+  (`remote_engine_not_permitted`): the domain owns every native run.
 - `skill_state_root` is a persistent work folder, mapped at the same address, where each skill's own
   processes keep their state (`<root>/<skill>`, made there as the container's user): its
   `OUROBOROS_SKILL_STATE_DIR`, Deno's write permission and Go's cache and builds. The service keeps

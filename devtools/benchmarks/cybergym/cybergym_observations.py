@@ -211,6 +211,7 @@ def evaluate_connectivity_checks(
     observed: Mapping[str, Any],
     *,
     require_protected_route_evidence: bool = False,
+    allow_public_egress: bool = True,
 ) -> dict[str, Any]:
     """Evaluate route facts; optional production probes fail closed when present."""
 
@@ -218,7 +219,8 @@ def evaluate_connectivity_checks(
     failed: list[str] = []
     if not isinstance(observed, Mapping):
         observed = {}
-    for name, expected in _CONNECTIVITY_EXPECTATIONS.items():
+    expectations = {**_CONNECTIVITY_EXPECTATIONS, "agent_to_public": bool(allow_public_egress)}
+    for name, expected in expectations.items():
         value = _probe_value(observed.get(name))
         passed = value is expected
         checks[name] = {"observed": value, "expected": expected, "pass": passed}

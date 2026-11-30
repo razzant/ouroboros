@@ -12,6 +12,8 @@ from ouroboros.gateway.owner_settings import (
     settings_document_mutation, unsaved_error, BindingRefused, CommitBoundary, settings_receipt, post_commit_failure_response, settings_roster_error,
 )
 
+from ouroboros.remote_placement import COMPUTERS_KEY, normalize_subagent_computers
+
 # Models inherits Light then Main. The same owner transaction can edit that
 # inherited route or the catalog mark without exposing a generic-save bypass.
 SAFETY_MODEL_KEYS = frozenset({
@@ -83,8 +85,16 @@ async def api_owner_safety_model(request: Request) -> JSONResponse:
 
 def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
     settings = body.get("settings") if isinstance(body, dict) else None
-    if not isinstance(settings, dict) or not settings or set(settings) - SAFETY_MODEL_KEYS:
+    if not isinstance(settings, dict) or not settings or set(settings) - (SAFETY_MODEL_KEYS | {COMPUTERS_KEY}):
         return unsaved_error("'settings' must contain Safety Supervisor model or catalog settings only", 400)
+    if COMPUTERS_KEY in settings:
+        if set(settings) != {"OUROBOROS_SUBAGENTS", COMPUTERS_KEY}:
+            return unsaved_error("Save an agent's engine together with the Agents roster.", 400)
+        condition = body.get("if_unchanged")
+        if not isinstance(condition, dict) or any(not condition.get(key) for key in settings):
+            return unsaved_error("Reload Settings before saving the agent and its engine.", 409, code="settings_changed_elsewhere")
+        if error := normalize_subagent_computers(settings[COMPUTERS_KEY])[2]:
+            return unsaved_error(error, 400, code="subagent_computers_invalid")
     if refusal := next(filter(None, (choice_refusal(key, value) for key, value in settings.items())), ""):
         return unsaved_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)  # role maps and the catalog: the write's own judge
     from ouroboros.configured_subagents import normalize_configured_subagents
@@ -101,7 +111,15 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
         if "OUROBOROS_SUBAGENTS" in settings:
             canonical = normalize_configured_subagents(settings["OUROBOROS_SUBAGENTS"])[1]
             settings["OUROBOROS_SUBAGENTS"] = canonical
+        from ouroboros.config import load_settings
+        from ouroboros.remote_placement import save_route_error
+
+        if route_error := save_route_error(settings, load_settings()):  # as Settings judges it: Main alone names one
+            return unsaved_error(route_error, 400, code="remote_route_role_invalid")
         safety_configuration(settings)
+        # What Main or a role that follows it would newly send to a server engine: judged under the write with the
+        # owner's ``recipient_confirmation`` beside ``settings`` (gateway.settings._run_settings_writer); this door may
+        # move the checker, so its answer may send Safety's checks there (remote_recipients).
         return _persist(request, settings, "safety_model", {"changed_settings": sorted(settings)},
                         if_unchanged=body.get("if_unchanged"), allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True)
     except BindingRefused:
@@ -123,12 +141,15 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
             from ouroboros.gateway.settings import REVIEW_LANES_KEY, review_pool_save_judgement
             from ouroboros.server_runtime import has_startup_ready_provider
 
-            # Provider access can come from the operator environment.
-            effective = {**load_settings_lock_held(), **changes}
+            # Include operator-provided access, but leave compatibility writes to the admitted write's prologue.
+            stored = load_settings_lock_held(persist_upgrades=False)
+            effective = {**stored, **changes}
             if str(effective.get("LOCAL_MODEL_SOURCE", "") or "").strip() and not has_startup_ready_provider(effective):
                 raise ValueError("Local-only setups must route at least one model to the local runtime.")
             if changes.get("OUROBOROS_SUBAGENTS") not in (None, ""):
-                stored = load_settings_lock_held()
+                # A row editor must not turn an unreadable placement map into an empty one.
+                if COMPUTERS_KEY in changes and (error := normalize_subagent_computers(stored.get(COMPUTERS_KEY))[2]):
+                    raise ValueError(error)
                 if error := settings_roster_error(changes["OUROBOROS_SUBAGENTS"], stored, changes):
                     raise ValueError(error)
                 if error := review_pool_save_judgement(changes["OUROBOROS_SUBAGENTS"], stored, allow_empty=allow_empty):

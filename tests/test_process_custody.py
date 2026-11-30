@@ -79,6 +79,10 @@ _SPAWN_ALLOWLIST = {
     "ouroboros/local_model.py",           # custody record added at spawn
     "ouroboros/extension_companion.py",   # custody write-through added at spawn
     "ouroboros/tools/services.py",        # routed through spawn_supervised
+    # A remote engine's short SSH commands: each ONE waited child published through
+    # shell_process.tracked_start (Panic and the generation's stop reach it), killed at its
+    # transport bound; its long-lived forward goes through spawn_supervised.
+    "ouroboros/remote_engines.py",
     "supervisor/update_merge.py",        # bounded pre-restart import/compile smoke
     "supervisor/git_ops.py",             # shared bounded Git/dependency helpers (waited + panic-tracked)
     # v7 G1 split: sync_runtime_dependencies (the waited + panic-tracked pip
@@ -176,7 +180,7 @@ _PROCESS_KINDS = {
     "ouroboros/claudexor_daemon.py::OwnedClaudexorDaemon._spawn": "engine",
     "ouroboros/extension_companion.py::CompanionSupervisor.start": "companion",
     "ouroboros/gateway/history_reader.py::HistoryReader._run": "room history reader",
-    "ouroboros/local_model.py::LocalModelManager.start_server": "local model",
+    "ouroboros/local_model.py::LocalModelManager._spawn": "local model",  # a start and its one processor start
     "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap
     "ouroboros/maintenance.py::MaintenanceChild._recover_dialogue": "maintenance child",
     "ouroboros/maintenance.py::MaintenanceChild._run": "maintenance child",
@@ -196,6 +200,8 @@ _PROCESS_KINDS = {
     "ouroboros/skill_publish_scanner.py::_run_detect": "publish scanner",
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
     "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
+    "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
+    "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run.spawn": "tracked command",  # the memory-gated start
     "ouroboros/tools/skill_exec.py::_run_skill_subprocess": "tracked command",
@@ -341,6 +347,9 @@ _STOPPERS = {
                   "worker exit: ouroboros.tools.shell_process.kill_all_tracked_subprocesses"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
+    "remote SSH master": {"quit": ("survives: daemon scope; its retire (Disconnect, a removed row) or Panic ends it",),
+                          "restart": ("survives: as at Quit; a next body without remote engines retires it first",),
+                          "fault": ("survives: as at Quit",), "panic": ("panic: panic_scope_census", "panic: _remote_panic_step")},
     "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
     "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
                            "pipe ends it",),

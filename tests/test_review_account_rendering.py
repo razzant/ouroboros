@@ -89,7 +89,7 @@ def test_multiple_local_accounts_render_every_text_in_order(harness, monkeypatch
 def test_commit_and_change_briefs_render_the_account_without_bookkeeping(staged_body, tmp_path, monkeypatch, surface):
     from pathlib import Path
     from ouroboros import capability_evidence, reviewer_window, review_substrate, review_ledger
-    from ouroboros.review_history import render_review_history
+    from ouroboros.review_history_brief import render_review_history
     from ouroboros.task_results import load_task_result
     from ouroboros.tools.registry import ToolContext
     from tests import _contributor_packet_shared as shared
