@@ -2418,6 +2418,43 @@ def test_one_whole_notice_below_a_sheet_is_no_scroll_region(toast_ui, tmp_path):
     assert not region['beside'] and not region['below'], ('its shadow room takes no press', facts)
 
 
+# Main's field and Send, the centre of each and what a press there reaches.
+COMPOSER_REACH = """() => ['chat-input', 'chat-send'].map((id) => { const el = document.getElementById(id), r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2, at = document.elementFromPoint(x, y);
+    return { name: id, x, y, reached: Boolean(at) && el.contains(at), at: at?.closest('#toast-stack') ? 'toast-stack' : at?.id || null }; })"""
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, tmp_path, direction):
+    """A phone held sideways with its keyboard up leaves the room 180 px of the screen: a page notice (the composer's own
+    offline-attachment error) stands whole above the field, and a press at the centre of Send and of the field reaches
+    them, in either writing direction (owner 30.11.2026: a notice leaves other available controls reachable; toast.js
+    `markCut`: a column of whole notices is no region, so its padding takes no press)."""
+    page = _room(toast_ui, 667, 375, VIEWPORT, touch=True)
+    name = f'toast-short-room-{direction}-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        for _ in range(2):  # twice: the app may re-apply its language's direction once
+            page.evaluate('dir => { document.documentElement.dir = dir; }', direction)
+            settle(page)
+        field = page.locator('#chat-input')
+        field.fill('A draft\nwith a second line\nand a third')
+        field.focus()
+        _screen(page, 180)  # the keyboard up over a phone held sideways
+        page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+            showToast('Cannot attach file while offline. Reconnect and try again.', 'error', { ttl: 0, haptic: false }); }""")
+        page.evaluate(FRAMES)
+        facts['shown'] = {**page.evaluate(PLACED), 'reach': page.evaluate(COMPOSER_REACH), 'waits': page.evaluate(WAITS),
+                          'region': page.evaluate("() => document.getElementById('toast-stack').getAttribute('role')")}
+        setup_browser.capture(page, name)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    shown = facts['shown']
+    assert not shown['waits'], ('no sheet is open: the notice shows', facts)
+    _whole_on_screen(shown)
+    assert all(control['reached'] for control in shown['reach']), ('Send and the field take their presses', facts)
+
 def test_an_arriving_notice_keeps_the_readers_place_in_a_lowered_column(toast_ui, tmp_path):
     """A reader scrolled down the page's column of notices, lowered below an open search, keeps their place when
     another notice arrives (toast.js measures the stack's own place without losing the column's scroll)."""
