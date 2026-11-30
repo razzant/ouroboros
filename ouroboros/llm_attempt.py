@@ -13,6 +13,7 @@ candidate-attached facts rather than provider prose.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import inspect
@@ -92,6 +93,23 @@ def physical_attempt_headroom() -> Optional[int]:
 
     state = _PHYSICAL_LIMIT.get()
     return None if state is None else max(0, state.maximum - state.used)
+
+
+_HOST_REPAIR = contextvars.ContextVar("ouroboros_host_repair_send", default=None)  # the bound it already widened
+
+
+def grant_host_repair_send() -> None:
+    """One more claimable send in this actor's bound, once per bound: repairing the form the host itself chose (a local
+    server's ``none`` with its template switch, ``request_wire_recovery``) is the host's send, never one of the
+    caller's, so a one-send rail (verdict extraction, a conversion's name) still reaches the server's supported form."""
+    from ouroboros.usage_accounting import _PHYSICAL_LIMIT
+
+    state = _PHYSICAL_LIMIT.get()
+    if state is None or _HOST_REPAIR.get() is state:
+        return
+    _HOST_REPAIR.set(state)
+    with state.lock:
+        state.maximum += 1
 
 
 def require_physical_dispatch_window() -> Optional[float]:

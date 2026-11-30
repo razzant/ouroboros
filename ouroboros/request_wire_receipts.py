@@ -33,6 +33,7 @@ from ouroboros.request_wire_contract import (
     physical_candidate_bytes,
     physical_candidate_sha256,
     rebuild_request_wire_profile,
+    template_effort,
     tool_choice_family,
     tool_choice_names,
     tool_choice_projection_matches,
@@ -445,6 +446,8 @@ def _drop_path(payload: Dict[str, Any], path: str) -> None:
 def _set_payload_effort(payload: Dict[str, Any], carrier: str, effort: str) -> None:
     if carrier == "reasoning_effort":
         payload["reasoning_effort"] = effort
+        if effort != "none" and template_effort(payload):  # the switch is none's own form: a level replaces it
+            del payload["extra_body"]["chat_template_kwargs"]
     elif carrier == "reasoning":
         payload["reasoning"]["effort"] = effort
     elif carrier == NESTED_REASONING_FIELD:
@@ -686,6 +689,8 @@ def bind_wire_candidate(
     if expected_effort == "provider_default":
         if final_effort:
             raise ValueError("reasoning-carrier drop is absent from the final payload")
+        # A local server's template switch left beside the dropped carrier still states none, and so does the send.
+        expected_effort = template_effort(physical_payload) or expected_effort
     elif final_effort != expected_effort:
         raise ValueError("final physical effort is not produced by applied actions")
     if candidate_spec.effort == "none" and requested != "none" and not candidate_spec.task_local:

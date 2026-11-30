@@ -7,12 +7,25 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros.local_model_server import input_fingerprint, measure_chat_input, with_measurement_route
+from ouroboros.local_model_server import (
+    input_fingerprint,
+    install_served_formatter_call,
+    measure_chat_input,
+    with_measurement_route,
+    with_template_arguments,
+)
 
 
 @pytest.fixture
-def native_model():
+def native_model(monkeypatch):
+    """A model whose handler the owned server built: its patches installed first, as ``main`` does, and
+    restored after the test."""
     llama = pytest.importorskip("llama_cpp")
+    chat_format = llama.llama_chat_format
+    monkeypatch.setattr(chat_format.Jinja2ChatFormatter, "__call__", chat_format.Jinja2ChatFormatter.__call__)
+    monkeypatch.setattr(chat_format, "chat_formatter_to_chat_completion_handler",
+                        chat_format.chat_formatter_to_chat_completion_handler)
+    install_served_formatter_call()
     seen = []
 
     def formatter(**kwargs):
@@ -120,3 +133,23 @@ def test_count_waits_for_generation_without_using_its_interrupt_lock(native_mode
             assert not inner.locked() and not outer.locked()
 
     asyncio.run(run())
+
+
+def test_the_count_route_fingerprints_the_switch_the_host_sent(native_model, monkeypatch):
+    """The route itself (Opus A2, PR-S3 r1): the vendor request model drops ``chat_template_kwargs``, so the carrier's
+    binding is what reaches both the counted render and the fingerprint the host compares with its candidate."""
+    FastAPI = pytest.importorskip("fastapi").FastAPI
+    server = pytest.importorskip("llama_cpp.server.app")
+    candidate = {"model": "local-model", "messages": [{"role": "user", "content": "exact"}],
+                 "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+
+    async def run():
+        monkeypatch.setattr(server, "_llama_proxy", lambda _model: native_model)
+        app = with_template_arguments(with_measurement_route(FastAPI()))
+        app.dependency_overrides[server.authenticate] = lambda: None
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            return (await client.post("/extras/measure_chat", json=candidate)).json()
+
+    result = asyncio.run(run())
+    assert native_model.seen[-1]["enable_thinking"] is False
+    assert result["native_input_sha256"] == input_fingerprint(candidate)

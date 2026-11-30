@@ -323,3 +323,26 @@ def test_the_namer_is_told_the_model_the_turn_itself_runs_on(monkeypatch, tmp_pa
     workers.handle_chat_direct(1, "and the monthly one")
     carry(workers, spare, Actor())
     assert leads == [chosen, None]
+
+
+def test_a_lead_stamped_after_the_carrier_is_built_still_reaches_the_namer(monkeypatch, tmp_path):
+    """The carrier's first step may stamp the turn's choice (``prepare_conversation_task``): the namer reads it at the
+    first working tool call, not when the carrier is built (Opus A3, PR-S3 r1)."""
+    from ouroboros import project_naming
+
+    lane = _lane(monkeypatch, tmp_path)
+    [spare] = lane.spares
+    leads = []
+    monkeypatch.setattr(project_naming, "spawn_turn_namer", lambda *a, **kw: leads.append(kw.get("turn_lead", "absent")))
+    chosen = {"source": "room", "model": "qwen3.5-9b-q8", "use_local": True}
+
+    class Actor:
+        def handle_task(self, task):
+            task.setdefault("metadata", {})["lead"] = dict(chosen)  # as the carrier's first step may stamp it
+            self._event_queue.put_nowait({"type": "log_event", "data": {
+                "type": "tool_call_started", "task_id": task["id"], "tool": "read_file"}})
+            return []
+
+    workers.handle_chat_direct(1, "Build the weekly totals report")
+    carry(workers, spare, Actor())
+    assert leads == [chosen]

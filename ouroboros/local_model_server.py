@@ -3,6 +3,7 @@ arguments when a model's chat template fails on the JSON text the OpenAI wire ca
 own template arguments handed to the template (``TemplateArgumentsCarrier``), and the environment its managed launch
 starts with (last-position logits only)."""
 
+import contextlib
 import contextvars
 import hashlib
 import inspect
@@ -67,12 +68,32 @@ def object_tool_arguments(messages: Any) -> Any:
     return converted
 
 
+@contextlib.contextmanager
+def _bound_template_arguments(arguments: dict):
+    token = _TEMPLATE_ARGUMENTS.set(arguments)
+    try:
+        yield
+    finally:
+        _TEMPLATE_ARGUMENTS.reset(token)
+
+
+def formatter_with_request_arguments(chat_formatter):
+    """``chat_formatter`` called with the served request's template arguments (``TemplateArgumentsCarrier``) over the
+    ones it is given: the request's own value wins over a model's ``chat_template_kwargs`` default, which 0.3.38 hands
+    its handler as keywords (``server/model.py``). Count and generation reach the selected handler's formatter through
+    this one call, so a count is of what generation renders."""
+    def call(**kwargs):
+        return chat_formatter(**{**kwargs, **_TEMPLATE_ARGUMENTS.get()})
+
+    call.__wrapped__ = chat_formatter
+    return call
+
+
 def served_formatter_call(render):
-    """The formatter call this server makes: the served request's template arguments (``TemplateArgumentsCarrier``)
-    under the caller's own, and messages rendered as given and, only if the template fails on them, again with object
-    arguments: a template that prints the text keeps it, one that needs a mapping gets one (measurement too)."""
+    """The Jinja formatter call this server makes: messages rendered as given and, only if the template fails on them,
+    again with object arguments: a template that prints the text keeps it, one that needs a mapping gets one
+    (measurement too)."""
     def call(self, *, messages, **kwargs):
-        kwargs = {**_TEMPLATE_ARGUMENTS.get(), **kwargs}
         try:
             return render(self, messages=messages, **kwargs)
         except Exception:
@@ -91,8 +112,9 @@ class TemplateArgumentsCarrier:
     llama-cpp-python 0.3.38 hands a template none of a request's own fields: its request model
     (``server/types.py`` ``CreateChatCompletionRequest``) ignores fields it does not declare, and
     ``Llama.create_chat_completion`` (``llama.py``) takes none beyond its own. So the body is read here and replayed
-    to the vendor unchanged, and the patched formatter call (``served_formatter_call``) adds what is bound: anyio's
-    worker thread, where the vendor generates, runs in a copy of this context. Recheck on a vendor upgrade."""
+    to the vendor unchanged, and the selected handler's formatter adds what is bound
+    (``formatter_with_request_arguments``): anyio's worker thread, where the vendor generates, runs in a copy of this
+    context. Recheck on a vendor upgrade."""
 
     def __init__(self, app):
         self.app = app
@@ -115,11 +137,8 @@ class TemplateArgumentsCarrier:
         async def replay():
             return received.pop(0) if received else await receive()
 
-        token = _TEMPLATE_ARGUMENTS.set(arguments)
-        try:
+        with _bound_template_arguments(arguments):
             await self.app(scope, replay, send)
-        finally:
-            _TEMPLATE_ARGUMENTS.reset(token)
 
 
 def with_template_arguments(app):
@@ -154,12 +173,22 @@ def with_last_position_logits(environ: Mapping[str, str]) -> dict:
 
 
 def install_served_formatter_call() -> None:
-    """Patch this server process's Jinja formatter once (the vendor server renders every model template with it)."""
+    """Patch this server process once, before any model loads: the Jinja formatter retries a failed render with object
+    tool arguments, and every handler built from a formatter after this (a GGUF template, ``hf-tokenizer-config``)
+    hands that formatter the served request's template arguments (``formatter_with_request_arguments``). The formats
+    the vendor registers at import read no template arguments, at count or at generation."""
     from llama_cpp import llama_chat_format
 
     formatter = llama_chat_format.Jinja2ChatFormatter
     if not getattr(formatter.__call__, "_ouroboros_served_call", False):
         formatter.__call__ = served_formatter_call(formatter.__call__)
+    build = llama_chat_format.chat_formatter_to_chat_completion_handler
+    if not getattr(build, "_ouroboros_served_call", False):
+        def handler_with_request_arguments(chat_formatter):
+            return build(formatter_with_request_arguments(chat_formatter))
+
+        handler_with_request_arguments._ouroboros_served_call = True
+        llama_chat_format.chat_formatter_to_chat_completion_handler = handler_with_request_arguments
 
 def measure_chat_input(model: Any, payload: dict) -> dict:
     """Render through the selected provider formatter without running inference.
@@ -185,8 +214,9 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
     if not callable(formatter):
         return result
     try:
-        formatted = formatter(**{key: payload.get(key) for key in
-            ("messages", "functions", "function_call", "tools", "tool_choice")}, **template_arguments(payload))
+        with _bound_template_arguments(template_arguments(payload)):  # the one channel generation's formatter reads too
+            formatted = formatter(**{key: payload.get(key) for key in
+                ("messages", "functions", "function_call", "tools", "tool_choice")})
         tokens = model.tokenize(formatted.prompt.encode("utf-8"),
                                 add_bos=not formatted.added_special, special=True)
     except Exception as error:
@@ -196,7 +226,7 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
             "tokenizer_template_provenance": {
                 "source": "serving_llama_formatter", "library_version": llama_cpp.__version__,
                 "chat_format": str(model.chat_format or ""),
-                "formatter": type(formatter).__name__,
+                "formatter": type(getattr(formatter, "__wrapped__", formatter)).__name__,
                 "rendered_prompt_sha256": hashlib.sha256(formatted.prompt.encode("utf-8")).hexdigest(),
             }}
 

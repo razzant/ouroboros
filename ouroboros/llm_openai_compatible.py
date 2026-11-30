@@ -146,6 +146,15 @@ def service_call_effort(model: str, use_local: bool = False) -> str:
     return "none" if local_endpoint(model, use_local) else "low"
 
 
+SERVICE_EFFORT = "service"  # a service call's effort: ``service_call_effort`` of the route its attempt finally takes
+
+
+def resolve_service_effort(effort: Any, model: str, use_local: bool) -> Any:
+    """``service_call_effort`` for ``SERVICE_EFFORT``, on the route an attempt is finally sent on (``LLMClient.chat``:
+    after a Light override or a model change); any other effort, an explicit one, passes unchanged."""
+    return service_call_effort(model, use_local) if effort == SERVICE_EFFORT else effort
+
+
 def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """This route's send copy of a declared leading system message, for its builder and its fit alike.
 

@@ -551,6 +551,7 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
 
         package, module = types.ModuleType("llama_cpp"), types.ModuleType("llama_cpp.llama_chat_format")
         module.Jinja2ChatFormatter, package.llama_chat_format = Formatter, module
+        module.chat_formatter_to_chat_completion_handler = lambda chat_formatter: chat_formatter
         saved = {name: sys.modules.get(name) for name in ("llama_cpp", "llama_cpp.llama_chat_format")}
         sys.modules.update({"llama_cpp": package, "llama_cpp.llama_chat_format": module})
         try:
@@ -579,6 +580,7 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
         package, chat_format = types.ModuleType("llama_cpp"), types.ModuleType("llama_cpp.llama_chat_format")
         server_package, server_main = types.ModuleType("llama_cpp.server"), types.ModuleType("llama_cpp.server.__main__")
         chat_format.Jinja2ChatFormatter, package.llama_chat_format = Formatter, chat_format
+        chat_format.chat_formatter_to_chat_completion_handler = lambda chat_formatter: chat_formatter
         server_main.create_app = lambda *a, **k: None
         server_main.main = lambda: served.append(getattr(Formatter.__call__, "_ouroboros_served_call", False))
         package.server, server_package.__main__ = server_package, server_main
