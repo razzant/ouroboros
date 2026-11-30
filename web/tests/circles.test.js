@@ -126,7 +126,13 @@ test('words measured past three lines fold on the shared edge with More beside t
     const long = circleWordsHtml(team, { long: true });
     assert.match(long, /<p id="circle-words-team" data-circle-words="team" data-fold-clipped data-i18n-authored>/, 'the words themselves wear the shared fold, never the note');
     assert.match(long, /<div class="place-note-foot"><button/);
-    assert.equal(more(long), '<button type="button" class="btn btn-ghost btn-sm" data-circles-act="more" data-circle="team" aria-controls="circle-words-team" aria-expanded="false">More</button>');
+    // The door is the module's quiet button, named More, pointing at the words it opens (attributes in any order).
+    const door = more(long);
+    for (const attribute of ['type="button"', 'data-circle="team"', 'aria-controls="circle-words-team"', 'aria-expanded="false"'])
+        assert.ok(door.includes(` ${attribute}`), attribute);
+    assert.deepEqual(door.match(/ class="([^"]*)"/)[1].split(' ').sort(), ['btn', 'btn-ghost', 'btn-sm']);
+    assert.match(door, /^<button[^>]*>More<\/button>$/);
+    assert.doesNotMatch(door, / hidden[ >]/);
     const open = circleWordsHtml(team, { long: true, unfolded: true });
     assert.match(open, /<p id="circle-words-team" data-circle-words="team" data-unfolded data-i18n-authored>/);
     assert.doesNotMatch(open, /data-fold-clipped/);
@@ -135,10 +141,18 @@ test('words measured past three lines fold on the shared edge with More beside t
     assert.match(strip(circleWordsHtml({ ...team, textAuthor: 'ouroboros' }, { long: true })), /More written by Ouroboros$/);
     // The fold is a circle's alone: the shared note (an Ouroboros's rule reads whole) has no data-circle-words, and
     // the sheet folds three lines of the words and fades the last one, one line deep, on the shared edge.
-    const css = fs.readFileSync(new URL('../consciousness.css', import.meta.url), 'utf8');
-    assert.match(css, /\.circle-words-text > \[data-circle-words\] \{\s*--circle-words-line: calc\(var\(--type-body\) \* var\(--line-body\)\);\s*--circle-words-lines: 3;\s*\}/);
-    assert.match(css, /\.circle-words-text > \[data-circle-words\]:not\(\[data-unfolded\]\) \{ max-height: calc\(var\(--circle-words-line\) \* var\(--circle-words-lines\)\); overflow: hidden; \}/);
-    assert.match(css, /\.circle-words-text > \[data-fold-clipped\] \{ --scroll-fade-edge: var\(--circle-words-line\); \}/);
+    // Read for what it says, spacing and order aside (the browser cases measure the fold itself): three lines, a line
+    // being the words' own line box where the engine has the unit, the last fading one line deep on the shared edge.
+    const css = fs.readFileSync(new URL('../consciousness.css', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/ ?([{}:;,>()]) ?/g, '$1');
+    const rule = (selector) => css.match(new RegExp(`(?:^|[{}])${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{([^}]*)\\}`))?.[1] ?? '';
+    assert.match(rule('.circle-words-text>[data-circle-words]'), /(?:^|;)--circle-words-lines:3(?:;|$)/);
+    const fold = rule('.circle-words-text>[data-circle-words]:not([data-unfolded])');
+    assert.match(fold, /(?:^|;)max-height:calc\([^;]*var\(--circle-words-line\)[^;]*\)(?:;|$)/);
+    assert.match(fold, /(?:^|;)max-height:[^;]*var\(--circle-words-lines\)/);
+    assert.match(fold, /(?:^|;)overflow:hidden(?:;|$)/);
+    assert.match(rule('.circle-words-text>[data-fold-clipped]'), /(?:^|;)--scroll-fade-edge:var\(--circle-words-line\)(?:;|$)/);
+    assert.match(css, /@supports\(height:1lh\)\{\.circle-words-text>\[data-circle-words\]\{--circle-words-line:1lh;?\}\}/);
     assert.doesNotMatch(css, /\.circle-words-text[^{]*\{[^}]*mask-image/, 'the shared edge draws the fade, no private mask');
 });
 

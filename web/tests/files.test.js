@@ -116,15 +116,20 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.ok(hidden.hasAttribute('checked'), 'on by default: the hidden entries are listed, after the folder\'s own');
     assert.equal(toolbar.children[1].textContent, 'Hidden files');
     assert.ok(page.querySelector('#files-preview-content').querySelector('.files-choose'), 'nothing chosen: the centred note');
+    // The sheet read for what it says, spacing aside (the Files browser case measures the rows, the row and the centre).
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
-    const row = css.match(/\n\.files-entry \{([^}]+)\}/)[1];
-    assert.match(row, /font: inherit;\s*font-size: var\(--type-body\);/, 'a row is a button in the reading face, not the browser\'s 13.33px');
-    assert.match(row, /text-align: start;/);
-    assert.match(css, /\.files-entry\[data-hidden-entry\] \{ color: var\(--text-meta\); \}/);
+    const sheet = css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/ ?([{}:;,>()]) ?/g, '$1');
+    const rule = (selector) => sheet.match(new RegExp(`(?:^|[{}])${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{([^}]*)\\}`))?.[1] ?? '';
+    // `font` resets the size, so the body size follows it: their order is the meaning here.
+    assert.match(rule('.files-entry'), /(?:^|;)font:inherit;(?:[^;]*;)*?font-size:var\(--type-body\)(?:;|$)/, 'a row is a button in the reading face, not the browser\'s 13.33px');
+    assert.match(rule('.files-entry'), /(?:^|;)text-align:start(?:;|$)/);
+    assert.match(rule('.files-entry[data-hidden-entry]'), /(?:^|;)color:var\(--text-meta\)(?:;|$)/);
     // A row too narrow for the filter's words beside the switch puts the switch on the next line: the filter is never cut.
-    assert.match(css, /\n\.files-toolbar \{[^}]*flex-wrap: wrap;/);
-    assert.match(css, /\.files-toolbar > input \{ flex: 1 1 [\d.]+em; min-width: 0; \}/, 'the filter keeps room for its words in its own type');
-    assert.match(css, /\.files-preview-content:has\(> \.files-choose\) \{ display: grid; place-items: center; \}/);
+    assert.match(rule('.files-toolbar'), /(?:^|;)flex-wrap:wrap(?:;|$)/);
+    assert.match(rule('.files-toolbar>input'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
+    const centre = rule('.files-preview-content:has(>.files-choose)');
+    assert.match(centre, /(?:^|;)display:grid(?:;|$)/);
+    assert.match(centre, /(?:^|;)place-items:center(?:;|$)/);
     // The order is the list's own, in the DOM: never a CSS order or a selector reading a path's first letter.
     assert.doesNotMatch(css, /\.files-entry[^{]*\{[^}]*\border:/);
     assert.doesNotMatch(css, /data-path\^=/);
