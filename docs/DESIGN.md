@@ -170,9 +170,9 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   (280 ms, going out) or `--motion-fade` (180 ms: a menu, the work list, a section's page
   arriving beside its list, a strip's fill travelling to the new choice; what leaves eases
   in); it moves by position, opacity and a small scale, never blur. Four folds change a
-  height: the capsule row, the reply strip and a settled card's held box on that curve, and a stack of notes between works,
-  whose height lands at once inside the reading write while its cards glide by position and opacity on
-  that same curve; its ledges are part of the card's own box. The handover between rooms
+  height: the capsule row, the reply strip and a record's box on that curve, and a stack of notes
+  between works, whose height lands at once inside the reading write while its cards glide by position
+  and opacity on that curve; its ledges are part of the card's own box. The handover between rooms
   keeps its own beat (`web/modules/shell_motion.js`); the expensive write of a change
   waits for its motion's end (`web/modules/motion.js`).
 - Where it lives: the values are `web/ui.css` tokens, dark in `:root` and light in
