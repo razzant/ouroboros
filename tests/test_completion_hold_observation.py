@@ -800,15 +800,15 @@ def test_after_a_passed_check_registering_bytes_found_unchanged_is_no_change(tmp
 def test_a_root_under_required_is_told_its_red_last_check_before_the_review(tmp_path, monkeypatch):
     """Required reviews a root's result at delivery, so the door leaves the unexamined result to that review; the
     red last check is told there too, before the paid wave: the review cannot pass a check for its author."""
-    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
 
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "required")
     monkeypatch.setattr("ouroboros.tools.review_result.required_root_wave", lambda _ctx: True)
     red = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 1}]
 
-    assert _pre_delivery_notice(tools, tmp_path, "t", trace, []) == "", "the unexamined result is the review's"
-    notice = _pre_delivery_notice(tools, tmp_path, "t", trace, red)
+    assert _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0] == "", "the unexamined result is the review's"
+    notice = _pre_delivery_facts(tools, tmp_path, "t", trace, red)[0]
     assert "the last recorded check did not pass" in notice and "`pytest -q` — exit code 1" in notice
     assert "has examined this result" not in notice and "review_change" not in notice
 
@@ -996,13 +996,13 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     """Task review Off refuses every result review (``review_result.refuse_when_off``), and an actor whose tools
     lack ``review_change`` cannot call it: there the notice offers the check and the honest delivery only; under
     Auto, with the tool, it also offers the review call."""
-    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
 
     tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
     monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: mode.split("_")[0])
     if mode == "auto_without_review_tool":
         tools.callable_rows = lambda namespace="": [{"name": n} for n in ("write_file", "verify_and_record", "finish_task")]
-    notice = _pre_delivery_notice(tools, tmp_path, "t", trace, [])
+    notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
     assert notice.startswith("Before delivery: no recorded check (verify_and_record) or result review has examined")
     assert ('review_change with subject="result"' in notice) is (mode == "auto")
     assert ("off on this install" in notice) is (mode == "off")
@@ -1014,7 +1014,7 @@ def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path,
     """An Observe wake is shown verify_and_record (an owner turn's schemas, В31=B) and refused the call: the notice
     reads what this actor can call, so it offers the check under Full and not under Observe."""
     from ouroboros import consciousness_authority as ca
-    from ouroboros.loop_nudges import _pre_delivery_notice
+    from ouroboros.loop_nudges import _pre_delivery_facts
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
     _tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
@@ -1025,7 +1025,7 @@ def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path,
     registry = ToolRegistry(repo_dir=repo, drive_root=drive)
     registry.set_context(ToolContext(repo_dir=repo, drive_root=drive, task_id="w", task_metadata=metadata))
     assert "verify_and_record" in registry.available_tools(), "shown at every level"
-    notice = _pre_delivery_notice(registry, tmp_path, "w", trace, [])
+    notice = _pre_delivery_facts(registry, tmp_path, "w", trace, [])[0]
     assert notice.startswith("Before delivery:")
     assert ("verify_and_record runs the check" in notice) is (level == "full")
 
