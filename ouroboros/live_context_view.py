@@ -121,19 +121,21 @@ def renewal_due(host):
 
 
 def refit_snapshot(host):
-    """What a fresh fit could do differently after one was refused: an authored view waiting, the declarations, the
-    usable window, and the newest act (a completed exchange makes the one before it spendable by the physical cut). A
-    caption or arriving mail alone moves none of them. Computed once per history revision, so a poll costs nothing."""
+    """What a fresh fit could do differently after one was refused: an authored view waiting or applied, the declared
+    tools, the usable window (read live: a raised window needs no history edit), the newest act and the units the
+    physical cut may spend (a completed exchange, or a newer owner turn, can free an older one). A caption that only
+    lengthens the same turn moves none of them. The history-bound parts are computed once per revision."""
+    from ouroboros.context_renewal import _cut_units
     version = getattr(host, '_history_version', 0)
     cached = getattr(host, '_refit_snapshot', None)
-    if cached is not None and cached[0] == version:
-        return cached[1]
-    messages = host.messages
-    act = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get('role') in ('assistant', 'tool')), -1)
+    if cached is None or cached[0] != version:
+        messages = host.messages
+        act = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get('role') in ('assistant', 'tool')), -1)
+        cached = host._refit_snapshot = (version, (act, tuple(map(tuple, _cut_units(messages)[0]))))
     window = host._renewal_window
-    snapshot = (pending_context_view(host), len(host.schemas), window.usable if window is not None else None, act)
-    host._refit_snapshot = (version, snapshot)
-    return snapshot
+    return (pending_context_view(host), getattr(host, '_views_applied', 0),
+            tuple(schema.get('function', {}).get('name') for schema in host.schemas),
+            window.usable if window is not None else None, *cached[1])
 
 
 def beyond_window_fact(host):
@@ -243,6 +245,7 @@ def apply_context_view(host):
     candidate = _run_authored_context_view(host.messages, context, pending, selected_names)
     host.plan = host.ctx.context_fit_plan
     host.messages[:] = candidate
+    host._views_applied = getattr(host, '_views_applied', 0) + 1
     host._context_changed()
     receipt = host.ctx._context_view_receipt
     receipt['fit_before'] = before

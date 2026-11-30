@@ -445,7 +445,8 @@ class _Call:
 
     def request_renewal(self, *, resuming=False, within=None):
         if not resuming and not self.cannot_serve() and self.failed_preparation_revision is not None and (
-                self.failed_preparation_revision == getattr(self.host, '_history_version', 0) or self.release_first
+                self.failed_preparation_snapshot is None and self.failed_preparation_revision == getattr(
+                    self.host, '_history_version', 0) or self.release_first
                 or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()
                 or self.settling()):
             return False  # only a successor that could be smaller, or a route that could hold more, earns another fit
@@ -619,7 +620,7 @@ class _Call:
         if self.cannot_serve():
             return
         self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
-        self.failed_preparation_snapshot = self.preparing_snapshot
+        self.failed_preparation_snapshot = self.snapshot()  # now: an answer completed while it failed already counts
         self.renewing = self.resume = False
         self.renewal_deadline = None
         self.host.state.pop('refit', None)
@@ -1159,8 +1160,7 @@ class _Call:
                     await self.rows.put({"tool_request": call})  # a host fact before its effect, queued or not
                     await self.tool_queue.put(call)
                 elif event.kind == "renew":
-                    self.expiry_announced = True
-                    self.request_renewal(resuming=data["resume"], within=data["within_s"])
+                    self.engine_renewal(data["resume"], data["within_s"])
                 elif event.kind == "resumable":
                     self.resume_revision += 1
                     self.host.state["resume_handle"] = data["handle"]
@@ -1176,6 +1176,11 @@ class _Call:
             await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal
+
+    def engine_renewal(self, resuming, within):
+        self.expiry_announced = True
+        if self.request_renewal(resuming=resuming, within=within) is False:
+            self.host.state["refit_after_answer"] = True  # the engine's one-shot ask, kept past the latch for an answer
 
     def lost_connection(self, *, resuming):
         if not self.expiry_announced:

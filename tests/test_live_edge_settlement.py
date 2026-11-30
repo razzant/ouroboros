@@ -485,3 +485,56 @@ def test_the_beyond_window_fact_claims_only_what_the_host_did_and_the_engine_rep
     fact = beyond_window_fact(host)
     assert fact and f"{window + 1000:,}" in fact and "Nothing was cut" not in fact
     assert ("last completed answer" in fact) is (status == "completed"), fact
+
+
+def test_the_retry_latch_opens_for_what_a_fresh_fit_could_use_and_only_for_that(host_world):
+    """After a refused or failed candidate (EDGEREV1 Astra 6, Neon F8, Carbon F5c, Opus F-E/O-2): a larger usable
+    window, a newer owner turn that frees an answered older one, an applied authored view, or an answer completed while
+    the candidate failed each count; a revision alone does not. An engine's one-shot renewal refused by the latch is
+    kept for the next completed answer."""
+    from ouroboros.context_budget import OWNER_WORDS_KIND, bound_host_row
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    host = host_world.host
+
+    def latched_call():
+        call = _call(host)
+        call.failed_preparation_revision, call.failed_preparation_snapshot = host._history_version, call.snapshot()
+        return call
+
+    host.messages[:] = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"},
+                        bound_host_row(OWNER_WORDS_KIND, "older owner " * 10000), {"role": "assistant", "content": "answered"}]
+    host._context_changed()
+    call = latched_call()
+    host._context_changed()  # a new revision, the same structure
+    assert call.request_renewal() is False
+    host.messages.append(bound_host_row(OWNER_WORDS_KIND, "new explicit owner words"))
+    host._context_changed()
+    assert call.request_renewal() is not False, "a newer owner turn frees the answered older one for the cut"
+
+    host._renewal_window = WindowRecord("route", input=WindowLimit(25000, "input", "accepted"), reserve=1000)
+    call = latched_call()
+    host._renewal_window = WindowRecord("route", input=WindowLimit(35000, "input", "accepted"), reserve=1000)
+    assert call.request_renewal() is not False, "a raised window, no history edit"
+
+    call = latched_call()
+    host._views_applied = getattr(host, "_views_applied", 0) + 1
+    assert call.request_renewal() is not False, "an applied authored view"
+
+    call = latched_call()
+    call.engine_renewal(False, 30)
+    assert not call.renewing and host.state.pop("refit_after_answer", None) is True, "kept for the next answer"
+
+    async def failed_while_answering():
+        call = _call(host)
+        call.preparing_snapshot = call.snapshot()
+        host.messages.append({"role": "assistant", "content": "an answer completed while the candidate failed"})
+        host._context_changed()
+
+        async def no_route():
+            raise OSError(65, "No route to host")
+        call.renewing, call.preparing = True, asyncio.create_task(no_route())
+        await asyncio.gather(call.preparing, return_exceptions=True)
+        await call.check_preparation()
+        call.release_first = False
+        assert call.request_renewal() is False, "latched on the structure at settlement, not at the request"
+    asyncio.run(failed_while_answering())
