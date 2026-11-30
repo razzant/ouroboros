@@ -434,7 +434,8 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         owner = response.get("source") in {"owner_ack", "legacy_owner_ceiling"}
         ceiling = {"max_output_tokens": int(response.get("max_output_tokens") or 0) if owner else 0,
                    "source": response.get("source") if owner else "none", "route_fp": response.get("route_fp", "")}
-    window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings)) if window is None else int(window)
+    window = (int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings, model=model)) if window is None
+              else int(window))
     evidence = ce.with_role_window(evidence, window)
     reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=evidence)
     if role in {"light", "deep_review"}:

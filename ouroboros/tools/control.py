@@ -173,21 +173,21 @@ _START_CHOICE_PARAMS = {
 # Facts SYSTEM holds in every mode, Nano included, stay there: the depth cap ("Depth bounds how DEEP delegation
 # goes") and "Runtime `data/` is never a `write_surface`"; genesis as the deliverable also has its own carriers.
 _SCHEDULE_SUBAGENT_DESCRIPTION = (
-    "One child, one objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
-    "chronicle drafts (accept/reject: chronicle_write); no commits, tool self-grants or identity/scratchpad. "
+    "Child: one objective; read the handoff (task_id). Writes own knowledge notes, memory marks, "
+    "chronicle drafts; no commits, tool self-grants or identity/scratchpad. "
     # The default child reads; only a write_surface value below makes it acting. Both words stay in this lead,
     # which is all a custom projection without parameter prose shows of that choice.
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
     "workspace_root: existing start folder (default: yours; omit for genesis; with external_workspace must match "
-    "write_root if both set; self_worktree needs a Git worktree root). Read-only input_files: file/git_range. "
+    "write_root if both set; self_worktree needs a Git worktree root). Only owner picks computer. Read-only input_files: file/git_range. "
     "ACTING write_surface: self_worktree isolates eligible Git files, uncommitted too (integrate_subagent_patch); "
     "external_workspace writes shared files (write_root, else workspace_root, else new Git tree); "
     "genesis: own empty durable Git repo. Private harness snapshots: integrate_delegated_patch. "
     "Non-acting sessions keep configured access in private evidence-only copies; access='readonly' forces read-only. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
     "Omit input_sources: normally shares room context, inherits declared; declared: deliberate blind starts only. "
-    "knowledge_notes: whole at first session start, even declared (API: knowledge_read addresses); later starts "
-    "reselect; []/omit: none. Cyber children inherit review/skill/runtime tools, bounded. Same-round starts run "
+    "knowledge_notes even declared: first session start=whole; API=knowledge_read addresses; "
+    "reselect; []/omit=none. Cyber children inherit review/skill/runtime tools, bounded. Same-round starts run "
     "concurrently. Cold parallel starts may cost a full prefix write if priced, either input. "
     "Native children message any task in their tree; name interim reports, recipients and when to stop. "
     "Continue: delegate_start(subagent_id=id, continue_from=run_id, prompt=''); work may repeat."

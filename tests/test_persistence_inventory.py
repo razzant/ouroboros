@@ -1052,13 +1052,24 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # (``ouroboros/sign_in_offers.py``: ``note`` and ``announce``), its own row.
 # 509 -> 513: POSIX letters door dir ``state/peer`` and its ``/tmp/ouroboros-peer-*/*`` fallback (``peer_channel``),
 # plus offline channel queue ``state/peer_links/*/queued`` and ``state/peer_links/*/queued/*.json`` (``peer_channel_queue``).
-EXPECTED_SCAN_PATHS = 513
+# 513 -> 530: the server-engine writers add remote engine, permission, held-file and workspace-return spellings.
+# The mirror spells its run folder and both shelves (final/live) through the tunnel's saved relative root.
+# The parameterized workspace capture no longer spells ``delegated_runs/*/*-*`` here: ``_fetch_manifest_files``
+# still writes before-<n> and after-<n> under the existing inventory row.
+EXPECTED_SCAN_PATHS = 530
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts
 # plausible. The constant-named files are the stage-2 sentinels: each one was
 # invisible to the scan while non-literal segments collapsed to ``*``.
 SENTINELS = frozenset({
+    "state/peer",
+    "tmp/ouroboros-peer-*/*",
+    "state/peer_links/*/queued",
+    "state/peer_links/*/queued/*.json",
+    "state/remote_engines/_facts/*/*",
+    "state/remote_engines/_facts/*/*/final",
+    "state/remote_engines/_facts/*/*/live",
     "settings.json",
     "state/state.json",
     "state/sign_in/clients.json",

@@ -580,7 +580,7 @@ returns plain ones there): the next Send is ordinary.
 and leaves with its room. From the top: the field (`Model or source`), while the room follows Main one line
 naming `Settings › Models`, Main's pin and a pick's effect (new tasks take it on Auto with its own window;
 running keep theirs), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
-offers the Main role, never agent sessions): one source's models at once, several under `All sources · Codex,
+offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph): one source's models at once, several under `All sources · Codex,
 OpenRouter + 7`. No row follows Main: every row is that route, Main's model included, and the one current now changes nothing.
 A row is one model through one source, however many accounts list it, never an account: the source, whether it is a
 subscription or paid by key (in its place the price a role's line says, §7, where the tier this pick
@@ -715,7 +715,9 @@ still attach, and a pointer that opens it from the field leaves the focus in the
 The dictation mic has a slot between the field and Send that takes no room until an
 engine is chosen. Contributed chips have a slot at the end of the capsule row that takes
 only the room the capsules leave (never a second line: the chips that do not fit fold
-into one "+N" whose list holds them) and steps aside with them.
+into one "+N" whose list holds them) and steps aside with them. A room has no engine choice of its own and the header
+no engine switch: a model a server engine answers says it after the model (`gpt-6.2-astra ·
+build-box`), never This computer, and yields last.
 
 ### The composer field
 
@@ -1736,6 +1738,17 @@ controls, until close. Escape, an outside press or leaving closes it; `Back to
 reading` returns to the passage left, reading its page again if it was let go, or
 to the present the reader was following. Navigation never changes the next message's
 recipient, opens another pane or manufactures activity.
+
+**A session on another computer** keeps confirmed engine policy apart from the local return receipt. Without confirmed permission, its file receipt remains visible, without session controls. Once one of a card's runs is
+elsewhere, each delegated row names the computer its recorded run names (never this computer by absence). Each session has
+its own Details, kept once it ended: `Runs on` (the server glyph and the computer, `stops no later than 18:53:07`,
+`deadline not confirmed yet`, an unknown state or refusal by its word), `If MacBook Pro goes silent` (`Stop after 15
+min` | `Finish on its own until 23:30`: the choice its engine confirmed; a press says `Applying…`, then why not or
+`Sent, not confirmed`; none once a Stop is asked), `Started by` and the files there (`size unknown`). `Let them go`
+confirms discard and names the loss of uncopied files. A stop time is conditional on the engine stopping every process; a group line
+promises what each does. While its computer is silent, a stop is unconfirmed or the engine is stopping it, its foot says
+so with the ring and the word (`Stop asked, not confirmed`, `Stopping`) and `Check status`, never colour alone
+(`web/modules/remote_sessions.js`). A Panic press marks only the sessions then known to it; a new session keeps its own controls.
 
 ### List editors
 
@@ -3201,7 +3214,11 @@ and quota-wait offer the same grouped menu. A returned subscription appears in t
 keyboard focus and a tap keep their source by value as rows arrive. In order: Subscriptions · models,
 API keys (one per enabled, credentialed connection, e.g. “OpenRouter” or “OpenRouter · Claude credits”,
 then a disabled pointer to Accounts; a saved “(no key)”, “(off)” or “(removed)” choice stays selectable),
-and Agents · sessions where supported. Each field reads suggestions from its selected source; any model id
+and Agents · sessions where supported. Main's editor alone (and a room's Model) adds `Remote engines`, each trusted
+computer's own models named where they answer (`On build-box · Codex`), a disconnected one saying so, and under it
+`If build-box is unreachable, Main tries: …` from its fallbacks, or that Main's next turn is refused; the confirming
+sheet says the same. An agent's computer is its Engine field, never its source. A selection survives every catalog
+arriving late. Each field reads suggestions from its selected source; any model id
 can be typed. The composer's Model capsule searches across sources, naming each row's source; place and circle fields also use the whole list. The
 stored spellings (`provider::model`, `claudexor::source=model`,
 `harness=model`) are serialization authored by the editor: never required from
@@ -3248,10 +3265,15 @@ Stored or edited values remain intact.
 
 Review & start computes the skipped model and reviewer steps before showing
 Summary. After a failed automatic setup, an explicit recovery action prepares
-all reviewers on the selected Main model, including its account and processing
-choice. It is disclosed as one model for every review, not diversity.
-Summary shows it before a separate Start saves it; later manual edits stay
-authoritative. Completion without the automatic preset
+the reviewers. Its name says what it does (Skip agent defaults), never a result
+setup cannot know before the press; its note afterwards says what it did: it
+kept the reviewers of a saved agent list and otherwise chose the selected Main
+model for them, disclosed as one model for every review, not diversity. Summary
+shows the result before a separate Start saves it. For a session or a
+subscription model, a reviewer's row also names the computer it runs on and
+its subscription account (the pin, else Auto); a model paid by key or the
+local one names neither. Later manual edits stay authoritative. Completion
+without the automatic preset
 leaves later configuration to Settings. Summary leads with the first hour's choices, one row each in the rail's
 order: connections, Main by source and model (a pinned account too), Access, Consciousness where offered, Skills with
 Change, the limits; where a first state is to come its copy says Start also begins the first conversation. One
@@ -3372,6 +3394,43 @@ call or wake, to new tasks, after restart, on the local model's restart; while a
 values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
 network, turning automatic grants on and a removal ask first. An editor of several fields and the owner's rules
 keep their own Save.
+
+**Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
+Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this
+computer. Add engine stands in its list's head. This computer (`Built-in` with its engine's state as Accounts reads it),
+each saved server engine (one server glyph; `Ready · accounts for Claude Code and Codex`) and the engines not built
+(`Claudexor app`, `Your other Ouroboros`, a `Soon` chip, secondary ink, no door) are heads. `Ready` means Check found
+the engine fit for sessions, not just a tunnel (`Connected`) or a switched-off engine (`Off`). An enabled account is not a verified login. `Default engine for agents` is a separate strip under the order sentence, `Who
+decides where it runs: a request in chat first, then the agent, then Settings.`, which an agent's `Engine` field under Source repeats. Its Save applies the form and engine together or keeps both as a draft on refusal.
+Add engine checks a host from ~/.ssh/config or user@host: the connection, the engine and whether it keeps a deadline
+by stopping the session's Linux cgroup (else it refuses and names why), the accounts there; an empty server offers
+`Install Claudexor` under what Claudexor's own preflight read (address, machine, system user, version, folder),
+one press without admin rights, then Check. Only a Linux runtime with the default home and no running engine gets
+a start command. Check before sign-in; unread stays unknown. An interrupted install reports known facts and offers Check again.
+Then `What a session there receives` with its recipient as Check proved it (user@host and the engine's store), `I
+trust <name> with this`, a test session, and `Add engine` once it answered; the trust is bound to that store and
+covers agents' sessions: their memory can include other rooms', and the card says that Main, a room's or a work's own
+model and the roles that follow Main send there only what is confirmed when they are chosen. An engine's page: `Accepts new
+sessions`, its state with Check, Accounts there, `What goes there` (its `Review what goes there` shows what Main and
+the roles that follow it already route there with no consent, and confirms it), its connection fields, Disconnect and Remove
+(`web/modules/settings_engine_connections.js`, `settings_computers.js`).
+
+**What goes to a server engine** (`web/modules/recipient_disclosure.js`; rules: `ouroboros/remote_recipients.py`) is
+said before it is saved, in the server's own words, never a guess of the page, and only what this change starts
+sending. Each recipient is a head (label · user@host · engine home), `Provider there: <source>` and `Engine store
+…xxxxxx`, a native disclosure that shows the whole store ID; then one line per thing that starts going there (Main
+with the rooms that follow it now, a role with no model of its own, a room, this work's role or its checks) and what
+it carries. Main's `Change Main` sheet carries it under the route's facts; elsewhere the shared confirm dialog (`What
+goes to a server engine`) asks: a room's pick, a work card's model and a wait card's switch (`Confirm and switch`),
+the first-run Start, a Settings save, a trust, a role returning to following Main. When Safety's checks would move
+there, `Where Safety checks actions` offers `Keep the checker it has now · <model>` and `Send its checks there too`,
+each only where it is open (else disabled, its reason under it), with what is known of that checker (set here,
+missing, or unknown); a checker on a server stays only while its checks are confirmed there, and Main's sheet saves
+`Send` through Safety's own owner settings. With neither open the dialog only explains and OK saves nothing.
+Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
+changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
+server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other
+rooms stay where they are.`; its confirmation names that room alone.
 
 **More and Advanced.** A page's rare rows fold under one `More` that names what it holds; what an install rarely
 changes is Host computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal
@@ -3956,7 +4015,12 @@ failed read says so on that line, a place gone since disables its row; an own wa
 `Dashboard ›`, `Costs ›` while the allowance is the next step and no held wake's block says so,
 and, during a campaign, `Evolution ›`
 (`web/modules/consciousness_status.js`). Evolve and Review live in Dashboard › Evolution (`Run review…` opens
-`/review`'s picker). In Main and Project, the bar has no continuous backing strip:
+`/review`'s picker).
+**A computer that stops answering** is said under the bar, in flow, its height reserved so nothing is covered, on the
+product's floating surface: the server glyph, `build-box unreachable since 18:38 · its engine promised to stop this
+work by 18:53, in 11 min; not confirmed` and Check; after Panic, a line per computer, `2 sessions on build-box: stop
+asked, not confirmed; 1 allowed to finish on their own; the last stops no later than 23:30:00` (`web/modules/remote_sessions.js`).
+In Main and Project, the bar has no continuous backing strip:
 the title and status share one floating capsule (`--chip-float`, non-shrinking
 mark and caret with inline inset), and each command is its own floating capsule
 (owner 21.10). No band, mask or clip is drawn under or between them, so the capsules float over the transcript

@@ -233,7 +233,7 @@ def test_subscription_requires_fresh_typed_upstream_observation(monkeypatch, fac
     if fact != "absent":
         catalog["provenance"] = "local_cache" if fact == "local" else "provider_http"
     monkeypatch.setattr(llm_claudexor, "model_catalog", lambda *a, **kw: catalog)
-    monkeypatch.setattr("ouroboros.model_slots.model_role_option", lambda *a: "profile-a")
+    monkeypatch.setattr("ouroboros.model_slots.model_role_option", lambda *a, **kw: "profile-a")
     assert bool(transport.upstream_transport_reachable(None, "claudexor::codex=test", timeout=3)) is (fact == "upstream")
 
 

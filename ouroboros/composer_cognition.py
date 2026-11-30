@@ -259,10 +259,15 @@ def _update_room(drive_root: Any, project_id: str, change) -> Any:
 
 
 def update_project_model_choice(drive_root: Any, project_id: str, choice: Mapping[str, Any]) -> tuple[dict, dict]:
-    """Save just this room's model choice; its processing tier stays."""
+    """Save just this room's model choice; its processing tier stays. Every door (the composer, a request in chat)
+    writes here: a model of its own on a server engine is judged on the row as this write reads it, and the owner's
+    consent lands in the same write (``remote_recipients.judge_room_choice``)."""
+    from ouroboros.remote_recipients import judge_room_choice
+
     current = normalize_model_choice(choice)
 
     def change(project: dict) -> tuple[dict, dict]:
+        judge_room_choice(project, current)  # refuses before anything changes
         previous = project_model_choice(project)
         project.pop("model_choice_copied", None)  # every write here is a choice made for this room
         if current == MAIN_REFERENCE:

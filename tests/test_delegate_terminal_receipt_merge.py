@@ -326,6 +326,10 @@ STAGED_A = {"kind": "task_source", "root": "artifact_store", "size": 3, "sha256"
             "task_id": "stager", "complete": True}
 STAGED_B = {**STAGED_A, "sha256": "b" * 64,
             "path": f"source_handles/tool_results/delegated-run-run-a-{'b' * 64}.json"}
+OBSERVED_A = {"sha256": "c" * 64, "complete": True, "content_kind": "terminal_observation"}
+OBSERVED_B = {**OBSERVED_A, "sha256": "d" * 64}
+BARE = {"primary_output": {"bytes": 15, "truncated": False}}  # the custody row's locator before its facts' copy
+FOLDER = {**BARE, "run_dir": "/mirror/final/run-a"}  # ... and once the local copy of the run's remote facts is recorded
 
 
 def _receipt(run_id, **facts):
@@ -363,6 +367,33 @@ def test_a_missing_locator_never_rewrites_and_a_carried_one_wins(tmp_path):
                                other_staged_outputs=[other])
     raw = _stored(tmp_path, TASK)
     assert record(tmp_path, TASK, _audit(_receipt("run-a", staged_output=STAGED_A))) is False
+    assert _stored(tmp_path, TASK) == raw
+
+
+@pytest.mark.parametrize("addressed", [False, True])
+def test_a_later_audit_keeps_the_run_folder_published_beside_the_same_observation_only(tmp_path, addressed):
+    """An audit's own locator replaces the stored one whole, so an audit read before the local copy of the run's remote
+    facts was recorded, landing after the refresh that published its folder, would take the folder out again: the
+    same terminal observation keeps it, another never takes it, and an audit that names a folder of its own wins."""
+    record = delegate_terminal.record_terminal_reconciliation
+    _seed(tmp_path, _audit(_receipt("run-a", engine_locator=FOLDER, terminal_observation=OBSERVED_A,
+                                    staged_output=STAGED_A)))
+    raw = _stored(tmp_path, TASK)
+    older = _audit(_receipt("run-a", engine_locator=BARE, terminal_observation=OBSERVED_A))
+    assert record(tmp_path, TASK, older, addressed=addressed) is False
+    assert _stored(tmp_path, TASK) == raw
+    other = _audit(_receipt("run-a", engine_locator=BARE, terminal_observation=OBSERVED_B))
+    assert record(tmp_path, TASK, other, addressed=addressed) is True
+    (row,) = load_task_result(tmp_path, TASK)["delegate_terminal_reconciliation"]["terminal_runs"]
+    assert row == _receipt("run-a", engine_locator=BARE, terminal_observation=OBSERVED_B, staged_output=STAGED_A,
+                           other_terminal_observations=[OBSERVED_A])
+    newer = _audit(_receipt("run-a", engine_locator={**BARE, "run_dir": "/mirror/final/run-a-2"},
+                            terminal_observation=OBSERVED_B))
+    assert record(tmp_path, TASK, newer, addressed=addressed) is True
+    raw = _stored(tmp_path, TASK)
+    (row,) = raw[1]["delegate_terminal_reconciliation"]["terminal_runs"]
+    assert row["engine_locator"]["run_dir"] == "/mirror/final/run-a-2"
+    assert record(tmp_path, TASK, other, addressed=addressed) is False  # an older audit of the same observation
     assert _stored(tmp_path, TASK) == raw
 
 
@@ -414,3 +445,43 @@ def test_the_result_writer_floor_keeps_every_published_digest(tmp_path):
     assert stored["delegated_runs_unreconciled"] == failed["unreconciled"]
     assert TASK in obligations.members(tmp_path, "delegated_runs")
     assert (stored["status"], stored["reason_code"]) == ("failed", "tool_failure")
+
+
+ANSWER_A = {**STAGED_A, "terminal_sha": OBSERVED_A["sha256"]}  # answer A, named by the observation it materializes
+
+
+@pytest.mark.parametrize("addressed", [False, True])
+@pytest.mark.parametrize("locator", [None, BARE], ids=["no_locator", "settlement_locator"])
+def test_a_newer_observation_never_takes_the_folder_of_the_answer_kept_from_an_earlier_one(
+        tmp_path, addressed, locator):
+    """Answer A was published beside its observation A with the folder its read mirrored. Then observation B of the
+    same run is read and the write of what that read mirrored is refused, so the audit names B, no folder of its own
+    (no locator at all, or the settlement's alone) and the answer it still presents, A, by A's observation. The
+    finished task's reader shows B without A's folder and answer A with its own; a repeat changes nothing, and once
+    B's own answer and folder land, answer A keeps its folder among the earlier outputs."""
+    from ouroboros.tools.control_task_results import _subtask_outcome_summary
+
+    record, folder = delegate_terminal.record_terminal_reconciliation, FOLDER["run_dir"]
+    _seed(tmp_path, _audit(_receipt("run-a", engine_locator=FOLDER, terminal_observation=OBSERVED_A,
+                                    staged_output=STAGED_A)))
+    newer = _audit(_receipt("run-a", terminal_observation=OBSERVED_B, staged_output=ANSWER_A,
+                            **({"engine_locator": locator} if locator else {})))
+    assert record(tmp_path, TASK, newer, addressed=addressed) is True
+    (row,) = load_task_result(tmp_path, TASK)["delegate_terminal_reconciliation"]["terminal_runs"]
+    assert row == _receipt("run-a", terminal_observation=OBSERVED_B, staged_output={**ANSWER_A, "run_dir": folder},
+                           other_terminal_observations=[OBSERVED_A], **({"engine_locator": locator} if locator else {}))
+    raw = _stored(tmp_path, TASK)
+    assert record(tmp_path, TASK, newer, addressed=addressed) is False and _stored(tmp_path, TASK) == raw
+    summary = json.loads(_subtask_outcome_summary(load_task_result(tmp_path, TASK)))
+    (shown,) = summary["delegated_custody"]["terminal_runs"]
+    assert shown["terminal_observation"]["sha256"] == OBSERVED_B["sha256"]
+    assert "run_dir" not in (shown.get("engine_locator") or {})  # B never shows A's folder
+    assert (shown["staged_output"]["sha256"], shown["staged_output"]["terminal_sha"],
+            shown["staged_output"]["run_dir"]) == (STAGED_A["sha256"], OBSERVED_A["sha256"], folder)
+    own = {**BARE, "run_dir": "/mirror/final/run-a-b"}
+    assert record(tmp_path, TASK, _audit(_receipt("run-a", engine_locator=own, terminal_observation=OBSERVED_B,
+                                                  staged_output=STAGED_B)), addressed=addressed) is True
+    (row,) = load_task_result(tmp_path, TASK)["delegate_terminal_reconciliation"]["terminal_runs"]
+    assert row["engine_locator"] == own and row["staged_output"] == STAGED_B
+    assert row["other_staged_outputs"] == [{**ANSWER_A, "run_dir": folder}]
+    assert row["other_terminal_observations"] == [OBSERVED_A]

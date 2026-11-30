@@ -378,6 +378,13 @@ def _periodic_supervisor_maintenance(
                                           (pathlib.Path(DATA_DIR), duty.name, duty.latch, stop_event))
             else:
                 _duty_busy(duty.latch, BODY_MAINTENANCE_INTERVAL_SEC)
+    try:  # once a remote session holds a permission, it renews on its own light rhythm, never behind a transfer
+        from ouroboros.remote_deadline import ensure_renewer
+        ensure_renewer()  # a listing of the live records' index each tick, never the sessions' history
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning("Remote permission renewal could not start", exc_info=True)
     # The host accepts a saved cold request while its actor is still RUNNING;
     # waiting for the park event would make release and acceptance wait on each other.
     from supervisor.active_activity import get_direct_activity_registry
@@ -542,8 +549,9 @@ def _retry_latched_daemon_start() -> None:
         log.warning("Owned daemon retry after latch release failed unexpectedly", exc_info=True)
 
 
-def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) -> None:
-    """Settle or cancel delegated runs whose owning task is gone (startup + tick)."""
+def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None, remote_engines: bool = True) -> None:
+    """Settle or cancel delegated runs whose owning task is gone (startup + tick). The boot pass reaches no remote
+    engine (``remote_engines=False``): the periodic sweep, off the loop, does after readiness."""
     try:
         from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
         from ouroboros.delegate_custody import reconcile_orphaned_runs
@@ -567,7 +575,7 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) 
             gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
                                      else ensure_owned_gateway(admission_wait_sec=0)),
             recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
-            replay_pending=running, observe_pending=running,
+            replay_pending=running, observe_pending=running, remote_engines=remote_engines, attach_remote=running,
         )
         if outcomes:
             log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
@@ -1015,7 +1023,7 @@ def _startup_custody_sweep() -> None:
         settle_task_scopes(DATA_DIR, _live_task_ids)
     except Exception:
         log.debug("Task scope startup sweep failed", exc_info=True)
-    _reconcile_delegated_runs(_live_task_ids)
+    _reconcile_delegated_runs(_live_task_ids, remote_engines=False)  # a boot never waits on SSH
     try:
         # D1a boot backfill, ONCE per generation and AFTER the orphan reconcile
         # (so this generation's settlements are already visible to the audit):

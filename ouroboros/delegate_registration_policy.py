@@ -215,6 +215,10 @@ def ephemeral_scope(gateway: Any, *, thread: bool = False) -> bool:
     return engine_at_least(str(getattr(gateway, "engine_version", "") or ""), floor)
 
 
+def _uses_ephemeral_scope(gateway: Any, *, minted: bool = False, thread: bool = False) -> bool:
+    return bool((minted or getattr(gateway, "stages_workspace", False)) and ephemeral_scope(gateway, thread=thread))
+
+
 def resolve_registration(gateway, scope_root: str, execution_root: str, access: str, *, minted: bool = False,
                          thread: bool = False, resolution=None, before_lookup=None, before_post=None):
     """Register (or adopt) the scope root and decide the markers in one step.
@@ -237,8 +241,8 @@ def resolve_registration(gateway, scope_root: str, execution_root: str, access: 
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     version = str(getattr(gateway, "engine_version", "") or "")
-    if minted and ephemeral_scope(gateway, thread=thread):
-        return "", "", False, True
+    if _uses_ephemeral_scope(gateway, minted=minted, thread=thread):
+        return "", "", False, True  # a remote engine runs only its staged copy of a root (``remote_workspace``)
     persistent = persistent_registration(execution_root, access)
     register = getattr(gateway, "project_registration", None)
     receipt = getattr(gateway, "project_registration_receipt", None)
@@ -309,10 +313,10 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
 
     engine, folder, prepared = engine_facts(gateway), used_workspace or execution_root, False
     prepare_workspace_use(drive, gateway, folder, engine, invocation_id, preparation)
-    if minted and ephemeral_scope(gateway, thread=thread):
-        return "", "", persistent, True, None
     if bound_project_id:  # a continued thread already owns its scope; never register a substitute
         project_id, owned_id, stable, ephemeral, resolution = bound_project_id, "", True, False, bound_resolution
+    elif _uses_ephemeral_scope(gateway, minted=minted, thread=thread):
+        return "", "", persistent, True, None
     else:
         stable = persistent or persistent_registration(execution_root, access)
         with contextlib.ExitStack() as held:
@@ -328,7 +332,8 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
 
             resolution = {"removal_stamp": registration_revision(drive), **engine}
             project_id, owned_id, _, ephemeral = resolve_registration(gateway, root, execution_root, access,
-                resolution=resolution, before_lookup=before_lookup, before_post=None if stable else before_post)
+                minted=minted, thread=thread, resolution=resolution,
+                before_lookup=before_lookup, before_post=None if stable else before_post)
             if owned_id and not stable:  # created: its duty, then its preparation, before the fence lets go
                 changed = engine != engine_facts(resolution)
                 if not owe_registration(drive, project_id, resolution, task_id=task_id, invocation_id=invocation_id,
@@ -971,7 +976,7 @@ STARTED_OPTION_FIELDS = ("effort", "processing_preference", "row_effort", "row_p
 # finished run back into the orphan sweep (which would cancel it).
 STARTED_PROGRESS_FLAGS: Tuple[str, ...] = (
     "ledger_recorded", "settled", "containment_disclosed", "unread_disclosed",
-    "output_artifact", "output_complete", "output_sha", "output_consumed", "output_source",
+    "output_artifact", "output_complete", "output_sha", "output_consumed", "output_source", "output_run_dir",
     "patch_captured", "patch_manifest_sha", "patch_disposed", "patch_disposed_by", "patch_result_lost", "patch_apply_pending",
     "superseded_by")
 # The closing facts SETTLED wrote (and the fault CONTAINMENT_FAULT recorded): a later

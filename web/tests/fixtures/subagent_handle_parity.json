@@ -1,5 +1,5 @@
 {
-  "_comment": "One table, two implementations: ouroboros.configured_subagents (subagent_handle, roster_handles, validate_unique_engines) and web/modules/route_editor_primitives.js (subagentHandle, rosterHandles, sameEngineAs). 'global_processing' is the inherited OUROBOROS_PROCESSING_PREFERENCE the roster is read under ('' when absent); 'handle' is a pure function of ONE row's EFFECTIVE facts with baselines (full access, standard processing) omitted; 'roster' is the label the live roster shows (twins get ~<stored id>); 'same_engine_as' is the index of the earlier row a save refuses this row against (null = accepted). 'snapshots' are frozen task snapshots and history identities (Python only: the browser never reads one) - a record is named from its OWN facts, so a pre-access snapshot is named by the workspace_write it actually ran with.",
+  "_comment": "One table, two implementations: ouroboros.configured_subagents (subagent_handle, roster_handles, validate_unique_engines) and web/modules/route_editor_primitives.js (subagentHandle, rosterHandles; sameEngineAs over agent_computer_field.js comparisonRow, the editor's save rule). 'global_processing' is the inherited OUROBOROS_PROCESSING_PREFERENCE the roster is read under ('' when absent); 'handle' is a pure function of ONE row's EFFECTIVE facts with baselines (full access, standard processing) omitted; 'roster' is the label the live roster shows (twins get ~<stored id>); 'same_engine_as' is the index of the earlier row a save refuses this row against (null = accepted). 'snapshots' are frozen task snapshots and history identities (Python only: the browser never reads one) - a record is named from its OWN facts, so a pre-access snapshot is named by the workspace_write it actually ran with.",
   "rosters": [
     {
       "case": "one bare API row: the handle is the target as stored",
@@ -409,6 +409,74 @@
           "handle": "moonshotai/kimi-k3",
           "roster": "moonshotai/kimi-k3",
           "same_engine_as": null
+        }
+      ]
+    },
+    {
+      "case": "where a session runs is its identity: the owned engine and a remote engine differ; a PR-era declared workspace stays in the handle but places nothing, so a save refuses it as a twin of the same engine and account",
+      "global_processing": "",
+      "items": [
+        {
+          "subagent_id": "local",
+          "recommended_use": "",
+          "route": {
+            "kind": "agent_session",
+            "target_id": "codex=gpt-6-remote"
+          }
+        },
+        {
+          "subagent_id": "copy",
+          "recommended_use": "",
+          "route": {
+            "kind": "agent_session",
+            "target_id": "codex=gpt-6-remote",
+            "engine": "vps",
+            "credential_profile_id": "remote-main"
+          }
+        },
+        {
+          "subagent_id": "inplace",
+          "recommended_use": "",
+          "route": {
+            "kind": "agent_session",
+            "target_id": "codex=gpt-6-remote",
+            "engine": "vps",
+            "workspace": "/srv/project",
+            "credential_profile_id": "remote-main"
+          }
+        },
+        {
+          "subagent_id": "twin",
+          "recommended_use": "",
+          "route": {
+            "kind": "agent_session",
+            "target_id": "codex=gpt-6-remote",
+            "engine": "vps",
+            "workspace": "/srv/project",
+            "credential_profile_id": "remote-main"
+          }
+        }
+      ],
+      "expected": [
+        {
+          "handle": "codex=gpt-6-remote",
+          "roster": "codex=gpt-6-remote",
+          "same_engine_as": null
+        },
+        {
+          "handle": "codex=gpt-6-remote/on:vps/@remote-main",
+          "roster": "codex=gpt-6-remote/on:vps/@remote-main",
+          "same_engine_as": null
+        },
+        {
+          "handle": "codex=gpt-6-remote/on:vps:/srv/project/@remote-main",
+          "roster": "codex=gpt-6-remote/on:vps:/srv/project/@remote-main~inplace",
+          "same_engine_as": 1
+        },
+        {
+          "handle": "codex=gpt-6-remote/on:vps:/srv/project/@remote-main",
+          "roster": "codex=gpt-6-remote/on:vps:/srv/project/@remote-main~twin",
+          "same_engine_as": 1
         }
       ]
     }

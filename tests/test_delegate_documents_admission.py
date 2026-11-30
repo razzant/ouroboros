@@ -18,7 +18,8 @@ from tests._delegated_transport_shared import (  # noqa: F401
     _owned_gateway_uses_each_test_transport,
     _select_transport_access,
 )
-from tests.test_delegate_documents import _HARNESS, BRIEF, STORE, DocumentEngine
+from tests._delegate_documents_shared import BRIEF, STORE, DocumentEngine
+from tests.test_delegate_documents import _HARNESS
 from tests.test_scheduled_effort_intent import _admit, _restore, runtime  # noqa: F401
 
 _SELECTION = ("attachment_paths", "attachment_import", "document_import_intent")
