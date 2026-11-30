@@ -50,7 +50,7 @@
           "route": {
             "kind": "agent_session",
             "target_id": "claude=claude-opus-5",
-            "credential_profile_id": "mironov"
+            "credential_profile_id": "mineral"
           },
           "effort": "high",
           "access": "workspace_write",
@@ -79,8 +79,8 @@
           "same_engine_as": null
         },
         {
-          "handle": "claude=claude-opus-5/high/workspace_write/@mironov/fast",
-          "roster": "claude=claude-opus-5/high/workspace_write/@mironov/fast",
+          "handle": "claude=claude-opus-5/high/workspace_write/@mineral/fast",
+          "roster": "claude=claude-opus-5/high/workspace_write/@mineral/fast",
           "same_engine_as": null
         },
         {

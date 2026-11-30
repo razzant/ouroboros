@@ -27,7 +27,7 @@ def _envelope() -> dict:
                 "harness": "claude",
                 "credential_route": "local",
                 "plan_label": "Max",
-                "subject_id": "mironov",
+                "subject_id": "mineral",
             },
             "freshness": "fresh",
             "source": "claude_oauth_usage",
