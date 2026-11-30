@@ -148,6 +148,29 @@ def test_surface_sheets_carry_no_near_white_ink():
     assert not leftovers, "near-white literals outside the token sheet:\n" + "\n".join(leftovers)
 
 
+def _plate_faults(css: str, part: str = ".ui-icon-button") -> list[str]:
+    """The themes in which a part's resting plate is the paint of the objects it lies on (the float and object
+    surfaces), so the plate, and the round button it draws, is not there."""
+    plate = re.search(r"(?:^|[;\s])background\s*:\s*var\((--[\w-]+)\)", "".join(body for selector, body in _rules(css) if selector == part))
+    if not plate:
+        return [f"{part} has no plate"]
+    dark = _palette_values(css, ":root")
+    themes = {"dark": dark, "light": {**dark, **_palette_values(css, ':root[data-theme="light"]')}}
+    return [f"{theme}: {plate.group(1)} is {palette.get(plate.group(1))}, as {surface} is"
+            for theme, palette in themes.items() for surface in ("--surface-float", "--surface-object")
+            if palette.get(plate.group(1)) == palette.get(surface)]
+
+
+def test_a_round_icon_buttons_plate_reads_on_its_object_in_both_themes():
+    """A staged file's × is a round button inside the staged capsule (owner's choice of 27.11.2026, #4374 item 7); a
+    plate in the capsule surface is the capsule's own white in the light theme. The specimen is that plate."""
+    ui = _read("web/ui.css")
+    assert _plate_faults(ui) == []
+    capsule = re.sub(r"(\.ui-icon-button\s*\{[^}]*?background\s*:\s*)var\(--[\w-]+\)", r"\1var(--surface-capsule)", ui, count=1)
+    assert _plate_faults(capsule) == ["light: --surface-capsule is #ffffff, as --surface-float is",
+                                      "light: --surface-capsule is #ffffff, as --surface-object is"]
+
+
 # ---- Screens before the interface (#1111): what paints before, or outside, the page that reads the choice ----
 
 def _constant(rel: str, name: str) -> str:

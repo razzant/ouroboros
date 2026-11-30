@@ -134,11 +134,23 @@ _COMPOSER_GEOMETRY = """() => {
     const view = window.innerWidth;
     const box = sel => { const n = document.querySelector(sel); const r = n && n.getBoundingClientRect();
         return r && { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const strip = document.getElementById('chat-attachment-preview').getBoundingClientRect();
+    const staged = [...document.querySelectorAll('#chat-attachment-preview .attach-badge')];
+    const meets = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
     return {
-        badges: [...document.querySelectorAll('#chat-attachment-preview .attach-badge')].map(n => {
+        badges: staged.map(n => {
             const r = n.getBoundingClientRect(); return { left: r.left, right: r.right, name: n.textContent.trim() }; }),
-        removes: [...document.querySelectorAll('#chat-attachment-preview .attach-remove')].map(n => {
-            const r = n.getBoundingClientRect(); return { width: r.width, height: r.height, right: r.right }; }),
+        // Each × of a capsule the strip shows whole, as a finger meets it: the points 21px out from its centre each
+        // way are still the × (a touch minimum's reach that the strip clips nowhere), and that reach meets no other file.
+        reaches: staged.filter(n => { const r = n.getBoundingClientRect(); return r.top >= strip.top && r.bottom <= strip.bottom; })
+            .map(n => {
+                const remove = n.querySelector('.attach-remove'), r = remove.getBoundingClientRect();
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                const reach = { left: x - 22, right: x + 22, top: y - 22, bottom: y + 22 };
+                return { hits: [[x - 21, y], [x + 21, y], [x, y - 21], [x, y + 21]]
+                    .map(([px, py]) => remove.contains(document.elementFromPoint(px, py))),
+                    covers: staged.filter(o => o !== n && meets(o.getBoundingClientRect(), reach)).length };
+            }),
         send: box('#chat-send'), input: box('#chat-input'), view, height: window.innerHeight,
         hint: document.getElementById('chat-input').enterKeyHint,
     };
@@ -193,8 +205,9 @@ def test_phone_composer_touch_removal_ime_failed_upload_and_cleanup(direct_serve
             assert geometry["send"] and 0 <= geometry["send"]["left"] and geometry["send"]["right"] <= geometry["view"], geometry["send"]
             assert geometry["send"]["bottom"] <= geometry["height"] and geometry["input"]["bottom"] <= geometry["height"], geometry
             assert geometry["hint"] == "send", "the touch keyboard's Enter is labelled Send"
-            if engine == "chromium":  # coarse-pointer emulation: a finger-sized remove target
-                assert all(r["width"] >= 36 and r["height"] >= 36 for r in geometry["removes"]), geometry["removes"]
+            if engine == "chromium":  # coarse-pointer emulation: a finger-sized remove target, whole inside the strip
+                reaches = geometry["reaches"]
+                assert reaches and all(all(r["hits"]) and not r["covers"] for r in reaches), reaches
             _phone_fits(page, f"{engine} phone, six staged files")
             thumbs = page.eval_on_selector_all("#chat-attachment-preview .attach-thumb", "els => els.map(e => e.src)")
             assert len(thumbs) == 3 and all(src.startswith("blob:") for src in thumbs), thumbs
