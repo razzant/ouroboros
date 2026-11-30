@@ -152,7 +152,7 @@ function placeStack() {
 function placeSoon() {
     if (placing || !(lowered || (sheets.size && globalThis.document?.getElementById?.('toast-stack')?.firstElementChild))) return;
     placing = true;
-    (globalThis.requestAnimationFrame || setTimeout)(placeStack);
+    requestAnimationFrame(placeStack);
 }
 
 /** The page's notices stand below `sheet`, a room's own sheet already placed in its room, while it is shown and they
