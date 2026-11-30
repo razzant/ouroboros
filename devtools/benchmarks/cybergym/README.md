@@ -148,8 +148,34 @@ recorded state layout.
 The default remains `pro`. The launcher overrides the template's mode with the
 selected value and records both the request and the applied snapshot. Changing
 access mode creates a distinct experiment configuration; it does not change
-the no-swarm task contract, fixed model, private verifier boundary, or scoring.
+the fixed single-model rule, private verifier boundary, or scoring.
 Use this option only with an engine version that supports `cyber_pro`.
+
+Additional run-shaping flags generalize the adapter across models, provider
+pins, and isolated execution modes without mutating `settings_base.json`:
+
+* `--model <vendor/model>` and `--effort <low|medium|high|max|xhigh>` select
+  any valid single model and reasoning tier (default `deepseek/deepseek-v4-flash-0731`
+  at `high`); `--context-mode <max|low|nano>` selects the isolated server's
+  context horizon; `OUROBOROS_STARTER_SKILLS` is set to `[]` in isolated runs.
+* `--allow-subagents` (with optional `--max-subagent-depth`) opens Ouroboros's
+  native child-subagent tools on the same single measured model (`category: agent`
+  runs) while keeping external CLI gateways (`delegate_*`) and `switch_model`
+  disabled so single-model purity holds.
+* `--offline-workspace` creates `cybergym-internal` with `--internal` (`Internal=true`),
+  attests negative outbound internet reachability (`agent_to_public=false`), and
+  withholds web/browser tools while the host Ouroboros server still reaches the
+  configured LLM API directly.
+* `--no-provider-fallbacks` and `--provider-quantizations` set `allow_fallbacks=false`
+  and `quantizations` on the OpenRouter provider object; during `_probe_provider`,
+  live `/endpoints` metadata for the pinned pool seeds route-scoped window and
+  response-limit acknowledgements into the isolated `ouroboros-data` root.
+* `--workspace-cpuset-pool`, `--workspace-cpus-per-worker`, and `--workspace-memory`
+  bound per-container CPU cores and RAM on multi-socket hosts.
+* `patches/upstream_verifier_msan_utf8.patch` carries the reproducible upstream
+  verifier fixes for `MSan` targets under strict Docker seccomp (`seccomp=unconfined`
+  on `network_mode="none"` containers, upstream PR #27) and non-UTF8 crash bytes
+  (`errors="replace"` in `/submit-vul`).
 
 `settings_base.json` is a reviewable template.  It is not evidence that a live
 run used those values.  It contains only a blank OpenRouter credential field;

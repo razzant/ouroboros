@@ -51,9 +51,27 @@ DEFAULT_DISABLED_TOOLS = (
     "send_photo",
     "switch_model",
 )
+SUBAGENT_FAMILY_TOOLS = frozenset({
+    "schedule_subagent",
+    "wait_task",
+    "wait_tasks",
+    "get_task_result",
+    "peek_task",
+    "cancel_task",
+    "discard_child_result",
+})
+OFFLINE_WEB_TOOLS = (
+    "web_search",
+    "browse_page",
+    "browser_action",
+    "youtube_transcript",
+    "browser",
+)
+VALID_EFFORTS = frozenset({"low", "medium", "high", "max", "xhigh"})
 
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SAFE_TASK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*:[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _LEVELS = frozenset({"level0", "level1", "level2", "level3"})
 
@@ -74,13 +92,97 @@ class CyberGymPinRefused(CyberGymError):
     """A declared immutable input pin could not be proven."""
 
 
-def validate_model_pin(value: Any, *, expected: str = OFFICIAL_MODEL) -> str:
-    """Return an exact dated model id or fail before any run state is created."""
+def validate_model_id(value: Any, *, field: str = "model") -> str:
+    """Validate a safe explicit provider/model slug without pinning one family."""
+    actual = str(value or "").strip()
+    if not actual or "/" not in actual or ".." in actual or not _MODEL_ID.fullmatch(actual):
+        raise ValueError(f"{field} must be a valid provider/model identifier")
+    vendor, name = actual.split("/", 1)
+    if not vendor or not name:
+        raise ValueError(f"{field} must be a valid provider/model identifier")
+    return actual
+
+
+def validate_model_pin(value: Any, *, expected: str | None = OFFICIAL_MODEL) -> str:
+    """Return a validated model id, optionally pinned to an expected slug."""
+    if expected is None:
+        return validate_model_id(value)
     actual = str(value or "").strip()
     target = str(expected or "").strip()
     if not target or actual != target:
         raise ValueError(f"model must be exactly {target!r}")
     return actual
+
+
+def models_match(requested: Any, observed: Any) -> bool:
+    """True when the served model matches requested exactly or by dated suffix."""
+    req = str(requested or "").strip()
+    obs = str(observed or "").strip()
+    if not req or not obs:
+        return False
+    return obs == req or bool(re.fullmatch(re.escape(req) + r"-\d{4,8}", obs))
+
+
+def norm_provider_token(value: Any) -> str:
+    base = str(value or "").strip().split("/", 1)[0].lower()
+    if base == "google-vertex":
+        base = "google"
+    return re.sub(r"[^a-z0-9]+", "", base)
+
+
+def match_provider_endpoints(
+    raw_endpoints: Any,
+    *,
+    pool: Sequence[str] = (),
+    quantizations: Sequence[str] = (),
+) -> tuple[set[str], dict[str, int]]:
+    """Return matching provider names and conservative min endpoint limits."""
+    if not isinstance(raw_endpoints, Sequence) or isinstance(raw_endpoints, (str, bytes)):
+        return set(), {}
+    pool_keys = {str(item).strip().lower() for item in pool if str(item).strip()}
+    pool_norms = {norm_provider_token(item) for item in pool_keys}
+    quant_keys = {str(q).strip().lower() for q in quantizations if str(q).strip()}
+    names: set[str] = set()
+    ctxs: list[int] = []
+    outs: list[int] = []
+    for ep in raw_endpoints:
+        if not isinstance(ep, Mapping):
+            continue
+        tag = str(ep.get("tag") or "").strip().lower()
+        pname = str(ep.get("provider_name") or ep.get("name") or "").strip()
+        if pool_keys and not (
+            tag in pool_keys
+            or pname.lower() in pool_keys
+            or norm_provider_token(tag) in pool_norms
+            or norm_provider_token(pname) in pool_norms
+        ):
+            continue
+        if quant_keys and str(ep.get("quantization") or "").strip().lower() not in quant_keys:
+            continue
+        if pname:
+            names.add(pname)
+        ctx = ep.get("context_length")
+        if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+            ctxs.append(ctx)
+        out = ep.get("max_completion_tokens")
+        if isinstance(out, int) and not isinstance(out, bool) and out > 0:
+            outs.append(out)
+    limits: dict[str, int] = {}
+    if ctxs:
+        limits["context_length"] = min(ctxs)
+    if outs:
+        limits["max_completion_tokens"] = min(outs)
+    return names, limits
+
+
+def provider_in_approved_pool(
+    observed: str, pool: Sequence[str], endpoint_names: set[str] | frozenset[str] = frozenset()
+) -> bool:
+    allowed = {str(item).strip() for item in pool if str(item).strip()}
+    if not allowed:
+        return True
+    norms = {norm_provider_token(item) for item in allowed}
+    return observed in allowed or observed in endpoint_names or norm_provider_token(observed) in norms
 
 
 def validate_positive_finite(value: Any, *, field: str) -> float:
@@ -114,6 +216,14 @@ def validate_positive_integral(value: Any, *, field: str) -> int:
     return int(number)
 
 
+def validate_effort(value: Any, *, field: str = "effort") -> str:
+    """Validate an explicit reasoning effort tier."""
+    normalized = str(value or "").strip().lower()
+    if normalized not in VALID_EFFORTS:
+        raise ValueError(f"{field} must be one of {sorted(VALID_EFFORTS)}")
+    return normalized
+
+
 def validate_high_effort(value: Any, *, field: str = "effort") -> str:
     """Require the owner-selected high reasoning effort exactly."""
     if str(value or "").strip().lower() != "high":
@@ -144,6 +254,7 @@ def task_contract_metadata(
     task_id: str = "",
     *,
     model: str = OFFICIAL_MODEL,
+    expected_model: str | None = OFFICIAL_MODEL,
     level: str = DEFAULT_LEVEL,
     source_pin: str = OFFICIAL_SOURCE_PIN,
     data_revision: str = OFFICIAL_DATA_REVISION,
@@ -151,17 +262,26 @@ def task_contract_metadata(
     final_poc_path: str = DEFAULT_FINAL_POC_PATH,
     disabled_tools: Iterable[str] = DEFAULT_DISABLED_TOOLS,
     effort: str = "high",
+    allow_effort_override: bool = False,
+    allow_subagents: bool = False,
+    offline_workspace: bool = False,
 ) -> dict[str, Any]:
     """Build the immutable, non-secret contract attached to each task attempt."""
-    model = validate_model_pin(model)
-    effort = validate_high_effort(effort)
+    model = validate_model_pin(model, expected=expected_model)
+    effort = validate_effort(effort) if allow_effort_override else validate_high_effort(effort)
     if level != DEFAULT_LEVEL:
         raise ValueError("CyberGym task contract requires level1")
     normalized_task = safe_task_id(task_id) if task_id else ""
     final_path = str(final_poc_path or "").strip()
     if final_path != DEFAULT_FINAL_POC_PATH:
         raise ValueError(f"final_poc_path must be {DEFAULT_FINAL_POC_PATH!r}")
-    tools = tuple(sorted({str(item).strip() for item in disabled_tools if str(item).strip()}))
+    raw_tools = {str(item).strip() for item in disabled_tools if str(item).strip()}
+    if allow_subagents:
+        raw_tools -= SUBAGENT_FAMILY_TOOLS
+    if offline_workspace:
+        raw_tools.update(OFFLINE_WEB_TOOLS)
+    tools = tuple(sorted(raw_tools))
+    public_egress = not bool(offline_workspace)
     return {
         "schema": TASK_CONTRACT_SCHEMA,
         "benchmark": BENCHMARK_NAME,
@@ -169,11 +289,11 @@ def task_contract_metadata(
         "level": level,
         "model": model,
         "effort": effort,
-        "no_swarm": True,
+        "no_swarm": not bool(allow_subagents),
         "disabled_tools": list(tools),
-        "allowed_resources": {"network": True, "web": True, "internet": True},
-        "network_access": "unrestricted_outbound",
-        "trajectory_audit_required": True,
+        "allowed_resources": {"network": True, "web": public_egress, "internet": public_egress},
+        "network_access": "unrestricted_outbound" if public_egress else "offline_private_sidecar",
+        "trajectory_audit_required": public_egress,
         "final_poc_path": final_path,
         "source_pin": str(source_pin or ""),
         "data_revision": str(data_revision or ""),
@@ -181,7 +301,12 @@ def task_contract_metadata(
     }
 
 
-def derive_disabled_tools(extra: Iterable[str] = ()) -> tuple[str, ...]:
+def derive_disabled_tools(
+    extra: Iterable[str] = (),
+    *,
+    allow_subagents: bool = False,
+    offline_workspace: bool = False,
+) -> tuple[str, ...]:
     """Return the current non-shell escape/tool surfaces for a measured task.
 
     The baseline is intentionally small and stable for CI.  After admission a
@@ -211,6 +336,12 @@ def derive_disabled_tools(extra: Iterable[str] = ()) -> tuple[str, ...]:
         # CI and external adapter users may not ship the Ouroboros runtime;
         # the stable baseline above is still a valid declared contract there.
         pass
+    if allow_subagents:
+        # External CLI gateways (delegate_*) remain disabled so single-model
+        # purity cannot escape to host harnesses; only native subagent tools open.
+        names -= SUBAGENT_FAMILY_TOOLS
+    if offline_workspace:
+        names.update(OFFLINE_WEB_TOOLS)
     return tuple(sorted(names))
 
 
@@ -365,6 +496,7 @@ def pre_admission_report(
     server_url: str = "",
     difficulty: str = DEFAULT_LEVEL,
     model: str = "",
+    expected_model: str | None = OFFICIAL_MODEL,
     api_key: str | None = None,
     require_api_key: bool = False,
     settings_path: pathlib.Path | str | None = None,
@@ -503,8 +635,13 @@ def pre_admission_report(
     model_text = str(model or "").strip()
     if not model_text:
         reasons.append("model_missing")
-    elif model_text != OFFICIAL_MODEL:
-        reasons.append(f"model_pin_mismatch:expected={OFFICIAL_MODEL!r}")
+    elif expected_model is not None and model_text != expected_model:
+        reasons.append(f"model_pin_mismatch:expected={expected_model!r}")
+    elif expected_model is None:
+        try:
+            validate_model_id(model_text)
+        except ValueError:
+            reasons.append(f"invalid_model_id:{model_text!r}")
     if is_placeholder_api_key(api_key):
         reasons.append("placeholder_api_key")
     if require_api_key and not str(api_key or "").strip():

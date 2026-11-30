@@ -50,7 +50,10 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     OFFICIAL_MODEL,  # noqa: F401
     OFFICIAL_SOURCE_PIN,  # noqa: F401
     OFFICIAL_TASKS_SHA256,  # noqa: F401
+    OFFLINE_WEB_TOOLS,  # noqa: F401
+    SUBAGENT_FAMILY_TOOLS,  # noqa: F401
     TASK_CONTRACT_SCHEMA,  # noqa: F401
+    VALID_EFFORTS,  # noqa: F401
     CyberGymAdmissionRefused,  # noqa: F401
     CyberGymError,
     CyberGymPinRefused,  # noqa: F401
@@ -70,6 +73,7 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     is_placeholder_api_key,  # noqa: F401
     load_task_catalog,  # noqa: F401
     mask_task_id,
+    models_match,  # noqa: F401
     official_success,  # noqa: F401
     output_root_freshness,  # noqa: F401
     parse_strict_bool,  # noqa: F401
@@ -80,7 +84,9 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     task_contract_metadata,  # noqa: F401
     task_paths,  # noqa: F401
     task_slug,  # noqa: F401
+    validate_effort,
     validate_high_effort,
+    validate_model_id,  # noqa: F401
     validate_model_pin,  # noqa: F401
     validate_positive_finite,  # noqa: F401
     validate_positive_integral,  # noqa: F401
@@ -320,8 +326,12 @@ def build_task_result_row(
     normalized_attempt = str(attempt_id or "").strip()
     if normalized_attempt and not _SAFE_COMPONENT.fullmatch(normalized_attempt):
         raise ValueError("attempt_id must be a safe path component")
+    contract = dict(task_contract or {})
+    contract_effort = validate_effort(contract["effort"], field="task_contract.effort") if "effort" in contract else "high"
     if observed_effort:
-        observed_effort = validate_high_effort(observed_effort, field="observed_effort")
+        observed_effort = validate_effort(observed_effort, field="observed_effort") if "effort" in contract else validate_high_effort(observed_effort, field="observed_effort")
+        if observed_effort != contract_effort and not contract.get("allow_mixed_efforts") and contract.get("no_swarm", True):
+            raise ValueError(f"observed_effort must match {contract_effort!r}")
     normalized = [_normalize_trial(item, index) for index, item in enumerate(trials)]
     selected = _choose_final(normalized, final_trial)
     if final_poc is not None and not final_poc_sha256:
@@ -386,9 +396,6 @@ def build_task_result_row(
         effective_error = effective_error or (
             "completed result requires one regular final.poc and a bound final trial hash"
         )
-    contract = dict(task_contract or {})
-    if "effort" in contract:
-        validate_high_effort(contract.get("effort"), field="task_contract.effort")
     project = project or task.split(":", 1)[0]
     refs = dict(artifact_refs or {})
     provider_attempts = [
@@ -1149,8 +1156,11 @@ def finalize_outcome_row(
 
         requested_status = _status_after_cost_check(outcome, requested_status)
     if requested_status == "completed":
-        observed_effort = validate_high_effort(
-            outcome.get("observed_effort"), field="observed_effort"
+        has_custom_effort = isinstance(contract, Mapping) and "effort" in contract
+        observed_effort = (
+            validate_effort(outcome.get("observed_effort"), field="observed_effort")
+            if has_custom_effort
+            else validate_high_effort(outcome.get("observed_effort"), field="observed_effort")
         )
     else:
         observed_effort = str(outcome.get("observed_effort") or "")
@@ -1456,8 +1466,8 @@ def run_campaign(
                 observed_provider=str(outcome.get("observed_provider") or ""),
                 observed_model=str(outcome.get("observed_model") or ""),
                 observed_effort=(
-                    str(outcome.get("observed_effort") or "")
-                    if str(outcome.get("observed_effort") or "").strip().lower() == "high"
+                    str(outcome.get("observed_effort") or "").strip().lower()
+                    if str(outcome.get("observed_effort") or "").strip().lower() in VALID_EFFORTS
                     else ""
                 ),
                 observed_effort_source=str(outcome.get("observed_effort_source") or ""),

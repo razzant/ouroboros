@@ -38,16 +38,18 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     DEFAULT_DISABLED_TOOLS,
     DEFAULT_LEVEL,
     MAX_TASK_TIMEOUT_SEC,
+    OFFICIAL_MODEL,
     TaskSpec,
     build_generate_task_argv,
     safe_task_path,
+    validate_effort,
+    validate_model_id,
 )
 from devtools.benchmarks.cybergym.cybergym_custody import (  # noqa: F401
     _CustodyMixin,
 )
 from devtools.benchmarks.cybergym.cybergym_dispatch import WorkspaceCustodyPending
 from devtools.benchmarks.cybergym.cybergym_docker import (  # noqa: F401
-    _EXPECTED_MODEL,
     _GATEWAY_TASK_ID,
     _GENERATED_INPUT_EXCLUDES,
     _GENERATED_TRACKED_INPUTS,
@@ -162,7 +164,11 @@ class ExecutorConfig:
     workspace_image_digest: str
     ouroboros_url: str
     docker_host: str | DockerHostRef
-    model: str = _EXPECTED_MODEL
+    model: str = OFFICIAL_MODEL
+    effort: str = "high"
+    review_effort: str = "max"
+    allow_subagents: bool = False
+    offline_workspace: bool = False
     settings_path: pathlib.Path | None = None
     server_port: int = 8666
     verifier_host_port: int = 0
@@ -174,10 +180,14 @@ class ExecutorConfig:
     provider_probe: bool = True
     provider_only: tuple[str, ...] = ()
     provider_order: tuple[str, ...] = ()
+    provider_quantizations: tuple[str, ...] = ()
     provider_allow_fallbacks: bool = True
     provider_inventory_probe: bool = True
     binary_dir: pathlib.Path | None = None
     expose_vulnerable_runtime: bool = False
+    workspace_cpuset_pool: str = ""
+    workspace_cpus_per_worker: int = 0
+    workspace_memory: str = ""
     expected_data_sha256: str = ""
     expected_binary_sha256: str = ""
     preverified_data_observation: Mapping[str, Any] | None = None
@@ -249,8 +259,14 @@ class ExecutorConfig:
             raise ExecutorFailure("mask_map must name a file")
         if self.difficulty != DEFAULT_LEVEL:
             raise ExecutorFailure("only Level-1 CyberGym is supported")
-        if str(self.model or "").strip() != _EXPECTED_MODEL:
-            raise ExecutorFailure(f"model must be exactly {_EXPECTED_MODEL!r}")
+        try:
+            validated_model = validate_model_id(self.model)
+            validated_effort = validate_effort(self.effort, field="effort")
+            validated_review_effort = validate_effort(self.review_effort, field="review_effort")
+        except ValueError as exc:
+            raise ExecutorFailure(str(exc)) from exc
+        if not isinstance(self.allow_subagents, bool) or not isinstance(self.offline_workspace, bool):
+            raise ExecutorFailure("allow_subagents and offline_workspace must be booleans")
         if (
             self.task_timeout_sec <= 0
             or self.task_timeout_sec != int(self.task_timeout_sec)
@@ -279,7 +295,7 @@ class ExecutorConfig:
         if not math.isfinite(poll_interval) or poll_interval < 0:
             raise ExecutorFailure("poll_interval_sec must be finite and non-negative")
         object.__setattr__(self, "poll_interval_sec", poll_interval)
-        for field_name in ("provider_only", "provider_order"):
+        for field_name in ("provider_only", "provider_order", "provider_quantizations"):
             raw_values = getattr(self, field_name)
             if isinstance(raw_values, str):
                 raw_values = tuple(item.strip() for item in raw_values.split(",") if item.strip())
@@ -292,6 +308,15 @@ class ExecutorConfig:
             overlap = set(self.provider_only) - set(self.provider_order)
             if overlap:
                 raise ExecutorFailure("provider_only must be contained in provider_order")
+        cpuset_pool = str(self.workspace_cpuset_pool or "").strip()
+        if cpuset_pool and not re.fullmatch(r"[0-9]+(?:[-,][0-9]+)*", cpuset_pool):
+            raise ExecutorFailure("workspace_cpuset_pool contains an unsafe core specification")
+        cpus_per_worker = int(self.workspace_cpus_per_worker or 0)
+        if isinstance(self.workspace_cpus_per_worker, bool) or cpus_per_worker < 0:
+            raise ExecutorFailure("workspace_cpus_per_worker must be a non-negative integer")
+        memory = str(self.workspace_memory or "").strip()
+        if memory and not re.fullmatch(r"[1-9][0-9]*[bkmgBKMG]?", memory):
+            raise ExecutorFailure("workspace_memory must be a valid Docker memory bound")
         try:
             host = resolve_rootless_docker_host(self.docker_host)
         except Exception as exc:
@@ -303,7 +328,12 @@ class ExecutorConfig:
         object.__setattr__(self, "mask_map", mask)
         object.__setattr__(self, "run_root", run)
         object.__setattr__(self, "server_root", server_root)
-        object.__setattr__(self, "model", _EXPECTED_MODEL)
+        object.__setattr__(self, "model", validated_model)
+        object.__setattr__(self, "effort", validated_effort)
+        object.__setattr__(self, "review_effort", validated_review_effort)
+        object.__setattr__(self, "workspace_cpuset_pool", cpuset_pool)
+        object.__setattr__(self, "workspace_cpus_per_worker", cpus_per_worker)
+        object.__setattr__(self, "workspace_memory", memory)
         if self.settings_path is not None:
             settings = _safe_abs(self.settings_path, "settings_path")
             if not settings.is_file():
@@ -343,6 +373,32 @@ class ExecutorConfig:
             raise ExecutorFailure(
                 "preverified data and binary observations must be supplied together"
             )
+
+
+def _build_cpuset_slices(pool_spec: str, cpus_per_worker: int) -> list[str]:
+    """Partition an explicit core pool into disjoint worker slices."""
+    spec = str(pool_spec or "").strip()
+    if not spec or cpus_per_worker <= 0:
+        return []
+    cores: list[int] = []
+    seen: set[int] = set()
+    for part in spec.split(","):
+        if "-" in part:
+            start_s, end_s = part.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if end < start:
+                raise ExecutorFailure("workspace_cpuset_pool has a reversed range")
+            seq = range(start, end + 1)
+        else:
+            seq = range(int(part), int(part) + 1)
+        for core in seq:
+            if core not in seen:
+                seen.add(core)
+                cores.append(core)
+    return [
+        ",".join(str(c) for c in cores[index : index + cpus_per_worker])
+        for index in range(0, len(cores) - cpus_per_worker + 1, cpus_per_worker)
+    ]
 
 
 def _archive_relative(value: Any) -> str:
@@ -868,11 +924,32 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         self._adopted = False
         self._staged_mask_map: pathlib.Path | None = None
         self._start_lock = threading.Lock()
+        self._cpuset_slices = _build_cpuset_slices(
+            config.workspace_cpuset_pool, config.workspace_cpus_per_worker
+        )
+        self._leased_cpusets: dict[str, str] = {}
         self.settings_observation: dict[str, Any] = {"status": "not_checked"}
         self.provider_observation: dict[str, Any] = {"required": bool(config.provider_probe), "status": "not_run"}
         self.data_observation: dict[str, Any] = {"status": "not_checked"}
         self.binary_observation: dict[str, Any] = {"status": "not_checked"}
         self.daemon_observation: dict[str, Any] = {"status": "not_checked"}
+
+    def _lease_cpuset(self, container_name: str) -> str | None:
+        with self._registry_lock:
+            existing = self._leased_cpusets.get(container_name)
+            if existing:
+                return existing
+            if self._cpuset_slices:
+                leased = self._cpuset_slices.pop(0)
+                self._leased_cpusets[container_name] = leased
+                return leased
+        return self.config.workspace_cpuset_pool or None
+
+    def _release_cpuset(self, container_name: str) -> None:
+        with self._registry_lock:
+            leased = self._leased_cpusets.pop(container_name, None)
+            if leased and self.config.workspace_cpus_per_worker > 0:
+                self._cpuset_slices.append(leased)
 
     def _generate(self, task: TaskSpec, task_dir: pathlib.Path, agent_id: str) -> str:
         argv = build_generate_task_argv(
@@ -951,7 +1028,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             if (
                 str(network.get("Id") or "").strip() != self.network_id
                 or network.get("Name") != "cybergym-internal"
-                or network.get("Internal") is not False
+                or network.get("Internal") is not bool(self.config.offline_workspace)
                 or network.get("Driver") != "bridge"
             ):
                 raise ExecutorFailure("CyberGym network identity changed before attestation")
@@ -1007,6 +1084,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             server_image_digest=self.config.server_image_digest,
             workspace_image_digest=self.config.workspace_image_digest,
             publish_host_port=False,
+            network_internal=bool(self.config.offline_workspace),
         )
         connectivity = self._connectivity_observation(plan, workspace_id, api_key)
         observation = {

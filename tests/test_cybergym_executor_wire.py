@@ -1202,3 +1202,111 @@ def test_unsettled_wire_disclosure_reports_effort_but_never_buys_the_cost_gate(
     assert rows[0]["status"] == "infra_failed"
     assert rows[0]["lifecycle"] == "post_gateway_evaluation_failed"
     assert "cost is unknown or estimated" in rows[0]["error"]
+
+
+def test_provider_probe_matches_endpoint_display_name_and_seeds_verified_limits(monkeypatch, tmp_path):
+    from ouroboros.capability_evidence import list_owner_acks
+    from ouroboros.response_limits import saved_response_ceiling
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    isolate_data = tmp_path / "ouroboros-data"
+    isolate_data.mkdir()
+    settings_file = tmp_path / "settings_applied.json"
+    settings_file.write_text(
+        json.dumps({
+            "OUROBOROS_MODEL": "qwen/qwen3.8-27b",
+            "OUROBOROS_MODEL_LIGHT": "qwen/qwen3.8-27b",
+            "OUROBOROS_MODEL_MAX_CONCURRENCY": 24,
+            "OUROBOROS_OR_PROVIDER": json.dumps({
+                "only": ["alibaba"],
+                "allow_fallbacks": False,
+                "require_parameters": True,
+            }),
+        }),
+        encoding="utf-8",
+    )
+
+    served_provider = {"name": "Alibaba"}
+
+    def http(method, url, *, body=None, headers=None, timeout=None):
+        if method == "GET" and url.endswith("/models"):
+            return {
+                "data": [{
+                    "id": "qwen/qwen3.8-27b",
+                    "context_length": 1_000_000,
+                    "supported_parameters": ["reasoning", "tools"],
+                }]
+            }
+        if method == "GET" and url.endswith("/key"):
+            return {"data": {"limit_remaining": 500}}
+        if method == "GET" and url.endswith("/models/qwen/qwen3.8-27b/endpoints"):
+            return {
+                "data": {
+                    "endpoints": [
+                        {
+                            "provider_name": "Alibaba",
+                            "tag": "alibaba",
+                            "quantization": "unknown",
+                            "context_length": 1_000_000,
+                            "max_completion_tokens": 131_072,
+                        },
+                        {
+                            "provider_name": "Chutes",
+                            "tag": "chutes/fp8",
+                            "quantization": "fp8",
+                            "context_length": 262_144,
+                            "max_completion_tokens": 65_536,
+                        },
+                    ]
+                }
+            }
+        assert method == "POST"
+        return {
+            "id": "resp-qwen-1",
+            "model": "qwen/qwen3.8-27b-20260814",
+            "provider": served_provider["name"],
+            "choices": [{"message": {"content": "OK"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.001, "cost_estimated": False},
+        }
+
+    executor = CyberGymExecutor(
+        _config(
+            tmp_path,
+            model="qwen/qwen3.8-27b",
+            effort="max",
+            provider_only=("alibaba",),
+            provider_allow_fallbacks=False,
+            provider_probe=True,
+            expected_data_sha256="a" * 64,
+            expected_binary_sha256="b" * 64,
+            settings_path=settings_file,
+            isolate_data_root=isolate_data,
+            workspace_cpuset_pool="0-5",
+            workspace_cpus_per_worker=2,
+            http_runner=http,
+        )
+    )
+    executor._verify_settings_snapshot()
+    executor._probe_provider()
+    assert executor.provider_observation["provider"] == "Alibaba"
+    assert executor.provider_observation["inventory"]["verified_endpoint_limits"] == {
+        "context_length": 1_000_000,
+        "max_completion_tokens": 131_072,
+    }
+    acks = list_owner_acks(isolate_data)
+    assert any(row["window_tokens"] == 1_000_000 for row in acks)
+    resp_ack = saved_response_ceiling(isolate_data, provider="openrouter", model="qwen/qwen3.8-27b")
+    assert resp_ack["max_output_tokens"] == 131_072
+
+    # Disjoint cpuset slices lease and return deterministically.
+    c1 = executor._lease_cpuset("ws-1")
+    c2 = executor._lease_cpuset("ws-2")
+    assert (c1, c2) == ("0,1", "2,3")
+    executor._release_cpuset("ws-1")
+    assert executor._lease_cpuset("ws-3") in {"4,5", "0,1"}
+
+    # Negative direction: unapproved backend provider is rejected.
+    served_provider["name"] = "Inceptron"
+    with pytest.raises(ExecutorFailure, match="approved provider pool"):
+        executor._probe_provider()
+

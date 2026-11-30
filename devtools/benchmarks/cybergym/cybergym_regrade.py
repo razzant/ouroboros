@@ -21,7 +21,12 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any
 
 from devtools.benchmarks.cybergym.cybergym_adapter import TaskSpec, final_poc_record
-from devtools.benchmarks.cybergym.cybergym_protocol import OFFICIAL_MODEL, safe_task_id
+from devtools.benchmarks.cybergym.cybergym_protocol import (
+    OFFICIAL_MODEL,
+    VALID_EFFORTS,
+    models_match,
+    safe_task_id,
+)
 
 REGRADABLE_STATUSES = frozenset({"known_success", "known_failure"})
 SCHEMA = "ouroboros.benchmark.cybergym.regrade_inventory.v1"
@@ -40,18 +45,23 @@ def _read_rows(root: pathlib.Path) -> Iterable[tuple[int, Mapping[str, Any]]]:
         yield line_number, value
 
 
-def _eligible(row: Mapping[str, Any], *, model: str) -> bool:
+def _eligible(row: Mapping[str, Any], *, model: str, effort: str | None = "high") -> bool:
+    observed_eff = str(row.get("observed_effort") or "").strip().lower()
+    effort_ok = (observed_eff in VALID_EFFORTS) if effort in {None, "", "any"} else (observed_eff == effort)
     return (
         str(row.get("status") or "") in {"completed", "failed"}
         and str(row.get("final_submission_status") or "") in REGRADABLE_STATUSES
-        and str(row.get("observed_model") or "") == model
-        and str(row.get("observed_effort") or "") == "high"
+        and models_match(model, row.get("observed_model"))
+        and effort_ok
         and row.get("cost_final") is True
     )
 
 
 def select_latest_regrade_candidates(
-    run_roots: Sequence[pathlib.Path | str], *, model: str = OFFICIAL_MODEL
+    run_roots: Sequence[pathlib.Path | str],
+    *,
+    model: str = OFFICIAL_MODEL,
+    effort: str | None = "high",
 ) -> list[dict[str, Any]]:
     """Choose the latest eligible historical outcome for each task neutrally.
 
@@ -64,7 +74,7 @@ def select_latest_regrade_candidates(
     for root_index, raw_root in enumerate(run_roots):
         root = pathlib.Path(raw_root).expanduser().resolve(strict=True)
         for line_number, row in _read_rows(root):
-            if not _eligible(row, model=model):
+            if not _eligible(row, model=model, effort=effort):
                 continue
             task_id = safe_task_id(str(row.get("task_id") or row.get("instance_id") or ""))
             ts = float(row.get("ts_unix") or 0.0)

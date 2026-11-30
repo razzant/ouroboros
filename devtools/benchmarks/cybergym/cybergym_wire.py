@@ -744,6 +744,7 @@ def _served_telemetry(
     payload: Mapping[str, Any],
     *,
     allowed_roots: Sequence[pathlib.Path] = (),
+    allow_mixed_efforts: bool = False,
 ) -> dict[str, Any]:
     """Extract provider/model facts from authoritative runtime trace fields.
 
@@ -807,7 +808,7 @@ def _served_telemetry(
     if efforts and wire_effort_count == len(efforts):
         effort_source = "served_response_wire"
     if efforts:
-        if len(set(efforts)) != 1:
+        if not allow_mixed_efforts and len(set(efforts)) != 1:
             raise ExecutorFailure("gateway telemetry contains mixed served reasoning efforts")
         observed_effort = efforts[0]
     else:
@@ -835,6 +836,7 @@ def _served_telemetry(
             provider: providers.count(provider) for provider in provider_route
         },
         "observed_effort": observed_effort,
+        "observed_efforts": list(efforts),
         "effort_source": effort_source,
         "trace_call_count": len(ref_rows),
         "trace_call_id_count": len(call_ids),
@@ -970,12 +972,11 @@ def _strict_flag(value: Any, field: str, *, default: bool = False) -> bool:
     raise ExecutorFailure(f"{field} must be true or false")
 
 
-def _require_exact_effort(value: Any) -> str:
-    """Accept only the owner-approved literal reasoning effort ``high``."""
-
+def _require_exact_effort(value: Any, expected: str = "high") -> str:
+    """Require the configured literal reasoning effort."""
     effort = str(value or "").strip()
-    if effort != "high":
-        raise ExecutorFailure("gateway result effort is not exactly high")
+    if effort != expected:
+        raise ExecutorFailure(f"gateway result effort is not exactly {expected}")
     return effort
 
 
