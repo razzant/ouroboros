@@ -156,8 +156,11 @@ test('the footprint leads, free disk is secondary, every folder opens independen
     assert.deepEqual(view.measure, { label: 'Refresh sizes', busy: false });
     const rows = [...view.places.matchAll(/data-storage-place="([^"]+)"/g)].map((match) => match[1]);
     assert.equal(new Set(rows).size, 8);
-    assert.equal((view.places.match(/class="storage-folder-fold"/g) || []).length, 8);
-    assert.doesNotMatch(view.places, /storage-folder-fold"[^>]*\sopen/);
+    // Each folder is the shared disclosure (its caret leads the row and turns as it opens), and every one starts closed.
+    const folds = [...view.places.matchAll(/<details class="([^"]*)"([^>]*)>/g)].filter(([, names]) => names.split(' ').includes('storage-folder-fold'));
+    assert.equal(folds.length, 8);
+    assert.ok(folds.every(([, names]) => names.split(' ').includes('ui-disclosure')), 'a folder draws no caret of its own');
+    assert.ok(folds.every(([, , rest]) => !/\sopen\b/.test(rest)));
     const unknown = renderStorage(response({ count: count(), volume: { free_bytes: null } }), { now: NOW });
     assert.match(unknown.places, /Free space on this disk could not be read/);
     assert.match(renderStorage(response({ count: count({ growth_bytes: 0 }) }), { now: NOW }).summary, /No change since/);

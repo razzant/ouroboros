@@ -33,6 +33,45 @@ def _assert_bar_fills_its_card(page):
     assert sum(box["width"] for box in boxes) >= bar["width"] * 0.9, boxes
 
 
+_FOLDER_ROWS = """() => [...document.querySelectorAll('.storage-folder')].filter((li) => li.getClientRects().length).map((li) => {
+    const summary = li.querySelector(':scope > details > summary');
+    const rtl = getComputedStyle(summary).direction === 'rtl';
+    const row = summary.getBoundingClientRect();
+    const cells = ['.storage-key', '.storage-place-label', '.storage-place-size', '.storage-place-delta']
+        .map((selector) => summary.querySelector(selector).getBoundingClientRect());
+    const after = getComputedStyle(summary, '::after');
+    return {
+        id: li.dataset.storagePlace,
+        list: [...li.parentElement.parentElement.children].indexOf(li.parentElement),
+        open: li.firstElementChild.open,
+        height: row.height,
+        keyInset: rtl ? row.right - cells[0].right : cells[0].left - row.left,
+        centres: cells.map((cell) => cell.top + cell.height / 2),
+        sizeEnd: rtl ? cells[2].left : cells[2].right,
+        caretAfter: !['none', 'normal'].includes(after.content) && after.borderRightStyle !== 'none',
+        tray: getComputedStyle(li).backgroundColor,
+        card: getComputedStyle(li.closest('.ui-card')).backgroundColor,
+    };
+})"""
+
+
+def _assert_folders_are_trays_led_by_the_shared_caret(page):
+    """A folder is a tray whose one line is the shared disclosure's caret, the key, the name, the size and the change:
+    the caret's track leads (no caret drawn after the numbers), the four cells share one line, and every size in a
+    list ends on one edge because the change has a fixed track."""
+    rows = page.evaluate(_FOLDER_ROWS)
+    assert len(rows) >= 2, rows
+    for row in rows:
+        assert row["keyInset"] >= 12, f"the caret's track leads the row: {row}"
+        assert not row["caretAfter"], f"no caret of the page's own after the numbers: {row}"
+        assert max(row["centres"]) - min(row["centres"]) <= 1, f"caret, key, name, size and change share one line: {row}"
+        assert row["tray"] not in ("rgba(0, 0, 0, 0)", "transparent", row["card"]), f"a folder lies on a tray: {row}"
+    for index in {row["list"] for row in rows}:
+        ends = [row["sizeEnd"] for row in rows if row["list"] == index]
+        assert max(ends) - min(ends) <= 1, f"sizes end on one edge whatever the change beside them: {rows}"
+    return rows
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_storage_dashboard_real_server_consumer(direct_server_with_data, request, engine):
     """GET is passive; an explicit click counts in a child and renders the grouped gauge."""
@@ -114,6 +153,15 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
             page.locator(f'[data-storage-place="{place}"] > .storage-folder-fold > summary').click()
         expect(page.locator('[data-storage-place="data_other"]')).to_contain_text("Everything else in the data folder")
         expect(page.locator('[data-storage-place="program"]')).to_contain_text("Ouroboros program")
+        rows = _assert_folders_are_trays_led_by_the_shared_caret(page)
+        assert {row["id"] for row in rows if row["open"]} == {"model_calls", "data_other"}, rows
+        # The keyboard opens and closes a folder from its name, as a pointer does.
+        program = page.locator('[data-storage-place="program"] > .storage-folder-fold')
+        program.locator(":scope > summary").focus()
+        page.keyboard.press("Enter")
+        expect(program).to_have_attribute("open", "")
+        page.keyboard.press("Space")
+        expect(program).not_to_have_attribute("open", "")
         rendered = page.locator("#page-storage").inner_text()
         assert not any(word in rendered for word in AVOIDED), rendered
         assert page.locator(".storage-bar-seg").count() <= 5
@@ -179,6 +227,15 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         overflow = body.evaluate("node => node.scrollWidth - node.clientWidth")
         assert overflow <= 2, f"storage dashboard overflows the narrow viewport by {overflow}px"
         _assert_bar_fills_its_card(page)
+        # One column: the folders' second half follows the first as one list's rows follow each other, and a narrow
+        # card keeps a finger's height on every folder.
+        stacked = page.evaluate("""() => { const [first, second] = [...document.querySelectorAll('.storage-folders > ul')];
+            const box = (node) => node.getBoundingClientRect(), rows = [...first.children].map(box);
+            return { within: rows[1].top - rows[0].bottom, between: box(second).top - box(first).bottom,
+                     column: Math.abs(box(first).left - box(second).left),
+                     heights: [...document.querySelectorAll('.storage-folder > details > summary')].map((node) => box(node).height) }; }""")
+        assert stacked["column"] < 1 and stacked["between"] > 0 and abs(stacked["between"] - stacked["within"]) <= 1, stacked
+        assert min(stacked["heights"]) >= 44, stacked
 
         # The narrowest phone with working copies whose default folder could not be chosen: the server's
         # reason names unbroken absolute paths. Negative control on the staged CSS (review R3): at 360 px
@@ -190,10 +247,13 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
                   f"{lab}/subagent_worktrees (OUROBOROS_APP_ROOT). Set OUROBOROS_SUBAGENT_WORKTREE_ROOT to the "
                   "folder to use; nothing was created or moved.")
         copies = places["working_copies"]
+        # Changes of different widths beside the sizes ("", "+7.3 GB", "+15 GB"): every size still ends on one edge.
+        grown = [{**row, "growth_bytes": (index % 3) * 7_340_032_000} if row["bytes"] is not None else row
+                 for index, row in enumerate(count["places"])]
         undecided = {**report, "count": {
             **count, "bytes": count["bytes"] - (copies["bytes"] or 0), "unreadable": count["unreadable"] + 1,
             "places": [{**row, "present": True, "bytes": None, "unreadable": row["unreadable"] + 1, "undecided": reason}
-                       if row["id"] == "working_copies" else row for row in count["places"]]}}
+                       if row["id"] == "working_copies" else row for row in grown]}}
         page.route("**/api/storage*", lambda route: route.fulfill(
             status=200, content_type="application/json", body=json.dumps(undecided))
             if route.request.method == "GET" else route.continue_())
@@ -211,4 +271,5 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         assert widths[0] <= widths[1] + 1, f"the undecided reason overflows its row: {widths}"
         overflow = body.evaluate("node => node.scrollWidth - node.clientWidth")
         assert overflow <= 2, f"the undecided reason widens the storage dashboard by {overflow}px"
+        _assert_folders_are_trays_led_by_the_shared_caret(page)
         assert not errors, errors

@@ -363,7 +363,7 @@ const removerHtml = (row) => (row.remover
     ? `<span class="storage-place-remover" data-i18n-fmt="storage.remover">${text(row.remover)}</span>` : '');
 
 function memberHtml(row) {
-    return `<li class="storage-folder" data-storage-place="${attr(row.id)}"><details class="storage-folder-fold" data-key="place-${attr(row.id)}">
+    return `<li class="storage-folder" data-storage-place="${attr(row.id)}"><details class="ui-disclosure storage-folder-fold" data-key="place-${attr(row.id)}">
         <summary data-key="place-${attr(row.id)}-open"><span class="storage-key" data-group="${attr(row.group)}"></span><span class="storage-place-label">${text(row.label)}</span>${sizeCells(row)}</summary>
         <div class="storage-folder-open">${whyLine(row)}${row.split ? `<span class="storage-place-split">${text(row.split)}</span>` : ''}${removerHtml(row)}${partsHtml(row)}</div>
     </details></li>`;
