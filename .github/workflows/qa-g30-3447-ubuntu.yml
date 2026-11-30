@@ -1,0 +1,87 @@
+# One hosted Ubuntu check for PR #4559. This file lives only on the QA ref.
+# The workflow commit is the generator, never the checkout under test.
+name: G30 focused Ubuntu QA for PR 4559
+
+on:
+  push:
+    branches: [qa/g30-3447-8f437322-ubuntu]
+
+permissions:
+  contents: read
+
+jobs:
+  focused-ubuntu:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      PRODUCT_HEAD: 8f437322d7e608bacc233bdf6a44b36fdded13a4
+      PRODUCT_BASE: c8dd8573c3a0aedecd4d5f970093101c10263d38
+      PRODUCT_TREE: e5cc4213008c7e87e67560c18e1944d154802a4b
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_HEAD }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the product checkout and record the generator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PRODUCT_HEAD"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE"
+          test "$(git rev-parse --verify "$PRODUCT_BASE^{commit}")" = "$PRODUCT_BASE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/ci-evidence"
+          printf '%s\n' '{"tier":"selected"}' > "$RUNNER_TEMP/ci-evidence/selection.json"
+          printf 'workflow_sha=%s\npush_sha=%s\nevent=%s\nref=%s\nrun=%s\nattempt=%s\nproduct_head=%s\nproduct_base=%s\nproduct_tree=%s\n' \
+            "$GITHUB_WORKFLOW_SHA" "$GITHUB_SHA" "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$PRODUCT_HEAD" "$PRODUCT_BASE" "$PRODUCT_TREE" | tee "$RUNNER_TEMP/ci-evidence/subject.txt"
+          {
+            printf '## Focused Ubuntu verification for PR #4559\n\n'
+            printf -- '- Workflow generator: `%s` (push commit: `%s`)\n' "$GITHUB_WORKFLOW_SHA" "$GITHUB_SHA"
+            printf -- '- Tested product commit: `%s` (parent: `%s`, tree: `%s`)\n' "$PRODUCT_HEAD" "$PRODUCT_BASE" "$PRODUCT_TREE"
+            printf -- '- Scope: eight affected pytest modules and a separate pairwise size ratchet.\n\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Run the eight affected modules
+        id: eight
+        timeout-minutes: 45
+        shell: bash
+        run: >-
+          python -m pytest -o addopts='' -q --tb=short --timeout=300
+          -m 'not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet'
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/eight"
+          tests/test_available_subagents_runtime.py
+          tests/test_completion_hold_observation.py
+          tests/test_loop_owner_facades.py
+          tests/test_nanny_finalization_nudge.py
+          tests/test_nested_coordination_acceptance.py
+          tests/test_run_llm_loop.py
+          tests/test_v647_megacommit.py
+          tests/test_v678_receipt_reconciliation.py
+      - name: Check size against the verified product parent
+        id: size
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: bash
+        # The explicit-base standalone lane measures one product diff. Do not
+        # treat a QA push as a release window or fabricate an official push ref.
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.PRODUCT_BASE }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: >-
+          env -u GITHUB_EVENT_NAME -u GITHUB_REF
+          python -m pytest -o addopts='' -m size_ratchet -q -rs --tb=short
+          --ci-evidence-dir="$RUNNER_TEMP/ci-evidence/size"
+          tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py tests/test_smoke.py
+      - uses: ./.github/actions/test-evidence
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        with:
+          name: g30-4559-ubuntu
+          passes: eight=${{ steps.eight.outcome }} size=${{ steps.size.outcome }}
