@@ -205,8 +205,8 @@ one walk the same path; its quantities are records in the style sheets (below), 
 5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
    the channel table beside the notices rule); what may cover what is in §10 "Layers and dismissal".
 6. **Frames.** A visible change is looked at before and after on the flows it touches (CONTRIBUTING's evidence); a
-   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line and the scale on
-   the finished screen; it judges nothing and blocks nothing.
+   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line, the scale and
+   what each floating layer lies on, on the finished screen; it judges nothing and blocks nothing.
 
 ### Quantities
 
