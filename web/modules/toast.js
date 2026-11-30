@@ -13,6 +13,16 @@ const stackObservers = new WeakMap();
 // never watched. A portal removed without a close says nothing else: the notices it hosted leave with it. It also sees
 // a layer's `inert` come or go, which changes whether a room sheet is seen beside the page's corner (`noticesBelow`).
 let modalWatch = null;
+// The page's stack also waits while an open room sheet leaves its first notice no whole place below it (`noticesBelow`);
+// `pageCovered` is what the last sync found of a blocking surface over it.
+let pageCovered = false, roomless = false;
+
+// A stack held is hidden with its time held; let go, each notice's time starts anew.
+function hold(stack, held) {
+    if (stack.hasAttribute?.('data-held') === held) return;
+    stack.toggleAttribute?.('data-held', held);
+    for (const toast of stack.children || []) toast.rearm?.();
+}
 
 function syncHeld() {
     const doc = globalThis.document;
@@ -30,11 +40,11 @@ function syncHeld() {
     const top = layer.length > 1 ? layer.find((el) => el.contains(doc.activeElement)) : layer[0];
     let mounted = false;
     for (const stack of stacks) {
-        const hold = surfaces.length > 0 && !top?.contains(stack);
+        const covered = surfaces.length > 0 && !top?.contains(stack);
         if (stack.firstElementChild) mounted = true;
-        if (stack.hasAttribute?.('data-held') === hold) continue;
-        stack.toggleAttribute?.('data-held', hold);
-        for (const toast of stack.children || []) toast.rearm?.();
+        const page = stack.id === 'toast-stack';
+        if (page) pageCovered = covered;
+        hold(stack, covered || (page && roomless));
     }
     if (!mounted || typeof MutationObserver !== 'function') {
         modalWatch?.disconnect();
@@ -99,12 +109,12 @@ export function modalNotice(origin, page = showToast) {
 
 // A room's own sheet under its bar (its search, its work list, its consciousness sheet: `noticesBelow`) is the room's
 // layer over the page's corner: while the page's stack would cross an open one that is what is seen there, the stack
-// stands below it, as far as the screen leaves room for a whole notice, and back at its own place once the sheet
-// closes, shrinks, moves away or is covered. Measured where the stack stands of itself, so no placement feeds on its
-// own result. One watch over every such sheet and the box it is laid out in: a sheet's box changes as it opens, closes
-// or grows with its contents, and its room's as the window or a sidebar beside it resizes, which moves a sheet of a
-// fixed width without resizing it; whatever arrives or leaves sliding (a sheet, a Project laid over Main) is read again
-// where its motion ends, and a layer's inert where the page's watch above sees it.
+// stands below it, and back at its own place once the sheet closes, shrinks, moves away or is covered. Measured where
+// the stack stands of itself, so no placement feeds on its own result. One watch over every such sheet and the box it
+// is laid out in: a sheet's box changes as it opens, closes or grows with its contents, and its room's as the window or
+// a sidebar beside it resizes, which moves a sheet of a fixed width without resizing it; whatever arrives or leaves
+// sliding (a sheet, a Project laid over Main) is read again where its motion ends, and a layer's inert where the page's
+// watch above sees it.
 const sheets = new Map();  // a room's sheet -> the box it is laid out in
 const MOVES = ['resize', 'transitionend', 'animationend'];  // the window resizing, any motion ending
 let sheetWatch = null, placing = false, lowered = false;
@@ -135,16 +145,19 @@ function placeStack() {
             && seen(sheet, box, at, stack))
         .map(([, box]) => box.bottom);
     lowered = below.length > 0;
+    roomless = false;
     if (lowered) {
-        // The column's own bound (style.css) ends it above the screen's bottom: below the sheet the stack goes only as
-        // far as that leaves its tallest notice whole, so a short screen (a phone's keyboard up) keeps every notice, its
-        // action and its close on it, over the sheet's far end, and the column scrolls the rest.
-        const shown = [...stack.children].filter((toast) => !toast.classList.contains('is-hiding'));
-        const room = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight) - Math.max(0, ...shown.map((t) => t.offsetHeight));
-        const under = `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`;
-        stack.style.setProperty('--toast-top', Number.isFinite(room) ? `clamp(${at.top}px, ${under}, ${Math.floor(room)}px)` : under);
+        // A notice never stands on the sheet (owner 30.11.2026: a sheet covers what lies under it while it owns the
+        // interaction). Where the column's own bound (style.css: above the screen's bottom, a phone's keyboard) leaves
+        // its first notice no whole place below the sheet, the stack waits there, held as under a modal, until the room
+        // returns: the keyboard goes down, the sheet shrinks, moves or closes, which resizes the stack or what is watched.
+        const end = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight);
+        stack.style.setProperty('--toast-top', `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`);
+        const first = [...stack.children].find((toast) => !toast.classList.contains('is-hiding'));
+        roomless = Boolean(first) && stack.getBoundingClientRect().top + first.offsetTop + first.offsetHeight > end + 0.5;
     }
     if (stack.scrollTop !== read) stack.scrollTop = read;
+    hold(stack, pageCovered || roomless);
 }
 
 // Watches answer in the next frame, never inside their own delivery (a stack resized there is a resize loop), and only

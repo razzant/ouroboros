@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import pytest
 from PIL import Image, ImageChops
 
+from tests._phone_room_shared import VIEWPORT
 from tests.test_room_work_browser import (
     LONGER_NAME, LONG_NAME, PROJECT, Transport, activity, capture, evidence, facts, open_project, progress, quiz_detail,
     reading, room_ui, row as work_row, settle_frames, settle_unfold, subscription_ui, trigger, wait_facts, waited,
@@ -93,9 +94,13 @@ def _transport(page):
                              project_admission_hold={"label": "Waiting for Project access"})])
 
 
-def _open(ui, *, width, height, theme, room, history_fails=False, panic_unread=False, question=False, **page_options):
-    """The app in its own page (its window, theme and motion preference are the test's), the room's list still closed."""
+def _open(ui, *, width, height, theme, room, history_fails=False, panic_unread=False, question=False, scripts=(),
+          **page_options):
+    """The app in its own page (its window, theme and motion preference are the test's), the room's list still closed;
+    `scripts` run in the page before its own."""
     page = ui["new_page"](viewport={"width": width, "height": height}, color_scheme=theme, **page_options)
+    for script in scripts:
+        page.add_init_script(script)
     transport = _transport(page)
     if question:  # each room has a question waiting on the owner: its row's View question is the action under test
         transport.activities += [activity("rw-ask", **waited("q-main")),
@@ -502,6 +507,55 @@ def test_both_sheets_hang_under_the_capsules_either_way_and_page_notices_stand_b
     page.wait_for_function("(top) => Math.abs(document.getElementById('toast-stack').getBoundingClientRect().top - top) < 1",
                            arg=own["stack"]["top"])
 
+
+# The page's stack and its notices, whether it waits (held as under a modal), and every control of the open Shade whose
+# centre lies on the screen the room reads, with whether a press there reaches it.
+_SHADE_SCREEN = """() => { const stack = document.getElementById('toast-stack'), toast = stack.querySelector('.toast');
+    const shade = document.querySelector('#page-chat .cx-shade:not([hidden])'), box = (el) => el?.getBoundingClientRect().toJSON() || null;
+    const controls = [...(shade?.querySelectorAll('button, textarea, input, summary, [tabindex="0"]') || [])].filter((el) => el.getClientRects().length)
+        .map((el) => { const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, at = document.elementFromPoint(x, y);
+            return { name: el.className, y, reached: Boolean(at) && el.contains(at) }; })
+        .filter((control) => control.y > 0 && control.y < visualViewport.height);
+    return { screen: visualViewport.height, waits: stack.hasAttribute('data-held'), stack: box(stack), toast: box(toast),
+        shade: box(shade), controls }; }"""
+
+
+def _screen(page, height):
+    """A phone's keyboard comes up or goes down: the room reads `height` px of the screen (keyboard_viewport.js)."""
+    page.evaluate(f"window.__viewport({height})")
+    page.wait_for_function("(h) => getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim() === `${h}px`",
+                           arg=height)
+    settle_frames(page)
+
+
+def test_a_notice_waits_while_the_shade_owns_a_short_screen(room_ui):
+    """A page notice never stands on the open consciousness sheet (owner 30.11.2026: a sheet may cover what lies under
+    it while it owns the interaction; a notice leaves other available controls reachable): on a phone whose keyboard
+    leaves no whole place below the Shade the notice waits, held as under a modal, and every control of the Shade on
+    the screen takes its own press; with the keyboard down it stands whole below the Shade (toast.js)."""
+    page, _transport = _open(room_ui, width=390, height=844, theme="dark", room="main", has_touch=True, scripts=(VIEWPORT,))
+    page.locator("#page-chat .cx-chip:not([hidden])").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .cx-shade');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+        showToast('Saved history could not be read for one Project.', 'danger', { ttl: 0, haptic: false,
+            action: { label: 'Open', run() { window.__acted = (window.__acted || 0) + 1; } } }); }""")
+    settle_frames(page)
+    room = page.evaluate(_SHADE_SCREEN)
+    # The keyboard up, leaving less than the notice's own height below the Shade (the Shade reaching 506 px against a
+    # 450 px screen is the reviewed phone; a shorter fixture Shade gets the screen that leaves it the same lack of room).
+    height = min(450, int(room["shade"]["bottom"] + 8 + room["toast"]["height"] + 18) - 12)
+    _screen(page, height)
+    held = page.evaluate(_SHADE_SCREEN)
+    capture(page, f"shade-short-screen-{room_ui['engine']}")
+    _screen(page, 844)
+    back = page.evaluate(_SHADE_SCREEN)
+    evidence(f"shade-short-screen-{room_ui['engine']}", {"room": room, "held": held, "back": back, "height": height})
+    assert not room["waits"] and room["stack"]["top"] >= room["shade"]["bottom"], ("the case: with room, below the Shade", room)
+    assert held["waits"], ("no whole place below the Shade: the notice waits", held)
+    assert held["controls"] and all(control["reached"] for control in held["controls"]), ("the Shade's controls answer", held)
+    assert not back["waits"] and back["stack"]["top"] >= back["shade"]["bottom"], ("whole below the Shade again", back)
+    assert back["toast"]["bottom"] <= back["screen"], back
 
 # The list's return after a jump (Back to reading) beside ↓ Scroll to latest above a narrow room's composer, both shown
 # as their owners show them (room_work.js showBack unhides it, chat.js marks ↓ visible): their places are under test,
