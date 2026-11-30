@@ -612,9 +612,10 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
     episodes took that commit), or its author's own word (``CONCLUSIONS_KEY``). The author's ``in_work`` stands until
     a later one of those facts; a record still pending, or whose current author decision on its findings is
     ``partial`` or ``deferred``, stays in work whatever else is true. An earlier round inherits only from an ended head
-    of its checkout's series (``succeeds``), and only while no head still in work reaches it. Supersession alone, a
-    folder, a timer or silence concludes nothing; a receipt concludes only the record it names; an unreadable store
-    proves nothing. No verdict, standing, brief or card changes: the window's emergency cut alone reads this."""
+    of its checkout's series (``succeeds``), only while no head still in work reaches it, and not past its own word of
+    work unless the head ended after that word. Supersession alone, a folder, a timer or silence concludes nothing; a
+    receipt concludes only the record it names; an unreadable store proves nothing. No verdict, standing, brief or card
+    changes: the window's emergency cut alone reads this."""
     from ouroboros.task_results import load_task_result
 
     receipts, adopted = [], set()
@@ -632,7 +633,13 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
         return records[rid].get("state") != "settled" or (isinstance(decision, dict) and decision.get(
             "disposition") in {"partial", "deferred"})
 
-    def ended(rid: str) -> Optional[Dict[str, Any]]:  # the latest fact that ended it, after any later word of work
+    def reopened(rid: str) -> tuple:  # ``(the author's words in order, the latest word of work or -1, its moment)``
+        words = [word for word in records[rid].get(CONCLUSIONS_KEY) or [] if isinstance(word, dict)
+                 and word.get("state") in CONCLUSION_STATES]  # kept in the order said: the latest stands
+        work = max((n for n, word in enumerate(words) if word["state"] == "in_work"), default=-1)
+        return words, work, _when(words[work].get("recorded_at")) if work >= 0 else None
+
+    def ended(rid: str) -> Optional[tuple]:  # ``(moment, fact)``: the latest fact that ended it, after any word of work
         record = records[rid]
         facts = [(outcome.get("merged_at"), {"by": "merge_receipt", "pr": receipt.get("number"), "receipt_id": receipt.get(
             "receipt_id"), "merged_at": outcome.get("merged_at")}) for receipt in receipts
@@ -644,18 +651,16 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
             "recorded_at")}) for row in record.get(COMMIT_LANDINGS_KEY) or [] if isinstance(row, dict)
             and _OBJECT_NAME.fullmatch(str(row.get("commit_sha") or "")) and (not row.get("candidate_branch")
                                                                               or row["commit_sha"] in adopted)]
-        words = [word for word in record.get(CONCLUSIONS_KEY) or [] if isinstance(word, dict)
-                 and word.get("state") in CONCLUSION_STATES]  # kept in the order said: the latest stands
-        work = max((n for n, word in enumerate(words) if word["state"] == "in_work"), default=-1)
+        words, work, since = reopened(rid)
         if work >= 0:  # after the author's latest word of work another fact counts only when shown to be later
-            reopened = _when(words[work].get("recorded_at"))
-            facts = [(at, fact) for at, fact in facts if reopened is not None and (_when(at) or reopened) > reopened]
+            facts = [(at, fact) for at, fact in facts if since is not None and (_when(at) or since) > since]
         facts += [(word.get("recorded_at"), {"by": "author", **word}) for word in words[work + 1:]]
         dated = sorted(((_when(at), n, fact) for n, (at, fact) in enumerate(facts)),
                        key=lambda item: (item[0] is not None, item[0] or 0, item[1]))
-        return dated[-1][2] if dated else None
+        return (dated[-1][0], dated[-1][2]) if dated else None
 
-    concluded = {rid: fact for rid in records if not in_work(rid) and (fact := ended(rid)) is not None}
+    moments = {rid: found for rid in records if not in_work(rid) and (found := ended(rid)) is not None}
+    concluded = {rid: fact for rid, (_at, fact) in moments.items()}
     referenced = {earlier for prior in succeeds.values() for earlier in prior if earlier in records}
 
     def series(head: str) -> set:  # the head and every earlier round of its checkout's series
@@ -670,7 +675,8 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
     needed = set().union(*(series(head) for head in heads if head not in concluded))
     for head in [head for head in heads if head in concluded]:
         for earlier in sorted(series(head) - needed - set(concluded)):
-            if not in_work(earlier):
+            _words, work, since = reopened(earlier)  # its own word of work stands unless the head ended after it
+            if not in_work(earlier) and (work < 0 or None not in (since, moments[head][0]) and moments[head][0] > since):
                 concluded[earlier] = {"by": "earlier_round_of", "record_id": head}
     return dict(sorted(concluded.items()))
 

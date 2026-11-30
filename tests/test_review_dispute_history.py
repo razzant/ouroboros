@@ -2221,3 +2221,27 @@ def test_only_the_work_that_ended_concludes_and_a_word_of_work_withdraws_it_with
     write_task_result(tmp_path, task, "running", body_adoptions=[{
         "adoption_id": "adopt-1", "outcome": "adopted", "commit_sha": "f" * 40, "commits": ["e" * 40]}])
     assert concluded()[private]["by"] == "commit_landing"
+
+
+def test_an_earlier_rounds_own_word_of_work_outranks_an_inherited_conclusion(tmp_path):
+    """RQ1D (Fable N1, Astra D4), both directions: the head of a checkout's series merged and its earlier round
+    inherited that; the author's ``in_work`` said on the earlier round after the merge keeps that round in work (the
+    head stays concluded), while a word of work said before the head ended does not hold it back."""
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.task_results import write_task_result
+
+    task = "task-1"
+    record, merged, word = _change_records(tmp_path, task)
+    early, later = record(tmp_path / "a"), record(tmp_path / "b")
+    head, head_b = record(tmp_path / "a", [early]), record(tmp_path / "b", [later])
+    write_task_result(tmp_path, task, "running")
+    merged(head, 3, at="2026-11-26T10:00:00Z")
+    merged(head_b, 4, at="2026-11-26T10:00:00Z")
+    concluded = lambda: review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task,  # noqa: E731
+                                               discover=True).get("concluded", {})
+    assert concluded()[early] == {"by": "earlier_round_of", "record_id": head}
+    word(early, "in_work", "2026-11-26T11:00:00Z")  # after the head's merge: this variant is picked up again
+    word(later, "in_work", "2026-11-26T09:00:00Z")  # before its head ended: the head's merge ends it too
+    now = concluded()
+    assert early not in now and now[head]["by"] == "merge_receipt"
+    assert now[later] == {"by": "earlier_round_of", "record_id": head_b}
