@@ -989,6 +989,26 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     answer()
     assert first.evaluate(LIST_STATE)["names"] == [".assets"], asked
 
+    # A folder being opened stays the one opened: in a filtered list, Projects pressed, the filter cleared while that read is
+    # out. Its answer (asked with `pro`) paints nothing and Projects is read again with no filter; the folder left is not.
+    opening = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(opening)
+    asked, held, answer = _held_folders(opening, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"],
+                                                  "Projects": ["app.py", "plan.txt", "readme.md", "zeta.md"]})
+    opening.goto(ui["url"] + "/")
+    opening.wait_for_selector("#page-chat")
+    opening.click('[data-nav-page="files"]')
+    answer()
+    opening.wait_for_selector("#page-files.active .files-entry")
+    opening.fill("#files-search", "pro")
+    answer()
+    opening.click('#files-list .files-entry[data-path="Projects"]')
+    opening.fill("#files-search", "")
+    answer(2)
+    seen = opening.evaluate(LIST_STATE)
+    assert asked[-2:] == [("Projects", "pro"), ("Projects", "")], asked
+    assert seen["names"] == ["app.py", "plan.txt", "readme.md"] and opening.is_visible("#files-list .files-entry.parent-link"), seen
+
 
 def test_a_filter_typed_in_a_folder_longer_than_its_list_keeps_the_status(files_ui):
     """A filter asks the host again in a folder longer than its list (the Files order, owner decision 27.11.2026, #4372
