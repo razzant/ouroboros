@@ -516,6 +516,11 @@ test('preview and completion can share one open provider/local/model draft', () 
     assert.equal('OUROBOROS_MODEL_HEAVY' in draft, false);
 });
 
+test('a cleared GPU Layers field drafts the default -1, never the processor-only 0', () => {
+    const layersOf = (localGpuLayers) => onboardingSettingsDraft({ state: { localGpuLayers } }).LOCAL_MODEL_N_GPU_LAYERS;
+    assert.deepEqual(['', ' ', undefined, null, '-1', -1, '0', 0, '12'].map(layersOf), [-1, -1, -1, -1, -1, -1, 0, 0, 12]);
+});
+
 test('the draft carries the built-in compatible key\'s consent beside its address; a consent is no access', () => {
     const { contract, initialState } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
     const field = contract.providerFields.find((each) => each.settingKey === 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED');

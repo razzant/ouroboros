@@ -216,7 +216,7 @@ ouroboros/ — agent core and shared runtime (§6)
   reasoning_artifacts.py — fail-closed sealed-vs-portable reasoning (`SIGNED_PORTABLE` decays until re-probed)
   merge_receipts.py — task-owned PR merge intent, readback, receipt (§6)
   upgrade_notices.py, notice_receipts.py — once-only owner notices with chat receipts (§7)
-  local_model.py, local_model_autostart.py — llama-cpp loopback lifecycle/autostart (§3)
+  local_model.py, local_model_autostart.py, local_model_launch.py, local_model_probe.py — built-in llama-cpp server (§3)
   mcp_client.py, mcp_discovery.py — MCP identity/masks/launch admission; manager-owned joinable listing/settle (§6 MCP)
   mcp_schema.py, mcp_catalog.py — literal-safe metadata; catalogs
   mcp_oauth.py, oauth_engine.py — MCP sign-in; shared OAuth engine
@@ -260,7 +260,7 @@ ouroboros/ — agent core and shared runtime (§6)
   chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
   capability_evidence.py, response_limits.py, density_probe.py — sourced window/density/max-response evidence (windows grant no review authority), cold-start density probe (§6 Prompt size, density and windows)
   reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
-  local_model_server.py — read-only local formatter/server probe
+  local_model_server.py — owned server: input measurement, tool-argument retry, child env
   context_compaction.py, context_source_view.py, context_renewal.py, context_health.py, arrival_notes.py — atomic compaction (transactional apply), source recovery, same-task renewal, health (own delegated obligations full, foreign work one exact-source pointer), dated arrival notes (§6 Context fitting)
   headless.py, history_retention.py — child-drive isolation, adoption, patches, memory export, typed `sensitive_blocked` (§10)
   task_custody.py — sole child-drive deletion owner (`settle_child_drive`), custody lock (§6 Headless finalization)

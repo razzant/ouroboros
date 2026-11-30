@@ -426,7 +426,8 @@ def test_reconcile_leaves_a_tombstoned_workspace_store_tombstoned(tmp_path):
     assert reserved == {_TOMB_ID: PROJECT_TOMBSTONED}
 
 
-def test_legacy_store_cannot_take_a_reserved_chat_id(tmp_path):
+def test_legacy_store_cannot_take_a_reserved_chat_id(tmp_path, monkeypatch):
+    """Such a shelf never registers, and seeing so every tick never takes the writer lock back for a scan."""
     from ouroboros import projects_registry as registry
 
     registry._save(tmp_path, {"projects": [{
@@ -435,8 +436,16 @@ def test_legacy_store_cannot_take_a_reserved_chat_id(tmp_path):
     _store(tmp_path, "legacy-store")
     path = registry._registry_path(tmp_path)
     original = path.read_bytes()
+    real_scan, writer_free = registry.unregistered_project_stores, []
+
+    def scan_while_probing(drive_root, rows):
+        writer_free.append(_writer_free(drive_root))
+        return real_scan(drive_root, rows)
+
+    monkeypatch.setattr(registry, "unregistered_project_stores", scan_while_probing)
     assert registry.reconcile_projects(tmp_path) == 0
     assert path.read_bytes() == original
+    assert writer_free == [True]
 
 
 @pytest.mark.parametrize("source", ["healthy_without_row", "exact_copy", "missing_copy"])
@@ -511,6 +520,45 @@ def test_marker_follows_a_rename_on_the_next_tick(tmp_path):
         (tmp_path / "projects" / _GHOST_ID / ".project.json").read_text(encoding="utf-8")
     )
     assert marker["name"] == "After"
+
+
+def _writer_free(drive_root) -> bool:
+    """Whether another thread could take the registry writer lock at once, right now."""
+    import threading
+
+    from ouroboros import project_registry_recovery as recovery, projects_registry as registry
+
+    free = []
+
+    def probe():
+        try:
+            with recovery.writer_lock(registry._registry_path(drive_root), timeout=0):
+                free.append(True)
+        except TimeoutError:
+            free.append(False)
+
+    prober = threading.Thread(target=probe)
+    prober.start()
+    prober.join(10)
+    return free == [True]
+
+
+def test_marker_upkeep_reads_every_store_with_the_registry_writer_free(tmp_path, monkeypatch):
+    """The pass reads the stores outside the writer lock, so a room edit is never held behind them."""
+    from ouroboros import projects_registry as registry
+
+    registry.create_project(tmp_path, _GHOST_ID, name="Room")
+    _store(tmp_path, _GHOST_ID)
+    registry.reconcile_projects(tmp_path)  # stamps the marker: nothing is due on the next tick
+    real_read, writer_free = registry._read_store_marker, []
+
+    def read_while_probing(store_dir):
+        writer_free.append(_writer_free(tmp_path))
+        return real_read(store_dir)
+
+    monkeypatch.setattr(registry, "_read_store_marker", read_while_probing)
+    assert registry.reconcile_projects(tmp_path) == 0
+    assert writer_free == [True]
 
 
 def test_deleted_room_stays_dead_even_after_registry_file_loss(tmp_path):
@@ -658,6 +706,13 @@ def test_stale_tombstone_marker_is_swept_by_the_next_reconcile_tick(tmp_path, mo
 
     reconcile_projects(tmp_path)  # the sweep retries the removal
     assert not marker.exists()
+    try:
+        marker.symlink_to(tmp_path / "gone")  # a dangling link a restore left is still a marker to retire
+    except OSError:  # this user cannot make links on this platform
+        pass
+    else:
+        reconcile_projects(tmp_path)
+        assert not marker.is_symlink()
     (tmp_path / "state" / "projects.json").unlink()
     assert reconcile_projects(tmp_path) == 0
     assert list_projects(tmp_path) == []
