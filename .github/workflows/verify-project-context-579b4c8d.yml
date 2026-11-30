@@ -1,0 +1,38 @@
+name: Verify the project Context snapshot on Ubuntu
+on:
+  push:
+    branches: [verify/project-context-579b4c8d]
+permissions:
+  contents: read
+jobs:
+  project-context:
+    name: Exact product commit — project Context
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PRODUCT_SHA: '762fae0f754f9a7a361ba212bcb551a781610851'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '762fae0f754f9a7a361ba212bcb551a781610851'
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check product identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          git diff --check HEAD^ HEAD
+      - uses: ./.github/actions/setup-python-env
+        with:
+          profile: test
+          interpreter: shipped
+          install-project: 'false'
+      - name: Project Context behavior, synthetic installation and profiles
+        run: |
+          .venv/bin/python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --timeout 180 -- .venv/bin/python -m pytest -q -rA -o addopts= -p no:cacheprovider \
+            tests/test_project_cognition.py::test_main_changes_seed_unopened_legacy_projects_before_new_default \
+            tests/test_project_cognition.py::test_a_new_room_copies_mains_saved_context_once_while_legacy_rows_keep_mains_low \
+            tests/test_project_cognition.py::test_a_low_main_never_chose_does_not_reach_a_new_room \
+            tests/test_project_cognition_runtime.py::test_forwarded_nano_is_mains_choice_new_rooms_copy_it_and_it_survives_restore \
+            tests/test_project_cognition_runtime.py::test_main_copy_prefers_explicit_disk_choice_over_forwarded_context \
+            tests/test_project_cognition_runtime.py::test_a_fresh_install_starts_main_and_its_first_project_in_low_then_projects_copy_mains_choice \
+            tests/test_project_cognition_runtime.py::test_a_work_captured_in_low_does_not_pass_it_to_a_new_project
