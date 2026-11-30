@@ -256,7 +256,10 @@ def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=N
             omitted = sum(later["origin_id"] not in emitted_origins for later in origin_rows[index + 1:])
             if omitted:
                 text, said = phrase("origin_omission", "{n} more archived Project start message(s) are not shown here; their "
-                                    "full copies are kept.", details="state/project_task_bindings.json (source_text)", n=omitted)
+                                    "full copies are kept: ask in this Project for its retained openings.", n=omitted, details=(
+                                    f"room {thread_id}; query_data db='current': SELECT b.task_id, t.text FROM task_bindings b JOIN "
+                                    f"binding_texts t ON t.digest=b.text_digest WHERE b.project_chat_id={thread_id} (raw rows "
+                                    "include openings this room's visibility rule hides)"))
                 synthesized.append({  # where they are kept is its notice's detail (DESIGN principle 7)
                     "text": text, **notice_view({"text": text, **said}), **omission, "ts": str(ref.get("ts") or ""),
                 })

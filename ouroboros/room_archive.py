@@ -262,16 +262,15 @@ def _registry_evidence(root: pathlib.Path) -> _Evidence:
 
 
 def _bindings(root: pathlib.Path) -> Optional[Dict[str, Any]]:
-    """The bindings file when it exists and parses; ``None`` otherwise: then no binding places anything."""
-    from ouroboros.projects_registry import _bindings_path
-    from ouroboros.utils import json_snapshot
+    """The task bindings (``store_bindings.projection``), ``{}`` for none; ``None`` only when the current store
+    cannot answer them now (the ``bindings_unavailable`` limit): then no binding places anything."""
+    from ouroboros.store import StoreError
+    from ouroboros.store_bindings import projection
 
-    path = _bindings_path(root)
     try:
-        data = json_snapshot(path, strict=True) if path.is_file() else None
-    except (ValueError, OSError):
+        return projection(root)
+    except StoreError:
         return None
-    return data["bindings"] if data and isinstance(data.get("bindings"), dict) else None
 
 
 def _binding_target(row: Any) -> Optional[Tuple[str, int]]:

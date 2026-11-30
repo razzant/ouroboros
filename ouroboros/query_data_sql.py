@@ -27,7 +27,7 @@ HEAP_BYTES = 134217728
 PRAGMAS = {"table_info", "table_xinfo", "table_list", "index_list", "index_info"}
 # db=current READ admits rows of these tables (plus the table-valued forms of the PRAGMAS below); the
 # authorizer and the failed-statement hint share the one list (task bodies and cards: op=json kind=task_result).
-CURRENT_TABLES = ("tasks", "sqlite_master", "sqlite_schema")
+CURRENT_TABLES = ("tasks", "task_bindings", "binding_texts", "sqlite_master", "sqlite_schema")
 # pragma_table_info('t') and its siblings read exactly what the admitted PRAGMAs read.
 _PRAGMA_TABLES = frozenset("pragma_" + name for name in PRAGMAS)
 # Executor lifecycle allowances, never SQL phase budgets. After the operation deadline the parent
