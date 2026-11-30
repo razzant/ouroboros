@@ -652,12 +652,6 @@ def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, froz
     return diff_pulse(Path(review_root), staged=True, subject_parent=frozen.parent_sha if own else "")
 
 
-def review_history_brief(history: Any, *, drive_root: Any, repo_root: Any, task_id: str = "") -> str:
-    """Public brief facade; the dispute owner joins the earlier rounds' sources."""
-    from ouroboros.review_history import render_review_history
-    return render_review_history(history, drive_root=drive_root, repo_root=repo_root, task_id=task_id)
-
-
 def intent_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the intent and scope sections
     over fixed placeholders, once per source of the intent (goal with a narrative commit body, scope, commit
