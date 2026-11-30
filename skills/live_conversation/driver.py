@@ -210,15 +210,9 @@ class _Call:
             if prepared is not None:
                 try:
                     lease = await prepared
-                except RealtimeSetupError as exc:
-                    if exc.code != 'prepared_stale':
+                except Exception as exc:  # the serving one is gone: a failed candidate leaves one sequential fit
+                    if not (candidate_failed(exc) or getattr(exc, 'code', None) == 'context_capacity'):
                         raise
-                except asyncio.TimeoutError:
-                    pass  # the candidate's own handshake timed out: the sequential fit opens as for a lost route
-                except (OSError, ConnectionClosed) as exc:
-                    from ouroboros.realtime_session import transport_loss
-                    if not transport_loss(exc):
-                        raise RealtimeSetupError('provider_closed', 'provider refused the prepared connection') from exc
             if lease is not None and self.preparing_options != session_options(self.host, handle):
                 await lease.close()
                 lease = None  # promised options changed: one sequential fit with current values
@@ -522,8 +516,7 @@ class _Call:
         # ready successor and retire the serving socket meanwhile.
         self.failed_preparation_revision = revision if revision is not None else self.preparing_revision
         self.failed_preparation_snapshot = measured if measured is not None else self.preparing_snapshot
-        owned = self.cannot_serve()  # a loss, or a wedged writer, keeps its compulsory switch
-        if not owned:
+        if not self.cannot_serve():  # a loss, or a wedged writer, keeps its compulsory switch
             self.renewing = self.resume = False
             self.renewal_deadline = None
         note, restore = None, getattr(self.host, 'restore_serving_catalog', None)
@@ -544,8 +537,8 @@ class _Call:
                     break
             else:
                 self.pending_context_rows.append(note)
-        if owned:
-            return
+        if self.cannot_serve():
+            return  # read again after the rollback's await: a loss meanwhile owns the transition
         current = getattr(self.host, "_history_version", None)
         if (note is None and self.preparing_snapshot is None and revision is not None and current is not None
                 and revision != current):
@@ -588,6 +581,8 @@ class _Call:
         await self.close_preparation()
         if error is not None and not candidate_failed(error):
             raise error  # a call-wide refusal its waiting reader read keeps its terminal contract
+        if self.provider_closed or self.hub.closed or self.hub.ended_by_owner:
+            return True  # a real loss or End took the transition during the close
         if failed:  # its own transport or engine refused it while waiting: settled like a failed open
             self.settle_candidate()
             return True

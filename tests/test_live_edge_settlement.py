@@ -190,3 +190,70 @@ def test_a_candidates_own_close_is_settled_and_a_call_wide_refusal_is_not(host_w
                     await call.settle_stale_successor()
     asyncio.run(exercise())
 
+
+def test_a_loss_during_a_settlement_await_keeps_its_recovery(host_world):
+    """The incumbent drops while a stale successor closes, or while a refused catalogue rolls back (EDGEREV1 Neon F3):
+    the loss owns the transition, so the resume it asked for survives; without a loss the settlement proceeds."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host = host_world.host
+
+    async def exercise():
+        for drop in (True, False):
+            call = _call(host)
+            call.failed_preparation_revision, call.release_first, call.renewing = host._history_version, True, True
+            call.preparing = await _ready(_Lease(on_close=(lambda: call.lost_connection(resuming=True)) if drop else None))
+            assert await call.settle_stale_successor() is True
+            assert (call.renewing, call.resume) == ((True, True) if drop else (False, False)), drop
+
+            call = _call(host)
+
+            async def rollback(rejected, delivered, revision, call=call, drop=drop):
+                if drop:
+                    call.lost_connection(resuming=True)
+            host.restore_serving_catalog = rollback
+            call.renewing = True
+            host.state["refit"] = True
+
+            async def refused():
+                error = RealtimeSetupError("context_capacity", "synthetic refusal")
+                error.source_revision, error.proposed_schemas = host._history_version, list(host.schemas)
+                raise error
+            call.preparing = asyncio.create_task(refused())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            await call.check_preparation()
+            assert (call.renewing, call.resume, bool(host.state.get("refit"))) == (
+                (True, True, True) if drop else (False, False, False)), drop
+            host.state.pop("refit", None)
+    asyncio.run(exercise())
+
+
+def test_a_late_candidate_refusal_after_a_real_loss_leaves_one_fresh_fit(host_world, monkeypatch):
+    """A candidate still fitting when the serving connection is lost refuses afterwards: the loss already owns the call,
+    so the current history gets one sequential fit and the call goes on (EDGEREV1 Astra 2)."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+
+    async def exercise():
+        async with stack(host_world, monkeypatch, "openai") as run:
+            old = run.wire
+            release, started = threading.Event(), threading.Event()
+
+            async def late_refusal(options):
+                version = run.host._history_version
+                started.set()
+                while not release.is_set():
+                    await asyncio.sleep(.01)
+                error = RealtimeSetupError("context_capacity", "synthetic stale candidate estimate")
+                error.source_revision = version
+                raise error
+            monkeypatch.setattr(run.host, "prepare_session", late_refusal)
+            try:
+                await request(run)
+                await run.wait(started.is_set, 20)
+                await old.websocket.close(code=1012, reason="synthetic incumbent loss")
+                await run.wait(lambda: run.call.provider_closed and run.call.preparing is None, 30)
+            finally:
+                release.set()
+            await run.wait(lambda: run.running.done() or (run.host.connection_number >= 2 and run.call.connected.is_set()), 30)
+            assert len(run.provider.connections) == 2 and not run.running.done()
+        assert run.result[1].get("reason_code") == "finished", run.result
+    asyncio.run(exercise())
