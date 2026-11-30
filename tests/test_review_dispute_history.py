@@ -1196,6 +1196,58 @@ def test_the_dispute_counts_sends_as_the_paid_pool_does_and_names_a_kept_paid_wa
     assert gaps(mixed) == [3]  # the k5 send: neither the unpaid snapshot nor the k4 send's record shows it
 
 
+@pytest.mark.parametrize("case,gap", [("removed checkout", False), ("enclosing checkout", True),
+                                      ("one record for two sends", True), ("old pending preparation", True)])
+def test_a_receipt_from_before_records_meets_only_its_own_proven_record(tmp_path, case, gap):
+    """Carbon RA7F-F2 / Astra RA7F R4, R3, R5, both directions: a receipt that names no record is met by a surviving
+    dispatched record of its RECORDED checkout (a removed worktree keeps its own identity, and the enclosing checkout's
+    receipt never takes the nested record), by no record a surviving paid row already names (two sends, one record:
+    the second send stays a gap), and never by a seat whose launch is unproven (an older pending preparation)."""
+    import shutil
+
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord, make_repo_key, save_state
+    from tests.test_review_ledger import _facts, _raw
+
+    drive, outer = tmp_path / "data", tmp_path / "outer"
+    nested = outer / "worktrees" / "wt-1"
+    (outer / ".git").mkdir(parents=True)
+    nested.mkdir(parents=True)
+    (nested / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    keys = {"outer": make_repo_key(outer), "nested": make_repo_key(nested)}
+
+    def record(root, **raw):
+        rid = ledger.write_record(drive, ledger.build_commit_gate_record(_facts(
+            [_raw("s1", "m1", **raw)], task_id="t", retry_key="k"), drive_root=drive))["record_id"]
+        ledger.revise_record(drive, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(root)}})
+        return rid
+
+    def receipt(key, started):
+        return {"root_task_id": "t", "review_budget_repo_key": "", "repo_key": keys[key], "tool_name": "commit_reviewed",
+                "task_id": "t", "attempt": 1, "review_retry_key": "k", "started_ts": started}
+    state = AdvisoryReviewState()
+    if case in ("removed checkout", "enclosing checkout"):
+        rid = record(nested)
+        state.paid_code_waves = [receipt("nested" if case == "removed checkout" else "outer", "2026-11-01T00:00:00Z")]
+        shutil.rmtree(nested)  # an ordinary retirement of the temporary checkout
+    elif case == "one record for two sends":
+        rid = record(outer)
+        state.paid_code_waves = [receipt("outer", "2026-11-01T00:00:00Z"), receipt("outer", "2026-11-02T00:00:00Z")]
+        state.attempts = [CommitAttemptRecord(ts="2026-11-01T00:00:00Z", commit_message="first", status="reviewed",
+                                              repo_key=keys["outer"], task_id="t", root_task_id="t", attempt=1, paid=True,
+                                              tool_name="commit_reviewed", review_retry_key="k",
+                                              started_ts="2026-11-01T00:00:00Z", review_record_id=rid)]
+    else:
+        rid = record(outer, status="pending", operation_state="pending_dispatch")
+        state.paid_code_waves = [receipt("outer", "2026-11-01T00:00:00Z")]
+    save_state(drive, state)
+    shown = review_dispute_history(drive_root=drive, repo_root=None, task_id="t", include_records=[rid])
+    missing = [g["source"].get("started") for g in shown["gaps"] if "accounting keeps" in g["reason"]]
+    assert missing == ((["2026-11-02T00:00:00Z"] if case == "one record for two sends" else ["2026-11-01T00:00:00Z"])
+                       if gap else []), shown["gaps"]
+
+
 def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_presented_list(tmp_path):
     """Astra RA2 repair 6, both directions. A retained paid brief belongs to the rejoin only once its exact bytes
     open: a removed source is a gap naming its seat, never "complete". A seat prepared but never dispatched is no paid

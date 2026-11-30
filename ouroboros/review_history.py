@@ -68,10 +68,11 @@ def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list, records: di
     #4511) that this reading cannot show. A receipt is shown by a PAID attempt row of its exact send (the key
     ``review_cycles._code_waves`` uses: identity, retry key, start; an unpaid snapshot proves nothing, Astra RA6D D9),
     by the dispatched record it names, or, for a receipt from before receipts named records, by one surviving
-    dispatched record of the same checkout, task and retry key no other receipt took (Carbon RA6D-F1). A preview with
-    no store, and a work without receipts, get none."""
+    dispatched record of the same recorded checkout, task and retry key that no receipt or paid row names and no other
+    receipt took (Carbon RA6D-F1, RA7F-F2; Astra RA7F R3). A preview with no store, and a work without receipts, get
+    none."""
     from ouroboros.review_cycles import _PAID_WAVE_FIELDS
-    from ouroboros.review_state import CommitAttemptRecord, _load_state_unlocked, make_repo_key
+    from ouroboros.review_state import CommitAttemptRecord, _load_state_unlocked
     from ouroboros.review_state_records import _attempt_identity_tuple
 
     if drive_root is None:
@@ -85,10 +86,14 @@ def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list, records: di
     dispatched: dict = {}
     if records:  # read through the ledger, so it imports here; a context without a ledger reader has none
         from ouroboros.review_ledger import VERDICT_NOT_DISPATCHED, row_verdict
+        # Positive evidence only: a seat whose launch is unproven (pending_dispatch, paused or older) witnesses no
+        # send (Astra RA7F R5).
         dispatched = {rid: record for rid, record in records.items() if record.get("dispatch_refusal") is None and any(
-            row_verdict(row) != VERDICT_NOT_DISPATCHED and not (row.get("owner_pause_preparing") and row.get(
-                "operation_state") == "pending_dispatch") for row in record.get("rows") or [] if isinstance(row, dict))}
-    bound = {note.get("review_record_id") for note in notes if isinstance(note, dict)} - {"", None}
+            row_verdict(row) != VERDICT_NOT_DISPATCHED and row.get("operation_state") != "pending_dispatch"
+            for row in record.get("rows") or [] if isinstance(row, dict))}
+    # A record a receipt or a surviving paid attempt row already names answers nothing else (Astra RA7F R3).
+    bound = ({note.get("review_record_id") for note in notes if isinstance(note, dict)}
+             | {row.review_record_id for row in attempts if row.paid}) - {"", None}
     unbound = [record for rid, record in dispatched.items() if rid not in bound]
     gaps = []
     for key, note in {send(item): (item, wave) for wave in notes if isinstance(wave, dict) and wave.get("task_id") in tasks
@@ -99,7 +104,7 @@ def _unshown_paid_waves(drive_root: Any, tasks: Any, attempts: list, records: di
             continue
         twin = None if item.review_record_id else next((record for record in unbound if record.get("task_id") == item.task_id
             and str((record.get("fingerprints") or {}).get("retry_key") or "") == str(item.review_retry_key or "")
-            and make_repo_key(pathlib.Path(str((record.get("subject") or {}).get("root") or "."))) == item.repo_key), None)
+            and _checkout(record) == checkout_key(item.repo_key)), None)  # as recorded, never today's disk (RA7F-F2)
         if twin is not None:
             unbound.remove(twin)  # one surviving record answers one receipt
             continue
