@@ -1123,9 +1123,9 @@ def test_only_daemon_routable_accounts_become_discoveries():
         # would rotate onto a verified subscription profile. cursor: signed in
         # nowhere.
         [_pool("claude", {"kind": "profile", "profileId": "claude-default"}),
-         _pool("codex", {"kind": "profile", "profileId": "koshak"}),
+         _pool("codex", {"kind": "profile", "profileId": "lagoon"}),
          _pool("cursor", {"kind": "none", "reason": "the default credential is not ready"})],
-        [_profile("claude", "claude-default"), _profile("codex", "koshak")],
+        [_profile("claude", "claude-default"), _profile("codex", "lagoon")],
     )
 
     discoveries, failure = verified_harness_discoveries(snapshot)
@@ -1179,8 +1179,8 @@ def test_an_unverified_or_disabled_profile_seat_is_refused():
     from ouroboros.gateway.onboarding import subscription_routable_harnesses
 
     unverified = subscription_routable_harnesses(_routable_snapshot(
-        [_pool("cursor", {"kind": "profile", "profileId": "koshakcot-ultra"})],
-        [_profile("cursor", "koshakcot-ultra", availability="unavailable",
+        [_pool("cursor", {"kind": "profile", "profileId": "lagoon-ultra"})],
+        [_profile("cursor", "lagoon-ultra", availability="unavailable",
                   verification="not_run")]))
     disabled = subscription_routable_harnesses(_routable_snapshot(
         [_pool("cursor", {"kind": "profile", "profileId": "sol-validator"})],
@@ -1341,7 +1341,7 @@ def test_out_of_capacity_never_launders_an_api_key_or_an_unusable_seat():
     # credential: billing the owner's key is exactly what D-3 forbids.
     api_route = subscription_routable_harnesses(
         _routable_snapshot([_pool("codex", {"kind": "api_key_route"})],
-                           [_profile("codex", "koshak", kind="api_key")]))
+                           [_profile("codex", "lagoon", kind="api_key")]))
     # The engine names a seat it does not list; the named seats are unusable.
     only_bad_profiles = subscription_routable_harnesses(_routable_snapshot(
         [_pool("cursor", {"kind": "profile", "profileId": "ghost"})],
@@ -1862,3 +1862,77 @@ def test_other_harnesses_keep_every_listed_model_whatever_its_account(onboarding
     assert failure is None
     assert discovery.model_ids == tuple(model for _profile_id, _state, ids in accounts for model in ids)
     assert {target for target, _pin, _mark in _preview_and_finish(onboarding, snapshot, harness)} == {expected}
+
+
+# What setup's form sends for the built-in model once the owner chose the cloud (``onboarding_wizard.js``): no
+# source, and the form's own defaults beside it.
+_CLOUD_ONLY_LOCAL = {"LOCAL_MODEL_SOURCE": "", "LOCAL_MODEL_CONTEXT_LENGTH": 80000, "LOCAL_MODEL_N_GPU_LAYERS": -1}
+
+
+@pytest.mark.parametrize("saved, environ, kept", [
+    ({"LOCAL_MODEL_CONTEXT_LENGTH": 16384}, {}, (-1, 16384)),
+    ({"LOCAL_MODEL_CONTEXT_LENGTH": 65536}, {}, (-1, 65536)),
+    ({"LOCAL_MODEL_CONTEXT_LENGTH": 40960}, {}, (-1, 40960)),
+    ({"LOCAL_MODEL_N_GPU_LAYERS": 0, "_local_gpu_layers_format": 1}, {}, (0, 80000)),  # a CPU chosen after the move
+    ({}, {"LOCAL_MODEL_N_GPU_LAYERS": "12", "LOCAL_MODEL_CONTEXT_LENGTH": "49152"}, (12, 49152)),  # an operator's
+], ids=["16384", "65536", "40960", "chosen-cpu", "operator-environment"])
+def test_a_cloud_only_setup_keeps_the_built_in_models_window_and_gpu_layers(onboarding, monkeypatch, saved, environ,
+                                                                             kept):
+    """Setup run again for the cloud alone changes nothing of the built-in model (Astra r5 C1, Carbon r5 C1): a saved
+    window stays, whatever it is (owner, 29.11.2026, «Только новое умолчание»), a CPU chosen after the one-time move
+    stays the CPU, and an operator's environment numbers stay in force, whatever the form's defaults say."""
+    import ouroboros.config as config
+
+    for key, value in environ.items():
+        monkeypatch.setenv(key, value)
+    if saved:
+        onboarding.settings_path.write_text(json.dumps(saved), encoding="utf-8")
+    response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **_CLOUD_ONLY_LOCAL})
+    assert response.status_code == 200, response.text
+    view = config.load_settings()
+    assert (view["LOCAL_MODEL_N_GPU_LAYERS"], view["LOCAL_MODEL_CONTEXT_LENGTH"]) == kept
+    document = onboarding.saved()
+    assert {key: document.get(key) for key in saved} == saved, document  # saved values and their marks stay
+
+
+@pytest.mark.parametrize("layers, window", [(None, None), (0, 65536)])
+def test_setup_with_a_local_model_saves_its_numbers_as_the_owners(onboarding, layers, window):
+    """Setup that configures a local model writes its GPU layers with the marker that makes them the owner's
+    (``settings_scales._UNCHOSEN_LAUNCH``), so a 0 chosen there stays 0, and its window as given (a window has no
+    marker)."""
+    import ouroboros.config as config
+
+    chosen = {key: value for key, value in (("LOCAL_MODEL_N_GPU_LAYERS", layers),
+                                            ("LOCAL_MODEL_CONTEXT_LENGTH", window)) if value is not None}
+    chosen.update(LOCAL_MODEL_SOURCE="/models/owner.gguf", LOCAL_ROUTING_MODE="cloud")
+    response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **chosen})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    expected = (-1 if layers is None else layers, 80000 if window is None else window)
+    assert (saved["LOCAL_MODEL_N_GPU_LAYERS"], saved["_local_gpu_layers_format"],
+            saved["LOCAL_MODEL_CONTEXT_LENGTH"]) == (expected[0], 1, expected[1]), saved
+    assert not [key for key in saved if key.startswith("_local_context")]
+    view = config.load_settings()
+    assert (view["LOCAL_MODEL_N_GPU_LAYERS"], view["LOCAL_MODEL_CONTEXT_LENGTH"]) == expected
+
+
+@pytest.mark.parametrize("window", [16384, 65536, 40960])
+def test_setup_run_again_for_the_same_local_model_without_its_numbers_keeps_the_saved_ones(onboarding, window):
+    """Setup run again with the same built-in model and neither number (another API client, or a form that omits
+    them) keeps the saved window and a CPU 0 chosen after the move (Astra r6 A1; owner, 29.11.2026, «Только новое
+    умолчание»). Only an install without a saved number gets 80 000 / Auto
+    (``test_setup_with_a_local_model_saves_its_numbers_as_the_owners``)."""
+    import ouroboros.config as config
+
+    source = "/models/owner.gguf"
+    onboarding.settings_path.write_text(json.dumps({
+        "LOCAL_MODEL_SOURCE": source, "LOCAL_MODEL_CONTEXT_LENGTH": window,
+        "LOCAL_MODEL_N_GPU_LAYERS": 0, "_local_gpu_layers_format": 1}), encoding="utf-8")
+    response = onboarding.client.post("/api/onboarding/complete", json={
+        **WIZARD_PAYLOAD, "LOCAL_MODEL_SOURCE": source, "LOCAL_ROUTING_MODE": "cloud"})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert (saved["LOCAL_MODEL_SOURCE"], saved["LOCAL_MODEL_N_GPU_LAYERS"], saved["_local_gpu_layers_format"],
+            saved["LOCAL_MODEL_CONTEXT_LENGTH"]) == (source, 0, 1, window), saved
+    view = config.load_settings()
+    assert (view["LOCAL_MODEL_N_GPU_LAYERS"], view["LOCAL_MODEL_CONTEXT_LENGTH"]) == (0, window)

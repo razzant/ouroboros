@@ -169,6 +169,11 @@ The retained attempt can carry `assembly_source_map` from the chosen context
 render: logical sections, selected forms, bounded source addresses and captured
 book-file identities. A carrier digest binds a block to one supported placement;
 changed or ambiguous carriers keep their selected groups but no physical range.
+On a local route only the send's insertion fact in the sealed manifest
+(`local_notice`) attests the host's notice: a block whose head ends the system
+item and whose rest sits inside the notice gets two ranges (`prepared_text`,
+`continued_text`), and the first turn the notice opened is located by that fact
+alone, never by text that reads like a notice.
 Ranges use Python Unicode positions before masking. They do not index the redacted
 body. Chapter identities attest the navigation's inputs, not delivery of whole
 chapter text. Conversation address samples are not a list of members or evidence

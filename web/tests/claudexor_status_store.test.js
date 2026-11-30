@@ -241,7 +241,7 @@ test("GOLDEN: today's producer payload, with two reads that SUCCEEDED and one th
     assert.equal(golden.harnesses.length, 1, 'the CATALOG read succeeded and is in the payload');
     assert.equal(golden.profiles.profiles.length, 1, 'the ACCOUNTS read succeeded too');
     assert.equal(golden.unified_accounts, true, 'as the unified account model');
-    assert.deepEqual(accountRows(golden).map((row) => [row.harness, row.profile_id]), [['codex', 'koshak']]);
+    assert.deepEqual(accountRows(golden).map((row) => [row.harness, row.profile_id]), [['codex', 'lagoon']]);
     assert.deepEqual(golden.quota, [], 'only the quota read refused');
     assert.equal(statusPayloadValid(golden), true, 'and it is a valid status answer');
 

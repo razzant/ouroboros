@@ -795,7 +795,7 @@ def test_sidebar_marks_say_new_messages_in_crimson_and_work_in_the_row_ink(shell
     assert facts['unread']['shape'] == 'dot' and facts['unread']['hue'] == 'unread', facts
     assert facts['unread']['fill'] == facts['crimson'] and facts['unread']['ring'] == 'none', facts
     assert facts['unread']['size'] == 7 and facts['unread']['ink'] == facts['readInk'], facts
-    assert facts['unread']['name'].endswith(' · new messages'), facts
+    assert f"{facts['unread']['name']} · ".count(' · new messages · ') == 1, facts  # what its time is may follow (T3)
     assert facts['working']['hue'] == 'ink' and facts['working']['fill'] == facts['working']['ink'], facts
     assert facts['retired'] == 0, facts
 
@@ -1343,7 +1343,8 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
             const b = pin?.getBoundingClientRect();
             const h = b ? document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) : null;
             return {
-                label: menu?.getAttribute('aria-label') || '',
+                label: (menu && (document.getElementById(menu.getAttribute('aria-labelledby'))?.textContent
+                    ?? menu.getAttribute('aria-label'))) || '',
                 actions: [...(menu?.querySelectorAll('[data-prm]') || [])].map(el => el.dataset.prm),
                 pinHit: Boolean(h && pin && (h === pin || pin.contains(h))),
                 pinHitMark: Boolean(h && mark && (h === mark || mark.contains(h))),
@@ -1372,6 +1373,8 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         facts['docked_scrollers'] = [row['node'] for row in sidebar_metrics(page)]
         page.evaluate("() => { const el = document.getElementById('nav-projects-list'); el.scrollTop = el.scrollHeight; }")
         settle(page)
+        last = page.locator('#nav-projects-list .nav-project-item[data-nav-project-id="gate-9"]')
+        last.hover()  # a mouse's way to the last row's ⋯: its hover draws it (an undrawn ⋯ takes no pointer)
         facts['docked_scrolled'] = page.evaluate(probe_js)
         facts['docked_menu'] = open_and_check_last_menu(page)
 
@@ -1381,6 +1384,7 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         facts['short_scrollers'] = [row['node'] for row in sidebar_metrics(page)]
         page.evaluate("() => { const el = document.getElementById('primary-sidebar'); el.scrollTop = el.scrollHeight; }")
         settle(page)
+        last.hover()
         facts['short_scrolled'] = page.evaluate(probe_js)
         facts['short_menu'] = open_and_check_last_menu(page)
 

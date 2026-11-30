@@ -620,6 +620,9 @@ def _result(response, target):
                  cost=None, cost_final=False)
     if "_stream_receipt" in response:
         usage["stream_receipt"] = response["_stream_receipt"]
+    usage.pop("wire_layout", None)  # host-owned: the shape this call's payload took (``llm_ollama_wire.payload_for``)
+    if isinstance(target.get("wire_layout"), dict):
+        usage["wire_layout"] = dict(target["wire_layout"])
     attach_processing_receipt(target, usage)
     return response["choices"][0]["message"], usage
 
@@ -817,6 +820,9 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window)
         def send():
+            from ouroboros.deadline_utils import accepted_stream_window, arm_stream_watchdog
+            from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
             sequence = _send_load_sequence(target, requested, window, previous_load)
             reply = Reply()
             try:
@@ -826,9 +832,22 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
                         if response.status_code >= 300:
                             response.read()
                             _http_error(response)
-                        for chunk in response.iter_bytes():
-                            if feed(chunk):
-                                break
+                        interrupted, cancel_timers, reason = arm_stream_watchdog(response.close)
+                        try:
+                            if reason:
+                                raise PhysicalDispatchInterrupted(reason)
+                            for chunk in response.iter_bytes():
+                                _rem, reason = accepted_stream_window()
+                                if reason:
+                                    raise PhysicalDispatchInterrupted(reason)
+                                if feed(chunk):
+                                    break
+                        except BaseException as exc:
+                            if interrupted and reply.assembled is None and not isinstance(exc, PhysicalDispatchInterrupted):
+                                raise PhysicalDispatchInterrupted(interrupted[0]) from None
+                            raise
+                        finally:
+                            cancel_timers()
             except (httpx.HTTPStatusError, ProviderStreamError) as error:
                 if getattr(error, "status_code", None) == 400:
                     _stamp_refusal(error, target, window, previous_load, _read_window(client, target), sequence)
@@ -858,6 +877,8 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window)
         async def send():
+            from ouroboros.deadline_utils import next_stream_chunk_async
+
             sequence = await presend_off_loop(_send_load_sequence, target, requested, window, previous_load)
             reply = Reply()
             try:
@@ -867,8 +888,10 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                         if response.status_code >= 300:
                             await response.aread()
                             _http_error(response)
-                        async for chunk in response.aiter_bytes():
-                            if feed(chunk):
+                        aiter = response.aiter_bytes().__aiter__()
+                        while True:
+                            ok, chunk = await next_stream_chunk_async(aiter)
+                            if not ok or feed(chunk):
                                 break
             except (httpx.HTTPStatusError, ProviderStreamError) as error:
                 if getattr(error, "status_code", None) == 400:
