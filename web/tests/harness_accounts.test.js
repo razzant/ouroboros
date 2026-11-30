@@ -305,33 +305,33 @@ test('a named profile\'s exhausted window is never reported as the default accou
 
 test('typed quota gaps are exact-subject, neutral, and distinct in words', () => {
     const absences = [
-        { subject: { harness: 'claude', subject_id: 'proton4' }, reason: 'refresh_failed', detail: 'secret-like prose is not parsed' },
-        { subject: { harness: 'claude', subject_id: 'proton3' }, reason: 'rate_limited' },
+        { subject: { harness: 'claude', subject_id: 'pool-4' }, reason: 'refresh_failed', detail: 'secret-like prose is not parsed' },
+        { subject: { harness: 'claude', subject_id: 'pool-3' }, reason: 'rate_limited' },
     ];
-    const waiting = quotaSummary([], 'claude', 'proton4', { absences });
+    const waiting = quotaSummary([], 'claude', 'pool-4', { absences });
     assert.equal(waiting.label, 'Usage refresh failed · secret-like prose is not parsed');
     assert.equal(waiting.tone, 'muted');
-    assert.equal(quotaSummary([], 'claude', 'proton3', { absences }).label,
+    assert.equal(quotaSummary([], 'claude', 'pool-3', { absences }).label,
         'Usage check rate-limited');
     for (const [reason, label] of [
         ['probe_skipped_rate_limited', 'Usage check paused after a rate limit'],
         ['poll_paced', 'Usage check paced'],
         ['not_logged_in', 'Usage unavailable · not signed in'],
     ]) {
-        assert.equal(quotaSummary([], 'claude', 'proton4', { absences: [{
-            subject: { harness: 'claude', subject_id: 'proton4' }, reason,
+        assert.equal(quotaSummary([], 'claude', 'pool-4', { absences: [{
+            subject: { harness: 'claude', subject_id: 'pool-4' }, reason,
         }] }).label, label, reason);
     }
-    assert.equal(quotaSummary([], 'claude', 'proton2', { absences }).label,
+    assert.equal(quotaSummary([], 'claude', 'pool-2', { absences }).label,
         'Usage unavailable', 'a sibling absence must not color this subject');
-    const future = quotaSummary([], 'claude', 'proton4', { absences: [
-        { subject: { harness: 'claude', subject_id: 'proton4' }, reason: 'future_reason', detail: 'auth_revoked' },
+    const future = quotaSummary([], 'claude', 'pool-4', { absences: [
+        { subject: { harness: 'claude', subject_id: 'pool-4' }, reason: 'future_reason', detail: 'auth_revoked' },
     ] });
     assert.equal(future.tone, 'muted', 'unknown reason and detail prose stay neutral');
     assert.equal(future.label, 'Usage unavailable · auth_revoked',
         'detail is displayed as text but cannot select the warning tone');
-    assert.equal(quotaSummary([], 'claude', 'proton4', { absences: [
-        { subject: { harness: 'claude', subject_id: 'proton4' }, reason: 'auth_revoked' },
+    assert.equal(quotaSummary([], 'claude', 'pool-4', { absences: [
+        { subject: { harness: 'claude', subject_id: 'pool-4' }, reason: 'auth_revoked' },
     ] }).tone, 'muted');
 
     assert.deepEqual(quotaSummary([], 'claude', 'claude-default', {
@@ -357,31 +357,31 @@ test('typed quota gaps are exact-subject, neutral, and distinct in words', () =>
     assert.equal(exactGapBesideUnprofiled.tone, 'muted',
         'the exact auth verdict remains explicit in words without a second warning state');
 
-    assert.equal(quotaSummary([], 'claude', 'proton4', { absences: [{
-        subject: { harness: 'claude', subject_id: 'proton4' },
+    assert.equal(quotaSummary([], 'claude', 'pool-4', { absences: [{
+        subject: { harness: 'claude', subject_id: 'pool-4' },
         reason: 'refresh_failed', detail: { nested: 'bad' },
     }] }).label, 'Usage refresh failed', 'malformed detail is ignored');
-    assert.equal(quotaSummary([], 'claude', 'proton4', { absences: [{
-        subject: { harness: 'claude', subject_id: 'proton4' },
+    assert.equal(quotaSummary([], 'claude', 'pool-4', { absences: [{
+        subject: { harness: 'claude', subject_id: 'pool-4' },
         reason: { nested: 'bad' }, detail: 'must not survive a malformed reason',
     }] }).label, 'Usage unavailable', 'malformed reason and its detail are ignored');
 });
 
 test('a contradictory same-subject absence stays visible and fail-open', () => {
     const summary = quotaSummary([{
-        subject: { harness: 'claude', subject_id: 'proton4' }, freshness: 'fresh',
+        subject: { harness: 'claude', subject_id: 'pool-4' }, freshness: 'fresh',
         constraints: [{ used_ratio: 0.25 }],
-    }], 'claude', 'proton4', { absences: [{
-        subject: { harness: 'claude', subject_id: 'proton4' }, reason: 'auth_revoked',
+    }], 'claude', 'pool-4', { absences: [{
+        subject: { harness: 'claude', subject_id: 'pool-4' }, reason: 'auth_revoked',
     }] });
     assert.equal(summary.label, '25% used · Usage unavailable · sign-in revoked');
     assert.equal(summary.tone, 'muted');
 
     const emptyButFresh = quotaSummary([{
-        subject: { harness: 'claude', subject_id: 'proton4' }, freshness: 'fresh',
+        subject: { harness: 'claude', subject_id: 'pool-4' }, freshness: 'fresh',
         constraints: [],
-    }], 'claude', 'proton4', { absences: [{
-        subject: { harness: 'claude', subject_id: 'proton4' }, reason: 'auth_revoked',
+    }], 'claude', 'pool-4', { absences: [{
+        subject: { harness: 'claude', subject_id: 'pool-4' }, reason: 'auth_revoked',
     }] });
     assert.deepEqual(emptyButFresh,
         { label: 'Usage unavailable · sign-in revoked', exhausted: false, resetsAt: '', tone: 'muted' });
@@ -389,10 +389,10 @@ test('a contradictory same-subject absence stays visible and fail-open', () => {
 
 test('stale quota does not become a current percentage beside its typed gap', () => {
     const summary = quotaSummary([{
-        subject: { harness: 'claude', subject_id: 'proton4' }, freshness: 'stale',
+        subject: { harness: 'claude', subject_id: 'pool-4' }, freshness: 'stale',
         constraints: [{ used_ratio: 0.65, resets_at: '2099-08-31T00:00:00Z' }],
-    }], 'claude', 'proton4', { absences: [{
-        subject: { harness: 'claude', subject_id: 'proton4' }, reason: 'poll_paced',
+    }], 'claude', 'pool-4', { absences: [{
+        subject: { harness: 'claude', subject_id: 'pool-4' }, reason: 'poll_paced',
         detail: 'next poll is paced',
     }] });
     assert.deepEqual(summary, {

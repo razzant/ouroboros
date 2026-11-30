@@ -2597,13 +2597,13 @@ export function createChatInstance({
         const setProperty = (name, value, el = page) => el.style.getPropertyValue(name) !== value && (changes.push([el, name, value]), true);
         const shortMoved = syncShortRoom(page);
         let chromeMoved = false;
-        if (pageHeader && messagesDiv) {
+        if (pageHeader) {
             // The bar's own height: what floats under it hangs there, and the transcript clears it.
             const bar = Math.ceil(pageHeader.offsetHeight || 0);
             setProperty('--chat-header-bar', `${bar}px`);
             setProperty('--chat-header-reserve', `${Math.max(56, bar)}px`);
         }
-        if (inputArea && messagesDiv) {
+        if (inputArea) {
             setProperty('--chat-composer-height', `${composerHeightAtRest(inputArea)}px`);
             // Keyboard up: all but feed and field text is chrome (style.css), read at rest.
             const box = el => el.getBoundingClientRect();
@@ -2615,7 +2615,7 @@ export function createChatInstance({
         }
         // The scrollbar the feed draws (none where scrollbars overlay the page), on the room that holds its bar: its rows
         // give the lane back at their inline end, keeping the bar's edges (style.css "A wide room reads in one column").
-        setProperty('--chat-feed-lane', `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`, focusPanel || page);
+        const laneMoved = setProperty('--chat-feed-lane', `${messagesDiv.offsetWidth - messagesDiv.clientWidth}px`, focusPanel || page);
         placeRoomEdges(pageHeader, inputArea);  // a room's edges end at its capsules (page_header.js)
         if (changes.length || shortMoved) {
             const write = () => { for (const [el, name, value] of changes) el.style.setProperty(name, value); };
@@ -2623,11 +2623,11 @@ export function createChatInstance({
             if ((chromeMoved || shortMoved) && composer) composer.remeasureInput(apply);
             else if (changes.length) apply();
         }
+        if (laneMoved && !reading.settled) requestAnimationFrame(reflowViewport);  // a box no ResizeObserver hears
         updateScrollButton();
     }
 
-    // Kept on the instance so destroy() can disconnect it (the observer was
-    // previously an unreachable closure — the P3 lifecycle leak).
+    // On the instance: leave() and destroy() disconnect it.
     let chatResizeObserver = null;
 
     function reflowViewport() {

@@ -287,7 +287,7 @@ def test_nudge_fact_rides_only_completed_native_only_envelopes(tmp_path):
 
 
 def test_a_refused_attempt_after_the_nudge_is_never_an_accusation(tmp_path):
-    """Final-review finding (codex proton0): a nanny that OBEYED the nudge —
+    """Final-review finding (codex pool-0): a nanny that OBEYED the nudge —
     called delegate_start and was refused typed before any run existed — must
     not be disclosed as having finalized "without delegation". Both durable
     attempt shapes count: the pre-mint typed blocker row and a request row

@@ -719,6 +719,10 @@ def test_a_yielded_round_redials_from_what_its_call_applied(tmp_path, monkeypatc
 
     monkeypatch.setattr(loop, "_call_round_model", call)
     monkeypatch.setattr(loop, "_inject_round_checkpoints", checkpoints)
+    from ouroboros import config as cfg
+
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "settings.json")
     result, _usage, _trace = loop.run_llm_loop(
         **_loop_kwargs(tmp_path, ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), [], llm=_Answering()))
     assert result == "done"

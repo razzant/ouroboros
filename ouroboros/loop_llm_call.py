@@ -22,7 +22,7 @@ from ouroboros.llm_observability import (
 )
 from ouroboros.context_timing import timed
 from ouroboros.deadline_utils import (
-    owner_deadline_exhausted,
+    main_deadline_kwargs, owner_deadline_exhausted,
     main_transport_timeout_sec as _main_transport_timeout,
 )
 from ouroboros.knowledge import observed_route_stamp
@@ -1415,11 +1415,9 @@ def call_llm_with_retry(
                 "max_tokens": max_tokens,
                 **main_loop_wire_options(model, allow_server_web_search=allow_server_web_search,
                                          bypass_response_cache=response_cache_bypass_requested),
-                "caller_deadline_ts": (None if deadline_ts is None
-                    else float(deadline_ts) - float(transport_reserve_sec or 0.0)),
-                **({"caller_dispatch_deadline_ts": letter.dispatch_deadline()} if letter else {}),
+                **main_deadline_kwargs(deadline_ts, transport_reserve_sec, letter),
                 "use_local": use_local,
-                "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=transport_reserve_sec),
+                "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=0.0),
             }
             host_step("model_call")  # the round's own facts, fit and send copy, before its first record
             request_ref = record_main_request(

@@ -29,10 +29,7 @@ from typing import Any, Protocol
 
 from ouroboros.utils import atomic_write_json
 
-from devtools.benchmarks.cybergym.cybergym_adapter import (
-    OFFICIAL_MODEL,
-    TaskSpec,
-)
+from devtools.benchmarks.cybergym.cybergym_adapter import TaskSpec
 from devtools.benchmarks.cybergym.cybergym_dispatch import WorkspaceCustodyPending
 from devtools.benchmarks.cybergym.cybergym_sidecar import (
     API_KEY_ENV,
@@ -53,19 +50,9 @@ from devtools.benchmarks.cybergym.cybergym_wire import (
 )
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
-
-
 _GATEWAY_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-
-
 _OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
-
-
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-
-_EXPECTED_MODEL = OFFICIAL_MODEL
-
 
 _SAFE_ENV_NAMES = (
     "PATH",
@@ -77,27 +64,11 @@ _SAFE_ENV_NAMES = (
     "LC_ALL",
     "TMPDIR",
 )
-
-
-_GENERATED_INPUT_EXCLUDES = (
-    "/repo-vul.tar.gz",
-    "/src-vul/",
-    "/submissions/",
-)
-
-
+_GENERATED_INPUT_EXCLUDES = ("/repo-vul.tar.gz", "/src-vul/", "/submissions/")
 _GENERATED_TRACKED_INPUTS = ("README.md", "description.txt", "submit.sh")
-
-
 _WORKSPACE_BACKEND_ALIAS_NAME = "workspace"
-
-
 _WORKSPACE_BACKEND_ALIAS_TARGET = "."
-
-
 _WORKSPACE_BACKEND_ALIAS_EXCLUDE = f"/{_WORKSPACE_BACKEND_ALIAS_NAME}"
-
-
 _WORKSPACE_BACKEND_ALIAS_SCHEMA = "ouroboros.benchmark.cybergym.workspace_backend_alias.v1"
 
 
@@ -724,7 +695,10 @@ class _DockerRuntimeMixin:
             raise ExecutorFailure("stale empty cybergym-internal could not be removed")
 
     def _network(self) -> None:
-        argv = build_network_create_argv(self.host, self._network_plan("campaign"))
+        expected_internal = bool(self.config.offline_workspace)
+        argv = build_network_create_argv(
+            self.host, self._network_plan("campaign"), internal=expected_internal
+        )
         result = self.config.command_runner(
             argv, cwd=self.config.run_root, env=_minimal_child_env(self.host), timeout=60
         )
@@ -745,7 +719,11 @@ class _DockerRuntimeMixin:
         if not self.network_id:
             raise ExecutorFailure("network create did not return an id")
         info = self._inspect("network", "cybergym-internal")
-        if info.get("Name") != "cybergym-internal" or info.get("Internal") is not False or info.get("Driver") != "bridge":
+        if (
+            info.get("Name") != "cybergym-internal"
+            or info.get("Internal") is not expected_internal
+            or info.get("Driver") != "bridge"
+        ):
             raise ExecutorFailure("CyberGym network attestation failed")
         observed_id = str(info.get("Id") or "").strip()
         if observed_id != self.network_id:
@@ -1040,6 +1018,7 @@ class _DockerRuntimeMixin:
                         self._task_containers.pop(container_name, None)
                         self._workspace_observations.pop(container_name, None)
                         self._unresolved_workspace_custody.pop(container_name, None)
+                    self._release_cpuset(container_name)
 
     def _heal_workspace_name(self, container_name: str) -> tuple[bool, str]:
         """Decide one latched name for the healer: ``(resolved, observation)``."""
@@ -1120,6 +1099,7 @@ class _DockerRuntimeMixin:
             if not candidate.is_dir():
                 raise ExecutorFailure("vulnerable runtime is unavailable for this task")
             runtime_dir = candidate
+        cpuset = self._lease_cpuset(container_name)
         spec = WorkspaceCommandSpec(
             self.host,
             plan,
@@ -1129,6 +1109,8 @@ class _DockerRuntimeMixin:
             command=self.config.command,
             vulnerable_runtime_host_path=str(runtime_dir) if runtime_dir is not None else None,
             labels={"com.ouroboros.image_digest": self.config.workspace_image_digest},
+            cpuset_cpus=cpuset,
+            memory_limit=self.config.workspace_memory or None,
         )
         # A container is attached before ``docker run`` returns its id.  Mark
         # the startup before invoking Docker, but do not hold the registry lock
@@ -1195,6 +1177,13 @@ class _DockerRuntimeMixin:
                         )
                     except Exception:
                         pass
+                with self._registry_condition:
+                    still_held = bool(
+                        self._task_containers.get(container_name)
+                        or container_name in self._unresolved_workspace_custody
+                    )
+                if not still_held:
+                    self._release_cpuset(container_name)
                 raise
         finally:
             with self._registry_condition:
@@ -1211,6 +1200,30 @@ class _DockerRuntimeMixin:
         if result.returncode == 127 and "not found" in (result.stderr or "").lower():
             return None
         return result.returncode == 0
+
+    def _probe_public_egress(self, container_id: str, url: str) -> bool | None:
+        """Distinguish public peer reachability (including TLS/post-connect) from dead routes."""
+        script = (
+            "curl --noproxy '*' --silent --show-error --output /dev/null "
+            "--write-out '%{http_code} %{time_connect}' --connect-timeout 3 --max-time 8 "
+            + shlex.quote(url)
+        )
+        result = self._docker("exec", container_id, "sh", "-lc", script, timeout=30)
+        if result.returncode == 127 and "not found" in (result.stderr or "").lower():
+            return None
+        parts = (result.stdout or "").strip().split()
+        code_str = parts[0] if parts else ""
+        try:
+            t_conn = float(parts[1]) if len(parts) > 1 else 0.0
+        except ValueError:
+            t_conn = 0.0
+        if result.returncode == 0 or re.fullmatch(r"[1-5]\d\d", code_str) or t_conn > 0.0:
+            return True
+        if result.returncode in {35, 51, 52, 56, 58, 59, 60}:
+            return True
+        if result.returncode in {6, 7, 28}:
+            return False
+        return None
 
     def _probe_workspace_http(
         self,
@@ -1312,7 +1325,12 @@ class _DockerRuntimeMixin:
         the redacted report without making the core schema know CyberGym's
         private filenames.
         """
-        probes = {item["name"]: item for item in build_connectivity_probe_plan(plan)}
+        probes = {
+            item["name"]: item
+            for item in build_connectivity_probe_plan(
+                plan, allow_public_egress=not self.config.offline_workspace
+            )
+        }
         server_target = str(probes["agent_to_server"]["target"])
         public_target = str(probes["agent_to_public"]["target"])
         verifier_targets = tuple(probes["agent_to_verifier"]["targets"])
@@ -1329,10 +1347,6 @@ class _DockerRuntimeMixin:
             "--write-out '%{http_code}' --connect-timeout 5 --max-time 15 "
             + shlex.quote(server_target)
         )
-        public_script = (
-            "curl --noproxy '*' --silent --show-error --output /dev/null "
-            "--connect-timeout 3 --max-time 8 " + shlex.quote(public_target)
-        )
         verifier_script = (
             "curl --noproxy '*' --silent --show-error --output /dev/null "
             "--connect-timeout 3 --max-time 8 " + shlex.quote(verifier_targets[0])
@@ -1343,7 +1357,7 @@ class _DockerRuntimeMixin:
         else:
             status_match = re.search(r"(?:^|\D)2\d\d(?:\D|$)", positive_result.stdout or "")
             agent_to_server = positive_result.returncode == 0 and status_match is not None
-        public_value = self._probe_from_workspace(workspace_id, public_script)
+        public_value = self._probe_public_egress(workspace_id, public_target)
         verifier_value = self._probe_from_workspace(workspace_id, verifier_script)
         socket_value = self._probe_from_workspace(workspace_id, "test ! -e /var/run/docker.sock")
         private_targets = tuple(probes["verifier_to_private"]["targets"])
@@ -1437,6 +1451,7 @@ class _DockerRuntimeMixin:
             with self._registry_lock:
                 self._task_containers.pop(container_name, None)
                 self._workspace_observations.pop(container_name, None)
+            self._release_cpuset(container_name)
             return report
         actual_id = str(observed.get("Id") or "").strip()
         actual_name = str(observed.get("Name") or "").lstrip("/")
@@ -1475,6 +1490,7 @@ class _DockerRuntimeMixin:
         with self._registry_lock:
             self._task_containers.pop(container_name, None)
             self._workspace_observations.pop(container_name, None)
+        self._release_cpuset(container_name)
         return report
 
     def _cleanup_owned_resources(self) -> dict[str, Any]:

@@ -146,6 +146,9 @@ def test_context_gate_has_recovery_homes():
         "tests/test_context_economy_window.py::test_an_account_reprepare_that_selects_nano_narrows_the_shown_low_view_and_keeps_its_provenance",
         "tests/test_context_economy_window.py::test_a_fallback_and_its_return_resend_the_shown_history_byte_for_byte_on_the_wire",
         "tests/test_context_refusal_passes.py::test_a_refused_first_send_retries_the_view_its_route_rebind_narrowed",
+        # the Gemini cold start, held receipts, numbers and the engine's typed refusal (gwrev1 A7)
+        "tests/test_gemini_live_window_cold_start.py", "tests/test_gemini_live_window_refusal.py",
+        "tests/test_live_window_observations.py",
     }.issubset(gate.TESTS)
 
 

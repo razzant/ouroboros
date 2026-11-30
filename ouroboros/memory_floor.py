@@ -756,7 +756,8 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
         section_views(sections, receipts), receipts, mv.story_is_whole(level), shown=selected,
         facts=view_receipt(snapshot, story, room, facts, room_data=data))
     tokens = _request_tokens(system, shown.user_content_json or plan.user_content_json,
-                            current_messages=plan.messages_for(mode), room_data=data)
+                            current_messages=plan.messages_for(mode), room_data=data,
+                            provider=plan.provider, base_url=plan.route_base_url)
     projection = dataclasses.replace(shown, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
         estimated_tokens=tokens, calibrated_tokens=int(tokens * shown.calibration_ratio),
         room_data=data, **projection_fields(system, observation))
@@ -1392,7 +1393,7 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
     core, or its shown view is not this capture's rendering. Only the yielded section's text changes: memory, its
     notes, mode, schemas and reserves stay as the start chose them."""
     from ouroboros.context_fit import _governance_blocks, _request_tokens
-    from ouroboros.section_floor import render_sections
+    from ouroboros.section_floor import reheaded, render_sections
 
     core = getattr(plan, "core", None)
     if (core is None or mode not in ("low", "nano") or getattr(plan, f"{mode}_projection", None) is None
@@ -1414,11 +1415,12 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
     if (stepped is None or len(system) < 2 or system[0]["text"] != common_text
             or not system[-1]["text"].startswith(head)):
         return None
-    new = [{**system[0], "text": after}, *system[1:-1], {**system[-1], "text": new_head + system[-1]["text"][len(head):]}]
+    new = [{**system[0], "text": after}, *system[1:-1], reheaded(system[-1], head, new_head)]
     tail = json.loads(shown.continuation_messages_json) if shown.continuation_messages_json is not None else None
     old, size = (_request_tokens(blocks, shown.user_content_json or plan.user_content_json, current_messages=tail,
                                  supplementary_messages_json=core.supplementary_messages_json,
-                                 room_data=shown.room_data) for blocks in (system, new))
+                                 room_data=shown.room_data, provider=plan.provider, base_url=plan.route_base_url)
+                 for blocks in (system, new))
     if size >= old:
         return None
     return dataclasses.replace(plan, **{f"{mode}_projection": dataclasses.replace(
@@ -1496,7 +1498,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                 output_reserve=plan.output_reserve_tokens, window_record=record, ratio=ratio,
                 working_reserve_tokens=plan.working_reserve_tokens, work_room_levels=snapshot.spec.work_room_levels,
                 retain=predicted_section, provider=plan.provider, nano_base=getattr(plan, "start_nano_base", None),
-                reasoning_effort=getattr(plan, "start_reasoning_effort", ""))
+                reasoning_effort=getattr(plan, "start_reasoning_effort", ""), base_url=getattr(plan, "route_base_url", ""))
         rescued = False
         try:
             try:

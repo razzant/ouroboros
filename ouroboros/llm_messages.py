@@ -14,7 +14,7 @@ transform copies before touching.
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
@@ -34,6 +34,11 @@ STABLE_PREFIX_BLOCKS_KEY = "_stable_prefix_blocks"
 # cut differently still agree on them; ``story_whole`` says this work's story was not cut at all
 # (``memory_view.story_is_whole``). Host-only, like the count.
 SHARED_HEAD_KEY = "_shared_head"
+# The same declaration on the changing block: its ``chars`` leading characters are its head, a blank line joining the
+# rest (``section_floor._system_blocks``): the overview with its revision line, the knowledge index, in a project's room
+# its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
+# or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
+STABLE_HEAD_KEY = "_stable_head"
 # A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
 # (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
 # no send carries it.
@@ -43,7 +48,7 @@ DISPLAY_KEY = "_display"
 # content. Strings (including JSON tool results/arguments) remain byte-identical.
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
-    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY,
+    REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY, STABLE_HEAD_KEY,
     "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
@@ -99,7 +104,98 @@ HOST_CONTEXT_NOTICE_AFTER_TASK = (
     "activity, rendered by the runtime as a continuation of the system prompt. Not "
     "written by my human and not a message to answer; the message to act on is the one above."
 )
+# The local-server notice (``split_local_system_prefix``): the knowledge index stays in the system message there, and
+# a small model reads the room's record in a user turn as earlier words, so it names that record as the same message.
+# It opens the task's own user message and closes with the end line it names (``local_notice_end``): a strict template
+# refuses two user turns, and a record or task that quotes an end line must not end it early.
+HOST_CONTEXT_NOTICE_LOCAL = (
+    "Host context for this turn: memory, runtime facts and recent activity, rendered by the runtime as a "
+    "continuation of the system prompt. Not written by my human and not a message to answer; the message to act on "
+    "follows [END SYSTEM NOTICE]. Where the recent activity already shows that message, it is the same message, not "
+    "a repeat; bracketed row headers are host labels, never reply text."
+)
+LOCAL_NOTICE_END = "[END SYSTEM NOTICE]"
+_LOCAL_LEAD, _LOCAL_TRAIL = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)  # the header around the end line it names
 SYSTEM_PREFIX_SPLIT_PLACEMENTS = ("before_task", "after_task")
+
+
+def local_notice_end(*texts: str) -> str:
+    """This request's end line: ``LOCAL_NOTICE_END`` unless a text holds it, else the first numbered one no text
+    holds (``[END SYSTEM NOTICE 2]``, ``3``, ...), so a record or task quoting an end line, never escaped, cannot end
+    the notice early. Deterministic: the same texts take the same line, an ordinary request the unnumbered one."""
+    end, number = LOCAL_NOTICE_END, 1
+    while any(end in text for text in texts):
+        number += 1
+        end = f"[END SYSTEM NOTICE {number}]"
+    return end
+
+
+def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
+    """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
+    both sides: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL`` naming ``end``, ``body``, then ``end``."""
+    return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n{body}\n{end}"
+
+
+def local_notice_body(text: Any, notice: Any) -> Optional[Tuple[int, int]]:
+    """``(start, stop)`` of the body of the notice ``notice`` describes, the projection's insertion fact
+    (``project_local_system_prefix``), when ``text`` opens with it; else None. The fact fixes the notice's
+    length and end line, so neither is read from text a record or task could quote."""
+    end, chars = (notice.get("end"), notice.get("chars")) if isinstance(notice, dict) else (None, None)
+    if not isinstance(text, str) or not isinstance(end, str) or type(chars) is not int:
+        return None
+    head, stop = f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n", chars - len(end) - 1
+    return (len(head), stop) if stop > len(head) and text.startswith(head) and text[stop:chars] == "\n" + end else None
+
+
+def _text_parts(content: Any) -> List[str]:
+    """The text a user turn's content holds: the string, or each part's text and each image's caption (a lane that
+    cannot carry the image may say it in its place)."""
+    if isinstance(content, str):
+        return [content]
+    return [part[key] for part in content or () if isinstance(part, dict)
+            for key in ("text", "_caption") if isinstance(part.get(key), str)] if isinstance(content, list) else []
+
+
+def _opened_by_notice(notice: str, content: Any) -> Optional[Tuple[Any, str]]:
+    """``(content, part)``: ``content`` after ``notice`` and a blank line, placed as
+    ``_content_with_system_notice_marker`` places its marker, and how it entered (``part``). A string stays one
+    string and a list's leading text part takes it (``"lead"``); else it leads as a part of its own, so an image
+    keeps its place and every other part its bytes (``"own"``). Every ``input_text`` part becomes plain ``text``:
+    a local lane keeps no other kind. None for a content shape no user turn has."""
+    lead = notice + "\n\n"
+    if content is None or isinstance(content, str):
+        return lead + (content or ""), "lead"
+    if not isinstance(content, list):
+        return None
+    opened = [{**part, "type": "text"} if isinstance(part, dict) and part.get("type") == "input_text"
+              and isinstance(part.get("text"), str) else part for part in copy.deepcopy(content)]
+    first = opened[0] if opened else None
+    if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+        opened[0] = {**first, "text": lead + first["text"]}
+        return opened, "lead"
+    return [{"type": "text", "text": lead}, *opened], "own"
+
+
+def _declared_leading(messages: List[Dict[str, Any]]):
+    """``(leading, declared, content)`` of a leading system message that declares its stable blocks, else None.
+
+    The one shape both send projections take: a system message first carrying ``STABLE_PREFIX_BLOCKS_KEY``,
+    a list of text blocks longer than the declared count, and no second system message leading the transcript."""
+    if not messages or not isinstance(messages[0], dict):
+        return None
+    leading = messages[0]
+    declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
+    if str(leading.get("role") or "") != "system" or not isinstance(declared, int) or declared < 1:
+        return None
+    if len(messages) > 1 and isinstance(messages[1], dict) and str(messages[1].get("role") or "") == "system":
+        return None
+    content = leading.get("content")
+    if not isinstance(content, list) or len(content) <= declared or not all(
+        isinstance(block, dict) and str(block.get("type") or "text") == "text"
+        and isinstance(block.get("text"), str) for block in content
+    ):
+        return None
+    return leading, declared, content
 
 
 def split_leading_system_prefix(
@@ -131,20 +227,10 @@ def split_leading_system_prefix(
     """
     if placement not in SYSTEM_PREFIX_SPLIT_PLACEMENTS:
         raise ValueError(f"unknown system prefix placement: {placement!r}")
-    if not messages or not isinstance(messages[0], dict):
+    found = _declared_leading(messages)
+    if found is None:
         return messages, 0
-    leading = messages[0]
-    declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
-    if str(leading.get("role") or "") != "system" or not isinstance(declared, int) or declared < 1:
-        return messages, 0
-    if len(messages) > 1 and isinstance(messages[1], dict) and str(messages[1].get("role") or "") == "system":
-        return messages, 0
-    content = leading.get("content")
-    if not isinstance(content, list) or len(content) <= declared or not all(
-        isinstance(block, dict) and str(block.get("type") or "text") == "text"
-        and isinstance(block.get("text"), str) for block in content
-    ):
-        return messages, 0
+    leading, declared, content = found
     while (keep_marked and declared < len(content) and isinstance(content[declared].get("cache_control"), dict)
            and content[declared]["text"].strip()):  # an empty block is never a system item of its own
         declared += 1
@@ -169,6 +255,68 @@ def split_leading_system_prefix(
     return [*systems, {"role": "user", "content": notice}, *rest], len(moved)
 
 
+def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") -> tuple[List[Dict[str, Any]], int]:
+    """``project_local_system_prefix`` without its insertion fact: ``(messages, moved_blocks)``."""
+    return project_local_system_prefix(messages, end=end)[:2]
+
+
+def project_local_system_prefix(
+    messages: List[Dict[str, Any]], *, end: str = "",
+) -> tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
+    """Project a declared leading system message for a local server's message-boundary cache.
+
+    Takes the shape ``split_leading_system_prefix`` takes;
+    any other shape comes back unchanged with ``0``. llama.cpp and Ollama restore a hybrid
+    model's state only from checkpoints they take at message boundaries (llama.cpp: where a user
+    message starts), so a room, clock or counter that changes inside the leading system message
+    re-reads everything before it (S18: 51-56 thousand tokens per turn on a 9B; S19: with the
+    changing text in the first user message the next turn read 42,947 from cache). ONE system
+    message keeps the declared blocks and the changing block's declared head (``STABLE_HEAD_KEY``),
+    since strict chat templates refuse a second system message and the developer role; the rest of
+    the changing text, verbatim, opens the first user message as a ``local_notice``, the person's own
+    content after its end line, since a template that wants alternating roles refuses a second user
+    turn as well (with no user message right after the system one the notice is a user message of
+    its own). The end line is one neither the moved text nor that message holds (``local_notice_end``;
+    ``end`` replays a sent one). Pure: the canonical messages are never mutated, so a round's copy
+    extends the last and a count reads the send.
+
+    Returns ``(messages, moved_blocks, notice)``. ``notice`` is the insertion fact, None when nothing
+    moved: ``{"message": 1, "part", "chars", "end"}``, the projected message the notice opened (or is),
+    how it entered that message's first text (``"lead"`` prefixed to it, ``"own"`` its own leading part,
+    ``"alone"`` a message of its own), the notice's length and its end line. The sender carries it on
+    the call's ``wire_layout`` to every reader of the sent copy, which never infers a notice from text
+    a record or task could quote.
+    """
+    found = _declared_leading(messages)
+    if found is None:
+        return messages, 0, None
+    leading, declared, content = found
+    kept = [copy.deepcopy(block) for block in content[:declared]]
+    tail = [block["text"] for block in content[declared:]]
+    bound = content[declared].get(STABLE_HEAD_KEY)
+    chars = bound.get("chars") if isinstance(bound, dict) else None
+    if (isinstance(chars, int) and not isinstance(chars, bool) and 0 < chars < len(tail[0])
+            and tail[0][:chars].strip()):
+        kept.append({"type": "text", "text": tail[0][:chars]})
+        tail[0] = tail[0][chars:].removeprefix("\n\n")  # the blank line that joined them belongs to neither
+    moved = [text for text in tail if text.strip()]
+    if not moved:
+        return messages, 0, None
+    system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
+    system["content"] = kept
+    body, rest = "\n\n".join(moved), [copy.deepcopy(m) for m in messages[1:]]
+    first = rest[0] if rest and isinstance(rest[0], dict) and str(rest[0].get("role") or "") == "user" else None
+    notice = local_notice(body, end or local_notice_end(body, *_text_parts(first and first.get("content"))))
+    opened = None if first is None else _opened_by_notice(notice, first.get("content"))
+    if opened is None:
+        rest.insert(0, {"role": "user", "content": notice})
+    else:
+        rest[0] = {**first, "content": opened[0]}
+    placed = {"message": 1, "part": "alone" if opened is None else opened[1], "chars": len(notice),
+              "end": notice.rsplit("\n", 1)[1]}
+    return [system, *rest], len(moved), placed
+
+
 def project_declared_system_prefix(
     target: Dict[str, Any], messages: List[Dict[str, Any]], *, keep_marked: bool = False,
 ) -> List[Dict[str, Any]]:
@@ -183,6 +331,7 @@ def project_declared_system_prefix(
     cached prefix only up to the end of the leading system group.
     """
     projected, moved_blocks = split_leading_system_prefix(messages, keep_marked=keep_marked)
+    target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape
     if moved_blocks:
         target["wire_layout"] = {"system_prefix_split": True, "moved_blocks": moved_blocks}
     return projected

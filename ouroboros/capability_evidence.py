@@ -726,15 +726,19 @@ def _local_route_fps(store: Dict[str, Any], model_id: Any) -> frozenset:
         entry.get("pairs") or [] if isinstance(entry, dict) else []) if isinstance(pair, dict) and pair.get("route_fp"))
 
 
+_SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
+
+
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
-                            view_kind: str) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
-    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of one view kind, of any size: ``(this exact route's, its model
-    bucket's)``. Only a Claudexor model has a bucket: its accounts share one engine, serializer and tokenizer; a
-    local route's row in it is not one of them."""
+                            view_kind: Optional[str], *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
+    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``; None:
+    any view of this exact route), of any size: ``(this exact route's, its model bucket's)``. Only a Claudexor model
+    has a bucket: its accounts share one engine, serializer and tokenizer; a local route's row in it is not one of them."""
     route = str(route_fp or "").strip()
+    allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
     def same_view(item):  # None: any view of this exact route
-        return view_kind is None or str(item[0].get("view_kind") or "") == view_kind
+        return view_kind is None or str(item[0].get("view_kind") or "") in allowed
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
@@ -746,15 +750,11 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
 
 
 def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
-    """The lowest fresh witness of this route and view (and of a Claudexor model's bucket), whatever its size, capped
-    at 1.0; 1.0 without one; None when the store cannot be read.
-
-    A lower bound of every density a fit of this route applies: ``resolve_main_token_density`` takes one of these
-    witnesses, or a cold estimate of at least 1.0. The start bound (``context_start_bound``) multiplies by it.
-    """
+    """Lowest fresh witness of this route/view (plus ``owner_turn`` for child/nanny) capped at 1.0; ``None`` if unreadable.
+    Lower bound of ``resolve_main_token_density`` for ``context_start_bound``."""
     try:
         store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
-        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind)
+        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
     except Exception:
         log.debug("Density witnesses unreadable; no lower bound", exc_info=True)
         return None
@@ -765,15 +765,15 @@ def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
     view_kind: Optional[str] = "",
 ) -> Tuple[float, str]:
-    """Newest comparable witness of this exact route and view, else the cold family estimate.
+    """Newest comparable witness (0.5x..2x raw input) of this exact route and view, else the cold family estimate.
 
-    View kinds are exact: unclassified legacy rows never calibrate a classified
-    focus, own wake or owner turn; ``None`` reads every view of the exact route (a local route's Light calls, which
-    write none of their own). When sizing a candidate, compare raw input with raw input (``prompt_chars / 4``),
-    within a factor of two. A small helper cannot calibrate a large conversation. A Claudexor model's accounts share
-    one engine, serializer and tokenizer, and a witness is written under the account that served while a start asks
-    under the one advertised: without an exact-route witness the newest comparable one of the same model bucket,
-    view and basis serves (``fresh_model_usage``), a density estimate only, never a window or an account's anchor.
+    ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8): unclassified legacy rows never calibrate a
+    classified view; ``child``/``nanny`` fall back only to ``owner_turn``; ``None`` reads every view of the exact route
+    (a local route's Light calls, which write none of their own). A small helper cannot calibrate a large conversation.
+    A Claudexor model's accounts share one engine, serializer and tokenizer, and a witness is written under the account
+    that served while a start asks under the one advertised: without an exact-route witness the newest comparable one of
+    the same model bucket, view and basis serves (``fresh_model_usage``), a density estimate only, never a window or an
+    account's anchor.
     """
     try:
         store = _read(drive_root).get("token_density", {}) or {}
@@ -788,6 +788,14 @@ def resolve_main_token_density(
                                     for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
+        if view_kind in _SUBAGENT_TREE_VIEWS:
+            parent_route, parent_model = (
+                [item for item in pairs if comparable(item)]
+                for pairs in _main_density_witnesses(store, route_fp, model_id, "owner_turn")
+            )
+            if parent_route:
+                return newest(parent_route), "fresh_route_usage"
+            model_pairs = model_pairs or parent_model
         if model_pairs:
             return newest(model_pairs), "fresh_model_usage"
     except Exception:

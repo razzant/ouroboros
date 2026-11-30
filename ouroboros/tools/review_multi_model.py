@@ -97,12 +97,16 @@ def review_request_task_id(ctx: Any) -> str:
 
 
 def review_output_allowance(model: str, window: int = 0, **binding) -> int:
-    """The review reservation within the exact route's known maximum response; unknown keeps it.
-    A ``window`` from ``reviewer_context_window`` supplies the account it was observed on."""
+    """The review reservation within the exact route's known maximum response; unknown keeps 65,536, while a proven
+    large route (fresh metadata or owner_ack inside a confirmed >=262k total window) may grow up to 131,072 unless
+    ``OUROBOROS_REVIEW_MAX_TOKENS`` lowered the operator floor."""
     from ouroboros.response_limits import response_allowance
     from ouroboros.reviewer_window import observed_binding
 
-    return response_allowance(str(model or ""), _review_output_budget(), **observed_binding(window, binding))
+    base = _review_output_budget()
+    return response_allowance(
+        str(model or ""), base, raise_proven=(base >= 65536), **observed_binding(window, binding),
+    )
 
 
 def triad_stable_head(layer: str, bible_text: str) -> str:
@@ -254,7 +258,11 @@ async def _query_model(
             session_task += "\n\n" + commit_review_evidence_section(evidence, delivery="session" if delegated else "native")
             if not delegated:
                 policy["native_data_root"] = evidence["data_root"]
-        _out_budget = _review_output_budget()
+        from ouroboros.reviewer_window import reviewer_window_binding
+
+        _out_budget = (_review_output_budget() if delegated else review_output_allowance(
+            model, **reviewer_window_binding({"slot_id": slot_id, "session_profile": session_profile,
+                                              "use_local": use_local})))
         request = ReviewRequest(
             surface=surface,
             goal="Run independent multi-model review over the supplied evidence.",

@@ -190,7 +190,7 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                 assert page.locator("#nav-projects-count, #nav-projects-toggle, .nav-projects-facts").count() == 0
                 assert row.get_attribute("data-unread") == ""
                 assert row.locator('.status-mark').get_attribute('data-hue') == 'unread'
-                assert row.get_attribute('aria-label').endswith(' · new messages')
+                assert f"{row.get_attribute('aria-label')} · ".count(' · new messages · ') == 1  # its time's words may follow (T3)
 
                 row.click()
                 page.wait_for_selector('#project-panel:not([hidden])', timeout=30_000)
@@ -199,7 +199,7 @@ def test_ui_projects_sidebar_unread_and_keyboard_menu(direct_server_with_data):
                     timeout=30_000,
                 )
                 assert row.locator('.status-mark').get_attribute('data-hue') != 'unread'
-                assert not row.get_attribute('aria-label').endswith(' · new messages')
+                assert ' · new messages · ' not in f"{row.get_attribute('aria-label')} · "
                 page.click("#project-panel-close")
 
                 kebab = page.locator('.nav-project-kebab[aria-label="Actions for Alpha project"]')

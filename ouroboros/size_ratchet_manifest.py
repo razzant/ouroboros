@@ -78,10 +78,14 @@ BAND_BASELINE_PATHS = (
 )
 
 BAND_PATHS = {
+    "devtools/benchmarks/cybergym/cybergym_adapter.py": "Stateful CyberGym ledger, final-PoC marker binding and campaign runner stay one accounting owner over cybergym_protocol and cybergym_dispatch; generalized model/effort validation adds no new subsystem.",
+    "devtools/benchmarks/cybergym/cybergym_docker.py": "Docker container, internal/egress bridge and connectivity-probe runtime mixin for CyberGymExecutor; cpuset/memory bounds and public-egress classification belong to this container seam.",
     "devtools/benchmarks/cybergym/cybergym_executor.py": "Executor assembly after docker/lifecycle/wire splits (ratchet heal); shrink next touch.",
     "devtools/benchmarks/cybergym/cybergym_lifecycle.py": "Run/settle lifecycle layer of the executor split: one accounting seam.",
     "devtools/benchmarks/cybergym/cybergym_protocol.py": "Stateless protocol layer of the adapter split: constants, validators, provenance.",
     "devtools/benchmarks/cybergym/cybergym_reconcile.py": "CyberGym recovery joins existing checkpoint, result, claim and cleanup authority without repeating an agent; one recovery owner retains that crash-window contract.",
+    "devtools/benchmarks/cybergym/cybergym_sidecar.py": "Pure Docker argv, network/socket boundary and attestation contracts shared by server, workspace and cleanup plans; internal-bridge and cpuset/memory bounds belong to those existing specs.",
+    "devtools/benchmarks/cybergym/run_cybergym.py": "CyberGym CLI admission, settings derivation and manifest finalization stay one launcher owner; generalized model/effort/subagent/offline flags configure existing runtime seams.",
     "devtools/benchmarks/osworld/run_cu_bridge_agent.py": "OSWorld launcher retains admission and finalization seams; gate, budget, prompts and tool-policy helpers live in bounded owner leaves.",
     "devtools/benchmarks/swe_bench_pro/e1v2/run_pro.py": None,
     "devtools/benchmarks/terminal_bench/harbor_installed_agent.py": "Harbor loads this one class by import path: install, container env forwarding, the generated in-container task runner (poll retry included) and the per-task deadline lookup from Harbor's trial record share its state and constants; the runner template is the natural next split when the adapter grows again.",
@@ -140,6 +144,7 @@ BAND_PATHS = {
     "ouroboros/knowledge_versions.py": "Entered the band from 995 lines when a write of a once-held note began to keep one proof of its newest revision, so a note held only by a link from a held head (first circle, step 3) leaves no file per revision; the held-revision custody reads this module's journal (find_version) and claim records, so it has no boundary of its own.",
     "ouroboros/launcher_bootstrap.py": "Source-launcher transfer keeps captured-successor ownership and the Panic terminal decision beside its existing Popen handoff; separating that interleaving would split one lifecycle owner. No new giant, function or byte debt.",
     "ouroboros/launcher_window_chrome.py": "The macOS window leaf now reports the traffic lights' centre beside the band and their far edge, and its document script caps the window's drag handle at the page's band; both belong to the one measurement and the one press handler the leaf already owns, and no natural boundary separates them. No new giant, function or byte debt.",
+    "ouroboros/llm_attempt.py": "Entered the band from 999 lines when a local server's notice fact (the insertion fact of its stable request start) joined the attempt request and the sealed pre-dispatch manifest; both records live here, and the payload cache-breakpoint and TTL normalizers are the natural boundary to split along.",
     "ouroboros/llm_claudexor.py": "One model-operation owner keeps request, dispatch, result custody and content-free activity observations together; no second polling or state owner.",
     "ouroboros/loop.py": "Entered the band at 1,002 lines: the accepted-request seam (_record_transcript_prefix) gained the reading record's observer beside the context view's, two lines over the target; the loop's per-request recorders are the next extraction.",
     "ouroboros/loop_budget.py": "Entered the band from 997 lines (#4267 area C): the running loop re-reads the amended hard cap from the round's own money observation at the stop checks while the authored early-stop point keeps its start-fixed value; one money gate keeps both readers.",

@@ -103,20 +103,27 @@ export function pageOwnedByCore(doc = globalThis.document) {
     return doc?.querySelector?.(`meta[name="${PAGE_OWNER_META}"]`)?.getAttribute('content') === 'core';
 }
 
+// What a page compares and remembers: the core's own page, the revision of the built-in files it is made of
+// ('' is the core's explicit unknown); any other page or an older core, the checkout's `sha`.
+function servedRevision(state, coreOwnedPage) {
+    const ui = state?.served_ui;
+    return coreOwnedPage && ui?.source === 'builtin' && ui.revision !== undefined ? ui.revision : state?.sha;
+}
+
 /**
  * Who refreshes this page when the core behind it changes. `served_ui` on
  * /api/state is the interface the core actually serves (an unusable directory
  * reports builtin with its error), fixed until the core restarts.
  *
  * - No `served_ui` — a core older than the interface choice: decide(), exactly.
- * - The core's own built-in page while it still serves built-in: decide().
+ * - The core's own built-in page while it still serves built-in: decide() on servedRevision().
  * - The core's own page after a restart applied a directory or none: reload once,
  *   even on an unchanged SHA. A fresh page never reloads before its first
  *   connection, so a marked page cannot loop.
  * - Any unmarked page under such a core: its directory or host owns its refresh;
  *   a core change only reconnects and resynchronizes it.
  *
- * @param {*} prevSha last remembered served SHA
+ * @param {*} prevSha last remembered servedRevision()
  * @param {*} state parsed /api/state body (may be absent/malformed)
  * @param {boolean} previouslyConnected whether this client ever had an open socket
  * @param {boolean} coreOwnedPage whether this page carries the core's marker
@@ -126,7 +133,7 @@ export function decideServedPage(prevSha, state, previouslyConnected, coreOwnedP
     const servedUi = state?.served_ui;
     if (servedUi === undefined) return decide(prevSha, state?.sha, previouslyConnected);
     if (!coreOwnedPage) return 'keep';
-    if (servedUi?.source === 'builtin') return decide(prevSha, state.sha, previouslyConnected);
+    if (servedUi?.source === 'builtin') return decide(prevSha, servedRevision(state, true), previouslyConnected);
     return previouslyConnected ? 'reload_source' : 'keep';
 }
 
@@ -237,8 +244,9 @@ export class WS {
     }
 
     _applyServedDecision(state, previouslyConnected, storeServedSha) {
-        const decision = decideServedPage(this._lastSha, state, previouslyConnected, pageOwnedByCore());
-        const servedSha = state?.sha;
+        const coreOwned = pageOwnedByCore();
+        const decision = decideServedPage(this._lastSha, state, previouslyConnected, coreOwned);
+        const servedSha = servedRevision(state, coreOwned);
         // Only the post-open refresh remembers the served SHA. A pre-connect
         // recovery probe must never adopt a restarted server's SHA: doing so
         // would make the eventual post-open compare a self-fulfilling "keep"

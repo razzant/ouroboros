@@ -1642,6 +1642,7 @@ local-model = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "jinja2" },
     { name = "ruff" },
     { name = "sentry-sdk" },
 ]
@@ -1696,6 +1697,7 @@ provides-extras = ["browser", "desktop", "linux-desktop", "local-model", "build"
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "jinja2", specifier = ">=3.1" },
     { name = "ruff", specifier = ">=0.12" },
     { name = "sentry-sdk", specifier = "==2.71.0" },
 ]

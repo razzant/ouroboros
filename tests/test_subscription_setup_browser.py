@@ -295,8 +295,11 @@ def subscription_ui():
             if engine not in {"chromium", "webkit", "firefox"}:
                 raise ValueError(f"Unsupported browser engine: {engine}")
             page_errors = PageErrors(None, engine)
+            # A caller may start the engine with its own switches (a JSON list), as for an input it cannot otherwise
+            # emulate; none by default.
             browser = getattr(pw, engine).launch(
-                headless=True, executable_path=os.environ.get("OUROBOROS_UI_BROWSER_EXECUTABLE") or None)
+                headless=True, executable_path=os.environ.get("OUROBOROS_UI_BROWSER_EXECUTABLE") or None,
+                args=json.loads(os.environ.get("OUROBOROS_UI_BROWSER_ARGS") or "[]"))
             try:
                 def new_page(**options):
                     # A caller may ask for its own viewport or a touch context.

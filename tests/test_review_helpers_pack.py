@@ -485,10 +485,12 @@ def test_default_context_mode_is_max_and_generic_settings_merge_preserves_it(mon
     """The default and ordinary settings writer retain their explicit contract."""
     from ouroboros import config
     from ouroboros.gateway.settings import _merge_settings_payload
+    from ouroboros.settings_scales import EXISTING_DOCUMENT_DEFAULTS
 
-    assert config.SETTINGS_DEFAULTS["OUROBOROS_CONTEXT_MODE"] == "max"
+    assert config.SETTINGS_DEFAULTS["OUROBOROS_CONTEXT_MODE"] == "low"
+    assert EXISTING_DOCUMENT_DEFAULTS["OUROBOROS_CONTEXT_MODE"] == "max"
     monkeypatch.delenv("OUROBOROS_CONTEXT_MODE", raising=False)
-    assert config.get_context_mode() == "max"
+    assert config.get_context_mode() == "low"
 
     merged = _merge_settings_payload({"OUROBOROS_CONTEXT_MODE": "max"},
                                      {"OUROBOROS_CONTEXT_MODE": "low"})

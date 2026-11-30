@@ -25,21 +25,21 @@ This is the map of my body (BIBLE P6): what I am made of, what each part lets me
 
 ## Reference Atlas
 
-- [DEVELOPMENT.md](DEVELOPMENT.md) — how a change is made: authority, naming, module size, governance delivery, review and commit protocol, rules by change class, build and CI (chapters under `docs/development/`).
-- [DESIGN.md](DESIGN.md) — the visual and interaction semantics of the UI.
-- [PERSISTENCE.md](PERSISTENCE.md) — every durable data-root entity: schema, writer, retention and deletion effect.
-- [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — what a client needs beyond `GET /api/contract`: ordering, outcomes, identities and cards.
-- [WIDGET_HOST_PROTOCOL.md](WIDGET_HOST_PROTOCOL.md) — the host side of reviewed module widgets.
-- [CREATING_SKILLS.md](CREATING_SKILLS.md) — writing, reviewing, granting and enabling a skill.
-- [CHECKLISTS.md](CHECKLISTS.md) and [CHECKLISTS_ARCHIVE.md](CHECKLISTS_ARCHIVE.md) — the questions my reviewers answer, and their standing disclosures.
+- [DEVELOPMENT.md](DEVELOPMENT.md) — authority, naming, size, governance delivery, review/commit protocol, change-class rules, build & CI (`docs/development/`).
+- [DESIGN.md](DESIGN.md) — my UI and host-styled widget design system (`web/ui.css`): always read before designing my UI, mockups, or host-styled widgets from any folder (or pass `context_requires_self_body_docs=True` when delegating).
+- [PERSISTENCE.md](PERSISTENCE.md) — durable data-root entities: schema, writer, retention, deletion effect.
+- [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — client rules beyond `GET /api/contract`: ordering, outcomes, identities, cards.
+- [WIDGET_HOST_PROTOCOL.md](WIDGET_HOST_PROTOCOL.md) — host side of reviewed module widgets.
+- [CREATING_SKILLS.md](CREATING_SKILLS.md) — writing, reviewing, granting and enabling skills.
+- [CHECKLISTS.md](CHECKLISTS.md) and [CHECKLISTS_ARCHIVE.md](CHECKLISTS_ARCHIVE.md) — reviewer questions and standing disclosures.
 - [code-navigation.md](code-navigation.md) — `query_code` operations, architecture facts and coverage limits.
-- [DELEGATED_ADMISSION.md](DELEGATED_ADMISSION.md) — what a delegated run's admission enforces and what it only discloses.
+- [DELEGATED_ADMISSION.md](DELEGATED_ADMISSION.md) — what delegated admission enforces vs discloses.
 - [PASSIVE_QUOTA_READ.md](PASSIVE_QUOTA_READ.md) — passive subscription quota and resource reads.
 - [USAGE_STORE.md](USAGE_STORE.md) — `state/usage.sqlite`, the monetary authority.
 - [MODEL_SEND_OBSERVABILITY.md](MODEL_SEND_OBSERVABILITY.md) — every model-visible send is logged.
 - [IMAGE_GENERATION.md](IMAGE_GENERATION.md) — image creation and editing routes.
-- [DEPLOYMENT.md](DEPLOYMENT.md) — roots and ports, first run without the wizard, containers, separately hosted interfaces and the deployment policy file.
-- [ANDROID_INSTALL.md](ANDROID_INSTALL.md) and [ANDROID_RECOVERY.md](ANDROID_RECOVERY.md) — the experimental Android host.
-- [inventories/UI_CONTROL_TEXT_INVENTORY.md](inventories/UI_CONTROL_TEXT_INVENTORY.md) — generated inventory of UI control text.
-- `ouroboros/domains.toml` — module-to-domain assignment, dependency baselines and owning manuals.
-- `README.md` and `CONTRIBUTING.md` — the project overview and release history; contribution and version policy.
+- [DEPLOYMENT.md](DEPLOYMENT.md) — roots/ports, headless first run, containers, hosted UIs, deployment policy.
+- [ANDROID_INSTALL.md](ANDROID_INSTALL.md) and [ANDROID_RECOVERY.md](ANDROID_RECOVERY.md) — experimental Android host.
+- [inventories/UI_CONTROL_TEXT_INVENTORY.md](inventories/UI_CONTROL_TEXT_INVENTORY.md) — generated UI control text inventory.
+- `ouroboros/domains.toml` — module-to-domain map, dependency baselines and owning manuals.
+- `README.md` and `CONTRIBUTING.md` — overview, release history, contribution and version policy.
