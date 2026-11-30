@@ -94,9 +94,9 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
     from ouroboros.llm_ollama_wire import native_messages
 
     for head in ((HostSection('knowledge_index', 'Knowledge'),), ()):
-        core = ContextCore(base_prompt='Guide', bible_md='Constitution', architecture_md='Map text',
+        core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
                            development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
-                           docs_need_development=True, semi_stable_sections=(HostSection('identity', 'Identity text'),),
+                           development_required=True, semi_stable_sections=(HostSection('identity', 'Identity text'),),
                            dynamic_head_sections=head, dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
         governance = _governance_blocks(None, core, mode='max')
         layout = []
@@ -218,9 +218,9 @@ def test_a_notice_quoted_where_the_host_moved_nothing_is_the_persons_words(kept)
     note = next(row for row in entries if row['family'] == 'attachment_manifest')
     assert (note['status'], note.get('path')) == (('carrier_located', '$.messages[2]') if kept else ('position_unverified', None))
 
-    core = ContextCore(base_prompt='Guide', bible_md='Constitution', architecture_md='Map text',
+    core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
-                       docs_need_development=True, dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
+                       development_required=True, dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
     governance = _governance_blocks(None, core, mode='max')
     layout = []
     blocks = _system_blocks(core, governance, 'Story', 'This room', 'max', trace=lambda live: layout.extend(
@@ -328,9 +328,9 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
     monkeypatch.setenv('OUROBOROS_DATA_DIR', str(root))
     monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(root / 'settings.json'))
     monkeypatch.setattr(usage_accounting, 'estimate_cost_optional', lambda *args, **kwargs: 0.01)
-    core = ContextCore(base_prompt='Guide', bible_md='Constitution', architecture_md='Map text',
+    core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
-                       docs_need_development=True, dynamic_head_sections=(HostSection('knowledge_index', 'Knowledge'),),
+                       development_required=True, dynamic_head_sections=(HostSection('knowledge_index', 'Knowledge'),),
                        dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
     governance = _governance_blocks(None, core, mode='max')
     layout = []
