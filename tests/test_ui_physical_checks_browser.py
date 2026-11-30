@@ -227,10 +227,13 @@ def test_a_control_left_unreachable_under_a_notice_or_a_floating_command_warns_a
             engine, sheet)
         assert [sorted(row) for layer in view["layers"] if layer["kind"] == "sheet" for row in layer["over"]] == [
             ["box", "control", "overlap", "taken"]], (engine, view)
-        # An open menu over Copy, beside what opened it, is counted the same way, never warned; its items are its own.
-        menu = cover(instance, ".menu { display: block; }")
+        # An open menu over Copy, beside what opened it, is counted the same way, never warned; its items are its own,
+        # and where a press still reaches Copy under it is not read either.
+        view, menu = reading(instance, css=".menu { display: block; }")
         assert menu["status"] == "clean" and layers(menu) == [(*notice, 0), (*latest, 0), ("menu", "Message actions", 1)], (
             engine, menu)
+        rows = [row for layer in view["layers"] if layer["kind"] == "menu" for row in layer["over"]]
+        assert [row["control"] for row in rows] == ["Copy"] and "reachable" not in rows[0], (engine, rows)
 
 
 # The product's switch as Settings draws it (settings_controls.js: a label holding a transparent checkbox over its track,
