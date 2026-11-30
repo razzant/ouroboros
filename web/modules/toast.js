@@ -43,7 +43,13 @@ function syncHeld() {
         const covered = surfaces.length > 0 && !top?.contains(stack);
         if (stack.firstElementChild) mounted = true;
         const page = stack.id === 'toast-stack';
-        if (page) pageCovered = covered;
+        if (page) {
+            const uncovered = pageCovered && !covered;
+            pageCovered = covered;
+            // Uncovered, the page's notices are placed before they show: a surface closed by its ×, its Cancel or its
+            // backdrop moves nothing else that would place them.
+            if (uncovered) placeStack();
+        }
         hold(stack, covered || (page && roomless));
     }
     if (!mounted || typeof MutationObserver !== 'function') {

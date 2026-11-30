@@ -2327,6 +2327,57 @@ def test_a_paged_search_keeps_its_footer_while_a_notice_waits(toast_ui, tmp_path
     _whole_on_screen(facts['closed'])
 
 
+# A real blocking surface over the open search: the document reader (a modal dialog: its Close, its backdrop) and the
+# shared confirmation (an aria-modal portal: its Cancel).
+READER = """async () => { const m = await import('/static/modules/document_reader.js');
+    window.__reader = m.createDocumentReader({});
+    window.__reader.open({ filename: 'notes.md', kind: 'markdown', meta: '1 KB', reader: { url: '/api/files/read?path=notes.md' } }); }"""
+BACKDROP = """() => { const box = document.querySelector('dialog.document-reader[open]').getBoundingClientRect();
+    return box.left > 12 ? { x: box.left / 2, y: box.top + box.height / 2 } : { x: box.left + box.width / 2, y: box.top / 2 }; }"""
+
+
+@pytest.mark.parametrize('surface,way', [('reader', 'close'), ('reader', 'backdrop'), ('confirm', 'cancel')])
+def test_a_notice_held_by_a_modal_over_search_is_placed_as_the_modal_closes(toast_ui, tmp_path, surface, way):
+    """A page notice that arrives while a modal holds the page (toast.js `syncHeld`) over an open search is placed as
+    the modal closes, by its Close, its backdrop or its Cancel, none of which moves anything else: it stands below the
+    search, whose close keeps its press (owner 30.11.2026: a notice leaves other available controls reachable)."""
+    page = _room(toast_ui, 1230, 838)
+    name = f'toast-modal-closes-{surface}-{way}-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        facts['own'] = _own_corner(page)
+        _search(page)
+        if surface == 'reader':
+            page.evaluate(READER)
+            page.wait_for_selector('dialog.document-reader[open]')
+        else:
+            page.evaluate(CONFIRM)
+            page.wait_for_selector(CONFIRM_OPEN)
+        rest(page)
+        _notice(page, 'A page notice.')
+        rest(page)  # past its arrival
+        facts['open'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS)}
+        if way == 'close':
+            page.locator('dialog.document-reader .document-reader-close').click()
+        elif way == 'backdrop':
+            point = page.evaluate(BACKDROP)
+            page.mouse.click(point['x'], point['y'])
+        else:
+            page.locator(f'{CONFIRM_OPEN} [data-confirm-cancel]').click()
+        page.wait_for_function("() => !document.querySelector('dialog[open], [aria-modal=\"true\"]')")
+        page.evaluate(FRAMES)
+        facts['closed'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS)}
+        setup_browser.capture(page, f'{name}-closed')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    closed = facts['closed']
+    assert facts['open']['waits'], ('the case: the modal holds the page', facts)
+    assert _crossing(facts['own']['stack'], closed['sheet']), ('the case: at its corner it would cross the search', facts)
+    assert not closed['waits'] and closed['stack']['top'] >= closed['sheet']['bottom'], ('placed below the search', facts)
+    assert closed['close']['hit'], ("the search's close keeps its press", facts)
+
+
 def test_an_arriving_notice_keeps_the_readers_place_in_a_lowered_column(toast_ui, tmp_path):
     """A reader scrolled down the page's column of notices, lowered below an open search, keeps their place when
     another notice arrives (toast.js measures the stack's own place without losing the column's scroll)."""
