@@ -217,13 +217,13 @@ test('both verification statuses are honest: vendor is trusted, local is neutral
 // fixture here carries it exactly as the wire does.
 test('an exhausted window is shown with its reset time, never hidden', () => {
     const snapshots = [{
-        subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'fresh',
+        subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'fresh',
         constraints: [{ used_ratio: 1.0, resets_at: '2099-08-04T00:00:00Z' }],
     }];
     // Owner ask: the limit text compact and understandable. The RESET is
     // humanized against a fixed now, and the raw instant stays on `resetsAt`.
     const now = Date.parse('2099-08-03T22:00:00Z');
-    const summary = quotaSummary(snapshots, 'codex', 'koshak', { nowMs: now });
+    const summary = quotaSummary(snapshots, 'codex', 'lagoon', { nowMs: now });
     assert.equal(summary.exhausted, true);
     assert.equal(summary.resetsAt, '2099-08-04T00:00:00Z');
     assert.equal(summary.label, 'Limit reached · resets in 2h');
@@ -252,35 +252,35 @@ test('the card reads a window on the same bar the runtime dispatches on', () => 
     //    still dispatches — while the card painted it red and named a reset time,
     //    telling the owner a lane was down that was in fact serving.
     const stale = [{
-        subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'stale',
+        subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'stale',
         constraints: [{ used_ratio: 1.0, resets_at: '2099-08-04T00:00:00Z' }],
     }];
-    assert.deepEqual(quotaSummary(stale, 'codex', 'koshak'),
+    assert.deepEqual(quotaSummary(stale, 'codex', 'lagoon'),
         { label: 'Usage unavailable', exhausted: false, resetsAt: '', tone: 'muted' });
-    assert.equal(quotaSummary([{ ...stale[0], freshness: 'unknown' }], 'codex', 'koshak').exhausted, false);
-    assert.equal(quotaSummary([{ ...stale[0], freshness: 'fresh' }], 'codex', 'koshak').exhausted, true);
+    assert.equal(quotaSummary([{ ...stale[0], freshness: 'unknown' }], 'codex', 'lagoon').exhausted, false);
+    assert.equal(quotaSummary([{ ...stale[0], freshness: 'fresh' }], 'codex', 'lagoon').exhausted, true);
 
     // 2. WHICH CONSTRAINT. The runtime spends a profile when ANY of its constraints
     //    is cooling down or full; the card read exhaustion off the single highest
     //    used_ratio, so a cooling 5-hour window hid behind a busier weekly one...
     const cooling = [{
-        subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'fresh',
+        subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'fresh',
         constraints: [
             { used_ratio: 0.20, cooldown_until: '2099-08-04T00:00:00Z' },
             { used_ratio: 0.80 },
         ],
     }];
-    const summary = quotaSummary(cooling, 'codex', 'koshak');
+    const summary = quotaSummary(cooling, 'codex', 'lagoon');
     assert.equal(summary.exhausted, true);
     assert.equal(summary.resetsAt, '2099-08-04T00:00:00Z');
 
     // ...and vanished entirely when the cooling constraint reported no ratio at all,
     // because a non-finite used_ratio was skipped before it could be read.
     const ratioless = [{
-        subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'fresh',
+        subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'fresh',
         constraints: [{ cooldown_until: '2099-08-04T00:00:00Z' }],
     }];
-    assert.equal(quotaSummary(ratioless, 'codex', 'koshak').exhausted, true);
+    assert.equal(quotaSummary(ratioless, 'codex', 'lagoon').exhausted, true);
 });
 
 test('a named profile\'s exhausted window is never reported as the default account\'s', () => {
@@ -292,13 +292,13 @@ test('a named profile\'s exhausted window is never reported as the default accou
     const snapshots = [
         { subject: { harness: 'codex', subject_id: null }, freshness: 'fresh',
           constraints: [{ used_ratio: 0.05 }] },
-        { subject: { harness: 'codex', subject_id: 'koshak' }, freshness: 'fresh',
+        { subject: { harness: 'codex', subject_id: 'lagoon' }, freshness: 'fresh',
           constraints: [{ used_ratio: 1.0, resets_at: '2099-08-04T00:00:00Z' }] },
     ];
     const defaultRow = quotaSummary(snapshots, 'codex', '');
     assert.equal(defaultRow.exhausted, false);
     assert.equal(defaultRow.label, '5% used');
-    const namedRow = quotaSummary(snapshots, 'codex', 'koshak');
+    const namedRow = quotaSummary(snapshots, 'codex', 'lagoon');
     assert.equal(namedRow.exhausted, true);
     assert.equal(namedRow.resetsAt, '2099-08-04T00:00:00Z');
 });
@@ -596,12 +596,12 @@ test('account rows consume the REAL schema shape: array of {profile,status,ident
     // A login detected locally is still only local_store evidence.
     assert.equal(verificationBadge(migrated).label, 'Signed in — not verified live');
 
-    const profile = rows.find((row) => row.profile_id === 'koshak');
+    const profile = rows.find((row) => row.profile_id === 'lagoon');
     // Read from the NESTED wrapper.profile.* snake_case fields, not a flat map.
     assert.equal(profile.harness, 'codex');
-    assert.equal(profile.profile_id, 'koshak');
-    assert.equal(profile.display_name, 'Koshak');
-    assert.equal(profile.identity.email, 'koshak@example.com');
+    assert.equal(profile.profile_id, 'lagoon');
+    assert.equal(profile.display_name, 'Lagoon');
+    assert.equal(profile.identity.email, 'lagoon@example.com');
     // The vendor-verified status flows straight through from wrapper.status.
     assert.equal(verificationBadge(profile).tone, 'ok');
     assert.equal(verificationBadge(profile).label, 'Login verified');
@@ -632,10 +632,10 @@ test('DTO end-to-end: EMPTY and MULTI-ACCOUNT schema-parsed bodies', () => {
     const rows = accountRows({ profiles: MULTI });
     // The 3 named profiles; its 2 pre-unified native rows are never projected (#244).
     assert.deepEqual(rows.map((r) => `${r.kind}:${r.harness}:${r.profile_id}`),
-        ['profile:codex:koshak', 'profile:codex:backup', 'profile:claude:main']);
+        ['profile:codex:lagoon', 'profile:codex:backup', 'profile:claude:main']);
     // Mixed verification renders each truth on its own row.
     const byId = Object.fromEntries(rows.map((r) => [r.profile_id, verificationBadge(r)]));
-    assert.equal(byId.koshak.tone, 'ok');                       // vendor-verified
+    assert.equal(byId.lagoon.tone, 'ok');                       // vendor-verified
     assert.equal(byId.backup.label, 'Signed in — not verified live');
     assert.equal(byId.main.tone, 'error');                      // vendor said failed
 });
@@ -726,7 +726,7 @@ test('accountLoginConfirmed reads the exact harness+profile row from live status
         profiles: [
             { profile: { harness_id: 'codex', profile_id: 'codex-default' },
               status: { verification: 'passed', verification_source: 'local_store' }, identity: {} },
-            { profile: { harness_id: 'codex', profile_id: 'koshak' },
+            { profile: { harness_id: 'codex', profile_id: 'lagoon' },
               status: { verification: 'passed', verification_source: 'vendor' }, identity: {} },
         ],
     } };
@@ -737,7 +737,7 @@ test('accountLoginConfirmed reads the exact harness+profile row from live status
     assert.equal(accountLoginConfirmed(payload, 'codex', ''), false);
     assert.equal(accountLoginConfirmed(payload, 'claude', ''), false);
     // A named profile is judged by ITS row, never a sibling.
-    assert.equal(accountLoginConfirmed(payload, 'codex', 'koshak'), true);
+    assert.equal(accountLoginConfirmed(payload, 'codex', 'lagoon'), true);
     assert.equal(accountLoginConfirmed(payload, 'codex', 'other'), false);
     assert.equal(accountLoginConfirmed({}, 'codex', ''), false);
 });

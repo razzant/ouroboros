@@ -118,7 +118,7 @@ def _native_row():
 
 
 def _session_row():
-    return _row("agent_session", "codex=gpt-5.6-sol", session_target="codex=gpt-5.6-sol", profile_id="koshak")
+    return _row("agent_session", "codex=gpt-5.6-sol", session_target="codex=gpt-5.6-sol", profile_id="lagoon")
 
 
 def test_native_row_runs_the_inspection_episode_over_repo_and_memory(review_repo, review_drive, monkeypatch):
@@ -333,7 +333,7 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
     assert request.max_tokens == 100_000 and request.no_proxy is True and request.deadline_at == deadline
     assert "## FILE: drive/memory/identity.md\nI am Ouroboros.\n" in request.session_task
     assert slot.route is ReviewRouteKind.AGENT_SESSION and slot.session_target == "codex=gpt-5.6-sol"
-    assert slot.session_profile == "koshak" and slot.slot_id == _DEEP_SLOT_ID
+    assert slot.session_profile == "lagoon" and slot.slot_id == _DEEP_SLOT_ID
     assert slot.max_tokens == 100_000 and slot.role_hint == "deep self-reviewer"
     # The logical window: the task ceiling narrowed by the owner deadline (never the 300 s default).
     assert 0 < slot.timeout_sec < 600
@@ -341,7 +341,7 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
     assert executor.assignment.custody_root == review_drive and executor.assignment.call_type == "deep_self_review"
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
     assert last["effective"] == {"route": "agent_session:codex", "model": "gpt-5.6-sol", "verdict_method": "report"}
-    assert last["requested"]["session_target"] == "codex=gpt-5.6-sol" and last["requested"]["profile_id"] == "koshak"
+    assert last["requested"]["session_target"] == "codex=gpt-5.6-sol" and last["requested"]["profile_id"] == "lagoon"
     # Without an owner deadline the window is the task's finite lifetime; with none either,
     # there is no window (retired pin: the 6 h operation fallback), never a socket timeout.
     monkeypatch.delenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", raising=False)
@@ -516,7 +516,7 @@ def test_availability_follows_the_row_not_the_model_key(env, monkeypatch):
 
     monkeypatch.setattr(subagents, "route_health", _route_health)
     assert deep_review_route(_session_row()) == ("", "codex=gpt-5.6-sol")
-    assert seen == [("codex", "gpt-5.6-sol", "koshak")]  # the pin narrows the quota judgement
+    assert seen == [("codex", "gpt-5.6-sol", "lagoon")]  # the pin narrows the quota judgement
     health["answer"] = ("subscription_window_exhausted", "2026-09-03T00:00:00Z")
     assert deep_review_route(_session_row()) == ("subscription_window_exhausted", None)
     monkeypatch.setattr(daemon, "ensure_owned_gateway", lambda **_k: (_ for _ in ()).throw(RuntimeError("daemon down")))

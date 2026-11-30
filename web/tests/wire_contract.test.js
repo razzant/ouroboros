@@ -246,7 +246,7 @@ test('the UNIFIED wire shape feeds the same readers: all rows named, pools carry
     }
     // The enabled projection reaches both consumers from one reader.
     const byId = Object.fromEntries(rows.map((row) => [row.profile_id, row.enabled]));
-    assert.deepEqual(byId, { 'codex-default': true, koshak: false });
+    assert.deepEqual(byId, { 'codex-default': true, lagoon: false });
     // …and the index carries the same fact, so the pin selects can label a
     // disabled account instead of offering it bare.
     const indexEnabled = Object.fromEntries(Object.values(index).flat()
