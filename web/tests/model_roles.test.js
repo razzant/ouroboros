@@ -5,15 +5,18 @@ import { MAIN_FOLLOW_NOTE, composeModelSource, createModelRolesEditor, inheritTa
     modelSourceGroups, parseModelSource, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { configuredApiProviders, routeChoiceGroups } from '../modules/route_editor_primitives.js';
 import { settingsTitle } from '../modules/settings_home.js';
+import { toneOf } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 
 test('a model role names its destination without repeating the source section, while the parent stays Models', () => {
     assert.equal(settingsTitle('models'), 'Models');
-    for (const [slot, name] of [['main', 'Main model'], ['light', 'Light model'],
+    for (const [slot, name] of [['main', 'Main model'], ['light', 'Light model'], ['vision', 'Vision model'],
         ['consciousness', 'Consciousness model'], ['websearch', 'Web search model'], ['fallback/2', 'Fallback model 2']]) {
         assert.equal(settingsTitle(`models/role/${slot}`), name);
     }
+    // Vision's row is named "Vision model" on the list; its page still says "model" once.
+    assert.doesNotMatch(settingsTitle('models/role/vision'), /model model/);
     assert.equal(settingsTitle('models'), 'Models');
 });
 
@@ -580,4 +583,331 @@ test('an empty Safety Supervisor\'s page names the route it runs on as the runti
     const viaLight = await rolePage(t, 'safety', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_LIGHT: 'openai::gpt-light',
         OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'fast' } });
     assert.equal(placeholder(viaLight), 'Empty uses the Light model: gpt-light');
+});
+
+/* --- Read again beside a role's unread catalogue (owner decision of 27.11.2026: retry where the field is) --- */
+
+const SOURCES_READ = '/api/model-catalog?view=sources';
+const WORK_READ = '/api/model-catalog?source_id=codex&credential_profile_id=work';
+const deferredAnswer = () => { let done; const promise = new Promise((resolve) => { done = resolve; }); return { promise, done }; };
+
+/* A role's editor whose catalogue reads `answer(url)` answers (data, an Error, or a promise of either), every read
+   recorded; `only: false` draws the whole list of roles, as setup does. */
+async function readsPage(t, settings, { slot = 'main', only = true, answer, slots = null, ...options } = {}) {
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'roles'; env.document.body.append(host);
+    const reads = [];
+    let changes = 0;
+    const fetchCatalog = async (url) => { reads.push(url); const value = await answer(url); if (value instanceof Error) throw value; return value; };
+    const editor = createModelRolesEditor({ hostId: 'roles', doc: env.document, only: only ? { slot, index: 0 } : null, showContext: false,
+        store: { snapshot: {}, accountsKnown: true }, catalogFetch: fetchCatalog, readApiCatalog: fetchCatalog,
+        onChange: () => { changes += 1; }, ...options });
+    let closed = false;
+    t.after(() => { if (!closed) editor.destroy(); });
+    editor.load(settings, slots ? { ...contract, modelSlots: contract.modelSlots.filter((each) => slots.includes(each.slot)) } : contract);
+    await editor.refreshCatalogs();
+    await settle();
+    const retry = () => host.querySelector('[data-model-role-retry]');
+    return { env, editor, host, reads, settle, retry, changes: () => changes, close: () => { closed = true; editor.destroy(); },
+        status: () => host.querySelector('[data-model-role-status]').textContent,
+        press: async () => { reads.length = 0; await retry().fire('click'); await settle(); } };
+}
+
+test('a role alone on its page says why its catalogue could not be read, and its Read again reads that again with the typed model kept', async (t) => {
+    const answers = { fail: true };
+    const page = await readsPage(t, MAIN_ON_CODEX, { answer: () => (answers.fail ? new Error('engine offline') : CODEX_TIERS) });
+    assert.match(page.status(), /^Subscription sources could not be read\. Model catalog could not be read: engine offline\./);
+    assert.doesNotMatch(page.status(), /in Models/, 'the press is here, not on the Models page');
+    assert.equal(page.retry().hidden, false);
+    assert.equal(page.retry().textContent, 'Read again');
+    assert.equal(page.retry().getAttribute('aria-describedby'), page.host.querySelector('[data-model-role-status]').id, 'the button names what failed');
+    // The owner types a model of their own while nothing is listed.
+    const input = page.host.querySelector('[data-model-role-model]');
+    input.disabled = true;  // no layout in this stub: a disabled field never opens the chooser's popup, the editor still reads it
+    input.value = 'my-own-model';
+    await input.fire('input', { target: input });
+    const changed = page.changes();
+    // Failure → Read again → the same failure: the button stays and keeps the caret; the cause is said again.
+    page.retry().focus();
+    await page.press();
+    assert.deepEqual(page.reads.sort(), [WORK_READ, SOURCES_READ].sort(), 'exactly the two reads that failed');
+    assert.equal(page.retry().hidden, false);
+    assert.equal(page.env.document.activeElement, page.retry());
+    assert.match(page.status(), /engine offline/);
+    // Failure → Read again → success: the same field holds the typed model; nothing was saved or drawn anew.
+    answers.fail = false;
+    await page.press();
+    assert.deepEqual(page.reads.sort(), [WORK_READ, SOURCES_READ].sort());
+    assert.equal(page.retry().hidden, true);
+    assert.doesNotMatch(page.status(), /could not be read/);
+    assert.equal(page.host.querySelector('[data-model-role-model]'), input, 'the field the owner typed in is the same field');
+    assert.equal(input.value, 'my-own-model');
+    assert.equal(page.editor.entry().value, 'claudexor::codex=my-own-model');
+    assert.equal(page.editor.entry().account, 'work');
+    assert.equal(page.changes(), changed, 'a read changes no draft');
+    // Its button gone, the caret lands on the row's first field, never on the page.
+    assert.equal(page.env.document.activeElement, page.host.querySelector('[data-model-role-source]'));
+});
+
+test('Read again reads again only what failed: the sources, the row\'s own catalogue, neither when both answered', async (t) => {
+    const onlySources = await readsPage(t, MAIN_ON_CODEX, { answer: (url) => (url === SOURCES_READ ? new Error('offline') : CODEX_TIERS) });
+    assert.match(onlySources.status(), /^Subscription sources could not be read: offline\. Uses your subscription\./, 'alone on its page it says why');
+    await onlySources.press();
+    assert.deepEqual(onlySources.reads, [SOURCES_READ]);
+    const onlyRow = await readsPage(t, MAIN_ON_CODEX, { answer: (url) => (url === WORK_READ ? new Error('quota reached') : CODEX_TIERS) });
+    assert.match(onlyRow.status(), /^Model catalog could not be read: quota reached\./);
+    await onlyRow.press();
+    assert.deepEqual(onlyRow.reads, [WORK_READ]);
+    const answered = await readsPage(t, MAIN_ON_CODEX, { answer: () => CODEX_TIERS });
+    assert.equal(answered.retry().hidden, true, 'nothing failed: no Read again');
+    // A successful empty list is an answer, not a failure.
+    const empty = await readsPage(t, MAIN_ON_CODEX, { answer: () => ({ ...CODEX_TIERS, items: [] }) });
+    assert.match(empty.status(), /No models were listed for this source/);
+    assert.equal(empty.retry().hidden, true);
+});
+
+test('an API role alone on its page names the cause; among the other roles it keeps the compact line, each with Read again', async (t) => {
+    const refused = (url) => (url === SOURCES_READ ? CODEX_TIERS : new Error("Client error '401 Unauthorized'"));
+    const settings = { OUROBOROS_MODEL: 'openai::gpt-x', OPENAI_API_KEY: 'k' };
+    const alone = await readsPage(t, settings, { answer: refused });
+    assert.match(alone.status(), /^Model catalog could not be read: Client error '401 Unauthorized'\. Existing suggestions and your selection are kept\.$/);
+    assert.equal(alone.retry().hidden, false);
+    const listed = await readsPage(t, settings, { only: false, slots: ['main'], answer: refused });
+    assert.equal(listed.status(), 'Model catalog could not be read. Existing suggestions and your selection are kept.');
+    assert.equal(listed.retry().hidden, false);
+    await listed.press();
+    assert.deepEqual(listed.reads, ['/api/model-catalog?provider_id=openai']);
+});
+
+test('a read that answers late, or for a page already closed, changes nothing the newer read said', async (t) => {
+    // `held` answers the next reads in turn (a read Read again sends waits on it); the rest take `answers.next`.
+    const held = [];
+    const answers = { next: () => new Error('offline') };
+    const answer = () => (held.length ? held.shift() : answers.next());
+    const page = await readsPage(t, MAIN_ON_CODEX, { answer });
+    assert.equal(page.retry().hidden, false);
+    // Read again sends the two reads that failed and they wait; the page's own reading meanwhile answers first, and well.
+    const late = deferredAnswer();
+    held.push(late.promise, late.promise);
+    answers.next = () => CODEX_TIERS;
+    const pressed = page.retry().fire('click');
+    await page.settle();
+    assert.equal(held.length, 0, 'both reads of the press went out and wait');
+    await page.editor.refreshCatalogs();
+    await page.settle();
+    assert.equal(page.retry().hidden, true);
+    late.done(new Error('offline'));
+    await pressed;
+    await page.settle();
+    assert.equal(page.retry().hidden, true, 'the superseded failure is not adopted');
+    assert.doesNotMatch(page.status(), /could not be read/);
+    // Closed while a read is out: its answer lands nowhere, nothing is drawn or written.
+    answers.next = () => new Error('offline');
+    const closed = await readsPage(t, MAIN_ON_CODEX, { answer });
+    const said = closed.status();
+    assert.match(said, /could not be read/);
+    const gone = deferredAnswer();
+    held.push(gone.promise, gone.promise);
+    const out = closed.retry().fire('click');
+    await closed.settle();
+    closed.close();
+    gone.done(CODEX_TIERS);
+    await out;
+    await closed.settle();
+    assert.deepEqual([closed.status(), closed.changes()], [said, 0]);
+});
+
+test('setup\'s Read again asks setup\'s own discovery for what it supplied; Settings reads its sources itself', async (t) => {
+    const sources = [{ id: 'codex', label: 'Codex', credentialHarness: 'codex' }];
+    const unread = { read_state: 'transport', errors: [{ error: 'Engine offline' }], model_sources: sources };
+    const asked = [];
+    const setup = await readsPage(t, MAIN_ON_CODEX, { only: false, slots: ['main'], answer: () => CODEX_TIERS,
+        readHostCatalog: async (what) => { asked.push(what); } });
+    setup.editor.adoptSources(unread);
+    assert.equal(setup.retry().hidden, false);
+    await setup.press();
+    assert.deepEqual(asked, [{ sources: true, catalog: false }]);
+    assert.ok(!setup.reads.includes(SOURCES_READ), 'the editor never reads past the host that supplies its sources');
+    // The general catalogue a row falls back to is the host's too.
+    const general = await readsPage(t, { OUROBOROS_MODEL: 'openai::gpt-x', OPENAI_API_KEY: 'k' }, { only: false, slots: ['main'],
+        answer: () => CODEX_TIERS, readApiCatalog: null, readHostCatalog: async (what) => { asked.push(what); } });
+    general.editor.adoptCatalog({ items: [], errors: [{ error: 'draft catalog timed out' }] });
+    assert.match(general.status(), /^Model catalog could not be read\./);
+    await general.press();
+    assert.deepEqual(asked.at(-1), { sources: false, catalog: true });
+    assert.deepEqual(general.reads, []);
+    // Without a host's reads (Settings, a wait card) the same unread sources are this editor's own read.
+    const settings = await readsPage(t, MAIN_ON_CODEX, { only: false, slots: ['main'], answer: () => CODEX_TIERS });
+    settings.editor.adoptSources(unread);
+    await settings.press();
+    assert.deepEqual(settings.reads, [SOURCES_READ]);
+    // No host's reads and no read of its own: a general catalogue this editor never reads offers no button.
+    const unowned = await readsPage(t, { OUROBOROS_MODEL: 'openai::gpt-x', OPENAI_API_KEY: 'k' }, { only: false, slots: ['main'],
+        answer: () => CODEX_TIERS, readApiCatalog: null });
+    unowned.editor.adoptCatalog({ items: [], errors: [{ error: 'timed out' }] });
+    assert.equal(unowned.retry().hidden, true);
+});
+
+test('on a core that lists all models together, Read again reads that list, then the role\'s scopes from it', async (t) => {
+    const { modelCatalog } = await import('../modules/model_catalog_store.js');
+    t.after(() => modelCatalog.adopt({ items: [], model_sources: [] }));
+    const page = await readsPage(t, MAIN_ON_CODEX, { answer: () => CODEX_TIERS, supportsScopes: () => false,
+        legacyCatalog: () => modelCatalog.catalog() });
+    // The window hears every general read (model_catalog_store.js listens the same way on a page).
+    page.env.document.addEventListener('settings-model-catalog:updated', (event) => modelCatalog.adopt(event.detail));
+    page.env.routes.set('/api/model-catalog', async () => ({ ok: true, status: 200, json: async () => CODEX_TIERS }));
+    assert.match(page.status(), /^This core lists all models together\./);
+    assert.doesNotMatch(page.status(), /in Models/);
+    const general = () => page.env.calls.filter((url) => url === '/api/model-catalog').length;
+    const before = general();
+    await page.press();
+    assert.equal(general(), before + 1, 'the one list was read again');
+    assert.doesNotMatch(page.status(), /lists all models together/);
+    assert.equal(page.retry().hidden, true);
+});
+
+/* A core that lists all models together answers no scoped read: the sources and a key's list are views of its one general
+   list (settings_catalog.js fetchScope), so a view that came short is that list read again; a subscription's list is a
+   read of its own. */
+const OPENAI_ROLE = { OUROBOROS_MODEL: 'openai::gpt-x', OPENAI_API_KEY: 'k' };
+const ONE_LIST = { ...CODEX_TIERS, items: [...CODEX_TIERS.items, { provider_id: 'openai', provider: 'OpenAI', id: 'gpt-x', value: 'openai::gpt-x' }] };
+
+test('on a core that lists all models together, a view of the list that came short reads the list again at every press', async (t) => {
+    const { modelCatalog } = await import('../modules/model_catalog_store.js');
+    t.after(() => modelCatalog.adopt({ items: [], model_sources: [] }));
+    // Settings' general list failed before the role's page opened; the window keeps that outcome (model_catalog_store.js).
+    modelCatalog.adopt({ read_state: 'transport', errors: [{ error: 'catalog timed out' }] });
+    const page = await readsPage(t, OPENAI_ROLE, { answer: () => CODEX_TIERS, supportsScopes: () => false, legacyCatalog: () => modelCatalog.catalog() });
+    page.env.document.addEventListener('settings-model-catalog:updated', (event) => modelCatalog.adopt(event.detail));
+    const list = { answer: { ok: false, status: 500, json: async () => ({ error: 'still down' }) } };
+    page.env.routes.set('/api/model-catalog', async () => list.answer);
+    const general = () => page.env.calls.filter((url) => url === '/api/model-catalog').length;
+    assert.match(page.status(), /^Subscription sources could not be read\. Model catalog could not be read: catalog timed out\./);
+    assert.equal(page.retry().hidden, false);
+    // Failure → Read again → the same failure → Read again once it answers: each press reads the one list once.
+    for (const answered of [false, true]) {
+        if (answered) list.answer = { ok: true, status: 200, json: async () => ONE_LIST };
+        const before = general();
+        await page.press();
+        assert.equal(general(), before + 1, answered ? 'the press after a failed one reads the list again' : 'the first press reads the list');
+        assert.equal(page.retry().hidden, answered);
+    }
+    assert.doesNotMatch(page.status(), /could not be read/);
+});
+
+test('alone on its page on a core that lists all models together, a key\'s role says so once and Read again reads the list', async (t) => {
+    const { modelCatalog } = await import('../modules/model_catalog_store.js');
+    const page = await readsPage(t, OPENAI_ROLE, { answer: () => CODEX_TIERS, supportsScopes: () => false, legacyCatalog: () => null });
+    page.env.routes.set('/api/model-catalog', async () => ({ ok: true, status: 200, json: async () => ONE_LIST }));
+    t.after(() => modelCatalog.adopt({ items: [], model_sources: [] }));
+    assert.equal(page.status(), 'This core lists all models together. Model catalog has not been read yet. Existing suggestions and your selection are kept.');
+    const before = page.env.calls.filter((url) => url === '/api/model-catalog').length;
+    await page.press();
+    assert.equal(page.env.calls.filter((url) => url === '/api/model-catalog').length, before + 1);
+});
+
+test('a host that supplies the list is asked for what came short: the sources on a core that reads them, else its one list', async (t) => {
+    const failedSources = { read_state: 'transport', errors: [{ error: 'Engine offline' }], model_sources: CODEX_TIERS.model_sources };
+    for (const [scoped, snapshot, sources, expected] of [
+        [true, () => null, failedSources, { sources: true, catalog: false }],
+        [false, () => ({ ...CODEX_TIERS }), failedSources, { sources: false, catalog: true }],
+        [false, () => null, null, { sources: false, catalog: true }],  // the list not read at all
+    ]) {
+        const asked = [];
+        const setup = await readsPage(t, MAIN_ON_CODEX, { only: false, slots: ['main'], answer: () => CODEX_TIERS,
+            supportsScopes: () => scoped, legacyCatalog: snapshot, readHostCatalog: async (what) => { asked.push(what); } });
+        if (sources) setup.editor.adoptSources(sources);
+        assert.equal(setup.retry().hidden, false);
+        await setup.press();
+        assert.deepEqual(asked, [expected], `scoped ${scoped}, sources ${sources ? 'failed' : 'unread'}`);
+        assert.deepEqual(setup.reads, [], 'the subscription\'s own list answered: it is not read again');
+        assert.ok(!setup.env.calls.includes('/api/model-catalog'), 'never the Settings reader past the host');
+    }
+    // A subscription's own list that failed on such a core is still its own read, with the sources answered.
+    const own = await readsPage(t, MAIN_ON_CODEX, { answer: (url) => (url === WORK_READ ? new Error('quota reached') : CODEX_TIERS),
+        supportsScopes: () => false, legacyCatalog: () => ({ ...CODEX_TIERS }) });
+    await own.press();
+    assert.deepEqual(own.reads, [WORK_READ]);
+    assert.ok(!own.env.calls.includes('/api/model-catalog'));
+});
+
+test('sources that failed are named where Read again stands: the source list points to it, a role alone on its page says why', async (t) => {
+    const optionsOf = (page) => page.host.querySelector('[data-model-role-source]').innerHTML;
+    // The descriptors failed while the key's own list answered (owner decision of 27.11.2026: retry where the field is).
+    const answer = (url) => (url === SOURCES_READ ? new Error('descriptor service timed out') : ONE_LIST);
+    const alone = await readsPage(t, OPENAI_ROLE, { answer });
+    assert.match(alone.status(), /^Subscription sources could not be read: descriptor service timed out\./);
+    assert.equal(alone.retry().hidden, false);
+    assert.match(optionsOf(alone), /Model sources could not be read: press Read again below/);
+    assert.doesNotMatch(optionsOf(alone), /in Models|not read yet/);
+    const listed = await readsPage(t, OPENAI_ROLE, { answer, only: false, slots: ['main'] });
+    assert.match(listed.status(), /^Subscription sources could not be read\. /, 'among the other roles the line stays short');
+    assert.doesNotMatch(listed.status(), /descriptor service/);
+    assert.match(optionsOf(listed), /Model sources could not be read: press Read again below/);
+    // Unread on a core that lists all models together: still unread, and the press is under the row.
+    const unread = await readsPage(t, OPENAI_ROLE, { answer: () => CODEX_TIERS, supportsScopes: () => false, legacyCatalog: () => null });
+    assert.match(optionsOf(unread), /Model sources not read yet: press Read again below/);
+    // An editor that draws no Read again of its own (Agents) keeps its pointer to the Models page.
+    assert.equal(modelSourceGroups({ catalogKnown: false })[0].options[0].label, 'Model sources not read yet: press Read again in Models');
+    assert.equal(modelSourceGroups({ sourcesState: 'failed' })[0].options[0].label, 'Model sources could not be read: press Read again in Models');
+});
+
+test('a source list read in part or last known says so, and points to the Read again that reads its list again', async (t) => {
+    const optionsOf = (page) => page.host.querySelector('[data-model-role-source]').innerHTML;
+    // On a core that lists all models together the key's list and the sources are views of one general read that came short.
+    for (const [state, words] of [['partial', 'Some model sources could not be read'], ['stale', 'Model sources are last known']]) {
+        const list = { ...ONE_LIST, model_sources: [], read_state: state, errors: [{ error: 'one source was unavailable' }] };
+        const asked = [];
+        const setup = await readsPage(t, OPENAI_ROLE, { only: false, slots: ['main'], answer: () => CODEX_TIERS, supportsScopes: () => false,
+            legacyCatalog: () => list, readHostCatalog: async (what) => { asked.push(what); } });
+        assert.equal(setup.retry().hidden, false);
+        assert.match(optionsOf(setup), new RegExp(`${words}: press Read again below`), state);
+        assert.doesNotMatch(optionsOf(setup), /in Models|not read yet/, state);
+        await setup.press();
+        assert.deepEqual(asked, [{ sources: false, catalog: true }], 'the press reads the list the source list shows');
+    }
+    // Where this row's Read again does not read the sources (a core that reads them apart, read in part), the words stay
+    // true and the pointer stays the Models page's.
+    const partial = { ...CODEX_TIERS, model_sources: [], read_state: 'partial', errors: [{ error: 'one source was unavailable' }] };
+    const scoped = await readsPage(t, OPENAI_ROLE, { answer: (url) => (url === SOURCES_READ ? partial : ONE_LIST) });
+    assert.match(optionsOf(scoped), /Some model sources could not be read: press Read again in Models/);
+});
+
+test('on a core that lists all models together, the general list read again leaves an account\'s answered list alone', async (t) => {
+    const { modelCatalog } = await import('../modules/model_catalog_store.js');
+    t.after(() => modelCatalog.adopt({ items: [], model_sources: [] }));
+    const settings = { ...OPENAI_ROLE, OUROBOROS_MODEL_LIGHT: 'claudexor::codex=gpt-6-astra', OUROBOROS_MODEL_ACCOUNTS: { light: 'work' } };
+    for (const answered of [true, false]) {
+        // The general list failed (Main's key reads a view of it); Light's own account list answered, or failed too.
+        modelCatalog.adopt({ read_state: 'transport', errors: [{ error: 'catalog timed out' }] });
+        const account = { down: !answered };
+        const page = await readsPage(t, settings, { only: false, slots: ['main', 'light'], supportsScopes: () => false,
+            legacyCatalog: () => modelCatalog.catalog(), answer: (url) => (url === WORK_READ && account.down ? new Error('quota reached') : CODEX_TIERS) });
+        page.env.document.addEventListener('settings-model-catalog:updated', (event) => modelCatalog.adopt(event.detail));
+        page.env.routes.set('/api/model-catalog', async () => ({ ok: true, status: 200, json: async () => ONE_LIST }));
+        const light = () => page.host.querySelectorAll('[data-model-role-status]')[1].textContent;
+        assert.equal(/Uses your subscription/.test(light()), answered);
+        account.down = false;
+        await page.press();  // Main's Read again: the general list, then what it backs
+        assert.deepEqual(page.reads, answered ? [] : [WORK_READ], answered ? 'an answered account list is not asked again' : 'a failed one is');
+        assert.match(light(), /Uses your subscription/);
+    }
+});
+
+test('in the whole list of roles a lone fallback keeps Remove alone; with two the order arrows return with their ends held', async (t) => {
+    const { Stub, world } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'roles'; env.document.body.append(host);
+    const editor = createModelRolesEditor({ hostId: 'roles', doc: env.document, showContext: false, store: { snapshot: {}, accountsKnown: true } });
+    t.after(() => editor.destroy());
+    const fallbacks = () => host.querySelectorAll('[data-model-role-group="fallback"]')[0];
+    editor.load({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_FALLBACKS: 'openai::reserve' }, contract);
+    assert.equal(fallbacks().querySelectorAll('[data-model-up], [data-model-down]').length, 0, 'nothing to move past');
+    assert.equal(fallbacks().querySelectorAll('[data-model-remove]').length, 1);
+    assert.equal(toneOf(fallbacks().querySelector('[data-model-remove]')), 'btn-danger', 'Remove wears the danger tone it wears on every list');
+    editor.load({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_FALLBACKS: 'openai::reserve, openai::second' }, contract);
+    const [up, down] = [fallbacks().querySelectorAll('[data-model-up]'), fallbacks().querySelectorAll('[data-model-down]')];
+    assert.deepEqual([up.length, down.length], [2, 2]);
+    assert.deepEqual([up[0].disabled, up[1].disabled, down[0].disabled, down[1].disabled], [true, false, false, true]);
 });

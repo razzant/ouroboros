@@ -33,12 +33,7 @@ import { autonomyOf } from './consciousness_autonomy.js';
 import { allowanceText } from './consciousness_words.js';
 import { continuedRunName as runName } from './task_episodes.js';
 
-function esc(value) {
-    return String(value ?? '').replace(/[&<>"']/g, (c) => (
-        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-    ));
-}
-
+const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 
 /** How long a task has run, in words (DESIGN §6): «45s», «9 min», «1 h 30 min», from a whole day «3 d 18 h»; never
@@ -983,10 +978,17 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         }
     });
 
+    // Its row chosen or the Dashboard shown (a visit sends no tab event, as Costs' return): once the navigation settles, as
+    // a jump names its page right after the visit, Activity reads if its panel has a box (it is the page in front; one
+    // column's list draws none). A jump's two events read once.
+    let settling = false;
     const shown = (event) => {
-        if (event?.detail?.tab === 'activity') refresh();
+        if (settling || (event?.detail?.tab !== 'activity' && event?.detail?.page !== 'dashboard')) return;
+        settling = true;
+        queueMicrotask(() => { settling = false; if (mount.getClientRects().length) refresh(); });
     };
-    window.addEventListener('ouro:dashboard-subtab-shown', shown);
+    const visits = ['ouro:dashboard-subtab-shown', 'ouro:page-shown'];
+    visits.forEach((type) => window.addEventListener(type, shown));
 
     return { refresh, destroy() {
         destroyed = true;
@@ -995,6 +997,6 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         lastCloseOffers = new Map();
         lastExpiredIds = new Set();
         clearTimeout(migrationTimer);
-        window.removeEventListener('ouro:dashboard-subtab-shown', shown);
+        visits.forEach((type) => window.removeEventListener(type, shown));
     } };
 }

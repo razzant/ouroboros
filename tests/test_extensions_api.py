@@ -413,7 +413,7 @@ def test_extensions_index_collision_row_skips_lifecycle_projections(
         assert row["conflict"] is None and row["skill_review"] == row["grants"] == {}
         assert row["submit_hub"] == {
             "visible": False, "publication_ready": False, "task_start_allowed": False,
-            "disabled": True, "state": "hard_block", "reason": "",
+            "disabled": True, "state": "hard_block", "reason": "", "needs_key": "",
         }
     by_source = {row["source"]: row for row in rows}
     assert by_source["clawhub"]["retained_companions"] == waiting

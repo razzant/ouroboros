@@ -764,7 +764,7 @@ export function initUpdates({ mount, state, ws }) {
         onPaint: (settings, chosen = String(settings?.OUROBOROS_UPDATE_CHANNEL ?? '')) => channelCard.querySelectorAll('[data-setting-value]')
             .forEach((choice) => choice.setAttribute('aria-pressed', String(choice.dataset.settingValue === chosen))),
         custom: (row) => `<div class="settings-choices" role="group" aria-labelledby="setting-${row.id}-name">${row.control.options.map((option) =>
-            `<button type="button" class="settings-choice dashboard-choice" data-setting-value="${option.value}" aria-pressed="false"><span class="settings-choice-name">${option.label}</span>`
+            `<button type="button" class="settings-choice dashboard-choice" data-setting-value="${option.value}" aria-pressed="false"><span class="settings-choice-name"><span class="settings-choice-label">${option.label}</span></span>`
             + `<span class="settings-choice-note">${option.note}</span></button>`).join('')}</div>` });
 
     const primaryBtn = page.querySelector('#btn-update-primary');

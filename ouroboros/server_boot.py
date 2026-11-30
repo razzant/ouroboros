@@ -283,7 +283,7 @@ def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
 
     if reset_status(root)["status"] != "interrupted":
         return False
-    reason = "Reset was interrupted. Open Settings → This computer → About and confirm Reset all data again."
+    reason = "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again."
     document.step_ended("reset", error=reason)
     document.fail(reason)
     threading.Thread(target=_retry_previous_stops, args=(root,), name="reset-hold-custody", daemon=True).start()
