@@ -3,14 +3,16 @@ gateway and registry (the `pins_ui` fixture): reads that land in either order, a
 whose browse keeps sorting and the place being read, the rooms' real unread beyond the feed, and a reference that
 reads its room."""
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from ouroboros import dialogue_store, projects_registry as registry, room_messages
 from tests.test_project_pin_browser import (
-    LONG, choose, click_reference, coarse, expect, no_read_acknowledged, open_drawer, order,
+    LONG, choose, click_reference, coarse, expect, menu, no_read_acknowledged, open_drawer, order,
     reads_of, refresh, row, seed_archive, settle, shown_ids, until,
 )
 from tests._dialogue import advance_room_revision
@@ -1138,3 +1140,708 @@ def test_short_window_clear_and_escape_return_to_the_browse_row_with_visible_foc
     assert find.evaluate(SHOWS)
     page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     assert page.evaluate(FIRST_IN_VIEW)[1] == pytest.approx(saved[1], abs=1)  # nothing moved it afterwards
+
+
+def read_state(ui, page):
+    """A state read as the 20s poll makes it. A heartbeat first: advancing a quiet fixture's clock must not simulate a
+    lost one, whose reconnect would read the complete list for a reason of its own."""
+    ui["control"]["sockets"][-1].send(json.dumps({"type": "heartbeat"}))
+    refresh(page)
+
+
+# The words the page says for a moment in a menu or a name (utils.js dayTime), in the page's own zone.
+DAY_TIME = """async (at) => (await import('/static/modules/utils.js')).dayTime(at)"""
+
+
+def test_a_first_message_in_its_rooms_creation_second_says_last_message_in_an_open_browse(pins_ui):
+    """T3 beyond the feed (owner 28.11; the implementation council's finding): a room an open browse lists past the
+    feed says its time is its creation while it has none. Its first message, stamped in its creation's very second,
+    keeps that time and so its place, yet moves the revision the browse reads by: the complete list is read again and
+    the row's name and menu say Last message, with no history read, its node, the keyboard on it and the place being
+    read kept."""
+    ui, page, root = pins_ui, pins_ui["page"], pins_ui["root"]
+    seed_archive(root)
+    spread(root, count=60)  # the older rooms keep no message: their rows say when they were made
+    reads = []
+    page.on("request", lambda request: reads.append(request.url))
+    read_state(ui, page)
+    items = page.locator('#nav-projects-list > .nav-project-item')
+    expect()(items).to_have_count(51)
+    page.locator('#nav-projects-list > .nav-projects-more').click()
+    expect()(items).to_have_count(101)
+    pid, chat = "archive-490", 40490
+    assert pid in shown_ids(page)[51:], shown_ids(page)  # beyond the feed: only the complete list carries it
+    created = registry.get_project(root, pid)["created_at"]
+    words = page.evaluate(DAY_TIME, created)
+    item, button = row(page, pid), row(page, pid).locator('.nav-project-row')
+    page.mouse.move(ui["width"] - 1, 1)  # no hover: the keyboard owns this place
+    item.evaluate("el => { el.scrollIntoView({block: 'center'}); el.kept = true; }")
+    button.focus()
+    first, y = page.evaluate(FIRST_IN_VIEW)
+    time, place = item.locator('.nav-project-time').text_content(), shown_ids(page).index(pid)
+    assert time, "a room with no message shows when it was made"
+    expect()(button).to_have_attribute("title", re.compile(re.escape(f" · Created {words}") + "$"))
+    lists, sockets = len(reads_of(reads, "/api/projects", all="1")), len(ui["control"]["sockets"])
+    say(root, chat, "First words", ts=created)  # in the very second its room was made
+    assert room_messages.read(root)[0][chat] == created, "the same time: only what it is changes"
+    read_state(ui, page)
+    until(page, lambda: len(reads_of(reads, "/api/projects", all="1")) > lists, rounds=3000)
+    for name in ("title", "aria-label"):
+        expect()(button).to_have_attribute(name, re.compile(re.escape(f" · Last message {words}") + "$"))
+    assert len(ui["control"]["sockets"]) == sockets, "read for the moved revision, not a reconnect"
+    assert item.evaluate("el => el.kept === true"), "the row keeps its node"
+    assert item.locator('.nav-project-time').text_content() == time and shown_ids(page).index(pid) == place
+    expect()(button).to_be_focused()
+    assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
+    assert not reads_of(reads, "/api/chat/history"), "no history is read to say it"
+    page.keyboard.press("Shift+F10")
+    expect()(menu(page).locator('.project-row-menu-when')).to_have_text(f"Last message {words}")
+    page.keyboard.press("Escape")
+    expect()(menu(page)).to_have_count(0)
+
+
+MOSCOW = ZoneInfo("Europe/Moscow")
+TIMES = """(ids) => ids.map((id) => document.querySelector(
+    `.nav-project-item[data-nav-project-id="${id}"] .nav-project-time`)?.textContent)"""
+
+
+def said(at, now):
+    """What a row says for a message at ``at`` read at ``now`` in Moscow (DESIGN §10 "Navigation"), in English."""
+    at, now = at.astimezone(MOSCOW), now.astimezone(MOSCOW)
+    days = (now.date() - at.date()).days
+    return at.strftime("%H:%M") if days <= 0 else "Yesterday" if days == 1 else at.strftime("%a")
+
+
+def test_midnight_under_an_open_window_turns_the_times_in_place(pins_ui):
+    """T1 on the mounted list (owner 28.11): the times the calendar says (today's clock, Yesterday, a weekday) follow a
+    day that changes under an open window at its next state read, with no read of history or of the complete list and
+    no timer of their own; every row keeps its node and its place, the keyboard stays on its row and the place being
+    read stays where it was."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    seed_archive(root, count=80)
+    # Saturday 28 November 2026, 23:40 in Moscow, then every two hours back to Wednesday, one feed row each.
+    last = datetime(2026, 11, 28, 20, 40, tzinfo=timezone.utc)
+    stamps = {f"archive-{79 - i:03}": last - timedelta(hours=2 * i) for i in range(48)}
+    control["message_times"].update({pid: at.strftime("%Y-%m-%dT%H:%M:%SZ") for pid, at in stamps.items()})
+    before, after = datetime(2026, 11, 28, 20, 50, tzinfo=timezone.utc), datetime(2026, 11, 28, 21, 0, 30, tzinfo=timezone.utc)
+    page = ui["make_page"](timezone_id="Europe/Moscow", now=before.isoformat())
+    reads, histories = [], {"sent": 0, "done": 0}
+    page.on("request", lambda request: reads.append(request.url))
+    for event, key in (("request", "sent"), ("requestfinished", "done"), ("requestfailed", "done")):
+        page.on(event, lambda request, key=key: urlparse(request.url).path == '/api/chat/history'
+                and histories.update({key: histories[key] + 1}))
+    # Main's own opening read waits for a moment the page is idle (chat_preview.js waitForHydrationWindow): it comes
+    # and is answered before the count below starts, so what the count sees is the day's change alone.
+    read_state(ui, page)
+    page.clock.run_for(5000)
+    until(page, lambda: histories["done"] >= histories["sent"], rounds=400)
+    times = lambda: page.evaluate(TIMES, list(stamps))  # noqa: E731
+    until(page, lambda: times() == [said(at, before) for at in stamps.values()], rounds=400)
+    assert {"23:40", "Yesterday", "Thu", "Wed"} <= set(times()), times()
+    page.mouse.move(ui["width"] - 1, 1)  # no hover: the keyboard owns this place
+    page.evaluate("() => { for (const el of document.querySelectorAll('#nav-projects-list > *')) el.kept = true; }")
+    row(page, "archive-066").evaluate("el => el.scrollIntoView({block: 'start'})")
+    focused = row(page, "archive-064").locator('.nav-project-row')
+    focused.focus()
+    ids, (first, y) = shown_ids(page), page.evaluate(FIRST_IN_VIEW)
+    assert first not in ids[:3], (first, ids)  # the owner reads further down the list
+    already = len(reads)
+    page.clock.set_system_time(after)  # 00:00:30 on Sunday: the computer's clock passed midnight
+    read_state(ui, page)
+    until(page, lambda: times() == [said(at, after) for at in stamps.values()], rounds=400)
+    assert "23:40" not in times() and {"Yesterday", "Fri", "Thu", "Wed"} <= set(times()), times()
+    assert page.evaluate("() => [...document.querySelectorAll('#nav-projects-list > *')].every((el) => el.kept)")
+    assert shown_ids(page) == ids
+    expect()(focused).to_be_focused()
+    assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)]
+    later = reads[already:]
+    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects", all="1"), later
+
+
+HEIGHTS = """() => Object.fromEntries([...document.querySelectorAll('#nav-projects-list > .nav-project-item')]
+    .map((el) => [el.dataset.navProjectId, el.getBoundingClientRect().height]))"""
+WORDS = "household budget and the plans for the winter garden with its shelves"
+
+
+def test_midnight_under_an_open_find_keeps_the_place_being_read_while_found_rows_change_height(pins_ui, tmp_path):
+    """A found name may take three lines (DESIGN §10), so a time that changes its width at midnight (23:40 becomes
+    Yesterday, Yesterday a weekday) gives some names above the view a line more or less: the next state read rewrites
+    the times in place and the first row in view stays where it was, with no read of history or of the complete list,
+    the find's rows where they stand."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    seed_archive(root, count=80)
+    last = datetime(2026, 11, 28, 20, 40, tzinfo=timezone.utc)  # Saturday 23:40 in Moscow, then every two hours back
+    stamps = {f"archive-{79 - i:03}": last - timedelta(hours=2 * i) for i in range(48)}
+    # Names a letter longer row by row, from a short line to three: whatever the column's width, names of the rows
+    # whose times change cross a line as their time grows or shrinks.
+    path = root / "state/projects.json"
+    data = json.loads(path.read_text())
+    lengths = {pid: 20 + index for index, pid in enumerate(stamps)}
+    for project in data["projects"]:
+        if project["id"] in stamps:
+            project["name"] = f"Found {project['id'][-3:]} · {WORDS}"[:lengths[project["id"]]].rstrip()
+    path.write_text(json.dumps(data))
+    # Each room's message through the one writer seam: the feed and the complete list say the same times. Its work
+    # runs, so its line stands under its name and a name of one line more takes the row a line taller.
+    date_history(root)
+    for pid, at in stamps.items():
+        say(root, room_of(root, pid), f"Message in {pid}", ts=at.isoformat())
+    control["activities"] = [{"activity_id": f"work-{pid}", "project_id": pid, "chat_id": room_of(root, pid),
+                              "kind": "managed_task", "phase": "working"} for pid in stamps]
+    before, after = datetime(2026, 11, 28, 20, 50, tzinfo=timezone.utc), datetime(2026, 11, 28, 21, 0, 30, tzinfo=timezone.utc)
+    page = ui["make_page"](timezone_id="Europe/Moscow", now=before.isoformat())
+    reads = []
+    page.on("request", lambda request: reads.append(request.url))
+    read_state(ui, page)
+    page.locator('#primary-sidebar .nav-find-input').fill("found")
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(48)
+    times = lambda: page.evaluate(TIMES, list(stamps))  # noqa: E731
+    until(page, lambda: times() == [said(at, before) for at in stamps.values()], rounds=400)
+    page.mouse.move(ui["width"] - 1, 1)  # no hover
+    ids = shown_ids(page)
+    row(page, ids[31]).evaluate("el => el.scrollIntoView({block: 'start'})")
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    first, y = page.evaluate(FIRST_IN_VIEW)
+    tall = page.evaluate(HEIGHTS)
+    evidence = producer_evidence_dir(tmp_path, "project-find-midnight", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    page.locator('#primary-sidebar').screenshot(path=str(evidence / f"before-{ui['tag']}.png"), animations="disabled")
+    already = len(reads)
+    page.clock.set_system_time(after)  # 00:00:30 on Sunday: the computer's clock passed midnight
+    read_state(ui, page)
+    until(page, lambda: times() == [said(at, after) for at in stamps.values()], rounds=400)
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    page.locator('#primary-sidebar').screenshot(path=str(evidence / f"after-{ui['tag']}.png"), animations="disabled")
+    moved = [pid for pid, height in page.evaluate(HEIGHTS).items() if abs(height - tall[pid]) > 0.5]
+    above = [pid for pid in moved if ids.index(pid) < ids.index(first)]
+    assert above, ("the case needs a row above the view that took a line more or less", moved, first)
+    assert shown_ids(page) == ids, "the find's rows stand where they were"
+    assert page.evaluate(FIRST_IN_VIEW) == [first, pytest.approx(y, abs=1)], (above, first, y)
+    later = reads[already:]
+    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects", all="1"), later
+
+
+# An artificial language for the menu's own words (no real translation, no generator): a memory that holds some
+# templates and not others, so what the page asks it for is seen.
+PSEUDO = {"language": "art-x-test", "english": False, "revision": 1, "entries": {
+    "Actions for {name}": {"text": "Ačtïöñš fõr {name}"}, "Created {time}": {"text": "Çrëåtëð {time}"},
+    "Last message {time}": {"text": "Läšt mëššåǧë {time}"}, "Rename…": {"text": "Rëñåmë…"}}}
+MISSES = """async () => (await import('/static/modules/i18n.js')).pendingMisses()"""
+MENU_FACTS = """() => { const menu = document.querySelector('body > .project-row-menu:not([data-leaving])');
+    const body = menu?.querySelector(':scope > .ui-popup-body');
+    // Its name as assistive technology reads it: the line it is labelled by.
+    const name = menu && (document.getElementById(menu.getAttribute('aria-labelledby'))?.textContent
+        ?? menu.getAttribute('aria-label'));
+    return menu && {name, head: [...body.children].slice(0, 2).map((el) => el.textContent),
+        when: [...menu.querySelectorAll('.project-row-menu-when')].map((el) => el.textContent).join(' | '),
+        rename: menu.querySelector('[data-prm="rename"]').textContent, kept: menu.kept === true,
+        focus: document.activeElement?.dataset.prm || ''}; }"""
+
+
+def test_a_menu_open_in_a_find_says_a_first_message_in_place_in_the_interface_language(pins_ui, tmp_path):
+    """A find shows a room beyond the feed that has no message yet: its name for readers and its menu, opened from the
+    keyboard, say its time is its creation, in the interface language's words, the room's name and the day as they
+    are. Its first message, stamped in its creation's very second, moves the revision the find reads by: the complete
+    list is read again once, and the open menu says Last message in place, the keyboard still on its item, with no
+    history read; work that starts then says its state at the menu's top, in place too. The page never asks its memory
+    for a string holding the room's name or a day."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    seed_archive(root)
+    spread(root, count=60)  # the older rooms keep no message: their rows say when they were made
+    control["i18n"] = PSEUDO
+    page = ui["make_page"]()
+    reads, asked = [], []
+    page.on("request", lambda request: reads.append(request.url))
+    page.on("request", lambda request: urlparse(request.url).path == "/api/ui/i18n/missing"
+            and asked.extend(item["key"] for item in (request.post_data_json or {}).get("items", [])))
+    pid, chat = "archive-490", 40490
+    name = registry.get_project(root, pid)["name"]
+    created = registry.get_project(root, pid)["created_at"]
+    words = page.evaluate(DAY_TIME, created)  # English day words: this engine holds no calendar for the language
+    lists = len(reads_of(reads, "/api/projects", all="1"))
+    page.locator('#primary-sidebar .nav-find-input').fill("archive 490")
+    item, button = row(page, pid), row(page, pid).locator('.nav-project-row')
+    expect()(item).to_have_count(1)
+    assert len(reads_of(reads, "/api/projects", all="1")) == lists + 1, "the find read the complete list as it started"
+    expect()(button).to_have_attribute("title", f"{name} · Çrëåtëð {words}")
+    page.mouse.move(ui["width"] - 1, 1)  # no hover: the keyboard owns this place
+    button.focus()
+    settle(page)  # the column has brought the focused row into view: the menu opens where the row then stands
+    page.keyboard.press("Shift+F10")
+    expect()(menu(page)).to_have_count(1)
+    menu(page).evaluate("el => { el.kept = true; }")
+    assert page.evaluate(MENU_FACTS) == {"name": f"Ačtïöñš fõr {name} · Çrëåtëð {words}", "when": f"Çrëåtëð {words}",
+                                         "head": [f"Çrëåtëð {words}", "Pin"], "rename": "Rëñåmë…", "kept": True,
+                                         "focus": "pin"}
+    evidence = producer_evidence_dir(tmp_path, "project-row-menu-first-message", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    page.screenshot(path=str(evidence / f"created-{ui['tag']}.png"), animations="disabled")
+    say(root, chat, "First words", ts=created)  # in the very second its room was made
+    read_state(ui, page)
+    until(page, lambda: len(reads_of(reads, "/api/projects", all="1")) > lists + 1, rounds=3000)
+    until(page, lambda: (page.evaluate(MENU_FACTS) or {}).get("when") == f"Läšt mëššåǧë {words}", rounds=3000)
+    assert page.evaluate(MENU_FACTS) == {"name": f"Ačtïöñš fõr {name} · Läšt mëššåǧë {words}",
+                                         "when": f"Läšt mëššåǧë {words}", "head": [f"Läšt mëššåǧë {words}", "Pin"],
+                                         "rename": "Rëñåmë…", "kept": True, "focus": "pin"}, \
+        "the same menu says it in place, its one line, the keyboard where it was"
+    page.screenshot(path=str(evidence / f"last-message-{ui['tag']}.png"), animations="disabled")
+    expect()(button).to_have_attribute("aria-label", f"{name} · Läšt mëššåǧë {words}")
+    # Its work starts while the menu is open: an ordinary read (the revision stands, the list is not read again), and
+    # the state's line comes at the menu's top in place.
+    control["activities"] = [{"activity_id": "work-490", "project_id": pid, "chat_id": chat, "kind": "managed_task",
+                              "phase": "working"}]
+    read_state(ui, page)
+    until(page, lambda: (page.evaluate(MENU_FACTS) or {}).get("head", [""])[0] == "Working", rounds=3000)
+    assert page.evaluate(MENU_FACTS) == {"name": f"Ačtïöñš fõr {name} · Working · Läšt mëššåǧë {words}",
+                                         "when": f"Läšt mëššåǧë {words}", "head": ["Working", f"Läšt mëššåǧë {words}"],
+                                         "rename": "Rëñåmë…", "kept": True, "focus": "pin"}
+    assert len(reads_of(reads, "/api/projects", all="1")) == lists + 2
+    assert not reads_of(reads, "/api/chat/history", chat_id=str(chat)), "no history is read to say it"
+    page.keyboard.press("Escape")
+    expect()(menu(page)).to_have_count(0)
+    expect()(button).to_be_focused()
+    asked += page.evaluate(MISSES)
+    assert "Working folder…" in asked and "Actions for {name}" not in asked, sorted(set(asked))[:40]
+    leaked = [key for key in asked if "490" in key or words in key]
+    assert not leaked, ("the memory is asked for templates and chrome, never a room's name or a day", leaked)
+
+
+# Where the list shows (under the column's pinned head in a short window): the row a reader sees first there, found by
+# hit testing just below that edge, the first row shown whole and its top, and the edge.
+SHOWN_FIRST = """() => {
+    const head = document.querySelector('#primary-sidebar .sidebar-head').getBoundingClientRect();
+    const list = document.getElementById('nav-projects-list').getBoundingClientRect();
+    const edge = Math.max(head.bottom, list.top, 0);
+    let row = null;
+    for (let y = edge + 1; !row && y < edge + 16; y += 1) {
+        row = document.elementFromPoint(list.left + list.width / 2, y)?.closest('#nav-projects-list > .nav-project-item');
+    }
+    const whole = [...document.querySelectorAll('#nav-projects-list > .nav-project-item')]
+        .find((el) => el.getBoundingClientRect().top >= edge - 0.5);
+    return {first: row?.dataset.navProjectId, whole: whole && [whole.dataset.navProjectId, whole.getBoundingClientRect().top],
+            edge};
+}"""
+# Each found row's height with its time as ``words`` names it, measured and put back in one task (nothing paints it).
+HEIGHT_WITH = """(words) => Object.fromEntries(Object.entries(words).map(([id, word]) => {
+    const item = document.querySelector(`#nav-projects-list > .nav-project-item[data-nav-project-id="${id}"]`);
+    const time = item.querySelector('.nav-project-time'), was = time.textContent;
+    time.textContent = word;
+    const height = item.getBoundingClientRect().height;
+    time.textContent = was;
+    return [id, height];
+}))"""
+
+
+# Where the head cuts the row whose time turns: its top a pixel above the window, the row under the head (round 2), or
+# its foot alone shown under the head, 3 px of air and no words (round 3).
+CUTS = {"hidden": "el => { document.getElementById('primary-sidebar').scrollTop += el.getBoundingClientRect().top + 1; }",
+        "foot": """el => { const edge = document.querySelector('#primary-sidebar .sidebar-head').getBoundingClientRect().bottom;
+            document.getElementById('primary-sidebar').scrollTop += el.getBoundingClientRect().bottom - edge - 3; }"""}
+# What of a row shows under the edge, and where its words end, from the edge.
+FOOT = """(el, edge) => ({shown: el.getBoundingClientRect().bottom - edge, words: Math.max(...[...el.querySelectorAll(
+    '.nav-project-line1, .nav-project-line2')].map((line) => line.getBoundingClientRect().bottom)) - edge})"""
+
+
+@pytest.mark.parametrize("cut", list(CUTS))
+def test_midnight_in_a_short_windows_find_keeps_the_row_shown_under_the_pinned_head(pins_ui, tmp_path, cut):
+    """A short window scrolls the whole column under its pinned head (style.css), so a row there may be hidden by the
+    head while it is still inside the window. At midnight found rows above the first one shown whole take a line more
+    or less, under the head or cut by it: the next state read keeps the row shown first at the head's foot, found by hit
+    testing, and the first row shown whole where it was (round 2 at 1172×480: a hidden row held the place at y=-1 and
+    the row being read moved 18 px; round 3: a row cut to the 3 px of air at its foot held it by its hidden top), with
+    no read of history or of the complete list."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    seed_archive(root, count=80)
+    last = datetime(2026, 11, 28, 20, 40, tzinfo=timezone.utc)  # Saturday 23:40 in Moscow, then every two hours back
+    stamps = {f"archive-{79 - i:03}": last - timedelta(hours=2 * i) for i in range(48)}
+    path = root / "state/projects.json"
+    data = json.loads(path.read_text())
+    for index, project in enumerate(p for p in data["projects"] if p["id"] in stamps):
+        project["name"] = f"Found {project['id'][-3:]} · {WORDS}"[:20 + index].rstrip()
+    path.write_text(json.dumps(data))
+    date_history(root)
+    for pid, at in stamps.items():
+        say(root, room_of(root, pid), f"Message in {pid}", ts=at.isoformat())
+    control["activities"] = [{"activity_id": f"work-{pid}", "project_id": pid, "chat_id": room_of(root, pid),
+                              "kind": "managed_task", "phase": "working"} for pid in stamps]
+    before, after = datetime(2026, 11, 28, 20, 50, tzinfo=timezone.utc), datetime(2026, 11, 28, 21, 0, 30, tzinfo=timezone.utc)
+    page = ui["make_page"](height=480, timezone_id="Europe/Moscow", now=before.isoformat())
+    if ui["width"] >= 720:
+        page.set_viewport_size({"width": 1172, "height": 480})
+    reads = []
+    page.on("request", lambda request: reads.append(request.url))
+    read_state(ui, page)
+    page.locator('#primary-sidebar .nav-find-input').fill("found")
+    expect()(page.locator('#nav-projects-list > .nav-project-item')).to_have_count(48)
+    times = lambda: page.evaluate(TIMES, list(stamps))  # noqa: E731
+    until(page, lambda: times() == [said(at, before) for at in stamps.values()], rounds=400)
+    page.mouse.move(ui["width"] - 1 if ui["width"] < 720 else 1171, 1)  # no hover
+    assert page.evaluate("() => getComputedStyle(document.querySelector('#primary-sidebar .sidebar-head')).position") == "sticky"
+    # A found row whose time turns at midnight and that takes a line more or less with it, hidden under the head: the
+    # whole column scrolls until its top stands a pixel above the window, as the round's case had it.
+    ids = shown_ids(page)
+    tall = page.evaluate(HEIGHTS)
+    turned = page.evaluate(HEIGHT_WITH, {pid: said(stamps[pid], after) for pid in ids})
+    hidden = next(pid for pid in ids if abs(turned[pid] - tall[pid]) > 0.5)
+    row(page, hidden).evaluate(CUTS[cut])
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    top_of = lambda pid: row(page, pid).evaluate("el => el.getBoundingClientRect().top")  # noqa: E731
+    shown = page.evaluate(SHOWN_FIRST)
+    if cut == "hidden":
+        assert top_of(hidden) == pytest.approx(-1, abs=1) and shown["first"] != hidden and shown["edge"] > 40, (hidden, shown)
+    else:  # the row hit first under the head shows only air: the next one holds the first words shown whole
+        foot = row(page, hidden).evaluate(FOOT, shown["edge"])
+        assert foot["shown"] == pytest.approx(3, abs=0.5) and foot["words"] <= 0 and shown["first"] == hidden, (foot, shown)
+        assert shown["whole"][0] == ids[ids.index(hidden) + 1], (hidden, shown)
+    above = ids[:ids.index(shown["whole"][0])]  # the rows over the first one shown whole: under the head or cut by it
+    evidence = producer_evidence_dir(tmp_path, "project-find-midnight-short", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    page.screenshot(path=str(evidence / f"before-{ui['tag']}-{cut}.png"), animations="disabled")
+    already = len(reads)
+    page.clock.set_system_time(after)  # 00:00:30 on Sunday: the computer's clock passed midnight
+    read_state(ui, page)
+    until(page, lambda: times() == [said(at, after) for at in stamps.values()], rounds=400)
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    page.screenshot(path=str(evidence / f"after-{ui['tag']}-{cut}.png"), animations="disabled")
+    heights = page.evaluate(HEIGHTS)
+    now = page.evaluate(SHOWN_FIRST)
+    (evidence / f"place-{ui['tag']}-{cut}.json").write_text(json.dumps({"row": hidden, "before": shown, "after": now,
+        "height": [tall[hidden], heights[hidden]]}))
+    assert abs(heights[hidden] - tall[hidden]) > 0.5, "the hidden row took a line more or less"
+    moved = [pid for pid in above if abs(heights[pid] - tall[pid]) > 0.5]
+    assert now["first"] == shown["first"], ("no other row comes first under the head", shown, now, moved)
+    assert now["whole"][0] == shown["whole"][0] and now["whole"][1] == pytest.approx(shown["whole"][1], abs=1), \
+        ("the first row shown whole stays where it was", shown, now, moved)
+    assert shown_ids(page) == ids, "the find's rows stand where they were"
+    later = reads[already:]
+    assert not reads_of(later, "/api/chat/history") and not reads_of(later, "/api/projects", all="1"), later
+
+
+# Two artificial languages and English for the menu's words (no real translation, no generator); the room is named
+# with words one of them translates, so a name translated anywhere shows.
+FIRST = {"language": "art-x-test", "english": False, "revision": 1, "entries": {
+    "Pin": {"text": "Ṗïñ"}, "Rename…": {"text": "Rëñåmë…"}, "Working folder…": {"text": "Ẅöřķïñǧ ƒöłðëř…"},
+    "Delete project…": {"text": "Ðëłëţë ṗřöĵëčţ…"}, "Actions for {name}": {"text": "Ačtïöñš fõr {name}"},
+    "Last message {time}": {"text": "Läšt mëššåǧë {time}"}, "code:time.yesterday": {"text": "Ÿëšţëřðåÿ"},
+    "New name for “{name}”:": {"text": "Ñëẅ ñåṁë ƒöř «{name}»:"}}}
+SECOND = {"language": "art-x-other", "english": False, "revision": 2, "entries": {
+    "Pin": {"text": "Ṕíń"}, "Rename…": {"text": "Ŕéńáḿé…"}, "Working folder…": {"text": "Ẃóŕḱíńǵ ƒóĺdéŕ…"},
+    "Delete project…": {"text": "Déĺété ṕŕójéćt…"}, "Actions for {name}": {"text": "Áćtíóńś ƒóŕ {name}"},
+    "Last message {time}": {"text": "Ĺáśt ḿéśśáǵé {time}"}, "code:time.yesterday": {"text": "Ýéśtéŕdáý"}}}
+APPLY = """async (payload) => (await import('/static/modules/i18n.js')).applyPayload(payload)"""
+OPEN_MENU = """() => { const menu = document.querySelector('body > .project-row-menu:not([data-leaving])');
+    const row = document.querySelector('[data-project-id="newer"]');
+    const item = (key) => menu.querySelector(`[data-prm="${key}"]`).textContent;
+    const box = menu.getBoundingClientRect(), anchor = row.getBoundingClientRect();
+    return {items: ['pin', 'rename', 'folder', 'delete'].map(item),
+            when: menu.querySelector('.project-row-menu-when')?.textContent,
+            name: document.getElementById(menu.getAttribute('aria-labelledby'))?.textContent ?? menu.getAttribute('aria-label'),
+            kept: menu.kept === true, focus: document.activeElement === menu.focusedItem,
+            inside: box.right <= innerWidth && box.bottom <= innerHeight, below: box.top >= anchor.bottom - 1,
+            label: row.querySelector('.nav-row-label').textContent, time: row.querySelector('.nav-project-time').textContent,
+            row: row.getAttribute('aria-label')}; }"""
+
+
+def test_an_open_row_menu_and_its_row_say_a_new_interface_language_in_place(pins_ui, tmp_path):
+    """Another interface language or dictionary (i18n.js applyPayload, where the gateway's frames end) arrives while a
+    row's menu is open from the keyboard: its four actions, what its time is and its name are said again in place, the
+    menu where its row is and the keyboard on the same item, and so are the row's time and name for readers; English
+    again brings the English back. The room's name, here words the memory translates, is never translated, and the
+    memory is asked for no string holding it."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    registry.update_project(root, "newer", name="Pin")
+    date_history(root)
+    say(root, room_of(root, "newer"), "Words in the room", ts="2026-11-28T08:40:00+00:00")  # Saturday 11:40 in Moscow
+    control["i18n"] = FIRST
+    page = ui["make_page"](timezone_id="Europe/Moscow", now="2026-11-29T09:00:00+00:00")
+    asked = []
+    page.on("request", lambda request: urlparse(request.url).path == "/api/ui/i18n/missing"
+            and asked.extend(item["key"] for item in (request.post_data_json or {}).get("items", [])))
+    read_state(ui, page)
+    button = row(page, "newer").locator('.nav-project-row')
+    expect()(button).to_have_attribute("aria-label", "Pin · Läšt mëššåǧë Sat, Nov 28, 11:40")
+    page.mouse.move(ui["width"] - 1, 1)  # no hover: the keyboard owns this place
+    button.focus()
+    settle(page)
+    page.keyboard.press("Shift+F10")
+    expect()(menu(page)).to_have_count(1)
+    page.keyboard.press("ArrowDown")  # onto Rename…
+    menu(page).evaluate("m => { m.kept = true; m.focusedItem = document.activeElement; }")
+    words = page.evaluate(OPEN_MENU)
+    assert words == {"items": ["Ṗïñ", "Rëñåmë…", "Ẅöřķïñǧ ƒöłðëř…", "Ðëłëţë ṗřöĵëčţ…"],
+                     "when": "Läšt mëššåǧë Sat, Nov 28, 11:40", "name": "Ačtïöñš fõr Pin · Läšt mëššåǧë Sat, Nov 28, 11:40",
+                     "kept": True, "focus": True, "inside": True, "below": True, "label": "Pin", "time": "Ÿëšţëřðåÿ",
+                     "row": "Pin · Läšt mëššåǧë Sat, Nov 28, 11:40"}, words
+    expect()(menu(page)).to_have_accessible_name("Ačtïöñš fõr Pin · Läšt mëššåǧë Sat, Nov 28, 11:40")
+    evidence = producer_evidence_dir(tmp_path, "project-row-menu-language", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    page.screenshot(path=str(evidence / f"first-{ui['tag']}.png"), animations="disabled")
+    page.evaluate(APPLY, SECOND)
+    assert page.evaluate(OPEN_MENU) == {**words, "items": ["Ṕíń", "Ŕéńáḿé…", "Ẃóŕḱíńǵ ƒóĺdéŕ…", "Déĺété ṕŕójéćt…"],
+                                        "when": "Ĺáśt ḿéśśáǵé Sat, Nov 28, 11:40", "time": "Ýéśtéŕdáý",
+                                        "name": "Áćtíóńś ƒóŕ Pin · Ĺáśt ḿéśśáǵé Sat, Nov 28, 11:40",
+                                        "row": "Pin · Ĺáśt ḿéśśáǵé Sat, Nov 28, 11:40"}, "in place, the keyboard where it was"
+    page.screenshot(path=str(evidence / f"second-{ui['tag']}.png"), animations="disabled")
+    page.evaluate(APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
+    assert page.evaluate(OPEN_MENU) == {**words, "items": ["Pin", "Rename…", "Working folder…", "Delete project…"],
+                                        "when": "Last message Sat, Nov 28, 11:40", "time": "Yesterday",
+                                        "name": "Actions for Pin · Last message Sat, Nov 28, 11:40",
+                                        "row": "Pin · Last message Sat, Nov 28, 11:40"}
+    page.keyboard.press("Escape")
+    expect()(menu(page)).to_have_count(0)
+    expect()(button).to_be_focused()
+    asked += page.evaluate(MISSES)
+    assert not [key for key in asked if "Pin" in key and key not in ("Pin", "Unpin {name}", "Pin {name}")], asked
+
+
+# The words a working row, its open menu and Ouroboros's card say for their state, in one interface language and
+# another revision of its dictionary (the same room revision: nothing new is read), then English.
+WORKING_FIRST = {"language": "art-x-test", "english": False, "revision": 1, "entries": {
+    "code:task.chip.working": {"text": "Ẅöřķïñǧ"}, "code:project.kebab_title": {"text": "Ṗřöĵëčţ åčţïöñš"},
+    "Actions for {name}": {"text": "Ačtïöñš fõr {name}"}, "Last message {time}": {"text": "Läšt mëššåǧë {time}"},
+    "code:time.yesterday": {"text": "Ÿëšţëřðåÿ"}, "Rename…": {"text": "Rëñåmë…"}}}
+WORKING_NEXT = {**WORKING_FIRST, "revision": 2, "entries": {**WORKING_FIRST["entries"],
+    "code:task.chip.working": {"text": "Ẃóŕḱíńǵ"}, "code:project.kebab_title": {"text": "Ṕŕójéćt áćtíóńś"},
+    "Rename…": {"text": "Ŕéńáḿé…"}, "Working folder…": {"text": "Ẃóŕḱíńǵ ƒóĺdéŕ…"}}}
+STATE_WORDS = """() => { const menu = document.querySelector('body > .project-row-menu:not([data-leaving])');
+    const row = document.querySelector('[data-project-id="newer"]'), main = document.querySelector('.nav-row-main');
+    return {status: menu?.querySelector('.project-row-menu-status')?.textContent,
+            name: menu && document.getElementById(menu.getAttribute('aria-labelledby'))?.textContent,
+            item: document.activeElement?.dataset.prm || '', text: document.activeElement?.textContent || '',
+            kept: menu?.kept === true, says: row.querySelector('.nav-project-says').textContent,
+            row: row.getAttribute('aria-label'), title: row.title,
+            kebab: row.parentElement.querySelector('.nav-project-kebab').title,
+            main: main.querySelector('.nav-row-words').textContent}; }"""
+
+
+def test_a_working_row_its_open_menu_and_mains_card_say_their_state_again_in_a_new_dictionary(pins_ui, tmp_path):
+    """The state words a row, its open menu and Ouroboros's card compose (Working, from the server's census of the
+    rooms) are said again in another dictionary of the same language and back in English with no state read: from the
+    facts the page last read, in place, the menu still navigated by its keys and the ⋯ named anew."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    registry.update_project(root, "newer", name="Pin")
+    date_history(root)
+    say(root, room_of(root, "newer"), "Words in the room", ts="2026-11-28T08:40:00+00:00")  # Saturday 11:40 in Moscow
+    control["activities"] = [
+        {"activity_id": "work-newer", "project_id": "newer", "chat_id": room_of(root, "newer"),
+         "kind": "managed_task", "phase": "working"},
+        {"activity_id": "main-work", "root_task_id": "main-work", "chat_id": 1, "kind": "direct_chat", "phase": "working"}]
+    control["i18n"] = WORKING_FIRST
+    page = ui["make_page"](timezone_id="Europe/Moscow", now="2026-11-29T09:00:00+00:00")
+    states = []
+    page.on("request", lambda request: urlparse(request.url).path == "/api/state" and states.append(request.url))
+    read_state(ui, page)
+    button = row(page, "newer").locator('.nav-project-row')
+    expect()(button).to_have_attribute("aria-label", "Pin · Ẅöřķïñǧ · Läšt mëššåǧë Sat, Nov 28, 11:40")
+    page.mouse.move(ui["width"] - 1, 1)  # no hover: the keyboard owns this place
+    button.focus()
+    settle(page)
+    page.keyboard.press("Shift+F10")
+    expect()(menu(page)).to_have_count(1)
+    page.keyboard.press("ArrowDown")  # onto Rename…
+    menu(page).evaluate("m => { m.kept = true; }")
+    first = page.evaluate(STATE_WORDS)
+    assert first == {"status": "Ẅöřķïñǧ", "name": "Ačtïöñš fõr Pin · Ẅöřķïñǧ · Läšt mëššåǧë Sat, Nov 28, 11:40",
+                     "item": "rename", "text": "Rëñåmë…", "kept": True, "says": "Ẅöřķïñǧ",
+                     "row": "Pin · Ẅöřķïñǧ · Läšt mëššåǧë Sat, Nov 28, 11:40",
+                     "title": "Pin · Ẅöřķïñǧ · Läšt mëššåǧë Sat, Nov 28, 11:40", "kebab": "Ṗřöĵëčţ åčţïöñš",
+                     "main": " · Ẅöřķïñǧ"}, first
+    evidence = producer_evidence_dir(tmp_path, "project-row-state-words", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    page.screenshot(path=str(evidence / f"state-first-{ui['tag']}.png"), animations="disabled")
+    read = len(states)
+    page.evaluate(APPLY, WORKING_NEXT)  # the same language, its dictionary's next revision
+    page.keyboard.press("ArrowDown")  # the menu's keys still move through it
+    page.screenshot(path=str(evidence / f"state-next-{ui['tag']}.png"), animations="disabled")
+    assert page.evaluate(STATE_WORDS) == {**first, "status": "Ẃóŕḱíńǵ", "item": "folder", "text": "Ẃóŕḱíńǵ ƒóĺdéŕ…",
+                                          "name": "Ačtïöñš fõr Pin · Ẃóŕḱíńǵ · Läšt mëššåǧë Sat, Nov 28, 11:40",
+                                          "says": "Ẃóŕḱíńǵ", "row": "Pin · Ẃóŕḱíńǵ · Läšt mëššåǧë Sat, Nov 28, 11:40",
+                                          "title": "Pin · Ẃóŕḱíńǵ · Läšt mëššåǧë Sat, Nov 28, 11:40",
+                                          "kebab": "Ṕŕójéćt áćtíóńś", "main": " · Ẃóŕḱíńǵ"}
+    expect()(page.locator('.nav-row-main')).to_have_accessible_name(re.compile(r"Ẃóŕḱíńǵ$"))
+    page.evaluate(APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
+    page.keyboard.press("ArrowUp")
+    assert page.evaluate(STATE_WORDS) == {"status": "Working", "name": "Actions for Pin · Working · Last message Sat, Nov 28, 11:40",
+                                          "item": "rename", "text": "Rename…", "kept": True, "says": "Working",
+                                          "row": "Pin · Working · Last message Sat, Nov 28, 11:40",
+                                          "title": "Pin · Working · Last message Sat, Nov 28, 11:40",
+                                          "kebab": "Project actions", "main": " · Working"}
+    assert len(states) == read, ("said from what the page read, with no state read", states[read:])
+    page.keyboard.press("Escape")
+    expect()(menu(page)).to_have_count(0)
+    expect()(button).to_be_focused()
+
+
+DIALOG = """() => { const body = document.querySelector('.confirm-dialog .ui-modal-body > p');
+    return body && {text: body.textContent, template: body.dataset.i18nFmt || '',
+                    input: document.querySelector('.confirm-dialog [data-confirm-input]')?.value ?? null}; }"""
+
+
+def test_a_rows_rename_and_delete_ask_the_memory_for_their_templates_never_the_rooms_name(pins_ui):
+    """Rename… and Delete project… from a row's menu say the room's name inside their sentence: the memory is asked for
+    the template, which it may translate, and the name stands in it as given; both are cancelled, so nothing is renamed
+    or deleted."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    registry.update_project(root, "newer", name="Garden notes 2026")
+    control["i18n"] = FIRST
+    page = ui["make_page"]()
+    asked = []
+    page.on("request", lambda request: urlparse(request.url).path == "/api/ui/i18n/missing"
+            and asked.extend(item["key"] for item in (request.post_data_json or {}).get("items", [])))
+    read_state(ui, page)
+    button = row(page, "newer").locator('.nav-project-row')
+    seen = {}
+    for action in ("rename", "delete"):
+        page.mouse.move(ui["width"] - 1, 1)
+        button.focus()
+        settle(page)
+        page.keyboard.press("Shift+F10")
+        expect()(menu(page)).to_have_count(1)
+        menu(page).locator(f'[data-prm="{action}"]').click()
+        expect()(page.locator('.confirm-dialog')).to_have_count(1)
+        seen[action] = page.evaluate(DIALOG)
+        page.keyboard.press("Escape")
+        expect()(page.locator('.confirm-dialog')).to_have_count(0)
+    assert seen["rename"] == {"text": "Ñëẅ ñåṁë ƒöř «Garden notes 2026»:", "template": "New name for “{name}”:",
+                              "input": "Garden notes 2026"}, seen
+    delete = "Delete “{name}”? Running work will be cancelled. The Project will be removed from the active UI; its id, " \
+             "chat history, task bindings, memory, and working folder are preserved."
+    assert seen["delete"] == {"text": delete.replace("{name}", "Garden notes 2026"), "template": delete, "input": None}, seen
+    assert not [body for body in control["writes"] if body], ("cancelled: nothing renamed or deleted", control["writes"])
+    asked += page.evaluate(MISSES)
+    assert delete in asked, sorted(set(asked))[:40]
+    assert not [key for key in asked if "Garden" in key], ("templates only, never the room's name", asked)
+
+
+# The words of a row's Rename and Delete dialogs in the two artificial languages: titles the overlay says, and their
+# sentences, whose templates the page fills with the room's name on the device.
+DELETE_BODY = ("Delete “{name}”? Running work will be cancelled. The Project will be removed from the active UI; its id, "
+               "chat history, task bindings, memory, and working folder are preserved.")
+DIALOG_FIRST = {**FIRST, "entries": {**FIRST["entries"], "Rename project": {"text": "Rëñåmë ṗřöĵëčţ"},
+                                     "Delete project": {"text": "Ðëłëţë ṗřöĵëčţ"}, DELETE_BODY: {"text": "Ðëłëţë «{name}»?"}}}
+DIALOG_SECOND = {**SECOND, "entries": {**SECOND["entries"], "New name for “{name}”:": {"text": "Ńéẃ ńáḿé ƒóŕ «{name}»:"},
+                                       "Rename project": {"text": "Ŕéńáḿé ṕŕójéćt"},
+                                       "Delete project": {"text": "Déĺété ṕŕójéćt"}, DELETE_BODY: {"text": "Déĺété «{name}»?"}}}
+KEEP_DIALOG = """() => { const dialog = document.querySelector('.confirm-dialog');
+    dialog.kept = true; dialog.focused = document.activeElement; }"""
+OPEN_DIALOG = """() => { const dialog = document.querySelector('.confirm-dialog');
+    const body = dialog?.querySelector('[data-confirm-body]'), field = dialog?.querySelector('[data-confirm-input]');
+    return dialog && {title: dialog.querySelector('#confirm-dialog-title').textContent, body: body.textContent,
+                      template: body.dataset.i18nFmt || '', field: field && [field.value, field.selectionStart, field.selectionEnd],
+                      kept: dialog.kept === true, focus: document.activeElement === dialog.focused}; }"""
+
+
+def test_an_open_rename_or_delete_says_a_new_dictionary_in_place_keeping_what_was_typed_and_the_keyboard(pins_ui, tmp_path):
+    """A row's Rename… and Delete project… are open from the keyboard when another interface language or dictionary
+    arrives (i18n.js applyPayload, where the gateway's frame ends): the same dialog says its title and the sentence that
+    names the room again in place, the sentence from its template filled on the device with the name as given, though
+    the dictionaries translate those words; the field keeps what was typed, its selection and the keyboard, and so does
+    Delete its focused button; English brings the English back. Both are cancelled: nothing is renamed or deleted, and
+    the memory is asked for no string that holds the room's name."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    registry.update_project(root, "newer", name="Pin")  # words both dictionaries translate: a translated name shows
+    control["i18n"] = DIALOG_FIRST
+    page = ui["make_page"]()
+    asked = []
+    page.on("request", lambda request: urlparse(request.url).path == "/api/ui/i18n/missing"
+            and asked.extend(item["key"] for item in (request.post_data_json or {}).get("items", [])))
+    read_state(ui, page)
+    button = row(page, "newer").locator('.nav-project-row')
+    evidence = producer_evidence_dir(tmp_path, "project-dialog-language", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    seen = {}
+    for action, key in (("rename", "ArrowDown"), ("delete", "End")):
+        page.mouse.move(ui["width"] - 1, 1)  # no hover: the keyboard owns this place
+        button.focus()
+        settle(page)
+        page.keyboard.press("Shift+F10")
+        expect()(menu(page)).to_have_count(1)
+        page.keyboard.press(key)  # onto Rename… or Delete project…
+        page.keyboard.press("Enter")
+        expect()(page.locator('.confirm-dialog')).to_have_count(1)
+        settle(page)  # the overlay says a new dialog's chrome at its first frame
+        if action == "rename":
+            field = page.locator('.confirm-dialog [data-confirm-input]')
+            expect()(field).to_be_focused()
+            field.evaluate("f => f.setSelectionRange(f.value.length, f.value.length)")  # after the name it selected
+            page.keyboard.type(", renamed")
+            field.evaluate("f => f.setSelectionRange(3, 11)")
+        page.evaluate(KEEP_DIALOG)
+        said = [page.evaluate(OPEN_DIALOG)]
+        page.evaluate(APPLY, DIALOG_SECOND)
+        said.append(page.evaluate(OPEN_DIALOG))
+        page.screenshot(path=str(evidence / f"{action}-second-{ui['tag']}.png"), animations="disabled")
+        page.evaluate(APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
+        said.append(page.evaluate(OPEN_DIALOG))
+        seen[action] = said
+        page.keyboard.press("Escape")
+        expect()(page.locator('.confirm-dialog')).to_have_count(0)
+        page.evaluate(APPLY, DIALOG_FIRST)  # the next dialog opens in the first language, as this one did
+    kept = {"kept": True, "focus": True}
+    typed = {**kept, "field": ["Pin, renamed", 3, 11], "template": "New name for “{name}”:"}
+    assert seen["rename"] == [{**typed, "title": "Rëñåmë ṗřöĵëčţ", "body": "Ñëẅ ñåṁë ƒöř «Pin»:"},
+                              {**typed, "title": "Ŕéńáḿé ṕŕójéćt", "body": "Ńéẃ ńáḿé ƒóŕ «Pin»:"},
+                              {**typed, "title": "Rename project", "body": "New name for “Pin”:"}], seen["rename"]
+    asked_for = {**kept, "field": None, "template": DELETE_BODY}
+    assert seen["delete"] == [{**asked_for, "title": "Ðëłëţë ṗřöĵëčţ", "body": "Ðëłëţë «Pin»?"},
+                              {**asked_for, "title": "Déĺété ṕŕójéćt", "body": "Déĺété «Pin»?"},
+                              {**asked_for, "title": "Delete project", "body": DELETE_BODY.replace("{name}", "Pin")}], \
+        seen["delete"]
+    assert not [body for body in control["writes"] if body], ("cancelled: nothing renamed or deleted", control["writes"])
+    asked += page.evaluate(MISSES)
+    assert not [key for key in asked if "Pin" in key and key not in ("Pin", "Unpin {name}", "Pin {name}")], asked
+    (evidence / f"dialogs-{ui['tag']}.json").write_text(json.dumps(seen, ensure_ascii=False))
+
+
+# What an open row menu says of its row and where its keyboard is.
+MENU_NOW = """() => { const menu = document.querySelector('body > .project-row-menu:not([data-leaving])');
+    return menu && {name: document.getElementById(menu.getAttribute('aria-labelledby'))?.textContent.split(' · ')[0],
+                    kept: menu.kept === true, focus: document.activeElement === menu.focusedItem,
+                    item: document.activeElement?.dataset.prm || '', text: document.activeElement?.textContent || ''}; }"""
+
+
+def test_an_open_row_menu_says_a_name_another_window_gave_and_its_shown_command_acts_on_the_same_room(pins_ui, tmp_path):
+    """A row's menu is open from the keyboard on Rename… when another window renames that room through its own menu:
+    this window's next state read says the new name in the open menu's name and on the row, in place, the keyboard on
+    the same item. Pressed, that item is the command it showed, for the same id: its dialog names the room as it is
+    now and the name typed there is written to that room."""
+    ui, root, control = pins_ui, pins_ui["root"], pins_ui["control"]
+    registry.update_project(root, "newer", name="Garden notes")
+    page = ui["make_page"]()
+    writes = []
+    page.on("request", lambda request: request.method == "POST" and urlparse(request.url).path.startswith("/api/projects/")
+            and writes.append([urlparse(request.url).path, request.post_data_json]))
+    read_state(ui, page)
+
+    def rename_from_menu(at, words):
+        """Open the row's menu from the keyboard, onto Rename…; with ``words``, press it and rename the room so."""
+        at.mouse.move(ui["width"] - 1, 1)
+        row(at, "newer").locator('.nav-project-row').focus()
+        settle(at)
+        at.keyboard.press("Shift+F10")
+        expect()(menu(at)).to_have_count(1)
+        at.keyboard.press("ArrowDown")  # onto Rename…
+        if words:
+            at.keyboard.press("Enter")
+            field = at.locator('.confirm-dialog [data-confirm-input]')
+            expect()(field).to_be_focused()
+            field.fill(words)
+            at.keyboard.press("Enter")
+
+    rename_from_menu(page, None)
+    menu(page).evaluate("m => { m.kept = true; m.focusedItem = document.activeElement; }")
+    assert page.evaluate(MENU_NOW) == {"name": "Actions for Garden notes", "kept": True, "focus": True,
+                                       "item": "rename", "text": "Rename…"}
+    other = ui["make_page"]()
+    rename_from_menu(other, "Garden notes, winter")
+    until(other, lambda: registry.get_project(root, "newer")["name"] == "Garden notes, winter")
+    for socket in control["sockets"]:  # every page's socket stays alive while the clock jumps to the next poll
+        socket.send(json.dumps({"type": "heartbeat"}))
+    refresh(page)
+    expect()(row(page, "newer").locator('.nav-row-label')).to_have_text("Garden notes, winter")
+    assert page.evaluate(MENU_NOW) == {"name": "Actions for Garden notes, winter", "kept": True, "focus": True,
+                                       "item": "rename", "text": "Rename…"}, "the same menu, the same item, its row's name"
+    evidence = producer_evidence_dir(tmp_path, "project-menu-renamed-elsewhere", env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    page.screenshot(path=str(evidence / f"menu-{ui['tag']}.png"), animations="disabled")
+    page.keyboard.press("Enter")
+    expect()(page.locator('.confirm-dialog')).to_have_count(1)
+    assert page.evaluate(DIALOG) == {"text": "New name for “Garden notes, winter”:", "template": "New name for “{name}”:",
+                                     "input": "Garden notes, winter"}
+    page.locator('.confirm-dialog [data-confirm-input]').fill("Garden notes, spring")
+    page.keyboard.press("Enter")
+    until(page, lambda: registry.get_project(root, "newer")["name"] == "Garden notes, spring")
+    assert writes == [["/api/projects/newer/update", {"name": "Garden notes, spring"}]], writes

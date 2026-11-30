@@ -74,6 +74,50 @@ def test_pin_missing_deleting_and_racing_delete_are_not_success(pin_client, monk
     assert client.post("/api/projects/alpha/update", json={"pinned": True}).status_code == 404
 
 
+def test_an_owner_edit_waits_off_the_event_loop_through_a_long_writer_hold(pin_client, monkeypatch):
+    """A busy registry writer delays the owner's edit past the background wait instead of failing it, and the
+    wait runs in a worker thread, so the server's event loop keeps serving every other request."""
+    import asyncio
+    import inspect
+    import threading
+
+    from ouroboros import project_registry_recovery as recovery
+    from ouroboros.gateway import projects as projects_gateway
+
+    client, root = pin_client
+    registry.create_project(root, "alpha")
+    original, waits = registry.update_project, []
+    background_wait = inspect.signature(original).parameters["lock_wait_sec"].default
+
+    def observed(*args, **kwargs):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()  # no loop in this thread: the edit is not on the server's event loop
+        waits.append(kwargs["lock_wait_sec"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "update_project", observed)
+    held, release = threading.Event(), threading.Event()
+
+    def hold_writer():
+        with recovery.writer_lock(registry._registry_path(root)):
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold_writer)
+    holder.start()
+    try:
+        assert held.wait(10)
+        with pytest.raises(TimeoutError):
+            original(root, "alpha", pinned=True, lock_wait_sec=0.2)  # a short wait meets the busy writer
+        threading.Timer(0.5, release.set).start()
+        assert client.post("/api/projects/alpha/update", json={"pinned": True}).status_code == 200
+    finally:
+        release.set()
+        holder.join(10)
+    assert waits == [projects_gateway.OWNER_EDIT_LOCK_WAIT_SEC] and waits[0] > background_wait
+    assert registry.get_project(root, "alpha")["pinned"] is True
+
+
 def test_empty_or_invalid_updates_preserve_pin(pin_client):
     client, root = pin_client
     registry.create_project(root, "alpha")

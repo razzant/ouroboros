@@ -471,7 +471,7 @@ def _rebind_context_fit_plan(
     from ouroboros.context import _context_fit_route
     from ouroboros.context_timing import timed
     from ouroboros.primary_route_observation import held_primary_view
-    from ouroboros.capability_evidence import evidence_model_route
+    from ouroboros.capability_evidence import carried_model_route, evidence_model_route
     from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio,
                                        estimate_context_prompt_tokens, main_output_reserve_tokens)
     from ouroboros.context_window import estimator_ratio, native_load_window_binding, resolve_window, route_window_kwargs
@@ -488,7 +488,7 @@ def _rebind_context_fit_plan(
         "task_metadata": metadata,
         "delegation_role": metadata.get("delegation_role"),
         "model_role": role,
-        "model_route": model_route if model_route is not None else getattr(plan, "model_route", {}),
+        "model_route": model_route if model_route is not None else carried_model_route(plan, model),
         "credential_profile_id": credential_profile_id, **({"model_route_preferred": True} if route_is_preference else {}),
     }
     task["load_window_binding"] = native_load_window_binding(plan) if load_window_binding is None else load_window_binding
@@ -511,7 +511,7 @@ def _rebind_context_fit_plan(
     window_tokens, known_window = window.total_equivalent, window.usable is not None
     shape = {"provider": str(route.get("provider") or ""),  # the request as the next send shapes it, as a round measures it
              "reasoning_effort": str((getattr(tools._ctx, "active_effort", "") if reasoning_effort is None
-                                      else reasoning_effort) or "")}
+                                      else reasoning_effort) or ""), "base_url": str(route.get("base_url") or "")}
     mode = start_mode or preferred
     trials = schema_trials or (None if route_is_preference else route_schema_trials(
         tools, messages, tool_schemas, shown_mode or mode, model, use_local, reselect=(not route_is_preference and (
@@ -587,7 +587,7 @@ def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mod
                 "window_tokens": rebound.window_tokens,
                 "known_window": bool(rebound.window_record and rebound.window_record.usable is not None),
                 "projected_prompt_tokens": int(estimate_context_prompt_tokens(messages, tool_schemas,
-                    provider=rebound.provider, reasoning_effort=rebound.start_reasoning_effort)
+                    provider=rebound.provider, reasoning_effort=rebound.start_reasoning_effort, base_url=rebound.route_base_url)
                                                * rebound.projection(mode).calibration_ratio),
                 "view_kept": messages[0] == shown,  # the system view sent before this rebind, byte for byte
             },

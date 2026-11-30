@@ -337,7 +337,7 @@ def test_status_payload_filters_api_key_only_adapters(monkeypatch, tmp_path):
                 {"profile": {"harness_id": "openrouter", "profile_id": "or-key",
                              "kind": "api_key"}, "status": {}, "identity": {}},
                 # …while a capable-harness profile survives untouched.
-                {"profile": {"harness_id": "codex", "profile_id": "koshak",
+                {"profile": {"harness_id": "codex", "profile_id": "lagoon",
                              "kind": "native_session"}, "status": {}, "identity": {}},
             ], "harnessAccounts": [
                 {"harness_id": "openrouter", "native_login_detected": True},
@@ -354,7 +354,7 @@ def test_status_payload_filters_api_key_only_adapters(monkeypatch, tmp_path):
     payload = _status_payload(include_models=False)
     assert [h["id"] for h in payload["harnesses"]] == ["codex"]
     assert payload["profiles"]["login_capable_harnesses"] == ["codex"]
-    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["koshak"]
+    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["lagoon"]
     assert payload["profiles"]["harnessAccounts"] == [{"harness_id": "openrouter", "native_login_detected": True}]
 
     class FlakyGateway(FakeGateway):
@@ -395,7 +395,7 @@ def test_status_payload_filters_api_key_only_adapters(monkeypatch, tmp_path):
     assert manifest_reads == [], "a current catalog answers eligibility without the manifest sweep"
     assert [h["id"] for h in payload["harnesses"]] == ["codex", "cursor", "claude"]
     assert payload["profiles"]["login_capable_harnesses"] == ["claude", "codex", "cursor"]
-    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["koshak"]
+    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["lagoon"]
 
     # No row offers a sign-in: an authoritative empty set, never fail-open.
     class NoLoginGateway(CurrentGateway):
@@ -430,7 +430,7 @@ def test_status_payload_filters_api_key_only_adapters(monkeypatch, tmp_path):
     # program is missing), so it is not in it. Its saved subscription account
     # keeps its own row; the api_key sibling of the same harness does not.
     assert payload["profiles"]["login_capable_harnesses"] == ["claude", "codex", "cursor"]
-    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["koshak", "work"]
+    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["lagoon", "work"]
 
     # A refused roster keeps that family on the policy from the roster held, which the browser filters the held and the
     # passive rows by; with no roster held the policy is not restated, so a refusal never hides a saved account.
@@ -444,7 +444,7 @@ def test_status_payload_filters_api_key_only_adapters(monkeypatch, tmp_path):
     # A refused roster still publishes the capability the catalog answered, and
     # the held rows keep the saved subscription account among them.
     assert payload["profiles"]["login_capable_harnesses"] == ["claude", "codex", "cursor"]
-    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["koshak", "work"]
+    assert [w["profile"]["profile_id"] for w in payload["profiles"]["profiles"]] == ["lagoon", "work"]
     import ouroboros.gateway.claudexor_accounts as accounts
     monkeypatch.setattr(accounts, "_FACET_MEMORY", {})
     payload = _status_payload(include_models=False)
@@ -1802,7 +1802,7 @@ def test_legacy_360_internal_error_duplicate_requires_exact_profile_reread(monke
     state = {"profiles": legacy_profiles, "reads": 0, "setups": 0}
     conflict = ClaudexorUnavailable(
         "internal_error",
-        "could not register the profile: duplicate credential profile koshak for harness codex",
+        "could not register the profile: duplicate credential profile lagoon for harness codex",
         status_code=409,
     )
 
@@ -1834,13 +1834,13 @@ def test_legacy_360_internal_error_duplicate_requires_exact_profile_reread(monke
     monkeypatch.setattr(
         "ouroboros.claudexor_daemon.ensure_owned_gateway", lambda: GatewayCtx())
 
-    answer = _login_create({"harness": "codex", "profile_id": "koshak"})
+    answer = _login_create({"harness": "codex", "profile_id": "lagoon"})
     assert answer["job_id"] == "legacy-job"
     assert state == {"profiles": legacy_profiles, "reads": 1, "setups": 1}
 
     state.update({"profiles": {"profiles": []}, "reads": 0, "setups": 0})
     with pytest.raises(ClaudexorUnavailable) as unknown:
-        _login_create({"harness": "codex", "profile_id": "koshak"})
+        _login_create({"harness": "codex", "profile_id": "lagoon"})
     assert unknown.value is conflict
     assert state["reads"] == 1
     assert state["setups"] == 0

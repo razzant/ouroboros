@@ -599,6 +599,7 @@ class TaskModelWait:
         self.answer_consumer_bound = False
         self.answer_owner_birth = process_start_time(os.getpid())  # outside the dispatch/launch locks
         self.overrides: dict[str, dict] = {}
+        self.recipients: dict[str, dict] = {}  # a switch's server recipient the owner consented to, this work only
         self.waits: dict[str, dict] = {}
         self.clocks: dict[str, _QuotaClock] = {"": _QuotaClock()}
         self.started_monotonic = time.monotonic()
@@ -684,7 +685,7 @@ class TaskModelWait:
         lifetime it already spent (F5). Live waiters are never carried.
         """
         with self.lock:
-            return {"overrides": copy.deepcopy(self.overrides),
+            return {"overrides": copy.deepcopy(self.overrides), "recipients": copy.deepcopy(self.recipients),
                     "auto_continue": dict(self.auto_continue),
                     "budget_paused_sec": self.budget_paused_sec,
                     "quota_clock": {**self.quota_clock_snapshot(), "active": False}}
@@ -704,6 +705,8 @@ class TaskModelWait:
             # A deployment's checker route is its policy's: a switch saved before it was managed never returns.
             self.overrides = {role: override for role, override in copy.deepcopy(saved.get("overrides") or {}).items()
                               if role not in managed_model_roles()}
+            self.recipients = {role: value for role, value in copy.deepcopy(saved.get("recipients") or {}).items()
+                               if role in self.overrides}
             self.auto_continue = dict(saved.get("auto_continue") or {})
             clock = saved.get("quota_clock") or {}
             self.revision = int(clock.get("revision") or 0)
@@ -948,7 +951,7 @@ class TaskModelWait:
         from ouroboros import config
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
-        from ouroboros.provider_models import parse_claudexor_model
+        from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
 
         role = kwargs["model_role"]
         binding = (_REPREPARE.get() or {}).get(role)
@@ -962,7 +965,7 @@ class TaskModelWait:
         problem_context = (getattr(error, "problem", {}) or {}).get("context") or {}
         account_intent = kwargs.get("model_account_override")
         if account_intent is None:
-            account_intent = model_role_option(MODEL_ACCOUNTS_KEY, role)
+            account_intent = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"])
         wait_id = uuid.uuid4().hex
         scope = current_usage_scope()
         slot_id = str(getattr(scope, "review_slot_id", "") or "")
@@ -1024,6 +1027,7 @@ class TaskModelWait:
                     if action["action"] == "switch":
                         self.overrides[role] = {"model": action["model"], "use_local": action["use_local"],
                                                 "model_account_override": action["credential_profile_id"]}
+                        self.recipients[role] = dict(action.get("recipient") or {})  # remote_recipients.admit_send
                         resolution = "model_switched"
                         return {**kwargs, **self.overrides[role]}
                     resolution = "retry_requested"
@@ -1034,7 +1038,7 @@ class TaskModelWait:
                 if observes_access and now >= next_check:
                     try:
                         if not row["credential_harness"]:
-                            sources = llm.claudexor_model_sources()
+                            sources = llm.claudexor_model_sources(**claudexor_engine_kwargs(kwargs["model"]))
                             match = next((item for item in sources.get("sources", []) if item.get("id") == source), {})
                             harness = str(match.get("credentialHarness") or "")
                             if harness:
@@ -1045,9 +1049,9 @@ class TaskModelWait:
 
                             account = kwargs.get("model_account_override")
                             if account is None:
-                                account = model_role_option(MODEL_ACCOUNTS_KEY, role)
-                            catalog = llm.claudexor_model_catalog(source, account or None,
-                                                                 requested_model=native_model)
+                                account = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"])
+                            catalog = llm.claudexor_model_catalog(source, account or None, requested_model=native_model,
+                                                                 **claudexor_engine_kwargs(kwargs["model"]))
                             if (catalog.get("source") == source
                                     and (not account or catalog.get("credentialProfileId") == account)
                                     and not (unproven and not account and catalog.get("credentialProfileId") == unproven)
@@ -1402,7 +1406,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         role = str(values.get("model_role") or "")
         account = values.get("model_account_override")
         return {"role": role, "model": values["model"], "use_local": bool(values.get("use_local")),
-                "credential_profile_id": account if account is not None else model_role_option(MODEL_ACCOUNTS_KEY, role)}
+                "credential_profile_id": account if account is not None else model_role_option(
+                    MODEL_ACCOUNTS_KEY, role, model=values["model"])}
 
     def record_attempts(attempts, error):
         attempts.extend(getattr(error, "ledger_attempt_ids", []))

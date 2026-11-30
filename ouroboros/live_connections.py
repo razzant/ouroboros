@@ -23,7 +23,7 @@ from ouroboros.realtime_session import joined
 CURRENT = ContextVar('live_connection', default=None)
 FIELDS = ('plan', '_physical_context', '_renewal_window', '_renewal_facts', '_held_input', '_growth',
           '_history_at_receipt', '_serving_history_at_receipt', '_selected_text_estimate', '_selected_raw_estimate', '_session_instructions',
-          '_density_input', '_connection_quote', '_connection_accounting', '_meter_watermark', 'connection_number',
+          '_density_input', '_engine_input_tokens', '_connection_quote', '_connection_accounting', '_meter_watermark', 'connection_number',
           '_view_session_factory', '_view_session_options', '_prepared_view', '_schemas_mode',
           '_history_tokens', '_history_cached_version', '_fitted_frame_rows')
 
@@ -187,6 +187,8 @@ class PreparedConnection:
         view.observe('host', canonical_json({'type': 'call.prepared', **evidence, 'manifest_ref': receipt['manifest_ref']}))
         view._view_session_factory, view._view_session_options = self.provider['session'], self.options
         view._prepared_view = evidence, receipt['manifest_ref']
+        measured = evidence['fit']['measurement']  # the opening's own size and basis, sealed before any catch-up
+        self.sealed_fit = (measured['raw_input_tokens'], measured['measurement_basis'])
 
     async def _adopt(self):
         from ouroboros.capability_breakage import adopt_told
@@ -331,7 +333,18 @@ class PreparedConnection:
                 view._connection_accounting = True
                 self.credentials = credentials
                 with credentials.activate():
-                    await self.session.open()
+                    try:
+                        await self.session.open()
+                    except ConnectionClosed as exc:
+                        from ouroboros.realtime_session import transport_loss
+                        if not self.ahead or transport_loss(exc):
+                            raise
+                        # A candidate's own close is its own ending, never a write failure the serving worker would
+                        # take for the incumbent's: the engine's ordinary provider close, with its code and words.
+                        rcvd = exc.rcvd
+                        raise RealtimeSetupError('provider_closed', ' '.join(filter(None, (
+                            str(rcvd.code) if rcvd else '', (rcvd.reason or '') if rcvd else ''))) or
+                            'provider closed the prepared connection') from exc
                 self.connection['open_at'] = time.time()
                 host.timing.setdefault('session_open_at', self.connection['open_at'])
                 if self.ahead:
@@ -358,6 +371,9 @@ class PreparedConnection:
                     CURRENT.reset(token)
                 self.result.set_result(result)
         except BaseException as exc:
+            if (isinstance(exc, RealtimeSetupError) and exc.code == 'input_refused'
+                    and getattr(self, 'sealed_fit', None) and not hasattr(exc, 'refused_fit')):
+                exc.refused_fit = self.sealed_fit  # bound once, by the lease whose connection refused
             if isinstance(exc, RealtimeSetupError) and exc.code == 'context_capacity':
                 exc.source_revision = getattr(self, 'source_revision', None)
                 exc.proposed_schemas = getattr(self, 'source_schemas', None)  # the refused proposal, compared by value

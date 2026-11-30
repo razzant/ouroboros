@@ -402,9 +402,13 @@ def captured_cognition() -> dict | None:
     snapshot = _TASK_SETTINGS.get()
     if snapshot is None:
         return None
-    cognition = cognition_from_settings(snapshot.environ)
+    raw_mode = snapshot.environ.get("OUROBOROS_CONTEXT_MODE") or snapshot.settings.get("OUROBOROS_CONTEXT_MODE", "max")
+    cognition = cognition_from_settings({**snapshot.environ, "OUROBOROS_CONTEXT_MODE": raw_mode})
     cognition.pop("subagents_mode")
-    marker = snapshot.environ.get("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "")
+    marker = snapshot.environ.get(
+        "OUROBOROS_CONTEXT_MODE_AUTO_LOW",
+        "false" if not snapshot.environ.get("OUROBOROS_CONTEXT_MODE") else "",
+    )
     if cognition["context_mode"] == "low" and not owner_declared_low(marker):
         cognition["context_mode_auto_low"] = marker
     return cognition
