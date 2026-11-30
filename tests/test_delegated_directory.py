@@ -1,4 +1,6 @@
 """Ordinary-folder dispatch and complete engine result custody without host Git."""
+from collections import Counter
+from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -459,13 +461,16 @@ class ContentEngine(DirectoryEngine):
     """The engine's complete manifest shape with content objects at ``final/files/content/<hex>``.
 
     Artifact bytes stream through the real gateway reader over an HTTP transport that
-    records every request; apply delivers the selected rows' postimages."""
+    records every request; apply delivers the selected rows' postimages. ``plain_record`` writes the delivery
+    record's names plain, as the tagged producer's serializer (yaml 2.9.1 ``stringify``, YAML 1.2 core schema)
+    writes every name that needs no quoting there; ``record`` serves that record's text verbatim instead."""
 
     def __init__(self, target, strategy, files):
         from ouroboros.gateways.claudexor import ClaudexorGateway, DaemonEndpoint
 
         super().__init__(target, strategy)
-        self.objects, self.requests, self.faults, self.delivered = {}, [], {}, set()
+        self.objects, self.requests, self.faults, self.delivered, self.plain_record = {}, [], {}, set(), False
+        self.record = None
         self.manifest["entries"] = [{"path": path, "before": self.state(before, strategy == "copy"),
                                      "after": self.state(after, True)} for path, before, after in files]
         self.raw = json.dumps(self.manifest).encode()
@@ -477,15 +482,34 @@ class ContentEngine(DirectoryEngine):
     def state(self, side, retained):
         if side is None:
             return None
+        if side[0] == "dir":  # a folder: the manifest records its mode only
+            return {"kind": "directory", "mode": side[1]}
+        if side[0] == "link":  # a symbolic link: its target text only
+            return {"kind": "symlink", "target": side[1]}
         digest = sha256(side[0]).hexdigest()
         self.objects[f"final/files/content/{digest}"] = side[0]
         return {"kind": "file", "sha256": "sha256:" + digest, "sizeBytes": len(side[0]), "mode": side[1],
                 **({"artifactPath": f"final/files/content/{digest}"} if retained else {})}
 
     def serve(self, request):
+        import yaml
+
         path = request.url.path.split("/artifacts/", 1)[1]
         self.requests.append(path)
         body, fault = self.objects.get(path), self.faults.get(path)
+        if path == "final/delivery_state.yaml" and self.delivered:  # the run's delivery record, as 6.6.0 keeps it
+            rid = request.url.path.split("/runs/", 1)[1].split("/", 1)[0]
+            listed = sorted(self.delivered)  # "renamed": a name the route's masking rewrote; "short": one left out
+            listed = ["[REDACTED]", *listed[1:]] if fault == "renamed" else listed[:-1] if fault == "short" else listed
+            state = self.get_run(rid)["summary"]["result"]["applyState"]
+            if self.plain_record:
+                body = ("appliedPaths:\n" + "".join(f"  - {name}\n" for name in listed)
+                        + f"applyState: {state}\ndeliveredAt: null\n").encode()
+            else:
+                body = yaml.safe_dump({"applyState": state, "appliedPaths": listed, "deliveredAt": None}).encode()
+            body = body if self.record is None else self.record.encode()
+        if fault == "too_large":  # the route serves at most 4 MiB of text
+            return httpx.Response(413, json={"error": "artifact is 4194305 bytes (limit 4194304)", "bytes": 4194305})
         if body is None or fault == "unavailable":
             return httpx.Response(404, json={"code": "artifact_not_found", "message": "no such artifact"})
         if fault == "corrupt":
@@ -497,15 +521,19 @@ class ContentEngine(DirectoryEngine):
     def stream_run_artifact(self, rid, path, sink, *, expected=None):
         return self.wire.stream_run_artifact(rid, path, sink, expected=expected)
 
-    def get_run(self, rid):
+    def get_run(self, rid):  # applied once every recorded change is covered, as the engine's delivery state reads
         detail = super().get_run(rid)
-        complete = self.delivered == {row["path"] for row in self.manifest["entries"]}
+        complete = self.delivered >= {row["path"] for row in self.manifest["entries"] if row["before"] != row["after"]}
         detail["summary"]["result"]["applyState"] = "applied" if complete else "not_applied"
+        detail["summary"]["runId"] = rid
         return detail
+
+    def get_run_artifact(self, rid, path):  # through the real gateway's run-artifact read
+        return self.wire.get_run_artifact(rid, path)
 
     def apply_run(self, rid, request, *, idempotency_key):
         self.applies.append(idempotency_key)
-        chosen = request.get("paths") or [row["path"] for row in self.manifest["entries"]]
+        chosen = request.get("paths") or [row["path"] for row in self.manifest["entries"] if row["before"] != row["after"]]
         for row in self.manifest["entries"]:
             if row["path"] in chosen:
                 destination = self.target / row["path"]
@@ -570,9 +598,441 @@ def test_partial_apply_and_consumer_copies_leave_shared_content_unchanged(tmp_pa
     assert _retained(ctx.drive_root, held)[1] == before
     rest = json.loads(integrate_directory_result(ctx, held, "apply", "the rest", engine))
     assert rest["status"] == "applied" and held.patch_disposed == "applied"
-    assert (target / "a/unchanged.txt").read_bytes() == UNCHANGED[0]
+    assert not (target / "a/unchanged.txt").exists()  # an unchanged entry is never delivered
     assert (target / "c/edited.bin").read_bytes() == NEW[0] and not (target / "d/removed.bin").exists()
     assert _retained(ctx.drive_root, held)[1] == before
+
+
+OLD3, NEW3 = (b"original\n", 0o644), (b"edited by the run\n", 0o644)
+CREATED, LAST = (b"created by the run\n", 0o644), (b"last of the run\n", 0o644)
+PARTIAL = [("edited.txt", OLD3, NEW3), ("created.txt", None, CREATED), ("later/last.txt", None, LAST)]
+
+
+class RefusingEngine(ContentEngine):
+    """The engine's apply journal and file delivery in miniature (released 6.6.0), counting every real write.
+
+    A repeated key answers its first outcome, a refusal too, without effects, and one whose command never
+    completed answers that it is still in progress. Before any write a request is checked as the engine's verification
+    copy checks it (``finalVerifyFiles``: the manifest's original states, the selected changes made there, a folder
+    before what lies in it): a selected change below a file that no selected change makes a folder, or below a link of
+    the original at all (its preimage is read through no link, ``workspaceFilePath``), refuses the whole request,
+    writing nothing; a link still standing in the source folder above one fails the request before that check, the
+    route's error with no receipt. Links are modeled there, never made on disk. A delivery skips an entry already
+    holding its result,
+    refuses before writing when an entry to write differs from its preimage, writes shallow paths first (making
+    the missing folders above each first, whatever their entries say) and stops for want of room after ``room``
+    writes, naming where: on a file's bytes, the folders above it already made, or (``parent_full``) on making
+    them. A folder and a file trading places lose their original first: at ``half`` the delivery stops right
+    after, naming that path for want of room or (``half_typed`` false) a permission error that names none; at
+    ``chmod_fails`` a new folder is made and its mode cannot be set, a stop that names no path; ``lose_request``
+    drops one request before the engine reads it. What a delivery covered (what it wrote or found held, nothing for a refusal that wrote nothing) accumulates as the
+    engine's delivery record does, on the delivery or on a replay of its journaled receipt. ``receipt_lost``
+    delivers and records the state but never saves the command's receipt; ``state_unrecorded`` journals the
+    receipt and fails to record the state, answering HTTP 500 with the delivery's bounded facts. A wholly
+    applied copy refuses its discard. ``folder`` adds the run's created folder entry."""
+
+    def __init__(self, target, files=PARTIAL, room=2, folder=""):
+        super().__init__(target, "copy", files)
+        if folder:
+            self.manifest["entries"].insert(0, {"path": folder, "before": None,
+                                                "after": {"kind": "directory", "mode": 0o755}})
+            self.raw = self.objects["final/files/manifest.json"] = json.dumps(self.manifest).encode()
+        self.room, self.journal, self.writes, self.apply_requests, self.lose_reply = room, {}, Counter(), [], False
+        self.half, self.half_typed, self.receipt_lost, self.state_unrecorded, self.in_progress = "", True, False, False, set()
+        self.parent_full, self.chmod_fails, self.lose_request, self.links = False, "", False, {}
+        for row in self.manifest["entries"]:  # the source folder holds every preimage
+            if row["before"]:
+                self.put(row, "before")
+
+    def side(self, row, name):
+        state = row[name]
+        return None if state is None else ("directory",) if state["kind"] == "directory" else (
+            "symlink", state["target"]) if state["kind"] == "symlink" else ("file", self.objects[state["artifactPath"]])
+
+    def read(self, path):
+        found = self.target / path
+        return ("symlink", self.links[path]) if path in self.links else ("directory",) if found.is_dir() else (
+            "file", found.read_bytes()) if found.is_file() else None
+
+    def put(self, row, name):
+        found, state = self.target / row["path"], self.side(row, name)
+        found.parent.mkdir(parents=True, exist_ok=True)
+        self.links.pop(row["path"], None)
+        if found.is_dir() and state != ("directory",):
+            found.rmdir()
+        elif found.is_file() and state != ("file", found.read_bytes()):
+            found.unlink()
+        if state == ("directory",):
+            found.mkdir(exist_ok=True)
+        elif state is not None and state[0] == "symlink":  # modeled, never made on disk
+            self.links[row["path"]] = state[1]
+        elif state is not None:
+            found.write_bytes(state[1])
+
+    def apply_run(self, rid, request, *, idempotency_key):
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+        self.applies.append(idempotency_key)
+        if self.lose_request:  # the connection dropped before the engine read the request: nothing journaled
+            self.lose_request = False
+            raise OSError("connection reset before the request was read")
+        if idempotency_key in self.in_progress:
+            raise ClaudexorUnavailable("delivery_in_progress", "delivery with this Idempotency-Key is already in progress",
+                                       status_code=409)
+        if idempotency_key not in self.journal:
+            self.apply_requests.append(deepcopy(request))
+            receipt, covered = self.deliver(request.get("paths"))
+            if self.receipt_lost:
+                self.receipt_lost = False
+                self.delivered.update(covered)
+                self.in_progress.add(idempotency_key)
+                raise ClaudexorUnavailable("delivery_receipt_unavailable",
+                                           "delivery completed but its durable receipt could not be saved", status_code=500)
+            self.journal[idempotency_key] = (receipt, covered)
+            if self.state_unrecorded:
+                self.state_unrecorded = False
+                error = ClaudexorUnavailable("delivery_state_unavailable", "Files delivery: Applied. Separately, the run's "
+                                             "result state could not be updated; repeat this request with the same "
+                                             "Idempotency-Key to update it (no file is written again).", status_code=500)
+                error.problem = {"code": "delivery_state_unavailable", "retryable": True, "context": {
+                    "applied": receipt["applied"], "treeMutated": receipt["treeMutated"],
+                    "appliedPaths": [path[:4] for path in receipt["appliedPaths"][:1]]}}  # bounded: list and names cut
+                raise error
+        receipt, covered = self.journal[idempotency_key]
+        self.delivered.update(covered)
+        if self.lose_reply:
+            self.lose_reply = False
+            raise OSError("response lost after application")
+        return deepcopy(receipt)
+
+    def decide_run(self, rid, request, *, idempotency_key):  # the engine discards only a copy not wholly applied
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+        self.decisions.append((request, idempotency_key))
+        if self.get_run(rid)["summary"]["result"]["applyState"] == "applied":
+            raise ClaudexorUnavailable("http_409", "Only an unapplied copied files result or a kept stopped run can "
+                                       "be discarded; direct effects remain in place", status_code=409)
+        return {"accepted": True, "status": "discarded"}
+
+    def unmade(self, selected):
+        """The folder above a selected change where the verification copy holds a file or link, else "": a link of the
+        original even when its own change is selected, as its preimages are read before any change is made."""
+        rows, chosen = {row["path"]: row for row in self.manifest["entries"]}, {row["path"] for row in selected}
+        for row in selected:
+            parts = row["path"].split("/")
+            for prefix in ("/".join(parts[:end]) for end in range(1, len(parts))):
+                before = (rows.get(prefix) or {}).get("before")
+                state = (rows.get(prefix) or {}).get("after" if prefix in chosen else "before")
+                if (isinstance(before, dict) and before["kind"] == "symlink") or (
+                        isinstance(state, dict) and state["kind"] != "directory"):
+                    return prefix
+        return ""
+
+    def deliver(self, paths):
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+        selected = [row for row in self.manifest["entries"] if row["before"] != row["after"] and (
+            paths is None or any(row["path"] == chosen or row["path"].startswith(chosen + "/") for chosen in paths))]
+        if through := [link for row in selected for link in self.links if row["path"].startswith(link + "/")]:
+            # The target's preimages are read first, through no link: the route's error, no receipt.
+            raise ClaudexorUnavailable("invalid_request", f"File ancestor is not a directory: {self.target / through[0]}",
+                                       status_code=400)
+        if blocked := self.unmade(selected):  # refused by its verification copy (``verifyAndDeliverFiles``)
+            return {"mode": "apply", "applied": False, "refused": True, "treeMutated": False, "appliedPaths": [],
+                    "detail": f"File ancestor is not a directory: {blocked}"}, []
+        pending = sorted((row for row in selected if self.read(row["path"]) != self.side(row, "after")),
+                         key=lambda row: row["path"].count("/"))
+        stale = any(self.read(row["path"]) != self.side(row, "before") for row in pending)
+        written, stopped, mutated, detail = [], [], False, "Target preimage changed" if stale else ""
+        for row in [] if stale else pending:
+            if row["path"] == self.half:  # its original goes first, then the new state cannot be made
+                self.put({**row, "after": None}, "after")
+                mutated, stopped = True, [row["path"]] if self.half_typed else []
+                detail = "" if self.half_typed else f"EACCES: permission denied, mkdir '{self.target / row['path']}'"
+                break
+            parent = (self.target / row["path"]).parent
+            if len(written) == self.room:  # no room: for its bytes once the folders above are made, or for those
+                if row["after"] is not None and not self.parent_full and not parent.is_dir():
+                    parent.mkdir(parents=True)
+                    mutated = True
+                stopped = [row["path"]]
+                break
+            if row["path"] == self.chmod_fails:  # the new folder is made, its mode cannot be set
+                (self.target / row["path"]).mkdir(parents=True)
+                mutated, detail = True, f"EPERM: operation not permitted, chmod '{self.target / row['path']}'"
+                break
+            self.put(row, "after")
+            self.writes[row["path"]] += 1
+            written.append(row["path"])
+        refused = stale or bool(stopped) or bool(detail)
+        covered = [*written, *(row["path"] for row in selected if row not in pending)] if written or not refused else []
+        receipt = {"mode": "apply", "applied": not refused, "refused": refused, "treeMutated": bool(written) or mutated,
+                   "appliedPaths": written, "alreadyApplied": not pending}
+        if detail:
+            receipt["detail"] = detail
+        if stopped:
+            receipt["refusal"] = {"code": "space_insufficient", "message": "no space left on device",
+                                  "paths": stopped, "pathCount": 1}
+        return receipt, covered
+
+
+def test_after_a_refusal_a_lost_reply_still_reconciles_only_under_its_own_request(tmp_path, monkeypatch):
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = RefusingEngine(target, room=1), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    assert "APPLY_REFUSED" in integrate_directory_result(ctx, held, "apply", "", engine)
+    assert held.patch_applied_paths == ["edited.txt"] and not held.patch_apply_pending
+    engine.room, engine.lose_reply = 5, True
+    with pytest.raises(OSError, match="response lost"):
+        integrate_directory_result(ctx, held, "apply", "", engine)
+    assert held.patch_apply_pending and engine.apply_requests[-1]["paths"] == ["created.txt", "later/last.txt"]
+    assert "APPLY_AMBIGUOUS" in integrate_directory_result(ctx, held, "apply", "", engine)
+    assert "retry the original path selection" in integrate_directory_result(
+        ctx, held, "apply", "", engine, acknowledge_ambiguous=True, paths=["created.txt"])
+    final = json.loads(integrate_directory_result(ctx, held, "apply", "", engine, acknowledge_ambiguous=True))
+    assert final["status"] == "applied" and final["engine_receipt"]["appliedPaths"] == ["created.txt", "later/last.txt"]
+    first, lost, replayed = engine.applies
+    assert replayed == lost != first and len(engine.apply_requests) == 2
+    assert dict(engine.writes) == {"edited.txt": 1, "created.txt": 1, "later/last.txt": 1}
+
+
+def test_an_unrecorded_refusal_reopens_its_intent_for_the_original_key_only(tmp_path, monkeypatch):
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = RefusingEngine(target), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    emit = custody.emit
+    monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **options: (
+        kind != custody.PATCH_APPLY_RESOLVED and emit(root, kind, payload, **options)))
+    unrecorded = integrate_directory_result(ctx, held, "apply", "", engine)
+    assert unrecorded.startswith("⚠️ INTEGRATE_DELEGATED_APPLY_REFUSED:") and "could not be saved" in unrecorded
+    assert held.patch_apply_pending and held.patch_applied_paths == []
+    monkeypatch.setattr(custody, "emit", emit)
+    assert "APPLY_AMBIGUOUS" in integrate_directory_result(ctx, held, "apply", "", engine)
+    answered = integrate_directory_result(ctx, held, "apply", "", engine, acknowledge_ambiguous=True)
+    assert "APPLY_REFUSED" in answered and "could not be saved" not in answered
+    assert engine.applies == [engine.applies[0]] * 2 and len(engine.apply_requests) == 1
+    assert held.patch_applied_paths == ["created.txt", "edited.txt"] and not held.patch_apply_pending
+    engine.room = 5
+    assert json.loads(integrate_directory_result(ctx, held, "apply", "", engine))["status"] == "applied"
+    assert engine.apply_requests[-1]["paths"] == ["later/last.txt"]
+    assert dict(engine.writes) == {"edited.txt": 1, "created.txt": 1, "later/last.txt": 1}
+
+
+UNCHANGED = ("later/kept.txt", (b"never changed\n", 0o644), (b"never changed\n", 0o644))
+
+
+def test_folder_selectors_check_rights_on_what_the_engine_may_change_and_unrecorded_paths_refuse_first(
+        tmp_path, monkeypatch):
+    """A folder selector asks rights for each change under it and for every folder above one it writes, which the
+    engine makes when missing then, ``later`` included though the capture showed it standing; never for an unchanged
+    entry beside them, which the engine never writes."""
+    from ouroboros import workspace_copies
+
+    ctx, target = context(tmp_path, monkeypatch)
+    standing = ("later", ("dir", 0o755), ("dir", 0o755))
+    engine, held = RefusingEngine(target, files=[standing, *PARTIAL, UNCHANGED], room=5), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    checked, forbidden = [], {"later/last.txt", "later/kept.txt"}
+    monkeypatch.setattr(workspace_copies, "copy_apply_refusal", lambda ctx, target, touched: (
+        checked.append(list(touched)) or ", ".join(sorted(forbidden & set(touched)))))
+    refused = integrate_directory_result(ctx, held, "apply", "", engine, paths=["later"])
+    assert refused.startswith("⚠️ INTEGRATE_TARGET_FORBIDDEN:") and refused.endswith("later/last.txt")
+    assert checked == [["later", "later/last.txt"]] and engine.applies == [] and not held.patch_apply_pending
+    forbidden.discard("later/last.txt")  # the unchanged file beside the change stays forbidden: it is never written
+    unknown = integrate_directory_result(ctx, held, "apply", "", engine, paths=["later", "nowhere"])
+    assert unknown.startswith("⚠️ TOOL_ARG_ERROR") and unknown.endswith("no recorded change: nowhere.")
+    assert engine.applies == [] and not held.patch_apply_pending
+    partial = json.loads(integrate_directory_result(ctx, held, "apply", "", engine, paths=["later"]))
+    assert partial["status"] == "partially_applied" and engine.apply_requests == [
+        {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["later"]}]
+    assert dict(engine.writes) == {"later/last.txt": 1}
+
+
+def older_key(held, engine, request):
+    """The key a host before attempt numbering minted for REQUEST: the body's digest, naming no attempt."""
+    return sha256(json.dumps([held.run_id, sha256(engine.raw).hexdigest(), request], sort_keys=True).encode()).hexdigest()
+
+
+def test_every_key_this_host_sends_names_its_attempt(tmp_path, monkeypatch):
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = DirectoryEngine(target), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    response = json.loads(integrate_directory_result(ctx, held, "apply", "", engine))
+    whole = {"target": {"kind": "original_project"}, "mode": "apply"}
+    assert response["status"] == "applied" and engine.applies == [older_key(held, engine, whole) + ":0"]
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_an_older_open_intent_is_never_sent_and_reject_keeps_what_it_may_have_written(tmp_path, monkeypatch, dispatched):
+    """An older host's open intent may never have reached the engine, where its key would start that apply now:
+    no call sends it or rewrites its record, its files stay readable, and an acknowledged reject discards the rest."""
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = RefusingEngine(target, room=5), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    drive, request = custody.custody_root(ctx), {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["edited.txt"]}
+    original = older_key(held, engine, request)
+    if dispatched:
+        engine.apply_run(held.run_id, request, idempotency_key=original)  # it wrote edited.txt; the reply was lost
+        (target / "edited.txt").write_bytes(OLD3[0])  # the owner put the original back
+    assert custody.record_patch_apply_started(drive, held, target_root=str(target), apply_idempotency_key=original)
+    rows = custody.custody_rows(drive)
+    assert "An older Ouroboros recorded it" in integrate_directory_result(ctx, held, "apply", "", engine,
+                                                                         paths=["edited.txt"])
+    for paths in (["edited.txt"], None, ["created.txt"]):
+        stopped = integrate_directory_result(ctx, held, "apply", "", engine, acknowledge_ambiguous=True, paths=paths)
+        assert stopped.startswith("⚠️ INTEGRATE_DELEGATED_APPLY_AMBIGUOUS: an older Ouroboros"), stopped
+        assert '"file_outputs"' in stopped and "manifest_read" in stopped
+    assert custody.custody_rows(drive) == rows and held.patch_apply_pending and held.patch_apply_key == original
+    assert len(engine.apply_requests) == int(dispatched) and (target / "edited.txt").read_bytes() == OLD3[0]
+    assert "APPLY_AMBIGUOUS" in integrate_directory_result(ctx, held, "reject", "", engine)  # not acknowledged
+    rejected = json.loads(integrate_directory_result(ctx, held, "reject", "", engine, acknowledge_ambiguous=True))
+    assert rejected["status"] == "rejected" and "outcome is not recorded" in rejected["note"]
+    assert held.patch_disposed == "rejected" and not held.patch_apply_pending and len(engine.decisions) == 1
+    assert (target / "edited.txt").read_bytes() == OLD3[0] and dict(engine.writes) == ({"edited.txt": 1} if dispatched else {})
+
+
+def test_an_older_refusal_without_its_paths_stops_every_apply_of_the_copy(tmp_path, monkeypatch):
+    """An older host's refusal row names neither its key nor what it wrote: what remains is unknown for good,
+    so no selection is sent, not even that request again, and reject keeps every file in the target."""
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = RefusingEngine(target), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    drive, request = custody.custody_root(ctx), {"target": {"kind": "original_project"}, "mode": "apply"}
+    original = older_key(held, engine, request)
+    engine.apply_run(held.run_id, request, idempotency_key=original)  # the older host's apply wrote two files
+    assert custody.record_patch_apply_started(drive, held, target_root=str(target), apply_idempotency_key=original)
+    assert custody.record_patch_apply_resolved(drive, held, reason="engine_refused")  # as that host recorded it
+    assert held.patch_apply_unknown and not held.patch_apply_pending and held.patch_applied_paths == []
+    (target / "edited.txt").write_bytes(OLD3[0])
+    engine.room = 5
+    for paths in (None, ["later/last.txt"]):
+        for acknowledged in (False, True):
+            assert "its records do not name every file those applies delivered" in integrate_directory_result(
+                ctx, held, "apply", "", engine, paths=paths, acknowledge_ambiguous=acknowledged)
+    assert len(engine.apply_requests) == 1 and engine.applies == [original]
+    rejected = json.loads(integrate_directory_result(ctx, held, "reject", "", engine))
+    assert rejected["status"] == "rejected" and "outcome is not recorded" in rejected["note"]
+    assert (target / "edited.txt").read_bytes() == OLD3[0] and (target / "created.txt").exists()
+
+
+def test_a_delivered_subset_applied_again_sends_nothing(tmp_path, monkeypatch):
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = RefusingEngine(target, room=5), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    first = json.loads(integrate_directory_result(ctx, held, "apply", "", engine, paths=["edited.txt"]))
+    assert first["status"] == "partially_applied" and held.patch_applied_paths == ["edited.txt"]
+    (target / "edited.txt").write_bytes(OLD3[0])  # the owner put the original back
+    again = integrate_directory_result(ctx, held, "apply", "", engine, paths=["edited.txt"])
+    assert again.startswith("⚠️ TOOL_ARG_ERROR") and "already delivered every selected change" in again
+    assert len(engine.applies) == 1 and not held.patch_apply_pending
+    assert dict(engine.writes) == {"edited.txt": 1} and (target / "edited.txt").read_bytes() == OLD3[0]
+
+
+def test_an_unrecorded_partial_delivery_stays_open_for_its_own_request(tmp_path, monkeypatch):
+    """A delivered subset whose record could not be saved keeps its intent open: an unacknowledged reject and
+    any other selection refuse, and the same selection gets the engine's answer again without a second write."""
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = RefusingEngine(target, room=5), entry(ctx, target, "copy")
+    capture_directory_result(ctx.drive_root, held, engine)
+    emit = custody.emit
+    monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **options: (
+        kind != custody.PATCH_APPLY_RESOLVED and emit(root, kind, payload, **options)))
+    unrecorded = integrate_directory_result(ctx, held, "apply", "", engine, paths=["edited.txt"])
+    assert unrecorded.startswith("⚠️ INTEGRATE_DISPOSITION_UNWRITTEN:") and "stays open" in unrecorded
+    assert held.patch_apply_pending and held.patch_applied_paths == []
+    monkeypatch.setattr(custody, "emit", emit)
+    for decision, paths, acknowledged in (("reject", None, False), ("apply", ["created.txt"], True)):
+        refused = integrate_directory_result(ctx, held, decision, "", engine, acknowledge_ambiguous=acknowledged, paths=paths)
+        assert refused.startswith("⚠️ INTEGRATE_DELEGATED_APPLY_AMBIGUOUS:"), refused
+    answered = json.loads(integrate_directory_result(ctx, held, "apply", "", engine, acknowledge_ambiguous=True,
+                                                     paths=["edited.txt"]))
+    assert answered["status"] == "partially_applied" and held.patch_applied_paths == ["edited.txt"]
+    assert not held.patch_apply_pending and engine.decisions == [] and len(engine.apply_requests) == 1
+    assert dict(engine.writes) == {"edited.txt": 1}
+
+
+def test_an_older_partial_delivery_names_only_its_writes_so_the_copy_sends_no_apply(tmp_path, monkeypatch):
+    """An older host's partial delivery names what it wrote, never what it found already holding the run's result,
+    and the engine it ran recorded no such files either, so what remains is not known: no apply is sent, acknowledged
+    or not, even after the owner put the written file back; its files stay readable and reject keeps every file."""
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held, drive = RefusingEngine(target, room=5), entry(ctx, target, "copy"), custody.custody_root(ctx)
+    assert custody.record_started(drive, held)  # durable rows, so the fold below sees this run
+    assert custody.emit(drive, custody.SETTLED, {"run_id": held.run_id, "task_id": held.task_id, "state": "succeeded"})
+    capture_directory_result(ctx.drive_root, held, engine)
+    (target / "created.txt").write_bytes(CREATED[0])  # already in place when that older apply ran: never named
+    request = {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["edited.txt", "created.txt"]}
+    original = older_key(held, engine, request)
+    receipt = engine.apply_run(held.run_id, request, idempotency_key=original)
+    assert receipt["appliedPaths"] == ["edited.txt"]  # its receipt names only the write
+    assert custody.record_patch_apply_started(drive, held, target_root=str(target), apply_idempotency_key=original)
+    assert custody.record_patch_apply_resolved(drive, held, reason="engine_partial_delivery", engine_receipt=receipt)
+    folded = custody.replay(drive, rows=list(custody.custody_rows(drive)))[held.run_id]
+    assert folded.patch_applied_paths == ["edited.txt"] and not folded.patch_apply_unknown
+    assert folded.patch_delivery["older"] == [{"key": original, "written": ["edited.txt"]}]  # its key proves no request
+    (target / "edited.txt").write_bytes(OLD3[0])  # the owner put the original back
+    (target / "created.txt").unlink()  # and removed the file that apply found in place
+    for selection in (None, ["later/last.txt"]):
+        for acknowledged in (False, True):
+            stopped = integrate_directory_result(ctx, folded, "apply", "", engine, paths=selection,
+                                                 acknowledge_ambiguous=acknowledged)
+            assert "its key proves no request" in stopped and '"file_outputs"' in stopped, stopped
+    assert len(engine.apply_requests) == 1 and engine.applies == [original]
+    rejected = json.loads(integrate_directory_result(ctx, folded, "reject", "", engine))
+    assert rejected["status"] == "rejected" and "outcome is not recorded" in rejected["note"]
+    assert (target / "edited.txt").read_bytes() == OLD3[0] and not (target / "created.txt").exists()
+    assert dict(engine.writes) == {"edited.txt": 1}
+
+
+def test_an_older_partial_delivery_whose_key_proves_its_request_continues(tmp_path, monkeypatch):
+    """An older host's partial delivery whose intent key is the digest of exactly the files it wrote proves its
+    request, and with it all that delivery covered: the next apply is a new attempt for the rest, and the file it
+    wrote keeps the owner's later bytes."""
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held, drive = RefusingEngine(target, room=5), entry(ctx, target, "copy"), custody.custody_root(ctx)
+    assert custody.record_started(drive, held)  # durable rows, so the fold below sees this run
+    assert custody.emit(drive, custody.SETTLED, {"run_id": held.run_id, "task_id": held.task_id, "state": "succeeded"})
+    capture_directory_result(ctx.drive_root, held, engine)
+    request = {"target": {"kind": "original_project"}, "mode": "apply", "paths": ["edited.txt"]}
+    original = older_key(held, engine, request)
+    receipt = engine.apply_run(held.run_id, request, idempotency_key=original)
+    assert custody.record_patch_apply_started(drive, held, target_root=str(target), apply_idempotency_key=original)
+    assert custody.record_patch_apply_resolved(drive, held, reason="engine_partial_delivery", engine_receipt=receipt)
+    folded = custody.replay(drive, rows=list(custody.custody_rows(drive)))[held.run_id]
+    (target / "edited.txt").write_bytes(OLD3[0])  # the owner put the original back
+    final = json.loads(integrate_directory_result(ctx, folded, "apply", "", engine))
+    assert final["status"] == "applied" and engine.apply_requests[-1]["paths"] == ["created.txt", "later/last.txt"]
+    assert engine.applies[-1].endswith(":0") and (target / "edited.txt").read_bytes() == OLD3[0]
+    assert dict(engine.writes) == {"edited.txt": 1, "created.txt": 1, "later/last.txt": 1}
+
+
+def test_a_copy_an_older_host_reduced_sends_nothing_after_its_last_key(tmp_path, monkeypatch):
+    """Custody an older host reduced keeps only its last apply's key, never what an apply wrote: after it wrote
+    edited.txt and the owner put that back, no selection is sent, acknowledged or not, and reject keeps the file."""
+    from ouroboros.delegate_custody_current import _decode
+
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, request = RefusingEngine(target), {"target": {"kind": "original_project"}, "mode": "apply"}
+    original = older_key(entry(ctx, target, "copy"), engine, request)
+    engine.apply_run("directory-run", request, idempotency_key=original)  # wrote two files, then ran out of room
+    facts = {name: value for name, value in vars(entry(ctx, target, "copy")).items()
+             if name not in ("patch_applied_paths", "patch_apply_refusals", "patch_apply_unknown")}
+    held = _decode({**facts, "patch_apply_key": original})
+    assert held.patch_apply_unknown and not held.patch_apply_pending
+    assert not _decode(facts).patch_apply_unknown  # no apply attempted: nothing unknown, a new apply proceeds
+    capture_directory_result(ctx.drive_root, held, engine)
+    (target / "edited.txt").write_bytes(OLD3[0])  # the owner put the original back
+    engine.room = 5
+    for selection in (["later/last.txt"], ["edited.txt", "later/last.txt"], None):
+        assert "an older Ouroboros" in integrate_directory_result(ctx, held, "apply", "", engine, paths=selection,
+                                                                   acknowledge_ambiguous=True)
+    assert len(engine.apply_requests) == 1 and engine.applies == [original]
+    rejected = json.loads(integrate_directory_result(ctx, held, "reject", "", engine))
+    assert rejected["status"] == "rejected" and (target / "edited.txt").read_bytes() == OLD3[0]
+    assert dict(engine.writes) == {"edited.txt": 1, "created.txt": 1}
+
+
+FOLDER = [("later/a.txt", None, (b"a\n", 0o644)), ("later/b.txt", None, (b"b\n", 0o644))]
 
 
 @pytest.mark.parametrize("fault,code", [("corrupt", "artifact_integrity_error"), ("unavailable", "artifact_not_found"), ("truncated", "daemon_unreachable")])

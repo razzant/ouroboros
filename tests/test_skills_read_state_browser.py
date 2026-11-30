@@ -202,8 +202,13 @@ def test_skills_late_enrichment_preserves_input_and_portalled_menu(skills_browse
         publish = page.locator('body > .skills-card-menu-dialog:not([data-leaving]) .skills-submit-hub')
         assert publish.get_attribute('data-submit-disabled') == 'true'
         assert "status unavailable" in publish.get_attribute('data-submit-reason')
+        # The reason stands under the locked row; an unknown token names no key, so no Open Settings is offered.
+        note = page.locator('body > .skills-card-menu-dialog:not([data-leaving]) [data-submit-note]')
+        assert note.inner_text() == "GitHub token status unavailable. Refresh to retry."
+        assert page.locator('body > .skills-card-menu-dialog:not([data-leaving]) [data-submit-remedy]').count() == 0
         skills.release("/api/state", {"github_token_configured": True})
         page.wait_for_function("document.querySelector('body > .skills-card-menu-dialog:not([data-leaving]) .skills-submit-hub').dataset.submitDisabled === 'false'")
+        assert note.count() == 0, "the unlock takes the reason away in the same open menu"
         assert page.evaluate("keptMenu === document.querySelector('body > .skills-card-menu-dialog:not([data-leaving])') && keptMenuFocus === document.activeElement && keptField === document.querySelector('[name=inline_max_rounds]')")
         assert field.input_value() == '27'
         page.keyboard.press('Escape')

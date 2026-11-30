@@ -1001,9 +1001,11 @@ def wrapup_reservation_fits(
     function, the same cache split, the same arithmetic. Returns None -- fail
     open, the axis stays silent -- when there is no bound task scope, no known
     remainder, or no known price for the route. ``reservation_count=2`` detects the
-    last-fit window while one final call is still admissible. A preliminary router
-    screen tests a transcript-independent upper bound. A failed screen calls for
-    pricing the physical candidate before making either decision.
+    last-fit window while one final call is still admissible; both are priced at the
+    wrap-up's allowance, which an ordinary round asking a raised reply (#4392) can
+    exceed. A preliminary router screen tests a transcript-independent upper bound.
+    A failed screen calls for pricing the physical candidate before making either
+    decision.
 
     Deliberately does NOT read ``usage_projection``: the deciding spend is
     passed in by the caller alongside its fresh global remainder. Several

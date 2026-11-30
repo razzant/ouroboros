@@ -904,7 +904,7 @@ def test_render_substitutes_every_placeholder_and_keeps_every_event(tmp_path, mo
         events=_observe(tmp_path / "empty", since=T0 + 1).full_text())
     assert "no wake since this process started" in quiet and "wake cause: the scheduled wake time" in quiet
     assert "unavailable tools: none" in quiet and "allowance known spend (last 24 h): unknown / 0.00 USD" in quiet
-    assert "Also changes itself: its own code, its settings, connecting new places." in quiet
+    assert "Also its own code, its settings and connecting new places." in quiet
 
 
 def test_render_survives_a_missing_template_and_an_unreadable_task_store(tmp_path):

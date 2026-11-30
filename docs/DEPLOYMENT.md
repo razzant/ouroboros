@@ -342,7 +342,7 @@ directory with its own `index.html`, laid out like `web/`. It applies when the
 server starts, so a saved change waits for a restart. A saved value, an empty one
 included, beats the environment variable; the environment counts only while the
 setting was never saved, and Ouroboros never copies it into `settings.json`. To
-return to the builtin interface, clear the setting (in Settings → This computer → Advanced, or in
+return to the builtin interface, clear the setting (in Settings → Host computer → Advanced, or in
 `settings.json` while Ouroboros is stopped), restart and reopen the address.
 `GET /api/state` reports what is actually served as `served_ui`.
 
@@ -433,7 +433,7 @@ docker run --rm -p 127.0.0.1:8765:8765 \
   ouroboros-web
 ```
 
-On a desktop install the same key lives in Settings → This computer → Advanced. It covers the
+On a desktop install the same key lives in Settings → Host computer → Advanced. It covers the
 provider calls (model requests, model catalogs, Provider Test, pricing and
 capability probes) and remote MCP servers at `https` addresses: their listing, calls and Test, and
 their sign-in (discovery, registration, code exchange, refresh and revocation). Certificate

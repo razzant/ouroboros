@@ -1,5 +1,5 @@
 """The plain pages of Settings in a browser (docs/DESIGN.md "Settings"; web/modules/settings_ui.js): Permissions and
-checks, Your rules, Appearance, Notifications, Voice and calls, This computer with its Advanced and About.
+checks, Your rules, Appearance, Notifications, Voice and calls, Host computer with its Advanced and About.
 
 Each page is opened by its path, at the owner's window (1087 x 740) and at a phone's (320 x 640), dark and light:
 nothing scrolls sideways and every strip fits its row or wraps inside it. Then the rows that ask first and the ones

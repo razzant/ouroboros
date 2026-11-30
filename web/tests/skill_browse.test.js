@@ -391,6 +391,21 @@ function browseDom() {
     return { doc, pane, chrome, scroller, restore: () => Object.assign(globalThis, previous) };
 }
 
+test('a category chip says its words as its label and its count beside them (forced colours underline the words)', async (t) => {
+    const { pane, chrome, restore } = browseDom();
+    t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
+    const browse = createSkillBrowse({ pane, chrome, host: {
+        installedByName: () => new Map(), sources: async () => {}, sourceSnapshot: () => ({ rows: [] }), catalog: async () => CATALOG,
+    } });
+    try {
+        await browse.show();
+        const chips = pane.querySelectorAll('[data-browse-category]');
+        assert.ok(chips.length > 1, 'All and the catalog\'s categories');
+        assert.deepEqual(chips.map((chip) => chip.querySelector('.filter-chip-label').textContent
+            + chip.querySelector('.skills-category-count').textContent), chips.map((chip) => chip.textContent));
+    } finally { browse.destroy(); restore(); }
+});
+
 test('Compare → Replace confirms the same installed payload across fresh views', async (t) => {
     const { pane, chrome, restore } = browseDom();
     t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));

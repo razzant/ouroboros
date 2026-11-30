@@ -54,6 +54,11 @@ def _decode(raw):
     entry = RunCustody(**{f.name: raw[f.name] for f in fields(RunCustody) if f.name in raw})
     entry.verified_source_ranges = [tuple(pair) for pair in entry.verified_source_ranges]
     entry.output_reader_receipts = tuple(tuple(pair) for pair in entry.output_reader_receipts)
+    # A folder copy's facts an older reducer kept name no file its applies wrote, only the last apply's key:
+    # once an apply was attempted, what it wrote is unknown (``delegate_directory.older_apply``).
+    if ("patch_apply_unknown" not in raw and entry.patch_apply_key and not entry.patch_disposed
+            and (entry.resource_ref or {}).get("workspace_kind") == "directory"):
+        entry.patch_apply_unknown = True
     for key, value in raw.items():
         if key.startswith("_"):
             setattr(entry, key, value)

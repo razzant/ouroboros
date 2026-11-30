@@ -34,10 +34,9 @@ def main_plan(manager, monkeypatch, tmp_path):
 
     def build(mode="max", text="source", *, use_local=True, resolver=None):
         core = context_fit.ContextCore(
-            base_prompt="p", bible_md="b", architecture_md="a", development_md="d",
+            base_prompt="p", bible_md="b", body_map="a", development_md="d",
             semi_stable_text="s", dynamic_text="y", user_content_json=json.dumps(text),
-            docs_need_development=False,
-        )
+            )
         return context_fit.build_context_fit_plan(
             SimpleNamespace(drive_root=tmp_path), core,
             {"id": "local-fit", "model": "local-fixture", "use_local_model": use_local},
@@ -277,6 +276,27 @@ def test_local_main_forecast_keeps_real_pressure_and_nano_headroom(manager, main
     # A predicted deficit is a fact, never a pass by itself (owner 7A); Nano's target names its own miss.
     assert pressured.action == ("send_target_miss" if pressured.measurement.target_deficit_tokens else "send")
     assert pressured.predicted_capacity_miss and pressured.measurement.capacity_deficit_tokens > 0
+
+
+@pytest.mark.parametrize(("window", "raised"), [(196_608, False), (1_048_576, True)])
+def test_a_local_raise_keeps_the_quarter_window_its_send_applies(manager, main_plan, monkeypatch, window, raised):
+    """#4522 review (Opus A3, Carbon A3, Astra): an owner's maximum raises a local lane's planned reply only as far as
+    its send's quarter-window cap (``local_context_limits``), so the reply its facts state is the reply it sends."""
+    from dataclasses import replace
+
+    from ouroboros.context_fit import measure_main_fit
+    from ouroboros.context_window import WindowLimit
+
+    manager._serving_context_length = window
+    monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, "fresh_route_usage"))
+    plan = main_plan("max")
+    assert plan.provider == "local" and plan.window_record.total is not None
+    plan = replace(plan, window_record=replace(plan.window_record, output=WindowLimit(131_072, "output", "owner_ack")))
+    fit = measure_main_fit(plan, plan.messages_for("max"), None, profile="owner_max", rendered_mode="max",
+                           round_id="local-fit:round:2")
+    reply = fit.measurement.reply_allowance_tokens
+    assert local_context_limits(reply)[1] == reply  # what the plan names is what the local send keeps
+    assert (reply > 65_536) is raised and (raised or reply == plan.output_reserve_tokens)
 
 
 @pytest.mark.parametrize("mode", ["max", "low", "nano"])

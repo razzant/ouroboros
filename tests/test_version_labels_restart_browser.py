@@ -4,7 +4,7 @@
 VERSION through the candidate overlay (``CandidateCheckout.rewrite``), so the restarted process reports another
 ``runtime_version`` over the same checkout SHA. The core's own page keeps itself on the equal SHA (ws.js ``decide``),
 with its draft, caret, focus and reading place, and both version labels must follow the restarted core: the rail's,
-and Settings › This computer › About opened on the kept page. The
+and Settings › Host computer › About opened on the kept page. The
 controlled-transport cases and their helpers: ``tests/test_version_labels_browser.py``.
 """
 from __future__ import annotations

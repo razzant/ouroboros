@@ -19,6 +19,7 @@ import {
     safeExternalHrefAttr as safeExternalUrl,
 } from './utils.js';
 import { installedTime } from './ui_helpers.js';
+import { revealPastFade } from './scroll_fade.js';
 import { HELD_LINES } from './holds.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
 import { signInMetaHtml, signInTray } from './skill_sign_in.js';
@@ -789,12 +790,30 @@ function submitHubReady(skill, githubTokenConfigured) {
     }
     const visible = ['external', 'self_authored', 'user_repo', 'ouroboroshub', 'clawhub'].includes(sourceTag(skill));
     if (!visible) return { visible: false, disabled: true, reason: '' };
-    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: githubTokenConfigured === false
-        ? 'Publishing needs a GitHub token: Settings › Accounts and keys › GitHub.' : 'GitHub token status unavailable. Refresh to retry.' };
+    if (githubTokenConfigured === false) return { visible: true, disabled: true, needs_key: 'GITHUB_TOKEN',
+        reason: 'Publishing needs a GitHub token: Settings › Accounts and keys › GitHub.' };
+    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: 'GitHub token status unavailable. Refresh to retry.' };
     return { visible: true, publication_ready: false, task_start_allowed: true, disabled: false, reason: '' };
 }
 
-function menuHtml(skill, { reviewing, repairing, submit, settings = false }) {
+/** A locked Publish keeps aria-disabled (a later verdict may unlock it in place) and its reason stands under it; Open
+ *  Settings follows only where the verdict names the key to set (`needs_key`), never read out of the reason's words. */
+function publishHtml(skill, submit, reasonId) {
+    const why = submit.disabled && submit.reason;
+    const described = why ? ` aria-describedby="${reasonId}"` : '';
+    return `<button type="button" role="menuitem" class="skills-menu-item skills-submit-hub" ${actionAttrs(skill.name, 'submit_hub')} data-submit-disabled="${submit.disabled ? 'true' : 'false'}" data-submit-reason="${escapeHtml(submit.reason || '')}" data-submit-state="${escapeHtml(submit.state || '')}" data-publication-ready="${submit.publication_ready === true ? 'true' : 'false'}" aria-disabled="${submit.disabled ? 'true' : 'false'}"${described}>Publish…</button>`
+        + (why ? `<p class="ui-menu-note" role="none" id="${reasonId}" data-submit-note>${escapeHtml(submit.reason)}</p>` : '')
+        + (why && submit.needs_key ? `<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_secrets', `data-keys="${escapeHtml(submit.needs_key)}" data-submit-remedy${described}`)}>Open Settings</button>` : '');
+}
+
+/** A press on a locked Publish reads it: the open menu brings its reason, then the Open Settings under it, clear of a
+ *  short menu's edge. An explanation already in view stays where it is; where both cannot be clear, the reason wins. */
+export function revealPublishReason(target) {
+    const note = target.closest('[role="menu"]')?.querySelector('[data-submit-note]');
+    for (const row of [note?.parentElement.querySelector('[data-submit-remedy]'), note]) if (row) revealPastFade(note.parentElement, row);
+}
+
+function menuHtml(skill, { reviewing, repairing, submit, settings = false, reasonId = '' }) {
     const name = escapeHtml(skill.name);
     const items = [];
     items.push(`<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_detail')}>Details…</button>`);
@@ -809,9 +828,7 @@ function menuHtml(skill, { reviewing, repairing, submit, settings = false }) {
     if (!repairing && preflightFailedStale(skill) && !preflightFailed(skill) && repairableSource(skill)) {
         items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-repair-stale" data-skill="${name}" data-skill-action="repair">Ask Ouroboros to fix</button>`);
     }
-    if (submit.visible) {
-        items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-submit-hub" ${actionAttrs(skill.name, 'submit_hub')} data-submit-disabled="${submit.disabled ? 'true' : 'false'}" data-submit-reason="${escapeHtml(submit.reason || '')}" data-submit-state="${escapeHtml(submit.state || '')}" data-publication-ready="${submit.publication_ready === true ? 'true' : 'false'}" aria-disabled="${submit.disabled ? 'true' : 'false'}">Publish…</button>`);
-    }
+    if (submit.visible) items.push(publishHtml(skill, submit, reasonId));
     // The host names the removal it offers (listing `removal`, the rule both removers admit by); the card renders exactly that.
     if (administered(skill)) {
         // The administrator's package (required, or delivered for an execution domain): nothing here removes it.
@@ -884,7 +901,8 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     const toggleOn = skill.lifecycle_kind === 'disable' && lifecyclePending ? false
         : (skill.lifecycle_kind === 'enable' && lifecyclePending ? true : skill.enabled);
     const toggleLocked = Boolean(lockReason) || lifecyclePending;
-    const trayId = `skill-trays-${safeRowKey || safeName.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    const idStem = safeRowKey || safeName.replace(/[^A-Za-z0-9_-]/g, '_');
+    const trayId = `skill-trays-${idStem}`;
     const toggle = skill.lifecycle_virtual ? '' : `<label class="ui-switch ${toggleLocked ? 'is-locked' : ''}">
         <input type="checkbox" class="skills-toggle" role="switch" data-skill="${safeName}" ${toggleOn ? 'checked' : ''} ${toggleLocked ? 'disabled' : ''} aria-checked="${toggleOn ? 'true' : 'false'}" aria-label="${escapeHtml(skill.name)}${lifecyclePending ? ` (${escapeHtml(lifecyclePendingLabel(skill.lifecycle_kind))})` : ''}"${model.trays.length ? ` aria-describedby="${trayId}"` : ''}>
         <span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span>
@@ -905,7 +923,9 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
         skill.health_regressed ? `<div class="skills-load-error">Regression: was live at ${escapeHtml(String((skill.last_known_good || {}).version || '?'))} (${escapeHtml(String((skill.last_known_good || {}).sha || '').slice(0, 12))}); broken after a code update.</div>` : '',
     ].join('');
     // Details: independently updated facts and the review block (kept while its key holds).
+    // Its first row holds the whole purpose once the two lines on the card are measured to cut it (foldInstalledPurposes).
     const details = skill.lifecycle_virtual ? '' : `<details class="ui-disclosure skills-details"><summary>Details</summary><div class="skills-details-body">
+            <div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose</span><span class="skills-detail-value"></span></div>
             <div class="skills-details-facts" data-skill-detail-review>${detailRow('Review', `${escapeHtml(reviewSentence(skill))} ${statusBadge(runsOver(skill) === 'no_review_verdict' ? '' : skill.review_status, skill.review_gate, skill.review_profile)}`)}</div>
             <div class="skills-review-block" data-review-key="${escapeHtml(reviewBlockKey(skill))}">${reviewHistory(skill)}${reviewFindings(skill)}</div>
             <div class="skills-details-overflow" data-skill-detail-overflow>${(model.overflow || []).join('')}</div>
@@ -930,17 +950,45 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     return `<article class="ui-card skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
         <header class="skills-card-head">
             <div class="skills-card-title">
-                <div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div>
+                <div class="skills-card-head-row"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-status">${model.chip}</span><div class="skills-card-toggle">${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div></div>
                 ${description ? `<p class="skills-card-purpose">${escapeHtml(description)}</p>` : ''}
                 <div class="skills-card-who">${installedWhoHtml(skill, model)}${signInMetaHtml(skill.name, options.signIn)}</div>
                 ${countsAsYoursText(skill) ? `<p class="skills-card-facts">${escapeHtml(countsAsYoursText(skill))}</p>` : ''}
             </div>
-            <div class="skills-card-toggle"><span class="skills-card-status">${model.chip}</span>${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing, repairing, submit, settings: model.settings })}</div>
         </header>
         ${details}
         <div class="skills-card-trays" id="${trayId}" data-skill-trays>${model.trays.join('')}${widgetsButton}</div>
         <div data-skill-errors>${errors}</div>
     </article>`;
+}
+
+/** The installed purposes fold to two lines only where their words overflow (the shared edge, data-fold-clipped), and
+ *  only then Details holds the whole purpose (its words are never there twice otherwise); a card whose purpose a later
+ *  listing cleared empties that row too. A queued install (no Details) is never folded. Every measure first, then every
+ *  mark, so a pass costs one layout. */
+export function foldInstalledPurposes(list) {
+    const cards = [...list.querySelectorAll('.skills-installed-card')].filter((card) => !card.hasAttribute('data-lifecycle-virtual'));
+    const purposes = cards.map((card) => card.querySelector('.skills-card-purpose'));
+    const cut = purposes.map((node) => Boolean(node) && node.scrollHeight > node.clientHeight + 1);
+    cards.forEach((card, index) => {
+        purposes[index]?.toggleAttribute('data-fold-clipped', cut[index]);
+        const whole = card.querySelector('[data-skill-detail-purpose]');
+        if (!whole) return;
+        whole.hidden = !cut[index];
+        const words = whole.querySelector('.skills-detail-value'), text = cut[index] ? purposes[index].textContent : '';
+        if (words && words.textContent !== text) words.textContent = text;
+    });
+}
+
+/** Measure again whenever the list takes a new width (the window, the sidebar, its pane coming into view). */
+export function observePurposeFolds(list) {
+    if (typeof ResizeObserver !== 'function') return () => {};
+    let width = -1;
+    const observer = new ResizeObserver(([entry]) => {
+        if (entry && entry.contentRect.width !== width) { width = entry.contentRect.width; foldInstalledPurposes(list); }
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
 }
 
 /** A changed tray keeps a focused action only while that exact action survives in the same tray. */
@@ -980,7 +1028,7 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
         '[data-skill-detail-review]', '[data-skill-detail-overflow]', '[data-skill-detail-contributions]', '[data-skill-detail-facts]', '[data-skill-detail-source-notes]']) {
         const target = card.querySelector(selector), source = next.querySelector(selector);
         if (!target && source) {
-            if (selector === '.skills-card-purpose') card.querySelector('.skills-head-title')?.after(source);
+            if (selector === '.skills-card-purpose') card.querySelector('.skills-card-head-row')?.after(source);
             else if (selector === '[data-skill-detail-contributions]') card.querySelector('[data-skill-detail-overflow]')?.after(source);
         } else if (target && !source) target.remove();
         else if (target && source && selector === '[data-skill-detail-contributions]') patchContributionRows(target, source);
@@ -1016,5 +1064,22 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
         }
     }
     const publish = menu.querySelector('.skills-submit-hub'), nextPublish = next.querySelector('.skills-submit-hub');
-    if (publish && nextPublish) attributes(publish, nextPublish, true);
+    if (!publish || !nextPublish) return;
+    attributes(publish, nextPublish, true);
+    let after = publish;
+    for (const selector of ['[data-submit-note]', '[data-submit-remedy]']) {
+        const target = menu.querySelector(selector), source = next.querySelector(selector);
+        if (target && source) {
+            attributes(target, source);
+            if (target.textContent !== source.textContent) target.textContent = source.textContent;
+            after = target;
+        } else if (source) {
+            after.after(source);
+            after = source;
+        } else if (target) {
+            // A focused Open Settings that the verdict no longer offers hands the caret to Publish, unlocked by then.
+            if (target.contains(target.ownerDocument.activeElement)) publish.focus();
+            target.remove();
+        }
+    }
 }

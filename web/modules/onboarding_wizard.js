@@ -145,16 +145,20 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         },
         onFull(data) {
             adoptModelCatalog(data);
-            if (state.currentStep === 'models') refreshShownCatalogs();
+            let reread;  // the shown roles reading what this answer backs; a role's Read again settles once they have
+            if (state.currentStep === 'models') reread = refreshShownCatalogs();
             else rereadRoleCatalogs = true;
             refreshSummary();
+            return reread;
         },
         onReset() {
             modelRoles.resetCatalogs(); agentsStep?.resetCatalogs(); compatibleCatalogs = {};
             modelCatalog = {};
         }, changed: syncCurrentStepActionState });
-    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot,
-        supportsScopes, legacyCatalog: () => modelCatalog, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
+    // A role's Read again asks this draft's own discovery again for what it supplied and could not read.
+    const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot, supportsScopes, legacyCatalog: () => modelCatalog,
+        readHostCatalog: ({ sources, catalog }) => Promise.allSettled([sources && discovery.sources({ force: true }), catalog && discovery.full()]),
+        readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
         delete proposedModels[MODEL_SLOTS.find((entry) => entry.slot === slot)?.stateKey];  // edited: the owner's now
         adoptModelSettings(settings);
         state.modelsDirty = true;
@@ -244,9 +248,11 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (modelCatalog.read_state) agentsStep?.adoptCatalog(modelCatalog);
     }
 
+    // A role's own read that answered stays when the draft's list comes back (only what it backs, and what came short, is
+    // read again); accounts that changed are read anew.
     function refreshShownCatalogs(options = {}) {
-        void modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts) });
         agentsStep?.refreshCatalogs(options);
+        return modelRoles.refreshCatalogs({ descriptors: false, subscriptionsOnly: Boolean(options.accounts), force: options.accounts ? true : 'unanswered' });
     }
 
     function trim(value) {

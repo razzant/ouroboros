@@ -94,8 +94,11 @@ export function renderListBelowHtml(below = {}) {
             <div data-subagents-validation class="available-subagents-diagnostics" data-tone="error" ${below.validation ? '' : 'hidden'}>${escapeHtml(below.validation || '')}</div>`;
 }
 
+// A filter's words are its label and its count stands beside them (ui.css .filter-chip-label): under forced colours
+// only the words of the chosen one are underlined.
+const filterChipWords = (filter) => `<span class="filter-chip-label">${escapeHtml(filter.label)}</span><span> ${escapeHtml(String(filter.count))}</span>`;
 function filterChipHtml(filter) {
-    return `<button type="button" class="filter-chip${filter.active ? ' active' : ''}" data-agents-filter="${escapeHtml(filter.key)}" aria-pressed="${filter.active}">${escapeHtml(`${filter.label} ${filter.count}`)}</button>`;
+    return `<button type="button" class="filter-chip${filter.active ? ' active' : ''}" data-agents-filter="${escapeHtml(filter.key)}" aria-pressed="${filter.active}">${filterChipWords(filter)}</button>`;
 }
 
 function listHeadHtml(item, renderRowActions) {
@@ -232,7 +235,7 @@ export function patchAgentsList(container, projection, {
             else filterCursor = btn.nextElementSibling;
             const prevFilter = prevFilters.get(filter.key);
             const text = `${filter.label} ${filter.count}`;
-            if (!prevFilter || `${prevFilter.label} ${prevFilter.count}` !== text) btn.textContent = text;
+            if (!prevFilter || `${prevFilter.label} ${prevFilter.count}` !== text) btn.innerHTML = filterChipWords(filter);
             if (!prevFilter || prevFilter.active !== filter.active) {
                 btn.classList.toggle('active', filter.active);
                 btn.setAttribute('aria-pressed', String(filter.active));
