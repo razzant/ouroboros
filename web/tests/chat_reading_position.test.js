@@ -1587,6 +1587,19 @@ test('a primary button held on what the feed shows holds the rest until released
     f.gesture({ type: 'pointerdown', button: 0, target: {} });
     f.frame(); f.frame();
     assert.deepEqual(ran.at(-1), 'outside', 'nor does a press outside the feed');
+    // Two pointers at once (a touchscreen computer): a finger that taps and lifts while the mouse stays held lets go
+    // of nothing; the mouse's own release does.
+    f.reading.whenResting(() => { ran.push('mouse'); });
+    f.gesture({ type: 'pointerdown', button: 0, pointerId: 1, pointerType: 'mouse', target: text });
+    f.gesture({ type: 'touchstart', touches: [{ clientX: 10, clientY: 100 }], target: text });
+    f.gesture({ type: 'pointerdown', button: 0, pointerId: 2, pointerType: 'touch', target: text });
+    f.gesture({ type: 'pointerup', button: 0, pointerId: 2, pointerType: 'touch', target: text });
+    f.gesture({ type: 'touchend', touches: [], target: text });
+    for (let i = 0; i < 4; i++) f.frame();
+    assert.deepEqual([ran.at(-1), f.reading.resting], ['outside', false], 'the finger lifted, the mouse still holds it');
+    f.gesture({ type: 'pointerup', button: 0, pointerId: 1, pointerType: 'mouse', target: text });
+    f.frame(); f.frame();
+    assert.equal(ran.at(-1), 'mouse', 'the mouse let go, the next quiet frames run it');
 });
 
 test('a node changes unseen only when nothing of it shows in the read band and its change moves no line that does', () => {
