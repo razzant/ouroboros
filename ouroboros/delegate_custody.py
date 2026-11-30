@@ -93,12 +93,13 @@ SUPERSEDED = "superseded"
 EVIDENCE_RETAINED = "evidence_retained"  # investigation capture; never applied
 NO_CHANGES = "no_changes"  # an empty writer result, closed on capture; nothing to apply
 # CR1-3 (owed-before-sent, one row earlier than the disposition): APPLY-INTENT lands
-# BEFORE the target tree is mutated; RESOLVED lands only when the attempt is KNOWN to
-# have left the tree unmutated. An intent with neither resolution nor disposition
-# replays as AMBIGUOUS — the tree may carry the patch — and a later reject/apply must
-# refuse typed instead of pretending "not applied" over a modified tree.
+# BEFORE the target tree is mutated; RESOLVED lands only when the attempt's outcome is
+# KNOWN (tree unmutated, or exactly what its engine receipt in the row names). An intent
+# with neither resolution nor disposition replays as AMBIGUOUS — the tree may carry the
+# patch — and a later reject/apply must refuse typed, never "not applied" over a modified tree.
 PATCH_APPLY_STARTED = "delegate_run_patch_apply_started"
 PATCH_APPLY_RESOLVED = "delegate_run_patch_apply_resolved"
+PATCH_DISCARD_REFUSED = "delegate_run_patch_discard_refused"  # a folder copy's discard key the engine answered for good
 # Q31: a partial external work order earns authority only through exact, host-
 # verified source ranges. These append-only receipts survive worker restart and
 # are merged by the same custody replay that owns every other run fact.
@@ -248,6 +249,10 @@ class RunCustody:
     patch_apply_pending: bool = False
     patch_apply_key: str = ""  # Existing apply intent's engine idempotency key.
     patch_apply_by: str = ""  # The task that wrote that intent and its verdict ("" on older rows).
+    patch_applied_paths: List[str] = field(default_factory=list)  # what resolved folder-copy applies delivered
+    patch_apply_refusals: int = 0  # engine refusals recorded with their intent's key; each spends that key
+    patch_apply_unknown: bool = False  # an older host applied this folder copy and kept no record of what that delivered
+    patch_delivery: Dict[str, Any] = field(default_factory=dict)  # a folder copy's other apply facts (delegate_directory)
     # Facts the readers used to re-read from the chain, now reduced onto the row: the
     # STARTED row's clock (``run_timing``), the SETTLED receipt's disclosed spend, engine
     # model and applied access (``task_execution_evidence``), the open containment
@@ -574,7 +579,8 @@ def _merge_started_into(entry: RunCustody, previous: RunCustody) -> None:
     if previous.containment_fault:
         entry.containment_fault = dict(previous.containment_fault)
     for attr in ("terminal_source", "observation_seq", "interaction_source", "pending_interaction_ids",
-                 "output_terminal_sha", "named_evidence", "collection_attempt", "capture_job"):
+                 "output_terminal_sha", "named_evidence", "collection_attempt", "capture_job", "patch_applied_paths",
+                 "patch_apply_refusals", "patch_apply_unknown", "patch_delivery"):
         setattr(entry, attr, copy.deepcopy(getattr(previous, attr)))
     entry.output_reader_receipts = previous.output_reader_receipts
     entry.daemon_store_id = previous.daemon_store_id or entry.daemon_store_id
@@ -749,12 +755,9 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
     elif (kind == CAPTURE_JOB_CHANGED and isinstance(row.get("outcome"), dict)
           and row.get("expected_id") == custody.capture_job.get("id", "")):
         custody.capture_job = copy.deepcopy(row["outcome"])
-    elif kind == PATCH_APPLY_STARTED:
-        custody.patch_apply_pending = True
-        custody.patch_apply_key = str(row.get("apply_idempotency_key") or "")
-        custody.patch_apply_by = str(row.get("applied_by_task_id") or "")
-    elif kind == PATCH_APPLY_RESOLVED:
-        custody.patch_apply_pending = False
+    elif kind in (PATCH_APPLY_STARTED, PATCH_APPLY_RESOLVED, PATCH_DISCARD_REFUSED):  # an apply intent and its answers
+        from ouroboros.delegate_directory import fold_apply_row
+        fold_apply_row(custody, kind, row)
     elif kind == SOURCE_RANGE_VERIFIED:
         apply_source_range_receipt(custody, row)
     elif kind == SOURCE_RANGE_DELIVERY_CONFIRMED:
@@ -890,16 +893,18 @@ def disposition_lock_path(drive_root: Any, custody: RunCustody) -> pathlib.Path:
                                  custody.snapshot_id or custody.run_id) / "disposition.lock"
 
 
+def _record(drive_root: Any, custody: RunCustody, kind: str, /, **payload: Any) -> bool:
+    """Emit one patch row of CUSTODY's run; once it LANDED, fold it into this entry with the one reducer, as replay."""
+    row = {"run_id": custody.run_id, "task_id": custody.task_id, "snapshot_id": custody.snapshot_id, **payload}
+    if landed := emit(drive_root, kind, row):
+        _apply({custody.run_id: custody}, {**row, "type": kind})
+    return landed
+
+
 def record_patch_captured(drive_root: Any, custody: RunCustody, **payload: Any) -> bool:
     """Durably mark a terminal mutating run's patch as captured (idempotent flag).
     The in-memory flag follows the durable row: a copy is released only after it."""
-    recorded = emit(drive_root, PATCH_CAPTURED, {
-        "run_id": custody.run_id, "task_id": custody.task_id,
-        "snapshot_id": custody.snapshot_id, **payload,
-    })
-    if recorded:
-        custody.patch_captured, custody.patch_manifest_sha = True, str(payload.get("manifest_sha256") or "")
-    return recorded
+    return _record(drive_root, custody, PATCH_CAPTURED, **payload)
 
 
 def record_patch_disposed(drive_root: Any, custody: RunCustody, *, disposition: str,
@@ -909,15 +914,9 @@ def record_patch_disposed(drive_root: Any, custody: RunCustody, *, disposition: 
     This is the row that releases the execution snapshot for cleanup: until it
     lands, the snapshot and the captured patch persist as conflict material.
     """
-    row = {
-        "run_id": custody.run_id, "task_id": custody.task_id,
+    return _record(drive_root, custody, PATCH_DISPOSED, **{
         "root_task_id": custody.root_task_id, "parent_task_id": custody.parent_task_id,
-        "snapshot_id": custody.snapshot_id, "disposition": str(disposition or ""),
-        **payload,
-    }
-    if recorded := emit(drive_root, PATCH_DISPOSED, row):
-        _apply({custody.run_id: custody}, {**row, "type": PATCH_DISPOSED})
-    return recorded
+        "disposition": str(disposition or ""), **payload})
 
 
 def record_patch_apply_started(drive_root: Any, custody: RunCustody, **payload: Any) -> bool:
@@ -928,28 +927,21 @@ def record_patch_apply_started(drive_root: Any, custody: RunCustody, **payload: 
     where a modified tree replays as "never applied" — the false-rejection class
     this row exists to close. Same doctrine as ``record_start_requested``.
     """
-    row = {"run_id": custody.run_id, "task_id": custody.task_id, "snapshot_id": custody.snapshot_id, **payload}
-    if landed := emit(drive_root, PATCH_APPLY_STARTED, row):
-        _apply({custody.run_id: custody}, {**row, "type": PATCH_APPLY_STARTED})  # the one reducer, as replay
-    return landed
+    return _record(drive_root, custody, PATCH_APPLY_STARTED, **payload)
 
 
 def record_patch_apply_resolved(drive_root: Any, custody: RunCustody, *, reason: str,
                                 **payload: Any) -> bool:
-    """Resolve an apply intent whose attempt is PROVEN to have left the tree
-    unmutated (drift refusal, atomic apply failure, clean revert).
+    """Resolve an apply intent whose outcome is KNOWN: the tree unmutated (drift refusal,
+    atomic apply failure, clean revert) or exactly what the engine receipt in PAYLOAD names.
 
-    Memory clears regardless of the row's fate — the caller just observed the
-    unmutated outcome — so an in-process retry stays open; a failed write only
-    means a post-restart replay stays ambiguous, which is the fail-closed
-    direction. A disposition row resolves the intent too (see ``_apply``).
+    Pending clears in memory whatever the row's fate (the caller just observed the outcome), so an
+    in-process retry stays open and a failed write leaves a post-restart replay ambiguous (fail-closed);
+    an engine answer's key and ``applied_paths`` fold only once it landed, so a caller whose next attempt rests
+    on them reopens the intent when it did not. A disposition row resolves the intent too (see ``_apply``).
     """
     custody.patch_apply_pending = False
-    return emit(drive_root, PATCH_APPLY_RESOLVED, {
-        "run_id": custody.run_id, "task_id": custody.task_id,
-        "snapshot_id": custody.snapshot_id, "reason": str(reason or ""),
-        **payload,
-    })
+    return _record(drive_root, custody, PATCH_APPLY_RESOLVED, reason=str(reason or ""), **payload)
 
 
 def open_snapshot_ids(drive_root: Any) -> set:

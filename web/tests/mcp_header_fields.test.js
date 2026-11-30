@@ -7,6 +7,7 @@ import {
     headerKeepsSavedValues, headerSubmission, keptHeaderNames, renderHeaderFields, serverIdentity, settleHeaderRows, validateHeaderFields,
 } from '../modules/mcp_header_fields.js';
 import { endpointChange } from '../modules/mcp_import_dialog.js';
+import { buttonsIn } from './helpers/button_html.js';
 
 class El {
     constructor(doc, value = '') {
@@ -296,4 +297,37 @@ test('address changes are disclosed as origins only', () => {
     assert.equal(endpointChange('https://a.example/v1', 'not an address'), null);
     assert.deepEqual(endpointChange('http://a.example/mcp', 'https://a.example/mcp'),
         { from: 'http://a.example', to: 'https://a.example', sameOrigin: false });
+});
+
+test('a header row added here and not saved yet is discarded; a saved header is removed', async () => {
+    // Owner decision of 27.11.2026: removing a header field before it is saved is called Discard row.
+    const server = saved();
+    const removal = (number) => ({ tone: 'btn-danger', words: 'Remove', name: `Remove header ${number}` });
+    // A saved header is removed, in the danger tone every Remove of a saved thing wears.
+    assert.deepEqual(buttonsIn(renderHeaderFields(server, 0), 'data-mcp-header-remove'), [1, 2, 3, 4].map(removal));
+    const view = mount(server, 'docs');
+    await view.addButton.emit('click');
+    // The new row says what its press does, aloud too, and stays neutral: nothing saved is lost.
+    assert.deepEqual(buttonsIn(renderHeaderFields(server, 0), 'data-mcp-header-remove'),
+        [...[1, 2, 3, 4].map(removal), { tone: 'btn-default', words: 'Discard row', name: 'Discard row: header 5' }]);
+});
+
+test('a header a Save stored is a saved one once read back, though its value was typed again meanwhile; one not read back stays a draft', async () => {
+    // A value typed while its Save is out keeps the newer draft, but the header that Save stored keeps Remove, whose press
+    // deletes it at the next Save: "Discard row" promises that nothing saved is lost (owner decision of 27.11.2026).
+    for (const stored of [true, false]) {
+        const server = { id: 'docs', url: 'https://docs.example/mcp', headers: {} };
+        const view = mount(server, 'docs');
+        await view.addButton.emit('click');
+        await view.type(0, 'name', 'X-Example');
+        await view.type(0, 'value', 'synthetic-first');
+        const sent = headerSubmission(server);
+        await view.type(0, 'value', 'synthetic-second');
+        settleHeaderRows(server, sent, { id: 'docs', headers: stored ? { 'X-Example': MASK } : {} });
+        assert.deepEqual(buttonsIn(renderHeaderFields(server, 0), 'data-mcp-header-remove'), [stored
+            ? { tone: 'btn-danger', words: 'Remove', name: 'Remove header 1' }
+            : { tone: 'btn-default', words: 'Discard row', name: 'Discard row: header 1' }], stored ? 'read back' : 'not read back');
+        assert.deepEqual(credentialPayload(server).headers, { 'X-Example': 'synthetic-second' }, 'the next Save sends the newer value');
+        assert.deepEqual(keptHeaderNames(server), [], 'a typed value is never taken for the stored mask');
+    }
 });

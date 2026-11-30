@@ -526,6 +526,12 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # acknowledge these requested apply/discard operations as completed.
     "INTEGRATE_DELEGATED_APPLY_UNCONFIRMED": (True, "integration_blocked"),
     "INTEGRATE_DELEGATED_DISCARD_UNCONFIRMED": (True, "integration_blocked"),
+    # A confirmed engine refusal of a folder-copy apply: the files it wrote stay and the rest is
+    # retained for a new explicit attempt; the requested apply did not complete.
+    "INTEGRATE_DELEGATED_APPLY_REFUSED": (True, "integration_blocked"),
+    # A folder-copy apply that would rest on the engine's delivery record of a refused apply while that record cannot
+    # be read: nothing was sent.
+    "INTEGRATE_DELEGATED_DELIVERY_UNREAD": (True, "integration_blocked"),
     # delegate_continuation.disposition_refusal: a captured result whose snapshot a
     # continuation took over, or may be taking over (a pending hand-over), is not
     # applied or rejected alone; nothing changes. Its peers' answer, asserted live.

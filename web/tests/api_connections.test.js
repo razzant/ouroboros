@@ -23,6 +23,7 @@ import {
 } from '../modules/settings_connections.js';
 import { serverNote } from '../modules/connection_server_check.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
+import { buttonsIn } from './helpers/button_html.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
 const entry = (kind, name, { label = '', enabled = true, configured = true, source = 'settings' } = {}) => ({
@@ -193,7 +194,7 @@ test('setup renders one card per provider with its Default row, and an added row
         [{ name: 'one', grants: { requested_keys: [...PROVIDER_SECRET_KEYS, 'GITHUB_TOKEN', 'SLACK_TOKEN'] } }]).map((row) => row.id);
     for (const key of PROVIDER_SECRET_KEYS) assert.ok(!others.includes(key), key);
     assert.deepEqual(others, ['GITHUB_TOKEN', 'GITHUB_REPO', 'SLACK_TOKEN', 'TEAM_HOOK']);
-    // The network password has one control, a row beside the choice it guards (This computer), not a field here.
+    // The network password has one control, a row beside the choice it guards (Host computer), not a field here.
     assert.doesNotMatch(others.join(' ') + html, /OUROBOROS_NETWORK_PASSWORD/);
     assert.deepEqual([rowById('OUROBOROS_NETWORK_PASSWORD').page, rowById('OUROBOROS_SERVER_HOST').page], ['computer', 'computer']);
 
@@ -216,6 +217,11 @@ test('setup renders one card per provider with its Default row, and an added row
     assert.match(draft, /placeholder="e\.g\. Claude credits"/);
     // Values are escaped where they are written.
     assert.match(connectionRowHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
+    // Remove wears the danger tone every Remove of a saved thing wears (DESIGN principle 4); Test and Disable stay neutral.
+    for (const html of [row, draft, connectionRowHtml(PROVIDER_CARDS[0])]) {
+        assert.deepEqual(buttonsIn(html, 'data-connection-remove').map(({ tone, words }) => [tone, words]), [['btn-danger', 'Remove']]);
+        assert.deepEqual(['data-connection-test', 'data-connection-toggle'].map((act) => buttonsIn(html, act)[0]?.tone), ['btn-default', 'btn-default']);
+    }
 });
 
 test('a row says what is true of its key now: status, use, and who provides it', () => {

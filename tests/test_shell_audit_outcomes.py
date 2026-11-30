@@ -9,7 +9,7 @@ import pytest
 
 from ouroboros.tools import shell
 from ouroboros.tools.process_facts import consume_last_process_facts
-from tests.test_tool_api_v2_public_surface import _registry_under_fake_home
+from tests._fake_home_registry import _registry_under_fake_home
 
 
 

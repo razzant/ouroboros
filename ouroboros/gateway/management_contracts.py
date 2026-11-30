@@ -66,7 +66,7 @@ class InstalledSkill(TypedDict, total=False):
     executable_review: bool
     review_profile: str
     owner_attestable: Optional[bool]
-    submit_hub: Dict[str, Any]  # {visible, publication_ready, task_start_allowed, disabled, state, reason}: three separate checks; state, disabled and reason explain them
+    submit_hub: Dict[str, Any]  # {visible, publication_ready, task_start_allowed, disabled, state, reason, needs_key}: three separate checks; state, disabled and reason explain them, needs_key names a setting whose absence refuses
     conflict: Optional[Dict[str, Any]]  # {code: "skill_conflict", skills, omitted}
     desired_live: bool
     live_loaded: bool

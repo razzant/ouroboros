@@ -148,6 +148,11 @@ def test_only_a_fresh_direct_chat_plan_is_signed_and_others_keep_window_learning
     assert not seam.cw.signed_first_contact(root, seam.target, payload, CAP).first_contact_scope
     signed = seam.cw.signed_first_contact(seam.physical, seam.target, payload, CAP)
     assert signed.first_contact_scope == seam.scope and not seam.cw.first_contact_rebound(signed)
+    route = dict(provider=seam.target["provider"], model=seam.target.get("resolved_model"), use_local=False)
+    bound = replace(seam.physical, window_observation_fp=seam.cw.route_observation_scope(route, None, target=seam.target))
+    raised = seam.cw.signed_first_contact(bound, seam.target, payload, CAP * 2)  # the window rule raised the reply
+    assert not raised.first_contact_scope and raised.window_witness_bound  # no start advice; window learning stays
+    assert seam.cw.signed_first_contact(bound, seam.target, payload, CAP).first_contact_scope == seam.scope
     grammar = {**payload, "tools": [{"type": "custom", "custom": {"name": "shell"}}]}
     assert not seam.cw.signed_first_contact(seam.physical, seam.target, grammar, CAP).first_contact_scope
     hinted = replace(seam.physical, first_contact_plan=("chat_raw_v1:another-key:65536", True))

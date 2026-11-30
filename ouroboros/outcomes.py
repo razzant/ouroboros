@@ -20,12 +20,6 @@ from hashlib import sha256
 from typing import Any, Dict, List, Optional
 
 from ouroboros import _outcome_receipts
-# The receipt projections below parameterize the reconciliation core and live
-# with it; these historical names stay resolvable through this module.
-from ouroboros._outcome_receipts import (  # explicit re-exports, one statement
-    latest_unreconciled_failed_receipt as latest_unreconciled_failed_receipt,
-    latest_unreconciled_masked_pass as latest_unreconciled_masked_pass,
-)
 # Tool-call trace vocabulary + execution-axis classifier (leaf module). Re-exported
 # here so `from ouroboros.outcomes import _classify_tool_errors/_POLICY_DENIAL_STATUSES/...`
 # keeps resolving for every historical import site.
@@ -60,7 +54,6 @@ from ouroboros.outcome_receipt_store import (  # noqa: F401 - public compatibili
     read_verification_receipts_from_roots,
     verification_receipts_path,
 )
-from ouroboros.shell_parse import verify_run_kind
 from ouroboros.task_results import (
     STATUS_CANCEL_REQUESTED,
     STATUS_REJECTED_DUPLICATE,
@@ -286,27 +279,26 @@ def _merge_objective_warning(objective: Dict[str, Any], code: str) -> None:
 
 
 def result_unexamined(llm_trace: Dict[str, Any]) -> bool:
-    """Whether nothing examined this result since it last changed: the turn has reviewable effects
-    and, after the last of them, no executed check ran (``verify_and_record`` of a run kind, any
-    verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
-    continuation refused at $0 asks for nothing) or bound. A reviewed
-    commit as the last effect passed its change review. The finish-door notice and the
-    ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18). Typed calls only,
-    never message content (P5)."""
-    effects = reviewable_effect_projection(llm_trace)
+    """Whether nothing examined this result since it last changed: the turn has reviewable effects and, after the
+    last one that changed it (``_outcome_receipts.result_changes``), no executed check ran (``verify_and_record`` of a
+    run kind, any verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
+    continuation refused at $0 asks for nothing) or bound. A reviewed commit as the last effect passed its change
+    review. The finish-door notice and the ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18).
+    Typed calls only, never message content (P5)."""
+    calls = llm_trace.get("tool_calls") or []
+    effects = _outcome_receipts.result_changes(calls, reviewable_effect_projection(llm_trace))
     if not effects:
         return False
     last = effects[-1]
     if last["tool"] in _EFFECT_COMMIT_TOOLS:
         return False
-    for call in (llm_trace.get("tool_calls") or [])[last["index"] + 1:]:
+    for call in calls[last["index"] + 1:]:
         if not isinstance(call, dict) or call.get("is_error"):
             continue
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
-        tool = str(call.get("tool") or "")
-        if tool == "verify_and_record" and verify_run_kind(args):
+        if _outcome_receipts.executed_check(call):
             return False
-        if tool == "review_change" and str(args.get("subject") or "") == "result":
+        if call.get("tool") == "review_change" and str(args.get("subject") or "") == "result":
             meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
             receipt = meta.get("review_delivery") if isinstance(meta.get("review_delivery"), dict) else {}
             record_id = str(receipt.get("record_id") or "")
@@ -486,6 +478,7 @@ def reviewable_effect_projection(llm_trace: Dict[str, Any], *, observed_only: bo
                 "status": str(call.get("status") or "ok"),
                 "result": call.get("result"),
                 "artifact_registered": artifact,
+                **({"captured_as_found": True} if artifact and meta.get("captured_as_found") is True else {}),
             })
     return effects
 

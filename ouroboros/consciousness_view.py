@@ -138,7 +138,7 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
 SWITCH_GLOSS = "When Ouroboros acts"
 POSITION_WORDS = {False: "Only when you write to it", True: "Also on its own and in places"}
 # The owner's names of the stored levels (21.10); web/modules/consciousness_autonomy.js holds the same, a test keeps them equal.
-LEVEL_NAMES = {"observe": "Advises", "act": "Acts", "full": "Evolves"}
+LEVEL_NAMES = {"observe": "Advises", "act": "Acts", "full": "Changes itself"}
 PEOPLE_DAYS = 7  # "how many people wrote there lately": the week before the turn
 _NAMED = 3  # places named before «and N more»; the dialog's details list every one
 

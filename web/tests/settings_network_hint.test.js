@@ -1,4 +1,4 @@
-// The address other devices type (This computer › Who can reach it) is drawn again by every settings read, so its
+// The address other devices type (Host computer › Who can reach it) is drawn again by every settings read, so its
 // Copy link button carries the address that read drew and one listener, bound once, reads it at click time. The
 // painter and the binder run against a double of the row's end; the row's own line says the note.
 import assert from 'node:assert/strict';

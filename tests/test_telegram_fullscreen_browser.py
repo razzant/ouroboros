@@ -460,11 +460,11 @@ def test_a_telegram_tablet_band_shows_one_title_and_telegrams_back_alone(shell_u
         open_nav(page, name)
         rest(page)
         seen[name] = page.evaluate(BAND_WORDS)
-    # A Dashboard page other than Logs, chosen from its list.
+    # A Dashboard page other than Activity, the one it opens on, chosen from its list.
     open_nav(page, 'dashboard')
-    page.locator('#page-dashboard [data-dashboard-tab="activity"]').click()
+    page.locator('#page-dashboard [data-dashboard-tab="logs"]').click()
     rest(page)
-    seen['dashboard-activity'] = page.evaluate(BAND_WORDS)
+    seen['dashboard-logs'] = page.evaluate(BAND_WORDS)
     open_nav(page, 'settings')
     rest(page)
     # A jump from Settings into Dashboard › Costs: the return is owed, Telegram draws its Back.
@@ -477,7 +477,7 @@ def test_a_telegram_tablet_band_shows_one_title_and_telegrams_back_alone(shell_u
     for name, band in seen.items():
         assert band['backs'] == 0, (name, seen)
         # Exactly one where the place says its name or a page is shown; never two anywhere.
-        exact = name in ('circles', 'widgets', 'dashboard', 'dashboard-activity', 'jump')
+        exact = name in ('circles', 'widgets', 'dashboard', 'dashboard-logs', 'jump')
         assert (len(band['titles']) == 1) if exact else (len(band['titles']) <= 1), (name, seen)
     assert seen['jump']['telegramBack'] == 'back' and seen['jump']['titles'] == ['Costs'], seen
     # A wider tablet holds the Dashboard's two panes in the docked layout: one title, and no void under the band.

@@ -710,6 +710,53 @@ def test_strict_shrink_predicate_requires_entire_physical_tuple():
     # A same-model account rotation (another route fingerprint, same provider/model/round) cannot veto
     # the retry; its fresh capacity binds the retry through the rebound plan's own measurement.
     assert predicate(replace(accepted, physical_context=replace(accepted.physical_context, route_fp="other-account"))) is True
+    # A refused reply raised past the reserve (#4392) is resent once at most at the reserve: its view also carries the
+    # host's report of that refusal, so it is smaller as a whole request (the view grew by fewer bytes than the reply
+    # fell in tokens), not in bytes. A reply still above the reserve, a view grown by the drop or more, a failed reply
+    # already at the reserve, an engine that sends no output field (Claudexor) and paid output recovery
+    # (``same_round=False``) keep strict input shrink.
+    raised = replace(failed, max_completion_tokens=131_072)
+    reported = replace(accepted, candidate_context_size_bytes=1_300, max_completion_tokens=65_536)
+    assert loop._strict_context_shrink_predicate(raised)(reported) is True
+    assert loop._strict_context_shrink_predicate(raised)(replace(reported, max_completion_tokens=100_000)) is False
+    assert loop._strict_context_shrink_predicate(raised)(replace(reported, candidate_context_size_bytes=1_000 + 65_536)) is False
+    assert predicate(replace(reported, max_completion_tokens=2_048)) is False
+    native = loop._strict_context_shrink_predicate(replace(raised, provider="claudexor"))
+    assert native(replace(reported, provider="claudexor")) is False
+    assert loop._strict_context_shrink_predicate(raised, same_round=False)(reported) is False
+
+
+@pytest.mark.parametrize(("sent_reply", "pass_first"), [(131_072, False), (65_536, True)])
+def test_a_refused_raised_reply_first_resends_its_view_at_the_reserve(tmp_path, monkeypatch, sent_reply, pass_first):
+    """#4522 review (Opus A1, Fable A2, Astra): a refusal of a reply raised past the reserve is answered first by the
+    same view at the reserve, the request every route was sent before the raise; memory pays nothing for the host's
+    own raise. A refusal of a request at the reserve keeps the passes before its first retry."""
+    from ouroboros import loop, loop_model_call
+    from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+
+    context = _ctx(tmp_path)
+    failed = replace(_failed_capture(size=1_000), max_completion_tokens=sent_reply)
+    monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
+    passes, sends = [], []
+    monkeypatch.setattr(loop_model_call, "_apply_refusal_step",
+                        lambda ctx, step, fit, target, slack=None: passes.append(step) or 300)
+
+    def dispatch(ctx, disposition, *, candidate_predicate=None, max_tokens=None, **_kwargs):
+        sends.append((max_tokens, bool(passes)))
+        if len(sends) == 1:
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
+            return None, 0.0
+        # The resend's view also carries the host's report of the refusal; a pass leaves a smaller one.
+        request = _candidate_request(disposition, size=700 if passes else 1_300, reserve=max_tokens)
+        if not candidate_predicate(request):
+            raise PhysicalAttemptPreconditionFailed("not smaller")
+        return {"role": "assistant", "content": "fits", "tool_calls": []}, 0.0
+
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+    monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: failed)
+    msg, _cost, _mode = loop._call_round_model(context)
+    assert msg["content"] == "fits" and len(sends) == 2
+    assert sends[1] == (65_536, pass_first)  # the retry asks at most the reserve; only a reserve refusal sheds first
 
 
 def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(tmp_path, monkeypatch):

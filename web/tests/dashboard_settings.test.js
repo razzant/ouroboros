@@ -13,7 +13,8 @@ import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/con
 import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
-import { initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
+import { CODE_PREFIX, applyPayload, setMissTransport } from '../modules/i18n.js';
+import { campaignView, initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
 import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow,
     settingsSnapshot } from '../modules/settings_controls.js';
 import { spendGapsWords } from '../modules/route_editor_primitives.js';
@@ -107,7 +108,7 @@ test('the evolution choice is one row over two keys: one body carries both, and 
     assert.deepEqual(CODECS.evolutionWhen.read(await readSettings(), row), [false, 'llm']);
     const saved = await commitSetting(row, [true, 'every_n:5']);
     assert.deepEqual(server.posts, [{ OUROBOROS_POST_TASK_EVOLUTION: true, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'every_n:5' }]);
-    assert.equal(outcomeLine(row, saved).text, 'Saved · applies to new tasks · was Off', 'it names the choice it replaced');
+    assert.equal(outcomeLine(row, saved).text, 'Saved · applies to new tasks · was Never', 'it names the choice it replaced');
     assert.deepEqual(CODECS.evolutionWhen.read(await readSettings(), row), [true, 'every_n:5']);
     assert.equal(outcomeLine(row, await commitSetting(row, [false, 'llm'])).text, 'Saved · applies to new tasks · was Every 5 tasks');
     assert.deepEqual(server.posts.at(-1), { OUROBOROS_POST_TASK_EVOLUTION: false, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'llm' });
@@ -160,7 +161,7 @@ test('the wake range is one row of two numbers; a first number above the second 
         OUROBOROS_MODEL_CONSCIOUSNESS: 'anthropic::claude-test', OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'off',
         OUROBOROS_POST_TASK_EVOLUTION: false, OUROBOROS_POST_TASK_EVOLUTION_CADENCE: 'every_n:3' }), {
         OUROBOROS_CONSCIOUSNESS_AUTONOMY: '', OUROBOROS_BG_WAKEUP: 'It wakes every 15 minutes.',
-        'consciousness-allowance': '$12.50', 'consciousness-model': '', 'consciousness-safety': 'Off', 'consciousness-evolution': 'Off' });
+        'consciousness-allowance': '$12.50', 'consciousness-model': '', 'consciousness-safety': 'Off', 'consciousness-evolution': 'Never' });
     assert.deepEqual(words({}), { OUROBOROS_CONSCIOUSNESS_AUTONOMY: '', OUROBOROS_BG_WAKEUP: '', 'consciousness-allowance': '',
         'consciousness-model': '', 'consciousness-safety': '', 'consciousness-evolution': '' },
     'a value that was not read is not said: no "$0", no level and no "Off" the document did not carry');
@@ -174,7 +175,11 @@ test('the wake range is one row of two numbers; a first number above the second 
     // The Safety door speaks the scale's one list, whatever its words are, and the evolution door the choice's own names.
     for (const level of SAFETY_LEVELS) assert.equal(words({ OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: level.value })['consciousness-safety'], level.label);
     assert.deepEqual([[true, 'llm'], ['1', 'every_n:1'], [true, 'every_n:12'], ['false', 'llm']].map(whenName),
-        ['After each task', 'Every task', 'Every 12 tasks', 'Off']);
+        ['After each task', 'Every task', 'Every 12 tasks', 'Never']);
+    // The frequency is named Never on its strip, in Undo and on Consciousness' row; the campaign's own status stays Off
+    // (owner 27.11.2026): one word no longer names both.
+    assert.deepEqual(rowById('OUROBOROS_POST_TASK_EVOLUTION').control.options.map((option) => option.label), ['Never', 'After each task', 'Every N tasks']);
+    assert.equal(campaignView({ evolution_state: { status: 'disabled', enabled: false } }).chip.text, 'Off');
 });
 
 test('Consciousness: its cards are drawn once beside the summary; a refresh leaves them and a typed field alone', async (t) => {
@@ -207,7 +212,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(fold.querySelector('summary').textContent, 'More: conversations at once');
     assert.deepEqual(ids(fold), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
     const autonomy = rowNode(card, 'OUROBOROS_CONSCIOUSNESS_AUTONOMY');
-    assert.deepEqual(autonomy.querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Advises', 'Acts', 'Evolves'],
+    assert.deepEqual(autonomy.querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Advises', 'Acts', 'Changes itself'],
         'what a row says of itself never overwrites a choice of its strip');
     assert.equal(autonomy.querySelector('.active').textContent, 'Acts');
     assert.equal(autonomy.querySelector('[data-row-caption]').textContent, AUTONOMY_LEVELS[1].note, 'the chosen level in its own sentence');
@@ -311,7 +316,7 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     // The evolution choice: "was" names the old choice, and Undo sends the stored pair itself back, the word 'false' as off.
     await commitSetting(when, [true, 'llm']);
     await settle();
-    assert.equal(result(host, when.id), 'Saved · applies to new tasks · was Off · Undo');
+    assert.equal(result(host, when.id), 'Saved · applies to new tasks · was Never · Undo');
     const pair = { [ON]: server.tokens[ON], [CADENCE]: server.tokens[CADENCE] };
     await press(when.id);
     assert.deepEqual(server.posts.at(-1), { [ON]: false, [CADENCE]: 'every_n:4', if_unchanged: pair }, 'the count it had comes back with it');
@@ -379,6 +384,7 @@ test('Evolution: the cycles card presses one choice; "Every N tasks" shows its c
     };
     painted(7);  // bind uses the snapshot, before this tab's own read answers
     assert.deepEqual(pressed(), ['Every N tasks']);
+    assert.deepEqual(choices.map((button) => button.textContent), ['Never', 'After each task', 'Every N tasks'], 'a frequency, not Off');
     assert.equal(count.parentElement.hidden, false);
     assert.equal(count.parentElement.querySelector('.settings-row-unit').textContent, 'N');
     await settle();
@@ -479,6 +485,8 @@ test('Updates marks its accepted channel while the follow-up read is held, and k
     const choices = card.querySelectorAll('[data-setting-value]');
     const pressed = () => choices.filter((button) => button.getAttribute('aria-pressed') === 'true').map((button) => button.dataset.settingValue);
     assert.deepEqual(pressed(), ['stable']);
+    assert.deepEqual(choices.map((button) => button.querySelector('.settings-choice-label').textContent),
+        rowById('OUROBOROS_UPDATE_CHANNEL').control.options.map((option) => option.label), 'each choice\'s name is its label');
     const original = server.routes.get('/api/settings');
     const followup = deferred();
     server.routes.set('/api/settings', (url, init = {}) => init.method === 'POST' ? original(url, init) : followup.promise);
@@ -1070,7 +1078,7 @@ test('Costs › Subscriptions reads nothing when Dashboard returns as one column
 test('Costs › Subscriptions reads nothing while the arrow keys only select Costs in one column’s list, and reads when a press opens it', async (t) => {
     const { dashboard, pending, state, open } = costsInDashboard(t);
     const list = dashboard.page.querySelector('.dashboard-tabs');
-    // One ArrowDown from Logs, Activity and Consciousness reaches Costs, which the list selects without opening its page.
+    // One ArrowDown from Activity, Logs and Consciousness reaches Costs, which the list selects without opening its page.
     for (const row of list.querySelectorAll('[data-dashboard-tab]').slice(0, 3)) await list.fire('keydown', { target: row, key: 'ArrowDown', preventDefault() {} });
     await settle();
     assert.deepEqual([state.dashboardActiveSubtab, dashboard.page.dataset.sectionView], ['costs', 'auto'], 'the keys chose Costs on the list, not its page');
@@ -1936,6 +1944,57 @@ test('in a wide window the Dashboard holds its list beside a page; an engine wit
     assert.equal(old.layers[0].back.label, 'Dashboard', 'the page that replaced the list leads back to it');
     assert.equal(old.layers.length, 1, 'as a level a system Back closes');
     old.dashboard.destroy();
+});
+
+test('the Dashboard lists Activity first and opens on it, and Activity and Logs say what they hold (owner 27.11.2026)', (t) => {
+    const { mount, window } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.appendChild(content);
+    window.CSS = { supports: () => true };
+    const open = (state, more = {}) => initDashboard({ state: { activePage: 'dashboard', ...state }, ...more });
+    const tabs = (dashboard) => dashboard.page.querySelector('.dashboard-tabs').querySelectorAll('[data-dashboard-tab]');
+    const chosen = (dashboard) => tabs(dashboard).find((row) => row.getAttribute('aria-selected') === 'true').dataset.dashboardTab;
+    const said = (dashboard) => Object.fromEntries(tabs(dashboard).map((row) => [row.dataset.dashboardTab, row.querySelector('[data-dashboard-answer]').textContent]));
+    // The overlay walks a row's words unless they are marked as already said in the install's language (data-i18n-fmt).
+    const marked = (dashboard) => tabs(dashboard).filter((row) => row.querySelector('[data-dashboard-answer]').dataset.i18nFmt)
+        .map((row) => row.dataset.dashboardTab);
+    // Nothing chosen yet in this window: the first page, what runs now, with the log under it.
+    const fresh = open({});
+    assert.deepEqual(tabs(fresh).slice(0, 2).map((row) => row.dataset.dashboardTab), ['activity', 'logs']);
+    assert.equal(chosen(fresh), 'activity');
+    const words = said(fresh);
+    assert.deepEqual([words.activity, words.logs], ['Running, queued and scheduled work', 'Recorded events and errors'],
+        'a page whose row knows no answer says what it holds');
+    assert.deepEqual([words.costs, words.storage], ['', ''], 'a page with neither an answer known nor a purpose says nothing');
+    assert.deepEqual(marked(fresh), ['activity', 'logs'], 'a purpose is said through tr(): the overlay leaves it alone');
+    fresh.activateTab('logs');
+    assert.equal(chosen(fresh), 'logs', 'an explicit destination wins');
+    fresh.destroy();
+    const kept = open({ dashboardActiveSubtab: 'logs' });
+    assert.equal(chosen(kept), 'logs', 'a page chosen earlier in this window wins');
+    kept.destroy();
+    // A row that knows its answer (Costs, from the app's state) shows the producer's English words, which the overlay
+    // translates as it did before purposes existed: its words are not marked.
+    const known = open({}, { stateSnapshots: { latest: () => ({ accounting: { available: false } }) } });
+    assert.equal(said(known).costs, 'Unavailable');
+    assert.deepEqual(marked(known), ['activity', 'logs'], 'an answer stays the overlay\'s to translate');
+    known.destroy();
+    // Another language: the two purposes come from the install's memory by their codes, as a closed table's words. The
+    // memory is switched with no document (the stub has no root element for the overlay), and the switch's event follows.
+    const language = (payload) => {
+        const doc = globalThis.document;
+        globalThis.document = undefined;
+        try { applyPayload(payload); } finally { globalThis.document = doc; }
+    };
+    setMissTransport(() => Promise.resolve(null));
+    const shown = open({});  // drawn before the memory answers, as at boot, or open while the language changes
+    language({ language: 'ru', english: false, revision: 1, entries: {
+        [`${CODE_PREFIX}dashboard.purpose.activity`]: { text: 'Работа: идёт, ждёт, по расписанию' },
+        [`${CODE_PREFIX}dashboard.purpose.logs`]: { text: 'События и ошибки' } } });
+    t.after(() => language({ language: 'en', english: true }));
+    window.dispatchEvent(new CustomEvent('ouro:language-changed'));
+    assert.deepEqual([said(shown).activity, said(shown).logs], ['Работа: идёт, ждёт, по расписанию', 'События и ошибки'],
+        'the open Dashboard says its purposes again in the new language');
+    shown.destroy();
 });
 
 test('reopening the selected Dashboard row announces its page after the one-column list gives way', async (t) => {

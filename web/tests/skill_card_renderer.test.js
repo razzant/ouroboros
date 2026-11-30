@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-    continuableReview, fillFindingsOnOpen, installedSkillModel, installedWhoHtml, isMadeHere, renderInstalledSkillCard,
+    continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedWhoHtml, isMadeHere, renderInstalledSkillCard,
     reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
@@ -330,6 +330,71 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.match(legacy, /data-submit-disabled="true"/);
     assert.match(legacy, /Publishing needs a GitHub token: Settings › Accounts and keys › GitHub\./);
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
+});
+
+test('the head\'s first line holds the name, the chip and then the switch and ⋮; purpose and who run under it', () => {
+    const html = renderInstalledSkillCard(skill({ enabled: true, description: 'Reads the forecast.', lifecycle_pending: true, lifecycle_kind: 'disable' }));
+    const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose">/s.exec(html)?.[1] || '';
+    assert.ok(row, 'the purpose follows the first line, outside it');
+    const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
+    assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
+    assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
+    // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
+    assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);
+    assert.equal(html.split('Reads the forecast.').length, 2, 'the words are drawn once');
+});
+
+test('a purpose folds on the shared edge only when its words overflow, and Details shows it whole only then', () => {
+    // A list of installed cards as a page holds them: each card its purpose (or none) and its Details row.
+    const card = ({ scrollHeight = 0, clientHeight = 0, clipped = false, purpose = true, queued = false } = {}) => {
+        const words = { textContent: clipped ? 'Long words.' : '' };
+        const row = queued ? null : { hidden: !clipped, querySelector: () => words };
+        const element = { hasAttribute: (name) => queued && name === 'data-lifecycle-virtual',
+            querySelector: (selector) => (selector === '.skills-card-purpose' ? node : selector === '[data-skill-detail-purpose]' ? row : null) };
+        const node = purpose ? { scrollHeight, clientHeight, textContent: 'Long words.', attrs: new Set(clipped ? ['data-fold-clipped'] : []),
+            toggleAttribute(name, on) { if (on) this.attrs.add(name); else this.attrs.delete(name); },
+            closest: (selector) => (['.skills-card', '.skills-installed-card'].includes(selector) ? element : null) } : null;
+        return { element, node, row, words };
+    };
+    const long = card({ scrollHeight: 72, clientHeight: 48 }), short = card({ scrollHeight: 24, clientHeight: 48 });
+    const shrunk = card({ scrollHeight: 48, clientHeight: 48, clipped: true });
+    const cleared = card({ purpose: false, clipped: true }), queued = card({ scrollHeight: 72, clientHeight: 48, queued: true });
+    const cards = [long, short, shrunk, cleared, queued];
+    foldInstalledPurposes({ querySelectorAll: (selector) => (selector.includes('skills-card-purpose')
+        ? cards.filter((one) => one.node).map((one) => one.node) : cards.map((one) => one.element)) });
+    assert.ok(long.node.attrs.has('data-fold-clipped') && !long.row.hidden && long.words.textContent === 'Long words.', 'cut: faded, whole in Details');
+    assert.ok(!short.node.attrs.has('data-fold-clipped') && short.row.hidden && short.words.textContent === '', 'whole already: no fade, no repeat');
+    assert.ok(!shrunk.node.attrs.has('data-fold-clipped') && shrunk.row.hidden && shrunk.words.textContent === '', 'a wider card that fits it drops both');
+    assert.ok(cleared.row.hidden && cleared.words.textContent === '', 'a purpose the listing cleared leaves Details with its words');
+    assert.ok(!queued.node.attrs.has('data-fold-clipped'), 'a queued install keeps its words whole, unfolded');
+});
+
+test('a locked Publish says why under itself; Open Settings stands only where the verdict names the key to set', () => {
+    const missing = { visible: true, task_start_allowed: false, disabled: true, state: 'hard_block',
+        reason: 'Configure GITHUB_TOKEN in Settings → Accounts and keys', needs_key: 'GITHUB_TOKEN' };
+    const locked = renderInstalledSkillCard(skill({ submit_hub: missing }));
+    // Still aria-disabled, never disabled: a later verdict unlocks the same open menu in place.
+    assert.match(locked, /skills-submit-hub"[^>]*aria-disabled="true" aria-describedby="skill-publish-reason-demo">Publish…<\/button><p class="ui-menu-note" role="none" id="skill-publish-reason-demo" data-submit-note>Configure GITHUB_TOKEN in Settings → Accounts and keys<\/p><button type="button" role="menuitem" class="skills-menu-item" data-skill="demo" data-skill-action="open_secrets" data-keys="GITHUB_TOKEN" data-submit-remedy aria-describedby="skill-publish-reason-demo">Open Settings<\/button>/);
+    assert.doesNotMatch(locked, /skills-submit-hub"[^>]* disabled[ >]/);
+    // The same words without a typed key (here a host that refuses for another reason) offer no Open Settings.
+    const other = renderInstalledSkillCard(skill({ submit_hub: { ...missing, needs_key: '' } }));
+    assert.match(other, /data-submit-note>Configure GITHUB_TOKEN/);
+    assert.doesNotMatch(other, /data-submit-remedy|Open Settings/, 'a remedy is never read out of the reason');
+    // An admitted Publish with an advisory reason and a hidden one say nothing under the item.
+    const admitted = renderInstalledSkillCard(skill({ submit_hub: { visible: true, task_start_allowed: true, disabled: false,
+        reason: 'Open Publish to check the current bytes before publication', needs_key: '' } }));
+    assert.doesNotMatch(admitted, /data-submit-note|data-submit-remedy|aria-describedby="skill-publish-reason/);
+    assert.doesNotMatch(renderInstalledSkillCard(skill({ submit_hub: { ...missing, visible: false } })), /skills-submit-hub|data-submit-note/);
+    // The page's own token fact for a listing without a verdict: a missing token is the same typed key, an unknown one none.
+    const legacy = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: false });
+    assert.match(legacy, /data-submit-note>Publishing needs a GitHub token: Settings › Accounts and keys › GitHub\.<\/p><button[^>]*data-keys="GITHUB_TOKEN" data-submit-remedy/);
+    const unknown = renderInstalledSkillCard(skill(), new Set(), new Set(), {}, { githubTokenConfigured: null });
+    assert.match(unknown, /data-submit-note>GitHub token status unavailable\. Refresh to retry\.<\/p>/);
+    assert.doesNotMatch(unknown, /data-submit-remedy/);
+    // Each card's reason has its own id: two skills' menus never point at one note.
+    const ids = [skill({ submit_hub: missing }), skill({ name: 'other', submit_hub: missing })]
+        .map((row) => /id="(skill-publish-reason-[^"]+)"/.exec(renderInstalledSkillCard(row))[1]);
+    assert.deepEqual(ids, ['skill-publish-reason-demo', 'skill-publish-reason-other']);
 });
 
 test('Details keep the record: review sentence and verdict, what it can use, the install record and live state', () => {
