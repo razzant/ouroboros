@@ -88,9 +88,10 @@ def _decommented(css: str) -> str:
 
 
 def _sheet_sources() -> dict[str, str]:
-    """Every first-party stylesheet, comments blanked (vendored sheets are not ours)."""
+    """Every first-party stylesheet by its repository path with forward slashes on every system (``web/ui.css``),
+    comments blanked (vendored sheets are not ours)."""
     return {
-        str(path.relative_to(REPO_ROOT)): _decommented(path.read_text(encoding="utf-8"))
+        path.relative_to(REPO_ROOT).as_posix(): _decommented(path.read_text(encoding="utf-8"))
         for path in sorted(WEB.glob("*.css"))
     }
 
