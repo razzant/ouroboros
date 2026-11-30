@@ -85,7 +85,9 @@ def test_main_and_project_composer_clearance(direct_server_with_data, engine):
                     if width == 390:
                         page.evaluate("() => {document.documentElement.style.setProperty('--vvh','500px'); document.body.classList.add('keyboard-open'); document.documentElement.classList.add('keyboard-open');}")
                         metrics = messages.evaluate(_MEASURE)
-                        assert metrics["spacer"] == "none", metrics
+                        # Typing keeps the floating composer and the feed's end spacer: the newest line still clears the
+                        # measured composer (owner 27.11, the keyboard's variant A).
+                        assert metrics["spacer"] != "none", metrics
                         assert metrics["lastBottom"] <= metrics["composerTop"] + 1, metrics
                         page.evaluate("() => {document.body.classList.remove('keyboard-open'); document.documentElement.classList.remove('keyboard-open');}")
             (evidence / f"composer-{engine}.json").write_text(json.dumps(observations, indent=2), encoding="utf-8")

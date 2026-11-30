@@ -3918,9 +3918,9 @@ the capsule row's upper side, whatever the composer holds above that row (a stag
 read yet. The top edge is separate from the desktop
 title-band strip. A note or the search sheet floats above it as the capsules do (a Project's status note, in its flow,
 stands below it). The blur belongs to the edge, not to a chip, so it applies in both themes; without backdrop blur,
-or with reduced transparency, a stronger room-colour tint alone fades the edge. While typing in Telegram the feed still passes
+or with reduced transparency, a stronger room-colour tint alone fades the edge. While typing, the feed still passes
 under both. The newest line and time rest just above the measured composer. Reading history holds the passage in place, as it does in a shorter window, and the feed still scrolls.
-Other phone keyboards keep the bar and composer in flow. In a dark room the bar's capsules are the composer
+In a dark room the bar's capsules are the composer
 chips' glass (the capsule's veil over a blur of what passes under it), on the desk as on a phone; light keeps white
 capsules at the top as at the bottom. Panic keeps its ink above 4.5:1 on that glass over the reddest card: a lighter
 ink over a light veil, still glass beside its neighbours.

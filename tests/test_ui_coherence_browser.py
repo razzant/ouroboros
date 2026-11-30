@@ -132,13 +132,14 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     assert composer["own"] == "none" and composer["background"] == "rgba(0, 0, 0, 0)", composer
     assert all(piece["shown"] for piece in two_steps_under_a_tint(composer).values()), composer
     assert composer["pieces"]["tint"]["height"] == pytest.approx(composer["bar"] - 24, abs=1), ('from the capsule row down', composer)
-    # With the keyboard up the top edge ends with the bar and the composer draws no edge at all (style.css).
+    # With the keyboard up the room keeps both edges (owner 27.11, the keyboard's variant A): the top one still ends with
+    # the bar, and the composer's stays drawn over the feed that passes under it.
     page.evaluate("document.body.classList.add('keyboard-open')")
     keyboard = header.evaluate(edge)
-    composer_gone = area.evaluate(edge)
+    composer_typing = area.evaluate(edge)
     page.evaluate("document.body.classList.remove('keyboard-open')")
     assert keyboard["pieces"]["tint"]["height"] <= keyboard["bar"], keyboard
-    assert not any(piece["shown"] for piece in composer_gone["pieces"].values()), composer_gone
+    assert all(piece["shown"] for piece in two_steps_under_a_tint(composer_typing).values()), composer_typing
     backing = header.locator('.app-page-title-row').evaluate("""el => {
         const s = getComputedStyle(el), channels = s.backgroundColor.match(/[0-9.]+/g).map(Number);
         return {alpha: channels[3] ?? 1, blur: s.backdropFilter, shadow: s.boxShadow};

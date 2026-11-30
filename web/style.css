@@ -9294,18 +9294,25 @@ html[data-layout="stack"] #chat-messages::after {
     flex-basis: calc(var(--chat-input-reserve, 108px) + var(--inset-bottom) - 8px);
 }
 
-/* The keyboard room fits the measured viewport (keyboard_viewport.js --vvh). Telegram retains the reading overlays;
-   other hosts put the bar, feed and composer in a column. The message field takes what the
+/* The keyboard room fits the measured viewport (keyboard_viewport.js --vvh) and keeps its reading construction in every
+   host: the bar and the composer float over the feed, which passes under both. The message field takes what the
    room leaves after its measured chrome (chat.js --chat-keyboard-chrome; until it is read, the quarter alone) and
    60px of feed (a message's last line and its foot), at most a quarter of the viewport, never under one line
    (1.45em + 10px: its line-height and padding). A room whose measured height below its bar cannot hold the unfolded
    composer and those 60px (composer_fold.js shortRoom; chat.js data-short-room) folds the capsule row (owner 9.11),
-   drops its composer air, keeps one field line and leaves the rest to the feed. */
+   drops its composer air, keeps one field line and leaves the rest to the feed. While typing the composer keeps only
+   its typing air, and the feed's end clears the measured composer: the newest line and its time rest just above it. */
 body.keyboard-open :is(#chat-input-area, .chat-input-area) {
     --composer-typing-pad: var(--space-2);
+    --composer-air: var(--composer-typing-pad);
+    padding-top: var(--composer-air);
+    padding-bottom: var(--composer-typing-pad);
     --message-field-max-height: clamp(calc(1.45em + 10px),
         calc(var(--vvh) - var(--chat-keyboard-chrome, 0px) - 60px),
         var(--chat-viewport-input-cap, 140px));
+}
+body.keyboard-open :is(#chat-messages, .chat-messages)::after {
+    flex-basis: calc(var(--chat-composer-height, 92px) - var(--chat-feed-gap));
 }
 
 html.keyboard-open,
@@ -9344,37 +9351,13 @@ body.keyboard-open #page-chat.active {
     overscroll-behavior: none;
 }
 
-/* Outside Telegram, keyboard chrome takes its place in the column and the feed scrolls between it. */
-html:not([data-telegram-fullscreen]) body.keyboard-open #page-chat.active .chat-page-header,
-html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .project-panel-bar {
-    flex-shrink: 0;
-    position: relative;
-    top: auto;
-}
-/* The in-flow Project bar already moves the sheet's containing block below it. Main's bar is inside that block. */
-html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .chat-find { top: var(--space-1); }
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(.chat-page-header, .project-panel-bar) {
-    padding-top: calc(var(--chrome-inset) + var(--inset-top));
-    padding-bottom: var(--chrome-inset);
-}
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(#chat-messages, .chat-messages) {
-    position: relative;
-    padding-top: var(--chat-find-reserve, 0px);
-}
 body.keyboard-open :is(#chat-messages, .chat-messages) {
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
 }
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(#chat-messages, .chat-messages)::after { content: none; }
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(#chat-input-area, .chat-input-area) {
-    flex-shrink: 0;
-    position: relative;
-    bottom: auto;
-    padding-block: var(--composer-typing-pad, var(--space-2));
-}
 /* Capsule hints pass below Panic. The search sheet still floats over the bar's material. */
 body.keyboard-open :is(.chat-page-header, .project-panel-bar),
-html[data-telegram-fullscreen] body.keyboard-open .chat-find {
+body.keyboard-open .chat-find {
     z-index: calc(var(--z-page-header) + 1);
 }
 /* A short room's composer keeps --space-1 between its rows (a folded row takes it along) and inside the field (one
@@ -10237,13 +10220,12 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     }
 }
 /* A Project's status bar, while it holds the room's status (before room_work.js adopts it), already reserves the
-   floating bar; with a keyboard both are in flow. Empty, it takes no room, so `:empty` answers. Never a :has() on the
+   floating bar. Empty, it takes no room, so `:empty` answers. Never a :has() on the
    room: in WebKit, beside the rows' own :has() rules, it made each live card's log frame cost 3 times as much, and more
    with each room kept away (measured; tests/test_design_system_css_static.py guards it). */
 .project-panel .chat-panel-statusbar:not(:empty) ~ .chat-messages {
     --chat-feed-reserve: 8px;
 }
-html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .chat-panel-statusbar { padding-top: 8px; }
 
 /* The Project composer already includes its safe-area inset in the measured
    reserve; preserve the panel's own reserve on narrow screens as well. */
@@ -12963,9 +12945,9 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
     top: 0;
     height: calc(var(--edge-chips-end) + var(--edge-reach) - var(--edge-shorten, 0px));
 }
-/* The bottom, the same edge mirrored inside the composer's area while it floats over the feed (in Telegram also while
-   typing; in flow it has no feed under it): from the capsule row's upper side down, wherever the row stands in the
-   area (chat.js measures it: a staged attachment or reply above it; until then the area's top air). */
+/* The bottom, the same edge mirrored inside the composer's area, which floats over the feed (while typing too): from
+   the capsule row's upper side down, wherever the row stands in the area (chat.js measures it: a staged attachment or
+   reply above it; until then the area's top air). */
 :is(#chat-input-area, .chat-input-area) {
     --edge-taper: var(--edge-length);
 }
@@ -12975,7 +12957,6 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
     bottom: 0;
     height: calc(100% - var(--edge-row-measured, var(--composer-air, 24px)) - var(--edge-shorten, 0px));
 }
-:where(html:not([data-telegram-fullscreen])) body.keyboard-open :is(#chat-input-area, .chat-input-area) > .room-edge { display: none; }
 /* A room bar's capsules are the composer chips' glass in the dark theme (the capsule's veil over a blur of what passes
    under it), on the desk as on a phone; light keeps white capsules at the top as at the bottom. Panic keeps its ink
    readable on the glass over the reddest card (about 5:1 measured): a lighter ink over the glass with a light veil
@@ -13036,15 +13017,6 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
    Telegram's row. Keyed on the row itself, not on Back's flag, so nothing jumps while a layer closes. */
 html[data-telegram-fullscreen="active"][data-layout="stack"] .project-panel-close { display: none; }
 html[data-telegram-fullscreen="active"][data-layout="stack"] .nav-drawer-close { display: none; }
-/* While typing in Telegram the composer drops its reading air and the feed's end clears the measured composer. */
-html[data-telegram-fullscreen][data-layout="stack"] body.keyboard-open :is(#chat-input-area, .chat-input-area) {
-    --composer-air: var(--composer-typing-pad, var(--space-2));
-    padding-top: var(--composer-air);
-    padding-bottom: var(--composer-typing-pad, var(--space-2));
-}
-html[data-telegram-fullscreen][data-layout="stack"] body.keyboard-open :is(#chat-messages, .chat-messages)::after {
-    flex-basis: calc(var(--chat-composer-height, 92px) - var(--chat-feed-gap));
-}
 /* The work list and the consciousness sheet opened from its row hang under Telegram's row at the page's width, as the
    list hangs under the page's own bar on a phone (consciousness.css would end the sheet under Panic). */
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .rw-shade-anchor > .rw-surface {

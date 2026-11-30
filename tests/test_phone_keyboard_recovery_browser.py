@@ -1294,17 +1294,57 @@ def test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up(sh
     assert rested['focused'] and not rested['keyboard'] and rested['sheetHeight'] > 0, rested
     assert raised['focused'] and raised['keyboard'] and raised['sheetHeight'] > 0, raised
     assert 0 <= rested['fromBar'] <= 16, ('rested: the sheet floats a step under the floating bar', rested)
-    if fullscreen:
-        assert raised['barFlow'] == 'absolute', raised
-        assert abs(raised['fromBar'] - rested['fromBar']) <= 1, (rested, raised)
-    elif room == 'project':
-        assert raised['barFlow'] == 'relative', raised
-        assert 0 <= raised['gap'] <= 16 and abs(raised['fromBar']) <= 16, \
-            ('keyboard up: a full bar of extra gap is the #3653 bug', raised)
-    else:
-        assert raised['barFlow'] == 'relative', raised
-        # The short viewport can shrink the bar itself; keep Find's gap from its lower edge.
-        assert abs(raised['fromBar'] - rested['fromBar']) <= 1, (rested, raised)
+    # Typing keeps the room's reading construction in every host (owner 27.11, the keyboard's variant A): the bar still
+    # floats and Find keeps its step under it, never a full bar of extra gap (the #3653 bug); the short viewport can
+    # shrink the bar itself, so the step is read from its lower edge.
+    assert raised['barFlow'] == 'absolute', raised
+    assert abs(raised['fromBar'] - rested['fromBar']) <= 1, (rested, raised)
+
+
+# The typing room read at its newest message: its bar and composer, the feed they float over, the composer's edge.
+TYPING_ROOM = """id => {
+    const field = document.getElementById(id), area = field.closest('#chat-input-area, .chat-input-area');
+    const room = field.closest('.project-panel') || document.getElementById('page-chat');
+    const bar = room.querySelector('.project-panel-bar, .chat-page-header');
+    const feed = (field.closest('.chat-instance-panel') || room).querySelector('#chat-messages, .chat-messages');
+    feed.scrollTop = feed.scrollHeight;
+    const box = (el) => el.getBoundingClientRect();
+    const rows = [...feed.querySelectorAll('.chat-bubble')].filter((el) => el.getClientRects().length);
+    return {keyboard: document.body.classList.contains('keyboard-open'), bar: getComputedStyle(bar).position,
+        area: getComputedStyle(area).position, roomTop: box(room).top, feedTop: box(feed).top, barBottom: box(bar).bottom,
+        areaTop: box(area).top, newest: box(rows.at(-1)).bottom, staged: area.querySelectorAll('.attach-badge').length,
+        edges: [...area.querySelectorAll(':scope > .room-edge')].filter((el) => getComputedStyle(el).display !== 'none').length,
+        lines: field.value.split('\\n').length};
+}"""
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shell_ui, project_room):
+    """An open keyboard makes the room shorter and changes nothing else (owner 27.11, the keyboard's variant A): the bar
+    and the composer still float over the feed, which runs to the room's top under the bar, the composer keeps its edge,
+    and the newest message rests just above the composer while it holds a staged file and a draft of three lines."""
+    page = phone(shell_ui, telegram=False)
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history([LONG_LINE] * 12)))
+    page.goto(shell_ui['url'])
+    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
+    field, field_id = room_field(page, project_room)
+    scope = '#project-panel' if project_room else '#page-chat'
+    page.locator(f'{scope} input[type=file]').first.set_input_files(
+        {'name': 'notes.txt', 'mimeType': 'text/plain', 'buffer': b'Notes for the draft.'})
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('window.__viewport(508)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    typing = page.evaluate(TYPING_ROOM, field_id)
+    name = f'typing-floating-room-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    facts(name, typing)
+    shot(page, name, {'x': 0, 'y': 0, 'width': 390, 'height': 508})
+    assert typing['keyboard'] and typing['staged'] == 1 and typing['lines'] == 3, typing
+    assert typing['bar'] == 'absolute' and typing['area'] == 'absolute', ('both still float', typing)
+    assert typing['feedTop'] <= typing['roomTop'] + 1 < typing['barBottom'], ('the feed runs under the bar', typing)
+    assert typing['edges'] == 3, ("the composer keeps its edge's three layers", typing)
+    assert abs(typing['newest'] - typing['areaTop']) <= 1.5, ('the newest message rests just above the composer', typing)
 
 
 CAP = """id => { const f = document.getElementById(id); return {height: f.getBoundingClientRect().height,
