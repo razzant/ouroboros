@@ -2319,6 +2319,14 @@ def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):
         rest(page)
         page.evaluate(FRAMES)
         facts['uncovered'] = page.evaluate(PLACED)
+        # Again: the Project's room is kept from its first visit, so nothing of it is drawn anew; only the end of its
+        # slide says it now lies over Main's search.
+        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECTS[0])
+        page.wait_for_function("() => { const p = document.getElementById('project-panel'); return p.classList.contains('open')"
+                               " && !p.getAnimations().some((a) => a.playState === 'running'); }")
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['covered_again'] = page.evaluate(PLACED)
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
@@ -2327,28 +2335,41 @@ def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):
     assert covered['sheet'] and _crossing(covered['panel'], covered['sheet']), ("the case: Main's search under the Project", facts)
     assert covered['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('a covered sheet holds nothing', facts)
     assert facts['uncovered']['stack']['top'] >= facts['uncovered']['sheet']['bottom'], ('below it again once seen', facts)
+    assert facts['covered_again']['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('covered again: nothing held', facts)
 
 
-@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
-def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back(toast_ui, tmp_path, reduce):
-    """A notice that arrives while the phone's drawer makes the room inert stands at its corner; once Back returns the
-    room, it stands below the room's open search, whose close it never covers (toast.js re-reads a layer's inert, the
-    one sign of the room's return when reduced motion slides nothing)."""
+# A modal layer pushed and removed through the page's own layer stack (layers.js, as the drawer's owner does) with no
+# motion of its own: the room's inert comes and goes and nothing else moves.
+STILL_LAYER = {'push': "() => window.__ouroLayers.push({ id: 'still', el: document.getElementById('primary-sidebar'), onClose() {} })",
+               'back': "() => window.__ouroLayers.remove('still')"}
+
+
+@pytest.mark.parametrize('layer', ['drawer', 'still'])
+def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back(toast_ui, tmp_path, layer):
+    """A notice that arrives while the phone's drawer (or any modal layer) makes the room inert stands at its corner;
+    once Back returns the room, it stands below the room's open search, whose close it never covers (toast.js re-reads
+    a layer's inert, the one sign of the room's return where nothing slides)."""
     page = _room(toast_ui, 390, 844)
-    if reduce:
-        page.emulate_media(reduced_motion='reduce')
-    name = f'toast-after-drawer-{"reduced" if reduce else "motion"}-{toast_ui["engine"]}'
+    name = f'toast-after-drawer-{layer}-{toast_ui["engine"]}'
     facts = {}
     try:
         _search(page)
-        page.locator('[data-mobile-nav-toggle]:visible').first.click()
-        page.wait_for_function("() => window.__ouroLayers.top() === 'drawer'")
+        if layer == 'drawer':
+            page.locator('[data-mobile-nav-toggle]:visible').first.click()
+        else:
+            page.evaluate(STILL_LAYER['push'])
+        page.wait_for_function("(id) => window.__ouroLayers.top() === id && document.querySelector('#page-chat').closest('[inert]')",
+                               arg=layer)
         rest(page)
         _notice(page, 'A page notice.')
         page.evaluate(FRAMES)
         facts['drawer'] = page.evaluate(PLACED)
-        page.keyboard.press('Escape')
-        page.wait_for_function("() => window.__ouroLayers.top() !== 'drawer' && !document.querySelector('#page-chat').closest('[inert]')")
+        if layer == 'drawer':
+            page.keyboard.press('Escape')
+        else:
+            page.evaluate(STILL_LAYER['back'])
+        page.wait_for_function("(id) => window.__ouroLayers.top() !== id && !document.querySelector('#page-chat').closest('[inert]')",
+                               arg=layer)
         rest(page)
         page.evaluate(FRAMES)
         facts['back'] = page.evaluate(PLACED)
