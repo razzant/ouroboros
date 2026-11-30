@@ -7903,7 +7903,10 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     line-height: var(--line-title);
     overflow-wrap: anywhere;
 }
-button.skills-card-name { cursor: pointer; }
+/* A name that opens its sheet ends in a ›, which takes no room on the name's lines: out of the flow, it stands just
+   after the last letter, in the room the name keeps at its end (its gap and half an em, about a ›'s width), so a
+   wrapped name never leaves it alone on a line. */
+button.skills-card-name { cursor: pointer; padding-inline-end: calc(var(--space-1) + 0.5em); }
 .skills-card-name:focus-visible,
 .skills-read-more:focus-visible,
 .skills-mark:focus-visible,
@@ -7914,7 +7917,7 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
-.skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
+.skills-card-name-more { position: absolute; margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
     align-items: center;

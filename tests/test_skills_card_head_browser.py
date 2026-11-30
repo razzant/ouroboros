@@ -382,17 +382,29 @@ def test_under_a_finger_a_wrapped_name_keeps_the_switch_and_menu_on_its_first_li
             skills.close(browser)
 
 
-# A wrapped name's last line and its "›", in the reading direction set on the page.
+# A wrapped name's last line and its "›", in the reading direction set on the page, read at every length from the
+# card's name to one that takes another line: every way the last line can fill, whatever the engine's font (a name
+# whose last line fills was where the › fell alone onto a line of its own).
 NAME_LINES = """dir => {
     document.documentElement.dir = dir;
     const name = document.querySelector('.skills-card[data-skill="a_skill_whose_name_is_long_enough_to_wrap"] .skills-card-name');
-    const words = document.createRange();
-    words.selectNodeContents(name.querySelector('[data-i18n-authored]'));
-    const lines = [...words.getClientRects()], box = name.getBoundingClientRect();
-    const more = name.querySelector('.skills-card-name-more').getBoundingClientRect(), last = lines.at(-1);
-    return dir === 'rtl'
-        ? {lines: lines.length, start: box.right - last.right, gap: last.left - more.right}
-        : {lines: lines.length, start: last.left - box.left, gap: more.left - last.right};
+    const words = name.querySelector('[data-i18n-authored]'), text = words.textContent;
+    const read = () => {
+        const range = document.createRange();
+        range.selectNodeContents(words);
+        const lines = [...range.getClientRects()], box = name.getBoundingClientRect(), last = lines.at(-1);
+        const more = name.querySelector('.skills-card-name-more').getBoundingClientRect(), middle = more.top + more.height / 2;
+        return {length: words.textContent.length, lines: lines.length, line: middle > last.top && middle < last.bottom,
+            ...(dir === 'rtl' ? {start: box.right - last.right, gap: last.left - more.right}
+                : {start: last.left - box.left, gap: more.left - last.right})};
+    };
+    const seen = [read()];
+    while (seen.at(-1).lines === seen[0].lines && seen.length <= text.length) {
+        words.textContent += 'x';
+        seen.push(read());
+    }
+    words.textContent = text;
+    return seen;
 }"""
 
 
@@ -406,9 +418,12 @@ def test_a_wrapped_name_starts_on_its_reading_side_with_its_arrow_after_it(skill
         page.goto(URL, wait_until="domcontentloaded")
         page.locator('.skills-card[data-skill="notes"]').wait_for()
         for direction in ("ltr", "rtl"):
-            facts = page.evaluate(NAME_LINES, direction)
-            # Each line of a wrapped name starts at the name's reading start; the › follows its last word, a gap apart.
-            assert facts["lines"] > 1 and abs(facts["start"]) <= 1 and facts["gap"] >= 2, (direction, facts)
+            walk = page.evaluate(NAME_LINES, direction)
+            assert walk[0]["lines"] > 1 and walk[-1]["lines"] > walk[0]["lines"], ("the walk fills a whole line", direction, walk)
+            # Each line of a wrapped name starts at the name's reading start; the › follows its last word on that
+            # word's line, a gap apart.
+            apart = [facts for facts in walk if not (abs(facts["start"]) <= 1 and facts["line"] and facts["gap"] >= 2)]
+            assert not apart, (direction, apart)
     finally:
         if skills:
             skills.close(browser)
