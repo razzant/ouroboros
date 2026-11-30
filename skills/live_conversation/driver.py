@@ -581,11 +581,15 @@ class _Call:
         text = take() if take is not None and self.told_beyond != self.conversation else None
         if text is None:
             return
-        await self.host.record_fact(text)
+        await self.tell(text)
         self.told_beyond = self.conversation  # after the record: a cancelled one is told again
+        self.delivery_due.set()
+
+    async def tell(self, text):
+        """One host fact: in the room's record first, then owed silently to the serving connection."""
+        await self.host.record_fact(text)
         self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
                                           "_canonical": True})
-        self.delivery_due.set()
 
     async def settle_stale_successor(self):
         """At the quiet commitment point, while this connection still owns its socket (it closes the moment consume
@@ -640,27 +644,20 @@ class _Call:
         return self.provider_closed or bool(getattr(self.session, "language_update_unanswered", False))
 
     async def settle_candidate(self, code=None):
-        """A candidate that failed to open, or that its engine refused before any generation, while this connection
-        serves: the incumbent serves what is owed (natively: it issued it); another candidate is asked only when the
-        structure changes (the latch), so a dead network opens nothing more. A loss of the incumbent itself keeps the
-        compulsory replacement path, and so does an incumbent that cannot serve: an unanswered language update holds
-        every write behind it. A promised catalogue or language list stays armed: the next completed answer asks a fresh
-        connection for it again, and the mind is told so once, in the room's record."""
+        """A failed candidate while this connection serves: it serves what is owed; another candidate is asked only when
+        the structure changes (the latch); a promised catalogue or language list stays armed for the next completed
+        answer, and the mind is told once, in the room's record. An incumbent that cannot serve keeps its switch."""
         if self.cannot_serve():
             return
-        self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
-        self.failed_preparation_snapshot = self.snapshot()  # now: an answer completed while it failed already counts
+        self.latch()  # held while its facts are recorded; stamped again once they are
         self.renewing = self.resume = False
         self.renewal_deadline = None
         self.host.state.pop('refit', None)
         self.tool_refit.clear()
         if code in TOLD_REFUSALS and (self.conversation, code) not in self.told_refusals:
-            self.told_refusals.add((self.conversation, code))
-            text = (f"A fresh connection for this call could not open: {TOLD_REFUSALS[code]}. This connection keeps "
-                    "serving; the call ends only when it does.")
-            await self.host.record_fact(text)
-            self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
-                                              "_canonical": True})
+            await self.tell(f"A fresh connection for this call could not open: {TOLD_REFUSALS[code]}. This connection "
+                            "keeps serving; the call ends only when it does.")
+            self.told_refusals.add((self.conversation, code))  # after the record: a cancelled one is told again
         waiting = [what for what, pending in (
             ("the tool catalog I asked for", self.session is not None and list(self.host.schemas) != list(self.serving_catalog())),
             ("the recorded recognition languages", self.host.state.get("recognition", ()) != self.host.state.get("languages", ())))
@@ -668,14 +665,19 @@ class _Call:
         if waiting:
             self.host.state["refit_after_answer"] = True
             if self.told_waiting != (self.conversation, tuple(waiting)):
+                await self.tell(f"The fresh connection that would carry {' and '.join(waiting)} could not open; this "
+                                "connection keeps its earlier setting, and after the next completed answer the host asks "
+                                "a fresh one again.")
                 self.told_waiting = (self.conversation, tuple(waiting))
-                text = (f"The fresh connection that would carry {' and '.join(waiting)} could not open; this connection "
-                        "keeps its earlier setting, and after the next completed answer the host asks a fresh one again.")
-                await self.host.record_fact(text)
-                self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
-                                                  "_canonical": True})
+        if self.cannot_serve() or self.hub.closed or self.hub.ended_by_owner:
+            return  # a loss or End during the record owns the transition
+        self.latch()  # the recorded facts are part of the structure it is latched against
         self.release_first = bool(self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
+
+    def latch(self):
+        self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
+        self.failed_preparation_snapshot = self.snapshot()
 
     def settling(self):
         """A refused candidate still being settled (its rollback awaited): a request now could only mark a renewal that no

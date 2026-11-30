@@ -688,3 +688,48 @@ def test_a_ready_candidates_reader_refusal_follows_the_same_rule_and_keeps_its_c
             assert len(host.messages) - before == 1, "the reader's code reached the settlement"
     asyncio.run(exercise())
 
+
+def test_a_settlement_latches_after_its_fact_is_recorded_and_a_cancelled_fact_is_told_again(host_world):
+    """The fact a settlement records is part of the structure it latches (EDGEREV2 Carbon F2, Neon F5): on a host judged
+    by revision the recorded fact no longer unlatches it at once. A record cancelled midway marks nothing told, so the
+    next settlement in the same conversation tells it; a loss during the record owns the transition."""
+    host = host_world.host
+
+    async def exercise():
+        call = _call(host)
+        call.snapshot = lambda: None  # a host without a structural snapshot: the revision is the judge
+        await call.settle_candidate("rate_limit")
+        call.release_first = False  # its delivery pass has run
+        assert call.request_renewal() is False, "the recorded fact did not unlatch it"
+
+        call = _call(host)
+        entered, release = asyncio.Event(), asyncio.Event()
+        record = host.record_fact
+
+        async def held(text):
+            entered.set()
+            await release.wait()
+            await record(text)
+        host.record_fact = held
+        settling = asyncio.create_task(call.settle_candidate("engine_unavailable"))
+        await entered.wait()
+        settling.cancel()
+        await asyncio.gather(settling, return_exceptions=True)
+        assert not call.told_refusals, "a cancelled fact is not marked told"
+        release.set()
+        host.record_fact = record
+        before = len(host.messages)
+        await call.settle_candidate("engine_unavailable")
+        assert len(host.messages) - before == 1 and call.told_refusals
+
+        call = _call(host)
+
+        async def lost_meanwhile(text):
+            call.lost_connection(resuming=True)
+            await record(text)
+        host.record_fact = lost_meanwhile
+        call.delivery_due.clear()
+        await call.settle_candidate("authentication")
+        host.record_fact = record
+        assert (call.renewing, call.resume) == (True, True) and not call.release_first
+    asyncio.run(exercise())
