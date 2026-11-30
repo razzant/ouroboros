@@ -974,10 +974,12 @@ def _run_texts(root: Any, publisher: str, run: Mapping[str, Any], cache: dict, *
     output = run.get("staged_output") if isinstance(run.get("staged_output"), Mapping) else {}
     whole = str(output.get("sha256") or "") if output.get("complete") is True else ""
     covered = ""  # the report the complete saved output was collected from, once that output was read
+    read = set()  # one saved output kept for two observations is one text
     for kind, ref, role, later in sorted(refs, key=lambda item: item[0] == "report"):  # outputs first
         sha = str(ref["sha256"])
-        if kind == "report" and sha == covered:
+        if (kind == "report" and sha == covered) or (kind == "output" and sha in read):
             continue
+        read.add(sha)
         source = _RUN_TEXT_SOURCES[kind, role] + (_after_snapshot_suffix(ref, receipt) if later else "")
         if not isinstance(current, dict):
             yield f"The text from {source} could not be read: the task that saved it is not readable.", "", ""
