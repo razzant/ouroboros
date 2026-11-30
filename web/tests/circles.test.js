@@ -207,6 +207,59 @@ test('the page measures an open circle\'s words, keeps More or Less per circle a
     assert.ok(observer.disconnected >= 1 && observer.targets.length === 0, 'the page lets go of the words it watched');
 });
 
+test('new words, saved here or written elsewhere, open folded and are measured again; the same words keep More or Less', async (t) => {
+    const observers = [];
+    const priorObserver = globalThis.ResizeObserver, priorStyle = globalThis.getComputedStyle;
+    globalThis.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
+        observe(target) { this.targets.push(target); }
+        disconnect() { this.targets = []; }
+    };
+    globalThis.getComputedStyle = () => ({ lineHeight: '21px', getPropertyValue: (name) => (name === '--circle-words-lines' ? ' 3' : '') });
+    t.after(() => { globalThis.ResizeObserver = priorObserver; globalThis.getComputedStyle = priorStyle; });
+    const long = 'Help the team by the facts. '.repeat(12).trim();
+    const answer = (text, revision) => ({ ...RESPONSE, circles: [{ ...RESPONSE.circles[0], text, revision }, RESPONSE.circles[1]] });
+    const view = page(t, { response: answer(long, 3), writes: { updateCircle: async (id, change, revision) => ({ ...team, ...change, revision: revision + 1 }) } });
+    await settled();
+    const [observer] = observers;
+    const words = () => view.body.querySelector('[data-circle-words="team"]');
+    const door = () => view.body.querySelector('[data-circles-act="more"][data-circle="team"]');
+    const measure = (height) => {
+        const node = words();
+        Object.assign(node, { clientHeight: node.hasAttribute('data-unfolded') ? height : Math.min(height, 63), scrollHeight: height });
+        observer.callback(observer.targets.filter((target) => target === node).map((target) => ({ target })));
+    };
+    const opened = async () => { measure(147); await view.press('[data-circles-act="more"][data-circle="team"]'); assert.equal(door().textContent, 'Less'); };
+    const fresh = (why) => {
+        assert.ok(!words().hasAttribute('data-unfolded'), `${why}: never open by an earlier More`);
+        assert.equal(door().textContent, 'More', why);
+    };
+    await opened();
+    await view.controller.refresh();  // the same words: still open, with Less (a repaint)
+    assert.ok(words().hasAttribute('data-unfolded') && door().textContent === 'Less');
+    // Written elsewhere (the agent rewrote the rule): the new words open folded, measured again.
+    view.serve(answer(`${long} Keep the books.`, 4));
+    await view.controller.refresh();
+    fresh('words written elsewhere');
+    measure(168);
+    assert.ok(words().hasAttribute('data-fold-clipped') && !door().hidden, 'measured long: folded, with More');
+    // Saved here, shorter: no Less carried over, and measured within three lines no fold, no More, no foot.
+    await opened();
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    await view.type('team:text', 'Help the team.');
+    view.serve(answer('Help the team.', 5));
+    await view.press('[data-circles-act="save"][data-circle="team"]');
+    fresh('shorter words saved here');
+    measure(21);
+    assert.ok(!words().hasAttribute('data-fold-clipped') && door().hidden && door().parentElement.hidden);
+    // Saved long again: folded, as any new words.
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    await view.type('team:text', long);
+    view.serve(answer(long, 6));
+    await view.press('[data-circles-act="save"][data-circle="team"]');
+    fresh('long words saved again');
+});
+
 test('the directory: places grouped by their circle in the owner\'s order; a lost circle\'s place is in no circle', () => {
     const { groups, unassigned } = groupPlaces(VIEW.circles, VIEW.places);
     assert.deepEqual(groups.map(({ circle, places }) => [circle.id, places.map((p) => p.id)]), [['team', ['alpha', 'beta']], ['home', []]]);

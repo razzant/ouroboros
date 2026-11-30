@@ -191,7 +191,8 @@ export function circleFoldHtml(circle, places, ui = {}, statuses = {}) {
     const words = editing
         ? circleEditorHtml(circle.id, { name: drafts[`${circle.id}:name`] ?? circle.name, text: drafts[`${circle.id}:text`] ?? circle.text,
             model: drafts[`${circle.id}:model`] ?? circle.model }, { saved: true, busy: ui.busy, models: ui.models, catalog: ui.catalog, modelsFailed: ui.modelsFailed, own })
-        : `<div class="circle-words">${circleWordsHtml(circle, { long: ui.long?.has(circle.id), unfolded: ui.unfolded?.has(circle.id) })}${own
+        : `<div class="circle-words">${circleWordsHtml(circle, { long: ui.long?.get(circle.id) === circle.text,
+            unfolded: ui.unfolded?.get(circle.id) === circle.text })}${own
             ? `<p class="consciousness-copy" data-circle-own-models>${escapeHtml(own)}</p>` : ''}
             <div class="place-sheet-actions">${actButton('edit', tr('circles.edit', 'Edit'), `data-circle="${id}"`, 'btn-ghost')}${actButton('add-place', tr('circles.add_place', 'Add a place'), `data-circle="${id}"`)}</div>
         </div>`;
@@ -283,9 +284,10 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
         openWork: (place, options) => openSheet(place, { ...options, circles: view?.circles || null,
             openRoom: { room_chat_id: place.peerWork.roomChatId, work: { ...place.peerWork } } }) });
     // One circle open at a time; the first one opens on the first visit. A circle's words that run past three lines
-    // (`long`) and those the owner opened with More (`unfolded`) are kept by its id, so every repaint draws them so.
+    // (`long`) and those the owner opened with More (`unfolded`) are kept by its id with the words they were, so every
+    // repaint draws them so, and new words (saved here or elsewhere) open folded and are measured again.
     const ui = { open: '', opened: false, editing: '', drafts: {}, creating: false, status: {}, busy: false, models: null, modelsFailed: false,
-        long: new Set(), unfolded: new Set() };
+        long: new Map(), unfolded: new Map() };
     let view = null, readError = '', generation = 0, behind = false;
     let disposeChoosers = () => {}, modelsAsked = false, destroyed = false;
     // The connectors' status (the account's own name for a whole-account place), read once per declared route: each
@@ -320,11 +322,11 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
     const nextFrame = (draw) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(draw) : draw());
     const wordsSizes = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => entries.forEach(({ target: words }) => {
         if (!words.isConnected || !words.clientHeight) return;
-        const style = getComputedStyle(words), id = words.dataset.circleWords;
+        const style = getComputedStyle(words), id = words.dataset.circleWords, text = circleById(id)?.text;
         const long = words.scrollHeight > parseFloat(style.lineHeight) * parseFloat(style.getPropertyValue('--circle-words-lines')) + 1;
-        if (long) ui.long.add(id); else ui.long.delete(id);
+        if (long) ui.long.set(id, text); else ui.long.delete(id);
         nextFrame(() => {
-            words.toggleAttribute('data-fold-clipped', long && !ui.unfolded.has(id));
+            words.toggleAttribute('data-fold-clipped', long && ui.unfolded.get(id) !== text);
             const more = words.parentElement.querySelector('[data-circles-act="more"]');
             more.hidden = !long;
             more.parentElement.hidden = !long && !more.nextElementSibling;  // the owner's short words have no foot at all
@@ -533,8 +535,8 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
         if (act === 'add-place') { telegramSetup = null; addPlace(circle); return; }
         if (!circle) return;
         if (act === 'more') {  // More: the words whole in place, read from where they start; Less: folded, More back in sight
-            const folding = ui.unfolded.delete(circle.id);
-            if (!folding) ui.unfolded.add(circle.id);
+            const folding = ui.unfolded.get(circle.id) === circle.text;
+            if (folding) ui.unfolded.delete(circle.id); else ui.unfolded.set(circle.id, circle.text);
             paint();
             if (folding) body.querySelector(focusKeyOf(button))?.scrollIntoView?.({ block: 'nearest' });
             return;
