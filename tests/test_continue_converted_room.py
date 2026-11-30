@@ -20,6 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import store
+
 from tests._budget_pause_exact_helpers import _install_queue
 
 
@@ -150,6 +152,8 @@ def test_continue_of_a_converted_task_admits_its_new_root_in_the_converted_room(
     assert (bound["project_id"], bound["project_chat_id"]) == (pid, chat)
     assert bound["source_ref"] == predecessor_binding["source_ref"] == worker_task["origin_message_ref"]
     assert bound["source_text"] == TEXT
+    with store.open_store(host.root, write=False) as txn:  # the one opening, kept once for both bindings
+        assert txn.conn.execute("SELECT count(*) FROM binding_texts").fetchone()[0] == 1
     assert _room_of(host, successor, row) == {"live": chat, "late": chat, "child": chat, "tree": chat,
                                               "delivery": chat}
     # Only the room moved: folder, owner words/ref, money and identity are the predecessor's.

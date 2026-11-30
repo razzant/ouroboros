@@ -63,6 +63,20 @@ def test_sql_denials_and_working_select(ctx, query):
         assert txn.load("caller")["result"] == "body only"
 
 
+def test_the_bindings_notice_source_reads_text_and_exact_bytes_in_one_result(ctx):
+    """The history omission notice's source: the room's retained openings selected directly. A valid UTF-8 opening
+    reads as its text and one whose bytes are not (a POSIX name byte) as its exact hex, in the same result."""
+    from tests._bindings import save_bindings
+
+    ref = {"chat_id": 1, "client_message_id": "c", "ts": "2026-12-01T00:00:00Z", "text_sha256": "0" * 64}
+    save_bindings(ctx.drive_root, {"bindings": {
+        task: {"task_id": task, "project_id": "alpha", "project_chat_id": 7, "source_ref": ref, "source_text": text}
+        for task, text in (("words", "Do it now"), ("bytes", "name \udcff"))}})
+    rows = run(ctx, "SELECT b.task_id, t.text FROM task_bindings b JOIN binding_texts t ON t.digest=b.text_digest "
+                    "WHERE b.project_chat_id=7 ORDER BY b.task_id")["data"]["rows"]
+    assert rows == [["bytes", {"hex": "6e616d6520edb3bf"}], ["words", "Do it now"]]
+
+
 @pytest.mark.parametrize(("query", "message", "snapshot", "db"), [
     ("DELETE FROM meta", "not authorized", False, "current"),
     ("SELECT )", 'near ")": syntax error', True, "money"),

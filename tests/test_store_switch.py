@@ -326,7 +326,7 @@ def test_the_seam_exports_consumes_the_intent_retires_the_store_and_only_then_sw
     assert receipt(root)["switched"]["ok"] is True
     phases = [row["phase"] for row in rows(root / "logs" / "supervisor.jsonl", "storage_switch")]
     assert phases == ["preflight", "exporting", "money", "handles", "threads", "dialogue", "wake_transitions",
-                      "switching", "switched"]
+                      "bindings", "switching", "switched"]  # the target lacks the bindings reader too
     assert json.loads((root / store_switch.PROGRESS_REL).read_text(encoding="utf-8"))["phase"] == "switched"
     assert store_switch.resume_pending_switch(root, repo_dir=repo) == {"status": "nothing_pending"}
     # the child drive's store and its own child's were retired with the canonical one
@@ -827,3 +827,131 @@ def test_store_roundtrip_preserves_discovery_of_managed_releases(switch_root, ta
     assert any(row.get("import_key") == "k-restored" and row["outcome"] == "released"
                for row in report.get("observed", [])), repr(report)
     assert not current.marks(root, owner).get("managed_imports")
+
+
+# ---- task bindings: a store hand-off step for a target without their reader (store_bindings) ------------------------
+
+def _bound_root(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A root whose published store holds one task binding."""
+    from ouroboros import projects_registry
+
+    root = tmp_path / "data"
+    projects_registry.bind_task_to_project(root, "t1", "alpha", origin={"absent": "system"})
+    return root
+
+
+def test_a_door_hands_the_bindings_over_and_withdraws_its_export_when_the_switch_is_unapplied(target_repo, tmp_path,
+                                                                                            monkeypatch):
+    """A target without the bindings reader gets the schema-1 file before the reset; a refused hand-off leaves the
+    running body's bindings readable, removes the door's own file and opens binds again; a reset that runs keeps the
+    file for the older body. The missing reader is never a need (the safe-restart fallback refuses on any need)."""
+    from ouroboros import projects_registry, store_bindings
+
+    repo, _old, new = target_repo
+    root = _bound_root(tmp_path)
+    assert store_switch.lacks_bindings_reader(repo, new) is True and "bindings" not in store_switch.switch_needs(repo, new)
+    resets = []
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store_switch, "_hand_off_stores", lambda _root: "the store is busy")
+        refused = store_switch.switch_or_reset(root, repo, target_sha=new, target_ref="v-new", reason="test",
+                                               door="ui_rollback", reset=lambda: resets.append(1) or (True, "reset"))
+    assert refused.ok is False and resets == [] and not store_bindings.legacy_path(root).exists()
+    assert projects_registry.bind_task_to_project(root, "t2", "alpha", origin={"absent": "system"})["task_id"] == "t2"
+    assert list(store_bindings.projection(root)) == ["t1", "t2"], "the running body's bindings stay readable"
+    assert store_switch.switch_or_reset(root, repo, target_sha=new, target_ref="v-new", reason="test",
+                                        door="ui_rollback", reset=lambda: (True, "reset done")) == (True, "reset done", False)
+    handed = json.loads(store_bindings.legacy_path(root).read_text(encoding="utf-8"))
+    assert list(handed["bindings"]) == ["t1", "t2"] and handed["_schema_version"] == 1
+
+
+@pytest.mark.parametrize("door", ["ui_rollback", "vcs_rollback", "update_replace", "boot_smoke_rollback",
+                                  "safe_restart_fallback"])
+def test_every_door_refuses_a_failed_bindings_export_and_proceeds_without_bindings(target_repo, tmp_path, monkeypatch,
+                                                                                   door):
+    """A failed export of existing bindings is a refused store hand-off at every door, the automatic ones included
+    (their message names Restore): an older body that read none would deliver into the original room. A root without
+    a store has nothing to export and proceeds, creating nothing."""
+    from ouroboros import store_bindings
+
+    repo, _old, new = target_repo
+    root, resets = _bound_root(tmp_path), []
+
+    def broken(*_args, **_kwargs):
+        raise OSError("no space left on device")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store_bindings, "export_for_older_body", broken)
+        refused = store_switch.switch_or_reset(root, repo, target_sha=new, target_ref="v-new", reason="test", door=door,
+                                               reset=lambda: resets.append(door) or (True, "reset"))
+    assert refused.ok is False and resets == [] and "task bindings" in refused.message
+    assert ("Restore" in refused.message) == (door in ("boot_smoke_rollback", "safe_restart_fallback"))
+    empty = tmp_path / "empty"
+    (empty / "state").mkdir(parents=True)
+    assert store_switch.switch_or_reset(empty, repo, target_sha=new, target_ref="v-new", reason="test", door=door,
+                                        reset=lambda: (True, "reset")) == (True, "reset", False)
+    assert not store_bindings.legacy_path(empty).exists() and store.probe(empty)[0] == "absent"
+
+
+def test_the_seam_exports_the_bindings_before_the_store_retires_and_the_return_merges_them(switch_root, target_repo):
+    """A storeless target: the seam writes the bindings file (a receipt step) before the store is retired; the older
+    body extends it; the next boot of this body imports the facts and merges the file, which it then archives."""
+    from ouroboros import projects_registry, store_bindings, store_import
+
+    repo, old, _new = target_repo
+    projects_registry.bind_task_to_project(switch_root, "t1", "alpha", origin={"absent": "system"})
+    intent(switch_root, old)
+    outcome = store_switch.run_switch_seam(switch_root, repo_dir=repo, owner=Owner(repo))
+    assert outcome["status"] == "switched", outcome
+    step = receipt(switch_root)["steps"]["bindings"]
+    assert step["status"] == "completed" and step["rows"] == 1 and state(switch_root)["retired_facts"]
+    legacy = store_bindings.legacy_path(switch_root)
+    data = json.loads(legacy.read_text(encoding="utf-8"))
+    data["bindings"]["older"] = {"task_id": "older", "project_id": "alpha", "project_chat_id": data["bindings"]["t1"][
+        "project_chat_id"], "bound_at": "2026-12-01T00:00:00Z", "origin_absent": "system"}
+    legacy.write_text(json.dumps(data), encoding="utf-8")  # the older body bound one more task
+    store_bindings.forget(switch_root)
+    store_import.ensure_current_store(switch_root)  # the return: the facts come back from the export
+    merged = store_bindings.import_legacy(switch_root)
+    assert merged["state"] == "done" and merged["inserted"] == 2 and step["sha256"] in merged["merged_exports"]
+    assert list(store_bindings.projection(switch_root)) == ["t1", "older"] and not legacy.exists()
+
+
+def test_a_missing_return_after_the_store_retired_stays_unavailable(switch_root, target_repo):
+    """The switch receipt expects the bindings file back; a rebuilt store never publishes an empty table over it."""
+    from ouroboros import projects_registry, store_bindings, store_import
+
+    repo, old, _new = target_repo
+    projects_registry.bind_task_to_project(switch_root, "t1", "alpha", origin={"absent": "system"})
+    intent(switch_root, old)
+    assert store_switch.run_switch_seam(switch_root, repo_dir=repo, owner=Owner(repo))["status"] == "switched"
+    store_bindings.legacy_path(switch_root).unlink()
+    store_bindings.forget(switch_root)
+    store_import.ensure_current_store(switch_root)
+    assert store_bindings.import_legacy(switch_root)["state"] == "owed"
+    with pytest.raises(store.StoreMigrating):
+        store_bindings.projection(switch_root)
+    assert "retired store" in store_bindings.owed_notice(switch_root)
+
+
+def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_repo, tmp_path, monkeypatch):
+    """No door recorded an intent and HEAD already names a tree without the bindings reader: the still-running body
+    writes the file before the older one starts; a failure is recorded loudly (it cannot hold that start)."""
+    from ouroboros import store_bindings
+
+    repo, _old, new = target_repo
+    root = _bound_root(tmp_path)
+    git(repo, "checkout", "-q", "--detach", new)
+    census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
+    outcome = store_switch.switch_at_restart(root, repo, census)
+    assert outcome["status"] == "no_intent" and outcome["bindings"]["status"] == "completed", outcome
+    assert list(json.loads(store_bindings.legacy_path(root).read_text(encoding="utf-8"))["bindings"]) == ["t1"]
+    store_bindings.abandon_export(root)
+
+    def broken(*_args, **_kwargs):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(store_bindings, "export_for_older_body", broken)
+    failed = store_switch.switch_at_restart(root, repo, census)
+    assert failed["status"] == "no_intent" and "no space" in failed["bindings_failed"]
+    rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(row.get("type") == "bindings_export_failed" for row in rows)
