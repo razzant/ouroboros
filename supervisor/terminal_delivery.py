@@ -1210,7 +1210,10 @@ def _preview_note_line(preserved_path: str, omitted: int) -> str:
 
 
 def lineage_chat_id(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
-    """The task's OWN lineage chat (project binding first), never owner_chat_id."""
+    """The task's OWN lineage chat (project binding first), never owner_chat_id. Bindings the store cannot read now
+    raise its typed error: the delivery stays owed, never sent to the task's own chat as if unbound."""
+    from ouroboros.store import StoreError
+
     try:
         from ouroboros.projects_registry import project_chat_for_task
 
@@ -1221,9 +1224,11 @@ def lineage_chat_id(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
         ):
             if not candidate:
                 continue
-            bound = int(project_chat_for_task(drive_root, candidate) or 0)
+            bound = int(project_chat_for_task(drive_root, candidate, strict=True) or 0)
             if bound:
                 return bound
+    except StoreError:
+        raise
     except Exception:
         log.debug("terminal-delivery project chat lookup failed", exc_info=True)
     try:

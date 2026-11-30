@@ -468,6 +468,7 @@ def _show_card(ctx: ToolContext, title: str = "", fallback_text: str = "", compo
         return argument_refusal(ctx, "SHOW_CARD_ARG_ERROR", problems, effect=_NOT_SHOWN)
 
     from ouroboros.card_store import CardStoreError, store_app_bytes, write_card
+    from ouroboros.store import StoreError
     from ouroboros.projects_registry import project_chat_for_task_tree
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tools.owner_delivery import UNDELIVERED, UNSUPPORTED_PEER, deliver_owner_event, named_delivery_receipt
@@ -480,10 +481,10 @@ def _show_card(ctx: ToolContext, title: str = "", fallback_text: str = "", compo
         record = write_card(root, chat_id=int(chat_id), task_id=str(getattr(ctx, "task_id", "") or ""),
                             title=title.strip(), fallback_text=fallback_text, kind=kind, body=body,
                             replace=str(replace or ""), same_room=lambda card: project_chat_for_task_tree(
-                                canonical_data_root(ctx), card.get("task_id")) == int(chat_id))
+                                canonical_data_root(ctx), card.get("task_id"), strict=True) == int(chat_id))
     except CardStoreError as exc:
         return argument_refusal(ctx, exc.code, [str(exc)], effect=_NOT_SHOWN)
-    except (OSError, TimeoutError) as exc:
+    except (OSError, TimeoutError, StoreError) as exc:  # a room the bindings cannot name now: nothing replaced
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR",
                                                     text=f"⚠️ The card could not be stored: {exc}"))
     event = {

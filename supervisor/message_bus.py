@@ -1292,14 +1292,21 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             # and every transport alike, whichever producer addressed it. A child row
             # that reached here without its lineage borrows it from the same cached
             # facts (never a result read), so its card nests it live and on replay.
+            # A durable row its producer requires is an effect: a room the store cannot name now raises (the
+            # producer keeps it owed); a live frame or a quiet row keeps its producer's address.
+            durable = require_write and not is_progress
             try:
-                rooms = RoomResolver(DATA_DIR)
+                rooms = RoomResolver(DATA_DIR, current=durable)
                 chat_id = rooms(task_id, meta.get("parent_task_id"), meta.get("root_task_id")) or chat_id
                 lineage = {} if meta.get("parent_task_id") else rooms.lineage(task_id)
                 for key in ("parent_task_id", "root_task_id", "delegation_role"):
                     if lineage.get(key) and not meta.get(key):
                         meta[key] = lineage[key]
-            except Exception:
+            except Exception as exc:
+                from ouroboros.store import StoreError
+
+                if durable and isinstance(exc, StoreError):
+                    raise
                 log.debug("room rule failed for %s; the producer's address stands", task_id, exc_info=True)
 
         if not is_progress and task_id:

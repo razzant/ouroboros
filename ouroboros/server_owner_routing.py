@@ -189,6 +189,7 @@ def _owner_turn_key(ctx: Any, row: Dict[str, Any], meta: Any, chat_id: int) -> s
     and the task's original carrier address identify it. Ordinary room intake excludes moved turns."""
     from ouroboros.conversation_lease import OWNER_CONVERSATION, owner_conversation_key
     from ouroboros.projects_registry import project_chat_for_task
+    from ouroboros.store import StoreError
     from supervisor.conversation_lane import conversation_row
 
     if (row.get("inline_presence") or not conversation_row(meta)
@@ -198,9 +199,12 @@ def _owner_turn_key(ctx: Any, row: Dict[str, Any], meta: Any, chat_id: int) -> s
     if (task.get("admission_author") or {}).get("late_report_ref"):
         return ""  # a subsequent owner message keeps its own full conversation authority
     key = owner_conversation_key(task)
-    if key != f"{OWNER_CONVERSATION}{int(chat_id or 0)}" or project_chat_for_task(ctx.DRIVE_ROOT, str(row["task_id"])):
+    if key != f"{OWNER_CONVERSATION}{int(chat_id or 0)}":
         return ""
-    return key
+    try:  # a turn bound to a Project room, or one whose room cannot be read now, takes no implicit intake
+        return "" if project_chat_for_task(ctx.DRIVE_ROOT, str(row["task_id"]), strict=True) else key
+    except StoreError:
+        return ""
 
 
 def _owner_turn_closed(row: Dict[str, Any], meta: Any, key: str) -> bool:
