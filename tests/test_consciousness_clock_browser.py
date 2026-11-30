@@ -111,3 +111,68 @@ def test_deadline_and_both_lists_refresh_without_reload_or_hover(subscription_ui
     assert "paused" not in page.locator("[data-cx-summary]").inner_text(), "the headline does not say it again"
     assert "Due since" not in page.locator("[data-cx-summary]").inner_text()
     page.evaluate("cx.close(); dash.destroy(); cx.destroy()")
+
+
+# The Shade's own wakes as laid out: the list's box and each row's time, words and result.
+_WAKE_ROWS = """() => {
+    const list = document.querySelector('.cx-shade [data-wakes="own"]');
+    const box = (n) => { const r = n.getBoundingClientRect(); return {x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width}; };
+    return {list: box(list), dir: getComputedStyle(list).direction, rows: [...list.querySelectorAll('.cx-wake')].map((row) => ({
+        time: box(row.querySelector('.cx-wake-time')), text: box(row.querySelector('.cx-wake-text')),
+        outcome: box(row.querySelector('.cx-wake-outcome')), row: box(row),
+        overflow: row.scrollWidth - row.clientWidth}))};
+}"""
+
+
+@pytest.mark.parametrize("width,direction", [(390, "ltr"), (390, "rtl"), (1280, "ltr")])
+def test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words(subscription_ui, width, direction):
+    """In a narrow list (a phone; owner 27.11.2026, #4371 item 9) each of the Shade's own wakes says its time and its
+    result on the first line, at its two ends in the writing direction, and its words take the list's whole width under
+    them, so the next wake shows; a long result wraps at its end inside the row. A wide list keeps one line a wake."""
+    ui = subscription_ui
+    page = ui["new_page"](viewport={"width": width, "height": 844}, has_touch=width < 980)
+    try:
+        page.route("**/wake-rows", lambda route: route.fulfill(content_type="text/html", body=f"""
+            <!doctype html><html data-theme="dark" dir="{direction}"><head><meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <link rel="stylesheet" href="/static/ui.css"><link rel="stylesheet" href="/static/style.css">
+            <link rel="stylesheet" href="/static/room_work.css"><link rel="stylesheet" href="/static/consciousness.css">
+            <style>body{{display:block;margin:0}}#bar{{position:relative}}</style>
+            </head><body><header id="bar" class="chat-page-header app-page-bar">
+            <div class="app-page-title-block">Main</div></header></body></html>"""))
+        page.goto(ui["url"] + "/wake-rows")
+        page.evaluate("""async (width) => {
+            document.documentElement.dataset.layout = width < 980 ? 'stack' : 'docked';
+            const { normalizeConsciousness } = await import('/static/modules/consciousness_api.js');
+            const { createConsciousnessStatus } = await import('/static/modules/consciousness_status.js');
+            const raw = { enabled: true, status: 'sleeping', detail: 'Sleeping until 14:20.',
+                recent_wakes: Array.from({ length: 3 }, (_, n) => ({ task_id: `own-${n}`, cause: 'own', phase: 'done',
+                    summary: `Read the weekly report, kept the notes that matter and wrote down what to check next ${n}.`,
+                    started_at: `2027-01-15T1${n}:00:00Z` })) };
+            window.cx = createConsciousnessStatus({ bar: document.querySelector('#bar'), read: async () => normalizeConsciousness(raw) });
+            cx.update({ bg_consciousness_enabled: true, bg_consciousness_state: raw });
+        }""", width)
+        chip = page.locator(".cx-chip")
+        chip.tap() if width < 980 else chip.click()
+        page.wait_for_function("() => document.querySelectorAll('.cx-shade [data-wakes=own] .cx-wake').length === 3")
+        # A long result, as a translation may make it.
+        page.evaluate("() => { document.querySelector('.cx-shade .cx-wake-outcome').textContent = "
+                      "'Erledigt, ohne Nachricht an jemanden und ohne weitere Schritte'; }")
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        facts = page.evaluate(_WAKE_ROWS)
+        rtl = facts["dir"] == "rtl"
+        assert facts["dir"] == direction, facts
+        for row in facts["rows"]:
+            time, text, outcome, box = row["time"], row["text"], row["outcome"], row["row"]
+            assert row["overflow"] <= 0 and outcome["r"] <= box["r"] + 0.5 and outcome["x"] >= box["x"] - 0.5, (row, facts)
+            if width < 980:
+                assert abs(time["y"] - outcome["y"]) <= 4 and text["y"] >= max(time["b"], outcome["b"]) - 1, ("over the words", row)
+                assert text["w"] >= facts["list"]["w"] - 2, ("the words take the whole width", row, facts["list"])
+                start, end = (time["r"], outcome["x"]) if not rtl else (outcome["r"], time["x"])
+                assert start <= end + 0.5, ("the time at the start, the result at the end", row)
+                assert (time["x"] <= box["x"] + 0.5) if not rtl else (time["r"] >= box["r"] - 0.5), ("the time leads", row)
+            else:
+                assert abs(time["y"] - text["y"]) <= 4 and abs(text["y"] - outcome["y"]) <= 4, ("one line a wake", row)
+                assert text["w"] < facts["list"]["w"] - 40, ("the words between the time and the result", row)
+    finally:
+        page.close()
