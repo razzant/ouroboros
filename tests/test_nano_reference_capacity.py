@@ -247,19 +247,32 @@ def _counter(seen):
 WORK = "Controlled work item.\n" * 40
 
 
-def test_dump_writes_the_fresh_frame_the_ratchet_counts(tmp_path):
-    """--dump (r10): each tokenizer's fresh F as its counter renders it, this machine's strings stood in, no work."""
+def test_dump_writes_the_fresh_frame_the_ratchet_counts(tmp_path, monkeypatch):
+    """--dump (r10; r12, Astra r11 3): each tokenizer's fresh F as the ratchet counts it: its governance prefix (SYSTEM,
+    BIBLE, the Body Map) as sent, a digest in it too, the rest with this machine's strings stood in, no work. A counter
+    of the rendered spaces adds up exactly: the dump's count is the ratchet's F without the machine part."""
+    from ouroboros import context
+
+    read, digest = context._read_governance_source, "ab" * 32
+
+    def with_digest(env, path, fallback=""):  # the Body Map's address carries such a digest on a real install
+        text, source = read(env, path, fallback)
+        return (f"{text}\n\nA governance digest: {digest}." if path == "BIBLE.md" else text), source
+
+    monkeypatch.setattr(context, "_read_governance_source", with_digest)
+
     def count(messages, tools, text=False):
         rendered = json.dumps([messages, tools], ensure_ascii=False)
-        return rendered if text else len(rendered) // 3
+        return rendered if text else rendered.count(" ")
 
-    row = reference.run_profile("wiring", {"fixture": (count, lambda text: len(text) // 3)}, WORK, FIXTURE_SKILL,
+    row = reference.run_profile("wiring", {"fixture": (count, lambda text: text.count(" "))}, WORK, FIXTURE_SKILL,
                                 sizes={}, dump=tmp_path)["fixture"]
     [path] = tmp_path.iterdir()
     dumped = path.read_text(encoding="utf-8")
     assert path.name == "fixture.txt" and json.dumps(WORK)[1:-1] not in dumped
     assert "/ouroboros/repo" in dumped and str(reference.ROOT) not in dumped
-    assert abs(len(dumped) // 3 - (row["F"] - row["frame_parts"]["machine"])) <= 2  # the text the ratchet counts
+    assert dumped.count(" ") == row["F"] - row["frame_parts"]["machine"]  # the text the ratchet counts
+    assert f"A governance digest: {digest}." in dumped  # the governance prefix as sent, its digest never stood in
 
 
 @pytest.mark.parametrize("present", [False, True])
@@ -539,6 +552,9 @@ def _second(counts=(70_914,), **overrides):
     (_second(memory_parts_missing=["marks"]), ["the second start: memory parts not whole in the start: marks"]),
     (_second(()), ["the second start counted [] after a cold count of None"]),
     (_second(cold_count=89_223), ["the second start counted [70914] after a cold count of 89223"]),
+    # r12 (Astra r11, 4): a count of its refused minimum view is a count before its send too
+    (_second(rescue_count=70_716), ["the second start counted [70914] after a cold count of None and a rescue count of "
+                                    "70716"]),
 ])
 def test_a_second_start_plans_with_what_the_first_send_taught(second, expected):
     errors = reference.second_problems({} if second is None else {"second": second})
@@ -585,9 +601,13 @@ def test_a_refusal_for_anything_but_its_size_measures_nothing():
         reference.second_problems({"second": {"sent": 0, "refused": "provider_unavailable", "counts": [], "W": None}})
 
 
-def _profiles(overflow):
+BAND = {"W": 57_378, "work": 0, "work_moved": True, "memory_parts_missing": [],
+        "round": {"rescue_count": 71_371, "counts": [72_121, 57_378], "passes": ["task_input_by_source"], "sent": 1}}
+
+
+def _profiles(overflow, band=BAND):
     """Substituted profile results (Astra r2's probe): every profile fits beside a 30 000-token frame; the start over
-    its memory limit returns ``overflow``."""
+    its memory limit returns ``overflow``, the mark over it (r12) ``band``."""
     from ouroboros.memory_view_legacy import indented
 
     def grown(part, lines):
@@ -602,7 +622,7 @@ def _profiles(overflow):
             row["second"] = {"sent": 1, "counts": [row["W"]], "cold_count": None, "W": row["W"], "work": 15_058,
                              "memory_parts_missing": [], "refused_first": False, "first_count": row["W"]}
         over = not again and not grow and label != "fresh" and not label.endswith("-probe")
-        return {model: dict(overflow if over else row) for model in counters}
+        return {model: dict((band if "-mark-" in label else overflow) if over else row) for model in counters}
 
     return profile
 
@@ -615,6 +635,12 @@ def _profiles(overflow):
     ({"refused": "context_overflow", "W": 60_000}, (2, 2)),  # the word without the numbers that show it
     ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": []}, (0, 1)),  # r11: its work moved
     ({"W": 70_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline"}, (1, 0)),  # it fit
+    # r12 (Astra, Grok, Opus, Neon r11): any other sent request is the lane's failure, never a seen overflow
+    ({"W": 70_000, "work": 15_058, "memory_parts_missing": ["marks"], "index_form": "outline"}, (1, 1)),
+    ({"W": 67_369, "work": 15_096, "memory_parts_missing": ["identity"], "index_form": "outline"}, (1, 1)),
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": ["identity"]}, (1, 1)),
+    ({"W": 61_487, "work": 0, "work_moved": False, "memory_parts_missing": []}, (1, 1)),  # gone, no source read back
+    ({"W": 75_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline"}, (1, 1)),  # over the floor
 ])
 def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(monkeypatch, tmp_path, capsys, overflow,
                                                                               codes):
@@ -632,4 +658,61 @@ def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(mo
         result, err = reference.main(), capsys.readouterr().err
         assert result == code, err
         assert code != 2 or f"other than its size: {overflow['refused']}" in err
-        assert (code, mode) != (1, []) or "memory over M(W) fit; the lane cannot see an overflow" in err
+        assert (code, mode) != (1, []) or "the lane cannot see an overflow" in err
+
+
+@pytest.mark.parametrize("band,problems", [
+    (BAND, 0),
+    ({"refused": "context_overflow", "W": 72_113, "round": {"rescue_count": 71_346, "counts": [72_113], "sent": 0,
+      "passes": ["context_reclaim_emergency"] * 4}}, 1),  # r11: nothing sent
+    ({**BAND, "round": {**BAND["round"], "rescue_count": 71_928, "counts": [62_651], "passes": []}}, 1),  # at the plan
+    ({**BAND, "memory_parts_missing": ["marks"]}, 1),
+    ({**BAND, "work_moved": False}, 1),  # gone from the request, no source read back
+    ({"W": 71_573, "work": 15_096, "memory_parts_missing": [], "index_form": "outline",
+      "round": {"rescue_count": 70_810, "counts": [71_573], "passes": [], "sent": 1}}, 1),  # it fit: not in the band
+])
+def test_the_band_profile_sees_the_work_move_at_the_send(monkeypatch, tmp_path, capsys, band, problems):
+    """(е) r12: the mark BAND_MARGIN over its M(W) is admitted whole by the plan's exact count and refused by its send
+    with the round's own lines; only its work moved to a verified source there, memory whole, passes the lane."""
+    assert len(reference.band_problems(dict(band), 220, "qwen35")) == problems
+    monkeypatch.setattr(reference, "MODELS", {"qwen35": reference.MODELS["qwen35"]})
+    monkeypatch.setattr(reference, "read_pin", lambda *_args, **_kwargs: b"")
+    monkeypatch.setattr(reference, "reference_counter", lambda _assets, _bos: (None, lambda text: len(text) // 3))
+    monkeypatch.setattr(reference, "reference_instruction", lambda raw: raw)
+    monkeypatch.setattr(reference, "working_text", lambda _counters, _floor: "work")
+    monkeypatch.setattr(reference, "run_profile", _profiles({"refused": "context_overflow", "W": 73_396}, band))
+    monkeypatch.setattr("sys.argv", ["nano_reference_capacity.py", "--cache", str(tmp_path)])
+    result, err = reference.main(), capsys.readouterr().err
+    assert result == problems and (not problems or "band/qwen35" in err), err
+
+
+def test_moved_work_is_a_source_the_lane_reads_back(tmp_path):
+    """r12 (Astra r11, 2): a request without the work moved it only when its exact input pointer names a source that
+    reads back the start's whole input with the work in it; the work merely missing is no moved work."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_input_selection import task_input_pointer
+
+    whole = json.dumps("Work: " + WORK)
+    pointer = json.loads(task_input_pointer(SimpleNamespace(drive_root=tmp_path), {"id": "nano-reference"}, whole))
+    start = {"drive": tmp_path, "task_id": "nano-reference", "plan": SimpleNamespace(user_content_json=whole)}
+    rows = [{"role": "system", "content": "Frame."}, {"role": "user", "content": pointer}]
+    source = reference.work_source(rows, start, WORK)
+    assert source and source["bytes"] == len(whole.encode())
+    assert reference.work_source([rows[0], {"role": "user", "content": "Work: a summary."}], start, WORK) is None
+    other = {**start, "plan": SimpleNamespace(user_content_json=json.dumps("Another input."))}
+    assert reference.work_source(rows, other, WORK) is None  # its source holds another input
+    [error] = reference.fit_problems({"W": 60_000, "work": 0, "work_moved": False, "memory_parts_missing": []})
+    assert "the work is missing from the sent request" in error
+
+
+def test_the_report_tells_a_cold_count_from_the_rescue_count(monkeypatch):
+    """r12 (Astra r11, 4): a warm route's one plan count is its refused minimum view's, reported as the rescue count,
+    never as a cold count; the total stays in plan_counts. Here a dense recorded density stands in for a warm route."""
+    from ouroboros import context_fit
+
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_args, **_kwargs: 5.0)
+    row = reference.run_profile("wiring-rescue", _counter([]), WORK, FIXTURE_SKILL, sizes={}, present=False)["fixture"]
+    rounds = row["round"]
+    assert rounds["cold_count"] is None and rounds["rescue_count"] and rounds["plan_counts"] == 1
+    assert rounds["sent"] == 1 and row["work"] > 0  # the count admitted the view: the work went whole

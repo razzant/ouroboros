@@ -16,8 +16,12 @@ a fresh install's: default-on built-ins installed and turned on, their extension
 tools they register stand in the start. A second start on the same installation sends at one exact count, with no
 cold recount, a request read as the first's. Profiles: fresh memory; mature gibberish (Cyrillic, Latin, JSON) just
 under M_test = min(20 000, M(W) of its measured frame) (less beside a frame over 36 808: said, not failed), where
-the knowledge index must yield to its outline; the same memory in an active mark beside the room's chronicle; and
-memory over this frame's measured M(W), a negative control refused for its size, by its numbers, or its work moved.
+the knowledge index must yield to its outline; the same memory in an active mark beside the room's chronicle; that mark
+BAND_MARGIN over its frame's M(W), inside the round's own lines that the start's exact count of its minimum view leaves
+out, whose send must move the work to its exact source (r12); and memory over this frame's measured M(W), a negative
+control refused for its size, by its numbers, or sent with its work moved to a source the lane reads back and its
+memory whole. A plan's counts are reported apart: a cold route's calibration (cold_count) and its refused minimum
+view's (rescue_count).
 It neither connects to a model nor qualifies any serving tokenizer or window; the report holds numbers and hashes,
 never prompt text. The pinned public anti-slop text is installed as an enabled, reviewed Hub skill of the synthetic
 profile, so the product draws its card and body: never run.
@@ -78,6 +82,9 @@ PROBE_FACTS = ("refused", "refusal", "F", "memory", "memory_outline", "index_for
 # How close under the promised M the mature profiles land, and how far over this frame's M(W) the negative control starts.
 MATURE_BAND = 600
 OVERFLOW_MARGIN = 1_500
+# r12: memory this far over the marked frame's M(W) sits inside the round's own lines (facts, notices, the clock line:
+# about 650-750 tokens), which the start's exact count of its minimum view leaves out (both tokenizers, 30.11).
+BAND_MARGIN = 300
 WORK_MARGIN = 32
 WHEN = dt.datetime(2026, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
 PORT, PID = 8767, 31
@@ -435,7 +442,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
     """One ordinary Nano start on a fresh synthetic profile served by ``model``, through its first Main round; a cold
     start counts its uncut request on the instance (``cold_start_witness``). ``installed``: an earlier start's results
     on this profile, whose installation, memory and evidence a second start reuses."""
-    from ouroboros import config, context, context_fit, context_health, local_model, memory_view, send_clock
+    from ouroboros import config, context, context_fit, context_health, context_measurement, local_model, memory_view
+    from ouroboros import send_clock
     from ouroboros.agent import Env
     from ouroboros.client_surface import normalize_client_surface
     from ouroboros.context_fit import MinimumViewUnfit
@@ -524,6 +532,15 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         observed["marks"].add(span)
         return span
 
+    witness, count_cold = [], context_measurement._count_cold_start
+
+    def cold_witness(*args, **kwargs):  # r12 (Astra 4): which of the plan's counts calibrated a cold route
+        before = len(counted)
+        try:
+            return count_cold(*args, **kwargs)
+        finally:
+            witness.extend(range(before, len(counted)))
+
     llm = LLMClient(api_key="unused")
     stub = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=answer)))
     results = {"names": names, "seeded": seeded, "rules": rules, "present": present, "builtins": builtins,
@@ -538,6 +555,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
           patch.object(context_fit, "capture_system_projection", track),
           patch.object(context_fit, "resolve_context_fit_route", lambda *_a, **_kw: (route, evidence)),
           patch.object(memory_view, "_marks_text", remember_marks),
+          patch.object(context_measurement, "_count_cold_start", cold_witness),
           # A fixed process-health observation: another installation's server on this machine changes no count.
           patch.object(context_health, "_stray_server_note", lambda *_args: ""),
           # The synthetic server's port as an installation configures it: the round's dispatch reads the setting.
@@ -556,7 +574,9 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         rows = plan.messages_for("nano")
         if plan.initial_mode != "nano" or system_text(rows) not in projections:
             raise ValueError(f"the start did not select and render Nano ({plan.initial_mode!r})")
-        cold = counted[before_plan:]  # the plan's: a cold route's uncut request, then a refused minimum view (r11)
+        planned = len(counted) - before_plan  # a cold route's uncut request, then a refused minimum view's (r11)
+        cold, rescue = ([counted[i] for i in range(before_plan, len(counted)) if (i in witness) == kind]
+                        for kind in (True, False))
         call, message, passes = first_round(llm, registry, ctx, plan, tools, task, drive)
         from ouroboros.capability_breakage import START_KIND
         from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY as KIND
@@ -564,9 +584,10 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
 
         results["host_rows"] = {name: [row["content"] for row in call.messages if row.get(KIND) == kind]  # by maker
                                 for name, kind in (("notices", START_KIND), ("round_facts", CONTEXT_FACTS_NAME))}
-        round_facts = {"cold_count": cold[0] if cold else None, "counts": counted[len(cold) + before_plan:],
-                       "sent": len(sent), "passes": passes, "plan_counts": len(cold)}
-        results.update(plan=call.context_fit_plan, round=round_facts, prepared={})
+        round_facts = {"cold_count": cold[0] if cold else None, "rescue_count": rescue[0] if rescue else None,
+                       "counts": counted[before_plan + planned:], "sent": len(sent), "passes": passes,
+                       "plan_counts": planned}
+        results.update(plan=call.context_fit_plan, round=round_facts, prepared={}, drive=drive, task_id=task["id"])
         if not sent:
             usage = call.accumulated_usage
             results["prepared"][model] = {"refused": str(usage.get("_last_llm_error_kind") or "not_sent"),
@@ -701,8 +722,10 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
     system_index = next(i for i, row in enumerate(rows) if row["role"] == "system")
     missing = missing_parts(start["seeded"], rows[system_index]["content"])  # before their size is believed
     w = prepared["input_tokens"]
-    if not any(row["role"] == "user" and text in row["content"] for row in rows):  # the planner gave the work a source
-        return {"W": w, "work": 0, "work_moved": True, "memory_parts_missing": missing, "reply_room": WINDOW - w,
+    if not any(row["role"] == "user" and text in row["content"] for row in rows):  # not whole in the sent request
+        source = work_source(rows, start, text)  # moved only to a source that reads back the whole input (r12)
+        return {"W": w, "work": 0, "work_moved": source is not None, **({"work_source": source} if source else {}),
+                "memory_parts_missing": missing, "reply_room": WINDOW - w,
                 "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
     wb = rows
     for name in MEMORY_PARTS:
@@ -716,8 +739,11 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
         raise ValueError("the prepared candidate does not end with one stamped clock row")
     w_work, w_memory = count(w0, tools), count(wb, tools)
     frame, parts, framed = measure_governance(count, b0, tools, governance_parts(observed), grow=grow)
-    if dump:  # r10: F without this machine's strings, as counted, to compare what two machines count
-        dump.write_text(count(machine_free(b0), tools, text=True), encoding="utf-8")
+    if dump:  # r10, r12 (Astra 3): what the ratchet counts, its governance prefix as sent and the rest machine-free
+        rest = machine_free(framed)
+        prefix = b0[0]["content"][:len(b0[0]["content"]) - len(framed[0]["content"])]
+        dump.write_text(count([{**rest[0], "content": prefix + rest[0]["content"]}, *rest[1:]], tools, text=True),
+                        encoding="utf-8")
     pieces = {"governance": sum(parts.values()),
               **frame_parts(count, framed, tools, start.get("host_rows") or {}, start.get("extension_tools") or ())}
     index = {part.section_id: part for part in observed["core"].dynamic_head_sections}.get("knowledge_index")
@@ -733,6 +759,23 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
             "memory_part_tokens": {name: tokens(spans[name]) for name in MEMORY_PARTS if name in spans},
             "planner_estimate": projection.estimated_tokens, "planner_calibrated": projection.calibrated_tokens,
             "tool_schemas": len(tools), "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
+
+
+def work_source(rows, start, text):
+    """The source the sent request's exact input pointer names, read back (``read_actor_source_bytes``): its size and
+    digest when it holds the start's whole input with the work in it, else None (a request without the work and without
+    such a source lost it; r12, Astra 2)."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    marker = "[Exact task input source]\n"
+    pointers = [row["content"] for row in rows if row["role"] == "user" and str(row["content"]).startswith(marker)]
+    try:
+        data = read_actor_source_bytes(start["drive"], start["task_id"], json.loads(pointers[0].rsplit("\n", 1)[1]))
+    except (IndexError, KeyError, OSError, TypeError, ValueError):
+        return None
+    whole = start["plan"].user_content_json
+    return {"bytes": len(data), "sha256": sha(data)} if len(pointers) == 1 and data == whole.encode() and \
+        text in json.loads(whole) else None
 
 
 def index_outline(observed):
@@ -793,6 +836,9 @@ def fit_problems(row, *, outline_required=False):
     if row.get("work_moved"):
         return [*errors, f"the start moved the work to a source instead of keeping {work_floor(WINDOW)} of it whole "
                          f"(exact input {row['W']})"]
+    if row.get("work_moved") is False:  # r12 (Astra 2): gone from the request, and no source the lane read holds it
+        return [*errors, f"the work is missing from the sent request and no source it names reads back the whole "
+                         f"input (exact input {row['W']})"]
     if row.get("work", 0) < work_floor(WINDOW):
         errors.append(f"work kept whole is under {work_floor(WINDOW)}: {row.get('work', 0)}")
     if row["W"] + REPLY_FLOOR > WINDOW:
@@ -800,6 +846,36 @@ def fit_problems(row, *, outline_required=False):
     if outline_required and row["index_form"] != "outline":
         errors.append(f"the knowledge index did not yield to its outline at the memory limit ({row['index_form']})")
     return errors
+
+
+def overflow_problems(row, problems):
+    """(г) r12: memory over M(W) is seen only refused for its size, by its numbers (any other refusal stopped the lane in
+    ``fit_problems``), or sent with its work moved to a source the lane read back and every memory part whole; any
+    other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon r11)."""
+    if row.get("refused") or row.get("work_moved") and not row.get("memory_parts_missing"):
+        return []
+    return [f"memory over M(W) {'was sent: ' + '; '.join(problems) if problems else 'fit'}; neither refused for its "
+            f"size nor moved its work to a source with its memory whole, the lane cannot see an overflow"]
+
+
+def band_problems(row, lines, model):
+    """(е) r12: the marked memory BAND_MARGIN over its frame's M(W). The plan's exact count admits the minimum view whole,
+    its first send with the round's own lines is refused, and the work moves to its exact source before the passes,
+    every memory part whole (#1527; Astra, Grok, Opus and Neon r11: that start ended in context_overflow, nothing
+    sent). A refusal for anything but its size stops the lane (``fit_problems``, exit 2)."""
+    if lines is None:
+        return [f"band/{model}: no fitting probe to price the frame: {'; '.join(fit_problems(row))}"]
+    fit_problems(row)
+    facts, usable = row.get("round") or {}, WINDOW - REPLY_FLOOR
+    rescue, counts, passes = facts.get("rescue_count"), facts.get("counts") or [], facts.get("passes") or []
+    if (row.get("work_moved") and not row.get("memory_parts_missing") and rescue is not None and rescue <= usable
+            and len(counts) > 1 and counts[0] > usable and passes[:1] == ["task_input_by_source"]):
+        return []
+    return [f"band/{model}: memory {row.get('memory_expected')} over this frame's M(W) {row.get('M_measured')}: the "
+            f"plan's exact count of its minimum view ({rescue}) should admit it within {usable} and its send, refused "
+            f"with the round's lines, move the work to its source (r12); counts {counts}, passes {passes}, refused "
+            f"{row.get('refused')}, work moved {row.get('work_moved')}, memory parts missing "
+            f"{row.get('memory_parts_missing')} (if the band moved, re-place BAND_MARGIN)"]
 
 
 def round_facts(start):
@@ -858,9 +934,10 @@ def second_problems(row):
     if len(counts) > 1:
         errors.append(f"the second start was refused before dispatch again: exact input {counts[0]} > "
                       f"{WINDOW - REPLY_FLOOR}; the first send taught its route nothing")
-    elif len(counts) != 1 or second.get("cold_count") is not None:
-        errors.append(f"the second start counted {counts} after a cold count of {second.get('cold_count')}: one exact "
-                      f"count of what it sends was expected, without a cold recount")
+    elif len(counts) != 1 or any(second.get(key) is not None for key in ("cold_count", "rescue_count")):
+        errors.append(f"the second start counted {counts} after a cold count of {second.get('cold_count')} and a "
+                      f"rescue count of {second.get('rescue_count')}: one exact count of what it sends was expected, "
+                      f"nothing counted before it")
     return errors + [f"the second start: {e}" for e in fit_problems(second)]
 
 
@@ -977,14 +1054,18 @@ def main():
                 problems = fit_problems(overflow)
                 if args.negative_control == "overflow":
                     errors += [f"overflow/{model}: {e}" for e in problems]
-                elif not problems:
-                    errors.append(f"overflow/{model}: memory over M(W) fit; the lane cannot see an overflow")
+                else:
+                    errors += [f"overflow/{model}: {e}" for e in overflow_problems(overflow, problems)]
             # (д) The promised memory in an active mark beside the room's chronicle: a cold count must see the room.
             # Its frame holds the chronicle, so the governance ratchet stays the mature profile's.
-            marked, lines, _probe = at_limit("marked", model, sizes=marked_sizes, part="mark")
+            marked, lines, marked_probe = at_limit("marked", model, sizes=marked_sizes, part="mark")
             errors += limit_problems(marked, lines, model, "marked")
             errors += [f"marked/{model}: {e}" for e in second_problems(marked)]
             notes += filter(None, [limit_note("marked", model, marked)])
+            # (е) r12: the same mark BAND_MARGIN over its M(W), inside the round's own lines: the work moves at the send.
+            band, lines, _probe = at_limit("band", model, sizes=marked_sizes, part="mark", over=BAND_MARGIN,
+                                           probe=marked_probe)
+            errors += band_problems(band, lines, model)
         print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         if notes:
             print("Nano capacity lane notes:\n- " + "\n- ".join(notes), file=sys.stderr)
