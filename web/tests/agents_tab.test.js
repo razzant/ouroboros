@@ -356,7 +356,7 @@ test('the family button keeps its ADD intent even when the runtime needs repair'
 test('a row offers what it can actually do, and runtime work outranks it', () => {
     // Also from the render: a row whose vendor verification FAILED offered
     // "Connect", the label that belongs to a family with no account at all.
-    const failed = { harness: 'claude', profile_id: 'valentine', kind: 'profile',
+    const failed = { harness: 'claude', profile_id: 'vacations', kind: 'profile',
         status: { verification: 'failed', verification_source: 'vendor' } };
     const live = { harness: 'claude', profile_id: 'mineral', kind: 'profile',
         status: { verification: 'passed', verification_source: 'vendor' } };
