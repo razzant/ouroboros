@@ -4274,6 +4274,17 @@ def test_bench_template_scaffold_defaults_v655(tmp_path):
     assert "view_image" not in web_off
     agent.disable_agent_web = False
     assert agent._disabled_tools() == ["claude_code_edit", "schedule_subagent"]
+    # The FrontierHarness opt-in (run_tb --allow-subagents -> allow_subagents kwarg) leaves only
+    # schedule_subagent to the agent, in both web modes; the default above stays no-subagents.
+    allowing = OuroborosTerminalBenchAgent(
+        logs_dir=tmp_path, model_name="test", allow_subagents="true",
+        host_settings_path=str(tmp_path / "settings.json"),
+    )
+    assert allowing._disabled_tools()[-1] == "claude_code_edit"
+    assert "schedule_subagent" not in allowing._disabled_tools()
+    assert set(_WEB_TOOLS) <= set(allowing._disabled_tools())
+    allowing.disable_agent_web = False
+    assert allowing._disabled_tools() == ["claude_code_edit"]
     assert OuroborosTerminalBenchAgent._DEADLINE_SAFETY_SEC == 105
 
     bench_root = _pathlib.Path(__file__).resolve().parents[1] / "devtools" / "benchmarks"
@@ -7043,6 +7054,7 @@ def test_harbor_task_cache_lookup_never_borrows_another_orgs_timeout(tmp_path, m
     # ...while the org that really owns the task still resolves its own cap.
     tb = tb_agent.OuroborosTerminalBenchAgent(logs_dir=logs, dataset=run_tb.DEFAULT_DATASET)
     assert tb._resolve_task_timeout_from_dataset(object()) == 3600
+    assert tb._task_timeout_source == "dataset_cache"
 
 
 def test_frontier_bench_wall_clock_cap_resolves_from_its_own_cache_org(tmp_path, monkeypatch):

@@ -32,7 +32,10 @@ OWNER IMMEDIATELY.**
   `disclosure_ledger.json`, schema `tb_disclosure_ledger.v1`) records the
   reward distribution, timeout/rate-limit/provider-failure histograms,
   per-task pass rate, concurrency, and the multiplier/gating flags actually
-  used, so each run's leaderboard validity is auditable after the fact.
+  used, so each run's leaderboard validity is auditable after the fact. An unresolved retry against
+  a live server in `agent/ouroboros-run.jsonl` sets `harness_suspect: true` (counted in
+  `harness_suspect_count`). An ordinary final clears the flag; a snapshot captured after
+  cancellation ends the scan without clearing it. Later teardown polls do not change the flag.
 
 ## Task images
 
@@ -137,22 +140,25 @@ differs.
 `run_tb.py` is dataset-parametric, so the dataset identity is now threaded instead of
 assumed in two places that used to hardcode TB2.1:
 
-- **Per-task wall-clock cap.** The adapter reads `[agent].timeout_sec` from the cached
-  `task.toml` at `~/.cache/harbor/tasks/packages/<org>/<name>/<digest>/task.toml`
-  (harbor's own `PackageTaskId.get_local_path`, checked against harbor 0.18 and 0.20).
-  The org is NOT a constant — that cache already holds `terminal-bench/`, `gaia/` and
-  `scale-ai/` side by side, and a multi-org dataset such as Harbor-Index ships tasks from
-  several orgs at once — so the previous hardcoded `terminal-bench` literal silently made
-  every other dataset run deadline-blind. The dataset (`<org>/<name>`) now travels through
-  the job config into the adapter, which resolves the exact `<org>/<name>` subtree.
-  A configured org is AUTHORITATIVE: if that org's cache holds no such task, no cap is used
-  at all (deadline-blind, as before) — there is deliberately no fallback to another org's
-  cached entry, because the borrowed field is the wall-clock cap and borrowing it runs the
-  task under a different benchmark's deadline (`frontier-bench/frontier-bench` verifier caps
-  are 600s against terminal-bench-2-1's 3600s, and both are routinely cached side by side).
-  Harbor's `AgentContext` carries no task identity, so a dataset given with NO org at all
-  still falls back to a name-only search — and that search REFUSES on ambiguity: if two orgs
-  cache the same task name, no cap is used rather than a foreign dataset's cap.
+- **Per-task wall-clock cap.** The adapter reads `[agent].timeout_sec` from the task's own
+  `task.toml`, parsed as TOML (`3_600` is 3600, a fraction is kept): the one beside the environment
+  directory Harbor built this trial from (`<task_dir>/environment`, any task kind; every Harbor trial
+  in 0.18.0 and 0.24.0 passes it), source `task_dir`. The cap handed on is the one Harbor enforces,
+  from the trial's `<trial>/config.json`: `agent.override_timeout_sec` or the manifest's value,
+  capped by `agent.max_timeout_sec`, times `agent_timeout_multiplier` (else `timeout_multiplier`).
+  A multi-org dataset does not share its tasks' org: FrontierHarness (`frontier-harness-eval/...`)
+  lists `terminal-bench/<task>` packages, and before 2026-11-29 its Max and Low series (trial names
+  `e2__<task>__…`) ran 215 of 215 trials deadline-blind. The trial's agent metadata records
+  `task_timeout_sec`, `task_timeout_source` and the manifest's own `task_timeout_manifest_sec`,
+  set before the agent starts so an interrupted trial keeps them. A caller with no Harbor environment
+  falls back to a name lookup (source `dataset_cache`) under the dataset's org (`<org>/<name>` travels through the job config; the cache holds `terminal-bench/`,
+  `gaia/` and `scale-ai/` side by side). That org is AUTHORITATIVE: a miss uses no cap at all —
+  there is deliberately no fallback to another org's cached entry, because the borrowed field is
+  the wall-clock cap and borrowing it runs the task under a different benchmark's deadline
+  (`frontier-bench/frontier-bench` verifier caps are 600s against terminal-bench-2-1's 3600s, and
+  both are routinely cached side by side). A dataset with NO org still searches by name only —
+  and REFUSES on ambiguity: if two orgs cache the same task name, no cap is used rather than a
+  foreign dataset's cap.
 - **Submission subtree.** The leaderboard tree was hardcoded as
   `submissions/terminal-bench/2.1/…`, so a run on any other dataset would have been filed
   under the TB2.1 tree. It is now derived from the dataset name
@@ -243,11 +249,9 @@ assumed in two places that used to hardcode TB2.1:
   `subagent_id`, `route{kind, target_id[, profile_id]}`, `effort` and `delivery`
   (`packet`/`native`; `session` for an agent-session row) — the `--all-model` panel is packet
   seats on the measured model — beside `available_subagents` (the whole roster) and
-  `mismatches`. A plain `--model` run records only `extra.triad_rows_not_executable_in_container`;
-  the forwarded API seats' api-vs-native split is recoverable from the host roster they were
-  derived from (operator environment, else `--settings-path`) and is durable only when that
-  roster is persisted in the settings file — a pool supplied only through the operator's
-  environment leaves no durable per-delivery record on a plain `--model` run.
+  `mismatches`. On a plain `--model` run, inspect `run_manifest.json.available_subagents`
+  for the recorded roster and delivery, including when supplied by the operator environment.
+  Treat the manifest as launch-side evidence, not proof of the effective agent environment.
 - **Harbor version:** the pinned TB2.1 bench venv is harbor **0.18.0** (`~/ouro/venv-tb`). 0.20.0
   is the current latest and is installed in a SEPARATE venv (`~/ouro/venv-fb`), reachable via
   `--harbor-bin` and leaving `venv-tb` frozen at 0.18.0 so published TB2.1 numbers keep their
@@ -271,8 +275,9 @@ this launcher, all verified on this host rather than assumed:
   tasks, a bogus `@v9.9.9` exits non-zero. Published refs at the time of writing: `v0.0.1`,
   `v0.1.0` (== `latest`, revision 3).
 - **Task shape is TB2.x-identical** (`task.toml`, `instruction.md`, `environment/Dockerfile`,
-  `tests/test.sh`, `solution/solve.sh`), so the installed-agent adapter is compatible unchanged and
-  the dataset-parametric wall-clock lookup works as-is: the cache subtree is
+  `tests/test.sh`, `solution/solve.sh`). For single-step trials, the adapter reads `[agent].timeout_sec`
+  from the `task.toml` beside the trial's environment directory. Only without an environment path
+  does it fall back to the dataset-scoped cache at
   `~/.cache/harbor/tasks/packages/frontier-bench/<task>/<digest>/task.toml`.
 - **Backend: local docker is sufficient — a cloud sandbox is NOT required.** Upstream develops and
   runs its CI/leaderboard on Modal (`--env modal`), which is easy to misread as a hard requirement.
@@ -310,9 +315,18 @@ numbers from advisory rows must not be presented as the blocking-config record.
 
 Acceptance improvement passes are bounded by the owner's shared `OUROBOROS_REVIEW_MAX_CYCLES`
 (default 2, `unlimited` available) since 2026-08-15 — including under `required`+`blocking`,
-which had no local count cap before. This template carries no explicit value, so runs use the
-default; an exhausted cap terminates honestly with the typed `review_cycles_exhausted` reason.
-Runs from before that change are not comparable on this axis.
+which had no local count cap before. This template carries no explicit value: the adapter
+forwards an operator's value (environment, else the host settings file) and otherwise the
+default applies. The trial's agent metadata records `review_max_cycles` and its
+`review_max_cycles_source` using the agent environment that reached the adapter. The launch manifest's
+`harness` block labels its values as a launch projection: it cannot establish what Harbor expands
+and merges for a trial. The source precedence is Harbor's agent environment (`agent_env`), the launcher's environment (`env`),
+the host settings file (`settings`), else `default`. The value is the cap
+`ouroboros/review_cycles.py` enforces: one it refuses runs as the default 2;
+`review_max_cycles_invalid` records the rejected source, never the value.
+An exhausted cap refuses the next paid review with the typed `review_cycles_exhausted` reason; the
+task does not stop there: the author may still revise or deliver its result. Runs from before 2026-08-15 are not comparable on this axis, nor are adapter runs before
+2026-11-29, which pinned `unlimited` against this paragraph unless their launcher overrode it.
 
 ## Leaderboard submission
 
@@ -332,7 +346,18 @@ leaderboard" for the verified mechanics. Methodology-relevant consequences:
   permanently invalid and the uploaded job config cannot be fixed post hoc
   (terminal-bench-2-1#121). `run_tb.py` generates such a job config (the file
   the saved `--config` names); `OUROBOROS_EFFORT_TASK` is recorded as the declared
-  `reasoning_effort` of the submission key and forwarded into the container.
+  `reasoning_effort` of the submission key and forwarded into the container as the task's
+  effort and both helper bounds (`OUROBOROS_EFFORT_MIN` and `OUROBOROS_EFFORT_MAX`), so the
+  unpinned rows run at that effort. An explicit row effort pin (including `--review-effort` on the
+  `--all-model` reviewer) follows that row even if it is called as an ordinary helper. Earlier adapter
+  runs forwarded only the primary effort and defaulted to a low reviewer pin, so do not assume effort
+  parity with those runs. The declared effort alone does not establish the effective agent-phase effort.
+  Subagents run only when the run is launched with `--allow-subagents`
+  (agent kwarg `allow_subagents`, recorded in the run manifest); otherwise the adapter withholds
+  `schedule_subagent` and plan review starts no scouts, so the run spawns none. When allowed, a
+  subagent may run on any enabled row of the container roster, which can keep a host API reviewer
+  on another model; the run manifest records that roster as `available_subagents` and the
+  selectable row ids as `available_subagents_selectable`.
 - CI requires an **ATIF trajectory for every rewarded trial** (the direct
   `trajectory.json` upload; the trial row must carry `trajectory_path`). The
   adapter emits it in-container at the end of each trial; pre-existing runs

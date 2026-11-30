@@ -195,8 +195,13 @@ await agent.run(instruction, environment, context)
 4. ensures the workspace is a git worktree root;
 5. starts in-container Ouroboros server;
 6. creates an Ouroboros task through `/api/tasks`;
-7. polls `/api/tasks/<task_id>` until a final status;
-8. saves task result and trace files;
+7. polls `/api/tasks/<task_id>` until a final status, retrying a transient read failure while the
+   server process lives; with a known deadline polling lasts until Harbor's agent phase runs out,
+   each pause fits inside what is left and each read's socket timeout (an inactivity bound, not a
+   total one: Harbor's own timer bounds a slow response) is no longer than it, and reaching it ends
+   `run()` with Harbor's agent timeout, so the verifier still grades the work;
+8. saves task result and trace files, a cleanup that still finishes (or stops the server) when
+   Harbor's timer cancels `run()` during it, since Harbor's verifier starts once `run()` returns;
 9. by default leaves the in-container server running until Harbor finishes the
    verifier/cleanup boundary, so `service_teardown=keep` services remain
    reachable for hidden verifiers; set `leave_server_running_for_verifier=false`
@@ -242,20 +247,18 @@ task.toml [agent].timeout_sec
 ```
 
 Honesty note: Harbor's `AgentContext` does not reliably pass `[agent].timeout_sec`
-to installed agents, but the adapter now has a second legitimate fallback:
-`_resolve_task_timeout_from_dataset` reads the public cached `task.toml` for the
-current task package and forwards that official timeout to Ouroboros. Since v6.79.0
-that lookup is DATASET-AWARE: the cache layout is
-`~/.cache/harbor/tasks/packages/<org>/<name>/<digest>/task.toml` and the org is not a
-constant (`terminal-bench/`, `gaia/`, `scale-ai/` coexist there), so the dataset identity
-is threaded from the job config (`dataset` agent-kwarg) and the exact `<org>/<name>`
-subtree is resolved first. A name-only fallback covers multi-org datasets but REFUSES when
-two orgs cache the same task name, so a same-named task from another dataset can never
-hand the agent a foreign cap — the run is deadline-blind instead. See
-`METHODOLOGY.md` § "Dataset identity". Therefore
-deadline milestones and deadline-derived `run_command` caps are usually active on
-leaderboard-shaped cached runs; they are inert only when neither Harbor context nor
-the public task cache exposes a timeout. Passing a synthetic `task_timeout_sec`
+to installed agents, but the adapter has a second legitimate source:
+`_resolve_task_timeout_from_dataset` reads the official timeout, parsed as TOML, from the task's own
+`task.toml` beside the environment directory Harbor passes to `run()`, so a multi-org dataset such
+as FrontierHarness and launcher-chosen trial names resolve too. It hands on the cap Harbor
+enforces, applying the trial's `override_timeout_sec`, `max_timeout_sec` and timeout multiplier
+(`<trial>/config.json`). Without an environment, the name from the trial directory is looked up under the dataset's
+org (`dataset` agent-kwarg) and REFUSES a same-named task of another org or an ambiguous
+name — the run is deadline-blind instead. The trial's agent metadata records
+`task_timeout_source`. See `METHODOLOGY.md` § "Dataset identity". Deadline
+milestones and deadline-derived `run_command` caps are inert without a positive cap
+from Harbor context, the trial's own configuration and `task.toml`, or the dataset-org
+cache fallback. Passing a synthetic `task_timeout_sec`
 yourself remains a local experiment only; never inflate a task timeout for a
 submission.
 
@@ -653,13 +656,20 @@ lightweight JSON decisions on the expensive measured model.
 ### Why `--all-model` pins the review slots too
 
 `run_tb.py --all-model` pins the review pool (ONE packet review seat on the solve model,
-written as a catalog row of `OUROBOROS_SUBAGENTS`, at low effort) and the Light lane to
-the solve model. This is intentional and must stay:
+written as a catalog row of `OUROBOROS_SUBAGENTS`, with no effort pin, so it reviews at the top
+of the container's effort range; `--review-effort` pins one) and the Light lane to the solve model.
+That top equals the task's effort when the launcher declares `OUROBOROS_EFFORT_TASK` (the
+adapter forwards it as both `OUROBOROS_EFFORT_MIN` and `OUROBOROS_EFFORT_MAX` too). Undeclared, the
+adapter forwards `OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MIN` and `OUROBOROS_EFFORT_MAX` from
+the launcher's environment, else the host settings file. At env-only startup, without an
+`_effort_range_format: 1` settings document, legacy normalization can widen the range to include
+`OUROBOROS_EFFORT_TASK` even when all three values were provided. The single-model pin is
+intentional and must stay:
 a TB run claims a SINGLE-MODEL measurement, so the result-review findings —
 which re-enter the measured agent's context before the answer is delivered —
 must come from the same model. Substituting a stronger/different reviewer would smuggle a second
 reasoning model into the scaffold and invalidate the single-model claim; the
-lone low-effort reviewer slot keeps review ON (part of the measured harness)
+lone reviewer slot keeps review ON (part of the measured harness)
 without reviewer diversity. `single_reviewer_no_diversity` stays loud in logs
 by design. The Light pin also covers post-task synthesis and memory
 consolidation, so late model work cannot silently introduce another model into
@@ -681,6 +691,8 @@ The adapter template pins, and the methodology discloses:
 - `claude_code_edit` disabled in every trial — benches measure the
   single-model Ouroboros harness; an external agent-session delegate is a
   separate experiment.
+- `schedule_subagent` disabled unless `run_tb.py --allow-subagents` is given
+  (agent kwarg `allow_subagents`); without it a trial spawns no subagents.
 - `_DEADLINE_SAFETY_SEC=105` (was 30) — measured finalization overhead plus a
   provider-recovery margin, so trials finalize before Harbor's hard deadline
   instead of losing a finished answer (gpt2-codegolf overran by 26.5s at 30).

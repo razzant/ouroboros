@@ -30,7 +30,7 @@ from devtools.benchmarks.common.manifests import (
     write_json,
 )
 from devtools.benchmarks.common.model_slots import (
-    configured_subagents_snapshot,
+    container_subagents_setting,
     fixed_model_actor_snapshot,
 )
 from devtools.benchmarks.common.run_roots import (
@@ -41,6 +41,7 @@ from devtools.benchmarks.common.run_roots import (
     safe_benchmark_id,
     safe_join_under,
 )
+from devtools.benchmarks.terminal_bench.harbor_installed_agent import review_cycles_provenance
 from devtools.benchmarks.terminal_bench.run_harbor_smoke import (
     AGENT_IMPORT,
     add_force_build_option,
@@ -50,6 +51,7 @@ from devtools.benchmarks.terminal_bench.run_harbor_smoke import (
     generated_job_name,
 )
 from ouroboros.config import EFFORT_SCALE
+from ouroboros.configured_subagents import configured_subagents_dict, parse_configured_subagents
 
 
 DEFAULT_DATASET = "terminal-bench/terminal-bench-2-1"
@@ -68,9 +70,10 @@ FRONTIER_BENCH_DATASET = "frontier-bench/frontier-bench"
 
 # Every model slot the in-container adapter forwards (plus the review pool, which rides the
 # roster: ``review_slots`` identical packet seats on the measured model, written as catalog rows).
-# Used by --all-model for a single-model run: review STAYS ON but lightened to ONE reviewer at low
-# effort by default (configurable). Exported to os.environ so the harbor subprocess and the adapter's forwarded-slot reads
-# (harbor_installed_agent._container_env) pick them up. This does NOT change repo config defaults.
+# Used by --all-model for a single-model run: review STAYS ON but lightened to ONE reviewer at the
+# top of the container's effort range by default (configurable): the declared task effort, else the launcher
+# env's or host settings file's OUROBOROS_EFFORT_MAX, else the shipped "high". Exported to os.environ so the harbor
+# subprocess and the adapter (harbor_installed_agent._container_env) pick them up; repo defaults are unchanged.
 # Only slots the in-container adapter actually forwards (harbor_installed_agent._container_env).
 # Deliberately omitted because the container already covers them: the internal Consciousness
 # role defaults to Main, the adapter pins both fallback spellings to Main, and child selection is
@@ -83,17 +86,27 @@ _ALL_MODEL_SLOT_KEYS = (
 )
 
 
+# ``--review-effort`` spelling of a reviewer row with no pin of its own.
+REVIEW_EFFORT_AUTO = "auto"
+
+
 def apply_all_model(model: str, review_slots: int = 1,
-                    review_effort: str = "low") -> dict[str, Any]:
+                    review_effort: str = "") -> dict[str, Any]:
     """Force every FORWARDED model slot to ``model`` for a single-model run. Mutates only this
     process's env, which propagates to the harbor subprocess and the in-container adapter; it does
     NOT edit repo config defaults. The container's internal Consciousness role defaults to Main,
     the adapter pins fallback to Main, and this function authors one exact API actor for child
     work. Legacy Heavy is removed rather than pinned.
 
-    Review for a single-model run defaults to ONE reviewer at ``low`` effort (configurable via
-    --review-slots / --review-effort): three identical-model reviewers add latency/cost but no
-    diversity (a monoculture), and a single-model run cannot achieve reviewer-model diversity anyway.
+    Review for a single-model run defaults to ONE reviewer (configurable via --review-slots):
+    three identical-model reviewers add latency/cost but no diversity (a monoculture), and a
+    single-model run cannot achieve reviewer-model diversity anyway. Its row carries no effort pin
+    (Auto) by default, so it reviews at the top of the container's effort range. When the launcher
+    declares ``OUROBOROS_EFFORT_TASK`` the adapter sets that top (``OUROBOROS_EFFORT_MAX``) to it, so
+    the reviewer runs at the task's effort, as FrontierHarness's proxy runs every call (owner's
+    choice, 27.11.2026). An undeclared run takes ``OUROBOROS_EFFORT_TASK`` and ``OUROBOROS_EFFORT_MAX`` from the
+    launcher's environment, else the host settings file, else the shipped task ``medium`` and top ``high``
+    (``ouroboros/settings_defaults.py``). ``review_effort`` pins another level.
     The seats are catalog rows on the roster (the host never multiplies a seat). This is a
     BENCHMARK setting, NOT a claim that the review subsystem got more reliable
     (single_reviewer_no_diversity stays loud); scope review does not fire on a terminal-bench
@@ -124,6 +137,8 @@ class HarborCommandConfig:
     setup_timeout_multiplier: float = 1.0
     build_timeout_multiplier: float = 1.0
     disable_agent_web: bool = True
+    # `--allow-subagents`: the adapter leaves schedule_subagent to the agent (default: withheld).
+    allow_subagents: bool = False
     base_job_config: pathlib.Path | None = None
     agent_env: tuple[str, ...] = ()
     verifier_env: tuple[str, ...] = ()
@@ -151,7 +166,6 @@ def _host_roster_raw(settings: Mapping[str, Any] | None) -> Any:
 def _container_review_pool(measured_model: str, settings: Mapping[str, Any] | None):
     """The review-pool rows the container EXECUTES: the marked rows of the
     roster the adapter forwards (``container_subagents_setting``)."""
-    from devtools.benchmarks.common.model_slots import container_subagents_setting
     from ouroboros.reviewer_slot_config import review_pool_rows
 
     raw = container_subagents_setting(measured_model, _host_roster_raw(settings))
@@ -551,6 +565,8 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
         # (`~/.cache/harbor/tasks/packages/<org>/<name>/<digest>`): one org is not a constant.
         "dataset": config.dataset,
     }
+    if config.allow_subagents:
+        kwargs["allow_subagents"] = True
     effort = os.environ.get("OUROBOROS_EFFORT_TASK", "").strip().lower()
     if effort:
         # Label the submission key with the effort this run actually uses;
@@ -638,10 +654,20 @@ def augment_manifest(manifest: dict, config: HarborCommandConfig) -> None:
     ``run_manifest.json`` finds the model in the same place.
     """
     manifest["model_slots"] = resolved_model_slots(config)
-    manifest["available_subagents"] = configured_subagents_snapshot(
-        config.settings_path,
-        exact_model=config.model,
-    )
+    settings = _host_settings(config.settings_path)
+    # The roster the containers run, as the adapter's _container_env builds it (it can keep a host API reviewer on
+    # another model); with --allow-subagents schedule_subagent may pick any enabled row of an enabled roster.
+    host_raw = _host_roster_raw(settings)
+    raw = container_subagents_setting(config.model, host_raw) if config.model else host_raw
+    manifest["available_subagents"] = roster = configured_subagents_dict(parse_configured_subagents(raw)) if raw else {}
+    selectable = config.allow_subagents and roster.get("enabled")
+    manifest["available_subagents_selectable"] = [r["subagent_id"] for r in roster.get("items", []) if selectable
+                                                  and r.get("enabled", True)]
+    # Harbor can expand templates and merge a job environment after this launch-side projection.
+    harness = manifest.setdefault("harness", {})
+    harness["profile_evidence"] = "launch_projection_not_effective_environment"
+    agent_env = dict(str(item).split("=", 1) for item in config.agent_env)
+    harness.update(review_cycles_provenance(settings, agent_env))
 
 
 def harbor_command(config: HarborCommandConfig) -> list[str]:
@@ -854,14 +880,13 @@ def write_disclosure_ledger(
     timeout vs rate-limit at a given concurrency. Best-effort: never raises into the harbor result
     path (the caller guards it)."""
     import collections
+    from devtools.benchmarks.terminal_bench.poll_disclosure import harness_poll_suspect
 
     trials: list[dict] = []
     for trial, raw in direct_trial_results(job_dir) if results is None else results:
-        if raw is None:
-            continue  # unreadable, or resolving outside this job
-        data = _parse_trial_payload(raw)
+        data = _parse_trial_payload(raw) if raw is not None else None
         if data is None:
-            continue  # malformed or not a trial result.json (e.g. a job-level file)
+            continue  # missing, unreadable, outside the job, or not a trial result.json
         reward = None
         verifier_result = data.get("verifier_result")
         if isinstance(verifier_result, dict) and isinstance(verifier_result.get("rewards"), dict):
@@ -904,6 +929,7 @@ def write_disclosure_ledger(
             "truncated": bool(adapter_summary.get("truncated")),
             "resource_limit": adapter_summary.get("resource_limit") or {},
             "captured_after_cancellation": captured_after_cancellation,
+            "harness_suspect": harness_poll_suspect(job_dir, trial),
             "cost_usd": agent_result.get("cost_usd"),
             "turns": agent_meta.get("turns"),
             "started_at": data.get("started_at"),
@@ -1010,6 +1036,7 @@ def write_disclosure_ledger(
         "wall_clock_cancellation_count": int(categories["cancelled"]),
         "cost_truncated_count": int(categories["cost_truncated"]),
         "genuine_failure_count": int(categories["genuine"]),
+        "harness_suspect_count": sum(1 for t in trials if t["harness_suspect"]),
         "exception_note": (
             "Honest taxonomy: every reward-0 trial is exactly one of provider_or_infra_failure / "
             "wall_clock_cancellation / cost_truncated / genuine_failure (reward-1 trials are 'pass'). "
@@ -1139,9 +1166,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--review-effort",
-        default="low",
-        choices=list(EFFORT_SCALE),
-        help="reasoning effort for the in-task review under --all-model (default low; cuts the review-latency tax)",
+        default=REVIEW_EFFORT_AUTO,
+        choices=[REVIEW_EFFORT_AUTO, *EFFORT_SCALE],
+        help="reasoning effort for the in-task review under --all-model (default auto: no pin, the "
+             "reviewer runs at the top of the container's effort range, which equals OUROBOROS_EFFORT_TASK "
+             "when the declared effort reaches the container unchanged; otherwise Auto uses the "
+             "container's normalized maximum, not the raw host OUROBOROS_EFFORT_MAX; a tier pins the reviewer row)",
+    )
+    parser.add_argument(
+        "--allow-subagents",
+        action="store_true",
+        help="leave schedule_subagent to the in-container agent (default: withheld, so the run spawns no "
+             "subagents); recorded as the agent kwarg allow_subagents and in the run manifest",
     )
     parser.add_argument(
         "--base-job-config",
@@ -1201,7 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
         fixed_actor = apply_all_model(
             args.all_model,
             review_slots=args.review_slots,
-            review_effort=args.review_effort,
+            review_effort="" if args.review_effort == REVIEW_EFFORT_AUTO else args.review_effort,
         )
         args.model = args.all_model
         args.light_model = args.all_model
@@ -1290,6 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
             "build_timeout_multiplier": float(args.build_timeout_multiplier),
             "resource_overrides": list(args.resource_override or []),
             "disable_agent_web": bool(args.disable_agent_web),
+            "allow_subagents": bool(args.allow_subagents),
             "all_model": args.all_model or "",
             # The measured models, recorded at ADMISSION so even a refused or crashed run names
             # what it was about to measure. These are post-`--all-model` values (the override
@@ -1388,6 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
             setup_timeout_multiplier=args.setup_timeout_multiplier,
             build_timeout_multiplier=args.build_timeout_multiplier,
             disable_agent_web=bool(args.disable_agent_web),
+            allow_subagents=bool(args.allow_subagents),
             base_job_config=pathlib.Path(args.base_job_config).expanduser() if args.base_job_config else None,
             agent_env=tuple(args.agent_env or []),
             verifier_env=tuple(args.verifier_env or []),
