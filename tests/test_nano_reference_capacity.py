@@ -70,13 +70,14 @@ def test_span_ablation_refuses_pointers_duplicates_or_another_author(rows):
 
 def _row(**overrides):
     return {"W": 71_000, "work": 15_058, "memory": 21_000, "F": 34_800, "governance": 18_100,
-            "index_form": "outline", **overrides}
+            "index_form": "outline", "max_tokens": 9_000, **overrides}
 
 
 @pytest.mark.parametrize("overrides,expected", [
     ({}, []),
     ({"W": 80_000 - 8_192}, []),
     ({"W": 80_000 - 8_191}, ["input plus the reply floor exceeds the window"]),
+    ({"max_tokens": 8_191}, ["the send asks for less than the reply floor: max_tokens 8191"]),  # r13 (Astra r12)
     ({"work": 14_999}, ["work kept whole is under 15000"]),
     ({"index_form": "whole"}, ["did not yield to its outline"]),
     ({"refused": "context_overflow", "W": 73_396}, ["the start does not fit: context_overflow (exact input 73396"]),
@@ -363,7 +364,8 @@ def test_another_installations_server_changes_no_reference_count(monkeypatch):
 def test_a_probe_whose_work_moved_is_reported_with_its_numbers(monkeypatch):
     """A probe whose start gave the work a source prices no frame: the lane names it with its numbers and exits 1
     (Neon r2: ``probe["F"]`` raised KeyError and the lane exited 2)."""
-    moved = {"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "reply_room": 18_513}
+    moved = {"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "reply_room": 18_513,
+             "max_tokens": 18_513}
     monkeypatch.setattr(reference, "run_profile", lambda *_a, **_kw: {"fixture": dict(moved)})
     row, lines, search = reference.fill_to_limit({"fixture": (None, len)}, "work", FIXTURE_SKILL, "fixture")
     search.pop("row")
@@ -383,7 +385,8 @@ def test_the_profiles_fill_to_the_memory_their_measured_frame_leaves_up_to_the_p
     def profile(_label, _counters, _text, _instruction, *, sizes, present=True, grow=False, again=False):
         memory = 9_000 + tokens(reference.abracadabra("Nano identity", sizes["identity"]))
         return {"fixture": {"F": frame, "memory": memory, "memory_outline": memory, "work": 15_058,
-                            "W": frame + memory + 15_058, "index_form": "outline", "memory_parts_missing": []}}
+                            "W": frame + memory + 15_058, "index_form": "outline", "memory_parts_missing": [],
+                            "max_tokens": 8_192}}
 
     monkeypatch.setattr(reference, "run_profile", profile)
     counters = {"fixture": (None, tokens)}
@@ -536,7 +539,7 @@ def _second(counts=(70_914,), **overrides):
     counts = list(counts)
     return {"sent": 1, "counts": counts, "first_count": counts[0] if counts else None, "refused_first": len(counts) > 1,
             "cold_count": None, "W": counts[-1] if counts else 70_914, "work": 15_058, "memory_parts_missing": [],
-            **overrides}
+            "max_tokens": 8_192, **overrides}
 
 
 @pytest.mark.parametrize("second,expected", [
@@ -601,8 +604,9 @@ def test_a_refusal_for_anything_but_its_size_measures_nothing():
         reference.second_problems({"second": {"sent": 0, "refused": "provider_unavailable", "counts": [], "W": None}})
 
 
-BAND = {"W": 57_378, "work": 0, "work_moved": True, "memory_parts_missing": [],
-        "round": {"rescue_count": 71_371, "counts": [72_121, 57_378], "passes": ["task_input_by_source"], "sent": 1}}
+BAND = {"W": 62_126, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 17_874,
+        "index_form": "whole",
+        "round": {"rescue_count": 71_371, "counts": [72_121, 62_126], "passes": ["task_input_by_source"], "sent": 1}}
 
 
 def _profiles(overflow, band=BAND):
@@ -617,10 +621,11 @@ def _profiles(overflow, band=BAND):
     def profile(label, counters, _text, _instruction, *, sizes, present=True, grow=False, again=False, dump=None):
         memory = 9_000 + (grown("identity", sizes["identity"]) + grown("mark", sizes["mark"]) if sizes else 0)
         row = {"F": 30_000, "memory": memory, "memory_outline": memory, "work": 15_058, "W": 30_000 + memory + 15_058,
-               "index_form": "outline", "memory_parts_missing": [], "governance": 18_100}
+               "index_form": "outline", "memory_parts_missing": [], "governance": 18_100, "max_tokens": 8_192}
         if again:
             row["second"] = {"sent": 1, "counts": [row["W"]], "cold_count": None, "W": row["W"], "work": 15_058,
-                             "memory_parts_missing": [], "refused_first": False, "first_count": row["W"]}
+                             "memory_parts_missing": [], "refused_first": False, "first_count": row["W"],
+                             "max_tokens": 8_192}
         over = not again and not grow and label != "fresh" and not label.endswith("-probe")
         return {model: dict((band if "-mark-" in label else overflow) if over else row) for model in counters}
 
@@ -633,14 +638,22 @@ def _profiles(overflow, band=BAND):
                                                                 "window": 80_000, "deficit": 3_893}}, (0, 1)),
     ({"refused": "provider_unavailable", "W": None}, (2, 2)),  # Astra r2: 0 and 1, the codes of a working lane
     ({"refused": "context_overflow", "W": 60_000}, (2, 2)),  # the word without the numbers that show it
-    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": []}, (0, 1)),  # r11: its work moved
-    ({"W": 70_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline"}, (1, 0)),  # it fit
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 18_513}, (0, 1)),  # r11
+    ({"W": 70_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline", "max_tokens": 10_000},
+     (1, 0)),  # it fit
     # r12 (Astra, Grok, Opus, Neon r11): any other sent request is the lane's failure, never a seen overflow
-    ({"W": 70_000, "work": 15_058, "memory_parts_missing": ["marks"], "index_form": "outline"}, (1, 1)),
-    ({"W": 67_369, "work": 15_096, "memory_parts_missing": ["identity"], "index_form": "outline"}, (1, 1)),
-    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": ["identity"]}, (1, 1)),
-    ({"W": 61_487, "work": 0, "work_moved": False, "memory_parts_missing": []}, (1, 1)),  # gone, no source read back
-    ({"W": 75_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline"}, (1, 1)),  # over the floor
+    ({"W": 70_000, "work": 15_058, "memory_parts_missing": ["marks"], "index_form": "outline", "max_tokens": 10_000},
+     (1, 1)),
+    ({"W": 67_369, "work": 15_096, "memory_parts_missing": ["identity"], "index_form": "outline",
+      "max_tokens": 12_631}, (1, 1)),
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": ["identity"], "max_tokens": 18_513}, (1, 1)),
+    ({"W": 61_487, "work": 0, "work_moved": False, "memory_parts_missing": [], "max_tokens": 18_513},
+     (1, 1)),  # gone, no source read back
+    ({"W": 75_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline", "max_tokens": 8_192},
+     (1, 1)),  # over the floor
+    # r13 (Astra r12): a moved work's send keeps the reply floor too, its input W + R and the reply it asks
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 64}, (1, 1)),
+    ({"W": 74_510, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 5_490}, (1, 1)),
 ])
 def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(monkeypatch, tmp_path, capsys, overflow,
                                                                               codes):
@@ -668,8 +681,14 @@ def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(mo
     ({**BAND, "round": {**BAND["round"], "rescue_count": 71_928, "counts": [62_651], "passes": []}}, 1),  # at the plan
     ({**BAND, "memory_parts_missing": ["marks"]}, 1),
     ({**BAND, "work_moved": False}, 1),  # gone from the request, no source read back
-    ({"W": 71_573, "work": 15_096, "memory_parts_missing": [], "index_form": "outline",
+    ({"W": 71_573, "work": 15_096, "memory_parts_missing": [], "index_form": "outline", "max_tokens": 8_427,
       "round": {"rescue_count": 70_810, "counts": [71_573], "passes": [], "sent": 1}}, 1),  # it fit: not in the band
+    ({**BAND, "max_tokens": 64}, 1),  # r13 (Astra r12): under the reply floor
+    # r13 (Opus A1 r12): r12 sent the pointer in the minimum view, the index in its outline, 8 192 asked
+    ({**BAND, "W": 57_378, "max_tokens": 8_192, "index_form": "outline",
+      "round": {**BAND["round"], "counts": [72_121, 57_378]}}, 1),
+    ({**BAND, "max_tokens": 8_192}, 1),  # the reply held at the floor while the view leaves more
+    ({**BAND, "index_form": "outline"}, 1),  # the index cut where the window has the room
 ])
 def test_the_band_profile_sees_the_work_move_at_the_send(monkeypatch, tmp_path, capsys, band, problems):
     """(е) r12: the mark BAND_MARGIN over its M(W) is admitted whole by the plan's exact count and refused by its send
@@ -704,7 +723,8 @@ def test_moved_work_is_a_source_the_lane_reads_back(tmp_path):
     assert reference.work_source([rows[0], {"role": "user", "content": "Work: a summary."}], start, WORK) is None
     other = {**start, "plan": SimpleNamespace(user_content_json=json.dumps("Another input."))}
     assert reference.work_source(rows, other, WORK) is None  # its source holds another input
-    [error] = reference.fit_problems({"W": 60_000, "work": 0, "work_moved": False, "memory_parts_missing": []})
+    [error] = reference.fit_problems({"W": 60_000, "work": 0, "work_moved": False, "memory_parts_missing": [],
+                                      "max_tokens": 20_000})
     assert "the work is missing from the sent request" in error
 
 

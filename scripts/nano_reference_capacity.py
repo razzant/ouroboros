@@ -731,11 +731,13 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
     held = "\n".join(row["content"] for row in rows[system_index:system_index + 2])
     missing = missing_parts(start["seeded"], held)  # before their size is believed
     w = prepared["input_tokens"]
+    index = {part.section_id: part for part in observed["core"].dynamic_head_sections}.get("knowledge_index")
+    index_form = "absent" if index is None else "outline" if "knowledge_index" in observed["addressed"] else "whole"
     if not any(row["role"] == "user" and text in row["content"] for row in rows):  # not whole in the sent request
         source = work_source(rows, start, text)  # moved only to a source that reads back the whole input (r12)
         return {"W": w, "work": 0, "work_moved": source is not None, **({"work_source": source} if source else {}),
-                "memory_parts_missing": missing, "reply_room": WINDOW - w,
-                "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
+                "memory_parts_missing": missing, "reply_room": WINDOW - w, "max_tokens": prepared["max_tokens"],
+                "index_form": index_form, "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
     wb = rows
     for name in MEMORY_PARTS:
         if name in spans:  # once in the whole request, in the system row or the local notice
@@ -755,8 +757,6 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
                         encoding="utf-8")
     pieces = {"governance": sum(parts.values()),
               **frame_parts(count, framed, tools, start.get("host_rows") or {}, start.get("extension_tools") or ())}
-    index = {part.section_id: part for part in observed["core"].dynamic_head_sections}.get("knowledge_index")
-    index_form = "absent" if index is None else "outline" if "knowledge_index" in observed["addressed"] else "whole"
     memory = w - w_memory
     # S counts the index in its outline form (council 28.11, item 2): a whole index is its outline plus what it adds.
     outline = memory if index_form != "whole" else memory - tokens(spans["knowledge_index"]) + tokens(index_outline(observed))
@@ -842,6 +842,7 @@ def fit_problems(row, *, outline_required=False):
     if row.get("memory_parts_missing"):
         errors.append(f"memory parts not whole in the start: {', '.join(row['memory_parts_missing'])}; "
                       f"Nano would lose them")
+    errors += reply_problems(row)
     if row.get("work_moved"):
         return [*errors, f"the start moved the work to a source instead of keeping {work_floor(WINDOW)} of it whole "
                          f"(exact input {row['W']})"]
@@ -850,41 +851,59 @@ def fit_problems(row, *, outline_required=False):
                          f"input (exact input {row['W']})"]
     if row.get("work", 0) < work_floor(WINDOW):
         errors.append(f"work kept whole is under {work_floor(WINDOW)}: {row.get('work', 0)}")
-    if row["W"] + REPLY_FLOOR > WINDOW:
-        errors.append(f"input plus the reply floor exceeds the window: {row['W']} + {REPLY_FLOOR} > {WINDOW}")
     if outline_required and row["index_form"] != "outline":
         errors.append(f"the knowledge index did not yield to its outline at the memory limit ({row['index_form']})")
     return errors
 
 
+def reply_problems(row):
+    """(в) r13 (Astra r12): a sent request keeps the reply floor, one whose work moved to a source too: its exact input
+    W leaves R in the window, and it asks for at least R (``max_tokens``)."""
+    errors, asked = [], row.get("max_tokens")
+    if row["W"] + REPLY_FLOOR > WINDOW:
+        errors.append(f"input plus the reply floor exceeds the window: {row['W']} + {REPLY_FLOOR} > {WINDOW}")
+    if not asked or asked < REPLY_FLOOR:
+        errors.append(f"the send asks for less than the reply floor: max_tokens {asked} < {REPLY_FLOOR}")
+    return errors
+
+
 def overflow_problems(row, problems):
     """(г) r12: memory over M(W) is seen only refused for its size, by its numbers (any other refusal stopped the lane in
-    ``fit_problems``), or sent with its work moved to a source the lane read back and every memory part whole; any
-    other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon r11)."""
-    if row.get("refused") or row.get("work_moved") and not row.get("memory_parts_missing"):
+    ``fit_problems``), or sent with its work moved to a source the lane read back, every memory part whole and (r13,
+    Astra r12) its reply floor kept; any other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon
+    r11)."""
+    if row.get("refused") or row.get("work_moved") and not row.get("memory_parts_missing") and not reply_problems(row):
         return []
     return [f"memory over M(W) {'was sent: ' + '; '.join(problems) if problems else 'fit'}; neither refused for its "
-            f"size nor moved its work to a source with its memory whole, the lane cannot see an overflow"]
+            f"size nor moved its work to a source with its memory whole and its reply floor kept, the lane cannot see "
+            f"an overflow"]
 
 
 def band_problems(row, lines, model):
     """(е) r12: the marked memory BAND_MARGIN over its frame's M(W). The plan's exact count admits the minimum view whole,
     its first send with the round's own lines is refused, and the work moves to its exact source before the passes,
     every memory part whole (#1527; Astra, Grok, Opus and Neon r11: that start ended in context_overflow, nothing
-    sent). A refusal for anything but its size stops the lane (``fit_problems``, exit 2)."""
+    sent). r13 (Opus r12, A1): it goes in the view the start walks for that pointer, as a start's own pointer does: the
+    room the work left goes back to memory, the knowledge index whole, and the reply follows that view (``max_tokens``
+    the room the window leaves, never the reply floor alone), the floor kept (Astra r12). A refusal for anything but
+    its size stops the lane (``fit_problems``, exit 2)."""
     if lines is None:
         return [f"band/{model}: no fitting probe to price the frame: {'; '.join(fit_problems(row))}"]
     fit_problems(row)
     facts, usable = row.get("round") or {}, WINDOW - REPLY_FLOOR
     rescue, counts, passes = facts.get("rescue_count"), facts.get("counts") or [], facts.get("passes") or []
     if (row.get("work_moved") and not row.get("memory_parts_missing") and rescue is not None and rescue <= usable
-            and len(counts) > 1 and counts[0] > usable and passes[:1] == ["task_input_by_source"]):
+            and len(counts) > 1 and counts[0] > usable and passes[:1] == ["task_input_by_source"]
+            and not reply_problems(row) and row.get("index_form") == "whole" and row["max_tokens"] == WINDOW - row["W"]):
         return []
     return [f"band/{model}: memory {row.get('memory_expected')} over this frame's M(W) {row.get('M_measured')}: the "
             f"plan's exact count of its minimum view ({rescue}) should admit it within {usable} and its send, refused "
-            f"with the round's lines, move the work to its source (r12); counts {counts}, passes {passes}, refused "
-            f"{row.get('refused')}, work moved {row.get('work_moved')}, memory parts missing "
-            f"{row.get('memory_parts_missing')} (if the band moved, re-place BAND_MARGIN)"]
+            f"with the round's lines, move the work to its source in the view walked for it (r12, r13); counts "
+            f"{counts}, passes {passes}, refused {row.get('refused')}, work moved {row.get('work_moved')}, memory parts "
+            f"missing {row.get('memory_parts_missing')}, index {row.get('index_form')}, max_tokens "
+            f"{row.get('max_tokens')} of the {WINDOW - (row.get('W') or 0)} the window leaves"
+            f"{''.join('; ' + e for e in reply_problems(row)) if row.get('W') else ''} (if the band moved, re-place "
+            f"BAND_MARGIN)"]
 
 
 def round_facts(start):
