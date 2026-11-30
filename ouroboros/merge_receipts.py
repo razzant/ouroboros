@@ -885,7 +885,8 @@ def project_history_rows(drive_root: Any, rows: List[Dict[str, Any]], receipts_o
 
 
 def _later_review(drive_root: Any, receipt: Dict[str, Any]) -> Dict[str, Any]:
-    """The named record's newer revision and, on FAIL, an exact saved reviewer report for the existing reader."""
+    """The named record's newer revision that changed what the merge bound and, on FAIL, an exact saved reviewer
+    report for the existing reader."""
     frozen = (receipt.get("review") or {}).get("record") or {}
     if ((receipt.get("outcome") or {}).get("status") != "merged" or not frozen.get("record_id")
             or (frozen.get("state") == "settled" and (frozen.get("verdict") or {}).get("aggregate") == "FAIL")):
@@ -896,7 +897,8 @@ def _later_review(drive_root: Any, receipt: Dict[str, Any]) -> Dict[str, Any]:
         return {}
     before, after = frozen.get("revision"), current.get("revision")
     if (current.get("record_id") != frozen["record_id"] or type(before) is not int or type(after) is not int
-            or after <= before):
+            or after <= before or {**(load_review_record(drive_root, frozen["record_id"]) or {}), "revision": before}
+            == frozen):  # a revision that changed nothing the merge bound (a merge or the author's word noted on it)
         return {}
     evidence = {"kind": "merge_review", "record_id": current["record_id"], "revision": after,
                 "verdict": (current.get("verdict") or {}).get("aggregate") if current.get("state") == "settled" else ""}
