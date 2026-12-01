@@ -14,6 +14,7 @@ from starlette.requests import Request
 
 from ouroboros import store, task_store, usage_store
 from ouroboros.gateway import state as gateway_state, state_publication as publication
+from tests._bindings import save_bindings
 from tests._budget_pause_exact_helpers import _install_queue
 from tests.test_hot_facts import _task
 
@@ -534,8 +535,15 @@ def test_each_source_the_body_reads_moves_the_revision(serving):
     get_direct_activity_registry().register("direct-turn", 1)
     after_direct = _key(serving)
     assert after_direct != after_state
-    (serving.root / "state" / "project_task_bindings.json").write_text("{}", encoding="utf-8")
-    assert _key(serving) != after_direct
+    save_bindings(serving.root, {"bindings": {}})  # the bindings rows written (an emptied map is a new revision)
+    after_bindings = _key(serving)
+    assert after_bindings != after_direct
+
+    def bindings(key):
+        return next(part for part in key if part[0] == "bindings")
+
+    assert bindings(after_bindings) != bindings(after_direct) and _key(serving) == after_bindings, \
+        "the bindings' own revision moved, and provably (an unchanged root probes equal again)"
 
 
 def test_a_recorded_stop_and_the_presence_author_census_move_the_revision(serving, monkeypatch):

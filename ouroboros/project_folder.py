@@ -80,7 +80,8 @@ def _work(drive_root: Any, project_id: str) -> dict:
     roots and are not counted. ``observed`` false: the queue or the bindings could not be read, so
     nothing is counted."""
     from ouroboros.project_placement import keeps_own_resource, pending_placement
-    from ouroboros.projects_registry import _load_bindings, task_presentation_name
+    from ouroboros.projects_registry import task_presentation_name
+    from ouroboros.store_bindings import projection
     from ouroboros.queue_observation import load_queue_document
 
     kept, moved = 0, []
@@ -89,7 +90,7 @@ def _work(drive_root: Any, project_id: str) -> dict:
         document = load_queue_document(drive_root)
         if document.get("_snapshot_missing") or document.get("_snapshot_invalid"):
             return unknown  # no publication to read is not "no work"
-        bindings = _load_bindings(drive_root, strict=True)["bindings"]
+        bindings = projection(drive_root)
         for lane in ("running", "pending"):
             for item in document.get(lane) or []:
                 task = item.get("task") if isinstance(item, dict) else None

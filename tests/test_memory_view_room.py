@@ -1065,6 +1065,36 @@ def test_origin_capture_keeps_retained_source_identity_without_inventing_a_row_h
     assert "origin_ref" not in legacy and legacy["read_gap"]
 
 
+def test_a_damaged_retained_copy_is_a_named_gap_never_an_absent_opening(tmp_path):
+    from ouroboros import store
+    from ouroboros.project_dialogue import project_origin_rows
+
+    rooms, _rows = _install(tmp_path)
+    rid = int(rooms["alpha"])
+    assert project_origin_rows(tmp_path, rid), "readable: the room's retained opening"
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE binding_texts SET text=x'ff'")
+    gaps: set = set()
+    assert project_origin_rows(tmp_path, rid, gaps=gaps) == []
+    assert any("could not be read" in gap and "missing or damaged" in gap for gap in gaps), gaps
+
+
+def test_unreadable_bindings_leave_the_rooms_openings_a_named_gap_never_none(tmp_path):
+    """The Project's retained openings live in the bindings rows: while the store cannot read them now the room's
+    view names the gap (retried at the next view), never "no opening retained"; readable again, they return."""
+    from tests._bindings import break_bindings, heal_bindings
+
+    rooms, _rows = _install(tmp_path)
+    rid = str(rooms["alpha"])
+    assert mv._origins(tmp_path, rid, []), "the room's retained opening"
+    break_bindings(tmp_path)
+    gaps: set = set()
+    assert mv._origins(tmp_path, rid, [], gaps=gaps) == []
+    assert any("retained openings could not be read now" in gap for gap in gaps), gaps
+    heal_bindings(tmp_path)
+    assert mv._origins(tmp_path, rid, [])
+
+
 def _returned(registry, room, first, last):
     """The addresses a literal row reader returns, read through the registered memory_read."""
     text = registry.execute("memory_read", {"room_id": room, "rows": True, "from": first, "to": last})

@@ -16,6 +16,7 @@ import pytest
 from starlette.requests import Request
 
 from ouroboros import projects_registry as registry
+from tests._bindings import break_bindings, heal_bindings
 from ouroboros import usage_store, utils
 
 
@@ -96,7 +97,7 @@ def test_the_revision_moves_exactly_when_a_readers_map_would_differ(read_state, 
 def test_a_failed_read_is_never_unchanged(read_state):
     root, read = read_state
     revision = read()["task_bindings_revision"]
-    registry._bindings_path(root).write_text("{torn", encoding="utf-8")
+    break_bindings(root)
 
     failed = read(revision)
     assert failed["task_bindings"] == {} and failed["task_bindings_revision"] == ""
@@ -108,7 +109,8 @@ def test_a_registry_that_vouches_for_no_room_leaves_the_map_and_its_revision_sta
     """The map a reader receives names no Project: while the registry vouches for no room (lost beside its commit
     witness, or only invalid rows) the room set and the feed's count are unknown, and the map keeps its revision, so
     a reader is not sent the whole map again at every read. A registry or a bindings file that cannot be read still
-    leaves the map without a revision (the server's own map reads the registry for the census's names)."""
+    leaves the map without a revision (the server's own map reads the registry for the census's names), as do bindings
+    the current store cannot answer now."""
     root, read = read_state
     registry.create_project(root, "beta", name="Beta")
     registry.bind_task_to_project(root, "t3", "beta", origin={"absent": "system"})
@@ -130,9 +132,11 @@ def test_a_registry_that_vouches_for_no_room_leaves_the_map_and_its_revision_sta
     assert unreadable["task_bindings_revision"] == "" and unreadable["task_bindings_unchanged"] is False
     path.write_bytes(intact)
     assert read()["task_bindings_revision"] == healthy["task_bindings_revision"]
-    registry._bindings_path(root).write_text("{torn", encoding="utf-8")
+    break_bindings(root)  # bindings the current store cannot answer now
     torn = read(healthy["task_bindings_revision"])
     assert torn["task_bindings_revision"] == "" and torn["task_bindings_unchanged"] is False
+    heal_bindings(root)
+    assert read()["task_bindings_revision"] == healthy["task_bindings_revision"], "the same rows, the same map"
 
 
 def test_removing_the_witness_moves_the_stamp_but_a_surviving_binding_keeps_rooms_unknown(read_state):

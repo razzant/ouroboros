@@ -24,13 +24,14 @@ from urllib.parse import quote
 from ouroboros import remote_collector as collector
 from ouroboros import remote_returns as returns
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from ouroboros.remote_stops import TUNNEL_HOME
+from ouroboros.remote_stops import TUNNEL_HOME, TUNNEL_RELATIVE_HOME
 
 _FACT_FILE = re.compile(r"final/telemetry\.yaml|attempts/(?!\.\.?/)[^/]+/(?:attempt\.yaml|events\.jsonl)")
 _RECIPIENT = ("connection", "ssh_host", "engine_home", "principal", "store")
 _LIVE_SNAPSHOT_GRACE_SEC = 600.0
 _LIVE_SNAPSHOTS_KEPT = 3
-FACT_SHELF = (*TUNNEL_HOME, "_facts")  # under the data root: every folder ``fact_mirror_root`` names
+_FACT_SHELF_LEAF = "_facts"
+FACT_SHELF = (*TUNNEL_HOME, _FACT_SHELF_LEAF)  # under the data root: every folder ``fact_mirror_root`` names
 
 
 def time_left(deadline: Optional[float]) -> Optional[float]:
@@ -49,7 +50,7 @@ def fact_mirror_root(facts: Mapping[str, Any], run_id: str) -> pathlib.Path:
 
     place = hashlib.sha256(json.dumps(engine_key({**facts, "kind": REMOTE_ENGINE})).encode("utf-8")).hexdigest()
     run = hashlib.sha256(str(run_id).encode("utf-8")).hexdigest()
-    return pathlib.Path(config.DATA_DIR).joinpath(*FACT_SHELF, place[:32], run[:32])
+    return pathlib.Path(config.DATA_DIR) / TUNNEL_RELATIVE_HOME / _FACT_SHELF_LEAF / place[:32] / run[:32]
 
 
 def on_fact_shelf(folder: Any) -> bool:

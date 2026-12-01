@@ -320,6 +320,11 @@ def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(reque
     page.wait_for_selector("#project-panel .chat-find:not([hidden])")
     sheet = settle_room(page, True)["sheet"]
     assert abs(sheet[0] - phone["field"][0]) <= 1 and abs(sheet[1] - phone["field"][1]) <= 1, ("the bar's width", sheet, phone)
+    page.keyboard.press("Escape")
+    # Under 360px the touch minimum wins over the corners' clearance: the Project takes Main's 12px (owner, 30.11).
+    page.set_viewport_size({"width": 320, "height": 700})
+    small = settle_room(page, True)
+    assert_one_column(small, max(12, 4 + small["lane"]))
 
 
 def test_scroll_fade_tracks_edges_late_content_and_stops_after_disposal(subscription_ui):

@@ -216,15 +216,21 @@ def test_hidden_publication_is_deliberately_bound_to_main(runtime):
 
 
 def test_unavailable_binding_never_falls_back_to_main(runtime):
+    from ouroboros.store import StoreError
+    from tests._bindings import break_bindings, heal_bindings
+
     write_task_result(runtime.root, runtime.task["id"], "running", chat_id=1)
     owner_quiz.record_asked(runtime.root, runtime.task["id"], quiz_id="q", question="Which?", options=["A"], assumption="Research")
-    path = runtime.root / "state" / "project_task_bindings.json"
-    path.parent.mkdir(exist_ok=True, parents=True)
-    path.write_text("corrupt")
-    with pytest.raises(ValueError):
+    break_bindings(runtime.root)  # the bindings cannot be read now: unavailable, never unbound
+    with pytest.raises(StoreError):
         runtime.bridge.send_quiz(1, "q", "Which?", [{"label": "A"}], assumption="Research", task_id=runtime.task["id"])
     assert not runtime.frames
     assert "publication_chat_id" not in owner_quiz.quiz_states(runtime.root, runtime.task["id"])["q"]
+    heal_bindings(runtime.root)  # the same publication once they answer: no binding, so the ask's own room
+    assert runtime.bridge.send_quiz(1, "q", "Which?", [{"label": "A"}], assumption="Research",
+                                    task_id=runtime.task["id"])[0] is True
+    assert [frame["chat_id"] for frame in runtime.frames] == [1]
+    assert owner_quiz.quiz_states(runtime.root, runtime.task["id"])["q"]["publication_chat_id"] == 1
 
 
 def test_closure_has_distinct_dialogue_provenance_and_terminal_mail_custody(runtime):

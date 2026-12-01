@@ -118,10 +118,12 @@ def test_a_fixed_row_type_keeps_its_producers_address_and_borrows_no_lineage(sub
 
 
 def _count_store_work(monkeypatch):
-    from ouroboros import store, task_status, task_store
+    """``open_store``: the lineage and task reads the rule makes (bodies, results); ``bindings``: its reads of the
+    bindings' current revision (``store_bindings._current``, one per resolver: a map served only after it)."""
+    from ouroboros import store_bindings, task_status, task_store
 
     counts = {"open_store": 0, "load_effective_task_result": 0}
-    real_open, real_load = store.open_store, task_status.load_effective_task_result
+    real_open, real_load, real_map = pr.open_store, task_status.load_effective_task_result, store_bindings._current
 
     def _open(*a, **k):
         counts["open_store"] += 1
@@ -131,10 +133,14 @@ def _count_store_work(monkeypatch):
         counts["load_effective_task_result"] += 1
         return real_load(*a, **k)
 
-    monkeypatch.setattr(store, "open_store", _open)
+    def _map(*a, **k):
+        counts["bindings"] = counts.get("bindings", 0) + 1
+        return real_map(*a, **k)
+
     monkeypatch.setattr(task_store, "open_store", _open)
     monkeypatch.setattr(pr, "open_store", _open)
     monkeypatch.setattr(task_status, "load_effective_task_result", _load)
+    monkeypatch.setattr(store_bindings, "_current", _map)
     return counts
 
 
@@ -159,12 +165,14 @@ def test_a_warm_frame_opens_no_store_and_a_cold_task_id_opens_at_most_once(tmp_p
 
     lineage = {"delegation_role": "subagent", "parent_task_id": "root-1", "root_task_id": "root-1"}
     frame("kid-1", lineage)
+    per_frame = counts.pop("bindings") / 10
     assert counts == {"open_store": 0, "load_effective_task_result": 0}, "a frame carrying its lineage opens nothing"
+    assert per_frame == (2 if through_handler else 1), "one current bindings revision per room rule, nothing more"
     frame("grand-1", {})
     opened = counts["open_store"]
     assert 0 < opened <= 2, "one indexed read per unseen id on the chain (grand-1, mid-1 is bound)"
     frame("grand-1", {})
-    assert counts["open_store"] == opened, "warm frames open nothing"
+    assert counts["open_store"] == opened, "warm frames read no lineage"
     assert counts["load_effective_task_result"] == 0, "the seam never parses a result body"
     assert {a[0][0] for a in sent} == {rooms["a"], rooms["b"]}
 
@@ -187,6 +195,98 @@ def test_an_unadmitted_id_is_answered_but_a_miss_is_never_remembered(tmp_path):
         write_task_result(tmp_path, task_id, "scheduled", delegation_role="subagent", parent_task_id="root-1",
                           root_task_id="root-1", chat_id=1)
         assert pr.project_chat_for_task_tree(tmp_path, task_id) == rooms["a"], "admission creates the facts"
+
+
+def test_every_task_addressed_send_takes_its_room_now_or_is_held_never_the_producers(tmp_path, monkeypatch):
+    """The one send seam reads the room rule strictly for every task-addressed send. While the bindings cannot be
+    read now a durable row (required, or a chat row) raises, so its producer or the outbox keeps it owed, and a
+    transient progress frame is withheld: nothing reaches the producer's room. Readable, a bound task's rows reach
+    its Project room and an unbound task's its own chat."""
+    from ouroboros import store
+    from tests._bindings import break_bindings, heal_bindings
+
+    rooms = _world(tmp_path)
+    bus, sent = _bus(monkeypatch, tmp_path)
+    write_task_result(tmp_path, "free-1", "running", root_task_id="free-1", chat_id=1)
+    break_bindings(tmp_path)
+    for kwargs in ({"require_write": True}, {}):
+        with pytest.raises(store.StoreError):
+            bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice", **kwargs)
+    held = bus.send_with_budget(1, "Working", is_progress=True, task_id="root-1", role="system", system_type="host_progress")
+    assert held == {"chat_id": 0, "withheld": "task_room_unreadable"} and sent == []
+    heal_bindings(tmp_path)
+    assert bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice",
+                                require_write=True)["chat_id"] == rooms["a"]
+    assert bus.send_with_budget(1, "Answer", task_id="free-1", role="system", system_type="host_notice",
+                                require_write=True)["chat_id"] == 1, "a proved unbound task keeps its own chat"
+    assert [args[0] for args, _kwargs in sent] == [rooms["a"], 1]
+
+
+def test_a_task_addressed_send_reads_its_room_within_one_slice_and_names_contention_typed(tmp_path, monkeypatch):
+    """R2-7: the send's address read is bounded by one acquisition slice, a producer-owned required row included (it
+    used to wait the store's full wait); R2-3: contention reaches the producer as StoreBusy (it retries), a typed
+    unavailability as StoreError, and the events handler puts a row without a delivery id back for a later pass."""
+    from ouroboros import store, store_bindings
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from supervisor.events_chat_delivery import _send_message
+    from tests._bindings import break_bindings, heal_bindings
+
+    _world(tmp_path)
+    bus, sent = _bus(monkeypatch, tmp_path)
+    real, waits = store_bindings._current, []
+
+    def busy(*args, **kwargs):
+        waits.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(store_bindings, "_current", busy)
+    with pytest.raises(store.StoreBusy):
+        bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice", require_write=True)
+    assert waits == [ACQUISITION_SLICE_SEC] and sent == []
+    from supervisor import workers
+
+    requeued = []  # the supervisor's own events context names no bus: the handler takes the server's
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: SimpleNamespace(put=requeued.append))
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, send_with_budget=bus.send_with_budget,
+                          append_jsonl=lambda *a, **k: None)
+    event = {"type": "send_message", "chat_id": 1, "task_id": "root-1", "text": "Words", "role": "system",
+             "system_type": "host_notice"}
+    assert _send_message(event, ctx) is False
+    assert [row["_room_retries"] for row in requeued] == [1] and sent == [], "put back for a later pass, never dropped"
+    monkeypatch.setattr(store_bindings, "_current", real)
+    break_bindings(tmp_path)
+    with pytest.raises(store.StoreError) as unavailable:
+        bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice")
+    assert not isinstance(unavailable.value, store.StoreBusy), "a definitive unavailability is no contention"
+    heal_bindings(tmp_path)
+
+
+def test_a_busy_lineage_read_puts_an_owner_facing_row_back_and_a_readable_one_delivers_it(tmp_path, monkeypatch):
+    """R3 (Opus N7): the room rule's other store read, the task lineage, meeting a busy store keeps the contention
+    typed (StoreBusy), so the events handler puts a row without a delivery id back on the bus, never drops it; with the
+    store answering the same row reaches its chat."""
+    from ouroboros import store
+    from supervisor import workers
+    from supervisor.events_chat_delivery import _send_message
+
+    _world(tmp_path)
+    write_task_result(tmp_path, "free-1", "running", root_task_id="free-1", chat_id=1)
+    bus, sent = _bus(monkeypatch, tmp_path)
+    pr._TASK_LINEAGE.clear()  # a task whose lineage this process has not read yet
+    busy, requeued = {"on": True}, []
+    _busy_store(monkeypatch, busy)  # the lineage read meets a busy store; the bindings map still reads
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: SimpleNamespace(put=requeued.append))
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, send_with_budget=bus.send_with_budget,
+                          append_jsonl=lambda *a, **k: None)
+    event = {"type": "send_message", "chat_id": 1, "task_id": "free-1", "text": "Words", "role": "system",
+             "system_type": "host_notice"}
+    with pytest.raises(store.StoreBusy):
+        bus.send_with_budget(1, "Words", task_id="free-1", role="system", system_type="host_notice")
+    assert _send_message(dict(event), ctx) is False
+    assert [row["_room_retries"] for row in requeued] == [1] and sent == [], "put back for a later pass, never dropped"
+    busy["on"] = False
+    assert _send_message(dict(requeued[0]), ctx) is not False
+    assert [args[0] for args, _kw in sent] == [1] and len(requeued) == 1, "readable: delivered once, nothing put back"
 
 
 def _busy_store(monkeypatch, busy):
@@ -232,7 +332,7 @@ def test_a_healthy_warm_frame_still_opens_no_store(tmp_path, monkeypatch):
     counts = _count_store_work(monkeypatch)
     for _ in range(10):
         assert pr.project_chat_for_task_tree(tmp_path, "grand-1") == rooms["b"]
-    assert counts["open_store"] == 0
+    assert counts["open_store"] == 0 and counts["bindings"] == 10, "each frame: its bindings revision, no lineage"
 
 
 def test_an_absent_id_is_read_once_per_resolver(tmp_path, monkeypatch):
@@ -361,9 +461,10 @@ def test_new_quiz_uses_the_same_nearest_ancestor_room_then_keeps_its_publication
     pinned = {'publication_chat_id': 1, 'publication_evidence': 'pre_exposure'}
     assert resolve_quiz_publication(tmp_path, 'great-1', pinned, rooms['b']) == 1
     # An outage may not silently select Main for a new publication; an already-bound one needs no resolver.
-    from ouroboros.projects_registry import _bindings_path
-    _bindings_path(tmp_path).write_text('{')
-    with pytest.raises(ValueError):
+    from ouroboros.store import StoreError
+    from tests._bindings import break_bindings
+    break_bindings(tmp_path)
+    with pytest.raises(StoreError):
         resolve_quiz_publication(tmp_path, 'great-1', {}, 1)
     assert resolve_quiz_publication(tmp_path, 'great-1', pinned, 0) == 1
 
