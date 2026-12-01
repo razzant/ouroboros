@@ -1165,6 +1165,9 @@ details.ui-disclosure[open] > summary::before { transform: rotate(45deg); }
 details.ui-disclosure > summary:hover { color: var(--text-primary); }
 details.ui-disclosure > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
 details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
+@media (prefers-reduced-motion: reduce) {
+    details.ui-disclosure > summary::before { transition: none; }
+}
 
 /* The row: one fact as a tray inside its object — a title the CSS clamps to two lines, one meta line under it, and
    its actions at the end; in a narrow row the actions move under the words (a container query, never a viewport
