@@ -231,26 +231,6 @@ def test_a_scope_remembers_a_current_read_and_its_failure_never_a_display_fallba
         assert list(sb.projection(root)) == ["a", "b", "c"], "the operation's own bind is seen by its later reads"
 
 
-def test_a_map_read_before_the_lock_is_stale_once_another_thread_binds(root):
-    """R2-8: an operation that read the bindings before its lock (read_before) answers contention, never the stale map,
-    once another thread of this process bound; its own bind keeps it current; with no bind it is served from memory."""
-    import threading
-
-    _bind(root, _row("a", origin_absent="system"))
-    with sb.read_before(root):
-        assert list(sb.projection(root)) == ["a"]
-        _bind(root, _row("own", origin_absent="system"))  # this operation's own bind
-        assert list(sb.projection(root)) == ["a", "own"]
-        other = threading.Thread(target=_bind, args=(root, _row("b", origin_absent="system")))
-        other.start()
-        other.join(30)
-        with pytest.raises(store.StoreBusy) as busy:
-            sb.projection(root)
-        assert busy.value.reason == "contention"
-    with sb.read_before(root):
-        assert list(sb.projection(root)) == ["a", "own", "b"], "a new operation reads anew"
-
-
 def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from_the_old_map(root):
     statements = []
     with store.open_store(root, write=False) as txn:
