@@ -265,14 +265,14 @@ def restore_invalid_depth_admission(
     task_id = str(task.get("id") or "")
     blocked.append(task_id)
     reason = str(admitted.get("_admission_blocked") or "")
-    if reason == "project_routing_fence_lookup_failed":
+    if reason in ("project_routing_fence_lookup_failed", "contention"):  # unknown now (a busy store too): held, retried
         # Same-ID custody: assignment revalidates only the original evidence.
         # Preserve the exact invalid carrier and any pre-existing independent hold.
         if task_id and not any(row.get("id") == task_id for row in pending):
             # Keep the queue-order facts this refused admission already assigned.
             order = {key: admitted[key] for key in ("priority", "_queue_seq", "queued_at") if key in admitted}
             pending.append({**task, **order, "_project_admission_restore_hold": {
-                "reason": reason, "detail": str(admitted.get("_admission_detail") or ""),
+                "reason": "project_routing_fence_lookup_failed", "detail": str(admitted.get("_admission_detail") or reason),
             }})
         return
     if reason in {"project_routing_fence", "project_routing_fence_changed"}:
@@ -935,7 +935,7 @@ def revalidate_project_holds() -> None:
                 if unsent:  # restore's own correction, read now that the receipt is readable
                     task["admitted_dispatch"] = "none"
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
-            reason = getattr(exc, "reason", "project_routing_fence_lookup_failed")
+            reason = exc.reason if isinstance(exc, ProjectAdmissionError) else "project_routing_fence_lookup_failed"
             if reason in {"project_routing_fence", "project_routing_fence_changed", "deadline"}:
                 task["_terminalization_retry"] = {
                     "status": STATUS_FAILED, "trigger": reason, "reason": str(exc),

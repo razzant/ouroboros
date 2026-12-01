@@ -112,7 +112,9 @@ def add_last_task(q, schedule_id, task_id):
 
 
 def test_held_store_defers_the_pass_while_unrelated_queue_consumers_finish(q, monkeypatch):
-    """Probe01 reversed: the held store no longer holds Q; nothing durable changes until release."""
+    """Probe01 reversed: the held store no longer holds Q; nothing durable changes until release. An admission needs
+    the current store, where the task bindings live: what the boot restore does with a saved row whose bindings read
+    meets a held store is pinned by the next test (held for the release pass, never dropped)."""
     from ouroboros import task_results
 
     seed_history(q)
@@ -132,9 +134,6 @@ def test_held_store_defers_the_pass_while_unrelated_queue_consumers_finish(q, mo
         return real_read(root, task_id, **kwargs)
 
     def unrelated():
-        consumers.append(q.queue.enqueue_task({"id": "unrelated", "type": "task", "chat_id": 0,
-                                               "text": "fixture", "_project_scope_none": True},
-                                              restoring_snapshot=True))
         consumers.append(q.queue.persist_queue_snapshot(reason="audit05_consumer"))
 
     monkeypatch.setattr(task_results, "load_task_result", read)
@@ -144,22 +143,72 @@ def test_held_store_defers_the_pass_while_unrelated_queue_consumers_finish(q, mo
         competitor, competed, competitor_errors = run_off_thread(unrelated, "audit05-enqueue")
         assert scheduled.wait(5) and competed.wait(5), "a held store must delay neither the pass nor Q readers"
         assert not errors and not competitor_errors, (errors, competitor_errors)
-        # The restore's admission reads the task bindings, which live in the held store: it answers its typed
-        # contention at once (read before Q within one slice), never a wait under Q, and is admitted once released.
-        assert consumers[1] is True and q.pending == [] and consumers[0].get("_admission_blocked") == "contention"
+        assert consumers == [True] and q.pending == []
         assert table_bytes(q) == before and len(events(q.root)) == audits
         rows = _rows(q)
         assert not rows["due"].get("occurrence") and not rows["admitted"].get("hold")
     monkeypatch.setattr(task_results, "load_task_result", real_read)
-    unrelated()  # released: the same restore admits
-    assert [t["id"] for t in q.pending] == ["unrelated"]
     automatic_pass()  # released: the same occurrence republishes, the due row claims and admits once
     ids = [task["id"] for task in q.pending]
-    assert ids.count(admitted["id"]) == 1 and len(ids) == 3
+    assert ids.count(admitted["id"]) == 1 and len(ids) == 2
     rows = _rows(q)
     assert rows["due"]["occurrence"]["phase"] == "admitted" and not rows["due"].get("hold")
     assert rows["due"]["last_outcome"]["task_id"] == "old-0"
     assert not any(row.get("hold") for row in rows.values())
+
+
+def test_a_restored_row_whose_bindings_read_meets_a_held_store_is_held_then_admitted(q, monkeypatch):
+    """R2-2: the boot's own restore of a saved queue (not a hand re-enqueue) whose row's bindings read meets another
+    holder of the store holds that row for the per-tick release pass and keeps it in the restored queue, never drops
+    it; the release pass keeps it held while the store is still held and admits it, once, when the store answers.
+    With the store answering, the same restore admits the row directly. The restore shares Q with its admission: its
+    bindings read waits one slice, never the store's full wait."""
+    from ouroboros import store_bindings
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from supervisor import task_admission
+    from supervisor.task_admission import revalidate_project_holds
+
+    _row(q, "saved", intent={"kind": "system_repo"})
+    automatic_pass()
+    [saved] = q.pending
+    assert q.queue.persist_queue_snapshot(reason="before_restart") is True
+    real_bindings, waits = store_bindings._current, []
+
+    def held_for_the_bindings_read(*args, **kwargs):  # another connection holds the store as the bindings are read
+        waits.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        with held_store(q.root):
+            return real_bindings(*args, **kwargs)
+
+    def restart_and_restore():
+        q.pending.clear()  # a restart: the queue is what the snapshot saved
+        store_bindings.forget(q.root)
+        q.queue.restore_pending_from_snapshot()
+        return [task["id"] for task in q.pending]
+
+    monkeypatch.setattr(store_bindings, "_current", held_for_the_bindings_read)
+    assert restart_and_restore() == [saved["id"]], "met contention: held, never dropped"
+    assert waits == [ACQUISITION_SLICE_SEC], waits
+    assert q.pending[0]["_project_admission_restore_hold"]["reason"] == "project_routing_fence_lookup_failed"
+    snapshot = json.loads((q.root / "state" / "queue_snapshot.json").read_text(encoding="utf-8"))
+    assert [row["task"]["id"] for row in snapshot["pending"]] == [saved["id"]], "the restored queue keeps it"
+    real_receipt = task_admission.load_task_result
+
+    def busy_receipt(*_args, **_kwargs):
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(task_admission, "load_task_result", busy_receipt)  # its receipt read meets the hold too
+    revalidate_project_holds()  # the release pass while the store is still held: held, its reason the unknown one
+    assert q.pending[0]["_project_admission_restore_hold"]["reason"] == "project_routing_fence_lookup_failed"
+    monkeypatch.setattr(task_admission, "load_task_result", real_receipt)
+    monkeypatch.setattr(store_bindings, "_current", real_bindings)
+    revalidate_project_holds()  # the store answers: admitted, once
+    assert [task["id"] for task in q.pending] == [saved["id"]]
+    assert not q.pending[0].get("_project_admission_restore_hold")
+    automatic_pass()  # the occurrence is in flight: never admitted twice
+    assert [task["id"] for task in q.pending] == [saved["id"]]
+    assert q.queue.persist_queue_snapshot(reason="before_restart") is True
+    assert restart_and_restore() == [saved["id"]] and not q.pending[0].get("_project_admission_restore_hold"), (
+        "the store answering: the same restore admits it directly")
 
 
 @pytest.mark.parametrize("which", ["table", "cancellation", "launch"])
