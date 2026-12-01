@@ -254,20 +254,20 @@ def test_token_density_is_measured_throttled_and_bounded(tmp_path, monkeypatch):
         _TOKEN_DENSITY_MAX_PAIRS,
         get_token_density,
         record_token_density,
-        resolve_review_token_density,
+        resolve_token_density,
     )
 
     _DENSITY_MEMO.clear()
     # No observation anywhere -> the documented conservative cold-start density.
     assert get_token_density(tmp_path, "some/model") == 0.0
-    density, source = resolve_review_token_density(tmp_path, "some/model")
+    density, source = resolve_token_density(tmp_path, "some/model")
     assert source == "cold_conservative"
     assert density == COLD_START_TOKEN_DENSITY
 
     chars = 4_000_000  # 1,000,000 estimated tokens
     record_token_density(tmp_path, "m/one", prompt_chars=chars, prompt_tokens=1_500_000)
     assert abs(get_token_density(tmp_path, "m/one") - 1.5) < 1e-6
-    density, source = resolve_review_token_density(tmp_path, "m/one")
+    density, source = resolve_token_density(tmp_path, "m/one")
     assert source == "measured"
     # Successor pin (issue #284): a fresh exact-model witness is authoritative
     # and MAY lower the effective review density below the cold floor; the
@@ -278,7 +278,7 @@ def test_token_density_is_measured_throttled_and_bounded(tmp_path, monkeypatch):
     # Above the floor, the measured value (with the safety factor) is what applies.
     _DENSITY_MEMO.clear()
     record_token_density(tmp_path, "m/dense", prompt_chars=chars, prompt_tokens=2_000_000)
-    density, source = resolve_review_token_density(tmp_path, "m/dense")
+    density, source = resolve_token_density(tmp_path, "m/dense")
     assert source == "measured"
     assert abs(density - 2.0 * MEASURED_DENSITY_SAFETY_FACTOR) < 1e-6
 
@@ -325,7 +325,7 @@ def test_token_density_is_measured_throttled_and_bounded(tmp_path, monkeypatch):
     # The cold-conservative fallback IS the constant: the fresh m/one (1.8) and
     # m/dense (2.0) witnesses are other tokenizers, no evidence about never/seen —
     # neither optimistic (a light foreign row) nor pessimistic (a dense one).
-    density, source = resolve_review_token_density(tmp_path, "never/seen")
+    density, source = resolve_token_density(tmp_path, "never/seen")
     assert source == "cold_conservative"
     assert density == COLD_START_TOKEN_DENSITY
 

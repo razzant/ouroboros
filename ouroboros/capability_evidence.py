@@ -602,13 +602,15 @@ def record_token_density(
     # upgraded store (final-lane finding, probe-reproduced).
     memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}"
     memo = _DENSITY_MEMO.get(memo_key)
-    if (
-        memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
-        and abs(density - memo[0]) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * memo[0]
-        and int(prompt_chars) / 2 <= memo[2] <= int(prompt_chars) * 2
-        and (covers is None or covers / 2 <= memo[2] / 4 <= covers * 2)
-        and (memo[3] != LOCAL_START_SOURCE or source == LOCAL_START_SOURCE)
-    ):
+
+    def throttled(known, observed_at, chars, witness_source):  # the newest witness, memoized or stored, keeps this out
+        return (_age_seconds(observed_at) < _TOKEN_DENSITY_FRESH_SEC
+                and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
+                and int(prompt_chars) / 2 <= chars <= int(prompt_chars) * 2
+                and (covers is None or covers / 2 <= chars / 4 <= covers * 2)
+                and (witness_source != LOCAL_START_SOURCE or source == LOCAL_START_SOURCE))
+
+    if memo and throttled(*memo):
         return
     try:
         with _store_transaction(drive_root):
@@ -632,19 +634,11 @@ def record_token_density(
                 key=lambda item: (*_density_recency_key(item[1]), item[0]),
                 default=(0, None),
             )[1]
-            known = _density_of(
-                (newest or {}).get("prompt_chars"), (newest or {}).get("prompt_tokens"),
-            )
-            if (
-                newest is not None
-                and _age_seconds(str(newest.get("observed_at") or "")) < _TOKEN_DENSITY_FRESH_SEC
-                and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
-                and int(prompt_chars) / 2 <= int(newest["prompt_chars"]) <= int(prompt_chars) * 2
-                and (covers is None or covers / 2 <= int(newest["prompt_chars"]) / 4 <= covers * 2)
-                and (newest.get("source") != LOCAL_START_SOURCE or source == LOCAL_START_SOURCE)
-            ):
-                _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]),
-                                           str(newest.get("source") or ""))
+            witness = newest and (_density_of(newest.get("prompt_chars"), newest.get("prompt_tokens")),
+                                  str(newest.get("observed_at") or ""), int(newest["prompt_chars"]),
+                                  str(newest.get("source") or ""))
+            if witness and throttled(*witness):
+                _DENSITY_MEMO[memo_key] = witness
                 return
             observed_at = utc_now_iso()
             observation_seq = max(
@@ -855,6 +849,9 @@ def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float,
     except Exception:
         pass
     return COLD_START_TOKEN_DENSITY, "cold_conservative"
+
+
+resolve_token_density = resolve_review_token_density  # the older name extensions import (#4528 r15, Astra r14)
 
 
 # --- Owner acknowledgement (asserted) -----------------------------------------
