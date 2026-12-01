@@ -180,7 +180,8 @@ class _Call:
             for task in done:
                 await task
         finally:
-            self.consume_revisit()
+            self.attention.revisit_at = None
+            self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
             await self.close_preparation()
             self.timing("offer_idle")  # teardown is no longer waiting for a turn
             # A resume never cancels tools. Actual call teardown owns and joins
@@ -415,10 +416,6 @@ class _Call:
                 pointer["_requested_look"] = True
             self.pending_offers = [row for row in self.pending_offers if not row.get("_canonical")] + [pointer]
 
-    def consume_revisit(self):
-        self.attention.revisit_at = None
-        self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
-
     async def context_update(self, rows, *, request=False):
         # Mailbox and peer rows are already canonical on the host. Check the
         # resulting fit before adding them to this connection; a refit includes
@@ -456,8 +453,11 @@ class _Call:
                 self.failed_preparation_snapshot is None and self.failed_preparation_revision == getattr(
                     self.host, '_history_version', 0) or self.release_first
                 or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()
-                or self.settling()):
-            return False  # only a successor that could be smaller, or a route that could hold more, earns another fit
+                or (task := self.preparing) is not None and task.done() and not task.cancelled()
+                and task.exception() is not None):
+            # Only a successor that could be smaller, or a route that could hold more, earns another fit; none while a refused
+            # candidate is settled (no candidate would stand behind it, and quiet would retire the incumbent for a fit).
+            return False
         if not self.renewing:
             self.timing("requested")
         # A fresh fit wins over a requested resume while the transport is live.
@@ -471,10 +471,19 @@ class _Call:
                 self.preparing_revision = getattr(self.host, "_history_version", 0)
                 self.preparing_snapshot = self.snapshot()
                 self.preparing_options = session_options(self.host, '')
-                self.preparing = asyncio.create_task(prepare(self.preparing_options))
+                self.preparing = asyncio.create_task(self.prepare_after_answer(prepare))
         if within is not None:
             deadline = time.monotonic() + float(within)
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
+
+    async def prepare_after_answer(self, prepare):
+        """Gemini cannot take a late answer as its own words (E3): a candidate seals once the answer in flight is a row,
+        read as refit_ready reads it (a response only awaiting a withheld result, or left IN_PROGRESS, is none)."""
+        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
+                self.rows.qsize() or self.pending_spoken or self.spoken_rows or self.unheard()
+                or self.active_responses - self.tool_responses):
+            await asyncio.sleep(.01)  # the staleness check (one refit per renewal) stays the net after the seal
+        return await prepare(self.preparing_options)
 
     async def take_languages(self, languages):
         """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
@@ -617,11 +626,11 @@ class _Call:
         if failed:  # its own transport or engine refused it while waiting: settled like a failed open
             await self.settle_candidate(getattr(error, 'code', None))
             return True
-        self.renewing = False
-        if self.request_renewal() is False:
+        if self.request_renewal() is False:  # the replacement stays this renewal; none may be asked: it ends here
+            self.renewing = False
             self.host.state.pop('refit', None)
             self.tool_refit.clear()
-            self.delivery_due.set()
+        self.delivery_due.set()  # until the next candidate is ready the incumbent serves what is owed (typed words)
         return True
 
     def handoff_proven(self):
@@ -680,12 +689,6 @@ class _Call:
     def latch(self):
         self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
         self.failed_preparation_snapshot = self.snapshot()
-
-    def settling(self):
-        """A refused candidate still being settled (its rollback awaited): a request now could only mark a renewal that no
-        candidate stands behind, and the quiet commitment would then retire the live incumbent for a sequential fit."""
-        task = self.preparing
-        return task is not None and task.done() and not task.cancelled() and task.exception() is not None
 
     def snapshot(self):
         take = getattr(self.host, 'refit_snapshot', None)

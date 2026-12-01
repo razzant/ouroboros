@@ -396,42 +396,61 @@ def test_a_current_call_is_answered_natively_even_queued_behind_an_earlier_ones(
     asyncio.run(exercise())
 
 
-def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once(host_world, monkeypatch):
+@pytest.mark.parametrize("order,expected", [("answer-before-seal", 2), ("answer-after-seal", 3)])
+def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once(host_world, monkeypatch, order, expected):
     """Gemini cannot change a live session's declarations, so enable_tools asks a fresh connection. Its open fails at
     transport (EDGEREV1 Opus F-A, Neon F9, Carbon F5a, Astra 6): the incumbent serves, nothing is asked while the network
     stays dead and no answer completes, the mind is told once in the room's record, and after its next completed answer
     the host asks again and the new connection carries the tool. The engine stays silent after the delivered result:
-    any completed answer earns the retry, so a spoken reply there raced the first check (a reply written after the
-    latch is the next answer)."""
+    any completed answer earns the retry, so a spoken reply there raced the first check. When a later answer lands after
+    the second candidate's seal (held on purpose), Gemini cannot catch the model's own answer up, so a fresh fit carries
+    it (E3: three attempts); otherwise the second candidate is adopted (two)."""
+    import threading
+    later = "A later Gemini answer, after the second candidate's seal."
+
     async def exercise():
         async with stack(host_world, monkeypatch, "gemini") as run:
             first = run.wire
-            original, attempts, answer = run.host.prepare_session, [], first.answer
+            original, attempts, reply = run.host.prepare_session, [], first.answer
+            sealed, adopt = threading.Event(), threading.Event()
 
             async def fail_once(options):
                 attempts.append(1)
                 if len(attempts) == 1:
                     raise OSError("synthetic failed candidate open")
-                return await original(options)
+                lease = await original(options)
+                if order == "answer-after-seal" and len(attempts) == 2:
+                    sealed.set()
+                    while not adopt.is_set():
+                        await asyncio.sleep(.01)  # ready only once the later answer is a row
+                return lease
             monkeypatch.setattr(run.host, "prepare_session", fail_once)
 
             def silent():  # the engine ends its turn after the delivered result without speaking
-                first.answer = answer
+                first.answer = reply
                 first.put({'serverContent': {'turnComplete': True}, 'usageMetadata': first.usage()})
             first.answer = silent
             first.tool("ask-reader", "enable_tools", {"tools": "read_file"})
             needle = "fresh connection that would carry"
-            await run.wait(lambda: any(needle in str(e) for e in first.sent) and first.answer is answer, 25)
+            await run.wait(lambda: any(needle in str(e) for e in first.sent) and first.answer is reply, 25)
             await run.quiet()
             await asyncio.sleep(.3)  # quiet, the retry owed after an answer pending: the peers worker revisits the latch
             assert len(attempts) == 1, "no answer completed: the dead route is not asked again"
             run.provider.script.append(("say", "Another Gemini answer on the incumbent."))
             await run.owner_says("What did you learn from the last answer?")
+            if order == "answer-after-seal":
+                await run.wait(sealed.is_set, 45)
+                run.provider.script.append(("say", later))
+                first.input_start("later-owner")  # on the serving socket: the sealed candidate's waits for handoff
+                await run.wait(lambda: run.call.input_open, 45)
+                first.input_end("later-owner", "And one more thing?")
+                await run.wait(lambda: any(later in str(row.get("content")) for row in run.host.messages), 45)
+                adopt.set()
             await run.wait(lambda: run.host.connection_number >= 2, 45)
             await run.quiet()
             held = [s["function"]["name"] for s in run.call.serving_catalog()]
             told = sum(needle in str(row.get("content")) for row in run.host.messages)
-            assert len(attempts) == 2 and "read_file" in held and told == 1, (len(attempts), held, told)
+            assert (len(attempts), "read_file" in held, told) == (expected, True, 1), (len(attempts), held, told)
     asyncio.run(exercise())
 
 
