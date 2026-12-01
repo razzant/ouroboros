@@ -237,7 +237,7 @@ def test_a_probe_that_does_not_fit_is_reported_with_its_numbers(monkeypatch):
 
 
 def _counter(seen):
-    def count(messages, tools):
+    def count(messages, tools, arguments=None):
         seen.append(len(messages))
         return len(json.dumps([messages, tools], ensure_ascii=False)) // 3
 
@@ -264,7 +264,7 @@ def test_dump_writes_the_fresh_frame_the_ratchet_counts(tmp_path, monkeypatch):
 
     monkeypatch.setattr(context, "_read_governance_source", with_digest)
 
-    def count(messages, tools, text=False):
+    def count(messages, tools, text=False, arguments=None):
         rendered = json.dumps([messages, tools], ensure_ascii=False)
         return rendered if text else rendered.count(" ")
 
@@ -520,7 +520,7 @@ def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch)
         state["round"] = True
         return real(*args)
 
-    def inflated(messages, tools):
+    def inflated(messages, tools, arguments=None):
         if state["round"] and not state["inflated"]:  # the round's first count: the planner underestimated it
             state["inflated"] = True
             return reference.WINDOW
@@ -534,6 +534,29 @@ def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch)
     assert rounds["counts"][0] == reference.WINDOW and rounds["counts"][-1] == row["W"] < reference.WINDOW
     assert "context_memory_coarsened" in rounds["passes"]
     assert row["memory_parts_missing"] == [] and not row.get("work_moved") and row["work"] > 0  # whole, the fixture's
+
+
+@pytest.mark.parametrize("effort,arguments", [("none", {"enable_thinking": False}), ("medium", {})])
+def test_every_count_renders_the_request_with_its_own_template_arguments(monkeypatch, effort, arguments):
+    """r16 (Astra r15): the reference count rendered every request with ``enable_thinking=False`` while the round, at
+    the task's effort (medium), sends none: Qwen's count of what it sends came 2 tokens over its server's, and at the
+    window's edge the lane refused (71 810) what the product admits (71 808). The start is planned at its round's
+    effort, and every count (the server's, its usage, the capture's recount, the decomposition's) renders the request
+    with the template arguments it carries."""
+    from ouroboros import agent_dispatch
+
+    count, tokens = _counter([])["fixture"]
+    seen = []
+
+    def recorded(messages, tools, text=False, arguments=None):
+        seen.append(arguments)
+        return count(messages, tools)
+
+    monkeypatch.setattr(agent_dispatch, "_initial_effort_for", lambda _task, _kind: effort)
+    row = reference.run_profile("wiring-effort", {"fixture": (recorded, tokens)}, WORK, FIXTURE_SKILL, sizes={},
+                                present=False)["fixture"]
+    assert not row.get("refused") and row["round"]["cold_count"] and len(seen) > 4  # the cold count among them
+    assert all(given == arguments for given in seen), seen  # 7af098ca: None, a fixed enable_thinking=False inside
 
 
 def _second(counts=(70_914,), **overrides):

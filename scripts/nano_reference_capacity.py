@@ -46,6 +46,7 @@ import socket
 import sys
 import tempfile
 from contextlib import nullcontext
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,7 +151,10 @@ def tojson(value, ensure_ascii=False, indent=None, separators=None, sort_keys=Fa
 
 
 def reference_counter(assets, bos):
-    """``count(messages, tools)``: the pinned template's prompt with the pinned tokenizer, no special tokens added."""
+    """``count(messages, tools)``: the pinned template's prompt with the pinned tokenizer, no special tokens added,
+    rendered with the request's own chat-template ``arguments`` (``local_model_server.template_arguments``) as its
+    server renders it; r16 (Astra r15): a fixed ``enable_thinking=False`` counted Qwen's medium-effort request 2 tokens
+    over its server's count, and at the window's edge refused what the product admits."""
     from jinja2.sandbox import ImmutableSandboxedEnvironment
     from tokenizers import Tokenizer
 
@@ -172,9 +176,9 @@ def reference_counter(assets, bos):
     def tokens(text):
         return len(tokenizer.encode(text, add_special_tokens=False).ids)
 
-    def count(messages, tools, text=False):  # text: the prompt itself, as the pinned template renders it (--dump)
+    def count(messages, tools, text=False, arguments=None):  # text: the prompt itself, as rendered (--dump)
         prompt = template.render(messages=messages, tools=tools or None, add_generation_prompt=True,
-                                 enable_thinking=False, bos_token=bos, eos_token="")
+                                 bos_token=bos, eos_token="", **(arguments or {}))
         return prompt if text else tokens(prompt)
 
     return count, tokens
@@ -446,10 +450,11 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
     from ouroboros import config, context, context_fit, context_health, context_measurement, local_model, memory_view
     from ouroboros import context_budget, send_clock
     from ouroboros.agent import Env
+    from ouroboros.agent_dispatch import _initial_effort_for
     from ouroboros.client_surface import normalize_client_surface
     from ouroboros.context_fit import MinimumViewUnfit
     from ouroboros.llm import LLMClient
-    from ouroboros.local_model_server import input_fingerprint
+    from ouroboros.local_model_server import input_fingerprint, template_arguments
     from ouroboros.memory import Memory
     from ouroboros.queue_observation import load_queue_document
     from ouroboros.safety_config import OWNER_RULES_KEY, owner_rules_section
@@ -500,7 +505,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
     def measure_input(payload, *, expected_port=None):
         if expected_port not in (None, PORT):  # None: the managed server's own instance, this synthetic one
             raise ValueError("reference count escaped its synthetic local binding")
-        size = count(payload["messages"], payload.get("tools"))
+        size = count(payload["messages"], payload.get("tools"), arguments=template_arguments(payload))
         counted.append(size)
         return {**serving, "supported": True, "input_is_exact": True, "input_tokens": size,
                 "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
@@ -508,7 +513,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
 
     def answer(**candidate):  # the stub server: a fixed text and its own count of what reached it, no generation
         sent.append(json.loads(json.dumps(candidate, ensure_ascii=False)))
-        usage = {"prompt_tokens": count(candidate["messages"], candidate.get("tools")), "completion_tokens": 2}
+        usage = {"prompt_tokens": count(candidate["messages"], candidate.get("tools"),
+                                        arguments=template_arguments(candidate)), "completion_tokens": 2}
         reply = {"choices": [{"message": {"role": "assistant", "content": "Reference reply."}}], "usage": usage}
         return SimpleNamespace(model_dump=lambda: json.loads(json.dumps(reply)))
 
@@ -575,7 +581,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         try:
             plan = context.build_context_fit_plan(env, memory, task, preferred_mode="nano", ctx=ctx,
                                                   tool_registry=registry, tool_schemas=tools,
-                                                  route_resolver=lambda *_a, **_kw: (route, evidence))
+                                                  route_resolver=lambda *_a, **_kw: (route, evidence),
+                                                  reasoning_effort=_initial_effort_for(task, "task"))  # its round's
         except MinimumViewUnfit as unfit:
             return {**results, "refused": f"start_refused: {type(unfit).__name__}",
                     "refusal": {"estimated_input": unfit.estimated_input_tokens, "reserve": unfit.response_reserve_tokens,
@@ -611,14 +618,14 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         cards = (final.count("\n- anti-slop (instruction"), final.count("### anti-slop (version"))
         if cards != ((1, 1) if present else (0, 0)):
             raise ValueError(f"the instruction's catalog card and always-on body rendered {cards} times")
-        candidate = sent[-1]
-        size = count(candidate["messages"], candidate.get("tools"))
+        candidate, arguments = sent[-1], template_arguments(sent[-1])
+        size = count(candidate["messages"], candidate.get("tools"), arguments=arguments)
         if not round_facts["counts"] or round_facts["counts"][-1] != size:
             raise ValueError("the local lane did not count the sent candidate exactly")
         results.update(observed=observed)
         results["prepared"][model] = {"messages": candidate["messages"], "tools": candidate.get("tools") or [],
                                       "input_tokens": size, "max_tokens": candidate.get("max_tokens"),
-                                      "reply_ceiling": ceilings.get(size)}
+                                      "template_arguments": arguments, "reply_ceiling": ceilings.get(size)}
     return results
 
 
@@ -732,6 +739,7 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
     if prepared.get("refused"):
         return {"refused": prepared["refused"], "W": prepared.get("input_tokens")}
     rows, tools = prepared["messages"], prepared["tools"]
+    count = partial(count, arguments=prepared["template_arguments"])  # r16: its recount, ablations and dump as sent
     if count(rows, tools) != prepared["input_tokens"]:
         raise ValueError("the local lane's exact count differs from the reference count of the same candidate")
     observed = start["observed"]
