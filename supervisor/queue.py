@@ -455,13 +455,15 @@ def enqueue_task(
 
         lookup = "project_routing_fence_lookup_failed"  # the authority whose read failed
         try:
-            bindings_snapshot = None
+            from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+            from ouroboros.store import acquisition_budget
+            from ouroboros.store_bindings import projection
+
+            with acquisition_budget(ACQUISITION_SLICE_SEC):  # under Q: a busy store refuses typed, never a full wait
+                bindings_snapshot = projection(DRIVE_ROOT)  # the current map, or the store's typed error
             if task_id not in RUNNING:
                 from ouroboros.project_placement import pending_placement, refresh_pending_placement
 
-                from ouroboros.store_bindings import projection
-
-                bindings_snapshot = projection(DRIVE_ROOT)  # the current map, or the store's typed error
                 binding = pending_placement(DRIVE_ROOT, t, bindings_snapshot=bindings_snapshot)
                 t.pop("_placement_folder", None)  # a saved lane projection is dropped: the chooser decides it again
                 if binding:
