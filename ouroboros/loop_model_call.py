@@ -1167,10 +1167,10 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, mo
     Size recovery also binds the round. Output recovery may carry its exact
     comparison with an unsent prepared view in the saved task across rounds.
 
-    The account is not part of the comparison: a same-model Auto rotation observed on
-    the refusal cannot veto the retry semantically. Its fresh capacity still binds the
-    retry physically, because the dispatcher rebinds the plan to the observed route and
-    the retry is measured and sent under that route's own ``physical_context``.
+    The account vetoes no retry: a same-model Auto rotation seen on the refusal cannot veto it
+    semantically, and a local instance only picks tokens or bytes (``retry_smaller``). Its fresh
+    capacity still binds the retry physically: the dispatcher rebinds the plan to the observed
+    route, and the retry is measured and sent under that route's own ``physical_context``.
     """
     def predicate(request: Any) -> bool:
         return bool(
