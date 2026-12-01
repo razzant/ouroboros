@@ -540,15 +540,17 @@ def independent_roots(drive_root: pathlib.Path) -> Dict[str, Any]:
                 seen.add(task_id)
                 listed.append((task_id, task, status_key, row))
     from ouroboros.conversation_lease import resolved_presence_turns
+    from ouroboros.store_bindings import one_read
 
     # Live Presence authors moved to a Project join the ONE read of every listed root's result (B10 L3).
     presence = resolved_presence_turns(root)
     moved = [fact["task_id"] for fact in presence["roots"] if fact["state"] == "running" and fact["task_id"] not in seen]
     results = load_task_results(root, [task_id for task_id, *_rest in listed] + moved)
-    rows: List[Dict[str, Any]] = [
-        _compact_root(task_id, task, status=status, canonical_root=root, queue_row=queue_row, trees=trees, results=results)
-        for task_id, task, status, queue_row in listed]
-    rows += _moved_presence_roots(root, presence, seen, trees, gaps, results=results)
+    with one_read():  # every listed root's room from one read of the bindings, never one per root
+        rows: List[Dict[str, Any]] = [
+            _compact_root(task_id, task, status=status, canonical_root=root, queue_row=queue_row, trees=trees, results=results)
+            for task_id, task, status, queue_row in listed]
+        rows += _moved_presence_roots(root, presence, seen, trees, gaps, results=results)
     return {
         "roots": rows,
         "presence_turns": presence["roots"],

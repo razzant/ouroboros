@@ -158,6 +158,7 @@ def addressable_roots(ctx: Any) -> RootSnapshot:
     try:
         from ouroboros.lead_fact import lead_fields
         from ouroboros.room_reader import is_reading
+        from ouroboros.store_bindings import one_read  # every root's room from one read of the bindings
         from ouroboros.store_hot_facts import snapshot as hot_facts
         from ouroboros.task_carrier import execution_kind
         from ouroboros.task_status import SETTLED_STATUSES
@@ -184,7 +185,7 @@ def addressable_roots(ctx: Any) -> RootSnapshot:
                 if statuses.get((drive, root[0]), "") not in SETTLED_STATUSES]
         pairs = []
         with hot_facts([(drive, str(task.get("root_task_id") or tid))  # a store that cannot answer raises below
-                        for (tid, task, status, _at), drive in live if status == "running"]):
+                        for (tid, task, status, _at), drive in live if status == "running"]), one_read():
             for (tid, task, status, started_at), drive in live:
                 objective = str(task.get("objective") or task.get("description") or task.get("text") or "").strip()
                 reader = is_reading(drive, tid, task, running=status == "running",

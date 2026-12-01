@@ -25,6 +25,8 @@ ouroboros.store_bindings export <root>`` does that offline for an image swapped 
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import errno
 import hashlib
 import json
@@ -70,6 +72,7 @@ _SLIM = ("task_id", "first_seq", "seq", "facts")
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _HELD: Dict[str, Tuple[str, int, Dict[str, Any]]] = {}  # root -> (epoch, seq, the slim map at that revision)
 _HELD_LOCK = threading.Lock()
+_ONE_READ: contextvars.ContextVar = contextvars.ContextVar("bindings_one_read", default=None)
 
 
 # ---------------------------------------------------------------------------------------------- the codec
@@ -283,14 +286,36 @@ def rooms_since(root: Any, seq: Optional[int]) -> Tuple[set, list]:
     return {int(record[0]) for record in (captured.tuples() if captured else [])}, _point(state["epoch"], state["seq"])
 
 
+@contextlib.contextmanager
+def one_read():
+    """One operation over many roots or rows (a roster, the roots one message may address) reads each data root's
+    bindings once: the first read inside is a current one and every later read of that root takes the same map, as
+    a resolver holds its own for its life. Nothing outlives the operation."""
+    token = _ONE_READ.set({})
+    try:
+        yield
+    finally:
+        _ONE_READ.reset(token)
+
+
 def projection(root: Any, *, last_known: bool = False) -> Dict[str, Any]:
     """The whole slim map ``{task_id: row without its copy}`` in insertion order, one object per ``(epoch, seq)``
-    shared by this process (no reader mutates it). Served only after a successful read of the current revision;
-    a failed read raises its typed error and is never remembered. ``last_known`` (a display) takes the map this
-    process last read instead of the error, when there is one."""
+    shared by this process (no reader mutates it). Served only after a successful read of the current revision
+    (inside ``one_read``, that operation's own read); a failed read raises its typed error and is never
+    remembered. ``last_known`` (a display) takes the map this process last read instead, when there is one."""
+    key = str(pathlib.Path(root))
+    scope = _ONE_READ.get()
+    if scope is not None and key in scope:
+        return scope[key]
+    rows = _current(root, key, last_known)
+    if scope is not None:
+        scope[key] = rows
+    return rows
+
+
+def _current(root: Any, key: str, last_known: bool) -> Dict[str, Any]:
     from ouroboros import store
 
-    key = str(pathlib.Path(root))
     held = _HELD.get(key)
     try:
         with store.open_store(root, write=False) as txn:
