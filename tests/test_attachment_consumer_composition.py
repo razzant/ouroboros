@@ -406,7 +406,8 @@ def _settled_plate(page, sel: str) -> dict:
 @pytest.mark.parametrize("theme", ["dark", "light"])
 def test_the_round_plate_deepens_under_the_pointer_on_the_composer_and_in_a_voice(engine, theme):
     """The plate at rest and under the pointer differ on the composer's capsule and inside an Ouroboros voice, where the
-    quiet tone is the voice's own opaque step; the change eases on the tone motion and holds still under reduced motion."""
+    quiet tone is the voice's own opaque step, and a press takes the hover's plate; the change eases on the tone motion
+    and holds still under reduced motion."""
     from tests.test_task_card_b_browser import _at, card_room, _settle, _skip_without_smoke
 
     playwright = _skip_without_smoke()
@@ -426,6 +427,13 @@ def test_the_round_plate_deepens_under_the_pointer_on_the_composer_and_in_a_voic
             page.hover(sel)
             hover = _settled_plate(page, sel)
             assert rest["paint"] != hover["paint"] and rest["ease"] == hover["ease"] == ["0.12s"], (sel, rest, hover)
+        # A press deepens the plate as hover does, with nothing hovered (a key holds the voice's probe pressed).
+        page.mouse.move(2, 2)
+        page.focus("#voice-plate")
+        page.keyboard.down("Space")
+        pressed = _settled_plate(page, "#voice-plate")
+        page.keyboard.up("Space")
+        assert pressed["paint"] == hover["paint"], (rest, hover, pressed)
         page.emulate_media(reduced_motion="reduce")
         assert [page.evaluate(_PLATE, sel)["ease"] for sel in (_COMPOSER_X, "#voice-plate")] == [["0s"], ["0s"]]
 

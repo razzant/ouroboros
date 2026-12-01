@@ -680,8 +680,8 @@
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
 /* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
    tone, which reads on the object's surface in both themes (the capsule surface is that same white in the light one),
-   with no shadow of its own. Hover takes the plate one quiet step deeper, easing as every tone does, and a press
-   deepens it; focus rings the plate. At a fine pointer the box is the plate; under a finger it is the touch minimum with the plate centred in it,
+   with no shadow of its own. Hover and a press take the plate one quiet step deeper (a press also under a finger,
+   where nothing hovers), easing as every tone does; focus rings the plate. At a fine pointer the box is the plate; under a finger it is the touch minimum with the plate centred in it,
    the control's own target, so a strip that scrolls clips none of it (DESIGN "Touch and containment"). */
 .ui-icon-button {
     box-sizing: border-box;
@@ -713,7 +713,7 @@
 @media (hover: hover) {
     .ui-icon-button:not(:disabled):hover::before { background-color: var(--tone-quiet-deep); }
 }
-.ui-icon-button:not(:disabled):active { filter: var(--press); }
+.ui-icon-button:not(:disabled):active::before { background-color: var(--tone-quiet-deep); }
 .ui-icon-button:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .ui-icon-button:disabled { cursor: not-allowed; opacity: var(--control-disabled-opacity); }
 @media (pointer: coarse) {
