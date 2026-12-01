@@ -364,7 +364,7 @@ class _Call:
             return (self.host.state.get("resume_handle", "") if resumed else "") if self.renewing else None
         finally:
             self.connected.clear()
-            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING, "provider_renewal" if replacing else "")
+            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING, "provider_renewal" if replacing and not self.provider_closed else "")  # a loss announced itself
             for child in children:
                 child.cancel()
             await joined(asyncio.gather(*children, return_exceptions=True))
