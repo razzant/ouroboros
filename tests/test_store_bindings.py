@@ -151,7 +151,7 @@ def test_the_boot_import_merges_archives_and_removes_the_older_lock(tmp_path):
     raw = _legacy(tmp_path, {"t1": _row("t1", ref=_ref(), text="first words"), "t2": _row("t2", origin_absent="system"),
                              "bad": "not a row"})
     lock = sb.legacy_path(tmp_path).with_name("project_task_bindings.json.lock")
-    lock.write_text("")
+    lock.write_text("", encoding="utf-8")
     sb.prepare(tmp_path)  # the first write that creates the table imports the file
     receipt = _meta(tmp_path, sb.IMPORT)
     sha = hashlib.sha256(raw).hexdigest()
@@ -186,7 +186,7 @@ def test_an_import_conflict_keeps_the_table_row_and_names_both_values(root):
     assert outcome["conflicts"] == 1
     row = sb.task_row(root, "t1")[1]
     assert row["project_id"] == "room-a" and row["import_conflict"]["project_id"] == "room-b"
-    events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [event["kept"]["project_id"] for event in events if event["type"] == "binding_import_conflict"] == ["room-a"]
 
 
@@ -232,7 +232,7 @@ def test_a_missing_expected_return_stays_unavailable_and_is_told_once(root):
     with pytest.raises(StoreMigrating):
         sb.projection(root)
     sb.import_legacy(root)
-    events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [event["type"] for event in events].count("bindings_export_missing") == 1, "recorded once"
     assert "Put that file back" in sb.owed_notice(root), "the owner's notice names the ways out"
     sb.notice_told(root)
@@ -252,7 +252,7 @@ def test_a_damaged_copy_is_named_by_the_export_and_never_fatal(root):
     assert sb.task_row(root, "absent") == (False, None)
     receipt = sb.export_for_older_body(root)
     assert receipt["texts_missing"] == ["t1"] and "source_text" not in json.loads(
-        sb.legacy_path(root).read_text())["bindings"]["t1"]
+        sb.legacy_path(root).read_text(encoding="utf-8"))["bindings"]["t1"]
 
 
 def test_nothing_to_export_writes_no_file_but_an_imported_empty_legacy_file_comes_back(tmp_path):
@@ -265,7 +265,7 @@ def test_nothing_to_export_writes_no_file_but_an_imported_empty_legacy_file_come
     sb.prepare(used)
     assert sb.evidence(used) is True, "an imported empty legacy file is history"
     receipt = sb.export_for_older_body(used)
-    assert receipt["status"] == "completed" and json.loads(sb.legacy_path(used).read_text())["bindings"] == {}
+    assert receipt["status"] == "completed" and json.loads(sb.legacy_path(used).read_text(encoding="utf-8"))["bindings"] == {}
 
 
 def test_the_export_never_overwrites_an_unmerged_legacy_file(tmp_path):
