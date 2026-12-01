@@ -102,7 +102,8 @@ def _exact(tokens, window=2_000_000):
     return measure
 
 
-def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL, provider="local", tools=()):
+def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL, provider="local", tools=(),
+           effort=""):
     evidence = SimpleNamespace(route_fp=route_fp, status="confirmed", stale=False, window_tokens=window,
                                source="published_server_arguments", source_id="local")
 
@@ -110,7 +111,7 @@ def _start(env, core, task, route_fp, *, mode="nano", window=80_000, model=MODEL
         return {"model": model, "provider": provider, "use_local": provider == "local"}, evidence
 
     return lambda: build_context_fit_plan(env, core, task, preferred_mode=mode, route_resolver=route,
-                                          tool_schemas=list(tools))
+                                          tool_schemas=list(tools), reasoning_effort=effort)
 
 
 def _cold_plan(tmp_path, route_fp, provider="local"):
@@ -986,7 +987,7 @@ def test_a_start_asks_at_most_one_exact_count_of_a_refused_view(monkeypatch):
     count that raises leaves the refusal standing (advice), while the view's own error stays the start's."""
     asked = []
 
-    def count(rows, schemas):
+    def count(rows, schemas, effort=""):
         sent = rows()
         asked.extend([sent] if sent is not None else [])
         if sent and sent[0]["content"] == "raises":
@@ -1015,7 +1016,7 @@ def test_a_start_asks_at_most_one_exact_count_of_a_refused_view(monkeypatch):
 def test_a_first_exact_count_admits_its_view_up_to_the_usable_input_and_not_a_token_over(monkeypatch, counted, fits):
     """Opus A2 r12: the first count's own boundary, pinned (a tolerance on it passed every other test); one rule
     answers the first count and its reuse."""
-    monkeypatch.setattr(context_measurement, "_instance_count", lambda rows, _schemas: counted if rows() else 0)
+    monkeypatch.setattr(context_measurement, "_instance_count", lambda rows, _schemas, effort="": counted if rows() else 0)
     start, rows = SimpleNamespace(), [{"role": "user", "content": "work"}]
     assert context_measurement.exact_view_fits(lambda: rows, [], 71_808, start) is fits
     assert start.exact_view == (rows, counted)
@@ -1088,6 +1089,25 @@ def test_the_cold_sample_renders_only_once_its_slot_is_held(routes, monkeypatch,
     with slots.model_call_slot("local-model", True, route=slots.built_in_route()) if busy else nullcontext():
         _start(env, core, task, routes[0])()
     assert (len(sampled), bool(counted)) == ((0, False) if busy else (1, True))
+
+
+@pytest.mark.parametrize("effort,switch", [("none", {"enable_thinking": False}), ("high", {}), ("", {})])
+def test_a_planning_count_prepares_the_template_switch_its_send_carries(routes, monkeypatch, tmp_path, effort, switch):
+    """Astra r14: both planning counts prepared their candidate at effort "", while a start at effort ``none`` sends the
+    template switch S3 added (``llm_local.carry_template_effort``): on Qwen's template the minimum view counted 71 808,
+    its send 71 810 before the round's own lines. The cold witness and the minimum view's count prepare it at the
+    start's effort now; any other effort keeps the template's own default, as its send does."""
+    from ouroboros.local_model_server import template_arguments
+
+    asked = []
+    _instance(monkeypatch, _exact(lambda payload: asked.append(template_arguments(payload)) or 30_000))
+    env, core, task, _lines = _seeded(tmp_path)
+    _start(env, core, task, routes[0], effort=effort)()  # cold: its witness counts what it will send
+    assert asked and all(arguments == switch for arguments in asked)  # 1774c1fb: {} at effort none
+    asked.clear()
+    rows = [{"role": "user", "content": "work"}]
+    assert context_measurement.exact_view_fits(lambda: rows, [], 71_808, SimpleNamespace(effort=effort))
+    assert asked == [switch]
 
 
 def test_a_cold_counts_work_stays_in_the_build_receipt_as_calibration(routes, monkeypatch, tmp_path):

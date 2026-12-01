@@ -202,7 +202,7 @@ def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> Non
             return None  # a witness the resolver could not compare at ``sendable`` would be asked for on every start
         return rows, schemas
 
-    exact = _instance_count(sample, None)  # its schemas are the sample's, rendered with it
+    exact = _instance_count(sample, None, effort=forms.effort)  # its schemas are the sample's, rendered with it
     if exact > 0:  # ``covers``: an older witness of another size keeps no newer one out
         record_token_density(root, LOCAL_DENSITY_MODEL, prompt_chars=(shown[0][2] + 3) // 4 * 4, prompt_tokens=exact,
                              source=LOCAL_START_SOURCE, route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
@@ -234,7 +234,7 @@ def _cold_start_sample(forms, usable, sendable):
                                                          reasoning_effort=forms.effort, chars=True)
 
 
-def _instance_count(rows, schemas=None) -> int:
+def _instance_count(rows, schemas=None, *, effort: str = "") -> int:
     """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
     count), or ``(rows, schemas)`` where no ``schemas`` are given, once the slot is held, so nothing is rendered for a
     count that cannot open; the count goes to the port of the slot it holds (Astra r13). The helper price a count
@@ -242,7 +242,9 @@ def _instance_count(rows, schemas=None) -> int:
     owner's finite one or the one it computes with none chosen, is tried once before anything is rendered, never
     waited for, and held through the count (Astra r12), and an owner's limit of zero or less has no queue to try, so
     no count opens beside a generation and its timeout. The count prepares and seals its own candidate as a send
-    does: the lane's estimates of it stand in the build's work receipt as calibration (``context_timing.calibration``)."""
+    does, at the start's ``effort``, so effort ``none``'s template switch is counted as it is sent (Astra r14: 71 808
+    planned, 71 810 sent on Qwen's template): the lane's estimates of it stand in the build's work receipt as
+    calibration (``context_timing.calibration``)."""
     import contextvars
 
     from ouroboros.context_budget import LocalContextTooLargeError
@@ -254,7 +256,7 @@ def _instance_count(rows, schemas=None) -> int:
     def count(sent, schemas) -> int:
         with calibration(), MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
             target, _candidate = LLMClient()._prepared_local_candidate(sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto",
-                                                                       None, "", held=True, base_url=queue["base_url"])
+                                                                       None, effort, held=True, base_url=queue["base_url"])
         measured = target.get("local_input_measurement") or {}
         return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
 
@@ -297,7 +299,7 @@ def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
             return None if messages_carry_native_images(shown[0]) else shown[0]
 
         try:
-            counted = _instance_count(rows, schemas)
+            counted = _instance_count(rows, schemas, effort=getattr(start, "effort", ""))  # the send's effort (r15)
         except Exception:  # a count is advice: the refusal stands
             counted = 0
         if failed:
