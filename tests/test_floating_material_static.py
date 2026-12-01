@@ -60,14 +60,15 @@ def test_scanners_see_the_shape_they_refuse():
                                    '.chat-header-menu-item { background: var(--surface-float); }') == []
 
 
-# One glass and one shadow for what floats: each object below rests on the float shadow token, the toast and the staged
-# file wear the float surface and the one glass with no visible rim (the staged file also its resting shadow, its edge on a
-# light room), the status badge the one glass, and the three named veils soften with the one scrim filter. Every
-# unconditioned rule naming the bare selector (alone or in a list) counts, so a later override is seen too.
+# One glass and one shadow for what floats: each object below rests on the float shadow token, the toast, the staged file
+# and the bar of Settings' reviewer choice wear the float surface and the one glass with no visible rim (the staged file
+# also its resting shadow, its edge on a light room), the status badge the one glass, and the three named veils soften
+# with the one scrim filter. Every unconditioned rule naming the bare selector (alone or in a list) counts, so a later
+# override is seen too.
 FLOAT_SHADOW = (".toast", ".files-preview-image", ".files-drop-card", ".onboarding-restart-card",
-                ".chat-file-dialog", ".document-reader", ".project-panel")
-FLOAT_SURFACE = (".toast", ".attach-badge")
-GLASS = (".toast", ".attach-badge", ".status-badge")
+                ".chat-file-dialog", ".document-reader", ".project-panel", ".agents-choice")
+FLOAT_SURFACE = (".toast", ".attach-badge", ".agents-choice")
+GLASS = (".toast", ".attach-badge", ".status-badge", ".agents-choice")
 SCRIMS = (".onboarding-overlay-backdrop", ".files-drop-overlay", ".project-panel-backdrop")
 _NO_RIM = re.compile(r"^(?:none|0|0px|transparent|\d+px solid transparent|0 none)$")
 
@@ -119,6 +120,7 @@ GOOD = (".toast { background: var(--surface-float); box-shadow: var(--elev-float
         ".onboarding-restart-card { box-shadow: var(--elev-float); }"
         ".chat-file-dialog, .document-reader { box-shadow: var(--elev-float); }"
         ".project-panel { box-shadow: var(--elev-float); }"
+        ".agents-choice { background: var(--surface-float); box-shadow: var(--elev-float); backdrop-filter: var(--glass); }"
         ".onboarding-overlay-backdrop { backdrop-filter: var(--scrim-filter); }"
         ".files-drop-overlay { backdrop-filter: var(--scrim-filter); }"
         ".project-panel-backdrop { backdrop-filter: var(--scrim-filter); }")
@@ -140,5 +142,6 @@ def test_floating_material_scanner_sees_drift():
 def test_floating_objects_wear_the_shared_material():
     from pathlib import Path
 
-    css = (Path(__file__).resolve().parents[1] / "web" / "style.css").read_text(encoding="utf-8")
+    web = Path(__file__).resolve().parents[1] / "web"
+    css = "".join((web / sheet).read_text(encoding="utf-8") for sheet in ("style.css", "settings.css"))
     assert floating_material_drift(css) == []

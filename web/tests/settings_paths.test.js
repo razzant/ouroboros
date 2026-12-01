@@ -36,6 +36,12 @@ test('an empty Settings page band passes over its scroller; a named level retain
         'both hosts start the page below the band, before content scrolls beneath it, its first card on the list\'s first row');
     assert.match(css, /\.settings-page \{[^}]*padding: var\(--space-2\) var\(--page-header-padding-x\) 56px/,
         'a named band and one-column pages keep their ordinary inset');
+    // A part pinned on a level (Agents' choice bar) counts its inset from below the level's top padding: each rule that
+    // sets that padding says the same in --settings-pad-top, the ordinary one (--space-2, above) included.
+    const pairs = [...css.matchAll(/\.settings-page \{ padding-top: ([^;]+); --settings-pad-top: ([^;]+);/g)];
+    assert.equal(pairs.length, (css.match(/\.settings-page \{[^}]*padding-top:/g) || []).length, 'no top padding unsaid');
+    assert.deepEqual(pairs.map(([, set, said]) => [set, said]).filter(([set, said]) => set !== said), []);
+    assert.match(css, /\.settings-page \{\s*--settings-pad-top: var\(--space-2\);/);
     assert.doesNotMatch(css, /#page-settings > \.app-page-header\[data-lead\] \{ grid-template-columns/,
         'a band without actions keeps no end column through the section places\' one rule (page_header.test.js)');
 });

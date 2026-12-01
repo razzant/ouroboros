@@ -183,7 +183,7 @@ def test_the_per_row_switch_is_a_draft_in_setup_and_one_roster_write_in_settings
     # Keep the separate one-writer and stylesheet boundaries here.
     assert "saveSettings" not in editor and "fetch(" not in editor and "/api/settings" not in editor
     assert "await writeEntry(KEY, id, change," in editor
-    assert "checker: (input) => saveAgentSettings(input, edit, dependencies)" in editor
+    assert "checker: (input) => saveAgentSettings(input, Boolean(edit), dependencies)" in editor
     adapter = _read(MODULES / "agent_computer_field.js")
     assert "export function saveAgentSettings(" in adapter and "return saveCheckerSettings(settings," in adapter
     assert editor.count("writeEntry(") == 1, "every roster write of Settings takes the one path"
