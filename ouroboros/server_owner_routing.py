@@ -107,14 +107,30 @@ def _start_order(row: Dict[str, Any]) -> tuple:
 
 
 def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_message_id, roots, routed_to, *, reply=None, source_ref=None):
-    """A numeric chat match is only a candidate; context belongs to the decided Project."""
+    """A numeric chat match is only a candidate; context belongs to the decided Project, by each root's binding read
+    now. A binding that cannot be read now keeps the root's admitted Project, and an unknown root set or such a root
+    is named in the log: owner words that reach running work are never silently narrowed."""
     from ouroboros.owner_relay import carry_room_context
     from ouroboros.projects_registry import project_id_for_task
+    from ouroboros.store import StoreError
 
-    drive_root = ctx.DRIVE_ROOT
-    members = [root for root in roots.rows(chat_id) if
-               _ordinary_room_reader(ctx, root)
-               and (project_id_for_task(drive_root, root["task_id"]) or root.get("project_id")) == project_id]
+    drive_root, members, unread = ctx.DRIVE_ROOT, [], []
+    if roots.gap:
+        log.warning("Owner row %s of room %s: the room's live roots could not be read (%s); its words reach none of "
+                    "them now", client_message_id, chat_id, roots.gap)
+    for root in roots.rows(chat_id):
+        if not _ordinary_room_reader(ctx, root):
+            continue
+        try:
+            bound = project_id_for_task(drive_root, root["task_id"], strict=True)
+        except (StoreError, ValueError):
+            bound = ""
+            unread.append(str(root["task_id"]))
+        if (bound or root.get("project_id")) == project_id:
+            members.append(root)
+    if unread:
+        log.warning("Owner row %s of room %s: the bindings of %s could not be read now; their admitted Project decided",
+                    client_message_id, chat_id, unread)
     carry_room_context(drive_root, ingress_chat, client_message_id, members, routed_to, reply=reply, source_ref=source_ref)
 
 

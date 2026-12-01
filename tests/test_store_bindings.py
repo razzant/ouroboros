@@ -254,6 +254,20 @@ def test_bindings_are_read_only_from_a_published_store_or_by_its_own_service_ste
     assert list(sb.projection(root)) == ["t1"]
 
 
+def test_a_handoff_receipt_and_a_reply_room_never_read_an_unreadable_binding_as_unbound(root):
+    from ouroboros import chat_references, project_handoff
+    from tests._bindings import break_bindings, heal_bindings
+
+    _bind(root, _row("t1", origin_absent="system"))
+    assert project_handoff._receipt_state(root, "t1") != project_handoff.RECEIPT_UNAVAILABLE
+    break_bindings(root)
+    assert project_handoff._receipt_state(root, "t1") == project_handoff.RECEIPT_UNAVAILABLE, "never unbound"
+    with pytest.raises(store.StoreError):
+        chat_references._project_work_here(root, registry.RoomResolver(root), "t1", 101)  # never "not proven"
+    heal_bindings(root)
+    assert chat_references._project_work_here(root, registry.RoomResolver(root), "t1", 101) is True
+
+
 def test_room_rows_and_supplied_rows_carry_their_copies(root):
     _bind(root, _row("a", chat=101, ref=_ref(client="ca"), text="for room a"))
     _bind(root, _row("b", chat=202, ref=_ref(client="cb"), text="for room b"))

@@ -59,17 +59,14 @@ class RootSnapshot:
 
 
 def _task_chats(ctx: Any, task_id: str, task: Dict[str, Any]) -> frozenset:
-    """A root's own ``chat_id`` and its bound Project room (0 when unbound); an unreadable fact adds none."""
-    chats = set()
+    """A root's own ``chat_id`` and its bound Project room (0 when unbound), read now: bindings the store cannot
+    answer raise to ``addressable_roots``, whose snapshot then names its gap, never a root missing from its room."""
+    from ouroboros.projects_registry import project_chat_for_task
+
+    chats = {project_chat_for_task(ctx.DRIVE_ROOT, task_id, strict=True)}
     try:
         chats.add(int(task.get("chat_id") or 0))
     except (TypeError, ValueError):
-        pass
-    try:
-        from ouroboros.projects_registry import project_chat_for_task
-
-        chats.add(int(project_chat_for_task(ctx.DRIVE_ROOT, task_id) or 0))
-    except Exception:
         pass
     return frozenset(chats)
 
@@ -200,8 +197,8 @@ def addressable_roots(ctx: Any) -> RootSnapshot:
                     "steerable": True, "room_reader": reader, **_late_input_author(task),
                     **lead_fields(task.get("lead"), task, queued=status == "pending"),
                 }, _task_chats(ctx, tid, task)))
-        pairs += [(row, _task_chats(ctx, row["task_id"], row))
-                  for row in [*_active_direct_roots(ctx), *_moved_presence_readers(ctx)]]
+            pairs += [(row, _task_chats(ctx, row["task_id"], row))
+                      for row in [*_active_direct_roots(ctx), *_moved_presence_readers(ctx)]]
         return RootSnapshot(tuple(pairs))
     except Exception as exc:
         log.warning("Addressable roots are unavailable to this routing read", exc_info=True)

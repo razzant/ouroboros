@@ -117,6 +117,35 @@ def test_a_busy_store_is_a_disclosed_gap_and_the_message_still_gets_its_turn(mai
     assert metadata["main_routing_manifest"]["omissions"]["root_tasks"] is None  # unknown, not zero
 
 
+def test_a_converted_root_never_vanishes_from_its_room_while_the_bindings_cannot_be_read(tmp_path, caplog):
+    """A Project room with a converted root (begun in Main) and a native one. Readable bindings: both are the room's
+    roots. Unreadable (an owed import): the snapshot names its gap, never the native root alone, which the single
+    target rule would have taken; the carriage of the owner's room words names that it reached none."""
+    import logging
+    from types import SimpleNamespace
+
+    from ouroboros import store_bindings
+    from tests._bindings import break_bindings, heal_bindings
+
+    room = create_project(tmp_path, "alpha", name="Alpha")["chat_id"]
+    write_task_result(tmp_path, "t-conv", "running", root_task_id="t-conv", chat_id=1)
+    write_task_result(tmp_path, "t-nat", "running", root_task_id="t-nat", chat_id=room)
+    bind_task_to_project(tmp_path, "t-conv", "alpha", origin={"absent": "system"})
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, PENDING=[], WORKERS={}, RUNNING={
+        "t-conv": {"task": {"id": "t-conv", "type": "task", "chat_id": 1}},
+        "t-nat": {"task": {"id": "t-nat", "type": "task", "chat_id": room, "project_id": "alpha"}}})
+    snap = routing.addressable_roots(ctx)
+    assert snap.gap == "" and sorted(row["task_id"] for row in snap.rows(room)) == ["t-conv", "t-nat"]
+    break_bindings(tmp_path)
+    store_bindings.forget(tmp_path)
+    snap = routing.addressable_roots(ctx)
+    assert snap.gap and snap.rows(room) == [], "unknown roots, never a room of one"
+    with caplog.at_level(logging.WARNING, logger=server_owner_routing.__name__):
+        server_owner_routing._carry_project_room_context(ctx, room, "alpha", room, "m-1", snap, "")
+    assert "reach none of them" in caplog.text
+    heal_bindings(tmp_path)
+
+
 def test_web_project_context_requires_membership_when_numeric_chat_matches(tmp_path, monkeypatch):
     from ouroboros import owner_relay
 
