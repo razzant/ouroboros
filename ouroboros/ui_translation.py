@@ -175,8 +175,7 @@ def enqueue_catalog(drive_root: pathlib.Path, tag: str, *, prefixes: Optional[Tu
 
 def _light_route() -> Tuple[str, bool, bool]:
     """``(model, use_local, available)`` for the Light slot by its one rule (``route_choice.following_route``); a
-    cloud route without a credential takes the first credentialed slot, as project naming resolves it, and a
-    local-only install uses local."""
+    cloud route without a credential takes the first credentialed slot, and a local-only install uses local."""
     from ouroboros.provider_models import model_has_credentials, resolve_credentialed_model, review_model_uses_local
     from ouroboros.route_choice import following_route
 

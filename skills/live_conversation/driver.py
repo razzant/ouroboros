@@ -65,6 +65,8 @@ async def run(host: LiveHost, *, state_dir=None):
 
 ROOM_POINTER = ("[Host fact; not owner words] New room context is in the fitted history. "
                 "You may answer, act or stay silent.")
+TOOL_POINTER = ("[Host fact; not owner words] The requested tool batch returned; its results are in the fitted "
+                "history. You may continue from them, act or stay silent; completed effects stay done.")
 
 
 class _Owed:
@@ -123,7 +125,7 @@ class _Call:
         # changes, and only after what is owed was released (release_first).
         self.failed_preparation_snapshot = self.preparing_snapshot = None
         self.release_first = False
-        self.told_beyond = None  # the conversation already told it serves past its declared window
+        self.recorded_beyond, self.told_beyond = (None, ""), None  # the crossing in the room (with its text); wire
         self.told_waiting = None  # the conversation and settings already told they wait for a fresh connection
         self.told_refusals = set()  # (conversation, code) of a refused open already told
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
@@ -178,7 +180,8 @@ class _Call:
             for task in done:
                 await task
         finally:
-            self.consume_revisit()
+            self.attention.revisit_at = None
+            self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
             await self.close_preparation()
             self.timing("offer_idle")  # teardown is no longer waiting for a turn
             # A resume never cancels tools. Actual call teardown owns and joins
@@ -276,7 +279,10 @@ class _Call:
         self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         self.resume_tool_output = None
         self.expiry_announced = False
-        if not self.resume or self.declared_anew(previous, session):
+        # A native resume whose fit selected other tools declares them in its opening (Gemini's resumed setup carries
+        # its selected tools), replacing the catalog last delivered; an unchanged selection keeps that record.
+        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
+        if not self.resume or before is not None and now is not None and before != now:
             self.delivered_catalog = None  # this connection's opening declared the catalog the engine holds now
         if not self.resume:
             self.conversation += 1  # calls an earlier conversation issued can no longer be answered natively
@@ -359,7 +365,7 @@ class _Call:
             return (self.host.state.get("resume_handle", "") if resumed else "") if self.renewing else None
         finally:
             self.connected.clear()
-            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING, "provider_renewal" if replacing else "")
+            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING, "provider_renewal" if replacing and not self.provider_closed else "")  # a loss announced itself
             for child in children:
                 child.cancel()
             await joined(asyncio.gather(*children, return_exceptions=True))
@@ -367,14 +373,6 @@ class _Call:
             self.session_ended.set()
             if not resumed:
                 await joined(self.finalize())
-
-    @staticmethod
-    def declared_anew(previous, session):
-        """A native resume whose fit selected other tools: its opening declares them (Gemini's resumed setup carries
-        its selected tools), so they replace the catalog the conversation was last delivered; an unchanged selection
-        keeps that record."""
-        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
-        return before is not None and now is not None and before != now
 
     @staticmethod
     def owed_calls(output):
@@ -418,25 +416,11 @@ class _Call:
                 pointer["_requested_look"] = True
             self.pending_offers = [row for row in self.pending_offers if not row.get("_canonical")] + [pointer]
 
-    def consume_revisit(self):
-        self.attention.revisit_at = None
-        self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
-
-    @staticmethod
-    def tool_answer_pointer():
-        return {"role": "user", "content":
-            "[Host fact; not owner words] The requested tool batch returned; its results are in the fitted history. "
-            "You may continue from them, act or stay silent; completed effects stay done."}
-
-    @staticmethod
-    def room_answer_pointer():
-        return {"role": "user", "content": ROOM_POINTER}
-
     async def context_update(self, rows, *, request=False):
         # Mailbox and peer rows are already canonical on the host. Check the
         # resulting fit before adding them to this connection; a refit includes
         # them in its selected input instead. A room request stays owed past its write.
-        pointer = self.room_answer_pointer()
+        pointer = {"role": "user", "content": ROOM_POINTER}
         self.pending_offers.append(pointer)  # owns the answer before a write can yield or be cancelled
         if request:
             self.owe_room_answer(rows, pointer)
@@ -469,8 +453,11 @@ class _Call:
                 self.failed_preparation_snapshot is None and self.failed_preparation_revision == getattr(
                     self.host, '_history_version', 0) or self.release_first
                 or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()
-                or self.settling()):
-            return False  # only a successor that could be smaller, or a route that could hold more, earns another fit
+                or (task := self.preparing) is not None and task.done() and not task.cancelled()
+                and task.exception() is not None):
+            # Only a successor that could be smaller, or a route that could hold more, earns another fit; none while a refused
+            # candidate is settled (no candidate would stand behind it, and quiet would retire the incumbent for a fit).
+            return False
         if not self.renewing:
             self.timing("requested")
         # A fresh fit wins over a requested resume while the transport is live.
@@ -484,10 +471,19 @@ class _Call:
                 self.preparing_revision = getattr(self.host, "_history_version", 0)
                 self.preparing_snapshot = self.snapshot()
                 self.preparing_options = session_options(self.host, '')
-                self.preparing = asyncio.create_task(prepare(self.preparing_options))
+                self.preparing = asyncio.create_task(self.prepare_after_answer(prepare))
         if within is not None:
             deadline = time.monotonic() + float(within)
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
+
+    async def prepare_after_answer(self, prepare):
+        """Gemini cannot take a late answer as its own words (E3): a candidate seals once the answer in flight is a row,
+        read as refit_ready reads it (a response only awaiting a withheld result, or left IN_PROGRESS, is none)."""
+        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
+                self.rows.qsize() or self.pending_spoken or self.spoken_rows or self.unheard()
+                or self.active_responses - self.tool_responses):
+            await asyncio.sleep(.01)  # the staleness check (one refit per renewal) stays the net after the seal
+        return await prepare(self.preparing_options)
 
     async def take_languages(self, languages):
         """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
@@ -575,15 +571,28 @@ class _Call:
             self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
 
-    async def tell_beyond_window(self):
-        """Once per serving conversation past its engine's declared window: one host fact, written silently in the tail
-        with what is owed next (no paid response of its own); recording it re-arms no fit."""
+    async def record_beyond(self):
+        """At the receipt that first shows this serving conversation past its engine's declared window: the host fact
+        goes into the room at once, whatever later receipts or the connection do; recording it re-arms no fit."""
         take = getattr(self.host, 'beyond_window_fact', None)
-        text = take() if take is not None and self.told_beyond != self.conversation else None
-        if text is None:
+        text = take() if take is not None and self.recorded_beyond[0] != self.conversation else None
+        if text is not None:
+            await self.host.record_fact(text)
+            self.recorded_beyond = (self.conversation, text)  # after the record: a cancelled one is recorded again
+
+    def tell_beyond_window(self):
+        """Its one silent wire delivery, while nothing is owed an answer (a requested call, its result, an owed answer,
+        an offer awaiting one, a look the mind asked for that is now due, or a written ask still open would be spoken
+        with it). Tried after each native batch and from the peers worker, so an obligation that clears locally lets it
+        go."""
+        conversation, text = self.recorded_beyond
+        if (conversation != self.conversation or self.told_beyond == conversation or self.issued or self.answer_due
+                or self.response_open or self.deferred_tool_outputs or self.room_due or self.pending_offers
+                or self.attention.revisit_due()):
             return
-        await self.tell(text)
-        self.told_beyond = self.conversation  # after the record: a cancelled one is told again
+        self.told_beyond = conversation
+        self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
+                                          "_canonical": True})
         self.delivery_due.set()
 
     async def tell(self, text):
@@ -617,11 +626,11 @@ class _Call:
         if failed:  # its own transport or engine refused it while waiting: settled like a failed open
             await self.settle_candidate(getattr(error, 'code', None))
             return True
-        self.renewing = False
-        if self.request_renewal() is False:
+        if self.request_renewal() is False:  # the replacement stays this renewal; none may be asked: it ends here
+            self.renewing = False
             self.host.state.pop('refit', None)
             self.tool_refit.clear()
-            self.delivery_due.set()
+        self.delivery_due.set()  # until the next candidate is ready the incumbent serves what is owed (typed words)
         return True
 
     def handoff_proven(self):
@@ -680,12 +689,6 @@ class _Call:
     def latch(self):
         self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
         self.failed_preparation_snapshot = self.snapshot()
-
-    def settling(self):
-        """A refused candidate still being settled (its rollback awaited): a request now could only mark a renewal that no
-        candidate stands behind, and the quiet commitment would then retire the live incumbent for a sequential fit."""
-        task = self.preparing
-        return task is not None and task.done() and not task.cancelled() and task.exception() is not None
 
     def snapshot(self):
         take = getattr(self.host, 'refit_snapshot', None)
@@ -1188,7 +1191,7 @@ class _Call:
                     if self.receipts.get(response) != receipt:
                         self.host.response_done(response, **receipt)
                         self.receipts[response] = receipt
-                        await self.tell_beyond_window()
+                        await self.record_beyond()  # before a close in this batch can end the connection
                     self.active_responses.discard(response)
                     self.response_open = bool(self.active_responses) or bool(data.get("continues"))
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
@@ -1216,6 +1219,7 @@ class _Call:
             await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal
+            self.tell_beyond_window()  # after the batch: a call it requested counts as owed
 
     def engine_renewal(self, resuming, within):
         self.expiry_announced = True
@@ -1238,9 +1242,6 @@ class _Call:
             self.active_responses.clear()
             self.response_open = False
         self.hub.send_state(cp.STATE_RECONNECTING, 'provider_renewal')
-
-    def answer_delivered(self):
-        return self.delivered(self.answer_due)
 
     def delivered(self, due):
         """What asks for this answer reached the provider: its adapter holds those rows, or the pointer asking for their
@@ -1287,7 +1288,7 @@ class _Call:
         """One pointer, whichever batches owe it. With call ids it carries their answer onto this session: only a
         response begun after the adapter holds that pointer settles it. A look answered "already visible" holds no
         row: its frame was transport state of an earlier socket, so the pointer asks for it again."""
-        pointer = self.tool_answer_pointer()
+        pointer = {"role": "user", "content": TOOL_POINTER}
         offered = next((row for row in self.pending_offers if row.get("content") == pointer["content"]), None)
         if offered is None:
             self.pending_offers.append(offered := pointer)
@@ -1310,7 +1311,7 @@ class _Call:
         if pointer is None and not pending:
             pointer = next((row for row in self.pending_offers if row.get("content") == ROOM_POINTER), None)
             if pointer is None:
-                self.pending_offers.append(pointer := self.room_answer_pointer())
+                self.pending_offers.append(pointer := {"role": "user", "content": ROOM_POINTER})
         pointers = [*pending, *([pointer] if pointer is not None else [])]
         self.room_due = _Owed(self.session or self.last_session, rows=rows, pointers=pointers, room=True)
 
@@ -1324,6 +1325,7 @@ class _Call:
             await self.check_preparation()
             if self.hub.closed or self.hub.ended_by_owner:
                 return
+            self.tell_beyond_window()  # an obligation that cleared here (a retired call, a silent look) lets it go
             if self.provider_closed:
                 # The ended transport owns this resume transition. Keep any
                 # pending refit for the resumed response's quiet boundary.

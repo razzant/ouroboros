@@ -444,9 +444,15 @@ export const CONFIRMS = {
             confirmLabel: 'Raise Access' });
     },
     lowerSafety(row, next, current, ask = openConfirmDialog) {
-        if (optionRank(row, next) >= optionRank(row, current)) return true;
+        // A pending initialization can go either way. Anything below either known level still asks first.
+        const held = (row.pendingCoverage || []).reduce((high, value) => optionRank(row, value) > optionRank(row, high) ? value : high, current);
+        if (optionRank(row, next) >= optionRank(row, held)) return true;
+        const name = String(row.name || '').toLowerCase();
+        const choice = row.pendingCoverage
+            ? `The level for ${name} could be ${valueWords(row, held)}. Set it to ${valueWords(row, next)}? This may lower coverage.`
+            : `Lower the safety level for ${name} from ${valueWords(row, current)} to ${valueWords(row, next)}?`;
         return ask({ title: 'Lower a safety level',
-            body: `Lower the safety level for ${String(row.name || '').toLowerCase()} from ${valueWords(row, current)} to ${valueWords(row, next)}?\n\n`
+            body: `${choice}\n\n`
                 + 'Fixed rules still guard protected files at every level, and every step the lower level lets through is recorded.',
             confirmLabel: 'Lower the level', danger: true });
     },
@@ -791,7 +797,8 @@ function paintRow(node, row, ctx) {
     const running = state.outcome?.running ?? CODECS[row.codec]?.running?.(lastSettings, row)
         ?? lastSettings?._meta?.restart_state?.running?.[row.keys[0]];
     const waits = running !== undefined && stored !== undefined && !sameValue(running, stored);
-    const unread = row.keys.length && row.writer !== 'host' ? settingsReadMessage() : '';  // host rows have their own read
+    const unread = (row.keys.length && row.writer !== 'host' ? settingsReadMessage() : '')  // host rows read separately
+        || (row.writer === 'safetyMode' && stored === undefined && !row.pendingCoverage ? row.meta : '');
     if (row.hiddenWhen) node.hidden = Boolean(HIDDEN_WHEN[row.hiddenWhen]?.(lastSettings));
     if (isTyped(row)) {
         const text = (value) => (value === undefined ? undefined : control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : String(value ?? ''));
@@ -871,6 +878,7 @@ function paintRow(node, row, ctx) {
 function commitValue(row, value, ctx) {
     const state = rowState(row);
     const base = state.busy ? state.job.value : currentValue(row);
+    if (row.writer === 'safetyMode' && base === undefined && !row.pendingCoverage) return Promise.resolve(unchanged(row));
     if (lastSettings && !state.reread && sameValue(base, value)) {
         if (state.busy && state.waiting) {
             state.job.settle.push(...state.waiting.settle);

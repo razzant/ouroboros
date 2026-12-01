@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from ouroboros import loop, loop_transport, owner_mailbox, usage_accounting as ua
-from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 from ouroboros.presence_authority import presence_ceiling_payload
 from tests.presence_legacy_helpers import legacy_registry as ToolRegistry
@@ -131,7 +131,7 @@ def test_configured_fallback_keeps_completed_tools_pins_and_ceiling(data_root, m
     assert old["attempt_id"] != selected["attempt_id"] and old.get("cost_usd") is None
     assert usage["transport_recovery"]["previous_attempt"]["physical_attempt_id"] == old["attempt_id"]
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
-    assert TRANSPORT_DEATHS_KEY not in usage
+    assert RESTORED_UNKNOWN_ROUND_KEY not in usage
     assert [row["retry_same_request"] for row in _events(data_root / "logs", "llm_api_error")] == [False]
     assert len(probes) == 1 and [(row["phase"], row.get("detail", "")) for row in _events(data_root / "logs", "network_wait")] == [
         ("entered", ""), ("waiting", ""), ("continued", "upstream_not_observed"), ("ended", "configured_route_answered")]

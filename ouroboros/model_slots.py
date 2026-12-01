@@ -158,8 +158,11 @@ def model_role_option(key: str, role: str, *, settings: dict | None = None, mode
 
 def _configured_engine(role: str, settings: dict | None) -> str:
     """The remote engine the route ``role`` is configured with names ("" for this computer's engine or another kind):
-    the role's own slot, an empty one Main's (the Supervisor's through Light), a chain entry its own."""
+    a chain entry its own; every other role the route it follows now, by ``route_choice.following_route``'s one slot
+    rule: a missing or blank slot reads blank (the Supervisor's follows Light's, an empty Light Main's), never the
+    shipped model of that slot."""
     from ouroboros.provider_models import claudexor_engine
+    from ouroboros.route_choice import following_route
 
     def read(key: str) -> str:
         default = SETTINGS_DEFAULTS.get(key, "")
@@ -170,11 +173,8 @@ def _configured_engine(role: str, settings: dict | None) -> str:
         chain = _parse_model_list(read("OUROBOROS_MODEL_FALLBACKS")) if settings is not None else parse_fallback_chain()
         index = int(position) if position.isdigit() else -1
         return claudexor_engine(chain[index]) if 0 <= index < len(chain) else ""
-    for candidate in (("safety", "light", "main") if family == "safety" else (family, "main")):
-        model = read(MODEL_ROLE_SETTINGS[candidate]) if candidate in MODEL_ROLE_SETTINGS else ""
-        if model:
-            return claudexor_engine(model)
-    return ""
+    return claudexor_engine(following_route(family, read=lambda key: (
+        settings.get(key) if settings is not None else runtime_setting(key, "")) or "")[0])
 
 
 def _authored_role_option(key: str, role: str, *, settings: dict | None = None) -> str | int:
@@ -189,8 +189,9 @@ def _authored_role_option(key: str, role: str, *, settings: dict | None = None) 
             if options.get(candidate):
                 return options[candidate]
             setting = MODEL_ROLE_SETTINGS[candidate]
-            model = (settings.get(setting, SETTINGS_DEFAULTS[setting]) if settings is not None
-                     else runtime_setting(setting, SETTINGS_DEFAULTS[setting]))
+            # A blank slot inherits, as ``following_route`` reads it: the live view leaves a blank one absent, which
+            # must not read as the shipped model (an inherited Light would then hide the Main it follows).
+            model = settings.get(setting, "") if settings is not None else runtime_setting(setting, "")
             if str(model or "").strip():
                 break
         return default

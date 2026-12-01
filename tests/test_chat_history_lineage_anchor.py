@@ -22,7 +22,6 @@ import pytest
 
 from ouroboros.gateway.history import make_chat_history_endpoint
 from ouroboros.store_import import ensure_current_store
-from ouroboros.subagent_messages import SUBAGENT_MESSAGE_FIELDS
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
 from tests._store_shared import seed_result
 
@@ -182,7 +181,9 @@ def test_children_of_alive_but_unrepresented_root_survive(tmp_path, monkeypatch)
 
 def test_absent_terminal_root_children_still_dropped(tmp_path):
     """Anti-zombie preserved: the parent has NO emitted row and is terminal, so
-    its old lineage is dropped and its child's final is de-roled."""
+    its old lineage is dropped and no row stands for the parent. The child's
+    result ended, so its own final keeps its identity: the client shows that
+    child on its own and mints no parent from it (#4549, A5)."""
     progress = [
         _lineage_row(f"2026-06-05T00:00:0{i}Z", "child", ev)
         for i, ev in zip((1, 2, 3), ("scheduled", "running", "completed"))
@@ -200,13 +201,16 @@ def test_absent_terminal_root_children_still_dropped(tmp_path):
     messages = _run(tmp_path)
     assert _child_rows(messages, progress=True) == []
     final = next(m for m in messages if m.get("task_id") == "child")
-    assert final["text"] == "child answer"  # the row survives, de-roled
-    assert not any(field in final for field in SUBAGENT_MESSAGE_FIELDS)
+    assert final["text"] == "child answer"
+    assert (final["delegation_role"], final["parent_task_id"]) == ("subagent", "root")
+    assert final["task_terminal_status"] == "completed"
+    assert not [m for m in messages if m.get("task_id") == "root"], "nothing stands for the absent parent"
 
 
 def test_absent_unknown_root_children_still_dropped(tmp_path):
-    """An unknown parent (result pruned, no rows) is not 'alive' — the child is
-    dropped exactly as before, so a pruned swarm cannot resurface."""
+    """An unknown parent (result pruned, no rows) is not 'alive' — the child's
+    lifecycle is dropped exactly as before, so a pruned swarm cannot resurface;
+    the child's own settled final keeps its identity (#4549)."""
     progress = [
         _lineage_row(f"2026-06-05T00:00:0{i}Z", "child", ev)
         for i, ev in zip((1, 2, 3), ("scheduled", "running", "completed"))
@@ -221,7 +225,108 @@ def test_absent_unknown_root_children_still_dropped(tmp_path):
     messages = _run(tmp_path)
     assert _child_rows(messages, progress=True) == []
     final = next(m for m in messages if m.get("task_id") == "child")
-    assert not any(field in final for field in SUBAGENT_MESSAGE_FIELDS)
+    assert (final["delegation_role"], final["parent_task_id"]) == ("subagent", "root")
+    assert not [m for m in messages if m.get("task_id") == "root"]
+
+
+def _4549_fixture(tmp_path, *, settled=True):
+    """The reported shape (#4549): a scheduled root in Main delegated to a reader, which delegated to two more; both
+    answered long before the room's newer telemetry set the floor. Every lifecycle row of the tree lies outside the
+    read window, the reader (their immediate parent) was cancelled and left no row on the page, and the root's own
+    digest is the room's last answer. ``settled=False``: the readers' stored results are gone (a missing outcome)."""
+    readers = ("reader1", "reader2")
+    tree = {"root_task_id": "root", "delegation_role": "subagent", "subagent_role": "reader"}
+
+    def said(ts, child, text, **kind):
+        return json.dumps({"ts": ts, "direction": "out", "chat_id": 1, "task_id": child, "text": text,
+                           "subagent_task_id": child, "parent_task_id": "reader", **tree, **kind})
+
+    # Each reader said something early, a typed note and plain words, and neither is its ending.
+    chat = [said("2026-06-05T00:00:05Z", "reader1", "reader1 early words", type="proactive_message"),
+            said("2026-06-05T00:00:06Z", "reader2", "reader2 early words")]
+    chat += [said(f"2026-06-05T00:00:1{i}Z", child, f"{child} full working report\n\n" + "finding " * 400)
+             for i, child in enumerate(readers)]
+    chat.append(json.dumps({"ts": "2026-06-05T00:00:20Z", "direction": "out", "chat_id": 1, "task_id": "root",
+                            "text": "The digest.", "delegation_role": "root", "root_task_id": "root"}))
+    results = {"root": {"task_id": "root", "status": "completed", "delegation_role": "root"},
+               "reader": {"task_id": "reader", "status": "cancelled", "parent_task_id": "root", **tree}}
+    if settled:
+        results.update({child: {"task_id": child, "status": "completed", "parent_task_id": "reader", **tree}
+                        for child in readers})
+    _write(tmp_path, chat_lines=chat, progress_lines=_root_flood(task_id="other"), results=results)
+
+
+def test_settled_readers_of_an_absent_parent_keep_their_whole_reports_and_mint_no_parent(tmp_path):
+    """#4549: the readers' reports are their own words to their parent. Each keeps its whole text and its lineage, so
+    the client places it in that reader's own card (shown alone until its parent can be placed, CLIENT_CONTRACT §5),
+    never as an assistant bubble or a new message. Nothing on the page stands for the off-page parent: no row, no
+    evidence carrier, so no card of it can be minted, Working or otherwise. The root's digest stays the one answer."""
+    _4549_fixture(tmp_path)
+    payload = _run_full(tmp_path)
+    messages = payload["messages"]
+    reports = [m for m in messages if m.get("task_id") in {"reader1", "reader2"} and "report" in m["text"]]
+    assert [m["task_id"] for m in reports] == ["reader1", "reader2"]
+    # Early words keep their speaker too, and none of them is taken for the reader's ending.
+    early = [m for m in messages if str(m.get("text")).endswith("early words")]
+    assert [(m["task_id"], m["system_type"], m["delegation_role"], m["parent_task_id"]) for m in early] == [
+        ("reader1", "proactive_message", "subagent", "reader"), ("reader2", "", "subagent", "reader")]
+    assert not [m for m in early if "task_terminal_status" in m or m.get("outcome_final")]
+    for report in reports:
+        assert report["text"] == f"{report['task_id']} full working report\n\n" + "finding " * 400
+        assert (report["delegation_role"], report["parent_task_id"], report["root_task_id"],
+                report["subagent_task_id"], report["subagent_role"]) == (
+            "subagent", "reader", "root", report["task_id"], "reader")
+        assert report["task_terminal_status"] == "completed"
+        assert not report["is_progress"]
+    assert not [m for m in messages if m.get("task_id") == "reader" or m.get("is_progress")
+                and m.get("task_id") in {"reader1", "reader2"}]
+    [digest] = [m for m in messages if m.get("task_id") == "root"]
+    assert (digest["text"], digest["delegation_role"]) == ("The digest.", "root")
+    assert payload["window"]["latest_message"]["history_id"] == digest["history_id"], "a report is no new message"
+
+
+def test_a_child_without_a_stored_ending_keeps_its_own_words_unfinished(tmp_path):
+    """A missing outcome is no ending, and the row's own recorded lineage is no guess (no result lends one): each reader
+    whose stored result is gone keeps its identity, so its words stay in its own card, and its plain words say no
+    confirmed ending (``task_phase: unfinished``) instead of being called done. Its typed note keeps its own kind. No
+    parent is placed, no lifecycle row returns, and the root's digest stays the room's newest message."""
+    _4549_fixture(tmp_path, settled=False)
+    payload = _run_full(tmp_path)
+    messages = payload["messages"]
+    rows = [m for m in messages if m.get("task_id") in {"reader1", "reader2"}]
+    assert [(m["task_id"], m["system_type"], m.get("task_phase")) for m in rows] == [
+        ("reader1", "proactive_message", None), ("reader2", "", "unfinished"),
+        ("reader1", "", "unfinished"), ("reader2", "", "unfinished")]
+    for row in rows:
+        assert (row["delegation_role"], row["parent_task_id"], row["subagent_task_id"]) == (
+            "subagent", "reader", row["task_id"])
+        assert not row["is_progress"] and "task_terminal_status" not in row and not row.get("outcome_final")
+    assert [row["text"].split("\n")[0] for row in rows if "report" in row["text"]] == [
+        "reader1 full working report", "reader2 full working report"]
+    assert not [m for m in messages if m.get("task_id") == "reader" or m.get("is_progress")
+                and m.get("task_id") in {"reader1", "reader2"}]
+    [digest] = [m for m in messages if m.get("task_id") == "root"]
+    assert payload["window"]["latest_message"]["history_id"] == digest["history_id"]
+
+
+def test_a_represented_intermediate_keeps_its_stopped_childs_only_row(tmp_path):
+    """#4549: an intermediate's own report keeps the lineage it was written with at any age, so it places that
+    intermediate's card; the child it stopped keeps its one lifecycle row under it, as under any task the page
+    represents. The settled root has no row on the page and nothing stands for it."""
+    meta = {"delegation_role": "subagent", "root_task_id": "root"}
+    _write(tmp_path, chat_lines=[_child_final("2026-06-05T00:00:10Z", "mid")],
+           progress_lines=[_lineage_row("2026-06-05T00:00:05Z", "leaf", "cancelled", parent="mid", root="root"),
+                           *_root_flood(task_id="other")],
+           results={"root": {"task_id": "root", "status": "completed"},
+                    "mid": {"task_id": "mid", "status": "completed", "parent_task_id": "root", **meta},
+                    "leaf": {"task_id": "leaf", "status": "cancelled", "parent_task_id": "mid", **meta}})
+    messages = _run(tmp_path)
+    report = next(m for m in messages if m.get("task_id") == "mid")
+    assert (report["delegation_role"], report["parent_task_id"], report["task_terminal_status"]) == (
+        "subagent", "root", "completed")
+    assert [(m["parent_task_id"], m["subagent_event"]) for m in messages if m.get("task_id") == "leaf"] == [
+        ("mid", "cancelled")], "the stopped child's only row stays with the card it nests in"
+    assert not [m for m in messages if m.get("task_id") == "root"]
 
 
 def test_receipt_lands_on_final_when_progress_rows_unread(tmp_path):
@@ -342,7 +447,8 @@ def test_an_older_attempts_summary_does_not_take_the_receipt_from_the_current_fi
 
 
 def test_a_receipt_never_revives_an_unanchored_child(tmp_path):
-    """The receipt follows the lineage anchor: a child whose parent is absent and dead is de-roled, not decorated."""
+    """The receipt follows the lineage anchor: a child whose parent is absent and dead is not decorated with it. Its
+    settled final keeps its own identity (#4549): its result's ending decides that, never the receipt."""
     progress = [
         _lineage_row(f"2026-06-05T00:00:0{i}Z", "child", ev)
         for i, ev in zip((1, 2, 3), ("scheduled", "running", "completed"))
@@ -355,7 +461,7 @@ def test_a_receipt_never_revives_an_unanchored_child(tmp_path):
         results={"root": {"task_id": "root", "status": "completed"}, "child": _receipt_result()},
     )
     final = next(m for m in _run(tmp_path) if m.get("task_id") == "child")
-    assert not any(field in final for field in SUBAGENT_MESSAGE_FIELDS)
+    assert (final["delegation_role"], final["parent_task_id"]) == ("subagent", "root")
     assert "execution_evidence" not in final and "actual_substrate" not in final
 
 
@@ -401,7 +507,8 @@ def test_a_media_delivery_row_does_not_represent_its_parent(tmp_path, healthy_ma
     msgs = _run(tmp_path)
     assert not [m for m in msgs if m.get("task_id") == "child1" and m.get("is_progress")]
     final = next(m for m in msgs if m.get("text") == "child1 answer")
-    assert final.get("delegation_role") != "subagent", "an unclosable parent must not keep lineage"
+    # The child's own answer keeps the lineage it was written with (#4549), its ending unknown: never done.
+    assert (final["delegation_role"], final["parent_task_id"], final["task_phase"]) == ("subagent", "root", "unfinished")
 
 
 def test_a_grandchild_is_kept_with_the_swarm_it_belongs_to(tmp_path, healthy_main):

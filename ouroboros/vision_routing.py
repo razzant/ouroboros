@@ -98,6 +98,7 @@ class VisionRoutingContext:
     deadline_ts: Any = None
     model_role: str = "main"
     model_account_override: str | None = None
+    cached_captions_only: bool = False
 
 
 # --- Evidence: one parser, one route scope, one store ---------------------------
@@ -633,11 +634,11 @@ def image_refusal(accumulated_usage: Mapping[str, Any], failed: Any) -> Optional
     auth, quota, rate limits, policy, overflow, a deadline or an unknown outcome (nor
     while the round holds an unresolved repeat); the ledger's money state is no outcome.
     """
-    from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, TRANSPORT_DEATHS_KEY
+    from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, RESTORED_UNKNOWN_ROUND_KEY
 
     status, kind = getattr(failed, "provider_status_code", None), str(accumulated_usage.get("_last_llm_error_kind") or "")
     if (not isinstance(status, int) or isinstance(status, bool) or accumulated_usage.get("_pending_transport_outcome")
-            or isinstance(accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
+            or isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         return None
     completed = status in _REFUSAL_STATUSES[kind] if kind in _REFUSAL_STATUSES else (
         kind == "provider_transient" and 500 <= status <= 599
@@ -672,6 +673,8 @@ def _caption_for_block(
         return "", failure
     if TIMEOUT_REPEAT_KEY in accumulated_usage:
         return "", failure or "no new caption is generated for a timeout repeat"
+    if getattr(ctx, "cached_captions_only", False):
+        return "", "no new caption is generated while resuming an unresolved round"
     call_id = new_call_id("vision_caption")
     prompt_ref = {}
 

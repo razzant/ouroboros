@@ -582,9 +582,12 @@ error settles money without proving
 that the response completed. The existing `stream_incomplete` fact keeps running
 turns' shared unknown-response recovery (Presence included), revoked-control
 no-resend and diagnostic response outcomes independent of monetary capture state.
-The low-level opt-in transport-death repeat API and old records remain a
-compatibility surface, not production Presence policy. Timeout, local-route, Stop and deadline exclusions
-remain in their existing consumers. Diagnostic events carry `stream_incomplete`
+The low-level paid transport-death repeat is retired. Saved `_transport_deaths`
+records keep their original shape for older readers; their count is neither
+physical-send nor cost evidence. The exact Resume stores a physical-attempt
+claim before dispatch. Only a proven release of that row leaves a new send
+available; a claim, a missing row or a zero price never proves non-dispatch.
+Diagnostic events carry `stream_incomplete`
 beside monetary custody state; typed terminal local rejection keeps its existing
 provider-error policy. Async first-generation binding runs in a joined worker;
 failed binding can recover from the stream receipt using the explicit attempt

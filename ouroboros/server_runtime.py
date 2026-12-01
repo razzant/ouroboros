@@ -298,19 +298,19 @@ def authored_model_slots(document) -> set[str]:
 def provider_slot_proposals(settings: dict) -> dict:
     """What an UNAUTHORED Main/Light/Fallbacks slot takes, from the configured access.
 
-    One exclusive direct provider: its own defaults. Multiple direct providers without
-    OpenRouter (or a compatible endpoint), or a local-only install: blank Light (it follows
+    One exclusive direct provider: its own defaults. Several direct providers or a compatible
+    endpoint with no OpenRouter serving, or a local-only install: blank Light (it follows
     Main) and blank Fallbacks (no cross-model chain until chosen) — matching the setup
-    contract's ``direct-multi`` and ``local`` profiles — except a lane routed local while Main
-    is not, whose shipped id is then a route the install runs (for Fallbacks the only chain
-    entry). Otherwise the shipped defaults. Each proposal names its kind's
+    contract's ``direct-multi``, ``openai-compatible`` and ``local`` profiles — except a lane
+    routed local while Main is not, whose shipped id is then a route the install runs (for
+    Fallbacks the only chain entry). Otherwise the shipped defaults. Each proposal names its kind's
     ``proposal_connection`` (the built-in key first, else the only named one). Several named
     ones and no built-in: the key the owner's Main names; before that choice the shipped
     spelling, which no key here runs, while Settings asks for it (``main_connection_choice``).
     A proposal never replaces a saved value (DEVELOPMENT: Provider Independence).
     """
     from ouroboros.provider_connections import direct_provider_defaults
-    from ouroboros.provider_models import direct_only_kinds, route_on_connection
+    from ouroboros.provider_models import configured_kinds, direct_only_kinds, route_on_connection
 
     provider, kind, name = _proposal_connection(settings)
     def on_connection(value: str) -> str:  # Fallbacks is a chain: each entry on the connection
@@ -321,7 +321,9 @@ def provider_slot_proposals(settings: dict) -> dict:
         return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults}
     proposals = {key: on_connection(_setting_text(SETTINGS_DEFAULTS, key)) for key in _ALL_MODEL_SLOT_KEYS}
     local_only = not has_remote_provider(settings) and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
-    if local_only or len(direct_only_kinds(settings)) > 1:
+    kinds = configured_kinds(settings)  # the shipped Light and Fallbacks are OpenRouter ids: none serves, they reach no key
+    unrouted = "openrouter" not in kinds and ("openai-compatible" in kinds or len(direct_only_kinds(settings, kinds=kinds)) > 1)
+    if local_only or unrouted:
         local_main = _truthy_setting(settings.get("USE_LOCAL_MAIN"))
         proposals.update({key: "" for key, flag in _LOCAL_LANE_FLAG_FOR_SLOT.items()
                           if local_main or not _truthy_setting(settings.get(flag))})

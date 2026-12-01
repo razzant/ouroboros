@@ -826,12 +826,21 @@ class _PeerSshManager:
             peer_links.mark_remote_unknown(self.root, link_id)
         return PeerLinkError(code, detail, 409)
 
+    def _show_peer_link(self, link_id: str, alias: str) -> PeerSshCommandResult:
+        return self._run_remote_for_link(link_id, alias, ["link", "show", link_id, "--json"],
+                                        timeout_sec=REMOTE_SHOW_TIMEOUT_SEC)
+
     def _read_remote_code(self, link_id: str, alias: str) -> tuple[str, str]:
+        code, check, _ = self._read_pairing_observation(link_id, alias)
+        return code, check
+
+    def _read_pairing_observation(
+        self, link_id: str, alias: str, *, observed: PeerSshCommandResult | None = None,
+    ) -> tuple[str, str, str]:
         _, recorded_alias, row = _ssh_auto_link(self.root, link_id, pending=True)
         if alias != recorded_alias:
             raise PeerLinkError("pairing_terms_unconfirmed", "The introduction changed during the code check.", 503)
-        result = self._run_remote_for_link(link_id, alias, ["link", "show", link_id, "--json"],
-                                           timeout_sec=REMOTE_SHOW_TIMEOUT_SEC)
+        result = observed if observed is not None else self._show_peer_link(link_id, alias)
         missing = f"Ouroboros on {alias} has no link with this id."
         try:
             data = _parse_remote_cli_result(result, alias=alias, reading_code=True)
@@ -854,7 +863,7 @@ class _PeerSshManager:
         if not _is_peer_code(code):
             raise _remote_code_unreadable(alias)
         check = remote.get("code_check")
-        return code, check if check in ("pending", "confirmed") else "unreported"
+        return code, check if check in ("pending", "confirmed") else "unreported", peer_links._ssh_pending_step(row)
 
     def _check_retained_pair(self, link_id: str, local: Mapping[str, Any], remote: Mapping[str, Any]) -> None:
         from ouroboros.places import place_records
@@ -878,8 +887,12 @@ class _PeerSshManager:
 
     def remote_code(self, link_id: str) -> dict[str, Any]:
         valid_id, alias, _ = _ssh_auto_link(self.root, link_id, pending=True)
-        code, check = self._read_remote_code(valid_id, alias)
-        return {"link_id": valid_id, "remote_code": code, "ssh_alias": alias, "code_check": check}
+        # A second tab can reserve or settle local confirmation while SSH reads the peer. Verify the result
+        # against the local row read after SSH and report that same row's pending step, not the browser's earlier GET.
+        observed = self._show_peer_link(valid_id, alias)
+        code, check, step = self._read_pairing_observation(valid_id, alias, observed=observed)
+        return {"link_id": valid_id, "remote_code": code, "ssh_alias": alias, "code_check": check,
+                "ssh_pending_step": step}
 
     def _confirm_place_gone(self, link_id: str, row: Mapping[str, Any]) -> int:
         """A disconnected place ends the introduction cleanly instead of a 400 from edit_place.
@@ -1220,11 +1233,13 @@ def _ssh_auto_link(root: Any, link_id: str, *, pending: bool = False) -> tuple[s
     return valid_id, alias, row
 
 
-def revoke_with_remote(root: Any, link_id: str, *, revoke_remote: bool = False) -> dict[str, Any]:
+def revoke_with_remote(root: Any, link_id: str, *, revoke_remote: bool = False, expect_pending: bool = False) -> dict[str, Any]:
+    """Revoke with optional best-effort remote cleanup. For a sheet's two-sided removal, check that the
+    introduction is pending with no SSH step in the same update that marks the local revoke, before any remote effect."""
     if not revoke_remote:
-        return peer_links.revoke(root, link_id)
+        return peer_links.revoke(root, link_id, expect_pending=expect_pending)
     valid_id, alias, _ = _ssh_auto_link(root, link_id)
-    view = peer_links.revoke(root, valid_id)
+    view = peer_links.revoke(root, valid_id, expect_pending=expect_pending, expect_no_ssh_step=expect_pending)
     try:
         _manager_for_pairing(root)._revoke_remote(valid_id, alias)
     except (PeerLinkError, OSError) as exc:

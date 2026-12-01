@@ -1709,9 +1709,9 @@ def test_docked_the_project_panel_comes_in_with_its_room_and_goes_back_with_it(s
     page.add_init_script(HISTORY_READS)
     if read == 'saved':
         room_key = json.dumps([setup_browser.PREVIEW_SCOPE, [PROJECTS[0]['chat_id'], PROJECTS[0]['id']]], separators=(',', ':'))
-        entry = json.dumps({'read': 1, 'rows': [{'id': 'chat:s1', 'role': 'assistant', 'text': 'Saved answer words',
+        entry = json.dumps({'read': 1, 'v': 4, 'rows': [{'id': 'chat:s1', 'role': 'assistant', 'text': 'Saved answer words',
                                                  'speaker': 'Ouroboros'}]}, separators=(',', ':'))
-        page.add_init_script(f"""(() => {{ try {{ localStorage.setItem('ouroboros.chat-preview.v1', '{{"v":3}}');
+        page.add_init_script(f"""(() => {{ try {{ localStorage.setItem('ouroboros.chat-preview.v1', '{{"v":4}}');
             localStorage.setItem({json.dumps('ouroboros.chat-preview.v1:' + room_key)}, {json.dumps(entry)}); }}
             catch {{ /* storage refused: the case then fails on its saved rows */ }} }})()""")
     facts = {'engine': shell_ui['engine'], 'read': read, 'bound': bound}

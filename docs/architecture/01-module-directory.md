@@ -207,7 +207,7 @@ ouroboros/ — agent core and shared runtime (§6)
   server_window.py, size_refusal.py, window_learning.py — limits, refusals, retry schemas (§6)
   llm_stream.py — SSE assembly inside one attempt (§6 Streams and transport waits)
   send_clock.py — Main prep clocks, candidate binding
-  transport_custody.py — physical-attempt transport facts
+  transport_custody.py — physical-attempt transport facts, strict one-send scope, an old checkpoint's unresolved round and its exact Resume's write-ahead send (§6 Streams and transport waits)
   openrouter_attribution.py — endpoint and app identity (§7)
   llm_observability.py — public call projections (private sidecars stripped)
   llm_probe.py — non-generating Provider Test (§3)

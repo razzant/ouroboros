@@ -7,7 +7,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import * as readAhead from '../modules/read_ahead.js';
 import { createRoomRetirement } from '../modules/room_retire.js';
-import { forgetProjectPreviews, forgetUnlistedProjectPreviews, previewEntryKey, provenScope, PREVIEW_KEY }
+import { forgetProjectPreviews, forgetUnlistedProjectPreviews, previewEntryKey, provenScope, PREVIEW_KEY, PREVIEW_RECORD }
     from '../modules/chat_preview.js';
 import { createStateSnapshotSequencer, heldProjectChatIds } from '../modules/state_snapshots.js';
 import { WS } from '../modules/ws.js';
@@ -308,7 +308,7 @@ test('a room back from away never joins the paint cancelled when it left', async
 const OTHER_PROFILE = '1234567890abcdef';
 function savedProfiles() {
     const storage = memoryStorage();
-    storage.setItem(PREVIEW_KEY, '{"v":3}');
+    storage.setItem(PREVIEW_KEY, PREVIEW_RECORD);
     const keys = [PREVIEW_SCOPE, OTHER_PROFILE].map(scope => [scope, previewEntryKey(scope, [9, 'p1'])]);
     for (const [, key] of keys) storage.setItem(key, '{"read":1,"rows":[]}');
     return { storage, kept: () => keys.filter(([, key]) => storage.values.has(key)).map(([scope]) => scope),

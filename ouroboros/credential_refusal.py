@@ -9,7 +9,10 @@ call itself ends at once, typed permanent, and opens no model wait (``code``), i
 
 It is raised where the key is read: a named connection's row (``provider_connections.connection_values``) and every
 send that needs one (``require_key``: the openai SDK client, native Anthropic, native Ollama). A keyless endpoint the
-route declares (``target["keyless"]``) and another credential (GigaChat's user and password) are not keys it asks for.
+route declares (``target["keyless"]``) and another credential (GigaChat's user and password) are not keys it asks for:
+GigaChat's own readiness is ``gigachat_auth_ready`` (``require_gigachat_auth``, before its client is built), and a
+compatible route with no address refuses as ``connection_unavailable: missing`` (``require_endpoint``), never sent to the
+SDK's default host.
 As a transport's receipt that nothing was dispatched (``transport_custody.ProviderNotDispatched``) a configured route
 without its key is an unsent alternative of a fallback walk (``loop_transport.fallback_trial_evidence``), and the acting
 route's own refusal takes no salvage send (``llm_substitution.same_route_refusal``).
@@ -49,4 +52,54 @@ def require_key(target: Mapping[str, Any]) -> None:
                                 str(target.get("resolved_model") or target.get("requested_model") or ""))
 
 
-__all__ = ["CredentialMissing", "require_key"]
+def require_endpoint(target: Mapping[str, Any]) -> None:
+    """Refuse an OpenAI-compatible ``target`` that names no address before its SDK client exists.
+
+    The SDK treats a missing base URL as OpenAI's own host, so a compatible route left without one (a legacy key kept
+    after its address was cleared, a built-in connection never given one) would carry its text and key to a provider the
+    route never named. The refusal is the route's ``missing`` endpoint, typed like a named connection's
+    (``provider_connections.connection_values``), and nothing is dispatched ($0)."""
+    if target.get("provider") == "openai-compatible" and not str(target.get("base_url") or "").strip():
+        from ouroboros.provider_models import connection_id
+
+        raise ConnectionUnavailable(connection_id("openai-compatible", str(target.get("connection") or "")), "missing")
+
+
+def gigachat_effective_access_token(target: Mapping[str, Any]) -> str:
+    """The access token a GigaChat ``target``'s client will actually use: the one rule readiness, the client cache
+    identity and Provider Test share. An explicit ``access_token`` field is authoritative even when empty (it
+    suppresses the environment); a NAMED connection without one isolates itself from the built-in environment; the
+    BUILT-IN connection without one keeps the operator's headless ``GIGACHAT_ACCESS_TOKEN`` (the library reads it via
+    its ``env_prefix="GIGACHAT_"``)."""
+    if "access_token" in target:
+        return str(target.get("access_token") or "")
+    if str(target.get("connection") or "").strip():
+        return ""
+    import os
+
+    return os.environ.get("GIGACHAT_ACCESS_TOKEN", "")
+
+
+def gigachat_auth_ready(target: Mapping[str, Any]) -> bool:
+    """Whether a GigaChat ``target`` carries an auth the library can use: an authorization key, a complete user and
+    password pair, or a non-blank effective access token (``gigachat_effective_access_token``). Readiness asks the
+    same effective token construction and the cache identity use, so an explicit empty token on the built-in
+    connection is never admitted on the environment's while the client would be built with none."""
+    def text(field: str) -> str:
+        return str(target.get(field) or "").strip()
+
+    if text("api_key") or (text("user") and text("password")):
+        return True
+    return bool(gigachat_effective_access_token(target).strip())
+
+
+def require_gigachat_auth(target: Mapping[str, Any]) -> None:
+    """Refuse a GigaChat ``target`` with no usable auth before any client is built: the library would otherwise load
+    whatever ``GIGACHAT_*`` the process holds, or send unauthenticated."""
+    if not gigachat_auth_ready(target):
+        raise CredentialMissing(str(target.get("provider") or "gigachat"), str(target.get("connection") or ""),
+                                str(target.get("resolved_model") or target.get("requested_model") or ""))
+
+
+__all__ = ["CredentialMissing", "gigachat_auth_ready", "gigachat_effective_access_token", "require_endpoint",
+           "require_gigachat_auth", "require_key"]
