@@ -1213,9 +1213,9 @@ export function createRoomWork({
         }
     });
     listen(back, 'click', goBack);
-    // Search this chat ends this look on the status, which the search then remembers as the place its Escape returns
-    // to (chat_search.js), and hands it the keyboard.
-    if (searchRow) listen(searchRow, 'click', () => { close(); search.open(); });
+    // Search this chat ends this look on the status, which the search then takes as the place its Escape returns to,
+    // also when it was already open (chat_search.js), and hands it the keyboard.
+    if (searchRow) listen(searchRow, 'click', () => { close(); search.open({ returnTo: trigger }); });
     // A command chosen in the Shade is the end of this look (Restart asks its own question, the budget opens Costs).
     listen(extras, 'click', () => close({ restoreFocus: false }));
     listen(doc, 'pointerdown', (event) => {

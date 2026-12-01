@@ -1703,6 +1703,29 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     assert transport.posts == [] and transport.decision_posts() == []
 
 
+def test_search_taken_from_the_status_returns_there_also_when_already_open(room_ui):
+    """Search opened from the draft with the keyboard, then taken again from the room's status while it is open: its
+    Escape gives the keyboard back to the status, the door it was last taken from, and the query stays (review P3,
+    owner 27.11.2026)."""
+    transport = Transport(room_ui["page"], history={1: reading(6)}, projects=[PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    wait_facts(page, "main", lambda f: f["tone"] == "online", "an idle Main")
+    page.locator("#chat-input").focus()
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    page.keyboard.type("evidence")
+    trigger(page).click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the room's list over the open search")
+    page.locator("#page-chat .rw-extras [data-room-command='search']").click()
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the list closed")
+    field = page.locator("#page-chat .chat-find-input")
+    assert field.input_value() == "evidence" and field.evaluate("(el) => el === document.activeElement")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#page-chat .chat-find", state="hidden")
+    wait_facts(page, "main", lambda f: f["active"]["isTrigger"], "Escape back to the status")
+    assert transport.posts == []
+
+
 def test_both_search_doors_read_the_installed_translation(room_ui):
     """Search this chat in the room's list and in the composer's "+" read the install's one translation of those words,
     a memory that holds only the composer's source text serving both (review P2, owner 27.11.2026)."""

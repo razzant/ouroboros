@@ -475,7 +475,9 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     }
 
     // ---- open and close ------------------------------------------------------------------------------------------
-    function openSearch() {
+    // Its Escape gives the keyboard back to where it was opened from, remembered on opening; a door that names itself
+    // (`returnTo`, as the room's status, room_work.js) is that place also when the search is already open.
+    function openSearch({ returnTo = null } = {}) {
         if (destroyed) return;
         if (!root) build();
         if (!open) {
@@ -486,6 +488,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
             onLayout();
             if (String(input.value || '').trim()) schedule();  // the words kept from the last search, read again now
         }
+        if (returnTo?.isConnected && !root.contains(returnTo)) opener = returnTo;
         input.focus({ preventScroll: true });
         input.select();
     }
