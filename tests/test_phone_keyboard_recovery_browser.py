@@ -788,11 +788,13 @@ def test_a_finger_s_docked_room_takes_the_visible_height_and_the_sidebar_stays_b
     # The newest message's foot rests above the composer, clear of the bar.
     foot = typing['foot']
     assert foot and foot['bottom'] <= typing['composer']['top'] + 1 and foot['top'] >= typing['bar']['bottom'] - 1, typing
-    # The sidebar beside it is the same box, and in the visible part every control a finger reached at rest it reaches.
+    # The sidebar beside it is the same box, on its own side of the room (either writing direction), and every control
+    # a finger reached at rest whose resting middle lies in the visible part it still reaches there.
     assert typing['sidebar'] == rest_state['sidebar'], (rest_state['sidebar'], typing['sidebar'])
-    assert typing['room']['left'] >= typing['sidebar']['right'] - 1, typing
-    in_view = {i for i, y, _ in typing['controls'] if y < visible} & {i for i, _, hit in rest_state['controls'] if hit}
-    assert in_view and in_view <= {i for i, _, hit in typing['controls'] if hit}, (rest_state['controls'], typing['controls'])
+    side, column = typing['sidebar'], typing['room']
+    assert column['left'] >= side['right'] - 1 or column['right'] <= side['left'] + 1, ('beside, not over', typing)
+    expected = {i for i, y, hit in rest_state['controls'] if hit and y < visible}
+    assert expected and expected <= {i for i, _, hit in typing['controls'] if hit}, (rest_state['controls'], typing['controls'])
     # A keyboard-sized shrink is typed in the phone's form; 110 of 402 px is less than a keyboard's, so the room follows
     # it as a phone's does without that form.
     assert typing['keyboard'] is (visible != 292), typing

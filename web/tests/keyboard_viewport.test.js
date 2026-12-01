@@ -656,6 +656,12 @@ const docked = (w, width, height, pointer) => {
     w.win.innerHeight = w.vv.height = height;
     Object.assign(w.doc.documentElement.dataset, { layout: 'docked', pointer });
 };
+// The room's two custom properties as written (null where the rule leaves one out), and the keyboard state.
+const room = (w) => {
+    const css = w.head.children[0]?.textContent || '';
+    const value = (name) => css.match(new RegExp(`${name}:([^;}]+)`))?.[1] ?? null;
+    return { vvh: value('--vvh'), cap: value('--chat-viewport-input-cap'), open: w.doc.body.classList.contains('keyboard-open') };
+};
 
 test('docked under a finger the room takes the visible height while a field is focused; with a mouse it stays 100dvh', () => {
     // 110 of 402 px is less than a keyboard's shrink: the room follows it as a phone's does, without the typing form.
@@ -666,20 +672,19 @@ test('docked under a finger the room takes the visible height while a field is f
             try {
                 docked(w, width, height, pointer);
                 const release = bindKeyboardViewport({ shownRoom: () => null });
-                assert.equal(read(w).vvh, pointer === 'coarse' ? height : Number.NaN, `${label}: at rest`);
+                assert.equal(room(w).vvh, pointer === 'coarse' ? `${height}px` : '100dvh', `${label}: at rest`);
                 w.focus(true);
                 w.vv.height = visible;
                 w.vv.emit('resize');
                 w.run(300);
                 const cap = Math.max(28, Math.min(140, Math.floor(visible / 4)));
-                assert.deepEqual(read(w), pointer === 'coarse'
-                    ? { css: `:root{--vvh:${visible}px;--chat-viewport-input-cap:${cap}px}`, vvh: visible, cap, open: keyboard }
-                    : { css: ':root{--vvh:100dvh}', vvh: Number.NaN, cap: Number.NaN, open: false }, label);
+                assert.deepEqual(room(w), pointer === 'coarse' ? { vvh: `${visible}px`, cap: `${cap}px`, open: keyboard }
+                    : { vvh: '100dvh', cap: null, open: false }, label);
                 w.focus(false);
                 w.vv.height = height;
                 w.run(300);
-                assert.deepEqual({ vvh: read(w).vvh, open: read(w).open },
-                    { vvh: pointer === 'coarse' ? height : Number.NaN, open: false }, `${label}: the keyboard down`);
+                assert.deepEqual({ vvh: room(w).vvh, open: room(w).open },
+                    { vvh: pointer === 'coarse' ? `${height}px` : '100dvh', open: false }, `${label}: the keyboard down`);
                 release.dispose();
             } finally { w.restore(); }
         }
@@ -693,10 +698,9 @@ test('docked under a finger a late keyboard-short viewport with nothing focused 
         const release = bindKeyboardViewport({ shownRoom: () => null });
         w.vv.height = 150;
         w.vv.emit('resize');
-        assert.deepEqual(read(w), { css: ':root{--vvh:402px;--chat-viewport-input-cap:100px}', vvh: 402, cap: 100, open: false },
-            'nothing focused and nothing closing: no keyboard');
+        assert.deepEqual(room(w), { vvh: '402px', cap: '100px', open: false }, 'nothing focused and nothing closing: no keyboard');
         w.focus(true);
-        assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 150, open: true }, 'a field taken: its keyboard');
+        assert.deepEqual({ vvh: room(w).vvh, open: room(w).open }, { vvh: '150px', open: true }, 'a field taken: its keyboard');
         release.dispose();
     } finally { w.restore(); }
 });
