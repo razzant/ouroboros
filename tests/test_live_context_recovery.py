@@ -107,10 +107,20 @@ def test_address_facts_keep_invocation_and_reader_but_not_trace_blob():
 
 
 @pytest.mark.parametrize('engine', ['gemini', 'openai', 'grok'])
-def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(host_world, packages, engine):
+def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(host_world, packages, engine, monkeypatch):
+    """The call's cut also gets ``fine``, its own measure unrounded (RQ1F): the sealed request's estimate is that size
+    rounded to tokens at the session's density."""
+    import math
+    from ouroboros import context_renewal
     from ouroboros.realtime_setup import loaded_provider, session_candidate
     from ouroboros.context_budget import bound_host_row
     from ouroboros.artifacts import read_actor_source_bytes
+    sizes, cut = [], context_renewal.physical_window_cut
+
+    def spy(rows, **kw):
+        sizes.append((kw['measure'](rows), math.ceil(math.ceil(kw['fine'](rows) / 4) * kw['density'])))
+        return cut(rows, **kw)
+    monkeypatch.setattr(context_renewal, 'physical_window_cut', spy)
     host = host_world.host
     name = {'gemini': 'gemini_live', 'openai': 'openai_realtime', 'grok': 'grok_realtime'}[engine]
     provider = loaded_provider(name + ':' + engine)
@@ -125,6 +135,7 @@ def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(hos
     _, request, evidence = session_candidate(host, provider['session'], LiveOptions())
     assert request.prompt_tokens_estimate + request.working_reserve_tokens <= window, evidence
     assert any(r['rung'] == 'physical_cut' for r in evidence['recovery'])
+    assert sizes and all(measured == rounded for measured, rounded in sizes), sizes
     record = next(row for row in host.messages if row.get('_host_context_kind') == 'context_physical_cut')
     source = json.loads(record['content'].split('checkpoint JSON array: ')[1].rstrip('.'))
     checkpoint = json.loads(read_actor_source_bytes(host.ctx.drive_root, host.ctx.task_id, source))

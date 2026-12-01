@@ -999,21 +999,24 @@ def test_a_list_that_pays_only_beside_a_later_unit_keeps_the_newer_owner_turn(tm
     assert receipt['positions'] == [older, newer, prose] and 'listed_positions' not in receipt
 
 
-def _five_reviews(scale=100):
-    """Astra's RQ1M window: the owner's earlier instruction, an old tool exchange, five review records of the change
-    dispute (each ``concluded_history``'s rec-2 part under its own id; rec-1, rec-3 and rec-5 concluded, rec-2 and
-    rec-4 still in work between them), the task accounts, the newest owner turn and the current exchange; no prose."""
+def _review_window(count=5, concluded=(1, 3, 5), *, clock=False, prose=False, scale=100):
+    """Astra's RQ1M / RQ1F windows: the owner's earlier instruction, an old tool exchange (``clock``: an earlier clock
+    row instead), ``count`` review records of the change dispute (each ``concluded_history``'s rec-2 part under its own
+    id; those in ``concluded`` concluded, the others still in work between them), the task accounts, the mind's prose
+    when ``prose``, the newest owner turn and the current exchange."""
     from ouroboros import review_history_view as view
     from ouroboros.review_resident_rows import change_parts
+    from ouroboros.send_clock import CLOCK_ROW_NAME
     from tests.test_review_index_row import ENDED, concluded_history
 
     parts = dict(change_parts(concluded_history(scale=scale, noted=False)[1]))
     records = [view._index_message(json.loads(json.dumps(parts['rec-2']).replace('rec-2', f'rec-{n}')), 'commit',
-                                   task_id='cut-task', record=f'rec-{n}') for n in range(1, 6)]
-    accounts = view._index_message({**parts[''], 'concluded': {f'rec-{n}': dict(ENDED) for n in (1, 3, 5)}}, 'commit',
+                                   task_id='cut-task', record=f'rec-{n}') for n in range(1, count + 1)]
+    accounts = view._index_message({**parts[''], 'concluded': {f'rec-{n}': dict(ENDED) for n in concluded}}, 'commit',
                                    task_id='cut-task', record='')
     rows = _with_reviews(ended=())
-    return [*rows[:5], *records, accounts, *rows[-2:]]
+    head = [bound_host_row(CLOCK_ROW_NAME, 'Earlier clock. ' * 400)] if clock else rows[3:5]
+    return [*rows[:3], *head, *records, accounts, *rows[-3 if prose else -2:]]
 
 
 def test_lists_that_stand_in_for_each_other_at_a_token_boundary_keep_one_and_the_owners_words(tmp_path, monkeypatch):
@@ -1024,7 +1027,7 @@ def test_lists_that_stand_in_for_each_other_at_a_token_boundary_keep_one_and_the
     nothing dropped both, and the owner's words left); one token more, the first alone and the other two stay whole;
     one token less, no set of lists fits and the owner's words pay as before."""
     price = estimate_context_prompt_tokens
-    rows = _five_reviews()
+    rows = _review_window()
     first, third, fifth = 5, 7, 9
     saving = {first: 1000, third: 800, fifth: 800}
     sized = _sized_lists(monkeypatch, saving)
@@ -1051,3 +1054,62 @@ def test_lists_that_stand_in_for_each_other_at_a_token_boundary_keep_one_and_the
     assert rows[third] in kept and rows[fifth] in kept
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='below', measure=price, usable=boundary - 1)
     assert receipt['positions'] == [2, 3, 4] and 'listed_positions' not in receipt
+
+
+# Astra RQ1F's witnesses: the window, and what naming each later list beside the first costs in characters (its
+# position in the cut record, less what its list saves); the pair is the first and the one list that saves a character.
+CHARACTER_WITNESSES = {
+    'four_records_no_prose': (dict(count=7, concluded=(1, 3, 5, 7)), {7: 5, 9: -1, 11: 7}),  # 8,840 tokens there
+    'five_records_with_prose': (dict(count=5, concluded=(1, 3, 5), clock=True, prose=True), {6: 3, 8: -1}),  # 8,455
+    'seven_records_no_prose': (dict(count=7, concluded=(1, 3, 5, 7), clock=True), {6: 3, 8: -1, 10: 5}),  # 10,866
+}
+
+
+@pytest.mark.parametrize('witness', sorted(CHARACTER_WITNESSES))
+def test_the_lists_that_stay_are_decided_on_characters_so_the_fitting_pair_keeps_the_owners_words(
+        tmp_path, monkeypatch, witness):
+    """Astra RQ1F F1, through the cut with the estimator's characters as ``fine``: one list saves a single character
+    beside the first, the others cost characters, and the window is padded until that pair alone sits on a token
+    boundary the first list alone misses by one (with prose, the boundary holds only once the prose leaves, and before
+    it leaves the pair and the first alone round to one token). At the boundary the earlier units leave, the pair is
+    listed and the owner's earlier words and the records in work stay (deciding on rounded prices dropped the saving
+    list on a tie and the owner's words left); one token more, the first list alone; one token less, no set of lists
+    fits and the owner's words pay."""
+    from itertools import combinations
+    price = estimate_context_prompt_tokens
+    shape, marginals = CHARACTER_WITNESSES[witness]
+    rows = _review_window(**shape)
+    head = [3] if shape.get('clock') else [3, 4]
+    first = head[-1] + 1
+    pair = (first, next(k for k, cost in marginals.items() if cost < 0))
+    prose = [len(rows) - 3] if shape.get('prose') else []
+    saving = {first: 1000, **{k: 800 for k in marginals}}
+    sized = _sized_lists(monkeypatch, saving)
+    for later, cost in marginals.items():  # naming ``later`` beside the first then costs exactly ``cost`` characters
+        saving[later] += (price(_priced_cut(rows, head, (first, later), lists=sized), chars=True)
+                          - price(_priced_cut(rows, head, (first,), lists=sized), chars=True)) - cost
+    sets = [s for n in range(len(marginals) + 2) for s in combinations((first, *marginals), n)]  # () too
+    original = rows[prose[0]]['content'] if prose else ''
+    for pad, more in ((pad, more) for pad in range(4) for more in range(4 if prose else 1)):
+        rows[1] = {**rows[1], 'content': 'Assignment.' + ' ' * pad}
+        if prose:
+            rows[prose[0]] = {**rows[prose[0]], 'content': original + ' ' * more}
+        tokens = {s: price(_priced_cut(rows, [*head, *prose], s, lists=sized)) for s in sets}
+        before = {s: price(_priced_cut(rows, head, s, lists=sized)) for s in (pair, (first,))}
+        if (tokens[(first,)] - 1 == tokens[pair] < min(t for s, t in tokens.items() if s != pair)
+                and (not prose or before[pair] == before[(first,)] > tokens[pair])):
+            break
+    else:
+        raise AssertionError('the fixture: no padding puts the pair alone on the boundary')
+    boundary, working = tokens[pair], [i for i in range(first, first + shape['count']) if i not in (first, *marginals)]
+
+    def cut(usable):
+        return physical_window_cut(rows, drive_root=tmp_path, task_id=f'{witness}-{usable}', measure=price,
+                                   usable=usable, fine=lambda view: price(view, chars=True))
+    kept, receipt = cut(boundary)
+    assert receipt['positions'] == [*head, *prose] and receipt['listed_positions'] == list(pair), receipt
+    assert rows[2] in kept and all(rows[i] in kept for i in working), "the owner's words and the records in work stay"
+    kept, receipt = cut(boundary + 1)
+    assert receipt['positions'] == [*head, *prose] and receipt['listed_positions'] == [first] and rows[2] in kept
+    _kept, receipt = cut(boundary - 1)
+    assert 2 in receipt['positions'] and 'listed_positions' not in receipt

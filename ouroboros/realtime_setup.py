@@ -699,8 +699,18 @@ def session_candidate(host, factory, options, *, observation_fp=None):
                     drive_root=host.ctx.drive_root, task_id=host.ctx.task_id, measure=measure,
                     usable_input=usable, density=ratio)
             elif rung == "physical_cut":
+                def fine(candidate):  # ``measure`` unrounded: the larger of the sealed rows' and the wire's characters
+                    sealed = []
+                    wire = measure_session_wire(host, plan, candidate, schemas, factory, options, canonical_rows=sealed,
+                                                _room_fact=room_facts)[0].wire
+                    rows = rows_for_engine(sealed or candidate, vision=host.model.vision,
+                                           fresh=not options.resume_handle, owner_mode=plan.preferred_mode,
+                                           schemas=schemas)
+                    return max(estimate_context_prompt_tokens([*rows, *extra], schemas, chars=True),
+                               estimate_context_prompt_tokens([wire], chars=True))
                 view, receipt = physical_window_cut(current_accounts(host.ctx, current), drive_root=host.ctx.drive_root,
-                    task_id=host.ctx.task_id, measure=measure, usable=usable, density=ratio, readers=actor_readers(host.ctx))
+                    task_id=host.ctx.task_id, measure=measure, usable=usable, density=ratio,
+                    readers=actor_readers(host.ctx), fine=fine)
                 current = view if receipt else current
             else:
                 reclaim = ContextReclaimRequest(route_fp=plan.route_fp,

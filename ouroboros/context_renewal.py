@@ -211,9 +211,12 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     schemas = getattr(limit_ctx, "tool_schemas", None)
     density = usage.get("_context_measurement_density") or 1.0
     plan = getattr(tools._ctx, "context_fit_plan", None)
+    def estimate(rows, chars=False):  # the refused request's estimate (``chars``: unrounded, the cut's ``fine``)
+        return estimate_context_prompt_tokens(rows, schemas, provider=getattr(plan, "provider", ""),
+            reasoning_effort=getattr(limit_ctx, "active_effort", ""), base_url=getattr(plan, "route_base_url", ""),
+            chars=chars)
     def measure(rows):
-        return math.ceil(estimate_context_prompt_tokens(rows, schemas, provider=getattr(plan, "provider", ""),
-            reasoning_effort=getattr(limit_ctx, "active_effort", ""), base_url=getattr(plan, "route_base_url", "")) * density)
+        return math.ceil(estimate(rows) * density)
     capacity = usage.get("_context_capacity_total_tokens")
     reserve = usage.get("_context_response_reserve_tokens") or 0
     book = int(usage.get("_context_required_book_tokens") or 0)
@@ -233,7 +236,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     if capacity is not None and measure(seed) - book + reserve > capacity:
         view, cut = physical_window_cut(current_accounts(tools._ctx, seed), drive_root=root, task_id=limit_ctx.task_id,
                                         measure=lambda rows: measure(rows) - book, usable=usable, density=density,
-                                        readers=actor_readers(tools._ctx))
+                                        readers=actor_readers(tools._ctx), fine=lambda rows: estimate(rows, chars=True))
         if cut:
             seed, record = view, {**(record or {}), "physical_cut": cut}
     if measure(seed) >= measure(messages):
@@ -531,7 +534,7 @@ def actor_readers(ctx):
         return frozenset()
 
 
-def physical_window_cut(messages, *, drive_root, task_id, measure, usable, density=1.0, readers=None):
+def physical_window_cut(messages, *, drive_root, task_id, measure, usable, density=1.0, readers=None, fine=None):
     """Cut whole units in ``_cut_units`` order under physical pressure, never protected judgment; a concluded record's
     review part is not cut but shown in its place as its decision list (``review_resident_rows.decision_list_row``),
     offered only where that list is smaller than the part and this actor (``readers``: ``actor_readers``; ``None`` for
@@ -543,11 +546,14 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     last prefix proves nothing about an earlier interval. The lists are priced
     together, the cut record's words paid once for all of them: the units before
     them first; then the lists, each leaving the set only when the set still kept
-    costs no more without it and never the last (so the kept set costs no more than
-    all of them and fits wherever they do), and the fewest of those; then, where the
-    window still does not fit, the fewest later units with or without the lists (the
-    lists when they let fewer leave, and then the fewest of them). A cheaper fitting
-    prefix is never passed over. Publish one exact cut.
+    is no larger without it and never the last, and the fewest of those; then, where
+    the window still does not fit, the fewest later units with or without the lists
+    (the lists when they let fewer leave, and then the fewest of them). A cheaper
+    fitting prefix is never passed over. Publish one exact cut.
+
+    ``fine`` is the unrounded size of the same request (the estimator's characters), ``None`` the rounded ``measure``
+    itself. It decides which lists stay: characters add up row by row, so a list stays exactly when it makes the set
+    smaller by at least one character, while a rounded price can tie two sets a character apart.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
     from ouroboros.review_resident_rows import decision_list_row
@@ -574,7 +580,7 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     if not groups:
         return messages, None
 
-    def candidate(chosen):
+    def cut_rows(chosen):  # the rows a cut spending ``chosen`` publishes, what leaves and what is listed
         spent = sorted(i for group in chosen for i in group)
         listed = [i for i in spent if i in lists]
         positions = [i for i in spent if i not in lists]
@@ -588,6 +594,10 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
                 rows.append(lists[i])
             elif i not in gone:
                 rows.append(row)
+        return rows, positions, listed
+
+    def candidate(chosen):
+        rows, positions, listed = cut_rows(chosen)
         return rows, positions, listed, measure(rows)
     from ouroboros.context_images import image_positions
     image_rows = {i for i, _ in image_positions(messages)}
@@ -615,11 +625,12 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     else:  # the units before the lists, then the lists priced together, then the units after them
         head, tail = groups[:groups.index(run[0])], groups[groups.index(run[-1]) + 1:]
         found = first_fit([], head) if head else None
-        if found is None:  # prune against the set still kept, never the last: two lists that stand in for each
-            paying, cost = run, candidate([*head, *run])[-1]  # other at a token boundary keep one of them
+        if found is None:  # which lists stay is decided on ``fine`` sizes, the searches below on ``measure``
+            size = fine or measure
+            paying, cost = run, size(cut_rows([*head, *run])[0])
             for unit in run:
                 rest = [other for other in paying if other is not unit]
-                if rest and (trial := candidate([*head, *rest])[-1]) <= cost:
+                if rest and (trial := size(cut_rows([*head, *rest])[0])) <= cost:
                     paying, cost = rest, trial
             found = first_fit(head, paying)
             if found is None and tail:
