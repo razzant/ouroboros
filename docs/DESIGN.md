@@ -545,7 +545,9 @@ scrolls; touch keyboards are asked for a Send label (support varies). Under a ph
 keyboard the composer caps at a quarter of the visible height, keeps a line and 60 px of
 feed; a shorter room sheds air and the capsule row, then feed. The composer never rises over the
 bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
-reply scrolls with them above the field's line. Reading back puts the keyboard
+reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
+reply and staged files with a line and those 60 px is short for them while they stay, and keeps the
+60 px, so what floats above the composer stays clear. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.
