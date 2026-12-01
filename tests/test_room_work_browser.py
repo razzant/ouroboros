@@ -1566,6 +1566,7 @@ _BAR_SIGNS = """(root) => {
     return { layout: document.documentElement.dataset.layout, word: trigger.querySelector('.status-badge').textContent.trim(),
         glyph: shown(glyph), glyphColor: shown(glyph) ? getComputedStyle(glyph).color : '', owner,
         glyphWidth: shown(glyph) ? glyph.getBoundingClientRect().width : 0,
+        markWidth: shown(mark) ? mark.getBoundingClientRect().width : 0,
         mark: shown(mark) ? `${mark.dataset.shape} ${mark.dataset.hue}` : '',
         more: shown(caret) && caret.dataset.more === '1' && Boolean(caret.querySelector('svg[data-glyph="fluent"]')),
         caret: shown(caret),
@@ -1718,7 +1719,7 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     settle_frames(page)
     asks = bar_signs(page)
     assert (asks["layout"], asks["more"], asks["glyph"], asks["mark"]) == ("stack", True, True, ""), asks
-    assert asks["glyphColor"] == asks["owner"] and asks["glyphWidth"] == 18, asks
+    assert asks["glyphColor"] == asks["owner"] and asks["glyphWidth"] > 0, asks
     assert asks["commands"] == ["search", "restart", "Budget"], asks
     capture(page, "room-question-glyph-narrow")
     control.click()
@@ -1742,6 +1743,9 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
     moving = bar_signs(page)
     assert (moving["glyph"], moving["mark"]) == (False, "moving owner"), moving
+    # The glyph keeps the mark's slot: its box is as wide as the moving mark drawn in its place (review P10: the slot as
+    # rendered, not a pixel count).
+    assert abs(asks["glyphWidth"] - moving["markWidth"]) < 0.5, (asks, moving)
     transport.activities = states["answer"]
     transport.refresh()
     page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
