@@ -6,7 +6,8 @@ Three paths the first file does not walk, each through the real candidate server
 * a phone's composer by touch: "+" → Attach file opens the file chooser, a finger removes a staged
   file, an IME's Enter never sends, a failed upload is retried and cleaned up, thumbnails are released;
   and, in the real shell over routed reads (``card_room``), a staged file's × keeps its whole target when the
-  strip scrolls, in Main and a Project, both themes, and a narrow strip keeps a document's mark whole;
+  strip scrolls, in Main and a Project, both themes, a narrow strip keeps a document's mark whole, and its round
+  plate deepens under the pointer on the composer and inside an Ouroboros voice;
 * a Project room with a mixed message (photos, a playable video, audio, a document), live and in
   replay (reload, a new tab, a server restart), then at phone width;
 * the bundled Telegram adapter's real poller, real ``TelegramClient`` download logic and real
@@ -375,6 +376,58 @@ def test_a_narrow_strip_keeps_the_files_mark_and_cuts_its_name(engine):
         for width in (260, 200):
             facts = page.evaluate(_NARROW_STRIP, width)
             assert facts == {"mark": [14, 14], "cut": True, "inside": True}, (width, facts)
+
+
+# The round plate's paint and its motion, read from the ::before plate once its tone has settled: on the composer's
+# capsule, and on a probe of the part inside an Ouroboros voice (no consumer puts it there yet; the register places it
+# inside any object, and the voices restate the quiet tones as their own opaque steps).
+_PLATE = """sel => { const plate = getComputedStyle(document.querySelector(sel), '::before');
+    return {paint: plate.backgroundColor, ease: [...new Set(plate.transitionDuration.split(', '))]}; }"""
+_PLATE_STILL = "sel => document.querySelector(sel).getAnimations({ subtree: true }).every((a) => a.playState !== 'running')"
+_VOICE_PROBE = """() => { const bubble = [...document.querySelectorAll('#chat-messages .chat-bubble.assistant')]
+    .find((node) => node.getClientRects().length);
+    if (!bubble) return false;
+    const probe = document.createElement('button');
+    probe.type = 'button'; probe.className = 'ui-icon-button'; probe.id = 'voice-plate'; probe.setAttribute('aria-label', 'Probe');
+    probe.innerHTML = document.querySelector('#chat-attachment-preview .attach-remove').innerHTML;
+    (bubble.querySelector(':scope > .message') || bubble).append(probe);
+    probe.scrollIntoView({ block: 'center' });
+    return probe.getClientRects().length > 0; }"""
+_COMPOSER_X = "#chat-attachment-preview .attach-remove"
+
+
+def _settled_plate(page, sel: str) -> dict:
+    page.wait_for_function(_PLATE_STILL, arg=sel)
+    page.wait_for_timeout(200)  # a pseudo-element's transition may not be listed by every engine
+    return page.evaluate(_PLATE, sel)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_the_round_plate_deepens_under_the_pointer_on_the_composer_and_in_a_voice(engine, theme):
+    """The plate at rest and under the pointer differ on the composer's capsule and inside an Ouroboros voice, where the
+    quiet tone is the voice's own opaque step; the change eases on the tone motion and holds still under reduced motion."""
+    from tests.test_task_card_b_browser import _at, card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    words = "A reply in Ouroboros's voice."
+    # A running clock: a pinned one holds the plate's transition at its start.
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 750, now=None) as room:
+        page = room["page"]
+        room["emit"]([("chat", {"chat_id": 1, "role": "assistant", "content": words, "text": words, "ts": _at("22:50")})])
+        page.locator("#chat-file-input").set_input_files(_four_staged()[1:2])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 1")
+        page.wait_for_function("() => document.querySelector('#chat-messages .chat-bubble.assistant')")
+        assert page.evaluate(_VOICE_PROBE)
+        _settle(page)
+        for sel in (_COMPOSER_X, "#voice-plate"):
+            page.mouse.move(2, 2)
+            rest = _settled_plate(page, sel)
+            page.hover(sel)
+            hover = _settled_plate(page, sel)
+            assert rest["paint"] != hover["paint"] and rest["ease"] == hover["ease"] == ["0.12s"], (sel, rest, hover)
+        page.emulate_media(reduced_motion="reduce")
+        assert [page.evaluate(_PLATE, sel)["ease"] for sel in (_COMPOSER_X, "#voice-plate")] == [["0s"], ["0s"]]
 
 
 # ---------------------------------------------------------------------------------------------

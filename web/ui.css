@@ -249,6 +249,8 @@
     --tone-amber: rgba(255, 255, 255, 0.09);
     --tone-amber-hover: rgba(255, 255, 255, 0.135);
     --tone-quiet-hover: rgba(var(--neutral-rgb), 0.08);
+    /* One step deeper than the quiet tone: a quiet plate's hover and press (.ui-icon-button). */
+    --tone-quiet-deep: rgba(var(--neutral-rgb), 0.14);
     /* The owner's recorded answer (DESIGN "Quiz card"): on dark the chosen option of a settled question is the owner's
        sapphire under white ink, keeps its rest lift and shows the `Your choice` word (--chosen-answer-cue-display; its
        accessible name says so in every theme); the `You answered` word and its dot take the owner's blue. The asker's
@@ -468,6 +470,7 @@
     --tone-amber: rgba(245, 158, 11, 0.18);
     --tone-amber-hover: rgba(245, 158, 11, 0.26);
     --tone-quiet-hover: rgba(28, 33, 51, 0.06);
+    --tone-quiet-deep: rgba(28, 33, 51, 0.11);
     --press: brightness(0.95);
     --press-solid: brightness(0.92);
     /* The light theme's own values of tokens the dark seed in :root sets differently (hues, status triples, the
@@ -527,6 +530,7 @@
     --status-neutral-bg: var(--surface-capsule);
     --status-neutral-fg: var(--text-secondary);
     --tone-quiet-hover: var(--surface-capsule);
+    --tone-quiet-deep: var(--surface-capsule-hover);
     --tone-green: var(--surface-capsule);
     --tone-green-hover: var(--surface-capsule-hover);
     --tone-red: var(--surface-capsule);
@@ -676,8 +680,8 @@
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
 /* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
    tone, which reads on the object's surface in both themes (the capsule surface is that same white in the light one),
-   with no shadow of its own. Hover lays the quiet tone over the plate once more, a press deepens it; focus rings the
-   plate. At a fine pointer the box is the plate; under a finger it is the touch minimum with the plate centred in it,
+   with no shadow of its own. Hover takes the plate one quiet step deeper, easing as every tone does, and a press
+   deepens it; focus rings the plate. At a fine pointer the box is the plate; under a finger it is the touch minimum with the plate centred in it,
    the control's own target, so a strip that scrolls clips none of it (DESIGN "Touch and containment"). */
 .ui-icon-button {
     box-sizing: border-box;
@@ -702,11 +706,13 @@
     height: var(--space-5);
     border: 1px solid transparent;  /* forced colours paint its edge */
     border-radius: var(--pill-radius);
-    background: var(--tone-quiet-hover);
+    background-color: var(--tone-quiet-hover);
     transition: var(--motion-tone);
 }
 .ui-icon-button > svg { display: block; width: var(--space-4); height: var(--space-4); }
-.ui-icon-button:not(:disabled):hover::before { background: linear-gradient(var(--tone-quiet-hover), var(--tone-quiet-hover)), var(--tone-quiet-hover); }
+@media (hover: hover) {
+    .ui-icon-button:not(:disabled):hover::before { background-color: var(--tone-quiet-deep); }
+}
 .ui-icon-button:not(:disabled):active { filter: var(--press); }
 .ui-icon-button:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .ui-icon-button:disabled { cursor: not-allowed; opacity: var(--control-disabled-opacity); }
@@ -1881,7 +1887,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {
-    .btn, .ui-control, .ui-switch-thumb { transition: none; }
+    .btn, .ui-control, .ui-switch-thumb, .ui-icon-button::before { transition: none; }
 }
 
 /* Measured popup placement and its floating material are shared; menu/listbox interaction stays separate. The paint
