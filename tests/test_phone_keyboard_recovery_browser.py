@@ -1343,6 +1343,7 @@ def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shel
     assert abs(typing['newest'] - typing['areaTop']) <= 1.5, ('the newest message rests just above the composer', typing)
 
 
+STAGED_NAME = 'project-design-review-attachment-{}.txt'
 # A finger scrolling the staged strip until a file's × lies inside it (the strip alone moves).
 REVEAL = """button => { const strip = button.closest('.chat-attachment-preview');
     const r = button.getBoundingClientRect(), view = strip.getBoundingClientRect();
@@ -1396,8 +1397,8 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     width, height, visible, short = size
     page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height)
     area = page.locator('#' + field_id.replace('input', 'input-area'))
-    area.locator('input[type=file]').set_input_files([
-        {'name': f'project-design-review-attachment-{n}.txt', 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
     field.fill('A draft\nwith a second line\nand a third')
     field.focus()
     page.evaluate('h => window.__viewport(h)', visible)
@@ -1411,7 +1412,7 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     second = area.locator('.attach-remove').nth(1).bounding_box()
     # A finger's tap at the × centre: only touch meets a keyboard room (a fine pointer never opens one).
     page.touchscreen.tap(second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
-    remaining = area.locator('.attach-remove').count()
+    remaining = area.locator('.attach-name').all_text_contents()
     facts(name, {'staged': staged, 'fit': fit, 'remaining': remaining})
     assert staged['keyboard'] and staged['short'] is short and len(staged['removes']) == 4, staged
     assert staged['areaTop'] >= staged['barBottom'] - 0.5, ('the composer never grows under the bar', staged)
@@ -1421,7 +1422,8 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     assert short or (staged['footer'] and all(staged['footer'])), ("the newest footer takes its presses", staged)
     assert not fit['unreached'] and fit['clearHeight'] >= 0, ('every control in reach, the feed above the composer', fit)
     assert fit['foot'] or short, ("the newest message's foot in the clear band", fit)
-    assert remaining == 3, ('the press removed its file', staged, remaining)
+    # The file whose × took the tap is the one gone, not a neighbour (review R3).
+    assert remaining == [STAGED_NAME.format(n) for n in (1, 3, 4)], ('the tap removed its own file', remaining)
 
 
 # A search page of twenty matches, answered as the host answers a room's search (GET /api/chat/search).
