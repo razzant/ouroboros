@@ -279,7 +279,8 @@ export function attemptOf(row) {
     // The normal supervisor task_done frame names its physical owner instead of flattening its ordinal.
     const owner = row?.execution_owner;
     const ownerAttempt = row?.task_id && owner?.task_id === row.task_id ? owner.task_attempt : undefined;
-    return [row?.task_attempt, row?._attempt, witness?.task_attempt, witness?._attempt, ownerAttempt]
+    // A child's words saved without an end name the attempt whose ending their page shows on them (CLIENT_CONTRACT §5).
+    return [row?.task_attempt, row?._attempt, witness?.task_attempt, witness?._attempt, ownerAttempt, row?.outcome_attempt]
         .find(attempt => Number.isSafeInteger(attempt) && attempt >= 0);
 }
 

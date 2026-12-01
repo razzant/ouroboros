@@ -34,7 +34,7 @@ from ouroboros.tools.core import (
     validate_quiz_payload,
 )
 from ouroboros.utils import path_for_prose, utc_now_iso
-from ouroboros.subagent_messages import is_task_card_message
+from ouroboros.subagent_messages import is_conversation_card_content
 
 log = logging.getLogger(__name__)
 
@@ -1346,7 +1346,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             # card and no message: it never makes Main unread (DESIGN "Unread": where a row is shown decides).
             portal = chat_id == 1 and system_type in ("project_started", "project_handoff") and bool(
                 task_id and meta.get("project_id"))
-            feed = _text.strip() not in ("", "\u200b") and not is_task_card_message(progress_meta) and not portal
+            feed = (_text.strip() not in ("", "\u200b") and not portal
+                    and not is_conversation_card_content(progress_meta, system_type))  # a Stop's receipt counts
             stored = log_chat(
                 # S3 (Q4): a typed SYSTEM row persists as direction="system", the
                 # role history replay already maps to a system rendering — so the
