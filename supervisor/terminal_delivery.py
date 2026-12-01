@@ -1215,6 +1215,7 @@ def lineage_chat_id(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
     chat as if unbound."""
     from ouroboros.projects_registry import project_chat_for_task
     from ouroboros.store import StoreError
+    from ouroboros.store_hot_facts import admitted_chat
 
     for candidate in (task_id, str(task.get("parent_task_id") or ""), str(task.get("root_task_id") or "")):
         try:
@@ -1223,7 +1224,7 @@ def lineage_chat_id(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
             raise StoreError(f"the Project binding of task {candidate} is unavailable") from exc
         if bound:
             return bound
-    return task["chat_id"] if type(task.get("chat_id")) is int else 0
+    return 0 if isinstance(chat := task.get("chat_id"), bool) else int(admitted_chat(chat) or 0)  # text, a JSON real
 
 
 def send_address(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
@@ -1235,7 +1236,7 @@ def send_address(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
     try:
         return lineage_chat_id(drive_root, task, task_id)
     except StoreError:
-        return task["chat_id"] if type(task.get("chat_id")) is int else 0
+        return lineage_chat_id(drive_root, {"chat_id": task.get("chat_id")}, "")  # its own chat alone, no bindings read
 
 
 def _stop_episode_delivery_id(drive_root: Any, task_id: str) -> str:

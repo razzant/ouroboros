@@ -268,3 +268,17 @@ def test_a_body_adoption_row_is_owed_while_the_bindings_cannot_be_read(tmp_path,
     assert [fact["adoption_id"] for fact in adoptions] == ["adoption-adopt-unreadable"]
     assert all(row["chat_id"] == OWN_CHAT for row in _owed(tmp_path, "adopt-unreadable")), "its unbound address only"
     _require_owed(_owed(tmp_path, "adopt-unreadable"), "the body adoption's card row")
+
+
+def test_a_task_whose_own_chat_an_older_body_wrote_as_text_keeps_its_address(tmp_path):
+    """R2-6: the task's own chat as older bodies wrote it (text, a JSON real) still addresses its terminal row; a
+    boolean is no chat; an exact integer reads as itself; a binding still wins."""
+    from supervisor.terminal_delivery import lineage_chat_id, send_address
+
+    for written, read in (("123", 123), (123.0, 123), (123, 123), (True, 0), ("not-a-chat", 0), (None, 0)):
+        assert lineage_chat_id(tmp_path, {"chat_id": written}, "unbound-task") == read, written
+    room = _bound(tmp_path, "bound-task")
+    assert lineage_chat_id(tmp_path, {"chat_id": "123"}, "bound-task") == room
+    break_bindings(tmp_path)
+    assert send_address(tmp_path, {"chat_id": "123"}, "bound-task") == 123, "unreadable: its own chat, held by the seam"
+    heal_bindings(tmp_path)
