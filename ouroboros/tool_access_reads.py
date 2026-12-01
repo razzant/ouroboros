@@ -29,12 +29,18 @@ def canonical_runtime_reader(ctx: Any, canonical_root: pathlib.Path, rel: str) -
     (``core_file_tools._stamp_read_view``), and they and ``update_identity`` answers
     end with this reader.
     """
-    source = (canonical_root / rel).resolve(strict=False)
     if ctx is None:
+        source = (canonical_root / rel).resolve(strict=False)
         return f"{source} (no tool context here, so whether this actor can open it is unknown)"
-    path = rel if pathlib.Path(ctx.drive_root).resolve(strict=False) == canonical_root.resolve(strict=False) else str(source)
-    return (f"read_file(root='runtime_data', path={path!r})"
+    return (f"read_file(root='runtime_data', path={canonical_runtime_path(ctx, canonical_root, rel)!r})"
             " (reader address, subject to this task's tool/resource restrictions and Presence grants; see Runtime context)")
+
+
+def canonical_runtime_path(ctx: Any, canonical_root: pathlib.Path, rel: str) -> str:
+    """``rel`` where the actor's drive is the canonical one (or no actor is known), else the absolute canonical path."""
+    source = (canonical_root / rel).resolve(strict=False)
+    same = ctx is None or pathlib.Path(ctx.drive_root).resolve(strict=False) == canonical_root.resolve(strict=False)
+    return rel if same else str(source)
 
 
 def capture_parent_workspace(ctx: Any) -> dict[str, str]:

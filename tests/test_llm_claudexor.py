@@ -170,6 +170,61 @@ def test_sync_preserves_system_images_tool_cycle_and_native_custody(setup, monke
     assert len(usage["ledger_attempt_ids"]) == 1
 
 
+def test_two_registration_orders_send_one_wire_and_the_named_call_reaches_its_own_handler(setup, monkeypatch):
+    """#3898: the sender uploads the registry's very schemas in name order, every nested field whole, as copies made
+    before serialization (the real ``_request`` observed: no nested object of the passed list is shared), with the
+    named ``tool_choice`` as passed, and leaves the caller's list and objects as they were; the call the model names,
+    decoded from the answer, is dispatched by the real registry to its own handler, whatever the registration order."""
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolEntry, ToolRegistry
+
+    root, gateway, client = setup
+    write_task_result(root, "task-one", "running", root_task_id="task-one")
+    ran = []
+    entries = {name: ToolEntry(name, {"name": name, "description": f"Fixture {name}.", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string", "enum": ["a", "b"]}, "depth": {"type": "integer"}},
+        "required": ["path"], "additionalProperties": False}},
+        lambda ctx, path, depth=0, name=name: ran.append((name, path, depth)) or f"{name} read {path} at {depth}",
+        safety_policy="skip") for name in ("zeta_read", "alpha_count", "mid_echo")}
+    call = {"id": "call-1", "type": "function",
+            "function": {"name": "zeta_read", "arguments": '{"path": "b", "depth": 2}'}}
+    gateway.results = [{**result(), "message": {**result()["message"], "tool_calls": [call]}}] * 2
+    gateway.dispatch = ["response_received"] * 2
+    choice, seen, real_request = {"type": "function", "function": {"name": "zeta_read"}}, [], transport._request
+
+    def observed(target, messages, tools, parameters):  # the real request, its input and output kept for the check
+        payload = real_request(target, messages, tools, parameters)
+        seen.append((tools, payload["tools"]))
+        return payload
+
+    monkeypatch.setattr(transport, "_request", observed)
+    answers = []
+    for order in (("zeta_read", "alpha_count", "mid_echo"), ("mid_echo", "alpha_count", "zeta_read")):
+        registry = ToolRegistry(repo_dir=root, drive_root=root)
+        registry._ctx.task_id = registry._ctx.root_task_id = "task-one"
+        for name in order:
+            registry.register(entries[name], origin="tests.fixture")
+        tools = [registry._schema_for_entry(entries[name]) for name in order]  # one list, as the caller passes it
+        originals = deepcopy(tools)
+        seen.clear()
+        answer, _usage = client.chat([{"role": "user", "content": "hi"}], MODEL, tools, tool_choice=choice)
+        assert tools == originals and [tool["function"]["name"] for tool in tools] == list(order)
+        [(passed, sent)] = seen
+        assert passed is tools, "the real _request did not receive this call's list"
+        mine = {tool["function"]["name"]: tool["function"] for tool in passed}
+        for wire in (tool["function"] for tool in sent):
+            own = mine[wire["name"]]
+            assert wire == own and wire is not own and wire["parameters"] is not own["parameters"]
+            assert wire["parameters"]["properties"] is not own["parameters"]["properties"], wire["name"]
+        uploaded = gateway.uploads[-1][0]
+        assert uploaded["tools"] == sorted(originals, key=lambda tool: tool["function"]["name"])
+        assert uploaded["toolChoice"] == choice
+        [named] = answer["tool_calls"]
+        answers.append(registry.execute_result(named["function"]["name"], json.loads(named["function"]["arguments"])))
+    assert ran == [("zeta_read", "b", 2)] * 2 and [answer.text for answer in answers] == ["zeta_read read b at 2"] * 2
+    assert gateway.uploads[0][0]["tools"] == gateway.uploads[1][0]["tools"]
+
+
 @pytest.mark.parametrize("cash,knowledge,expected,final", [(0, "exact", 0, True), (0.25, "exact", 0.25, True),
                                                         (0.4, "estimated", 0.4, False), (0, "unknown", None, False)])
 def test_cash_is_independent_from_valuation_and_credentials(setup, cash, knowledge, expected, final):

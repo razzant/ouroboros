@@ -349,7 +349,7 @@ blocks, messages. A cache mark closes a reuse scope: the shared blocks (tool sch
 governance A′, the handbook D, resident memory B) are reused across captures and so
 are bytes of their sources alone; the changing context C and the transcript are
 reused within one captured view (DEVELOPMENT "Cache-friendliness invariant"). Resident
-memory is two scopes: its head (identity, the catalogue, the maps) follows the state of
+memory is two scopes: its head (identity, the catalogue, the connections map) follows the state of
 memory, the mode and the forms the host gave its sections, while my story after it is one
 text only until a work has it narrowed for its window. On Anthropic routes, where the
 transport gives the changing context the spare mark
