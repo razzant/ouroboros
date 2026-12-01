@@ -90,7 +90,7 @@ textarea.ui-control.consciousness-owner-words {
 /* A narrow list (a phone, a narrow window): the time and the result share the first line, at its two ends, and the
    words take the whole width under them, as Dashboard › Consciousness lays its wakes; a long result wraps at its end. */
 @container wake-list (max-width: 30rem) {
-    .cx-wake { grid-template-columns: auto minmax(0, 1fr); row-gap: 2px; }
+    .cx-wake { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--space-1); }
     .cx-wake-time { grid-area: 1 / 1; }
     .cx-wake-outcome { grid-area: 1 / 2; justify-self: end; min-width: 0; overflow-wrap: anywhere; text-align: end; }
     .cx-wake-text { grid-area: 2 / 1 / auto / -1; }

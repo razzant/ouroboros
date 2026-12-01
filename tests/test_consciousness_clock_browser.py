@@ -113,13 +113,15 @@ def test_deadline_and_both_lists_refresh_without_reload_or_hover(subscription_ui
     page.evaluate("cx.close(); dash.destroy(); cx.destroy()")
 
 
-# The Shade's own wakes as laid out: the list's box and each row's time, words and result.
+# The Shade's own wakes as laid out: the list's box, the scale's first spacing step, and each row's time, words, result
+# and the gap between its lines.
 _WAKE_ROWS = """() => {
     const list = document.querySelector('.cx-shade [data-wakes="own"]');
     const box = (n) => { const r = n.getBoundingClientRect(); return {x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width}; };
-    return {list: box(list), dir: getComputedStyle(list).direction, rows: [...list.querySelectorAll('.cx-wake')].map((row) => ({
+    return {list: box(list), dir: getComputedStyle(list).direction, step: getComputedStyle(list).getPropertyValue('--space-1').trim(),
+        rows: [...list.querySelectorAll('.cx-wake')].map((row) => ({
         time: box(row.querySelector('.cx-wake-time')), text: box(row.querySelector('.cx-wake-text')),
-        outcome: box(row.querySelector('.cx-wake-outcome')), row: box(row),
+        outcome: box(row.querySelector('.cx-wake-outcome')), row: box(row), gap: getComputedStyle(row).rowGap,
         overflow: row.scrollWidth - row.clientWidth}))};
 }"""
 
@@ -177,6 +179,7 @@ def test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words(subscr
                     # A short result too ends where the row ends, never beside the time with the line's room behind it.
                     trail = abs(outcome["r"] - box["r"]) if not rtl else abs(outcome["x"] - box["x"])
                     assert trail <= 0.5, ("the result at the row's far end", row)
+                    assert row["gap"] == facts["step"], ("the first line and the words one spacing step apart", row, facts["step"])
                 else:
                     assert abs(time["y"] - text["y"]) <= 4 and abs(text["y"] - outcome["y"]) <= 4, ("one line a wake", row)
                     assert text["w"] < facts["list"]["w"] - 40, ("the words between the time and the result", row)
