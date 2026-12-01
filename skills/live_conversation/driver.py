@@ -453,8 +453,11 @@ class _Call:
                 self.failed_preparation_snapshot is None and self.failed_preparation_revision == getattr(
                     self.host, '_history_version', 0) or self.release_first
                 or self.failed_preparation_snapshot is not None and self.failed_preparation_snapshot == self.snapshot()
-                or self.settling()):
-            return False  # only a successor that could be smaller, or a route that could hold more, earns another fit
+                or (task := self.preparing) is not None and task.done() and not task.cancelled()
+                and task.exception() is not None):
+            # Only a successor that could be smaller, or a route that could hold more, earns another fit; none while a refused
+            # candidate is settled (no candidate would stand behind it, and quiet would retire the incumbent for a fit).
+            return False
         if not self.renewing:
             self.timing("requested")
         # A fresh fit wins over a requested resume while the transport is live.
@@ -475,7 +478,8 @@ class _Call:
 
     async def prepare_after_answer(self, prepare):
         """Gemini cannot take a late answer as its own words (E3): a candidate seals once the answer in flight is a row."""
-        while not getattr(self.session, 'context_updates_carry_model_role', True) and (self.rows.qsize() or {'response_open', 'pending_spoken', 'unheard'} & set(self.quiet_blockers())):
+        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
+                self.rows.qsize() or {'response_open', 'pending_spoken', 'unheard'} & set(self.quiet_blockers())):
             await asyncio.sleep(.01)  # the staleness check (one refit per renewal) stays the net after the seal
         return await prepare(self.preparing_options)
 
@@ -683,12 +687,6 @@ class _Call:
     def latch(self):
         self.failed_preparation_revision = getattr(self.host, '_history_version', 0)
         self.failed_preparation_snapshot = self.snapshot()
-
-    def settling(self):
-        """A refused candidate still being settled (its rollback awaited): a request now could only mark a renewal that no
-        candidate stands behind, and the quiet commitment would then retire the live incumbent for a sequential fit."""
-        task = self.preparing
-        return task is not None and task.done() and not task.cancelled() and task.exception() is not None
 
     def snapshot(self):
         take = getattr(self.host, 'refit_snapshot', None)
