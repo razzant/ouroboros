@@ -173,7 +173,13 @@ def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tm
     for lane, pairs in sent.items():
         for rows, (wire, usage), said in zip(turns, pairs, SAID):
             notice = {"message": 1, "part": "lead", "chars": _assert_local_layout(rows, wire, said), "end": LOCAL_NOTICE_END}
-            assert usage["wire_layout"] == {"local_stable_prefix": True, "moved_blocks": 1, "notice": notice}, lane
+            layout = {"local_stable_prefix": True, "moved_blocks": 1, "notice": notice}
+            if lane == "llama.cpp /v1":  # one system string, and where each block lies in it
+                kept = [block["text"] for block in split_local_system_prefix(rows)[0][0]["content"]]
+                layout["system_spans"] = spans = usage["wire_layout"].get("system_spans") or []
+                assert wire[0]["content"] == "\n\n".join(kept) and len(kept) > 1, lane
+                assert [wire[0]["content"][start:end] for start, end in spans] == kept, lane
+            assert usage["wire_layout"] == layout, lane
         assert pairs[0][0][1] != pairs[1][0][1], lane  # the room and facts moved, they did not vanish
 
 
@@ -232,9 +238,10 @@ def test_cloud_routes_send_the_bytes_they_sent_before_the_head_declaration(tmp_p
 
 def _template(path):
     """``(jinja2, render)`` for a GGUF chat template, rendered as llama.cpp's server prepares messages for it: a
-    call's JSON arguments parsed into an object, a list of text parts joined by one newline (its
-    ``common_chat_msgs_to_json_oaicompat`` for a template that takes plain text). Ollama's native rows are
-    already strings; its own Go template is not this one, so a native payload's rendering is an approximation."""
+    call's JSON arguments parsed into an object, a list of parts passed as it is, which both fixtures' templates
+    iterate (llama.cpp joins the parts itself only for a template that takes plain text alone; Mistral Small 3.2's
+    then prints a list-form system message's first part only). Ollama's native rows are already strings; its own Go
+    template is not this one, so a native payload's rendering is an approximation."""
     jinja2 = pytest.importorskip("jinja2")  # a dev dependency; the app's own commit gate may lack it
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -246,9 +253,6 @@ def _template(path):
     template = environment.from_string(path.read_text(encoding="utf-8"))
 
     def prepared(row):
-        content = row.get("content")
-        if isinstance(content, list) and all(part.get("type") == "text" for part in content):
-            row = {**row, "content": "\n".join(part["text"] for part in content)}
         if row.get("tool_calls"):
             row = {**row, "tool_calls": [{**call, "function": {**call["function"], "arguments": json.loads(
                 call["function"]["arguments"])}} if isinstance(call["function"].get("arguments"), str) else call
@@ -282,14 +286,19 @@ def test_the_qwen35_template_renders_every_lanes_payload_for_two_turns_and_a_too
                                                                                        install_http, data_root):
     """The stand's own GGUF template (llama.cpp b12421, Qwen3.5-9B) over what each local lane actually sent, for two
     turns and the tool round after each: no exception; every request renders alike up to the first user message,
-    where the server checkpoints; a round extends its turn's first request. The canonical layout diverges inside the
-    system message, and the OpenAI split's second system item is refused."""
+    where the server checkpoints; a round extends its turn's first request. The system message's blocks render each
+    after a blank line (one newline on native Ollama), not glued as the list of them rendered ("…
+    `docs/DEVELOPMENT.md`.## Available subagents"). The canonical layout diverges inside the system message, and the
+    OpenAI split's second system item is refused."""
     jinja2, render = _template(TEMPLATE)
     turns = _turns(tmp_path, monkeypatch)
     rounds = _rounds(turns)
     user = "<|im_start|>user\n"
+    kept = [block["text"] for block in split_local_system_prefix(turns[0])[0][0]["content"]]
     for lane, pairs in _send(monkeypatch, install_http, data_root, [*turns, *rounds]).items():
         rendered = [render(wire) for wire, _usage in pairs]
+        seam = "\n" if lane == "Ollama /api/chat" else "\n\n"
+        assert len(kept) > 1 and "</IMPORTANT>\n\n" + seam.join(kept) + "<|im_end|>\n" in rendered[0], lane
         first = rendered[0].index(user)
         assert {text[:first + len(user + NOTICE)] for text in rendered} == {rendered[0][:first + len(user + NOTICE)]}, lane
         assert rendered[0][first:].startswith(user + NOTICE + "## This room (") and SAID[1] in rendered[1], lane
@@ -307,7 +316,8 @@ def test_a_strict_template_takes_every_lanes_first_turn_second_turn_and_tool_rou
     """A template that refuses all but alternating user and assistant turns after the system message (Mistral Small
     3.2, llama.cpp's copy) renders what each local lane sends for the first turn, the second and the tool round
     after each; the start up to the first user turn's notice opening stays the same, a round extends its turn. The
-    previous layout, its notice a user turn of its own before the task, is refused."""
+    previous layout, its notice a user turn of its own before the task, is refused. (/v1's sealed tool result is a
+    list of parts, which this template prints as a list: the strict xfail below.)"""
     jinja2, render = _template(STRICT)
     turns = _turns(tmp_path, monkeypatch)
     opening = "[INST]" + NOTICE
@@ -317,13 +327,45 @@ def test_a_strict_template_takes_every_lanes_first_turn_second_turn_and_tool_rou
         assert {text[:start] for text in rendered} == {rendered[0][:start]}, lane
         assert rendered[0].count("[INST]") == 1 and SAID[1] in rendered[1], lane
         assert rendered[2].startswith(rendered[0]) and rendered[3].startswith(rendered[1]), lane
-        assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in rendered[3], lane
+        assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]" in rendered[3], lane
+        if lane != "llama.cpp /v1":
+            assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in rendered[3], lane
     system, opened = split_local_system_prefix(turns[0])[0][:2]
     task = _text(turns[0][1]["content"])
     notice = {"role": "user", "content": _text(opened["content"])[:-len(task) - 2]}
     assert notice["content"].endswith(CLOSING)
     with pytest.raises(jinja2.exceptions.TemplateError, match="roles must alternate"):
         render([system, notice, copy.deepcopy(turns[0][1])])
+
+
+def test_a_template_that_prints_one_system_part_reads_every_lanes_whole_system_message(tmp_path, monkeypatch,
+                                                                                      install_http, data_root):
+    """Mistral Small 3.2's template prints only the first part of a system message sent as a list, as Magistral 2509's,
+    Devstral 2507's and Gemma 3's do (18 of 110 templates surveyed, 01.12.2026): the person's own server on /v1 was
+    shown 257 of Main's ~7,000 system characters, silently. Every local lane sends that message as one string, and
+    the template prints it whole in both turns: its blocks a blank line apart, one newline on native Ollama."""
+    _jinja2, render = _template(STRICT)
+    turns = _turns(tmp_path, monkeypatch)
+    for lane, pairs in _send(monkeypatch, install_http, data_root, turns).items():
+        seam = "\n" if lane == "Ollama /api/chat" else "\n\n"
+        for rows, (wire, _usage) in zip(turns, pairs, strict=True):
+            kept = [block["text"] for block in split_local_system_prefix(rows)[0][0]["content"]]
+            shown = render(wire)  # what the model reads, its system prompt first
+            assert len(kept) > 1 and shown.startswith("<s>[SYSTEM_PROMPT]" + seam.join(kept) + "[/SYSTEM_PROMPT]"), lane
+            assert wire[0] == {"role": "system", "content": seam.join(kept)}, lane
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="/v1 sends a sealed tool result as a list of parts, which the template prints as a list")
+def test_a_strict_template_shows_a_v1_tool_result_as_its_text(tmp_path, monkeypatch, install_http, data_root):
+    """The seal's cache mark sends the newest tool result to the person's own server on /v1 as a list of parts, and
+    Mistral Small 3.2's template prints a tool message's content with ``content|string``: the model reads the list
+    around the result's text. Found while this module's renderer stopped joining lists itself (02.12.2026); the
+    strict templates' role work owns it. Native Ollama and the built-in model send that result as a string."""
+    _jinja2, render = _template(STRICT)
+    [(wire, _usage)] = _send(monkeypatch, install_http, data_root, _rounds(_turns(tmp_path, monkeypatch))[:1])[
+        "llama.cpp /v1"]
+    assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in render(wire)
 
 
 def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data_root):
@@ -354,7 +396,9 @@ def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data
 ])
 def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target, local):
     """``local_server_route`` also counts the built-in model and a tailnet node, for the layout alone: discovery
-    and the root readers keep ``server_window.private_host``, which a tailnet address does not pass."""
+    and the root readers keep ``server_window.private_host``, which a tailnet address does not pass. The person's
+    own server alone is sent the system message as one string here; the built-in model's sender folds its copy
+    itself, and every other route keeps its canonical system message, its blocks and cache hints included."""
     from ouroboros.llm_openai_compatible import local_server_route, project_route_system
     from ouroboros.server_window import private_host
 
@@ -362,8 +406,13 @@ def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target,
     rows = [{"role": "system", "content": [stable, {"type": "text", "text": "## This room\n\nrow"}],
              STABLE_PREFIX_BLOCKS_KEY: 1}, {"role": "user", "content": "task"}]
     assert local_server_route(target) is local
-    projected = project_route_system(dict(target), copy.deepcopy(rows))
+    routed = dict(target)
+    projected = project_route_system(routed, copy.deepcopy(rows))
     assert (projected[1:] == [{"role": "user", "content": NOTICE + "## This room\n\nrow" + CLOSING + "\n\ntask"}]) is local
+    own = local and target["provider"] != "local"
+    assert projected[0] == ({"role": "system", "content": "governance"} if own
+                            else {"role": "system", "content": [stable]} if local else rows[0])
+    assert (routed.get("wire_layout") or {}).get("system_spans") == ([[0, 10]] if own else None)
     assert not private_host("http://100.100.10.20:8080/v1") and not private_host("https://gpu-box.tail1234.ts.net/v1")
 
 
@@ -377,32 +426,58 @@ def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target,
 ])
 def test_the_estimate_prices_the_copy_its_route_sends(tmp_path, monkeypatch, provider, base_url, local):
     """The fit counts what the sender sends (``project_route_system`` for the route): the notice only where a local
-    server gets one."""
+    server gets one, over the same request without it in that route's own system shape (one string on the person's
+    own server)."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.llm_openai_compatible import project_route_system
 
     rows = _turns(tmp_path, monkeypatch)[0]
     sent = project_route_system({"provider": provider, "base_url": base_url}, copy.deepcopy(rows))
-    assert (sent != rows) is local
+    assert (sent != rows) is local and isinstance(sent[0]["content"], str) is (local and provider != "local")
     priced = estimate_context_prompt_tokens(rows, TOOLS, provider=provider, base_url=base_url)
     assert priced == estimate_context_prompt_tokens(sent, TOOLS, provider=provider, base_url=base_url)
     canonical = estimate_context_prompt_tokens(rows, TOOLS, provider="deepseek")
     if local:
-        assert priced - canonical >= len(NOTICE + CLOSING) // 4 - 8
+        one = "\n\n".join(block["text"] for block in rows[0]["content"])
+        shaped = rows if provider == "local" else [{**rows[0], "content": one}, *rows[1:]]
+        without = estimate_context_prompt_tokens(shaped, TOOLS, provider="deepseek")  # the same request, no notice
+        assert priced - without >= len(NOTICE + CLOSING) // 4 - 8
     else:
         assert priced == canonical
 
 
+def test_the_estimate_counts_the_one_system_string_the_persons_server_is_sent(tmp_path, monkeypatch):
+    """The fit prices a request to the person's own server by the copy its sender builds (``project_route_system``):
+    the system message the /v1 lane sends, one string, not the list of blocks whose JSON wrappers it no longer
+    carries. The built-in model's estimate keeps the projection it had (its sender folds its own copy)."""
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.llm_openai_compatible import project_route_system
+    from tests._ollama import TARGET
+
+    rows = _turns(tmp_path, monkeypatch)[0]
+    local = "http://127.0.0.1:8080/v1"
+    built = LLMClient(api_key="unused")._build_remote_candidate({**TARGET, "base_url": local}, copy.deepcopy(rows),
+                                                               "high", 512, "auto", None, TOOLS,
+                                                               skip_capability_fetch=True)
+    counted = project_route_system({"provider": "openai-compatible", "base_url": local}, copy.deepcopy(rows))
+    assert isinstance(built["messages"][0]["content"], str) and counted[0]["content"] == built["messages"][0]["content"]
+    priced = estimate_context_prompt_tokens(rows, TOOLS, provider="openai-compatible", base_url=local)
+    listed = estimate_context_prompt_tokens(split_local_system_prefix(rows)[0], TOOLS)  # the blocks as a list
+    assert priced == estimate_context_prompt_tokens(counted, TOOLS) < listed
+    assert estimate_context_prompt_tokens(rows, TOOLS, provider="local") == listed
+
+
 def test_the_estimate_prices_the_local_notice_at_the_window_edge(tmp_path, monkeypatch):
     """At the window where a cloud route's request just fits (``measure_main_fit``), a public compatible gateway's
-    same request fits too: it is sent no notice. The built-in model's and the person's own server's misses by it."""
+    same request fits too: it is sent no notice. The built-in model's and the person's own server's misses by it, each
+    by its own copy (the person's own server's system message one string)."""
     from ouroboros.context_anchor import InputAnchor
     from ouroboros.context_fit import estimate_context_prompt_tokens, measure_main_fit
+    from ouroboros.llm_openai_compatible import project_route_system
     from tests._context_fit_fixtures import _plan
 
     rows = _turns(tmp_path, monkeypatch)[0]
     canonical = estimate_context_prompt_tokens(rows, TOOLS, provider="deepseek")
-    local = estimate_context_prompt_tokens(split_local_system_prefix(rows)[0], TOOLS)
     anchor = InputAnchor(input_tokens=1_000_000, estimate_tokens=1_000_000, round=1)  # this conversation's density 1.0
 
     def deficit(provider, window, base_url=""):
@@ -418,7 +493,9 @@ def test_the_estimate_prices_the_local_notice_at_the_window_edge(tmp_path, monke
     assert deficit("deepseek", high) == 0 and deficit("deepseek", high - 1) > 0
     assert deficit("openai-compatible", high, "https://compat.invalid/v1") == 0
     for provider, base_url in (("openai-compatible", "http://127.0.0.1:8080/v1"), ("local", "")):
-        assert deficit(provider, high, base_url) == local - canonical > 0, provider
+        sent = estimate_context_prompt_tokens(project_route_system({"provider": provider, "base_url": base_url}, rows),
+                                              TOOLS)
+        assert deficit(provider, high, base_url) == sent - canonical > 0, provider
 
 
 R3_HEADER = ("Host context for this turn: memory, runtime facts and recent activity, rendered by the runtime as a "
@@ -555,7 +632,8 @@ def test_the_built_in_model_sends_the_persons_turn_one_blank_line_after_the_noti
 def test_a_reused_target_keeps_no_earlier_builds_shape(lane):
     """Each send copy stamps its own shape on the per-call target (``wire_layout``). Built again where nothing moves, a
     reused target keeps none of an earlier build's, so the attempt it records names no notice
-    (``llm_attempt._attempt_request``): the OpenAI-family split, a person's own server on /v1 and native Ollama."""
+    (``llm_attempt._attempt_request``): the OpenAI-family split, a person's own server on /v1 and native Ollama. The
+    attempt carries where /v1's one system string holds its blocks only from the build that folded them."""
     from ouroboros.llm_attempt import _attempt_request
     from ouroboros.llm_messages import project_declared_system_prefix
     from ouroboros.llm_ollama import _prepare
@@ -578,6 +656,7 @@ def test_a_reused_target_keeps_no_earlier_builds_shape(lane):
         else:
             request = _prepare(target, copy.deepcopy(rows), None, "high", 64, "auto", None, False, None)[1]
         assert ("wire_layout" in target, request.local_notice is not None) == (moved, moved)
+        assert request.system_spans == ([[0, 10]] if moved and lane == "/v1" else None)
 
 
 def test_a_target_moved_from_a_local_server_to_a_public_gateway_keeps_no_local_shape():

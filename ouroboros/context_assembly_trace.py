@@ -231,10 +231,11 @@ def _text_block(content, index, path):
             yield f'{path}[{index}].text', item['text']
 
 
-def _layout_carriers(candidate, row, notice=None):
+def _layout_carriers(candidate, row, notice=None, spans=None):
     """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
     ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end)``) when C's
-    head and rest were sent apart."""
+    head and rest were sent apart. ``spans``: each block's ``[start, end]`` in a leading system message its sender
+    sent as one string (``wire_layout["system_spans"]``)."""
     from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK
 
     index = row['block']
@@ -247,8 +248,11 @@ def _layout_carriers(candidate, row, notice=None):
             continue
         role = ('system', 'developer') if key == 'input' else ('system',)
         if messages[0].get('role') in role:
-            for path, text in _text_block(messages[0].get('content'), index, f'$.{key}[0].content'):
+            content = messages[0].get('content')
+            for path, text in _text_block(content, index, f'$.{key}[0].content'):
                 yield path, text, 0, len(text), None
+            if isinstance(content, str) and isinstance(spans, list) and 0 <= index < len(spans):
+                yield (f'$.{key}[0].content', content, *spans[index], None)
             yield from _local_carriers(messages, key, row, notice)
         if not index or index >= len(messages):
             continue
@@ -296,15 +300,18 @@ def _local_carriers(messages, key, row, notice):
                 yield path, text, len(text) - head_chars, len(text), (rest_path, rest, start, end)
 
 
-def verified_layout(candidate, witnesses, *, notice=None):
+def verified_layout(candidate, witnesses, *, notice=None, spans=None):
     """Report every selected logical block, including an ambiguous/changed layout. ``notice``: the send's local
-    insertion fact (``llm_messages.project_local_system_prefix``), the one witness of a notice the host put in."""
-    blocks, bound_paths, measured = [], set(), {}
+    insertion fact (``llm_messages.project_local_system_prefix``), the one witness of a notice the host put in.
+    ``spans``: where a sender that sent the leading system message as one string put each block
+    (``llm_openai_compatible.project_route_system``). A located block binds its range of a carrier, so the blocks
+    of that one string each bind their own; no two blocks share a character."""
+    blocks, bound, measured = [], set(), {}
     for row in witnesses:
         if row.get('source_kind') != 'system_block':
             continue
         matches = set()
-        for path, text, start, end, rest in _layout_carriers(candidate, row, notice):
+        for path, text, start, end, rest in _layout_carriers(candidate, row, notice, spans):
             tail = '' if rest is None else _HEAD_JOIN + rest[1][rest[2]:rest[3]]
             if end - start + len(tail) != row['carrier_chars']:
                 continue
@@ -316,8 +323,9 @@ def verified_layout(candidate, witnesses, *, notice=None):
         path, start, end, rest = next(iter(matches)) if len(matches) == 1 else (None, 0, 0, None)
         block = {key: row[key] for key in ('block', 'groups', 'groups_omitted')}
         block['chars'] = row['carrier_chars']
-        if path is not None and path not in bound_paths and (rest is None or rest[0] not in bound_paths):
-            bound_paths.update((path, *(() if rest is None else (rest[0],))))
+        ranges = () if path is None else ((path, start, end), *(() if rest is None else (rest,)))
+        if ranges and not any(p == q and a < f and e < b for p, a, b in ranges for q, e, f in bound):
+            bound.update(ranges)
             block.update(status='located', prepared_text={'path': path, 'start_char': start, 'end_char': end})
             if rest is not None:  # C's rest, inside the local notice
                 block['continued_text'] = {'path': rest[0], 'start_char': rest[1], 'end_char': rest[2]}

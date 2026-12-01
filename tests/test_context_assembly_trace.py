@@ -87,11 +87,14 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
     its rest inside the notice that opens the task's user item: every lane's layout, given the insertion fact its
     sender stamped, locates C there, both ranges rejoined by the blank line that joined them; a C with no head is
     located inside the notice whole. A room record that quotes the notice's end line does not move the range, nor
-    does the task's shape. Without the fact the same bytes hold no notice, so C's rest is located nowhere."""
+    does the task's shape. Without the fact the same bytes hold no notice, so C's rest is located nowhere. The
+    person's own server on /v1 is sent that system item as one string: given where its sender put each block
+    (``system_spans``) every block is located in it, each at its own range; without them only C."""
     from ouroboros.context_assembly_trace import prepared_inventory, verified_layout
     from ouroboros.llm import LLMClient
     from ouroboros.llm_messages import project_local_system_prefix
     from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.llm_openai_compatible import project_route_system
 
     for head in ((HostSection('knowledge_index', 'Knowledge'),), ()):
         core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
@@ -105,16 +108,27 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
         canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
                      {'role': 'user', 'content': copy.deepcopy(words)}]
         local, _moved, notice = project_local_system_prefix(canonical)
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        v1 = project_route_system(routed, canonical)
         target, built = LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')
-        lanes = {'/v1': (local, notice), 'Ollama': (native_messages(local, notice=notice), notice),
-                 'built-in': (built['messages'], target['wire_layout']['notice'])}
-        for lane, (messages, fact) in lanes.items():
+        lanes = {'blocks': (local, notice, None), '/v1': (v1, notice, routed['wire_layout']['system_spans']),
+                 'Ollama': (native_messages(local, notice=notice), notice, None),
+                 'built-in': (built['messages'], target['wire_layout']['notice'], None)}
+        assert isinstance(v1[0]['content'], str) and v1[1] == local[1]
+        for lane, (messages, fact, spans) in lanes.items():
             candidate = {'messages': messages}
-            assert verified_layout(candidate, layout)[-1]['status'] == 'position_unverified', lane
-            found = verified_layout(candidate, layout, notice=fact)
+            assert verified_layout(candidate, layout, spans=spans)[-1]['status'] == 'position_unverified', lane
+            found = verified_layout(candidate, layout, notice=fact, spans=spans)
             assert [block['status'] for block in found][-1] == 'located', (lane, head, found)
-            if lane == '/v1':
+            if lane in ('blocks', '/v1'):
                 assert [block['status'] for block in found] == ['located'] * 4, found
+            if lane == '/v1':  # one string: without where its sender put each block, only C is located in it
+                unplaced = verified_layout(candidate, layout, notice=fact)
+                assert [block['status'] for block in unplaced] == ['position_unverified'] * 3 + ['located'], unplaced
+                placed = [row['prepared_text'] for row in found[:3]]
+                assert {span['path'] for span in placed} == {'$.messages[0].content'}, placed
+                assert [v1[0]['content'][span['start_char']:span['end_char']] for span in placed] == [
+                    block['text'] for block in blocks[:3]]
             span, rest = found[-1]['prepared_text'], found[-1].get('continued_text')
             joined = _at(candidate, span['path'])[span['start_char']:span['end_char']]
             if rest is not None:
@@ -122,7 +136,8 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
             assert joined == blocks[-1]['text'] and (rest is not None) is bool(head), (lane, head)
             assert span['path'].startswith('$.messages[0]' if head else '$.messages[1]'), (lane, span)
             inventory = prepared_inventory(candidate, found)
-            assert inventory['fields'][0]['items_with_origin'] == (2 if lane == '/v1' or head else 1), (lane, inventory)
+            assert inventory['fields'][0]['items_with_origin'] == (2 if lane in ('blocks', '/v1') or head else 1), (
+                lane, inventory)
 
 
 @pytest.mark.parametrize("words", ["Where did the attachment go?", [{"type": "text", "text": "Where did the attachment go?"}]])
@@ -352,8 +367,11 @@ def test_the_hosts_own_notice_part_takes_none_of_the_parts_the_report_reads(text
 def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monkeypatch):
     """The local sender's insertion fact rides the per-call target (``wire_layout``) into the attempt's request and the
     sealed manifest (``llm_attempt._candidate_before_dispatch``), where the report locates C's rest inside the notice.
-    The same bytes dispatched without that fact report no notice."""
+    The same bytes dispatched without that fact report no notice. The person's own server's send, its system item one
+    string, carries where each block lies in it (``system_spans``) the same way, and every block is located there;
+    without them none is but C."""
     from ouroboros.llm_messages import project_local_system_prefix
+    from ouroboros.llm_openai_compatible import project_route_system
     from ouroboros.observability import read_call_manifest_ref
     from tests._context_reports import _target
 
@@ -369,25 +387,33 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
     layout = []
     blocks = _system_blocks(core, governance, 'Story', 'This room', 'max', trace=lambda live: layout.extend(
         layout_witnesses(core, governance, {}, (), live, story_whole=True, room_pieces=[])))
-    sent, moved, notice = project_local_system_prefix([
-        {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
-        {'role': 'user', 'content': 'My input'}])
+    canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+                 {'role': 'user', 'content': 'My input'}]
+    sent, moved, notice = project_local_system_prefix(canonical)
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    folded = project_route_system(routed, canonical)
     fit = PhysicalAttemptContext(profile='owner_max', rendered_mode='max', measurement_basis='cold_estimate',
         route_fp='', round_id='1', target_total_tokens=None, capacity_total_tokens=None, context_target_miss=False,
         automatic_pass_used=False, assembly_witnesses=tuple(layout))
-    for stamped in (True, False):
-        target = {**_target(), **({'wire_layout': {'local_stable_prefix': True, 'moved_blocks': moved, 'notice': notice}}
-                                  if stamped else {})}
-        with usage_accounting.bind_physical_attempt_context(fit):
-            attempt = _dispatch(root, 'sealed-test', payload={'model': 'gpt-x', 'messages': copy.deepcopy(sent), 'tools': []},
-                                target=target)
-        facts, _request = context_attempt_reader.read_attempt(root, 'sealed-test', attempt['attempt_id'], report_facts=True)
-        manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='sealed-test')
-        assert manifest.get('local_notice') == (notice if stamped else None)
-        last = facts['assembly_source_map'][-1]
-        assert last['status'] == ('located' if stamped else 'position_unverified'), last
-        if stamped:
-            assert last['continued_text']['path'] == '$.messages[1].content'
+    for messages, shape in ((sent, {'local_stable_prefix': True, 'moved_blocks': moved, 'notice': notice}),
+                            (folded, routed['wire_layout'])):
+        for stamped in (True, False):
+            target = {**_target(), **({'wire_layout': shape} if stamped else {})}
+            with usage_accounting.bind_physical_attempt_context(fit):
+                attempt = _dispatch(root, 'sealed-test', target=target,
+                                    payload={'model': 'gpt-x', 'messages': copy.deepcopy(messages), 'tools': []})
+            facts, _request = context_attempt_reader.read_attempt(root, 'sealed-test', attempt['attempt_id'],
+                                                                  report_facts=True)
+            manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='sealed-test')
+            assert manifest.get('local_notice') == (notice if stamped else None)
+            assert manifest.get('system_spans') == (shape.get('system_spans') if stamped else None)
+            statuses = [block['status'] for block in facts['assembly_source_map']]
+            unplaced = 'position_unverified' if messages is folded else 'located'  # the blocks before C, unstamped
+            assert statuses == (['located'] * len(blocks) if stamped
+                                else [unplaced] * (len(blocks) - 1) + ['position_unverified']), statuses
+            if stamped:
+                assert facts['assembly_source_map'][-1]['continued_text']['path'] == '$.messages[1].content'
+    assert isinstance(folded[0]['content'], str) and len(routed['wire_layout']['system_spans']) == len(blocks)
 
 
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():

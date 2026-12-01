@@ -161,14 +161,44 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     A local server (``local_server_route``) gets one system message and the notice before the task
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
     OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
-    that family."""
+    that family. The person's own server is sent that system message as one string whatever moved
+    (``_one_system_string``), each block's place in it stamped as ``wire_layout["system_spans"]`` for the readers
+    of the sent copy; the built-in model's sender folds its own copy (``llm_local``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
     projected, moved_blocks, notice = project_local_system_prefix(messages)
-    if moved_blocks:
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
+    layout = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice} if moved_blocks else {}
+    if str(target.get("provider") or "").strip().lower() != "local":
+        projected, spans = _one_system_string(projected)
+        if spans:
+            layout["system_spans"] = spans
+    if layout:
+        target["wire_layout"] = layout
     return projected
+
+
+def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[List[int]]]:
+    """``messages`` with a leading system message of text blocks as one string, and each block's ``[start, end]`` in
+    it; any other shape comes back as it is, with no spans.
+
+    llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
+    string may print only the first part (Mistral Small 3.2, Magistral, Devstral, Gemma 3: 18 of 110 templates
+    surveyed on 01.12.2026; Main's system message shrank to its first 257 of about 7,000 characters, silently) or
+    every part with no seam between them (Qwen 3.5: "…`docs/DEVELOPMENT.md`.## Available subagents"). The blocks
+    are joined by the blank line they were composed with, as the built-in model's sender joins them. Their cache
+    hints go with the list: a local server reads none."""
+    leading = messages[0] if messages and isinstance(messages[0], dict) else {}
+    blocks = leading.get("content")
+    if leading.get("role") != "system" or not isinstance(blocks, list) or not blocks or not all(
+            isinstance(block, dict) and str(block.get("type") or "text") == "text"
+            and isinstance(block.get("text"), str) for block in blocks):
+        return messages, []
+    spans, start = [], 0
+    for block in blocks:
+        spans.append([start, start + len(block["text"])])
+        start = spans[-1][1] + 2  # the blank line before the next block
+    return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans
 
 
 def _bounded_response_metadata_label(value: Any) -> Optional[str]:

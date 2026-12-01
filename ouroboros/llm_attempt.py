@@ -617,6 +617,7 @@ def _attempt_request(
         source=str(request_source or ""),
         prompt_count_basis="" if target.get("settings_test") else "prompt",
         local_notice=copy.deepcopy((target.get("wire_layout") or {}).get("notice")),
+        system_spans=copy.deepcopy((target.get("wire_layout") or {}).get("system_spans")),
         prompt_cache_ttl=_applied_payload_cache_ttl(payload) or "",
         candidate_raw_sha256=raw_sha256,
         candidate_image_digests=tuple(sorted(payload_image_digests(image_context))) if image_context is not None else None,
@@ -782,6 +783,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                 "assembly_witnesses": getattr(request.physical_context, "assembly_witnesses", ()),
                 "contribution_input": getattr(request.physical_context, "contribution_input", None),
                 **({"local_notice": request.local_notice} if request.local_notice else {}),
+                **({"system_spans": request.system_spans} if request.system_spans else {}),
             },
         )
         host_step("physical_candidate")
