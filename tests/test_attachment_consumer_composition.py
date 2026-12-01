@@ -411,7 +411,7 @@ def test_a_resting_touch_strip_shows_more_files_as_more(engine, theme):
 
 
 # A staged document in a narrow docked room: the strip 260 and then 200 CSS px wide, the file's mark keeps its size, the
-# name gives way with an ellipsis and the capsule stays inside the strip.
+# name gives way and ends in an ellipsis, and the capsule stays inside the strip.
 _NARROW_STRIP = """width => {
     const strip = document.getElementById('chat-attachment-preview');
     strip.style.width = `${width}px`;
@@ -419,7 +419,7 @@ _NARROW_STRIP = """width => {
     const name = badge.querySelector('.attach-name'), b = badge.getBoundingClientRect(), s = strip.getBoundingClientRect();
     const m = mark.getBoundingClientRect();
     return {mark: [Math.round(m.width * 10) / 10, Math.round(m.height * 10) / 10], cut: name.scrollWidth > name.clientWidth,
-        inside: b.left >= s.left - 0.5 && b.right <= s.right + 0.5};
+        ends: getComputedStyle(name).textOverflow, inside: b.left >= s.left - 0.5 && b.right <= s.right + 0.5};
 }"""
 
 
@@ -436,14 +436,15 @@ def test_a_narrow_strip_keeps_the_files_mark_and_cuts_its_name(engine):
         _settle(page)
         for width in (260, 200):
             facts = page.evaluate(_NARROW_STRIP, width)
-            assert facts == {"mark": [14, 14], "cut": True, "inside": True}, (width, facts)
+            assert facts == {"mark": [14, 14], "cut": True, "ends": "ellipsis", "inside": True}, (width, facts)
 
 
-# The round plate's paint and its motion, read from the ::before plate once its tone has settled: on the composer's
-# capsule, and on a probe of the part inside an Ouroboros voice (no consumer puts it there yet; the register places it
-# inside any object, and the voices restate the quiet tones as their own opaque steps).
+# The round plate's paint, what its change eases and over how long, read from the ::before plate once its tone has
+# settled: on the composer's capsule, and on a probe of the part inside an Ouroboros voice (no consumer puts it there
+# yet; the register places it inside any object, and the voices restate the quiet tones as their own opaque steps).
 _PLATE = """sel => { const plate = getComputedStyle(document.querySelector(sel), '::before');
-    return {paint: plate.backgroundColor, ease: [...new Set(plate.transitionDuration.split(', '))]}; }"""
+    return {paint: plate.backgroundColor, moves: plate.transitionProperty.split(', '),
+        ease: [...new Set(plate.transitionDuration.split(', '))]}; }"""
 _PLATE_STILL = "sel => document.querySelector(sel).getAnimations({ subtree: true }).every((a) => a.playState !== 'running')"
 _VOICE_PROBE = """() => { const bubble = [...document.querySelectorAll('#chat-messages .chat-bubble.assistant')]
     .find((node) => node.getClientRects().length);
@@ -488,6 +489,7 @@ def test_the_round_plate_deepens_under_the_pointer_on_the_composer_and_in_a_voic
             page.hover(sel)
             hover = _settled_plate(page, sel)
             assert rest["paint"] != hover["paint"] and rest["ease"] == hover["ease"] == ["0.12s"], (sel, rest, hover)
+            assert {"all", "background", "background-color"} & set(hover["moves"]), (sel, hover)  # the colour eases
         # A press deepens the plate as hover does, with nothing hovered (a key holds the voice's probe pressed).
         page.mouse.move(2, 2)
         page.focus("#voice-plate")
