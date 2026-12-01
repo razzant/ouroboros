@@ -1,0 +1,288 @@
+name: macOS window recovery - portable qualification
+on:
+  push:
+    branches: [qual/2791-dd8ea828]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: 'ea6aa58e6d007f15214031670a0a1014570e058e'
+      PRODUCT_TREE: 'dd8ea828e8d3e5f3315cde2965b3bf9e45642bae'
+      OURO_SIZE_RATCHET_BASE_REF: '645392a08f62f66ad2dbe02b30e6985a9552e52c'
+      WORKFLOW_PATH: '.github/workflows/qual-2791.yml'
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify the wrapper and detach to the reviewed product
+        id: binding
+        run: |
+          fail() { printf '::error::%s\n' "$1"; exit 1; }
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/qual/2791-dd8ea828 ]] ||
+            fail 'Unexpected event or branch'
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]] || fail 'This qualification does not run on reruns'
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'Set the reviewed product commit'
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]] ||
+            fail 'The wrapper must have the reviewed product as its only parent'
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" "$GITHUB_SHA")" == $'A\t'"$WORKFLOW_PATH" ]] ||
+            fail 'The wrapper may add only the qualification workflow'
+          [[ "$(git rev-list --parents -n 1 "$PRODUCT_SHA")" == "$PRODUCT_SHA $OURO_SIZE_RATCHET_BASE_REF" ]] ||
+            fail 'The product must have the stated base as its only parent'
+          [[ "$(git rev-parse "$PRODUCT_SHA^{tree}")" == "$PRODUCT_TREE" ]] ||
+            fail 'The product tree differs from the reviewed tree'
+          git switch --quiet --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" && -z "$(git status --porcelain)" ]] ||
+            fail 'The detached checkout does not match the product'
+          printf '{"wrapper_sha":"%s","product_sha":"%s","product_tree":"%s","base_sha":"%s","run_id":"%s","run_attempt":"%s"}\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "$OURO_SIZE_RATCHET_BASE_REF" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/qual-2791-binding.json"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Run the named Python cases and five filtered Node files
+        env:
+          PYTEST_ADDOPTS: ''
+          NODE_OPTIONS: ''
+        run: |
+          .venv/bin/python -I -B - <<'PY'
+          import collections
+          import json
+          import os
+          import pathlib
+          import platform
+          import re
+          import subprocess
+          import sys
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          report = json.loads((temp / "qual-2791-binding.json").read_text(encoding="utf-8"))
+          dest = temp / "qual-2791-results.json"
+          home = temp / "qual-2791-home"
+          home.mkdir()
+          env = dict(os.environ, HOME=str(home))
+
+          def save():
+              dest.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+          def run(args, timeout, capture=False):
+              try:
+                  result = subprocess.run(
+                      args, env=env, timeout=timeout,
+                      stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
+                  return result.returncode, result.stdout
+              except subprocess.TimeoutExpired:
+                  return "timeout", None
+              except OSError:
+                  return "start_error", None
+
+          def outcome(value):
+              return value if value in ("passed", "failed", "skipped") else "unknown"
+
+          version_exit, version_bytes = run(["node", "--version"], 10, capture=True)
+          version = (version_bytes or b"").decode("ascii", errors="replace").strip()
+          report["versions"] = {
+              "python": platform.python_version(),
+              "node": version if re.fullmatch(r"v\d+\.\d+\.\d+", version) else None,
+              "node_version_exit": version_exit,
+          }
+          save()
+          if version_exit != 0 or not re.fullmatch(r"v22\.\d+\.\d+", version):
+              sys.exit("Node 22.x.y was not confirmed; no tests ran")
+
+          launcher = "tests/test_launcher_webview_renewal.py::"
+          # Counts pin the parameter expansion; ordinal IDs below do not expose
+          # raw pytest IDs that can contain fixture values.
+          expected = {
+              launcher + "test_nothing_joins_the_first_open_and_the_port_joins_once_after_its_first_loaded_page": 1,
+              launcher + "test_the_owners_restart_shows_the_next_root_in_a_fresh_view": 1,
+              launcher + "test_a_completed_update_owes_a_fresh_view_too": 1,
+              launcher + "test_an_unsaved_change_its_editor_can_save_here_gets_one_sheet_in_the_pages_words_and_nothing_waits": 1,
+              launcher + "test_stay_keeps_the_view_sends_nothing_and_settles_what_this_restart_owed": 2,
+              launcher + "test_the_fresh_window_is_asked_for_by_its_own_button_only_and_says_nothing_lost": 1,
+              launcher + "test_a_file_edited_after_the_restart_and_before_the_swap_is_asked_about_and_never_swapped_away": 4,
+              launcher + "test_at_another_port_the_change_cannot_be_saved_so_the_fresh_view_comes_at_once_and_says_so": 1,
+              launcher + "test_an_exec_decides_on_what_the_page_says_once_nothing_more_reaches_it": 3,
+              launcher + "test_an_exec_hands_its_successor_the_tab_in_a_file_only_the_two_hold": 4,
+              "tests/test_domain_manifest.py::test_manifest_covers_the_tracked_population_exactly": 1,
+              "tests/test_domain_manifest.py::test_domain_map_is_byte_identical_to_its_regeneration": 1,
+              "tests/test_reference_book_validation.py::test_current_reference_books_pass_the_final_chaptered_admission": 1,
+              "tests/test_reference_book_budgets.py::test_every_book_chapter_fits_one_default_read": 1,
+              "tests/test_generated_inventories.py::test_ui_control_text_inventory_is_byte_identical": 1,
+              "tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base": 1,
+          }
+          phases = ("setup", "call", "teardown")
+          raw_dir = temp / "qual-2791-private"
+          code, _ = run([
+              sys.executable, "-B", "-m", "pytest", "-o", "addopts=", "-q",
+              "--ci-evidence-dir", str(raw_dir), *expected,
+          ], 540)
+          try:
+              evidence = json.loads((raw_dir / "results.json").read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              evidence = {}
+          selected = evidence.get("selected_nodeids", [])
+          groups = collections.defaultdict(list)
+          for node in selected:
+              groups[node.partition("[")[0]].append(node)
+          counts = {stem: len(nodes) for stem, nodes in groups.items()}
+          collection_ok = (
+              counts == expected
+              and len(set(selected)) == len(selected) == evidence.get("tests_collected")
+              and all(("[" in n) == (expected.get(n.partition("[")[0], 0) > 1) for n in selected)
+              and evidence.get("collection_failures") == []
+              and evidence.get("collection_skips") == []
+          )
+          signed_run = {key: os.environ["GITHUB_" + key.upper()]
+                        for key in ("sha", "run_id", "run_attempt")}
+          session_ok = (
+              code == 0 and evidence.get("session_exit_code") == 0
+              and evidence.get("github") == signed_run
+          )
+          rows = evidence.get("reports", [])
+          by_phase = collections.defaultdict(list)
+          for row in rows:
+              by_phase[row["nodeid"], row["phase"]].append(row)
+          exact_phases = set(by_phase) == {(n, phase) for n in selected for phase in phases}
+
+          cases = []
+          for stem, count in expected.items():
+              nodes = groups[stem]
+              for index in range(max(count, len(nodes))):
+                  node = nodes[index] if index < len(nodes) else None
+                  case = stem if count == 1 and len(nodes) <= 1 else f"{stem}[{index + 1}]"
+                  facts = {}
+                  for phase in phases:
+                      matches = by_phase[node, phase] if node is not None else []
+                      if not matches:
+                          facts[phase] = "not_observed"
+                      elif len(matches) != 1:
+                          facts[phase] = "multiple_reports"
+                      elif matches[0].get("is_subtest") or "wasxfail" in matches[0]:
+                          facts[phase] = "subtest_or_xfail:" + outcome(matches[0]["outcome"])
+                      else:
+                          facts[phase] = outcome(matches[0]["outcome"])
+                  cases.append({"case": case, "phases": facts})
+          python_ok = (session_ok and collection_ok and exact_phases
+                       and all(set(c["phases"].values()) == {"passed"} for c in cases))
+          report["python"] = {
+              "exit": code, "session_exit": evidence.get("session_exit_code"),
+              "expected_cases": sum(expected.values()), "observed_collection_count": len(selected),
+              "bound_session_passed": session_ok, "exact_collection": collection_ok,
+              "exact_phase_set": exact_phases, "passed": python_ok, "cases": cases,
+          }
+          save()
+
+          port_cases = ("at the same port", "at another port")
+          node_files = {
+              "web/tests/files.test.js": [
+                  "a Save the server has not answered leaves the editor unsaved",
+              ],
+              "web/tests/settings_tools_models.test.js": [
+                  "a Web search Save sends and settles only what stood at its press",
+                  "Web search saves only what the owner changed",
+              ],
+              "web/tests/ws_recovery.test.js": [
+                  "in the macOS shell the reload for new code waits",
+              ],
+              "web/tests/composer_draft.test.js": [
+                  "cold restore takes only the latest saved text",
+                  "a refused body or selector write never clears another successfully saved text",
+                  "a tab record its sessionStorage refuses is read from this page alone",
+              ],
+              "web/tests/window_handover.test.js": [
+                  "the successor takes back the words",
+                  "files only the old page held come back",
+                  "every room goes whole",
+                  *("a room's own words and passage come back whole " + port for port in port_cases),
+                  *("words and a passage the fresh tab's storage refuses open in their room's field all the same " + port
+                    for port in port_cases),
+                  "a page at another port takes copies",
+                  "the room on screen is a key of the tab",
+                  "the page's own reload after an Update keeps what a tab that took everything holds",
+                  "the page's own reload after an Update keeps what a tab that refused the words, the quote and the unsent copy holds",
+                  "what the first page edited since the renewal is what its reload takes along",
+                  "what the first page cleared, its quote cancelled since the renewal is what its reload takes along",
+                  "while the tab refuses the passage even at the reload, the one page holding it stays through an edit until the tab takes it; then the reload goes once",
+                  "while the tab refuses the passage even at the reload, the one page holding it stays through an edit until the owner cancels it; then the reload goes once",
+                  "while the tab refuses the words even at the reload, the one page holding them stays through an edit until the tab takes them; then the reload goes once",
+                  "while the tab refuses the words even at the reload, the one page holding them stays through an edit until the owner clears them; then the reload goes once",
+                  "a second Send while the tab refuses the unsent copies: the reload waits",
+                  "a second Send while the tab refuses the unsent copies, the first confirmed meanwhile: the reload waits",
+              ],
+          }
+          reporter = temp / "qual-2791-reporter.mjs"
+          reporter.write_text("""
+          export default async function* (source) {
+            for await (const { type, data } of source) {
+              if (type !== 'test:pass' && type !== 'test:fail') continue;
+              const set = value => value != null && value !== false;
+              const outcome = set(data.todo) ? 'todo' : set(data.skip) ? 'skipped'
+                : type === 'test:pass' ? 'passed' : 'failed';
+              yield JSON.stringify({ name: data.name, outcome }) + '\\n';
+            }
+            yield '{"complete":true}\\n';
+          }
+          """, encoding="utf-8")
+          report["node"] = []
+          for path, prefixes in node_files.items():
+              regex = "^(?:" + "|".join(re.escape(p).replace(r"\ ", " ") for p in prefixes) + ")"
+              code, output = run([
+                  "node", "--test", "--test-concurrency=1", "--test-timeout=30000",
+                  "--test-reporter=" + str(reporter), "--test-name-pattern=" + regex, path,
+              ], 90, capture=True)
+              try:
+                  events = [json.loads(line) for line in (output or b"").splitlines()]
+              except (ValueError, UnicodeError):
+                  events = []
+              complete = bool(events) and events[-1] == {"complete": True}
+              observed = {prefix: [] for prefix in prefixes}
+              for event in events[:-1] if complete else events:
+                  name = event.get("name")
+                  if not isinstance(name, str):
+                      continue
+                  for prefix in prefixes:
+                      if name.startswith(prefix):
+                          value = event.get("outcome")
+                          observed[prefix].append(value if value == "todo" else outcome(value))
+              cases = [{"name_prefix": prefix, "outcomes": results or ["not_observed"]}
+                       for prefix, results in observed.items()]
+              passed = code == 0 and complete and all(results == ["passed"] for results in observed.values())
+              report["node"].append({
+                  "file": path, "exit": code, "report_complete": complete, "passed": passed, "cases": cases,
+              })
+              save()
+
+          report["passed"] = python_ok and all(row["passed"] for row in report["node"])
+          save()
+          sys.exit(0 if report["passed"] else "Portable qualification failed; see normalized evidence")
+          PY
+
+      - name: Retain only normalized evidence
+        if: ${{ !cancelled() && steps.binding.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-2791-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-2791-binding.json
+            ${{ runner.temp }}/qual-2791-results.json
+          if-no-files-found: error
