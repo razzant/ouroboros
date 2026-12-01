@@ -132,7 +132,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .rw-trigger :is(.status-mark, .rw-question) { min-width: calc(3 * var(--mark-dot) + 2 * var(--mark-gap)); }
 .rw-question { flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--mark-owner); }
 .rw-caret, .rw-chev { flex: none; display: inline-flex; width: 10px; height: 10px; align-items: center; justify-content: center; }
-/* A narrow bar's status ends in the shell's ⋯ (page_icons.js) instead: its list holds the room's commands. */
+/* Where its bar folded its own controls into the list, the status ends in the shell's ⋯ (page_icons.js) instead. */
 .rw-caret[data-more] { width: 20px; height: 20px; }
 .rw-caret:not([data-more])::before, .rw-chev::before {
     content: '';

@@ -274,7 +274,7 @@ export function bindPageHeader(header, { lead = null, actions = null } = {}) {
 export const HEADER_FULL_ROW_MIN_WIDTH = 640;
 
 /** A room's bar is narrow in the stack layout and where its own measured width is under a full row's: there Main's
- *  Restart and budget wait in the room's list, and the status ends in ⋯ (room_work.js). */
+ *  Restart and budget wait in the room's list, and the status that took them ends in ⋯ (room_work.js). */
 export const compactBar = (bar, layout = currentLayout()) => layout === 'stack'
     || (Number(bar?.clientWidth) > 0 && bar.clientWidth < HEADER_FULL_ROW_MIN_WIDTH);
 
