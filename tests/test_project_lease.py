@@ -516,6 +516,26 @@ def test_marker_follows_a_rename_on_the_next_tick(tmp_path):
     assert marker["name"] == "After"
 
 
+def test_unreadable_bindings_skip_only_legacy_registration_and_the_markers_are_still_repaired(tmp_path):
+    """The reconcile pass reads the bindings only to decide whether a legacy store registers: while they cannot be
+    read now that decision is skipped for the pass (no store registers) and the due marker repairs still run."""
+    import json
+
+    from ouroboros.projects_registry import create_project, reconcile_projects, update_project
+    from tests._bindings import break_bindings, heal_bindings, save_bindings
+
+    create_project(tmp_path, _GHOST_ID, name="Before")
+    _store(tmp_path, _GHOST_ID)
+    reconcile_projects(tmp_path)
+    update_project(tmp_path, _GHOST_ID, name="After")
+    save_bindings(tmp_path, {"bindings": {}})
+    break_bindings(tmp_path)
+    reconcile_projects(tmp_path)
+    marker = json.loads((tmp_path / "projects" / _GHOST_ID / ".project.json").read_text(encoding="utf-8"))
+    assert marker["name"] == "After", "the marker repair ran though the bindings could not be read"
+    heal_bindings(tmp_path)
+
+
 def _writer_free(drive_root) -> bool:
     """Whether another thread could take the registry writer lock at once, right now."""
     import threading

@@ -1253,8 +1253,11 @@ def reconcile_projects(drive_root: Any) -> int:
             # Every room's store is read outside the lock: an owner's edit never waits behind this look.
             due = {row["id"] for row in rows if _store_marker_due(stores / row["id"], row)}
             taken = {row["chat_id"] for row in rows}  # a shelf whose chat is reserved never registers: no second hold
-            legacy = complete and any(project_chat_id(pid) not in taken
-                                      for pid, *_ in unregistered_project_stores(drive_root, rows))
+            try:  # bindings unreadable now: this pass registers no legacy store and still repairs the markers due
+                legacy = complete and any(project_chat_id(pid) not in taken
+                                          for pid, *_ in unregistered_project_stores(drive_root, rows))
+            except StoreError:
+                legacy = False
     except Exception:
         log.warning("Project registry reconcile failed", exc_info=True)
     return 0
