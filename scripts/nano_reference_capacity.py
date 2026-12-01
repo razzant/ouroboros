@@ -543,7 +543,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
             witness.extend(range(before, len(counted)))
 
     llm = LLMClient(api_key="unused")
-    stub = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=answer)))
+    stub = SimpleNamespace(base_url=f"http://127.0.0.1:{PORT}/v1",  # r15: the SDK names its server, as a live one
+                           chat=SimpleNamespace(completions=SimpleNamespace(create=answer)))
     results = {"names": names, "seeded": seeded, "rules": rules, "present": present, "builtins": builtins,
                "extension_tools": extension_tools}
     with (patch.object(config, "DATA_DIR", drive), patch.object(context, "utc_now_iso", return_value=WHEN.isoformat()),

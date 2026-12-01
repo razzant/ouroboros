@@ -774,7 +774,8 @@ def _first_round(env, task, plan, monkeypatch):
              "usage": {"prompt_tokens": 1, "completion_tokens": 2}}
     completions = SimpleNamespace(create=lambda **candidate: sent.append(candidate) or SimpleNamespace(
         model_dump=lambda: json.loads(json.dumps(reply))))
-    monkeypatch.setattr(llm, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    client = SimpleNamespace(base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=completions))
+    monkeypatch.setattr(llm, "_get_local_client", lambda: client)  # the SDK names its server, as a live one does
     monkeypatch.setattr(context_health, "_stray_server_note", lambda *_args: "")
     registry = ToolRegistry(env.repo_dir, env.drive_root)
     ctx = ToolContext(repo_dir=env.repo_dir, drive_root=env.drive_root, task_id=task["id"], current_chat_id=1,
@@ -893,11 +894,16 @@ def test_the_pointer_retry_is_smaller_by_the_tokens_its_instance_counted(routes,
     assert len(sent) == 1 and passes[0] == "task_input_by_source"
     failed, options, request = seen[0]  # the pointer step's retry
     assert request.prompt_tokens_exact < failed.input_tokens  # the instance counted the pointer smaller
+    assert failed.counting_instance == request.physical_context.dispatch_account == "local-instance:7"  # one instance
     larger = changed(request, candidate_context_size_bytes=failed.candidate_context_size_bytes + 1)
     moved = build(failed, **options)
     assert moved(larger)  # 149ecf9f: refused by its bytes
     assert not moved(changed(larger, context_window_tokens_exact=failed.context_window_tokens + 1))  # another window
     assert not moved(changed(larger, physical_context=changed(request.physical_context, route_fp="another")))
+    # r15 (Astra r14): a server restarted on that port and window, another model in it; or no instance verified
+    for account in ("local-instance:8", ""):  # 1774c1fb: compared in tokens, larger in bytes, admitted
+        assert not moved(changed(larger, physical_context=changed(request.physical_context, dispatch_account=account)))
+    assert not build(SimpleNamespace(**{**vars(failed), "counting_instance": None}), **options)(larger)
     assert not moved(changed(larger, prompt_tokens_exact=None))  # nothing counted
     assert not moved(changed(larger, prompt_tokens_exact=failed.input_tokens))  # not smaller in tokens either
     assert not build(failed)(changed(larger, max_completion_tokens=failed.max_completion_tokens))  # a pass: bytes

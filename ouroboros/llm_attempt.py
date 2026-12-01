@@ -480,12 +480,16 @@ def _exact_local_measurement(target: Dict[str, Any], payload: Dict[str, Any]) ->
 
 
 def refused_candidate_facts(request: AttemptRequest, **measurement: Any) -> Dict[str, Any]:
-    """The same immutable comparison facts for local counts and Main predictions."""
+    """The same immutable comparison facts for local counts and Main predictions. An exact count keeps the instance
+    that made it (``counting_instance``: ``llm_local``'s ``local-instance:<pid>``, set only where that pid is the one
+    its window was confirmed on), a dispatch witness the physical context's record leaves out (``retry_smaller``)."""
+    instance = getattr(request.physical_context, "dispatch_account", "") if "input_tokens" in measurement else ""
     return {
         **{key: getattr(request, key) for key in (
             "model", "provider", "max_completion_tokens", "candidate_measurement_kind", "candidate_raw_sha256",
             "candidate_raw_size_bytes", "candidate_context_sha256", "candidate_context_size_bytes")},
         "physical_context": asdict(request.physical_context) if request.physical_context else None,
+        **({"counting_instance": instance} if instance else {}),
         **measurement,
     }
 
