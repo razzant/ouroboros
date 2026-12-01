@@ -1575,6 +1575,43 @@ _BAR_SIGNS = """(root) => {
 }"""
 
 
+# The open list's controls and the composer's own (never the feed's ↓), each where it is drawn and seen (inside the
+# list's scrollport, scrolled from its end back to its start until one of its controls passes over one of the
+# composer's): that place's centre, its size, and what a press there hits.
+_SHORT_ROOM_OVERLAP = """() => {
+    const bar = document.querySelector('#page-chat .chat-page-header');
+    const body = bar.querySelector('.rw-shade:not(.cx-shade) .rw-shade-body');
+    const name = (el) => el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : '';
+    const seen = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+    const clip = body.getBoundingClientRect();
+    const box = (el, within) => { const r = el.getBoundingClientRect();
+        return { l: Math.max(r.left, within?.left ?? -Infinity), t: Math.max(r.top, within?.top ?? -Infinity),
+                 r: Math.min(r.right, within?.right ?? Infinity), b: Math.min(r.bottom, within?.bottom ?? Infinity) }; };
+    const listed = [...body.querySelectorAll('button, [role="button"], .chat-budget-pill')].filter(seen);
+    // The composer's own controls, not the ↓ that comes and goes with the feed's scroll.
+    const composed = [...document.querySelectorAll('#chat-input-area :is(button, textarea, [role="button"]):not(.chat-scroll-bottom)')]
+        .filter((el) => seen(el) && getComputedStyle(el).pointerEvents !== 'none');
+    for (let top = body.scrollHeight; top >= 0; top -= 2) {
+        body.scrollTop = top;
+        for (const own of listed) for (const other of composed) {
+            const a = box(own, clip), c = box(other);
+            const l = Math.max(a.l, c.l), t = Math.max(a.t, c.t), r = Math.min(a.r, c.r), b = Math.min(a.b, c.b);
+            if (r - l < 4 || b - t < 4) continue;
+            const point = [(l + r) / 2, (t + b) / 2];
+            const hit = document.elementFromPoint(...point);
+            const owner = listed.find((el) => el.contains(hit)) || composed.find((el) => el.contains(hit));
+            return { over: true, point, size: [r - l, b - t], scrollTop: body.scrollTop, list: name(own), under: name(other),
+                     hit: name(owner) };
+        }
+    }
+    return { over: false, clip: [clip.top, clip.bottom], listed: listed.map(name), composed: composed.map(name) };
+}"""
+# What a press at this point hits, named as the overlap names it.
+_HIT_AT = """([x, y]) => { const hit = document.elementFromPoint(x, y);
+    const el = hit?.closest('button, textarea, [role="button"], .chat-budget-pill');
+    return el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : ''; }"""
+
+
 def bar_signs(page, root="#page-chat"):
     return page.evaluate(_BAR_SIGNS, root)
 
@@ -1662,38 +1699,32 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
     moving = bar_signs(page)
     assert (moving["glyph"], moving["mark"]) == (False, "moving owner"), moving
-    # A short room (a phone on its side): the open list reaches the composer and covers it, its last command whole
-    # and pressable; closed, the bar is back on its own layer.
-    page.set_viewport_size({"width": 844, "height": 390})
-    transport.activities = []
+    transport.activities = states["answer"]
     transport.refresh()
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    # A short room (a phone on its side, its browser's bars taking their share) with its work row open: the list
+    # reaches the composer, and where a control of the list lies over one of the composer's, a press there is the
+    # list's; closed, the same point is the composer's again (the open sheet covers what lies under it, owner
+    # 30.11.2026). Each state is awaited.
+    page.set_viewport_size({"width": 844, "height": 360})
     control.click()
-    wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["note"] == "Nothing running or queued.", "the short room's list")
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"] and len(f["rows"]) > 0, "the short room's list with its work")
     settle_unfold(page, "main")
-    short = page.evaluate("""() => {
-        const bar = document.querySelector('#page-chat .chat-page-header'), composer = document.getElementById('chat-input-area');
-        const body = bar.querySelector('.rw-shade-body'); body.scrollTop = body.scrollHeight;
-        const rows = [...bar.querySelectorAll('.rw-extras > *')].filter((el) => getComputedStyle(el).display !== 'none');
-        const last = rows.at(-1).getBoundingClientRect(), top = composer.getBoundingClientRect().top;
-        const hit = document.elementFromPoint(last.left + last.width / 2, last.top + last.height / 2);
-        return { reaches: last.bottom > top, hit: rows.at(-1).contains(hit), bar: Number(getComputedStyle(bar).zIndex),
-                 composer: Number(getComputedStyle(composer).zIndex) };
-    }""")
+    short = page.evaluate(_SHORT_ROOM_OVERLAP)
     evidence(f"room-commands-short-room-{room_ui['engine']}", short)
-    assert short["hit"] and short["bar"] > short["composer"], short
+    assert short["over"] and short["hit"] == short["list"], short
     capture(page, "room-commands-short-room")
     page.keyboard.press("Escape")
     wait_facts(page, "main", lambda f: f["surfaceHidden"], "the short room's list closed")
-    closed_layers = page.evaluate("""() => [document.querySelector('#page-chat .chat-page-header'),
-        document.getElementById('chat-input-area')].map((el) => Number(getComputedStyle(el).zIndex))""")
-    assert closed_layers[0] == closed_layers[1], closed_layers
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        return s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    settle_frames(page)
+    under = page.evaluate(_HIT_AT, short["point"])
+    assert under == short["under"], (short, under)
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
-    transport.activities = states["answer"]
-    transport.refresh()
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
     # Wide again: the caret and the owner's dot.
-    transport.activities = states["answer"]
-    transport.refresh()
     page.set_viewport_size({"width": 1240, "height": 800})
     page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
     page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
