@@ -56,8 +56,11 @@ def store_transactions(monkeypatch):
     @contextlib.contextmanager
     def connection(*args, **kwargs):
         files = [frame.filename for frame in traceback.extract_stack()]
-        seen.append({"under_q": queue._queue_lock._is_owned(),
-                     "chooser": any(pathlib.PurePath(name).parts[-2:] == ("supervisor", "dispatch_choice.py") for name in files)})
+        row = {"under_q": queue._queue_lock._is_owned(),
+               "chooser": any(pathlib.PurePath(name).parts[-2:] == ("supervisor", "dispatch_choice.py") for name in files)}
+        if any(pathlib.PurePath(name).parts[-2:] == ("ouroboros", "store_bindings.py") for name in files):
+            row["bindings"] = True  # the task bindings' revision read (store_bindings), apart from the chooser's reads
+        seen.append(row)
         with real(*args, **kwargs) as conn:
             yield conn
 
@@ -123,20 +126,27 @@ def test_one_free_slot_walks_a_held_prefix_in_memory_and_reads_only_the_row_it_t
     workers.PENDING.extend(held_prefix(prefix))
     seen = store_transactions(monkeypatch)
     workers.assign_tasks()  # first sight: C2 of the carriers, read once for their one root
-    cold = [row for row in seen if row["chooser"]]
+    cold = [row for row in seen if row["chooser"] and not row.get("bindings")]
     assert len(cold) == 2 and not any(row["under_q"] for row in seen), seen  # the root's lineage and one read-ahead
+    # Each pass with capacity reads the task bindings once (they live in the current store; the walk's placement
+    # reads under Q are served from it): one revision read before Q, never a row, never under Q, whatever the prefix.
+    once = [{"under_q": False, "chooser": True, "bindings": True}]
+    assert [row for row in seen if row.get("bindings")] == once, seen
     assert len(dispatch_choice._ADMITTED) == prefix // 3, "each carrier's admission is kept by its identity"
     del seen[:]
     memory_gate.reset_mock()
-    workers.assign_tasks()  # unchanged: the prefix walked once in memory, nothing read for it
+    workers.assign_tasks()  # unchanged: the prefix walked once in memory, nothing read for it but the pass's bindings
     assert memory_gate.call_count == prefix
-    assert [row for row in seen if row["chooser"] or row["under_q"]] == []
+    assert [row for row in seen if (row["chooser"] or row["under_q"]) and not row.get("bindings")] == []
+    assert [row for row in seen if row.get("bindings")] == once
     memory_gate.reset_mock()
     workers.PENDING.append(task("eligible"))
+    del seen[:]
     chosen = dispatch_choice.choose(queue, 100)
     assert [row["id"] for row in chosen] == ["eligible"]
     assert memory_gate.call_count == prefix + 2  # one look per row and the chosen row's revalidation
-    assert [row for row in seen if row["chooser"]] == [{"under_q": False, "chooser": True}]
+    assert [row for row in seen if row["chooser"] and not row.get("bindings")] == [{"under_q": False, "chooser": True}]
+    assert [row for row in seen if row.get("bindings")] == once  # the choice's one bindings read, before Q
     assert not any(row["under_q"] for row in seen)
     print(f"DISPATCH_PREFIX {{'prefix': {prefix}, 'rows_examined_per_pass': {prefix + 1}, "
           f"'first_sight_store_transactions': {len(cold)}, 'unchanged_pass_store_transactions': 0, "

@@ -287,7 +287,7 @@ class Showing:
     used for admission, labels, seals and reopen alike. Its sources, each read strictly here (``sources``):
 
     - the Project reservations (``state/projects.json``): ``reserved_project_chat_ids(strict=True)``;
-    - the task bindings (``state/project_task_bindings.json``): ``all_task_project_bindings(strict=True)``,
+    - the task bindings (``state/current.sqlite``, ``store_bindings``): ``all_task_project_bindings(strict=True)``,
       then the same parse for their founding references;
     - the task lineage the room rule walks to a binding (the task store): ``RoomResolver(strict=True)``;
     - the founding references of the Projects, only those whose identity is one of these rows' source keys,

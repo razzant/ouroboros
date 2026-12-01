@@ -136,6 +136,127 @@ def test_a_write_capable_child_keeps_its_attested_folder_shape(
     assert execution.get("scopePaths") == expected_scope
 
 
+def _engine_reads(path):
+    """The pinned engine's scope grammar (Claudexor ``WorkspaceScopePath``): ``.``, or a relative path whose
+    segments are none of ``""``, ``.`` and ``..``, with no backslash, NUL or drive."""
+    import re
+
+    return path == "." or (not path.startswith("/") and "\\" not in path and "\0" not in path
+                           and not re.match(r"[A-Za-z]:", path)
+                           and all(part not in ("", ".", "..") for part in path.split("/")))
+
+
+@pytest.mark.parametrize("strategy", ["direct", "copy"])
+def test_a_leading_dot_slash_starts_once_in_the_engines_spelling_and_nothing_else_is_rewritten(
+        tmp_path, monkeypatch, strategy):
+    """``./docs`` names ``docs``, yet the engine's scope grammar refuses its ``.`` segment: sent as written, such a
+    start was refused and its outcome left unknown. A new start drops a leading ``./``, or a run of them, before an
+    ordinary relative path, once: its request, custody record and receipt are the ones a start naming the plain
+    paths sends and records. Every other spelling goes as written and the engine answers it as before: a trailing
+    ``/`` or ``/.`` asks for a folder where a file may be meant, and only ``.`` itself is the whole folder."""
+    from ouroboros.delegate_directory import engine_scope_path
+    from ouroboros.gateways import claudexor
+
+    plain, seen = ["docs", "notes/a.txt", "img/cover.png"], {}
+    for world, asked in (("prefixed", ["./docs", "././notes/a.txt", "img/cover.png"]), ("plain", plain)):
+        (tmp_path / world).mkdir()
+        ctx, target = context(tmp_path / world, monkeypatch)
+        engine = DirectoryEngine(target, strategy)
+        monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *a, **k: engine)
+        delegate._CUSTODY.clear()
+        result = json.loads(delegate._delegate_start(ctx, "edit documents", directory_strategy=strategy,
+                                                     scope_paths=asked).text)
+        assert result["status"] == "started", result
+        (request, key), = engine.posts
+        sent, stored = request["execution"], custody.invocation_record(ctx.drive_root, key)["request"]["execution"]
+        held = custody.replay(ctx.drive_root)["directory-run"].resource_ref["scopePaths"]
+        # Each view names the plain paths itself, so equally wrong (or empty) views in both worlds cannot pass.
+        assert sent["scopePaths"] == stored["scopePaths"] == held == result["scope_paths"] == plain, (
+            world, sent, stored, held, result["scope_paths"])
+        assert stored == sent, "custody records the request this start sent"
+        seen[world] = {name: value for name, value in sent.items() if name != "workspaceRoot"}  # its own folder
+    delegate._CUSTODY.clear()
+    assert seen["prefixed"] == seen["plain"], seen  # the rest of the request is the same too
+    assert all(map(_engine_reads, plain)) and not any(map(_engine_reads, ["./docs", "././notes/a.txt"])), (
+        "both prefixed spellings were ones the engine refuses")
+    kept = [".", "./", "./.", "readme.txt/", "readme.txt/.", "./readme.txt/", "./docs/.", "img//cover.png",
+            "a/./b.txt", ".//docs", "./docs\\a", "a/../b"]  # never another folder, never the whole folder, no guess
+    assert [engine_scope_path(path) for path in kept] == kept
+
+
+@pytest.mark.parametrize("cause", ["folder_gone", "engine_without_folders"])
+def test_a_folder_start_refused_before_any_request_says_why_in_its_childs_notice(tmp_path, monkeypatch, cause):
+    """A scheduled folder that is gone by its start fails its validation before any request: the producer says its
+    working folder was not prepared, and the refused child's notice says that, never an unavailable route or another
+    model. An engine that cannot run folder work at all refuses with the same code and keeps the route's words and
+    the alternatives: the notice follows what the producer established, not the code's name."""
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.agent_dispatch import executor_blocked_outcome
+    from ouroboros.gateways import claudexor
+    from ouroboros.subagents import SubagentExecutorResolution
+
+    ctx, target = context(tmp_path, monkeypatch)
+    engine = DirectoryEngine(target, "copy")
+    if cause == "folder_gone":
+        target.rmdir()
+    else:
+        served = engine.agent_capabilities()
+        monkeypatch.setattr(engine, "agent_capabilities", lambda: {**served, "mutability": {"workspaceKinds": ["git"]}})
+    monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *a, **k: engine)
+    refused = delegate._delegate_start(ctx, "edit documents", directory_strategy="copy", scope_paths=["docs"])
+    payload = json.loads(refused.text)
+    assert (payload["reason"], payload["definitely_unrun"], engine.posts) == (
+        "directory_execution_unavailable", True, []), payload
+    assert payload.get("workspace_unprepared") is (True if cause == "folder_gone" else None), payload
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a, **_k: refused)
+    monkeypatch.setattr(subagent_runtime, "current_subagent_alternatives",
+                        lambda _selected: [{"subagent_id": "helper-b"}])
+    child, task = SimpleNamespace(task_id="child"), {"configured_subagent": {"selected_subagent_id": "row-a"}}
+    assert subagent_bootstrap._pre_start_leaf(child, task, {}) == ""  # a definite refusal: the child ends unrun
+    text, usage = executor_blocked_outcome(SubagentExecutorResolution("harness", "blocked", reason=payload["reason"]),
+                                           availability=task["subagent_availability"], task_id="child")
+    if cause == "folder_gone":
+        assert ("could not prepare its working folder (directory_execution_unavailable), so no request to start its "
+                "model was sent") in text and "helper-b" not in text, text
+        assert usage["reason_code"] == "subagent_workspace_unprepared"
+    else:
+        assert "its route cannot run: directory_execution_unavailable" in text and '"helper-b"' in text, text
+        assert usage["reason_code"] == "subagent_executor_unavailable"
+
+
+def test_a_request_recorded_in_its_own_spelling_replays_unchanged(tmp_path, monkeypatch):
+    """A start an earlier host recorded with ``./docs`` keeps its body: a retry replays the recorded request and
+    key byte for byte, because the engine may already hold that exact request; only new starts take the spelling."""
+    from ouroboros import delegate_directory
+    from ouroboros.gateways import claudexor
+
+    ctx, target = context(tmp_path, monkeypatch)
+    engine = DirectoryEngine(target, "copy")
+
+    def start(request, *, idempotency_key):
+        engine.posts.append((request, idempotency_key))
+        if len(engine.posts) == 1:
+            raise claudexor.ClaudexorUnavailable("daemon_unreachable", "response lost")
+        return {"runId": "directory-run"}
+
+    monkeypatch.setattr(engine, "start_run", start)
+    monkeypatch.setattr(claudexor, "ClaudexorGateway", lambda *a, **k: engine)
+    with monkeypatch.context() as earlier_host:  # its paths went out as written
+        earlier_host.setattr(delegate_directory, "engine_scope_path", lambda path: path, raising=False)
+        lost = json.loads(delegate._delegate_start(ctx, "edit documents", directory_strategy="copy",
+                                                   scope_paths=["./docs"]).text)
+    token = lost["pending_invocation_id"]
+    recorded = custody.invocation_record(ctx.drive_root, token)["request"]
+    assert recorded["execution"]["scopePaths"] == ["./docs"]
+    retried = json.loads(delegate._delegate_start(ctx, "edit documents", retry_of=token).text)
+    assert retried["status"] == "started", retried
+    assert engine.posts[1] == engine.posts[0] and engine.posts[1][1] == token
+    assert engine.posts[1][0]["execution"]["scopePaths"] == ["./docs"]
+    assert custody.invocation_record(ctx.drive_root, token)["request"] == recorded
+
+
 def _git_workspace_start(tmp_path, monkeypatch, case, **options):
     """Start one write-capable child against a fresh Git workspace."""
     import subprocess

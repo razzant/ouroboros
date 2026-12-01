@@ -130,7 +130,7 @@ test('messages lead, thinking sits behind one labelled disclosure, problems, cou
     const counts = (options) => delegatedActivityView(frame(activity(0, 4, [], { technical: burst.technical })), options).body;
     assert.equal(counts(), '4 technical events since seq 1 · Read ×2 · Bash ×2');
     assert.equal(counts({ seq: false }), '4 technical events · Read ×2 · Bash ×2');
-    assert.ok(!html.includes('chat-delegated-events'), 'the ordered technical detail waits for the row Expand');
+    assert.ok(!html.includes('chat-delegated-events'), 'the ordered technical detail waits for the row\'s Details');
     const expanded = delegatedActivityBodyHtml(view, { expanded: true });
     assert.match(expanded, /<ol class="chat-delegated-events"><li><span class="chat-delegated-seq">#1<\/span> Read — chat.js<\/li>/);
     const link = expanded.match(/<a class="chat-delegated-source" href="([^"]+)" download="([^"]+)">Full source · seq 1–8 · 8 events · 10 bytes \(JSONL\)<\/a>/);
@@ -161,7 +161,7 @@ test('a bounded preview links its complete original; unread ranges are stated by
     assert.match(windowHtml, /Bounded timeline window of run run-1 \(stream_not_listed\); exact originals stay on the run/);
 });
 
-test('after the engine refused the journal a row promises no later read or journal copy, its code and range in Expand', () => {
+test('after the engine refused the journal a row promises no later read or journal copy, its code and range in its Details', () => {
     const APOS = "(?:'|&#39;)";
     const PROMISES = /reads them|holds it whole|stays on the run|on the run(?:'|&#39;)s journal|originals stay|remain on run/;
     const html = (activity, expanded) => delegatedActivityBodyHtml(delegatedLineView({ activity }), { expanded });
@@ -216,7 +216,7 @@ test('after the engine refused the journal a row promises no later read or journ
     assert.match(live, new RegExp(`The rest is read at the run${APOS}s next advance or its end\\.`));
 });
 
-test('the row renders its words without a second Expand and keeps Expand for the detail', () => {
+test('the row renders its words without a second disclosure and keeps Details for the detail', () => {
     const view = summarizeChatLiveEvent(frame(burst));
     const record = { items: [], expandedLineKeys: new Set(), groupId: 'child' };
     updateLiveTimelineItem(record, view, { ts: '12:00', rawTs: '2026-09-27T12:00:00Z', syntheticKey: view.dedupeKey, headline: view.headline, inPlaceByKey: false });

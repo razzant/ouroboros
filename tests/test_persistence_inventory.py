@@ -1056,7 +1056,9 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # The mirror spells its run folder and both shelves (final/live) through the tunnel's saved relative root.
 # The parameterized workspace capture no longer spells ``delegated_runs/*/*-*`` here: ``_fetch_manifest_files``
 # still writes before-<n> and after-<n> under the existing inventory row.
-EXPECTED_SCAN_PATHS = 530
+# 530 -> 531: ``archive/*.json``, the legacy bindings file the boot import archived by its digest
+# (``store_bindings._archive``, the ``archive/**`` row).
+EXPECTED_SCAN_PATHS = 531
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

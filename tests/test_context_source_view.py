@@ -95,7 +95,10 @@ def test_only_producer_labelled_replaced_host_snapshots_become_addresses(tmp_pat
     assert all(_EMERGENCY_LABELS["host_copies"] in _visible(row) for row in _records(rebuilt))
     assert all("nothing summarized" in _visible(row) for row in _records(rebuilt))
     assert len(_records(rebuilt)) == 1 and receipt.selected_unit_ids == ()
-    assert _checkpoint(tmp_path, receipt)["messages"] == messages
+    payload = _checkpoint(tmp_path, receipt)
+    assert payload["positions"] == [2, 4, 5]
+    assert payload["rows"] == [old_facts, old_roster, old_delta]
+    assert payload["observed_view_revision"] == request.transcript_sha256 and "messages" not in payload
     assert '"units"' not in _visible(_records(rebuilt)[0])  # host indexes are not selectable body units
     assert emergency_address_view(messages, replace(request, transcript_sha256="0" * 64), rung="host_copies",
                                   drive_root=tmp_path, task_id="source-view")[1].status == "binding_mismatch"
@@ -305,7 +308,217 @@ def test_short_obsolete_host_rows_and_review_indexes_share_one_exact_source(tmp_
     assert all(row not in rebuilt for row in [old_index, *obsolete])
     assert all(row in rebuilt for row in [latest, latest_index, foreign, malformed, opaque, *messages[-2:]])
     assert len([row for row in rebuilt if row.get("role") == "assistant"]) == 200
-    assert _checkpoint(tmp_path, receipt)["messages"] == messages and receipt.selected_unit_ids == ()
+    payload = _checkpoint(tmp_path, receipt)
+    assert payload["positions"] == [2, *range(3, 401, 2)]
+    assert payload["rows"] == [old_index, *obsolete] and receipt.selected_unit_ids == ()
+
+
+def test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fold(tmp_path, monkeypatch):
+    from ouroboros import observability
+    from tests.test_context_reclaim_materializer import _authored, _fold
+
+    task = "source-view"
+    old = bound_host_row(CONTEXT_FACTS_NAME, "Old exact café \r\n" * 1000)
+    kept = {"role": "assistant", "content": "private-retained-canary " * 10_000}
+    current = bound_host_row(CONTEXT_FACTS_NAME, "First replacement. " * 1000)
+    legacy_view = [*_prefix(), old, kept, current]
+    request = _request(legacy_view, 1)
+    selection = cc._Selection((), "d" * 64, 0)
+    legacy = cc._persist_reclaim_checkpoint(legacy_view, request, selection, drive_root=tmp_path, task_id=task)
+    unit = cc._unit_from_slice([old], 0, 0, trace_refs_by_tool_call_id={})
+    old_card, _ = cc._capsule_message(replace(unit, unit_id=f"host-copies:{selection.fingerprint}"),
+        "legacy source", [cc._part(unit.unit_id, unit.source_text)], legacy, request, retention="source_view")
+    malformed = deepcopy(old_card)
+    malformed["content"][0]["text"] += "altered text"
+    shown = [*_prefix(), old_card, kept, current, malformed]
+    handles = tmp_path / "task_results" / "artifacts" / task / "source_handles" / "context_checkpoints"
+    existing_handles = set(handles.glob("*.json"))
+    passes, registered = [], []
+    real_persist = observability.persist_call
+
+    def register(*args, **kwargs):
+        registered.append(kwargs)
+        return real_persist(*args, **kwargs)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(observability, "persist_call", register)
+        for index in (1, 2):
+            incoming = [*shown, bound_host_row(CONTEXT_FACTS_NAME, f"New fact {index}: Юникод\n" * 1000)]
+            retired_fact = next(row for row in reversed(shown) if row.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME)
+            (prior_card,) = _records(shown)
+            positions = [incoming.index(prior_card), incoming.index(retired_fact)]
+            shown, receipt = emergency_address_view(incoming, _request(incoming, 1), rung="host_copies",
+                                                   drive_root=tmp_path, task_id=task)
+            assert receipt.status == "applied" and receipt.selected_unit_ids == ()
+            payload = _checkpoint(tmp_path, receipt)
+            assert payload["positions"] == positions and payload["rows"] == [incoming[i] for i in positions]
+            assert payload["observed_view_revision"] == cc.context_reclaim_transcript_sha256(incoming)
+            assert "messages" not in payload and "private-retained-canary" not in json.dumps(payload)
+            assert len(_records(shown)) == 1 and malformed in shown and kept in shown
+            # No authored note: the fresh card stands at the earliest removed position, the receipt it absorbs.
+            assert shown.index(_records(shown)[0]) == positions[0]
+            # One compact reference registers the source for promotion. Read back from the task's call inventory,
+            # the record names that source and its selection; no removed row or kept conversation rides along.
+            assert len(registered) == index and registered[-1]["call_type"] == "context_reclaim_checkpoint"
+            manifest, stored, _ref = observability.read_call_payload(tmp_path, task_id=task,
+                                                                      call_id=registered[-1]["call_id"])
+            assert stored == {"checkpoint_ref": receipt.checkpoint_ref,
+                              "observed_view_revision": payload["observed_view_revision"],
+                              "selection_fingerprint": payload["selection_fingerprint"]}
+            persisted = json.dumps([manifest, stored], ensure_ascii=False, default=str)
+            assert not any(text in persisted for text in (
+                "private-retained-canary", "First replacement", "New fact", "replaced together", "legacy source"))
+            # Its address is a read_file call on that same source; the bytes it names are verified below.
+            address = stored["checkpoint_ref"]
+            assert (address["kind"], address["root"], address["read"]["tool"]) == (
+                "task_source", "artifact_store", "read_file")
+            assert (address["read"]["arguments"]["root"], address["read"]["arguments"]["path"]) == (
+                address["root"], address["path"])
+            passes.append((receipt.checkpoint_ref, payload))
+    assert len(set(handles.glob("*.json")) - existing_handles) == 2
+    assert json.loads(read_actor_source_bytes(tmp_path, task, legacy))["messages"] == legacy_view
+
+    # The ordinary fold owns the new note. Its checkpoint keeps the whole exact source chain: the latest card names
+    # its source, whose rows hold the earlier card, whose source in turn holds the legacy card and its checkpoint.
+    (latest_card,) = _records(shown)
+    folded, result = _fold(shown, _authored(shown, note="The earlier evidence was retained."), tmp_path, task_id=task)
+    assert result.status == "applied" and latest_card not in folded
+    assert passes[-1][0] in result.source_refs
+    parent = tmp_path / "promoted"
+    # The public entry a round uses after a fold promotes the whole closure and raises on any pending or
+    # unavailable source, so its return proves the promotion completed without a gap.
+    assert observability.promote_task_source_ref(tmp_path, parent, result.checkpoint_ref,
+                                                 task_id=task) == result.checkpoint_ref
+    assert read_actor_source_bytes(parent, task, result.checkpoint_ref, retained=False) == read_actor_source_bytes(
+        tmp_path, task, result.checkpoint_ref)
+    for ref, payload in passes:
+        assert read_actor_source_bytes(tmp_path, task, ref) == cc._canonical_bytes(payload)
+        assert read_actor_source_bytes(parent, task, ref, retained=False) == cc._canonical_bytes(payload)
+        with pytest.raises(FileNotFoundError):
+            read_actor_source_bytes(tmp_path, "another-task", ref)
+    assert read_actor_source_bytes(parent, task, legacy, retained=False) == read_actor_source_bytes(tmp_path, task, legacy)
+
+
+@pytest.mark.parametrize("status", ["checkpoint_failed", "no_measurable_shrink", "no_eligible"])
+def test_host_copies_nonpublication_keeps_the_original_view(tmp_path, monkeypatch, status):
+    from ouroboros import artifacts
+
+    old = bound_host_row(CONTEXT_FACTS_NAME, "Prior exact facts. " * 2000)
+    current = bound_host_row(CONTEXT_FACTS_NAME, "Current facts")
+    messages = [*_prefix(), old] + ([] if status == "no_eligible" else [current])
+    before = deepcopy(messages)
+    writes = []
+
+    def refuse(*_args, **_kwargs):
+        writes.append(True)
+        raise OSError("synthetic write refusal")
+
+    monkeypatch.setattr(artifacts, "store_actor_source_bytes", refuse)
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 1), rung="host_copies",
+        drive_root=tmp_path, task_id="source-view", measure_candidate=(lambda _rows: 1) if status == "no_measurable_shrink" else None)
+    assert rebuilt is messages and messages == before
+    assert receipt.status == status and receipt.checkpoint_ref is None
+    assert len(writes) == (1 if status == "checkpoint_failed" else 0)
+    assert not list(tmp_path.rglob("*.json"))
+
+
+def test_host_copies_registration_failure_keeps_the_original_view(tmp_path, monkeypatch):
+    from ouroboros import observability
+
+    old = bound_host_row(CONTEXT_FACTS_NAME, "Prior exact facts. " * 2000)
+    messages = [*_prefix(), old, bound_host_row(CONTEXT_FACTS_NAME, "Current facts")]
+    before = deepcopy(messages)
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("synthetic registration refusal")
+
+    monkeypatch.setattr(observability, "persist_call", refuse)
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 1), rung="host_copies",
+                                              drive_root=tmp_path, task_id="source-view")
+    assert rebuilt is messages and messages == before
+    assert receipt.status == "checkpoint_failed" and receipt.checkpoint_ref is None
+
+
+@pytest.mark.parametrize("order", ["receipt-before-note", "roster-before-note-receipt-after", "all-before-note"])
+def test_the_one_fresh_receipt_after_the_newest_note_survives_the_next_renewal(tmp_path, order):
+    """``renewal_seed`` keeps the address records written since my newest authored note, so the one fresh receipt
+    stands after that note wherever the removed rows stand: an earlier receipt before the note with the retired facts
+    after it, an old roster before the note with the earlier receipt and facts after it, or every removed row before
+    the note. Its source keeps each removed row at its exact position in the input, wherever the card stands."""
+    from ouroboros.context_renewal import RENEWAL_RECORD_NAME, _newest_note, renewal_view
+
+    task = "source-view"
+    f0 = bound_host_row(CONTEXT_FACTS_NAME, "Facts zero. " * 1600)
+    f1 = bound_host_row(CONTEXT_FACTS_NAME, "Facts one, later retired. " * 1600)
+    first = [*_prefix(), f0, f1]
+    earlier_view, earlier = emergency_address_view(first, _request(first, 1), rung="host_copies",
+                                                   drive_root=tmp_path, task_id=task)
+    (receipt_a,) = _records(earlier_view)
+    assert earlier.status == "applied" and earlier_view == [*_prefix(), receipt_a, f1]
+    roster0 = bound_host_row(ROSTER_SNAPSHOT_NAME, "Roster still current before my note. " * 1600)
+    said = {"role": "assistant", "content": "Earlier reply my note covers. " * 1600}
+    unit = cc._unit_from_slice([said], 0, 0, trace_refs_by_tool_call_id={})
+    note, _ = cc._capsule_message(unit, "My note on the earlier work.", [cc._part(unit.unit_id, unit.source_text)],
+                                  earlier.checkpoint_ref, _request(earlier_view, 1))
+    roster1 = bound_host_row(ROSTER_SNAPSHOT_NAME, "Fresh full roster.")
+    f2 = bound_host_row(CONTEXT_FACTS_NAME, "Fresh facts.")
+    incoming, positions, removed = {
+        "receipt-before-note": ([*_prefix(), receipt_a, said, note, f1, roster1, f2], [2, 5], [receipt_a, f1]),
+        "roster-before-note-receipt-after": ([*_prefix(), roster0, said, note, receipt_a, f1, roster1, f2],
+                                             [2, 5, 6], [roster0, receipt_a, f1]),
+        "all-before-note": ([*_prefix(), receipt_a, roster0, f1, said, note, roster1, f2], [2, 3, 4],
+                            [receipt_a, roster0, f1]),
+    }[order]
+    newest = _newest_note(incoming)
+    assert incoming[newest] is note and min(positions) < newest
+    assert (max(positions) > newest) is (order != "all-before-note")
+    shown, receipt = emergency_address_view(incoming, _request(incoming, 1), rung="host_copies",
+                                            drive_root=tmp_path, task_id=task)
+    assert receipt.status == "applied"
+    payload = _checkpoint(tmp_path, receipt)  # the source's positions are the input's, wherever the card stands
+    assert payload["positions"] == positions and payload["rows"] == removed
+    assert [id(incoming[i]) for i in positions] == [id(row) for row in removed]
+    assert "messages" not in payload and "Earlier reply" not in json.dumps(payload)  # the kept reply is not copied
+    (card,) = [row for row in _records(shown) if row != note]
+    assert shown == [*_prefix(), said, note, card, roster1, f2]
+    assert cc._capsule_metadata(card)[1]["checkpoint_ref"] == receipt.checkpoint_ref
+    older = json.loads(read_actor_source_bytes(tmp_path, task, cc._capsule_metadata(receipt_a)[1]["checkpoint_ref"]))
+    assert older["positions"] == [2] and older["rows"] == [f0]  # the absorbed receipt still opens its own rows
+    measure = lambda rows: cc._context_tokens_for_messages(rows, 1.0)
+    seed, record = renewal_view(shown, observation=None, drive_root=tmp_path, task_id=task, measure=measure)
+    assert record is not None and record["covered_replies"] == 1 and record["host_rows"] == 2
+    assert seed[:4] == [*_prefix(), note, card] and len(seed) == 5
+    assert seed[4].get(HOST_CONTEXT_KIND_KEY) == RENEWAL_RECORD_NAME and _records(seed) == [note, card]
+    assert card in json.loads(read_actor_source_bytes(tmp_path, task, record["source"]))
+
+
+def test_a_cancelled_childs_receipt_reads_back_after_ordinary_promotion_and_settlement(tmp_path):
+    from ouroboros import headless, observability
+    from ouroboros.task_results import STATUS_CANCELLED, write_task_result
+    from tests._store_shared import remove_store_tree
+
+    parent = tmp_path / "canonical"
+    parent.mkdir()
+    task = "cancelled-host-copies"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    old = bound_host_row(CONTEXT_FACTS_NAME, "Old exact facts. " * 1600)
+    messages = [*_prefix(), old, bound_host_row(CONTEXT_FACTS_NAME, "Current facts.")]
+    shown, receipt = emergency_address_view(messages, _request(messages, 1), rung="host_copies",
+                                            drive_root=child, task_id=task)
+    assert receipt.status == "applied"
+    (card,) = _records(shown)
+    link = cc._capsule_metadata(card)[1]["checkpoint_ref"]
+    assert link == receipt.checkpoint_ref
+    exact = read_actor_source_bytes(child, task, link, retained=False)
+    # Cancelled after the recovery event and before its next model request: no request manifest carries the
+    # card, and the settled result names no trace, card or checkpoint.
+    child_result = write_task_result(child, task, STATUS_CANCELLED, result="cancelled before the next request")
+    write_task_result(parent, task, "running", child_drive_root=str(child))
+    _result, promotion = observability.promote_child_task_refs(parent, child, task, child_result)
+    assert promotion["status"] == "complete"
+    remove_store_tree(child)  # settlement removes the execution drive
+    assert read_actor_source_bytes(parent, task, link, retained=False) == exact
+    assert json.loads(exact)["positions"] == [2] and json.loads(exact)["rows"] == [old]
 
 
 def test_exposure_matches_shifted_cache_wrapped_occurrence_but_not_a_new_equal_body(tmp_path):

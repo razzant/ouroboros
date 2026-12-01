@@ -28,6 +28,23 @@ import {
     renderMarkdown,
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
+import { renderSkillIcon } from './page_icons.js';
+import { syncLiveCardToggle } from './chat_render_batch.js';
+
+// The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
+// after Details and on Reviews, and a line that unfolds in place wears the same one after the same word.
+export const LIVE_CHEVRON = renderSkillIcon('chevron', { size: 14, className: 'chat-live-chevron' });
+
+// A dictionary that arrives or changes later (ouro:language-changed; chat.js handleHistoryLanguage) says a mounted card's
+// disclosure words again in place, through the seam they were drawn with: the card's Details and each line's Details,
+// or Show full where the full text still waits (that label holds no chevron). Nothing is rebuilt.
+export function resayLiveCard(record) {
+    syncLiveCardToggle(record);
+    for (const label of record?.timelineEl?.querySelectorAll?.('.chat-live-line-expand-label') || []) {
+        const word = label.querySelector('.chat-live-chevron') ? tr('chat.live.details', 'Details') : tr('chat.live.show_full', 'Show full');
+        if (label.firstChild?.nodeType === 3) label.firstChild.nodeValue = word;
+    }
+}
 
 export function withTaskCostMeta(summary, payload, { replace = false, rawTs = '' } = {}) {
     const projection = taskCostProjection(payload, rawTs);
@@ -153,6 +170,10 @@ export function buildTimelineItemHtml(item, record) {
         && displayBody !== item.outputPreview && String(item.dedupeKey || '').startsWith('subagent-result:')
         ? item.outputPreview.slice(0, 200) : '';
     const loadingFull = expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull && !item.fullReadError);
+    // The line unfolds in place under the card's Details and chevron; a full text not read yet keeps its own command,
+    // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds. Both words are the install's, read
+    // through the seam (the overlay skips the card), and Details is the card's own code.
+    const readOwed = !expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull);
     // A late-review row offers its exact applied review record (`cardRowSummary`).
     const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
     const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review' || Boolean(item.serviceStop);
@@ -175,7 +196,8 @@ export function buildTimelineItemHtml(item, record) {
                 ${displayBody ? `aria-controls="${escapeHtmlAttr(bodyId)}"` : ''}
             >
                 <span class="chat-live-line-head">${headContent}</span>
-                <span class="chat-live-line-expand-label">${expanded ? 'Collapse' : ((item.truncated && item.fullRef) ? 'Show full' : 'Expand')}</span>
+                <span class="chat-live-line-expand-label">${readOwed ? escapeHtml(tr('chat.live.show_full', 'Show full'))
+                    : `${escapeHtml(tr('chat.live.details', 'Details'))}${LIVE_CHEVRON}`}</span>
             </div>
         `
         : `<div class="chat-live-line-head">${headContent}</div>`;
@@ -1255,7 +1277,20 @@ export function readCandidateRemainder(item, detail, ok = true) {
     item.fullReadError = body !== null ? '' : ok
         ? 'The saved file list is unavailable for this observation. Close and reopen this detail to retry.'
         : 'The saved file list could not be loaded. Close and reopen this detail to retry.';
+    if (body !== null) item.body = item.fullBody = remainderPreview(item.remainderFact, item.fullRef, true);
     return body;
+}
+
+// The closed line of a list read on demand: its count and, until the list is read, that opening the line reads it (no
+// control named: the line's own word is the install's); once read (kept on the item), the count alone, the paths behind
+// the line's Details.
+function remainderPreview(fact, fullRef, read) {
+    const omitted = fact.paths_omitted;
+    const count = omitted > 0 ? `${omitted} recorded file path${omitted === 1 ? '' : 's'}` : '';
+    return [fact.state === 'unknown' ? 'The uncommitted remainder could not be checked.' : '',
+        count && (read ? `${count}.` : `${count} ${omitted === 1 ? 'is' : 'are'} not loaded.`),
+        read ? '' : fullRef ? 'Opening this line reads the saved file list.' : 'The saved file list is unavailable.']
+        .filter(Boolean).join('\n\n');
 }
 
 export function candidateRemainderBody(detail, fact) {
@@ -1283,12 +1318,11 @@ export function syncCandidateRemainderItem(record, detail) {
     const same = previous && JSON.stringify(previous.remainderFact) === JSON.stringify(fact);
     const full = candidateRemainderBody(detail, fact);
     const fullRef = fact.snapshot_at ? String(fact.task_id || detail.task_id || record.groupId) : '';
-    const body = fact.state === 'known' && fact.count === 0 ? '' : full
-        ?? (same && !previous.truncated ? previous.body : null)
-        ?? [fact.state === 'unknown' ? 'The uncommitted remainder could not be checked.' : '',
-        fact.paths_omitted > 0 ? `${fact.paths_omitted} recorded file path${fact.paths_omitted === 1 ? ' is' : 's are'} not loaded.` : '',
-        fullRef ? 'Expand to read the saved file list.' : 'The saved file list is unavailable.']
-        .filter(Boolean).join('\n\n');
+    // Read on demand once, the list stays a line its reader opens: a later detail of the same observation, compact or
+    // full, keeps the count as the closed line's words and leaves the line open or closed as it was.
+    const read = Boolean(same && previous.fetchedFull);
+    const body = fact.state === 'known' && fact.count === 0 ? '' : read ? remainderPreview(fact, fullRef, true)
+        : full ?? (same && !previous.truncated ? previous.body : null) ?? remainderPreview(fact, fullRef, false);
     if (!body) {
         if (index < 0) return false;
         record.items.splice(index, 1);
@@ -1299,7 +1333,7 @@ export function syncCandidateRemainderItem(record, detail) {
         body, fullBody: body, bodyFormat: 'text', receipt: true, count: 1, ts: '', sourceTs: String(detail.ts || ''),
         dedupeKey: key, lineKey: `candidate-remainder-${String(record.groupId).replace(/[^A-Za-z0-9_-]/g, '-')}`,
         remainderFact: fact, fullField: 'candidate_remainder', fullRef,
-        truncated: full === null && Boolean(fullRef) && !(same && !previous.truncated),
+        truncated: read || (full === null && Boolean(fullRef) && !(same && !previous.truncated)),
         fetchedFull: same ? previous.fetchedFull : '', fullReadError: same ? previous.fullReadError : '' };
     if (index < 0) record.items.push(item);
     else Object.assign(record.items[index], item);

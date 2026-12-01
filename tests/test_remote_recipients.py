@@ -25,6 +25,7 @@ from ouroboros import remote_recipients as recipients
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.remote_engines import DEFAULT_ENGINE_HOME
 from ouroboros.route_choice import following_route
+from tests._bindings import break_bindings, heal_bindings, save_bindings
 from tests._safety_fixtures import supervisor as supervisor_fixture
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- the shared isolated root
 
@@ -798,8 +799,8 @@ def test_one_rooms_server_model_moves_no_checker_and_lends_neither_its_checks_no
     assert saved.status_code == 200, saved.text
     assert _disk() == before and following_route("safety", read=_disk().get) == (HERE, False)
     assert recipients.ROOM_KEY not in _room(root, "atlas") and "model_choice" not in _room(root, "atlas")
-    projects._save_bindings(root, {"bindings": {"in-garden": {"project_id": "garden"},
-                                                "in-atlas": {"project_id": "atlas"}}})
+    save_bindings(root, {"bindings": {"in-garden": {"project_id": "garden"},
+                                      "in-atlas": {"project_id": "atlas"}}})
 
     def admitted(task_id, **kwargs):
         with usage_scope(UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id, category="task")):
@@ -808,6 +809,10 @@ def test_one_rooms_server_model_moves_no_checker_and_lends_neither_its_checks_no
     assert admitted("in-garden"), "its own work reaches the recipient its room confirmed"
     assert not admitted("in-garden", in_check=True), "a room's consent never carries a Safety check's data"
     assert not admitted("in-atlas"), "the other room confirmed nothing"
+    break_bindings(root)  # the bindings cannot be read now: no room is proven
+    assert not admitted("in-garden"), "unreadable bindings refuse before anything is sent"
+    heal_bindings(root)
+    assert admitted("in-garden"), "the same work once they answer"
     monkeypatch.setattr(projects, "project_binding_for_task", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("torn")))
     assert not admitted("in-garden"), "an unreadable registry refuses before anything is sent"
 
@@ -856,8 +861,8 @@ def test_a_works_own_model_is_its_rooms_consent_or_with_no_room_mains(isolated_r
     _update_room(isolated_runtime, "garden", lambda project: project.update(  # its own model, confirmed there
         {"model_choice": {"kind": "model", "model": THERE, "use_local": False}, recipients.ROOM_KEY: [_who()]}))
     from ouroboros.task_results import write_task_result
-    projects._save_bindings(isolated_runtime, {"bindings": {"in-garden": {"project_id": "garden"},
-                                                            "in-atlas": {"project_id": "atlas"}}})
+    save_bindings(isolated_runtime, {"bindings": {"in-garden": {"project_id": "garden"},
+                                                  "in-atlas": {"project_id": "atlas"}}})
     write_task_result(isolated_runtime, "in-main", "running", metadata={"lead": {"source": "main"}})
     write_task_result(isolated_runtime, "presence-turn", "running", metadata={"work_kind": "consciousness"})
 
@@ -869,6 +874,10 @@ def test_a_works_own_model_is_its_rooms_consent_or_with_no_room_mains(isolated_r
     assert not lead("in-garden", CIRRUS), "the room consented to one provider there"
     assert lead("in-main", CIRRUS) and not lead("in-main"), "no room: Main's consent, recipient by recipient"
     assert lead("presence-turn", category="consciousness"), "consciousness work: consciousness' consent"
+    break_bindings(isolated_runtime)  # unavailable is never unbound: neither the room's consent nor Main's holds
+    assert not lead("in-garden") and not lead("in-main", CIRRUS), "unreadable bindings refuse: no room is guessed"
+    heal_bindings(isolated_runtime)
+    assert lead("in-garden") and lead("in-main", CIRRUS), "the same works once they answer"
     monkeypatch.setattr(projects, "project_binding_for_task", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("torn")))
     assert not lead("in-garden"), "an unreadable registry refuses: no older view answers"
 

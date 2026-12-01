@@ -5,6 +5,7 @@ import pytest
 
 from ouroboros import context_report_archive as archive, dialogue_store
 from ouroboros.launcher_context_report import ContextArchivePage
+from tests._bindings import save_bindings
 from tests._context_reports import context_reports, _dispatch
 
 
@@ -86,8 +87,8 @@ def test_picker_reuses_strict_registry_and_defers_legacy_origin_lookup(tmp_path,
         origin_reads.append(tuple(refs))
         return read_origins(root, refs)
 
+    save_bindings(tmp_path, {'bindings': bindings})
     monkeypatch.setattr(projects_registry, 'list_reserved_projects', registry)
-    monkeypatch.setattr(projects_registry, '_load_bindings', lambda *a, **kw: {'bindings': bindings})
     monkeypatch.setattr(projects_registry, 'get_reserved_project',
                         lambda *a, **kw: pytest.fail('strict resolver reopened the registry'))
     monkeypatch.setattr(project_dialogue, 'owner_message_entries', lookup)
