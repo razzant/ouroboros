@@ -261,6 +261,34 @@ def test_a_task_addressed_send_reads_its_room_within_one_slice_and_names_content
     heal_bindings(tmp_path)
 
 
+def test_a_busy_lineage_read_puts_an_owner_facing_row_back_and_a_readable_one_delivers_it(tmp_path, monkeypatch):
+    """R3 (Opus N7): the room rule's other store read, the task lineage, meeting a busy store keeps the contention
+    typed (StoreBusy), so the events handler puts a row without a delivery id back on the bus, never drops it; with the
+    store answering the same row reaches its chat."""
+    from ouroboros import store
+    from supervisor import workers
+    from supervisor.events_chat_delivery import _send_message
+
+    _world(tmp_path)
+    write_task_result(tmp_path, "free-1", "running", root_task_id="free-1", chat_id=1)
+    bus, sent = _bus(monkeypatch, tmp_path)
+    pr._TASK_LINEAGE.clear()  # a task whose lineage this process has not read yet
+    busy, requeued = {"on": True}, []
+    _busy_store(monkeypatch, busy)  # the lineage read meets a busy store; the bindings map still reads
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: SimpleNamespace(put=requeued.append))
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, send_with_budget=bus.send_with_budget,
+                          append_jsonl=lambda *a, **k: None)
+    event = {"type": "send_message", "chat_id": 1, "task_id": "free-1", "text": "Words", "role": "system",
+             "system_type": "host_notice"}
+    with pytest.raises(store.StoreBusy):
+        bus.send_with_budget(1, "Words", task_id="free-1", role="system", system_type="host_notice")
+    assert _send_message(dict(event), ctx) is False
+    assert [row["_room_retries"] for row in requeued] == [1] and sent == [], "put back for a later pass, never dropped"
+    busy["on"] = False
+    assert _send_message(dict(requeued[0]), ctx) is not False
+    assert [args[0] for args, _kw in sent] == [1] and len(requeued) == 1, "readable: delivered once, nothing put back"
+
+
 def _busy_store(monkeypatch, busy):
     """``open_store`` raises StoreBusy while ``busy["on"]``: the store under contention."""
     from ouroboros import store

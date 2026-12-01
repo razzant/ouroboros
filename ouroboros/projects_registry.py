@@ -523,8 +523,8 @@ class RoomResolver:
     def _facts(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Cached or read facts; ``{}`` for a known miss; ``None`` when unavailable now."""
         facts = _TASK_LINEAGE.get((str(self.root), task_id))
-        if facts is None and task_id not in self.misses:
-            read = _read_lineage(self.root, [task_id], strict=self.strict)
+        if facts is None and task_id not in self.misses:  # an effect's read keeps a busy store typed (its row goes back)
+            read = _read_lineage(self.root, [task_id], strict=self.strict or self.current)
             if read is None:
                 if self.strict:
                     raise ValueError("project_source_unknown")
