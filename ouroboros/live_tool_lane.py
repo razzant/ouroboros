@@ -223,10 +223,14 @@ async def restore_serving_catalog(host, rejected, delivered, revision):
         not_loaded = {s["function"]["name"] for s in rejected} - {s["function"]["name"] for s in delivered}
         host.schemas[:] = copy.deepcopy(list(delivered))  # the registry's resident list keeps its identity
         host.ctx._actor_loaded_tool_names.difference_update(not_loaded)
-        note = bound_host_row("call_tool_residency", "[Host fact; not owner words]\n"
-            "The tool list my last enable_tools reported as loaded did not fit the next connection, so it was not "
-            "loaded: " + ", ".join(sorted(not_loaded)) + ". My previous tools are still loaded. "
-            "I can use enable_tools to request a smaller set.")
+        # True in any delivery order and whatever chose the list (enable_tools, a context view, two refusals): it names
+        # what is not loaded and claims nothing about which result said otherwise (E4REV1 Opus F2, Astra 3).
+        names = ", ".join(sorted(not_loaded))
+        note = bound_host_row("call_tool_residency", "[Host fact; not owner words]\n" + (
+            f"These tools are not loaded: {names}. The tool list that included them did not fit the next connection, "
+            "so any result saying they were loaded does not hold. " if names else
+            "A changed tool list did not fit the next connection, so it was not applied. ")
+            + "My previous tools are still loaded. I can use enable_tools to request a smaller set.")
         host.messages.append(note)
         host._context_changed()
         host.observe("host", canonical_json({"type": "call.tool_catalog_refused", "requested_count": len(rejected),

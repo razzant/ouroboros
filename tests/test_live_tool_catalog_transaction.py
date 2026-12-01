@@ -4,6 +4,8 @@ import copy
 import json
 from dataclasses import replace
 
+import pytest
+
 from ouroboros.contracts.live_conversation import LiveOptions, ToolOutputs
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_world import host_world as host_world
@@ -74,13 +76,12 @@ def test_rejected_large_catalog_does_not_follow_a_smaller_request(host_world):
             await call.release_serving()
             output = next(o for o in sent if isinstance(o, ToolOutputs))
             assert names(output.tools) == previous and any(r.get("tool_call_id") == "large" for r in output.messages)
-            # The note names the enable_tools result it corrects and follows it, so the mind never holds the "loaded"
-            # output alone or after its correction (EM5, t=40.04: "Call schemas loaded" then "did not fit").
+            # EM5, t=40.04: "Call schemas loaded" then a note. The note names what is not loaded and holds whatever
+            # order the two arrive in (E4REV1): here it rides the enable_tools output it corrects.
             told = [i for i, r in enumerate(output.messages) if r.get("tool_call_id") == "large"]
             notes = [i for i, r in enumerate(output.messages) if "did not fit the next connection" in str(r.get("content"))]
             assert len(told) == len(notes) == 1 and told[0] < notes[0], (told, notes)
-            assert output.messages[notes[0]]["content"].startswith("[Host fact; not owner words]\nThe tool list my last "
-                "enable_tools reported as loaded did not fit the next connection, so it was not loaded: "), output.messages
+            assert output.messages[notes[0]]["content"] == _note(set(large) - set(previous)), output.messages[notes[0]]
             assert any(r.get("_host_context_kind") == "call_tool_residency" for r in host.messages)
             await ask("small", small)
             assert set(names(host.schemas)) == {*previous, *small}
@@ -223,3 +224,99 @@ def test_a_permitted_tool_runs_once_after_the_rollback(host_world, monkeypatch):
     asyncio.run(scenario())
     assert held.effects == ["list_available_tools"]
     assert len([row for row in host.messages if row.get("tool_call_id") == "after"]) == 1
+
+
+def _note(not_loaded):
+    """The rollback note as the mind reads it: what is not loaded, true in any delivery order and for any chooser."""
+    return ("[Host fact; not owner words]\nThese tools are not loaded: " + ", ".join(sorted(not_loaded)) + ". The tool "
+            "list that included them did not fit the next connection, so any result saying they were loaded does not "
+            "hold. My previous tools are still loaded. I can use enable_tools to request a smaller set.")
+
+
+def _enable(call_id, tool):
+    return {"id": call_id, "type": "function", "function": {"name": "enable_tools", "arguments": json.dumps({"tools": tool})}}
+
+
+def test_the_rollback_note_names_every_tool_one_refusal_drops_and_no_result(host_world):
+    """E4REV1 Astra 3: one batch of two enable_tools results (read_file, then query_data) and one refused catalogue. The
+    note names both tools and claims no single result as its source (the last one reported only query_data)."""
+    host = host_world.host
+    serving = copy.deepcopy(host.schemas)
+
+    async def exercise():
+        rows = await host.tool_batch([_enable("first-load", "read_file"), _enable("second-load", "query_data")])
+        assert {r["tool_call_id"] for r in rows if r.get("role") == "tool"} == {"first-load", "second-load"}
+        note = await host.restore_serving_catalog(copy.deepcopy(host.schemas), serving, host._history_version)
+        assert host.schemas == serving and note["content"] == _note({"read_file", "query_data"}), note
+    asyncio.run(exercise())
+
+
+def test_the_rollback_note_is_true_for_a_list_no_enable_tools_chose(host_world):
+    """E4REV1 Opus F2: a tool list the mind chose in a context view (no enable_tools in the history) is refused by the next
+    connection. The note names the tools without a source it never had; a list that only dropped tools says so."""
+    host = host_world.host
+    serving = copy.deepcopy(host.schemas)
+    extra = {"type": "function", "function": {"name": "view_chosen_tool", "description": "", "parameters": {"type": "object",
+             "properties": {}}}}
+
+    async def exercise():
+        host.schemas.append(extra)  # as an applied context view changes the list
+        note = await host.restore_serving_catalog(copy.deepcopy(host.schemas), serving, host._history_version)
+        assert note["content"] == _note({"view_chosen_tool"}) and host.schemas == serving, note
+        assert not any("enable_tools" in str(r.get("tool_calls")) for r in host.messages)
+        del host.schemas[-1]  # a smaller list chosen the same way: nothing is "not loaded", the change is not applied
+        note = await host.restore_serving_catalog(copy.deepcopy(host.schemas), serving, host._history_version)
+        assert note["content"] == ("[Host fact; not owner words]\nA changed tool list did not fit the next connection, "
+                                   "so it was not applied. My previous tools are still loaded. I can use enable_tools to "
+                                   "request a smaller set."), note
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("release_first_note", [True, False], ids=["note-before-output", "two-notes-reordered"])
+def test_two_refusals_each_note_names_its_own_tools_in_either_delivery_order(host_world, release_first_note):
+    """E4REV1 Astra 3, her order control: two refused proposals. With the first note released before its output reaches
+    the driver it arrives before that output; otherwise both outputs, then the second note, then the first. Each note
+    names exactly its own refused tools and nothing about which result came last, so it is true in either order."""
+    from types import SimpleNamespace
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from skills.live_conversation.driver import _Call
+    host = host_world.host
+
+    async def exercise():
+        call = _Call(host)
+        call.conversation = 1
+        call.connected.set()
+        serving = tuple(host.schemas)
+        call.delivered_catalog = serving
+        sent = []
+
+        async def capture(command):
+            sent.extend(command.messages)
+        call.session = SimpleNamespace(selected=None, send=capture)
+
+        async def refuse():
+            async def refused_fit():
+                error = RealtimeSetupError("context_capacity", "fixture candidate exceeds capacity")
+                error.source_revision = host._history_version
+                error.source_snapshot = host.refit_snapshot()
+                error.proposed_schemas = copy.deepcopy(host.schemas)
+                raise error
+            call.preparing = asyncio.create_task(refused_fit())
+            await asyncio.gather(call.preparing, return_exceptions=True)
+            await call.check_preparation()
+            assert tuple(host.schemas) == serving
+        first = await host.tool_batch([_enable("first-load", "read_file")])
+        await refuse()  # its ToolOutputs has not reached the driver yet
+        if release_first_note:
+            await call.release_serving()
+        call.deferred_tool_outputs.append((ToolOutputs(tuple(first), serving), []))
+        second = await host.tool_batch([_enable("second-load", "query_data")])
+        call.deferred_tool_outputs.append((ToolOutputs(tuple(second), tuple(host.schemas)), []))
+        await refuse()  # this note can ride its own deferred output
+        await call.release_serving()
+        order = [row["tool_call_id"] if row.get("role") == "tool" else row["content"] for row in sent
+                 if row.get("role") == "tool" or "did not fit the next connection" in str(row.get("content"))]
+        first_note, second_note = _note({"read_file"}), _note({"query_data"})
+        assert order == ([first_note, "first-load", "second-load", second_note] if release_first_note
+                         else ["first-load", "second-load", second_note, first_note]), order
+    asyncio.run(exercise())
