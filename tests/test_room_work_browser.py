@@ -1625,6 +1625,12 @@ _FADING_AT = """([x, y]) => {
              hit: el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : '' };
 }"""
 
+# A control under a pointer held down on it: whether it is pressed, the filter it is drawn with, and the shared press
+# filter's value where it stands.
+_PRESSED = """(selector) => { const el = document.querySelector(selector);
+    return { active: el.matches(':active'), filter: getComputedStyle(el).filter,
+             press: getComputedStyle(el).getPropertyValue('--press').trim() }; }"""
+
 
 def bar_signs(page, root="#page-chat"):
     return page.evaluate(_BAR_SIGNS, root)
@@ -1719,7 +1725,18 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the narrow list")
     settle_unfold(page, "main")
     capture(page, "room-commands-narrow-open")
+    # Held down, Search this chat is drawn pressed as Restart and the budget beside it are: the shared press filter
+    # (review P10). Released, it opens the search, whose Escape gives the keyboard back.
+    search_row = "#page-chat .rw-extras [data-room-command='search']"
+    box = page.locator(search_row).bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    pressed = page.evaluate(_PRESSED, search_row)
+    page.mouse.up()
+    assert pressed["active"] and pressed["press"] and pressed["filter"] == pressed["press"], pressed
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
     page.keyboard.press("Escape")
+    page.wait_for_selector("#page-chat .chat-find", state="hidden")
     transport.activities = states["live+answer"]
     transport.refresh()
     page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")

@@ -199,6 +199,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .rw-extras:empty { display: none; }
 .rw-command { border: 1px solid transparent; font: inherit; line-height: 1; cursor: pointer; }
 .rw-command:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+.rw-command:not(:disabled):active { filter: var(--press); }  /* pressed as Restart and the budget beside it */
 .rw-extras > :is(.rw-command, :is(.chat-header-btn, .chat-budget-pill, .cx-chip).ui-chrome-control) {
     display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: var(--space-3);
     width: 100%; height: auto; min-height: var(--touch-target-min); padding: 0 var(--space-3);
