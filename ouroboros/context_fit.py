@@ -1426,7 +1426,7 @@ def build_context_fit_plan(
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
                                known_window=window_record.usable is not None,
-                               walked=(limits, window_record.usable is not None, output_reserve, working_reserve, ratio,
+                               walked=(limits, window_record.admitted_floor, output_reserve, working_reserve, ratio,
                                        _custom_ladder(provider, reasoning_effort),  # what the copy sent there counts
                                        sends_local_copy(provider, base_url), provider == "local"))
 

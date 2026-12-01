@@ -531,6 +531,68 @@ def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_sh
         assert plan.projection(mode).system_content_json == fresh.projection(mode).system_content_json, mode
 
 
+@pytest.mark.parametrize("late,proven,walks", [(("openrouter", "a"), True, 2), (("claudexor", "b"), True, 2),
+                                               (("openrouter", "a"), False, 1)],
+                         ids=["provider-moved", "account-moved", "same-admission"])
+def test_a_cold_required_book_is_checked_against_what_the_late_answer_admits(tmp_path, monkeypatch, late, proven,
+                                                                             walks):
+    """A cold return (its saved work carries no messages) checks the directly required handbook against what the
+    chosen mode's record admits (``WindowRecord.admitted``): its limits and the reply floor charged to its total
+    (``WindowRecord.admitted_floor``). The engine's early answer states a total of 85,000 by metadata, the floor
+    charged (76,808 admitted in Low); by the usual point Main moved to OpenRouter or to another engine account, whose
+    saved refusal proves the same total holds the reply, the whole reserve charged (19,464). The same limits admit
+    differently, so the late answer walks again and refuses the 40,012-token handbook as a start on it does; without
+    that refusal both admit alike and the walk it has stands. Astra on #4649, 01.12.2026: the late plan kept the early
+    answer's book check (the provider in #4571's key covered only the provider move, by accident)."""
+    from ouroboros import context_fit as cf, held_notes, memory_view as mv
+    from ouroboros.context_window import record_observation
+    from tests import _memory_view_synthetic as syn
+
+    window, task = 85_000, {"id": "late", "chat_id": 1}
+    snap = syn.snapshot(room_facts=syn.room("1", lane2=100), conversations=[], story=syn.pages(10, 2_000))
+    cold = held_notes.restored_capture({"messages": [{"role": "assistant", "content": "Continue."}]})  # no held heads
+    core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Whole source book. " * 2_000, "Handbook. " * 16_000,
+                          "Identity", "Facts", json.dumps("Assignment. " + "Retained evidence. " * 1_000),
+                          memory_view_json=mv.snapshot_json(snap), development_required=True, held_note_resume=cold)
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    monkeypatch.setattr(cf, "_context_route", lambda _task: ({"provider": "claudexor", "model": "fixture"}, {}))
+    if proven:
+        record_observation(tmp_path, "-".join(late), refused=window, basis="provider_stated")
+    asked, walked, walk = [], [], cf._view_projections
+    monkeypatch.setattr(cf, "_view_projections", lambda *a, **kw: walked.append(kw["provider"]) or walk(*a, **kw))
+
+    def stated(provider, account):
+        return ({"provider": provider, "model": "fixture", "options": {"account_fingerprint": account}},
+                ce.CapabilityEvidence(window, "confirmed", ce.SOURCE_PROVIDER_METADATA, f"{provider}-{account}"))
+
+    def question(_task, **_kw):  # the engine when the build asks; Main moved by the usual point
+        asked.append(late if asked else ("claudexor", "a"))
+        return stated(*asked[-1])
+
+    def start(resolver):  # the plan, or the refusal a start on that answer meets
+        try:
+            return cf.build_context_fit_plan(None, core, task, preferred_mode="max", route_resolver=resolver)
+        except cf.MinimumViewUnfit as refusal:
+            return refusal
+
+    early, moved = (cf.route_window(*stated(*answer), "max")[-1] for answer in (("claudexor", "a"), late))
+    book = core.required_book_tokens()
+    assert (early.input, early.total.tokens, early.total.kind) == (moved.input, moved.total.tokens, moved.total.kind)
+    assert (moved.admitted < book < early.admitted) if proven else (book < moved.admitted == early.admitted)
+    guarded = start(cf.RouteQuestion(task, question))
+    assert asked == [("claudexor", "a"), late] and walked == ["claudexor", late[0]][:walks]
+    direct = start(lambda *_a, **_kw: stated(*late))  # the late answer from the start
+    if proven:
+        assert isinstance(direct, cf.MinimumViewUnfit) and "directly required handbook" in str(direct)
+        assert isinstance(guarded, cf.MinimumViewUnfit) and str(guarded) == str(direct)
+        assert guarded.required_book_tokens == direct.required_book_tokens == book
+    else:
+        assert (guarded.provider, guarded.initial_mode, guarded.start) == (direct.provider, direct.initial_mode, direct.start)
+        for mode in ("max", "low", "nano"):
+            assert guarded.projection(mode).system_content_json == direct.projection(mode).system_content_json, mode
+
+
 def test_the_memory_view_receipt_names_the_kind_and_age_of_its_window_evidence(tmp_path, monkeypatch, catalog):
     """W2 H7: ``context_memory_view`` says whether the start's window was read live, recorded, a failed Auto read's pool
     bound or unknown, and how old that statement is."""
