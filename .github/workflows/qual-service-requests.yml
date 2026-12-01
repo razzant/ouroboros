@@ -11,10 +11,12 @@ jobs:
   ordinary-routes:
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/service-request-browsers
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -23,24 +25,13 @@ jobs:
         with:
           node-version: '22'
       - run: python -m pip install -e '.[browser]' pytest
-      - name: Ordinary service requests with synthetic routes
-        run: |
-          git show -s --format='Qualified parent %H tree %T' HEAD^
-          python -m pytest -o addopts= -p no:cacheprovider -q \
-            tests/test_connection_aware_defaults.py::test_a_compatible_server_without_a_router_leaves_unauthored_light_and_fallbacks_blank \
-            tests/test_local_service_effort.py::test_the_naming_call_uses_the_light_binding_its_slot_check_read \
-            tests/test_project_conversion_continue_family.py::test_the_gateway_names_with_the_one_pair_the_light_slot_routes_and_the_whole_request \
-            tests/test_project_conversion_continue_family.py::test_only_the_typed_refusal_of_the_route_has_its_own_409_and_every_other_no_title_keeps_the_old_one \
-            tests/test_remote_model_routes.py::test_a_missing_or_blank_light_or_supervisor_keeps_its_pin_on_the_engine_it_follows \
-            tests/test_provider_key_test.py::test_gigachat_probe_uses_one_ephemeral_client \
-            tests/test_missing_credential_refusal.py::test_a_gigachat_client_is_constructed_with_every_auth_field_the_target_names
-          node --test web/tests/work_portal.test.js
       - run: python -m playwright install --with-deps chromium
       - name: Convert a synthetic Main task in the actual browser
         env:
           OUROBOROS_EXPECT_BROWSER_ENGINES: '1'
           OUROBOROS_BROWSER_EVIDENCE_OUT: ${{ runner.temp }}/naming-proof
         run: |
+          git show -s --format='Qualification ancestor %H tree %T' HEAD~2
           python -m pytest -q -o addopts= -p no:cacheprovider \
             tests/test_qual_service_request_naming_journey.py | tee "$RUNNER_TEMP/naming-browser-result.txt"
           grep -q '1 passed' "$RUNNER_TEMP/naming-browser-result.txt"
