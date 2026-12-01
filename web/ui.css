@@ -681,8 +681,9 @@
 /* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
    tone, which reads on the object's surface in both themes (the capsule surface is that same white in the light one),
    with no shadow of its own. Hover and a press take the plate one quiet step deeper (a press also under a finger,
-   where nothing hovers), easing as every tone does; focus rings the plate. At a fine pointer the box is the plate; under a finger it is the touch minimum with the plate centred in it,
-   the control's own target, so a strip that scrolls clips none of it (DESIGN "Touch and containment"). */
+   where nothing hovers), easing as every tone does; focus rings the plate. At a fine pointer the box is the plate;
+   under a finger it is the touch minimum with the plate centred in it, the control's own target, so a strip that
+   scrolls clips none of it (DESIGN "Touch and containment"). */
 .ui-icon-button {
     box-sizing: border-box;
     flex: none;
