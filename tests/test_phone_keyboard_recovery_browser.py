@@ -1442,6 +1442,7 @@ FIND_OVER_COMPOSER = """id => {
         const hit = document.elementFromPoint((r.left + r.right) / 2, (top + bottom) / 2);
         return Boolean(hit && el.contains(hit)); };
     return {keyboard: document.body.classList.contains('keyboard-open'), sheetBottom: box(sheet).bottom,
+        barBottom: box(sheet.querySelector('.chat-find-bar')).bottom,
         areaTop: box(area).top, results: list.querySelectorAll('.chat-find-result').length,
         shown: [...list.querySelectorAll('.chat-find-result')].map(el => reached(el, list)).filter(v => v !== null),
         field: reached(sheet.querySelector('.chat-find-input')),
@@ -1449,18 +1450,26 @@ FIND_OVER_COMPOSER = """id => {
 }"""
 
 
-@pytest.mark.parametrize('size', [(375, 667, 295), (667, 375, 180)], ids=['portrait-295', 'landscape-180'])
+@pytest.mark.parametrize('size', [(375, 667, 295, False), (667, 375, 180, False), (667, 375, 180, True)],
+                         ids=['portrait-295', 'landscape-180', 'landscape-180-files'])
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 def test_an_open_search_ends_above_the_typing_composer(shell_ui, project_room, size):
     """A sheet covers what lies under it while it owns the interaction (the owner's cover rule, 30.11), never the room's
     own controls, and they never cover it (review N5): while typing on a short screen an open search with twenty matches
     ends above the composer and its matches scroll inside it, so the search field, every match it shows and the
-    composer's controls each take their press."""
-    width, height, visible = size
+    composer's controls each take their press. A room too short for the sheet's field row above a composer holding four
+    staged files keeps that row, in the sheet, over the files: the search field and the composer's field, Send and "+"
+    still take their press."""
+    width, height, visible, files = size
     page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height)
+    if files:
+        page.locator('#' + field_id.replace('input', 'input-area')).locator('input[type=file]').set_input_files([
+            {'name': f'project-design-review-attachment-{n}.txt', 'mimeType': 'text/plain', 'buffer': b'text'}
+            for n in range(1, 5)])
     page.route('**/api/chat/search?*', lambda route: route.fulfill(json=SEARCH_PAGE))
     scope = '.project-panel .chat-instance-panel' if project_room else '#page-chat'
-    page.locator('#' + field_id.replace('input', 'messages')).click(position={'x': 40, 'y': 200})
+    # A press in the feed (above a resting composer, which holds the staged files lower in the short room).
+    page.locator('#' + field_id.replace('input', 'messages')).click(position={'x': 40, 'y': 100 if files else 200})
     page.keyboard.press('ControlOrMeta+f')
     page.wait_for_function("s => document.querySelector(s + ' .chat-find input') === document.activeElement", arg=scope)
     page.keyboard.type('heron')
@@ -1469,13 +1478,17 @@ def test_an_open_search_ends_above_the_typing_composer(shell_ui, project_room, s
     page.wait_for_function("document.body.classList.contains('keyboard-open')")
     still(page)
     measured = page.evaluate(FIND_OVER_COMPOSER, field_id)
-    name = f'find-over-composer-{width}x{height}-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    name = (f'find-over-composer-{width}x{height}{"-files" if files else ""}-{"project" if project_room else "main"}'
+            f'-{shell_ui["engine"]}')
     facts(name, measured)
     shot(page, name, {'x': 0, 'y': 0, 'width': width, 'height': visible})
     assert measured['keyboard'] and measured['results'] == 20, measured
-    assert measured['sheetBottom'] <= measured['areaTop'] + 0.5, ('the sheet ends above the composer', measured)
-    assert measured['shown'] and all(measured['shown']) and measured['field'], ('the sheet takes its presses', measured)
+    assert measured['sheetBottom'] >= measured['barBottom'] - 0.5, ('the sheet holds its own field row', measured)
+    assert measured['field'], ('the search field takes its press', measured)
     assert all(measured['composer']), ("the composer's controls take theirs", measured)
+    if not files:
+        assert measured['sheetBottom'] <= measured['areaTop'] + 0.5, ('the sheet ends above the composer', measured)
+        assert measured['shown'] and all(measured['shown']), ('every match the sheet shows takes its press', measured)
 
 
 CAP = """id => { const f = document.getElementById(id); return {height: f.getBoundingClientRect().height,
