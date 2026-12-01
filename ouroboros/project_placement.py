@@ -158,11 +158,13 @@ def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, a
 def pending_placement(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> dict:
     """Read the move this pending attempt has not consumed; never consult siblings."""
     from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store_bindings import projection
 
     if task.get("delegation_role") == "subagent":
         return {}
-    binding = project_binding_for_task(drive_root, str(task.get("id") or ""), strict=True,
-                                       bindings_snapshot=bindings_snapshot) or {}
+    binding = project_binding_for_task(  # the slim map holds its facts: one revision read, or the operation's own
+        drive_root, str(task.get("id") or ""), strict=True,
+        bindings_snapshot=projection(drive_root) if bindings_snapshot is None else bindings_snapshot) or {}
     return binding if (binding.get("placement_admission")
                        and (task.get("placement_applied_at") or (task.get("metadata") or {}).get("placement_applied_at"))
                        != binding.get("bound_at")) else {}

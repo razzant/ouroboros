@@ -144,11 +144,15 @@ def test_held_store_defers_the_pass_while_unrelated_queue_consumers_finish(q, mo
         competitor, competed, competitor_errors = run_off_thread(unrelated, "audit05-enqueue")
         assert scheduled.wait(5) and competed.wait(5), "a held store must delay neither the pass nor Q readers"
         assert not errors and not competitor_errors, (errors, competitor_errors)
-        assert consumers[1] is True and [t["id"] for t in q.pending] == ["unrelated"]
+        # The restore's admission reads the task bindings, which live in the held store: it answers its typed
+        # contention at once (read before Q within one slice), never a wait under Q, and is admitted once released.
+        assert consumers[1] is True and q.pending == [] and consumers[0].get("_admission_blocked") == "contention"
         assert table_bytes(q) == before and len(events(q.root)) == audits
         rows = _rows(q)
         assert not rows["due"].get("occurrence") and not rows["admitted"].get("hold")
     monkeypatch.setattr(task_results, "load_task_result", real_read)
+    unrelated()  # released: the same restore admits
+    assert [t["id"] for t in q.pending] == ["unrelated"]
     automatic_pass()  # released: the same occurrence republishes, the due row claims and admits once
     ids = [task["id"] for task in q.pending]
     assert ids.count(admitted["id"]) == 1 and len(ids) == 3

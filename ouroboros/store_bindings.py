@@ -314,12 +314,33 @@ def one_read():
     """One operation over many roots or rows (a roster, the roots one message may address, one events pass) reads
     each data root's bindings once: the first current read inside is remembered with its outcome (the map, or the
     typed error a later strict read raises again without a second wait); a display's fallback is never
-    remembered, and this context's own bind forgets the root. Nothing outlives the operation."""
+    remembered, and this context's own bind forgets the root. Nested inside another, it is that operation's (one
+    read still). Nothing outlives the outermost operation."""
+    if _ONE_READ.get() is not None:
+        yield
+        return
     token = _ONE_READ.set({})
     try:
         yield
     finally:
         _ONE_READ.reset(token)
+
+
+@contextlib.contextmanager
+def read_before(root: Any, wait_sec: Optional[float] = None):
+    """An operation that reads ROOT's bindings under a lock it must never hold through a store wait (the queue lock):
+    their one current read is taken here, before that lock (within ``wait_sec`` when given), and every read inside
+    is served from it (``one_read``): the lock spans memory only. A failure is remembered and raised where the
+    bindings are read, typed, with no wait there."""
+    from ouroboros import store
+
+    with one_read():
+        try:
+            with store.acquisition_budget(wait_sec) if wait_sec is not None else contextlib.nullcontext():
+                projection(root)
+        except store.StoreError:
+            pass  # remembered by the scope: the read under the lock raises it again
+        yield
 
 
 def projection(root: Any) -> Dict[str, Any]:

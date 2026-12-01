@@ -40,8 +40,8 @@ ALLOWED: Dict[Site, str] = {
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.write"):
         "the API admission's receipt itself, under the same hold (the launch and the Stop write under Q: one state)",
     ("supervisor/queue.py in enqueue_task", "store.read"):
-        "the admission's pending-placement read (the bindings' current revision, store_bindings.projection) inside "
-        "enqueue_task's own hold: one transaction with the placement it decides; a residual named in the journal",
+        "the admission's pending-placement read of the bindings (store_bindings.projection) inside enqueue_task's own "
+        "hold, served from the one read taken before Q (queue.bindings_before_q): memory under Q, no store transaction",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.read"):
         "the API admission's receipt merges over the record as the window left it (an assignment's running, a Stop's "
         "terminal): the read of that record and the readback of the exact receipt, and the same pending-placement "

@@ -1381,7 +1381,7 @@ def enqueue_subagent_with_scheduled_result(
         )
 
     def put() -> tuple[str, Any]:
-        with queue._queue_lock:
+        with queue.bindings_before_q(queue.DRIVE_ROOT), queue._queue_lock:
             refused = refused_under_q(None, count)
             if refused is not None:
                 return "refused", refused
