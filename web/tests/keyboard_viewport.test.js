@@ -74,6 +74,7 @@ function world() {
         setTimeout: (fn, ms) => { timers.set(++ids, { fn, at: now + ms }); return ids; },
         clearTimeout: (id) => timers.delete(id),
         performance: { now: () => now },
+        getComputedStyle: (el) => el.style || {},
     };
     const prior = Object.fromEntries(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
     for (const [key, value] of Object.entries(globals)) {
@@ -549,6 +550,48 @@ test('paired keyboard negative 2: quick refocus after the keyboard really closed
         assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 236, open: false },
             'refocus after timeout starts a fresh baseline');
 
+        release.dispose();
+    } finally { w.restore(); }
+});
+
+test('a sideways drag over a row that scrolls sideways scrolls it; the boundary lock keeps every other one-finger move', () => {
+    const w = world();
+    try {
+        const release = bindKeyboardViewport({ shownRoom: () => null });
+        w.focus(true);
+        w.vv.height = 180;
+        w.vv.emit('resize');
+        assert.equal(read(w).open, true);
+        // A short room's staged files: one row, 900 px of files in 600 px, nothing above it scrolls up or down.
+        const row = { style: { overflowX: 'auto', overflowY: 'hidden', direction: 'ltr' }, parentElement: w.doc.body,
+            scrollWidth: 900, clientWidth: 600, scrollLeft: 0, scrollHeight: 60, clientHeight: 60, scrollTop: 0 };
+        const file = { style: { overflowX: 'visible', overflowY: 'visible' }, parentElement: row,
+            scrollWidth: 280, clientWidth: 280, scrollHeight: 54, clientHeight: 54, scrollTop: 0 };
+        const drag = (target, dx, dy) => {
+            w.doc.emit('touchstart', { target, touches: [{ clientX: 300, clientY: 100 }] });
+            let cancelled = false;
+            w.doc.emit('touchmove', { target, touches: [{ clientX: 300 + dx, clientY: 100 + dy }],
+                preventDefault: () => { cancelled = true; } });
+            return cancelled;
+        };
+        assert.equal(drag(file, -60, 0), false, 'a drag toward the files offscreen scrolls the row');
+        assert.equal(drag(file, -60, 25), false, 'a drag mostly sideways too');
+        assert.equal(drag(file, 60, 0), true, 'nothing lies before the first file: the lock holds');
+        assert.equal(drag(file, -20, 40), true, 'vertical travel keeps the lock: nothing scrolls up or down here');
+        row.scrollLeft = 300;
+        assert.equal(drag(file, -60, 0), true, 'past the last file the lock holds');
+        assert.equal(drag(file, 60, 0), false, 'back toward the first file');
+        // Right to left the row starts at the right: its offscreen files lie to the left, scrollLeft runs negative.
+        Object.assign(row, { scrollLeft: 0 });
+        row.style.direction = 'rtl';
+        assert.equal(drag(file, 60, 0), false, 'right to left, a drag toward the files offscreen scrolls the row');
+        assert.equal(drag(file, -60, 0), true, 'right to left, nothing lies before the first file');
+        row.scrollLeft = -300;
+        assert.equal(drag(file, 60, 0), true, 'right to left, past the last file the lock holds');
+        // A row whose content fits does not scroll sideways: the lock holds.
+        Object.assign(row, { scrollWidth: 600, scrollLeft: 0 });
+        row.style.direction = 'ltr';
+        assert.equal(drag(file, -60, 0), true, 'a row that fits keeps the lock');
         release.dispose();
     } finally { w.restore(); }
 });

@@ -1426,6 +1426,79 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     assert remaining == [STAGED_NAME.format(n) for n in (1, 3, 4)], ('the tap removed its own file', remaining)
 
 
+
+# A one-finger move over the staged row as the page's own handlers meet it: whether the keyboard's boundary lock
+# cancels a sideways move and a vertical one (cancelable synthetic touches, which no browser scrolls for).
+GESTURE = """strip => {
+    const file = strip.querySelector('.attach-name'), r = file.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const move = (dx, dy) => {
+        let cancelled = null;
+        for (const [type, a, b] of [['touchstart', x, y], ['touchmove', x + dx, y + dy]]) {
+            const event = new Event(type, {bubbles: true, cancelable: true});
+            const touch = {identifier: 1, clientX: a, clientY: b, target: file};
+            Object.defineProperty(event, 'touches', {value: [touch]});
+            Object.defineProperty(event, 'changedTouches', {value: [touch]});
+            file.dispatchEvent(event);
+            if (type === 'touchmove') cancelled = event.defaultPrevented;
+        }
+        return cancelled;
+    };
+    return {sideways: move(-80, 6), vertical: move(4, 60)};
+}"""
+
+
+def touch_drag(page, x0, x1, y, steps=24):
+    """A trusted one-finger drag (Chromium's touch input), straight from x0 to x1 at y."""
+    session = page.context.new_cdp_session(page)
+    session.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x0, 'y': y}]})
+    for step in range(1, steps + 1):
+        point = {'x': x0 + (x1 - x0) * step / steps, 'y': y}
+        session.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [point]})
+    session.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    session.detach()
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_finger_swipes_a_short_rooms_files_into_view_and_taps_one(shell_ui, project_room):
+    """A short typing room's staged files lie in one sideways row (review A1). A finger's sideways drag over it
+    scrolls it toward the files offscreen while the keyboard's boundary lock keeps vertical travel, and a tap on the ×
+    of a file that started offscreen removes that file (review R1). Chromium drives a trusted touch drag; both engines
+    check the page's own handlers with cancelable touches, as WebKit offers no trusted drag here."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=667, height=375)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('window.__viewport(180)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    strip = area.locator('.chat-attachment-preview')
+    owned = strip.evaluate(GESTURE)
+    assert owned == {'sideways': False, 'vertical': True}, ('sideways to the row, vertical to the lock', owned)
+    if shell_ui['engine'] != 'chromium':
+        return
+    last, box = area.locator('.attach-remove').last, strip.bounding_box()
+    inside = lambda r: r['x'] >= box['x'] - 0.5 and r['x'] + r['width'] <= box['x'] + box['width'] + 0.5  # noqa: E731
+    start = last.bounding_box()
+    assert not inside(start), ('the last file starts offscreen', start, box)
+    name = f'staged-swipe-{"project" if project_room else "main"}'
+    clip = {'x': 0, 'y': 0, 'width': 667, 'height': 180}
+    shot(page, f'{name}-before', clip)
+    for _ in range(3):  # a finger repeats the drag when one stroke stops short of the last file
+        touch_drag(page, box['x'] + box['width'] - 30, box['x'] + 30, box['y'] + box['height'] / 2)
+        still(page)
+        if inside(last.bounding_box()):
+            break
+    travelled, end = strip.evaluate('el => el.scrollLeft'), last.bounding_box()
+    shot(page, f'{name}-after', clip)
+    facts(name, {'owned': owned, 'travelled': travelled, 'start': start, 'end': end, 'strip': box})
+    assert travelled > 0 and inside(end), ('a sideways drag brings the last file whole into view', travelled, end, box)
+    page.touchscreen.tap(end['x'] + end['width'] / 2, end['y'] + end['height'] / 2)
+    remaining = area.locator('.attach-name').all_text_contents()
+    assert remaining == [STAGED_NAME.format(n) for n in (1, 2, 3)], ('the tap removed the offscreen file', remaining)
+
 # A search page of twenty matches, answered as the host answers a room's search (GET /api/chat/search).
 SEARCH_PAGE = {'candidates': [{'role': 'assistant', 'text': f'Heron count {n}: the grey heron stood in the shallows.',
                                'ts': f'2026-11-03T16:{n:02d}:00Z', 'history_id': f'chat:heron-{n}',
