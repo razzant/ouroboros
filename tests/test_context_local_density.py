@@ -1047,6 +1047,49 @@ def test_a_generation_on_the_servers_slot_leaves_the_view_unwalked(routes, monke
     assert len(counted) == 1 and walks.count(False) == 0  # the cold count alone; no walk for the count
 
 
+def test_a_count_goes_to_the_port_whose_slot_it_holds(monkeypatch, tmp_path):
+    """Astra r13: the count's preparation read the server's port again after the slot was taken for the configured
+    one, so a port changed while the view rendered had its count opened beside the generation holding that slot."""
+    from ouroboros import local_model, model_concurrency as slots
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "31001")
+    monkeypatch.setattr(slots, "_chosen_cap", lambda: None)
+    ports = []
+
+    def measure(payload, *, expected_port=None):
+        ports.append(expected_port)
+        return _exact(lambda _payload: 500, window=80_000)(payload)
+
+    evidence = {"port": 31001, "context_window": 80_000, "process_id": 7, "confirmed": True}
+    monkeypatch.setattr(local_model, "get_manager", lambda **_kw: SimpleNamespace(
+        serving_context_evidence=lambda **_kw: evidence, measure_prepared_input=measure))
+
+    def render():  # the configured port changes while the view renders
+        monkeypatch.setenv("LOCAL_MODEL_PORT", "31002")
+        return [{"role": "user", "content": "Synthetic task input."}]
+
+    with slots.model_call_slot("local-model", True, route=slots.built_in_route(31002)):  # a generation there
+        assert context_measurement._instance_count(render, []) == 500
+    assert ports == [31001]  # 149ecf9f: [31002], beside that generation
+
+
+@pytest.mark.parametrize("busy", [True, False], ids=["generation-on-it", "free"])
+def test_the_cold_sample_renders_only_once_its_slot_is_held(routes, monkeypatch, tmp_path, busy):
+    """Astra r13: the cold witness rendered its sample's story and room before it tried the server's slot; while a
+    generation holds it, the start renders nothing for a count that cannot open."""
+    from ouroboros import model_concurrency as slots
+
+    monkeypatch.setattr(slots, "_chosen_cap", lambda: None)
+    env, core, task, _lines = _seeded(tmp_path)
+    counted, sampled, sample = [], [], context_measurement._cold_start_sample
+    _instance(monkeypatch, _exact(lambda _payload: counted.append(1) or 30_000))
+    monkeypatch.setattr(context_measurement, "_cold_start_sample", lambda *args: sampled.append(1) or sample(*args))
+    with slots.model_call_slot("local-model", True, route=slots.built_in_route()) if busy else nullcontext():
+        _start(env, core, task, routes[0])()
+    assert (len(sampled), bool(counted)) == ((0, False) if busy else (1, True))
+
+
 def test_a_cold_counts_work_stays_in_the_build_receipt_as_calibration(routes, monkeypatch, tmp_path):
     """Astra r12: a cold local start's count renders and seals a sample of what the build renders again by design;
     r12 kept that work out of the build's receipt (a window nobody read). It now stands there under

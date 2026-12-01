@@ -191,15 +191,20 @@ def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> Non
                                           view_kind=view_kind)
     if resolved[1] != "cold_estimate":
         return  # warm at the size the start consumes
-    sample = _cold_start_sample(forms, usable, sendable)
-    if sample is None or messages_carry_native_images(sample[0]) or sample[2] < _TOKEN_DENSITY_MIN_CHARS:
-        return
-    rows, schemas, chars = sample
-    if not sendable / 2 <= (chars + 3) // 4 <= sendable * 2:
-        return  # a witness the resolver could not compare at ``sendable`` would be asked for on every start
-    exact = _instance_count(rows, schemas)
+    shown = []
+
+    def sample():  # rendered once the slot is held (Astra r13): a busy server's start renders no story or room for it
+        shown.append(_cold_start_sample(forms, usable, sendable) or (None, None, 0))
+        rows, schemas, chars = shown[0]
+        if rows is None or messages_carry_native_images(rows) or chars < _TOKEN_DENSITY_MIN_CHARS:
+            return None
+        if not sendable / 2 <= (chars + 3) // 4 <= sendable * 2:
+            return None  # a witness the resolver could not compare at ``sendable`` would be asked for on every start
+        return rows, schemas
+
+    exact = _instance_count(sample)
     if exact > 0:  # ``covers``: an older witness of another size keeps no newer one out
-        record_token_density(root, LOCAL_DENSITY_MODEL, prompt_chars=(chars + 3) // 4 * 4, prompt_tokens=exact,
+        record_token_density(root, LOCAL_DENSITY_MODEL, prompt_chars=(shown[0][2] + 3) // 4 * 4, prompt_tokens=exact,
                              source=LOCAL_START_SOURCE, route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
                              view_kind=view_kind, covers=int(sendable))
 
@@ -229,9 +234,10 @@ def _cold_start_sample(forms, usable, sendable):
                                                          reasoning_effort=forms.effort, chars=True)
 
 
-def _instance_count(rows, schemas) -> int:
+def _instance_count(rows, schemas=None) -> int:
     """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
-    count) once the slot is held, so nothing is rendered for a count that cannot open. The helper price a count
+    count), or ``(rows, schemas)`` where no ``schemas`` are given, once the slot is held, so nothing is rendered for a
+    count that cannot open; the count goes to the port of the slot it holds (Astra r13). The helper price a count
     outside a Main attempt binds stays in its own context copy (``llm_helper_window._PRICED``); the server's slot, an
     owner's finite one or the one it computes with none chosen, is tried once before anything is rendered, never
     waited for, and held through the count (Astra r12), and an owner's limit of zero or less has no queue to try, so
@@ -245,10 +251,10 @@ def _instance_count(rows, schemas) -> int:
     from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
     from ouroboros.send_clock import MainSendClock
 
-    def count(sent) -> int:
+    def count(sent, schemas) -> int:
         with calibration(), MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
             target, _candidate = LLMClient()._prepared_local_candidate(sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto",
-                                                                       None, "", held=True)
+                                                                       None, "", held=True, base_url=queue["base_url"])
         measured = target.get("local_input_measurement") or {}
         return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
 
@@ -258,7 +264,9 @@ def _instance_count(rows, schemas) -> int:
         return 0
     try:
         sent = rows() if callable(rows) else rows
-        return 0 if sent is None else contextvars.copy_context().run(count, sent)
+        if schemas is None and sent is not None:  # a renderer that knows its schemas once it rendered
+            sent, schemas = sent
+        return 0 if sent is None else contextvars.copy_context().run(count, sent, schemas)
     except LocalContextTooLargeError as refused:  # an uncut request over the window was still counted exactly
         return int((refused.refused_candidate or {}).get("input_tokens") or 0)
     finally:
