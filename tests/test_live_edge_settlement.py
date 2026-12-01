@@ -403,13 +403,15 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
     stays dead and no answer completes, the mind is told once in the room's record, and after its next completed answer
     the host asks again and the new connection carries the tool. The order of that answer's row and the second
     candidate's seal is held on purpose: sealed after the row, that candidate is adopted (two attempts); sealed before
-    it, Gemini cannot catch the model's own answer up, so a fresh fit carries it (E3: three attempts)."""
+    it, Gemini cannot catch the model's own answer up, so a fresh fit carries it (E3: three attempts). The engine stays
+    silent after the delivered result: any completed answer earns the retry, so a spoken reply there raced the first
+    check (a reply written after the latch is the next answer)."""
     answer = "Another Gemini answer on the incumbent."
 
     async def exercise():
         async with stack(host_world, monkeypatch, "gemini") as run:
             first = run.wire
-            original, attempts = run.host.prepare_session, []
+            original, attempts, reply = run.host.prepare_session, [], first.answer
 
             written = lambda: any(answer in str(row.get("content")) for row in run.host.messages)
 
@@ -429,10 +431,16 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
                     await asyncio.sleep(.01)  # the answer's row lands only after the second candidate sealed its fit
                 return await caption(speaker, text, *args, **kwargs)
             monkeypatch.setattr(run.host, "caption", held_caption)
+
+            def silent():  # the engine ends its turn after the delivered result without speaking
+                first.answer = reply
+                first.put({'serverContent': {'turnComplete': True}, 'usageMetadata': first.usage()})
+            first.answer = silent
             first.tool("ask-reader", "enable_tools", {"tools": "read_file"})
             needle = "fresh connection that would carry"
-            await run.wait(lambda: any(needle in str(e) for e in first.sent), 25)
+            await run.wait(lambda: any(needle in str(e) for e in first.sent) and first.answer is reply, 25)
             await run.quiet()
+            await asyncio.sleep(.3)  # quiet, the retry owed after an answer pending: the peers worker revisits the latch
             assert len(attempts) == 1, "no answer completed: the dead route is not asked again"
             run.provider.script.append(("say", answer))
             await run.owner_says("What did you learn from the last answer?")
@@ -512,7 +520,10 @@ def test_the_beyond_window_fact_claims_only_what_the_host_did_and_the_engine_rep
     fact = beyond_window_fact(host)
     assert fact and f"{window + 1000:,}" in fact and "Nothing was cut" not in fact
     assert "removed nothing" not in fact, fact  # a replaced frame is a real removal the fact must not deny (3.10)
-    assert ("last completed answer" in fact) is (status == "completed"), fact
+    # Its origin and purpose, in the mind's own voice; nothing about what the person asked (EDGEREV E1 Astra 4, Opus F5).
+    assert fact.startswith("A host fact for my own planning: ") and "the person" not in fact, fact
+    receipt = "a completed answer's receipt" if status == "completed" else "an answer receipt (incomplete)"
+    assert f"{window + 1000:,} tokens by the engine's own count on {receipt} that first crossed" in fact, fact
 
 
 def test_the_retry_latch_opens_for_what_a_fresh_fit_could_use_and_only_for_that(host_world):
@@ -939,4 +950,47 @@ def test_a_frame_waiting_at_the_write_lock_is_not_written_after_a_failed_answer(
                   and any(part.get("type") == "input_image" for part in e.get("item", {}).get("content", []))]
         await session.close()
         assert len(images) == int(status == "completed"), (status, len(images))
+    asyncio.run(exercise())
+
+
+def test_the_beyond_window_fact_is_recorded_once_and_told_once_on_the_wire(host_world):
+    """E1: two marks. The crossing goes into the room once per serving conversation, at once and whatever is owed (a
+    record cancelled midway is recorded again); its silent wire delivery happens once, only while nothing is owed an
+    answer: a requested call, an owed answer, or an offer waiting for quiet (EDGEREV E1 Opus F2) holds it back."""
+    host = host_world.host
+    fact = "A synthetic beyond-window fact."
+
+    async def exercise():
+        call = _call(host)
+        host.beyond_window_fact = lambda: fact
+        entered, release = asyncio.Event(), asyncio.Event()
+        record = host.record_fact
+
+        async def held(text):
+            entered.set()
+            await release.wait()
+            await record(text)
+        host.record_fact = held
+        recording = asyncio.create_task(call.record_beyond())
+        await entered.wait()
+        recording.cancel()
+        await asyncio.gather(recording, return_exceptions=True)
+        assert call.recorded_beyond[0] != call.conversation, "a cancelled record is recorded again"
+        host.record_fact = record
+        before = len(host.messages)
+        call.issued["requested-call"] = (call.conversation, 0)
+        for _ in range(3):
+            await call.record_beyond()
+        assert sum(fact in str(row.get("content")) for row in host.messages[before:]) == 1, "recorded at once, once"
+        for owed in ("issued", "pending_offers", None):
+            call.issued.clear()
+            offer = {"role": "user", "content": "an offer waiting for quiet"}
+            call.pending_offers[:] = [offer] if owed == "pending_offers" else []
+            if owed == "issued":
+                call.issued["requested-call"] = (call.conversation, 0)
+            call.tell_beyond_window()
+            told = [row for row in call.pending_context_rows if fact in str(row.get("content"))]
+            assert len(told) == (0 if owed else 1) and (call.told_beyond == call.conversation) is (owed is None), owed
+        call.tell_beyond_window()
+        assert sum(fact in str(row.get("content")) for row in call.pending_context_rows) == 1, "told once on the wire"
     asyncio.run(exercise())

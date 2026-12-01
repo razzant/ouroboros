@@ -196,7 +196,13 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         "gateways/search_api.py a web_search query DeepSeek's documented contract refuses, returned to the LLM before "
         "any reservation; the root task remains live",
     ),
-    # tell_task: both are one-call tool results for the model's next turn, never the root task's terminal reason.
+    # tell_task: all three are one-call tool results for the model's next turn, never the root task's terminal reason.
+    "teller_room_unreadable": (
+        False,
+        "tools/control_relay.py tell_task refusal when the telling work's own room cannot be read now (TELL_REJECTED "
+        "before its note is written: completed_no_effect when the call wrote nothing, arrival_handed when its arrival "
+        "was handed over earlier in the same call and stands) returned to the LLM; the root task remains live",
+    ),
     "argument_invalid": (
         False,
         "tools/control_relay.py tell_task argument refusal (TOOL_ARG_ERROR, published as completed_no_effect before "

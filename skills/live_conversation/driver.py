@@ -125,7 +125,7 @@ class _Call:
         # changes, and only after what is owed was released (release_first).
         self.failed_preparation_snapshot = self.preparing_snapshot = None
         self.release_first = False
-        self.told_beyond = None  # the conversation already told it serves past its declared window
+        self.recorded_beyond, self.told_beyond = (None, ""), None  # the crossing in the room (with its text); wire
         self.told_waiting = None  # the conversation and settings already told they wait for a fresh connection
         self.told_refusals = set()  # (conversation, code) of a refused open already told
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
@@ -278,7 +278,10 @@ class _Call:
         self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         self.resume_tool_output = None
         self.expiry_announced = False
-        if not self.resume or self.declared_anew(previous, session):
+        # A native resume whose fit selected other tools declares them in its opening (Gemini's resumed setup carries
+        # its selected tools), replacing the catalog last delivered; an unchanged selection keeps that record.
+        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
+        if not self.resume or before is not None and now is not None and before != now:
             self.delivered_catalog = None  # this connection's opening declared the catalog the engine holds now
         if not self.resume:
             self.conversation += 1  # calls an earlier conversation issued can no longer be answered natively
@@ -361,7 +364,7 @@ class _Call:
             return (self.host.state.get("resume_handle", "") if resumed else "") if self.renewing else None
         finally:
             self.connected.clear()
-            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING, "provider_renewal" if replacing else "")
+            self.hub.send_state(cp.STATE_RECONNECTING if replacing else cp.STATE_CLOSING, "provider_renewal" if replacing and not self.provider_closed else "")  # a loss announced itself
             for child in children:
                 child.cancel()
             await joined(asyncio.gather(*children, return_exceptions=True))
@@ -369,14 +372,6 @@ class _Call:
             self.session_ended.set()
             if not resumed:
                 await joined(self.finalize())
-
-    @staticmethod
-    def declared_anew(previous, session):
-        """A native resume whose fit selected other tools: its opening declares them (Gemini's resumed setup carries
-        its selected tools), so they replace the catalog the conversation was last delivered; an unchanged selection
-        keeps that record."""
-        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
-        return before is not None and now is not None and before != now
 
     @staticmethod
     def owed_calls(output):
@@ -575,15 +570,28 @@ class _Call:
             self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
 
-    async def tell_beyond_window(self):
-        """Once per serving conversation past its engine's declared window: one host fact, written silently in the tail
-        with what is owed next (no paid response of its own); recording it re-arms no fit."""
+    async def record_beyond(self):
+        """At the receipt that first shows this serving conversation past its engine's declared window: the host fact
+        goes into the room at once, whatever later receipts or the connection do; recording it re-arms no fit."""
         take = getattr(self.host, 'beyond_window_fact', None)
-        text = take() if take is not None and self.told_beyond != self.conversation else None
-        if text is None:
+        text = take() if take is not None and self.recorded_beyond[0] != self.conversation else None
+        if text is not None:
+            await self.host.record_fact(text)
+            self.recorded_beyond = (self.conversation, text)  # after the record: a cancelled one is recorded again
+
+    def tell_beyond_window(self):
+        """Its one silent wire delivery, while nothing is owed an answer (a requested call, its result, an owed answer,
+        an offer awaiting one, a look the mind asked for that is now due, or a written ask still open would be spoken
+        with it). Tried after each native batch and from the peers worker, so an obligation that clears locally lets it
+        go."""
+        conversation, text = self.recorded_beyond
+        if (conversation != self.conversation or self.told_beyond == conversation or self.issued or self.answer_due
+                or self.response_open or self.deferred_tool_outputs or self.room_due or self.pending_offers
+                or self.attention.revisit_due()):
             return
-        await self.tell(text)
-        self.told_beyond = self.conversation  # after the record: a cancelled one is told again
+        self.told_beyond = conversation
+        self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
+                                          "_canonical": True})
         self.delivery_due.set()
 
     async def tell(self, text):
@@ -1188,7 +1196,7 @@ class _Call:
                     if self.receipts.get(response) != receipt:
                         self.host.response_done(response, **receipt)
                         self.receipts[response] = receipt
-                        await self.tell_beyond_window()
+                        await self.record_beyond()  # before a close in this batch can end the connection
                     self.active_responses.discard(response)
                     self.response_open = bool(self.active_responses) or bool(data.get("continues"))
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
@@ -1216,6 +1224,7 @@ class _Call:
             await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal
+            self.tell_beyond_window()  # after the batch: a call it requested counts as owed
 
     def engine_renewal(self, resuming, within):
         self.expiry_announced = True
@@ -1238,9 +1247,6 @@ class _Call:
             self.active_responses.clear()
             self.response_open = False
         self.hub.send_state(cp.STATE_RECONNECTING, 'provider_renewal')
-
-    def answer_delivered(self):
-        return self.delivered(self.answer_due)
 
     def delivered(self, due):
         """What asks for this answer reached the provider: its adapter holds those rows, or the pointer asking for their
@@ -1324,6 +1330,7 @@ class _Call:
             await self.check_preparation()
             if self.hub.closed or self.hub.ended_by_owner:
                 return
+            self.tell_beyond_window()  # an obligation that cleared here (a retired call, a silent look) lets it go
             if self.provider_closed:
                 # The ended transport owns this resume transition. Keep any
                 # pending refit for the resumed response's quiet boundary.
