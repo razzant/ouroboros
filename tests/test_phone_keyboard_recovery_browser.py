@@ -937,10 +937,11 @@ def test_a_short_docked_room_turned_upright_folds_with_its_menu_beside_plus(shel
     assert turned['off'] <= 1 and turned['top'] >= 0 and turned['bottom'] <= turned['visible'] + 0.5 and turned['reached'], turned
 
 
-# One control that floats above a typing composer, ↓ as reading back shows it or Back to reading as a navigation shows it
-# (each on its own: the other one is not shown): its box, whether it is drawn, whole (a press inset at each of its sides
-# meets it or what lies over it: nothing clips it there), over the part of the staged files' strip their scroller shows,
-# and what a press at its centre meets; and what a press at the bar's Panic meets.
+# One control that floats above a typing composer, ↓ as reading back shows it, Back to reading as a navigation shows it or
+# a dictation's offer as voice_controls.js shows it (each on its own: the others are not shown): its box, whether it is
+# drawn, whole (a press inset at each of its sides meets it or what lies over it: nothing clips it there), over the part
+# of the staged files' strip their scroller shows, and what a press at its centre meets (for the offer, its Insert too);
+# and what a press at the bar's Panic meets.
 FLOATS = """({id, control}) => {
     const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
     const down = area.querySelector('.chat-scroll-bottom-btn'), back = wrap.querySelector('.rw-back');
@@ -969,11 +970,27 @@ FLOATS = """({id, control}) => {
     const hidden = back.hidden, visible = down.classList.contains('visible');
     back.hidden = control !== 'back';
     down.classList.toggle('visible', control === 'down');
+    // A dictation's offer as voice_controls.js shows it: a group in the wrap, its note, its words and Insert, Copy and ×.
+    let offer = wrap.querySelector(':scope > .voice-offer'), made = false;
+    if (control === 'voice' && !offer) {
+        made = true;
+        offer = document.createElement('div');
+        offer.className = 'voice-offer';
+        offer.setAttribute('role', 'group');
+        offer.innerHTML = '<p class="voice-offer-note">The draft changed while this was transcribed.</p><div class="scroll-fade-focus-frame">'
+            + '<p class="voice-offer-text scroll-fade-y">Dictated words waiting for the owner.</p></div><div class="voice-offer-actions">'
+            + '<button class="btn btn-sm btn-primary" type="button">Insert</button><button class="btn btn-sm btn-default" type="button">Copy</button>'
+            + '<button class="voice-offer-close" type="button" aria-label="Discard dictated text">×</button></div>';
+        wrap.append(offer);
+    }
     const p = box(panic), atPanic = top((p.left + p.right) / 2, (p.top + p.bottom) / 2);
     const out = {kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
         layout: document.documentElement.dataset.layout, dir: getComputedStyle(area).direction,
         keyboard: document.body.classList.contains('keyboard-open'), barBottom: box(bar).bottom, areaTop: box(area).top,
-        place: sight(control === 'down' ? down : back), panic: Boolean(atPanic && panic.contains(atPanic))};
+        place: sight(control === 'down' ? down : control === 'back' ? back : offer),
+        insert: control === 'voice' ? sight(offer.querySelector('.btn-primary')) : null,
+        panic: Boolean(atPanic && panic.contains(atPanic))};
+    if (made) offer.remove();
     back.hidden = hidden;
     down.classList.toggle('visible', visible);
     return out;
@@ -990,12 +1007,13 @@ FLOAT_CASES = [(layout, width, height, visible, reply, direction, band)
 
 @pytest.mark.parametrize('case', FLOAT_CASES, ids=[f'{c[0]}-{c[1]}x{c[3]}{"-reply" if c[4] else ""}-{c[5]}' for c in FLOAT_CASES])
 def test_what_floats_above_a_typing_composer_shows_only_where_the_band_under_the_bar_holds_it(shell_ui, case):
-    """↓ and Back to reading float above a typing composer that holds staged files (and a staged reply), in either layout
-    (review D1). Where the band between the bar's bottom and the composer cannot hold them (a sideways phone at 150 px,
-    docked; a phone held sideways at 180 px, stacked: the composer reaches the bar) they would stand in the bar's band,
-    where a press meets Panic: there they are not drawn, and Panic is the top at its own centre. Where the room has the
-    band (a tablet at 295 px, a phone at 508 px) ↓ and Back to reading stand above the composer, whole, clear of the files
-    and the bar, and take their press; once the keyboard goes down, they are shown again. Left to right and right to left."""
+    """↓, Back to reading and a dictation's offer float above a typing composer that holds staged files (and a staged
+    reply), in either layout (review D1; the offer, round 3). Where the band between the bar's bottom and the composer cannot
+    hold ↓ (a sideways phone at 150 px, docked; a phone held sideways at 180 px, stacked: the composer reaches the bar)
+    they would stand in the bar's band, where a press meets Panic: there none is drawn, and Panic is the top at its own
+    centre. Where the room has the band (a tablet at 295 px, a phone at 508 px) ↓ and Back to reading stand above the
+    composer, whole, clear of the files and the bar, and take their press, and the offer, a taller sheet, is shown with
+    its Insert taking its press; once the keyboard goes down, they are shown again. Left to right and right to left."""
     layout, width, height, visible, reply, direction, band = case
     if layout == 'docked':
         page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
@@ -1017,26 +1035,29 @@ def test_what_floats_above_a_typing_composer_shows_only_where_the_band_under_the
     area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
     still(page)  # ↓'s own fade in
     name = f'floats-{layout}-{width}x{visible}{"-reply" if reply else ""}-{direction}-{shell_ui["engine"]}'
-    floats = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'back')}
+    floats = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'back', 'voice')}
     facts(name, floats)
     docked_frame(page, name)
     for control, seen in floats.items():
         place = seen['place']
         assert seen['layout'] == layout and seen['keyboard'] and seen['panic'], (control, seen)
-        if band:
+        if not band:
+            assert not place['drawn'] and not place['reached'], (control, seen)
+        elif control == 'voice':  # a sheet taller than ↓: shown where ↓ is, its Insert taking its press
+            assert place['drawn'] and seen['insert']['drawn'] and seen['insert']['reached'], (control, seen)
+        else:
             assert place['drawn'] and place['whole'] and not place['overFiles'], (control, seen)
             assert place['top'] >= seen['barBottom'] - 0.5 and place['reached'], (control, seen)
-        else:
-            assert not place['drawn'] and not place['reached'], (control, seen)
-    if not band:  # the keyboard down: no short room, and ↓ is drawn again where reading back shows it
+    if not band:  # the keyboard down: no short room, and ↓ and the offer are drawn again
         field.blur()
         page.evaluate('h => window.__viewport(h)', height)
         still(page)
         area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
         still(page)
-        rested = page.evaluate(FLOATS, {'id': field_id, 'control': 'down'})
+        rested = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'voice')}
         facts(f'{name}-keyboard-down', rested)
-        assert not rested['keyboard'] and rested['kind'] is None and rested['place']['drawn'], rested
+        for control, seen in rested.items():
+            assert not seen['keyboard'] and seen['kind'] is None and seen['place']['drawn'], (control, seen)
 
 
 # The sidebar scrolled to its end (the column, or its Projects list where that is the one scroller): its height, the

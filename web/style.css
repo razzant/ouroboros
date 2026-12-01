@@ -9475,9 +9475,9 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     position: static;
 }
 /* Where that place lies in the bar's band (composer_fold.js data-floats-in-bar: the band between the bar and the composer
-   cannot hold ↓), ↓ and Back to reading are not shown: a press there would meet the bar's controls. They come back with
-   the band, or once the keyboard goes down. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room][data-floats-in-bar] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back) {
+   cannot hold ↓), nothing that floats above the composer is shown, ↓, Back to reading or a dictation's offer: a press
+   there would meet the bar's controls. They come back with the band, or once the keyboard goes down. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room][data-floats-in-bar] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
     visibility: hidden;
 }
 /* ↓, Back to reading and a dictation's offer keep their place against the composer's top whichever box frames them, the

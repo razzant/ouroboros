@@ -86,8 +86,9 @@ function shortForStaged(room) {
     return area.getBoundingClientRect().height - beyondLine > below - 60 + 1;
 }
 
-// What floats above a short room's composer, ↓ and Back to reading on its baseline, may have no band between the bar
-// and the composer: where ↓ stands (drawn or not) lies in the bar's band, where a press meets the bar's controls.
+// What floats above a short room's composer (↓, Back to reading on its baseline, a dictation's offer above it) may have no
+// band between the bar and the composer: where ↓ stands (drawn or not) lies in the bar's band, where a press meets the
+// bar's controls.
 const floatsInBar = (room) => {
     const down = room.querySelector?.('.chat-scroll-bottom-btn');
     const bar = (room.closest?.('#page-chat, .project-panel') || room).querySelector?.('.chat-page-header, .project-panel-bar');
