@@ -503,32 +503,34 @@ def start_view(plan: Any, user_content_json: str, *, core: Any = None, governanc
         base_url=getattr(plan, "route_base_url", ""))
 
 
-def _wake_forms(wake: Dict[str, Any]) -> List[str]:
+def _wake_forms(wake: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[str]:
     """A wake's bound deliveries in rescue order (``consciousness_wake.bind_wake_observation``): the projection (my
-    human's card answers and the standing sections whole beside the exact pointer), an older wake's middle step when
-    it bound one, then the bare pointer when bound apart. The choice among them is only ever their actual fit."""
+    human's card answers, any interrupted project work lines and the standing sections whole beside the exact
+    pointer), an older wake's middle step when it bound one, then the bare pointer when bound apart (those lines kept,
+    the sections counted). The choice among them is only ever their actual fit."""
     keys = ("projection_text", "owner_projection_text", "pointer_text")
-    return [text for text in dict.fromkeys(wake.get(key) for key in keys) if text]
+    return [text for text in dict.fromkeys([*(wake.get(key) for key in keys), exact_start]) if text]
 
 
-def wake_deliveries(wake: Dict[str, Any], full: Dict[str, Any]) -> List[Dict[str, Any]]:
+def wake_deliveries(wake: Dict[str, Any], full: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[Dict[str, Any]]:
     """The round boundary's choices (``loop_model_call._project_wake_input``): this wake's bound forms as its first
-    user message, in rescue order with the bare pointer last, each only when strictly smaller than ``full``."""
+    user message, in rescue order (owner-Nano's exact-input pointer last if it was bound at start), only when
+    strictly smaller than ``full``."""
     size = len(json.dumps(full, ensure_ascii=False))
-    forms = [{"role": "user", "content": text} for text in _wake_forms(wake)]
+    forms = [{"role": "user", "content": text} for text in _wake_forms(wake, exact_start=exact_start)]
     return [form for form in forms if len(json.dumps(form, ensure_ascii=False)) < size]
 
 
 def wake_input_checkpoint(wake: Dict[str, Any], content: Any, *, round_idx: int, after_overflow: bool) -> Dict[str, Any]:
     """The record of the wake delivery a request carried (``content``; ``None``: the whole observation): its
     ``form`` is ``whole``, ``projection`` (my human's card answers or the standing sections inline) or ``pointer``
-    (the bare pointer, nothing inline)."""
+    (the bare pointer: no card answer or standing row inline, only any interrupted project work lines)."""
     forms = _wake_forms(wake)
     if content is None:
         form = "whole"
     elif content in forms[:-1]:  # any bound form before the last carries my human's words or standing facts inline
         form = "projection"
-    else:  # the last bound form, or a projection with nothing inline: the bare pointer
+    else:  # the last bound form, or a projection with no card answer or standing row: the bare pointer
         form = "pointer"
     return {"checkpoint_kind": "wake_input_inline" if form == "whole" else "wake_input_by_source", "round": round_idx,
             "after_overflow": after_overflow, "form": form, "composition": wake.get("composition"),
@@ -560,6 +562,35 @@ def wake_projection_inputs(task: Dict[str, Any]) -> List[str]:
                     task.get("id"), type(exc).__name__, exc)
         return []
     return [json.dumps(str(text), ensure_ascii=False, sort_keys=True) for text in _wake_forms(wake)]
+
+
+def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
+    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names project work from
+    conversations that ended technically (its composition's count), larger first: those lines from the verified source,
+    then their count, read in the exact input that pointer names. ``[]`` for any other task."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.consciousness_authority import is_own_clock_wake
+    from ouroboros.consciousness_observation_views import INTERRUPTED_PROJECT_TURN
+    from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    wake = metadata.get(WAKE_OBSERVATION_KEY)
+    count = (wake.get("composition") or {}).get(INTERRUPTED_PROJECT_TURN) if isinstance(wake, dict) else None
+    if not is_own_clock_wake(metadata) or type(count) is not int or count <= 0:
+        return []
+    head = "Project work from conversations that ended technically, named by this wake's observation"
+    notes = []
+    try:
+        source = wake["source"]
+        data = read_actor_source_bytes(source["canonical_root"], str(source["task_id"]), source)
+        # JSON lines: one record per LF (a value may hold any other line separator, e.g. U+2028).
+        rows = [json.loads(line.decode("utf-8")) for line in data.split(b"\n") if line]
+        lines = [row["line"] for row in rows if row.get("kind") == INTERRUPTED_PROJECT_TURN]
+        if len(lines) == count:
+            notes.append(f"{head}:\n" + "\n".join(lines))
+    except (KeyError, TypeError, AttributeError, OSError, ValueError):
+        pass
+    return [*notes, f"{head}: {count}, each a line starting \"- Interrupted project work \" in the exact input above."]
 
 
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
@@ -602,8 +633,10 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     an exact count on this computer); its receipt keeps the count (``EXACT_VIEW_KEY``), and a send its size then
     refuses delivers the exact input pointer before the passes (``exact_input_delivery``). An own-clock wake's bound
     deliveries come next, in every mode: its projection, then, after that too proves physically unfit, its bare pointer
-    (``wake_projection_inputs``); owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``).
-    Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).
+    (``wake_projection_inputs``); owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with
+    a wake's interruption lines, else their count (``wake_interruption_notes``), where the window holds them, alone
+    where it holds nothing more. Each rescue walks the start again by design, a pass of its own
+    (``context_timing.another_pass``).
     """
     from ouroboros.context_fit import MinimumViewUnfit
     from ouroboros.context_timing import another_pass
@@ -649,21 +682,40 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     pointer = task_input_pointer(env, task, user_content_json) if preferred == "nano" else None
     if pointer is None:
         raise unfit
+    for note in wake_interruption_notes(task):
+        noted = json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False)
+        try:
+            contents, mode = again(noted)
+        except MinimumViewUnfit:
+            continue
+        return contents, mode, {"nano": noted}
     contents, mode = again(pointer)
     return contents, mode, {"nano": pointer}
 
 
-def whole_wake_input(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Dict[str, Any]:
+def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Optional[str]:
+    """Only the exact extra form that ``rescued_start`` installed on the Nano projection, not a text prefix."""
+    start = getattr(plan, "start", ())
+    shown = getattr(getattr(plan, "nano_projection", None), "user_content_json", None)
+    if not shown or shown == getattr(plan, "user_content_json", None) or start[:1] != ("nano",):
+        return None
+    content = message.get("content")
+    return content if isinstance(content, str) and content == json.loads(shown) and content not in _wake_forms(wake) else None
+
+
+def whole_wake_input(message: Dict[str, Any], plan: Any, wake: Dict[str, Any], *,
+                     exact_start: Optional[str] = None) -> Dict[str, Any]:
     """The whole wake input the round boundary measures again (``loop_model_call._project_wake_input``).
 
-    A first message that already holds one of this wake's deliveries, its projection or its bare pointer
+    A first message that already holds one of this wake's deliveries (including a captured exact-input pointer)
     (``rescued_start``, or a restored transcript), is that message with its plan's captured whole input; any other
     first message is itself.
     """
     from ouroboros.context_fit import extract_plain_text_from_content
 
     whole, captured = copy.deepcopy(message), getattr(plan, "user_content_json", None)
-    if isinstance(captured, str) and extract_plain_text_from_content(message.get("content")) in _wake_forms(wake):
+    if isinstance(captured, str) and extract_plain_text_from_content(
+            message.get("content")) in _wake_forms(wake, exact_start=exact_start):
         whole["content"] = json.loads(captured)
     return whole
 

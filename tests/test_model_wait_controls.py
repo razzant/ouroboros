@@ -237,7 +237,7 @@ def test_pre_call_graceful_control_after_settled_provider_hiccup_keeps_final_tur
     """A SETTLED earlier provider hiccup leaves the mutable ``_last_llm_error_kind``
     projection behind; only OPEN custody (the round's ``_transport_deaths`` record)
     may deny the owner's pre-call Wrap up its one final turn (E10 CI signature)."""
-    from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
     from supervisor.owner_stop import owner_stop_control_id
 
@@ -258,7 +258,7 @@ def test_pre_call_graceful_control_after_settled_provider_hiccup_keeps_final_tur
         injected.append(True)
         # The projection of an attempt that already SETTLED; no open custody record exists.
         model_call.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
-        assert TRANSPORT_DEATHS_KEY not in model_call.accumulated_usage
+        assert RESTORED_UNKNOWN_ROUND_KEY not in model_call.accumulated_usage
         intent = cancel_intents.request_cancel(ctx.drive_root, "task-one",
             requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
         assert owner_mailbox.write_owner_message(ctx.drive_root,

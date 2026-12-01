@@ -221,6 +221,7 @@ class PeerRemoteCodeResponse(TypedDict):
     remote_code: str  # six ASCII digits, even if that host has already confirmed
     ssh_alias: str
     code_check: PeerRemoteCodeCheck
+    ssh_pending_step: NotRequired[PeerSshPendingStep]  # this side's step, not the peer's code check
 
 
 class PeerLinkConfirmRequest(TypedDict, total=False):
@@ -229,6 +230,8 @@ class PeerLinkConfirmRequest(TypedDict, total=False):
 
 class PeerLinkRevokeRequest(TypedDict, total=False):
     revoke_remote: bool
+    expect_pending: bool  # a code-check sheet's removal: 409 link_not_pending if confirmed or revoked here
+    # With both flags set, a pending SSH step answers 409 revoke_scope_changed before either side is removed.
 
 
 class PeerLinkRevokeResponse(PeerLinkView, total=False):

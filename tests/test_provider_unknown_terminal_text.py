@@ -20,7 +20,7 @@ import pytest
 
 import ouroboros.loop as loop_mod
 import ouroboros.loop_transport as loop_transport
-from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
 
 class _NoCallLLM:
@@ -57,7 +57,7 @@ class TestTheSourcePredicate:
             _ctx(tmp_path, accumulated), error_kind="provider_outcome_unknown",
             wait_cause="transport_unavailable", waited_sec=300.0,
         )
-        assert TRANSPORT_DEATHS_KEY not in usage
+        assert RESTORED_UNKNOWN_ROUND_KEY not in usage
         assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
         # Metadata is the rail's, unchanged by the wording fix.
         assert usage["execution_status"] == "infra_failed"
@@ -80,8 +80,7 @@ class TestTheSourcePredicate:
 
     def test_the_repeat_record_path_is_unchanged(self, tmp_path):
         accumulated = {
-            TRANSPORT_DEATHS_KEY: {"round_id": "r", "count": 1, "backoff_sec": 4.0,
-                                   "error_kind": "transport_unavailable"},
+            RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"},
             "execution_status": "infra_failed", "reason_code": "llm_api_error",
         }
         text, usage, trace = loop_mod._handle_provider_unavailable(
@@ -90,7 +89,7 @@ class TestTheSourcePredicate:
         )
         assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
         assert usage["reason_code"] == "provider_unavailable"
-        assert "1 earlier physical attempt(s) of the last dispatched round" in text
+        assert "no terminal provider outcome" in text
         assert "context exceeded" not in text
 
 
@@ -155,8 +154,8 @@ class TestSalvageAndBoundaries:
         # the owner sentence ask: a record OR the sticky unknown kind. One
         # question, one answer, on all three surfaces.
         for usage in ({"_last_llm_error_kind": "provider_outcome_unknown"},
-                      {TRANSPORT_DEATHS_KEY: {"count": 1}},
-                      {TRANSPORT_DEATHS_KEY: {"count": 1},
+                      {RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"}},
+                      {RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"},
                        "_last_llm_error_kind": "context_overflow"}):
             assert provider_no_call_source(usage, False)[0] == "provider_outcome_unknown_no_resend"
 

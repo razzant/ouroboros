@@ -269,7 +269,7 @@ def test_model_mcp_and_control_routes_answer_their_published_shapes(client, monk
 def test_the_update_status_review_pool_and_spend_answer_their_published_shapes(client, monkeypatch):
     # A row's price is measured from the process data root's usage ledger, which this disposable
     # root does not own; the shape does not need it, so every row reads as unpriced.
-    monkeypatch.setattr("ouroboros.review_price.review_price", lambda *_a, **_kw: None)
+    monkeypatch.setattr("ouroboros.review_price.review_price_table", lambda *_a, **_kw: {})
     status = client.get("/api/update/status")
     assert assert_bound("GET /api/update/status", status) == "UpdateStatusResponse"
     assert status.json()["check_ok"] is None and status.json()["update_tx"]["active"] in {True, False}

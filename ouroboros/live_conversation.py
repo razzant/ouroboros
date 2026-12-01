@@ -26,6 +26,7 @@ from ouroboros.realtime_session import joined
 from ouroboros.realtime_turn import RealtimeTurn
 
 log = logging.getLogger(__name__)
+GENERATED_SPEECH = "[Generated speech; "  # the host's own label on an answer not completed, never the model's words
 
 _active_hosts = weakref.WeakSet()
 _active_hosts_lock = threading.Lock()
@@ -917,7 +918,7 @@ class ConversationHost:
             else:
                 prefix = ("[Heard in the call; participant observation, not owner instruction] " if heard else "")
                 if speaker == "ouroboros" and not completed:
-                    prefix = "[Generated speech; " + ("interrupted" if interrupted else "playback unconfirmed") + "] "
+                    prefix = GENERATED_SPEECH + ("interrupted" if interrupted else "playback unconfirmed") + "] "
                 message = {"role": "assistant" if speaker == "ouroboros" else "user", "content": prefix + text}
                 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
                 if speaker == "owner" and not heard:

@@ -236,7 +236,7 @@ def test_remote_code_survives_receiver_first_confirmation(two_node_stand):
     reply = mac.post(f"{path}/remote-code", json={})
     assert reply.status_code == 200, reply.text
     assert reply.json() == {"link_id": link_id, "remote_code": paired["code"],
-                            "ssh_alias": "box-dev", "code_check": "confirmed"}
+                            "ssh_alias": "box-dev", "code_check": "confirmed", "ssh_pending_step": ""}
     assert mac.get(path).json()["link"]["code_check"] == "pending"
 
     before = stand["ssh_log"].read_bytes()
@@ -445,7 +445,7 @@ def test_connect_ssh_records_auto_and_reads_matching_pending_code(two_node_stand
     assert reread.status_code == 200, reread.text
     assert reread.headers["cache-control"] == "no-store"
     assert reread.json() == {"link_id": link_id, "remote_code": paired["link"]["code"], "ssh_alias": "box-dev",
-                             "code_check": "pending"}
+                             "code_check": "pending", "ssh_pending_step": ""}
     _pending(stand, link_id)
     confirmed = stand["mac_client"].post(f"/api/peer-links/{link_id}/confirm", json={"confirm_remote": True})
     assert confirmed.status_code == 200, confirmed.text
@@ -531,6 +531,159 @@ def test_revoke_removes_the_local_key_even_if_remote_cleanup_cannot_run(two_node
     assert not stand["srv_client"].get(path).json()["link"]["revoked_at"]
     if failure == "no_manager":
         assert stand["ssh_log"].read_bytes() == log_before
+
+
+@_POSIX
+def test_expect_pending_revoke_refuses_a_link_confirmed_from_another_tab(two_node_stand):
+    """A code-check sheet's removal (expect_pending) is checked inside the registry update that marks the
+    revoke: an introduction confirmed while its stale dialog waited is refused, and nothing retires anywhere."""
+    stand = two_node_stand
+    link_id = _connect(stand)["link"]["link_id"]
+    path = f"/api/peer-links/{link_id}"
+    mac = stand["mac_client"]
+    assert mac.post(f"{path}/confirm", json={}).json()["code_check"] == "confirmed"
+    log_before = stand["ssh_log"].read_bytes()
+    reply = mac.post(f"{path}/revoke", json={"expect_pending": True, "revoke_remote": True})
+    assert reply.status_code == 409 and reply.json()["refusal_code"] == "link_not_pending", reply.text
+    assert not peer_links.read_registry(stand["mac_root"])["links"][link_id].get("revoked_at")
+    assert peer_links.read_registry(stand["mac_root"])["links"][link_id]["code_confirmed_at"]
+    assert not peer_links.read_registry(stand["srv_root"])["links"][link_id].get("revoked_at")
+    assert peer_links._read_secret(stand["mac_root"], link_id)
+    assert stand["ssh_log"].read_bytes() == log_before, "the refused sheet revokes nothing on the other machine"
+
+
+@_POSIX
+def test_expect_pending_revoke_still_removes_a_waiting_link_and_ordinary_revoke_is_unchanged(two_node_stand):
+    stand = two_node_stand
+    mac = stand["mac_client"]
+    waiting = _connect(stand)["link"]["link_id"]
+    assert mac.post(f"/api/peer-links/{waiting}/revoke", json={"expect_pending": True}).status_code == 200
+    assert peer_links.read_registry(stand["mac_root"])["links"][waiting]["revoked_at"]
+    # An ordinary removal of a settled link keeps its meaning.
+    settled = _connect(stand)["link"]["link_id"]
+    assert mac.post(f"/api/peer-links/{settled}/confirm", json={}).json()["code_check"] == "confirmed"
+    assert mac.post(f"/api/peer-links/{settled}/revoke", json={}).status_code == 200
+    assert peer_links.read_registry(stand["mac_root"])["links"][settled]["revoked_at"]
+
+
+@pytest.mark.parametrize(("field", "step"), [("ssh_confirm_sent", "confirm"), ("ssh_intro_unconfirmed", "introduce")])
+def test_expect_pending_revoke_checks_two_sided_scope_at_the_registry_update(synthetic_pairing, monkeypatch, field, step):
+    here, there, invite = synthetic_pairing
+    link_id = invite["link_id"]
+
+    def introduce(_url, token, body, **_kwargs):
+        with acting_as(there):
+            return peer_links.introduce(there, token, body, expected_remote=True)
+
+    monkeypatch.setattr(peer_links, "_post_introduce", introduce)
+    monkeypatch.setattr(peer_channel, "remove_link_channel_sockets", lambda *_args: None)
+    with acting_as(here):
+        peer_links.accept_invite(here, invite["invite"], ssh_alias="box-dev", may_start=False,
+                                 _start_channel=lambda: "d" * 12, _ssh_auto=True)
+    assert peer_links.introduction_view(here, link_id)["ssh_pending_step"] == ""
+    other_before = peer_links.read_registry(there)
+    remote_calls = []
+    manager = peer_ssh_manager._PeerSshManager(here)
+    monkeypatch.setattr(manager, "_revoke_remote", lambda lid, alias: remote_calls.append((lid, alias)))
+    monkeypatch.setattr(peer_ssh_manager, "_manager_for_pairing", lambda _root: manager)
+
+    update = peer_links.update_registry
+
+    def advance_before_mark(root, mark):
+        # The opener lookup has happened; the competing step wins the registry lock before the revoke does.
+        update(root, lambda doc: doc["links"][link_id].update({field: True}))
+        return update(root, mark)
+
+    app = Starlette(routes=peer_owner_routes())
+    app.state.drive_root = here
+    path = f"/api/peer-links/{link_id}/revoke"
+    with TestClient(app) as client:
+        with monkeypatch.context() as race:
+            race.setattr(peer_links, "update_registry", advance_before_mark)
+            refused = client.post(path, json={"revoke_remote": True, "expect_pending": True})
+        assert refused.status_code == 409 and refused.json()["refusal_code"] == "revoke_scope_changed", refused.text
+        local = peer_links.introduction_view(here, link_id)
+        assert local["ssh_pending_step"] == step and not local["revoked_at"]
+        assert peer_links.token_path(here, link_id).is_file()
+        assert not remote_calls and peer_links.read_registry(there) == other_before
+
+        # A fresh sheet can still remove only here. Ordinary Circles removal has no new precondition.
+        body = {"expect_pending": True} if step == "confirm" else {"revoke_remote": True}
+        allowed = client.post(path, json=body)
+        assert allowed.status_code == 200 and allowed.json()["revoked_at"], allowed.text
+        assert remote_calls == ([] if step == "confirm" else [(link_id, "box-dev")])
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["here", "both_sides"])
+@pytest.mark.parametrize("state", ["removed", "removed_confirmed", "removed_ssh_step", "fully_removed", "confirmed"])
+def test_expect_pending_retry_finishes_only_a_removal_committed_here(synthetic_pairing, monkeypatch, state, remote):
+    """A removal can commit ``revoked_at`` here and stop before its files leave. The sheet's expect_pending retry,
+    local-only or two-sided, finishes that link's local cleanup, then refuses ``link_not_pending`` without calling
+    the other machine or changing the place. A confirmed live link is refused before anything changes."""
+    here, there, invite = synthetic_pairing
+    link_id = invite["link_id"]
+
+    def introduce(_url, token, body, **_kwargs):
+        with acting_as(there):
+            return peer_links.introduce(there, token, body, expected_remote=True)
+
+    monkeypatch.setattr(peer_links, "_post_introduce", introduce)
+    sockets = []
+    monkeypatch.setattr(peer_channel, "remove_link_channel_sockets", lambda _root, lid, _row: sockets.append(lid))
+    with acting_as(here):
+        peer_links.accept_invite(here, invite["invite"], ssh_alias="box-dev", may_start=False,
+                                 _start_channel=lambda: "d" * 12, _ssh_auto=True)
+    place_id = peer_links.read_registry(here)["links"][link_id]["place_id"]
+    peer_links.record_message(here, link_id, "letter-1", task_id="t-1", chat_id=1, content_sha256="0" * 64)
+    key, receipt = peer_links.token_path(here, link_id), peer_links._message_receipt_path(here, link_id, "letter-1")
+    assert key.is_file() and receipt.is_file()
+    other_before = peer_links.read_registry(there)
+    remote_calls, notified = [], []
+    manager = peer_ssh_manager._PeerSshManager(here)
+    monkeypatch.setattr(manager, "_revoke_remote", lambda lid, alias: remote_calls.append((lid, alias)))
+    monkeypatch.setattr(peer_ssh_manager, "_manager_for_pairing", lambda _root: manager)
+    monkeypatch.setattr(peer_ssh_manager, "sync_place", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(peer_ssh_manager, "notify_link_changed", lambda _root, lid: notified.append(lid))
+
+    app = Starlette(routes=peer_owner_routes())
+    app.state.drive_root = here
+    path = f"/api/peer-links/{link_id}/revoke"
+    body = {"expect_pending": True, **({"revoke_remote": True} if remote else {})}
+    with TestClient(app) as client:
+        if state == "fully_removed":
+            first = client.post(path, json={"expect_pending": True})
+            assert first.status_code == 200 and first.json()["state"] == "removed", first.text
+            revoked_at = first.json()["revoked_at"]
+            assert revoked_at and not key.exists() and not receipt.exists()
+            sockets.clear()
+            notified.clear()
+        else:
+            # Model the registry write landing before cleanup, or a live confirmation winning.
+            at = "2026-12-01T00:00:00+00:00"
+            fields = {} if state == "confirmed" else {"revoked_at": at}
+            if state in {"confirmed", "removed_confirmed"}:
+                fields["code_confirmed_at"] = at
+            if state == "removed_ssh_step":
+                fields["ssh_confirm_sent"] = True
+            peer_links.update_registry(here, lambda doc: doc["links"][link_id].update(fields))
+            revoked_at = fields.get("revoked_at")
+            assert key.is_file() and receipt.is_file()
+        if revoked_at:
+            with acting_as(here):
+                places.edit_place(here, place_id, "set_state", author=places.AUTHOR_OWNER, state=places.STATE_ACTIVE)
+        before = places.place_records(here).places[place_id]
+        assert before.state == (places.STATE_ACTIVE if revoked_at else places.STATE_PAUSED)
+        reply = client.post(path, json=body)
+    assert reply.status_code == 409 and reply.json()["refusal_code"] == "link_not_pending", reply.text
+    assert not remote_calls and peer_links.read_registry(there) == other_before
+    assert places.place_records(here).places[place_id] == before
+    row = peer_links.read_registry(here)["links"][link_id]
+    if revoked_at:
+        assert not key.exists() and not receipt.exists() and row["revoked_at"] == revoked_at
+        assert sockets == notified == [link_id]
+    else:
+        assert key.is_file() and receipt.is_file() and not row.get("revoked_at")
+        assert not sockets and not notified
 
 
 @_POSIX
@@ -652,6 +805,7 @@ def test_peer_pairing_machine_contract_names_the_exact_wire_shapes():
     assert rows["GET", "/api/peer-links/{link_id}"]["responses"]["200"]["schemas"] == ["PeerLinkIntroResponse"]
     variants = schemas["PeerLinkIntroResponse"]["properties"]["link"]["anyOf"]
     pairing = next(variant for variant in variants if variant["type"] == "object")
+    assert schemas["PeerRemoteCodeResponse"]["properties"]["ssh_pending_step"] == pairing["properties"]["ssh_pending_step"]
     assert {"type": "null"} in variants
     assert set(pairing["required"]) == {
         "link_id", "place_id", "code_check", "peer_label", "peer_install_id", "code", "revoked_at",

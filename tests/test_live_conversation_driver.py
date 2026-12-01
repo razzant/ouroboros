@@ -158,10 +158,14 @@ def test_resumable_close_ends_native_work_and_refit_discards_the_old_handle():
         first.emit('closed', resumable=True, reason='rotate')
         try:
             await until(lambda: len(host.sessions) == 2)
+            # A loss says "reconnecting" when it is read; the lost connection's teardown adds no reason of a planned switch.
+            assert host.hub.states[-2:] == [(cp.STATE_RECONNECTING, 'provider_renewal'), (cp.STATE_RECONNECTING, '')]
             second = host.sessions[1]
             second.emit('ready', input_rate=24000, output_rate=24000)
             second.emit('renew', within_s=2, resume=False, reason='refit')
             await until(lambda: len(host.sessions) == 3)
+            # A planned switch says it once, at consume's commitment (after the peers worker handed it over).
+            assert host.hub.states[-2:] == [(cp.STATE_LIVE,), (cp.STATE_RECONNECTING, 'provider_renewal')], host.hub.states
             assert host.options[2].resume_handle == ''
             host.sessions[2].emit('closed', resumable=True, reason='lost-before-new-handle')
             with pytest.raises(RealtimeSetupError, match='provider_closed'):
@@ -1123,8 +1127,9 @@ def test_continuous_due_audio_reaches_outer_call_maintenance(maintenance):
                 elif maintenance == 'tool_refit' and not host.hub.closed:
                     reached.append('tool_refit')
             assert reached and 3 <= len(delivered) < 80, (maintenance, len(delivered), reached)
-            # An ordinary renewal announces itself to the page; a result's fit is rechecked by consume first.
-            assert (cp.STATE_RECONNECTING in states) is (maintenance in ('renewal', 'native_quiet')), states
+            # The peers worker hands every switch to consume, whose last check may still keep the incumbent: the page
+            # hears "reconnecting" only from consume, once the switch is committed (EDGEREV2 Neon F6).
+            assert cp.STATE_RECONNECTING not in states, states
             assert delivered == expected[:len(delivered)]
             if maintenance == 'revisit':
                 assert call.attention.revisit_at is None

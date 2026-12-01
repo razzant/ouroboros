@@ -422,7 +422,7 @@ def test_a_projected_start_is_what_its_first_round_measures_prices_and_sends(mai
 START_WINDOW = 200_000  # a known window no view of the whole observation fits
 
 
-def _start_wake(tmp_path, monkeypatch, *, lines=30_000, padding="", installation=False):
+def _start_wake(tmp_path, monkeypatch, *, lines=30_000, padding="", installation=False, additional_events=None):
     """A real own-clock wake on a fresh drive (``installation``: the shared one, with people's words in its rooms):
     its task text, the source and projection its producer bound (``consciousness_wake.bind_wake_observation``)
     and the tool context its carrier runs."""
@@ -437,7 +437,7 @@ def _start_wake(tmp_path, monkeypatch, *, lines=30_000, padding="", installation
         trigger="", outstanding=(), gaps=(), captured_at="2026-11-04T00:00:00+00:00",
         window={"lower": 0, "upper": 1, "basis": "fixture"},
         events=tuple(("task_terminal", None, f"- Completed task t{index:05d}: synthetic details.")
-                     for index in range(lines)))
+                     for index in range(lines)) + (additional_events(env.drive_root) if additional_events else ()))
 
     def render(events):
         return f"[Wake-up · heartbeat]{padding} No request started this turn: it is yours. Wake context: {events}"
@@ -519,6 +519,147 @@ def test_a_start_whose_route_holds_the_observation_sends_it_whole(tmp_path, monk
     assert messages[1]["content"] == task["text"] and _wake_checkpoints(env) == []
 
 
+@pytest.mark.parametrize("window", [START_WINDOW, 3_000_000], ids=["projected", "whole"])
+def test_the_first_request_names_a_moved_conversations_technical_end_whole_or_projected(tmp_path, monkeypatch, window):
+    """#3070 in the first physical input: a place focus turn my human moved to a project ended technically. A route
+    that holds the observation receives it whole; one that cannot receives the bound projection, and the round
+    boundary keeps that. Either way the one line about it is there, once."""
+    import time
+
+    from ouroboros.consciousness_wake import observe_wake
+    from ouroboros.tool_policy import initial_tool_schemas
+    from tests.test_consciousness_wake import _end_technically, _moved_focus_turn
+
+    def technical_event(root):
+        _end_technically(root, _moved_focus_turn(root, monkeypatch))
+        now = time.time()
+        return observe_wake(root, boundary=None, since=now - 3600, now=now, reason="heartbeat").events
+
+    env, memory, task, _, registry = _start_wake(tmp_path, monkeypatch, additional_events=technical_event)
+    messages, _ = _first_build(env, memory, task, registry, monkeypatch, "max", window=window)
+    projected = window == START_WINDOW
+    if projected:
+        plan = registry._ctx.context_fit_plan
+        ctx = _RoundModelCallContext(
+            llm=None, messages=messages, tools=registry, context_fit_plan=plan, active_model=plan.model,
+            tool_schemas=initial_tool_schemas(registry, context_mode="max"), active_effort="medium", max_retries=1,
+            drive_logs=env.drive_root / "logs", task_id=task["id"], round_idx=1, event_queue=None,
+            accumulated_usage={}, task_type="task", active_use_local=False, active_context_mode=plan.initial_mode,
+            drive_root=env.drive_root)
+        assert _project_wake_input(ctx) is False
+    selected = messages[1]["content"]
+    assert selected == (task["metadata"]["wake_observation"]["projection_text"] if projected else task["text"])
+    line, = (line for line in selected.splitlines() if line.startswith("- Interrupted project work "))
+    assert '"Fixture moved work"' in line and ": resource_refusal_no_resend; project room answer unknown; " in line
+    assert ("; place reply outcome not recorded; final words unknown; Continue refused (interruption_cause_unrecorded); "
+            "get_task_result(task_id=") in line
+    assert ("t29999" in selected) is not projected
+
+
+def _technical_event(monkeypatch):
+    """The events of a real observation whose one moved place focus turn ended technically (``_moved_focus_turn``)."""
+    import time
+
+    from ouroboros.consciousness_wake import observe_wake
+    from tests.test_consciousness_wake import _end_technically, _moved_focus_turn
+
+    def events(root):
+        _end_technically(root, _moved_focus_turn(root, monkeypatch))
+        now = time.time()
+        return observe_wake(root, boundary=None, since=now - 3600, now=now, reason="heartbeat").events
+
+    return events
+
+
+def _source_input(env, task, content):
+    """The exact task input the owner-Nano pointer's own reader returns (its source on the pointer's third line)."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    source = json.loads(content.split("\n")[2])
+    return json.loads(read_actor_source_bytes(env.drive_root, task["id"], source).decode("utf-8"))
+
+
+def test_owner_nanos_last_rescue_names_the_interruption_when_no_wake_form_fits(tmp_path, monkeypatch):
+    """No view holds the observation and no bound wake form fits (the padded message is in each): owner-Nano keeps its
+    exact input pointer, which now carries the observation's own interrupted project work line from its verified
+    source; the pointer's reader still returns the exact original input, which holds that line too."""
+    env, memory, task, observation, registry = _start_wake(tmp_path, monkeypatch, padding=" " + "p" * 1_000_000,
+                                                           additional_events=_technical_event(monkeypatch))
+    line, = (line for kind, _, line in observation.events if kind == "interrupted_project_turn")
+    messages, _cap = _first_build(env, memory, task, registry, monkeypatch, "nano")
+    content = messages[1]["content"]
+    assert content.startswith("[Exact task input source]") and _wake_checkpoints(env) == []
+    assert content.count(line) == 1 and "t29999" not in content
+    assert _source_input(env, task, content) == task["text"] and line in task["text"]
+
+
+@pytest.mark.parametrize("form", ["lines", "count", "pointer"])
+def test_owner_nanos_last_rescue_gives_lines_then_a_count_then_the_pointer_alone(tmp_path, monkeypatch, form):
+    """The same real wake and pointer at the start's own rescue (``rescued_start``), the window measured by length:
+    the lines where they fit, else their count naming where the exact input holds them, else the pointer alone (the
+    work is admitted, never refused for a note). No other task gets a note."""
+    from ouroboros.context_fit import MinimumViewUnfit
+    from ouroboros.context_input_selection import rescued_start, task_input_pointer, wake_interruption_notes
+
+    env, memory, task, observation, registry = _start_wake(tmp_path, monkeypatch, lines=10, padding=" " + "p" * 20_000,
+                                                           additional_events=_technical_event(monkeypatch))
+    line, = (line for kind, _, line in observation.events if kind == "interrupted_project_turn")
+    whole = json.dumps(task["text"], ensure_ascii=False)  # every bound wake form carries the padding: none fits
+    pointer = task_input_pointer(env, task, whole)
+    lines, count = wake_interruption_notes(task)
+    assert lines.endswith(line) and "named by this wake's observation: 1, each a line starting" in count
+    noted = [json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False) for note in (lines, count)]
+
+    def refusal():
+        return MinimumViewUnfit("fixture", fixed_tokens=2, memory_tokens=0, reserve_tokens=0, window_tokens=1,
+                                ratio=1.0)
+
+    expected = {"lines": noted[0], "count": noted[1], "pointer": pointer}[form]
+
+    def fit(text):
+        if len(text) > len(expected):
+            raise refusal()
+        return (text,), "nano"
+
+    assert rescued_start(env, task, whole, refusal(), "nano", fit)[2] == {"nano": expected}
+    assert wake_interruption_notes({**task, "metadata": {**task["metadata"], "wake_cause": ""}}) == []
+
+    # Carry the precise fitted form on the original Nano projection, even after the route chose another mode.
+    ctx, _ = _ctx(tmp_path, window=3_000_000, text=json.loads(expected), wake=task["metadata"]["wake_observation"])
+    plan = ctx.context_fit_plan
+    ctx.context_fit_plan = replace(plan, start=("nano", ""), initial_mode="low", user_content_json=whole,
+                                   nano_projection=replace(plan.projection("nano"), user_content_json=expected))
+    ctx.tools._ctx.task_metadata = task["metadata"]
+    events = _record_events(monkeypatch)
+    assert _project_wake_input(ctx) and ctx.messages[1]["content"] == task["text"]
+    assert [event["checkpoint_kind"] for event in events] == ["wake_input_inline"]
+    ctx.messages.append({"role": "assistant", "content": "I read the restored input."})
+    before = deepcopy(ctx.messages)
+    assert not _project_wake_input(ctx, overflowed=True) and ctx.messages == before
+
+
+def test_owner_nanos_interruption_note_reads_its_source_one_record_per_lf(tmp_path):
+    """The wake source is JSON lines, one record per LF: a line separator inside a value (U+2028 in a work's name, kept
+    literal by ``ensure_ascii=False``) stays inside its record, so the note keeps the observation's own line."""
+    from ouroboros.chat_chain import retain_memory_source
+    from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY, wake_task_metadata
+    from ouroboros.context_input_selection import wake_interruption_notes
+
+    line = ('- Interrupted project work "Fixture\u2028name" (fixturework001) in "Fixture project", 1 minute ago: '
+            "provider_unavailable; project room answer unknown; Continue open (provider_unavailable); "
+            "get_task_result(task_id='fixturework001')")
+    data = ("\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in (
+        {"kind": "wake_observation"}, {"kind": "interrupted_project_turn", "chat_offset": None, "line": line}))
+        + "\n").encode("utf-8")
+    assert len(data.decode("utf-8").splitlines()) == 3  # what a Unicode-aware split would cut the record into
+    source = retain_memory_source(SimpleNamespace(drive_root=tmp_path, task_id="wakestart0002"), "wake_observation",
+                                  data, extension="jsonl")
+    metadata = {**wake_task_metadata("act", "heartbeat"),
+                WAKE_OBSERVATION_KEY: {"source": source, "composition": {"interrupted_project_turn": 1}}}
+    lines, count = wake_interruption_notes({"id": "wakestart0002", "metadata": metadata})
+    assert lines.endswith("\n" + line) and count.endswith("in the exact input above.")
+
+
 @pytest.mark.parametrize(("damage", "mode"), [("missing", "max"), ("corrupt", "low"), ("never_stored", "nano")])
 def test_a_projection_without_its_retained_source_is_never_delivered(tmp_path, monkeypatch, caplog, mode, damage):
     """A projection is usable only beside the complete source it names. A source gone, damaged or never stored
@@ -576,22 +717,53 @@ def test_a_projection_that_cannot_fit_either_leaves_the_existing_refusal_and_poi
     assert messages[1]["content"].startswith("[Exact task input source]") and _wake_checkpoints(env) == []
 
 
-def test_after_a_projected_start_the_round_boundary_keeps_or_returns_the_whole_input(tmp_path, monkeypatch):
-    """From the real start's own plan and transcript: its route keeps the projection, and a route that holds the
-    whole input receives it before any response."""
+@pytest.mark.parametrize("shape", ["bound", "last-rescue", "last-rescue-after-unknown"])
+def test_after_a_projected_start_the_round_boundary_keeps_or_returns_the_whole_input(tmp_path, monkeypatch, shape):
+    """From the real start's own plan and transcript: a wider route gets the whole input before dispatch,
+    but does not replace an exact-pointer opening after an unknown model outcome."""
     from ouroboros.tool_policy import initial_tool_schemas
 
     events = _record_events(monkeypatch)
-    env, memory, task, _observation, registry = _start_wake(tmp_path, monkeypatch)
-    messages, _cap = _first_build(env, memory, task, registry, monkeypatch, "max")
+    mode, padding = ("max", "") if shape == "bound" else ("nano", " " + "p" * 1_000_000)
+    env, memory, task, _observation, registry = _start_wake(tmp_path, monkeypatch, padding=padding)
+    messages, _cap = _first_build(env, memory, task, registry, monkeypatch, mode)
     plan = registry._ctx.context_fit_plan
     ctx = _RoundModelCallContext(
         llm=None, messages=messages, tools=registry, context_fit_plan=plan, active_model=plan.model,
-        tool_schemas=initial_tool_schemas(registry, context_mode="max"), active_effort="medium", max_retries=1,
+        tool_schemas=initial_tool_schemas(registry, context_mode=mode), active_effort="medium", max_retries=1,
         drive_logs=env.drive_root / "logs", task_id=task["id"], round_idx=1, event_queue=None, accumulated_usage={},
         task_type="task", active_use_local=False, active_context_mode=plan.initial_mode, drive_root=env.drive_root)
-    projection = task["metadata"]["wake_observation"]["projection_text"]
+    projection = messages[1]["content"]
+    if mode == "nano":
+        assert projection.startswith("[Exact task input source]")
+    else:
+        assert projection == task["metadata"]["wake_observation"]["projection_text"]
     assert _project_wake_input(ctx) is False and messages[1]["content"] == projection and events == []
     ctx.context_fit_plan = replace(plan, window_tokens=3_000_000, window_record=None)
+    if shape == "last-rescue-after-unknown":
+        from ouroboros import loop_llm_call
+        from ouroboros.loop_round_limits import start_unread
+        from ouroboros.loop_transport import append_unknown_recovery_input
+
+        monkeypatch.setattr(loop_llm_call, "append_jsonl", lambda *_a, **_kw: True)
+        monkeypatch.setattr(loop_llm_call, "emit_log_event", lambda *_a, **_kw: None)
+        error = RuntimeError("synthetic disconnect after dispatch")
+        error.physical_attempt_capture = SimpleNamespace(
+            attempt_id="first-attempt", state="unresolved", provider_status_code=None)
+        usage = ctx.accumulated_usage
+        assert loop_llm_call._record_llm_call_error(error, loop_llm_call._LlmErrorContext(
+            task_id=ctx.task_id, task_type="task", execution_id="wake-exec", round_id="wake-round-1",
+            llm_call_id="wake-send-1", round_idx=1, attempt=0, model=ctx.active_model, request_ref=None,
+            drive_logs=ctx.drive_logs, event_queue=None, accumulated_usage=usage))
+        assert usage["_last_llm_retry_same_request"] is False and start_unread(registry._ctx, usage)
+        previous = usage["_pending_transport_outcome"]
+        assert previous["physical_attempt_id"] == "first-attempt" and not previous["attempt_end_known"]
+        assert not _project_wake_input(ctx) and messages[1]["content"] == projection
+        assert append_unknown_recovery_input(messages, usage, previous, lead="Upstream is reachable again.",
+                                             continuation="new_physical_attempt")
+        del usage["_pending_transport_outcome"]  # the connectivity recovery hands off this fact before re-entry
+        before = deepcopy(messages)
+        assert not _project_wake_input(ctx) and messages == before and events == []
+        return
     assert _project_wake_input(ctx) is True and messages[1]["content"] == task["text"]
     assert [event["checkpoint_kind"] for event in events] == ["wake_input_inline"]

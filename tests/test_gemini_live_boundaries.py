@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import json
 import socket
 from pathlib import Path
 
@@ -225,6 +226,62 @@ def test_a_live_update_carries_images_as_inline_parts_not_base64_text(gemini):
         assert turn["parts"][1] == {"inlineData": {"mimeType": "image/png", "data": data}}
         assert data not in turn["parts"][0]["text"] and "[Attached image 1 follows]" in turn["parts"][0]["text"]
         await session.send(ContextUpdate(({"role": "user", "content": "Plain words"},)))
+        await session.close()
+    asyncio.run(scenario())
+
+
+def test_a_live_update_carries_the_models_answer_as_its_own_turn_in_order(gemini):
+    """Paid run EM3 (E3): an answer written after a successor's seal reached it inside the user-role "Host context
+    update" text, and Gemini said it again as if the person had asked (the paid A/B: REPORT_E3_MODEL_ROLE). The model's
+    answer now goes as a model-role turn with its exact words; the owner's words and a host fact keep today's labelled
+    user-role text, an image stays an inline part of its own turn, everything in one frame in order, no turn asked."""
+    from ouroboros.contracts.live_conversation import ContextUpdate
+    labelled = "Host context update; preserve each original role and trust boundary:\n"
+    async def scenario():
+        session, wire = make_session(gemini)
+        await session.open()
+        data = base64.b64encode(b"\x89PNG fake").decode()
+        fact = "[Host fact; not owner words]\nThe owner started showing the screen."
+        await session.send(ContextUpdate((
+            {"role": "user", "content": "Owner: when is the meeting?"},
+            {"role": "assistant", "content": "On Thursday at 14:10."},
+            {"role": "user", "content": fact, "_canonical": True},
+            {"role": "user", "content": [{"type": "text", "text": "[image: shot.png]"},
+                                         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}]},
+            {"role": "assistant", "content": "I see the screen."}), respond=False))
+        frame = wire.sent[-1]["clientContent"]
+        assert frame["turnComplete"] is False
+        assert [turn["role"] for turn in frame["turns"]] == ["user", "model", "user", "model"]
+        assert frame["turns"][1] == {"role": "model", "parts": [{"text": "On Thursday at 14:10."}]}
+        assert frame["turns"][3] == {"role": "model", "parts": [{"text": "I see the screen."}]}
+        owner, later = frame["turns"][0]["parts"], frame["turns"][2]["parts"]
+        assert len(owner) == 1 and owner[0]["text"].startswith(labelled)
+        assert json.loads(owner[0]["text"][len(labelled):]) == [{"role": "user", "content": "Owner: when is the meeting?"}]
+        assert later[0]["text"].startswith(labelled) and later[1] == {"inlineData": {"mimeType": "image/png", "data": data}}
+        records = json.loads(later[0]["text"][len(labelled):])
+        assert [r["role"] for r in records] == ["user", "user"] and records[0]["content"] == fact
+        assert "[Attached image 1 follows]" in json.dumps(records[1]) and "assistant" not in later[0]["text"]
+        await session.close()
+    asyncio.run(scenario())
+
+
+def test_an_answer_the_host_labelled_not_completed_stays_a_labelled_record(gemini):
+    """E3REV2 Opus F5a: an answer not completed carries the host's own label ("[Generated speech; interrupted] ...");
+    as a model-role turn that label would become the model's own words, so such a row stays today's labelled user-role
+    record, while a completed answer beside it still goes as the model's turn."""
+    from ouroboros.contracts.live_conversation import ContextUpdate
+    from ouroboros.contracts.realtime import canonical_json
+    from ouroboros.live_conversation import GENERATED_SPEECH
+    labelled = "Host context update; preserve each original role and trust boundary:\n"
+    cut = GENERATED_SPEECH + "interrupted] On Thursday at"
+    async def scenario():
+        session, wire = make_session(gemini)
+        await session.open()
+        await session.send(ContextUpdate(({"role": "assistant", "content": cut},
+                                          {"role": "assistant", "content": "On Thursday at 14:10."}), respond=False))
+        assert wire.sent[-1]["clientContent"] == {"turnComplete": False, "turns": [
+            {"role": "user", "parts": [{"text": labelled + canonical_json([{"content": cut, "role": "assistant"}])}]},
+            {"role": "model", "parts": [{"text": "On Thursday at 14:10."}]}]}
         await session.close()
     asyncio.run(scenario())
 

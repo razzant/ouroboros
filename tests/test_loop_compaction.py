@@ -765,7 +765,7 @@ def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(t
 
     from ouroboros import loop
     from ouroboros import usage_accounting as ua
-    from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
     def _unresolved(**extra):
         return ua.PhysicalAttemptCapture(
@@ -786,7 +786,7 @@ def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(t
     context = _ctx(tmp_path)
     context.llm = _Overflow()
     context.accumulated_usage.update(execution_id="exec", **{
-        TRANSPORT_DEATHS_KEY: {"round_id": "exec:round:1", "count": 1, "backoff_sec": 4.0}})
+        RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "exec:round:1"}})
     fit = _fit()  # Pure measurement may run again for the per-send facts line.
 
     def measure(ctx, **_kwargs):
@@ -803,7 +803,7 @@ def test_overflow_retry_is_skipped_while_the_round_holds_an_unresolved_attempt(t
     assert msg is None
     assert context.llm.calls == 1  # the current refusal; no compaction retry
     assert context.accumulated_usage["_last_llm_error_kind"] == "context_overflow"
-    assert context.accumulated_usage[TRANSPORT_DEATHS_KEY]["count"] == 1
+    assert context.accumulated_usage[RESTORED_UNKNOWN_ROUND_KEY]["round_id"]
     assert steps == [] and not context.tools._ctx._context_overflow_retries
     assert mode == "max"  # the retry was refused before any low re-projection
     rows = [json.loads(line) for line in (tmp_path / "logs" / "events.jsonl").read_text().splitlines() if line.strip()]

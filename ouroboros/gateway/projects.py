@@ -608,8 +608,15 @@ async def api_project_from_task(request: Request) -> JSONResponse:
         if owner_text:
             from ouroboros.project_naming import llm_project_name_async
 
-            project_name = await llm_project_name_async(owner_text, drive_root=drive_root, task_id=task_id)
-            refusal, reason = ("" if project_name else "project_name_unavailable"), "model_name"
+            named: dict = {}
+            project_name = await llm_project_name_async(owner_text, drive_root=drive_root, task_id=task_id, outcome=named)
+            refusal = "" if project_name else (
+                "project_naming_route_confirmation" if named.get("route_confirmation")
+                else "project_naming_route_upgrade" if named.get("route_upgrade")
+                else "project_naming_route_engine_scope" if named.get("route_engine_scope")
+                else "project_naming_route_unavailable" if named.get("route_unavailable")
+                else "project_name_unavailable")
+            reason = "model_name"
         outcome = await run_sync_to_completion(
             move_task_to_project, drive_root, task_id, project_id, name=project_name, origin=origin, basis=basis,
             running=workers.RUNNING, pending=workers.PENDING, initiated_by="owner",
