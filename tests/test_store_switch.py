@@ -5,6 +5,7 @@ idempotent money step around every crash point, abandonment restoring both autho
 and the chain new -> old -> new with failures around the consume and the switch."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -890,6 +891,53 @@ def test_every_door_refuses_a_failed_bindings_export_and_proceeds_without_bindin
     assert store_switch.switch_or_reset(empty, repo, target_sha=new, target_ref="v-new", reason="test", door=door,
                                         reset=lambda: (True, "reset")) == (True, "reset", False)
     assert not store_bindings.legacy_path(empty).exists() and store.probe(empty)[0] == "absent"
+
+
+def test_a_door_whose_bindings_file_cannot_be_written_refuses_and_binds_open_again(target_repo, tmp_path, monkeypatch):
+    """A real write failure after the export's fence (a full disk): the door refuses, the serving body binds again; a
+    rolled-back update (the pre-switch body restored inline) lifts the fence of a completed export too."""
+    from ouroboros import projects_registry, store_bindings, utils
+
+    repo, _old, new = target_repo
+    root, resets, real = _bound_root(tmp_path), [], utils.write_bytes_atomic
+
+    def full(path, data, **kwargs):
+        if pathlib.Path(path).name == "project_task_bindings.json":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(path, data, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(utils, "write_bytes_atomic", full)
+        refused = store_switch.switch_or_reset(root, repo, target_sha=new, target_ref="v-new", reason="test",
+                                               door="update_replace", reset=lambda: resets.append(1) or (True, "reset"))
+    assert refused.ok is False and resets == [] and "No space left" in refused.message
+    assert projects_registry.bind_task_to_project(root, "t2", "alpha", origin={"absent": "system"})["task_id"] == "t2"
+    handoff = store_switch.HistoryHandoff()
+    assert store_switch.switch_or_reset(root, repo, target_sha=new, target_ref="v-new", reason="test",
+                                        door="update_replace", reset=lambda: (True, "reset"), handoff=handoff)[0]
+    assert store_bindings.legacy_path(root).exists()
+    handoff.resume_inline(restored=True)  # the update's smoke failed: HEAD rolled back, this body serves on
+    assert not store_bindings.legacy_path(root).exists()
+    assert projects_registry.bind_task_to_project(root, "t3", "alpha", origin={"absent": "system"})["task_id"] == "t3"
+
+
+def test_a_failed_import_leaves_the_rollback_doors_open_with_the_older_bodys_file(target_repo, tmp_path):
+    """After a failed import no bind commits, so the legacy file on disk is complete for the older body: every door
+    proceeds and keeps it byte-identical."""
+    from ouroboros import store_bindings
+
+    repo, _old, new = target_repo
+    root = tmp_path / "failed"
+    legacy = store_bindings.legacy_path(root)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("{torn", encoding="utf-8")
+    store_bindings.prepare(root)  # the first write: its import fails and records it
+    assert store_bindings.import_legacy(root)["state"] == "failed"
+    for door in ("ui_rollback", "boot_smoke_rollback", "safe_restart_fallback"):
+        assert store_switch.switch_or_reset(root, repo, target_sha=new, target_ref="v-new", reason="test", door=door,
+                                            reset=lambda: (True, "reset")) == (True, "reset", False)
+        assert legacy.read_text(encoding="utf-8") == "{torn"
+    store_bindings.forget(root)
 
 
 def test_the_seam_exports_the_bindings_before_the_store_retires_and_the_return_merges_them(switch_root, target_repo):

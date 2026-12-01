@@ -664,8 +664,12 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
     """Write ``state/project_task_bindings.json`` (schema 1, every copy inline, insertion order) for a body that
     lacks this reader, under the registry writer lock so it covers the last admitted bind; binds stay fenced
     (``meta.bindings_export``) until the switch is abandoned (``abandon_export``) or the next boot consumes the
-    file. A root that never had a binding nor a genuine legacy file writes nothing. A copy that is missing or
-    damaged leaves its row without inline text, named in the receipt; anything else that fails raises."""
+    file, and a failure after the fence lifts it and removes only the bytes this attempt wrote. A root that never
+    had a binding nor a genuine legacy file writes nothing. While an older body's return is owed the export refuses
+    (its notice says why); after a failed import the legacy file on disk stays as it is, the older body's own
+    (``legacy_file_kept``: no bind committed since); any other file is never overwritten unless it is this store's
+    own recorded export (it is merged at the next boot). A copy that is missing or damaged leaves its row without
+    inline text, named in the receipt; anything else that fails raises."""
     from ouroboros import store
     from ouroboros.project_registry_recovery import registry_path, writer_lock
 
@@ -677,8 +681,15 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
         with store.open_store(root, write=True, service=True) as txn:
             state = _state(txn)
             receipt = state["import"] if isinstance(state["import"], dict) else {}
-            if receipt.get("state") in ("failed", "owed") and source.exists():
-                raise store.StoreMigrating("the legacy bindings file is not merged yet; it is never overwritten")
+            if receipt.get("state") == "owed":
+                raise store.StoreMigrating(receipt.get("notice") or "task bindings unavailable: their import is owed")
+            if source.exists():
+                if receipt.get("state") == "failed":
+                    return {"status": "legacy_file_kept", "at": utc_now_iso(), "door": str(door), "path": str(LEGACY_REL)}
+                fence = state["export"] if isinstance(state["export"], dict) else {}
+                if not fence.get("sha256") or hashlib.sha256(source.read_bytes()).hexdigest() != fence["sha256"]:
+                    raise store.StoreMigrating("a task bindings file not merged yet is on disk; it is merged at the next "
+                                               "boot and never overwritten")
             captured = _Rows(txn, texts=True)
             records = captured.captured is not None and txn.conn.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]
             genuine = bool(receipt.get("legacy"))  # a genuine legacy file was imported here, an empty one included
@@ -688,21 +699,44 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
             txn.set_meta(EXPORT, fence)  # the snapshot and the fence commit together
         if fence.get("nothing_to_export"):
             return {"status": "nothing_to_export", **fence}
-        rows = captured.full()  # decoded after the fence committed
-        missing = [tid for tid, _row, intact in rows if not intact]
-        payload = {"bindings": {tid: row for tid, row, _intact in rows}, "_schema_version": LEGACY_SCHEMA_VERSION}
-        data = _encoded(payload)
-        from ouroboros.utils import write_bytes_atomic
+        data = None
+        try:
+            rows = captured.full()  # decoded after the fence committed
+            missing = [tid for tid, _row, intact in rows if not intact]
+            payload = {"bindings": {tid: row for tid, row, _intact in rows}, "_schema_version": LEGACY_SCHEMA_VERSION}
+            data = _encoded(payload)
+            from ouroboros import utils
 
-        write_bytes_atomic(source, data, fsync=True)
-        store.fsync_directory(source.parent)
-        if source.read_bytes() != data:  # the bytes written from the rows, read back whole
-            raise OSError("the exported bindings file did not read back as written")
-        fence.update(status="completed", sha256=hashlib.sha256(data).hexdigest(), size=len(data),
-                     **({"texts_missing": missing} if missing else {}))
-        with store.open_store(root, write=True, service=True) as txn:
-            txn.set_meta(EXPORT, fence)
+            utils.write_bytes_atomic(source, data, fsync=True)
+            store.fsync_directory(source.parent)
+            if source.read_bytes() != data:  # the bytes written from the rows, read back whole
+                raise OSError("the exported bindings file did not read back as written")
+            fence.update(status="completed", sha256=hashlib.sha256(data).hexdigest(), size=len(data),
+                         **({"texts_missing": missing} if missing else {}))
+            with store.open_store(root, write=True, service=True) as txn:
+                txn.set_meta(EXPORT, fence)
+        except BaseException:
+            _unwind(root, source, data)
+            raise
     return dict(fence)
+
+
+def _unwind(root: pathlib.Path, source: pathlib.Path, written: Optional[bytes]) -> None:
+    """A failed export: its fence goes (binds open again) and only the bytes this attempt wrote are removed."""
+    from ouroboros import store
+
+    try:
+        with store.open_store(root, write=True, service=True) as txn:
+            _drop_meta(txn, EXPORT)
+    except Exception:
+        log.warning("The fence of a failed task bindings export was not lifted", exc_info=True)
+    try:
+        if written is not None and source.read_bytes() == written:
+            source.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        log.warning("The file of a failed task bindings export was not removed", exc_info=True)
 
 
 def abandon_export(root: Any) -> bool:

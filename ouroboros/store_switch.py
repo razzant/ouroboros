@@ -274,17 +274,21 @@ class HistoryHandoff:
     """The unchanged server may resume this transfer, not a same-door neighbour."""
 
     _continue = None
+    _root = None
     checkout_confirmed = False
 
     def prepare(self, root: pathlib.Path) -> str:
         from ouroboros.gateway.history_reader import reader
 
+        self._root = root
         token, refusal = reader.prepare_handoff(root.resolve())
         self._continue = (partial(reader.continue_inline, token) if token is not None else
                           lambda: no_switch_intent(root) and store.forget_handoffs())
         return refusal
 
     def resume_inline(self, *, restored=False) -> None:
+        if restored and self._root is not None:  # the pre-switch body serves on (a rolled-back update included)
+            _abandon_bindings(self._root, True)
         if self._continue is not None and (self.checkout_confirmed or restored):
             self._continue()
 

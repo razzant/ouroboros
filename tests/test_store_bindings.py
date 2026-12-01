@@ -3,6 +3,7 @@ copies, the bind transaction, the whole-map projection, the boot import of the l
 older body with its fence, and the non-creating evidence probe."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 
@@ -366,13 +367,57 @@ def test_nothing_to_export_writes_no_file_but_an_imported_empty_legacy_file_come
     assert receipt["status"] == "completed" and json.loads(sb.legacy_path(used).read_text(encoding="utf-8"))["bindings"] == {}
 
 
-def test_the_export_never_overwrites_an_unmerged_legacy_file(tmp_path):
+def test_after_a_failed_import_the_legacy_file_stays_for_the_older_body_and_no_fence_is_taken(tmp_path):
     _legacy(tmp_path, {})
     sb.legacy_path(tmp_path).write_text("{torn", encoding="utf-8")
     sb.prepare(tmp_path)
+    assert _meta(tmp_path, sb.IMPORT)["state"] == "failed"
+    assert sb.export_for_older_body(tmp_path)["status"] == "legacy_file_kept"
+    assert sb.legacy_path(tmp_path).read_text(encoding="utf-8") == "{torn" and _meta(tmp_path, sb.EXPORT) is None
+
+
+def test_an_owed_return_refuses_the_export_and_no_other_file_is_ever_overwritten(root):
+    _bind(root, _row("t1", origin_absent="system"))
+    assert sb.export_for_older_body(root)["status"] == "completed"
+    assert sb.export_for_older_body(root)["status"] == "completed", "this store's own recorded export is rewritten"
+    sb.legacy_path(root).unlink()  # the older body's return went missing
+    assert sb.import_legacy(root)["state"] == "owed"
+    with pytest.raises(StoreMigrating, match="did not come back"):
+        sb.export_for_older_body(root)  # never the table written back over the debt
+    assert not sb.legacy_path(root).exists()
+    other = root / "other"
+    sb.prepare(other)
+    _bind(other, _row("t1", origin_absent="system"))
+    raw = _legacy(other, {"older": _row("older", origin_absent="system")})  # an older body's file, not merged yet
+    with pytest.raises(StoreMigrating, match="never overwritten"):
+        sb.export_for_older_body(other)
+    assert sb.legacy_path(other).read_bytes() == raw and _meta(other, sb.EXPORT) is None
+    sb.forget(other)
+
+
+def test_a_failed_export_lifts_its_fence_and_removes_only_the_bytes_it_wrote(root, monkeypatch):
+    from ouroboros import utils
+
+    _bind(root, _row("t1", origin_absent="system"))
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(utils, "write_bytes_atomic", full)
+        with pytest.raises(OSError):
+            sb.export_for_older_body(root)
+    assert _meta(root, sb.EXPORT) is None and not sb.legacy_path(root).exists()
+    assert _bind(root, _row("t2", origin_absent="system"))[1] == "inserted", "binds open again"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(store, "fsync_directory", full)  # the file is written, then the attempt fails
+        with pytest.raises(OSError):
+            sb.export_for_older_body(root)
+    assert _meta(root, sb.EXPORT) is None and not sb.legacy_path(root).exists(), "its own bytes are gone"
+    raw = _legacy(root, {"older": _row("older", origin_absent="system")})
     with pytest.raises(StoreMigrating):
-        sb.export_for_older_body(tmp_path)
-    assert sb.legacy_path(tmp_path).read_text(encoding="utf-8") == "{torn"
+        sb.export_for_older_body(root)
+    assert sb.legacy_path(root).read_bytes() == raw, "bytes another writer left are never removed"
 
 
 def test_the_evidence_probe_creates_nothing_and_counts_a_row(tmp_path):
