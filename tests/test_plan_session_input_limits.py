@@ -54,7 +54,7 @@ def _delivery(harness, text, *, bound=None, asserted=0, monkeypatch):
     manifest = plan_dialogue.attach_own_dialogue(ctx, harness.drive, {}, f"plan-ask-{ctx.task_id}-a1", persist=True)
     conversation, snapshot = plan_dialogue.render_dialogue(manifest)  # the plan sits between them in a packet
     packet = conversation + "OPERATIVE PLAN MUST STAY\n" + snapshot
-    monkeypatch.setattr(model_slots, "model_role_option", lambda *_a: asserted)
+    monkeypatch.setattr(model_slots, "model_role_option", lambda *_a, **_k: asserted)
     slot = _slot()
     delivery = plan_dialogue.dialogue_slot_inputs([slot], system_prompt="g", user_content=packet,
         session_task=packet, manifest=manifest, slot_messages={}, native_mandatory_chars=len(packet),
