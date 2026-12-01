@@ -708,12 +708,16 @@ LINE_DOOR = """id => { const card = document.querySelector(`#chat-messages > .ch
         after: c ? (getComputedStyle(label).direction === 'rtl' ? c.right <= w.left + 0.5 : c.left >= w.right - 0.5) : null,
         turned: Boolean(turn && turn !== 'none' && new DOMMatrix(turn).a < 0),
         motion: chevron ? getComputedStyle(chevron).transitionDuration : null}; }"""
+# The turn of the card's own Details chevron, whatever the shared speed is: the line's chevron turns as it does.
+CARD_TURN = """id => getComputedStyle(document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]
+    > .chat-live-summary-button [data-live-disclosure] > .chat-live-chevron`)).transitionDuration"""
 
 
 @pytest.mark.parametrize("engine", ["webkit", "chromium"])
 def test_a_line_unfolds_under_the_cards_details_and_chevron(engine):
     """A line's local unfold says Details with the card's chevron after the word, in both directions; its chevron turns
-    with the line alone while the card's own Details keeps the card's state, and holds still under reduced motion."""
+    as the card's does, with the line alone, open and closed again, by pointer or by Enter and Space, while the card's own
+    Details keeps the card's state; under reduced motion both chevrons turn without moving."""
     playwright = _skip_without_smoke()
     state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
@@ -724,23 +728,36 @@ def test_a_line_unfolds_under_the_cards_details_and_chevron(engine):
         card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
         _settle(page)
         page.evaluate(CHEVRONS_STILL)
+        turn = page.evaluate(CARD_TURN, "w-root")
+        assert turn not in ("", "0s"), turn
         closed = page.evaluate(LINE_DOOR, "w-root")
-        assert closed == {"text": "Details", "open": False, "after": True, "turned": False, "motion": "0.18s"}, closed
-        card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking").click()
-        _settle(page)
-        page.evaluate(CHEVRONS_STILL)
-        opened = page.evaluate(LINE_DOOR, "w-root")
-        assert opened == {"text": "Details", "open": True, "after": True, "turned": True, "motion": "0.18s"}, opened
+        assert closed == {"text": "Details", "open": False, "after": True, "turned": False, "motion": turn}, closed
+        line = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking")
+
+        def press(act):
+            act()
+            _settle(page)
+            page.evaluate(CHEVRONS_STILL)
+            return page.evaluate(LINE_DOOR, "w-root")
+
+        opened = press(line.click)
+        assert opened == {"text": "Details", "open": True, "after": True, "turned": True, "motion": turn}, opened
         assert page.evaluate(DOORS, "w-root")["details"] == [True, True], "the card's Details keeps the card's own state"
         shot = _evidence(f"line-details-open-{engine}-light-1100.png")
         if shot:
             card.screenshot(path=shot)
+        assert press(line.click) == closed, "pressed again it closes, its chevron back"
+        line.focus()
+        assert press(lambda: page.keyboard.press("Enter")) == opened, "Enter opens it"
+        assert press(lambda: page.keyboard.press("Space")) == closed, "Space closes it"
+        assert line.evaluate("el => el === document.activeElement"), "focus stays on the line"
         page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
         _settle(page)
         assert page.evaluate(LINE_DOOR, "w-root")["after"] is True, "right to left, the chevron still follows the word"
         page.emulate_media(reduced_motion="reduce")
         _settle(page)
-        assert page.evaluate(LINE_DOOR, "w-root")["motion"] == "0s", "reduced motion: the chevron turns without moving"
+        assert (page.evaluate(LINE_DOOR, "w-root")["motion"], page.evaluate(CARD_TURN, "w-root")) == ("0s", "0s"), \
+            "reduced motion: the line's chevron and the card's turn without moving"
 
 # The open line's arrow and what is drawn behind it, each composited down to the page as the eye sees them: the tray, the
 # card and the page under it (review W4).
