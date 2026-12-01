@@ -20,7 +20,7 @@ export function sessionRow(overrides = {}) {
         route: {
             kind: ROUTE_KIND_AGENT_SESSION,
             target_id: 'codex=gpt-5.6-sol-high',
-            credential_profile_id: 'koshak',
+            credential_profile_id: 'lagoon',
         },
         ...overrides,
     };
@@ -37,7 +37,7 @@ export function accessEditorDom() {
         dataset: { subagentField: name }, attributes: {}, listeners: {},
         addEventListener(type, handler) { this.listeners[type] = handler; },
         setAttribute(name, value) { this.attributes[name] = value; },
-        emit(type, value) { this.listeners[type]({ target: { value } }); },
+        emit(type, value, event = {}) { this.listeners[type]({ target: { value }, ...event }); },  // event: a pick's detail, a paste's inputType
         toggle(checked) { this.listeners.change({ target: { checked } }); },
     });
     let rows = [];

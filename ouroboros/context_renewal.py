@@ -143,7 +143,7 @@ def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None
     from ouroboros.llm_messages import DISPLAY_KEY, shown_content
     from ouroboros.loop_messages import _visible_round_text
     from ouroboros.main_context_authority import PREDECESSOR_NOTES_NAME
-    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
     from ouroboros.context_source_view import chosen_read_rows
     from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
     from ouroboros.send_clock import CLOCK_ROW_NAME
@@ -210,7 +210,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     plan = getattr(tools._ctx, "context_fit_plan", None)
     def measure(rows):
         return math.ceil(estimate_context_prompt_tokens(rows, schemas, provider=getattr(plan, "provider", ""),
-            reasoning_effort=getattr(limit_ctx, "active_effort", "")) * density)
+            reasoning_effort=getattr(limit_ctx, "active_effort", ""), base_url=getattr(plan, "route_base_url", "")) * density)
     capacity = usage.get("_context_capacity_total_tokens")
     reserve = usage.get("_context_response_reserve_tokens") or 0
     book = int(usage.get("_context_required_book_tokens") or 0)
@@ -221,9 +221,12 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         usage[REQUIRED_BOOK_UNFIT_KEY] = capacity is not None
         return _cannot_help(limit_ctx, plan)
     usable = capacity - reserve if capacity is not None else None
+    from ouroboros.review_history_view import materialize_change_parts
+    # Whole-checkout review rows hand over to their parts here, so the seed keeps the parts and they leave; when
+    # nothing renews, the cut works on what stands (never parts beside the rows they replace).
     seed, record = renewal_view(messages, observation=getattr(tools._ctx, "_last_context_observation", None),
                                 drive_root=root, task_id=limit_ctx.task_id, measure=measure, usable_input=usable,
-                                density=density)
+                                density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
     if capacity is not None and measure(seed) - book + reserve > capacity:
         seed, cut = physical_window_cut(seed, drive_root=root, task_id=limit_ctx.task_id,
                                         measure=lambda rows: measure(rows) - book, usable=usable, density=density)
@@ -243,14 +246,20 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     return True
 
 
-def renewal_view(messages, *, observation, drive_root, task_id, measure, usable_input=None, density=1.0):
+def renewal_view(messages, *, observation, drive_root, task_id, measure, usable_input=None, density=1.0,
+                 hand_over=None):
     """Pure selection plus exact custody; both drivers price their own final envelope.
 
-    No round flags, dispatch, publication or trace pruning belongs here.
+    No round flags, dispatch, publication or trace pruning belongs here. ``hand_over`` writes the parts that
+    supersede whole-checkout review rows before the seed is chosen (``materialize_change_parts``), so those rows
+    leave as host rows; the exact input, never that union, is what the record names and retains. A hand-over that
+    wrote parts is progress by itself; other host rows alone are not (a renewal would only retire its own record).
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
-    seed, left = renewal_seed(messages, usable_input=usable_input, density=density)
-    if not (left["tool_rows"] or left["covered_replies"] or left["restored_sources"] or left["projected_replies"]):
+    candidate = hand_over(list(messages)) if hand_over else messages
+    seed, left = renewal_seed(candidate, usable_input=usable_input, density=density)
+    if not (any(left[key] for key in ("tool_rows", "covered_replies", "restored_sources", "projected_replies"))
+            or len(candidate) > len(messages)):
         return messages, None
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     args = dict(category="context_checkpoints", source_id=hashlib.sha256(raw).hexdigest(), data=raw, extension="json")
@@ -371,8 +380,8 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     from ouroboros.main_context_authority import LATE_ANSWER_NOTES_NAME, PREDECESSOR_NOTES_NAME
     from ouroboros.mark_anchors import MARK_CHANGES_KIND
     from ouroboros.openai_responses_custody import responses_tool_unit_active
-    from ouroboros.review_history_view import (REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY,
-                                               obsolete_review_index_positions)
+    from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
+    from ouroboros.review_resident_rows import REVIEW_CONTEXT_INDEX_KEY, obsolete_review_index_positions
     first = next((i for i, row in enumerate(messages) if row.get('role') == 'user'), -1)
     newest = max((i for i, row in enumerate(messages) if i > first
                   and row.get(HOST_CONTEXT_KIND_KEY) == OWNER_WORDS_KIND), default=None)

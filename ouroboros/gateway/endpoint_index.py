@@ -152,6 +152,17 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/review-pool",
     "GET /api/claudexor/status",
     "GET /api/claudexor/maintenance/harnesses",
+    "GET /api/engine-connections",
+    "GET /api/engine-connections/ssh-hosts",
+    "POST /api/engine-connections/{name}/check",
+    "POST /api/engine-connections/{name}/disconnect",
+    "GET /api/engine-connections/{name}/catalog",
+    "POST /api/engine-connections/{name}/test-session",
+    "POST /api/engine-connections/{name}/preflight",
+    "POST /api/engine-connections/{name}/install",
+    "POST /api/remote-sessions/{invocation}/permission",
+    "POST /api/remote-sessions/{invocation}/release-copy",
+    "GET /api/update/remote-impact",
     "POST /api/claudexor/maintenance/operations",
     "GET /api/claudexor/maintenance/operations/{operation_id}",
     "POST /api/claudexor/maintenance/operations/{operation_id}/cancel",
@@ -445,7 +456,8 @@ HTTP_SHAPES: dict[str, Shape] = {
         f"200,202:TaskCancelResponse {_TASK_ERRORS}", "TaskCancelRequest",
         note="stop_action_id identifies one Stop; an exact retry joins a pending Stop; after teardown it may return 404; 202 = the Stop is recorded and still pending (graceful, or an immediate teardown not yet confirmed)"),
     "POST /api/tasks/{task_id}/hurry": Shape(f"200:TaskHurryResponse {_TASK_ERRORS}", "TaskHurryRequest"),
-    "POST /api/tasks/{task_id}/model": Shape(f"200:TaskModelResponse {_TASK_ERRORS}", "TaskModelRequest"),
+    "POST /api/tasks/{task_id}/model": Shape(
+        "200:TaskModelResponse 400,404,503:ErrorResponse 409:TaskModelRecipientRefusal|ErrorResponse", "TaskModelRequest"),
     "POST /api/tasks/{task_id}/owner-keep": Shape(f"200:OwnerKeepResponse {_TASK_ERRORS}", "OwnerKeepRequest",
                                                   note="keeps exactly this task's materials; status says what the answer could truthfully promise"),
     "POST /api/tasks/{task_id}/pause": Shape(f"200,202:TaskPauseResponse {_TASK_ERRORS}", "TaskPauseRequest"),
@@ -683,6 +695,44 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/claudexor/status": Shape(
         "200:ClaudexorStatusResponse|ClaudexorQuotaResponse", query="view include",
         note=f"passive read, never starts the engine; view=quota answers ClaudexorQuotaResponse; {_ENGINE}"),
+    "GET /api/engine-connections": Shape(
+        "200:EngineConnectionsResponse", query="runs", note="saved remote engines, this installation's last observation "
+        "of each and the stops Emergency Stop still owes there, plus a removed connection still owed one (removed); "
+        "runs (comma-separated run ids, at most 64) adds each one's recorded place and its own session, read by id; "
+        "no host is contacted and no token is returned"),
+    "POST /api/engine-connections/{name}/check": Shape(
+        "200:EngineConnectionCheckResponse 404:ErrorResponse", note="attach-only: reuses the live tunnel, else reads "
+        "the running engine's descriptor over SSH; never starts an engine; a refusal is 200 with ok false and its "
+        "typed code; it reads the SAVED row"),
+    "POST /api/engine-connections/{name}/disconnect": Shape(
+        "200:EngineConnectionDisconnectResponse 404:ErrorResponse", note="requests closure of the local tunnel only; "
+        "no stop request is sent to the engine or its runs; a removed row's name works too, one outside the connection-name grammar is 404"),
+    "GET /api/engine-connections/{name}/catalog": Shape(
+        "200:EngineConnectionCatalogResponse", note="sources, models, harnesses and that engine's own accounts through "
+        "an already open tunnel; offline is a state, not empty"),
+    "POST /api/engine-connections/{name}/test-session": Shape(
+        "200:EngineTestSessionResponse 400,404:ErrorResponse", "EngineTestSessionRequest", note="Add engine's test: one tiny read-only session "
+        "there through the ordinary remote start, with the owner's trust bound to the checked store; its answer or why not"),
+    "POST /api/engine-connections/{name}/preflight": Shape(
+        "200:EnginePreflightResponse", note="Claudexor's own read of an install there (claudexor remote preflight): "
+        "empty, installed or blocked; nothing is installed"),
+    "POST /api/engine-connections/{name}/install": Shape(
+        "200:EngineInstallResponse 400:ErrorResponse", "EngineInstallRequest",
+        note="Install Claudexor on an empty server after the owner's "
+        "explicit press for the preflight shown (claudexor remote install --digest), then the engine checked again "
+        "attach-only; installed is not running, signed in or trusted"),
+    "GET /api/engine-connections/ssh-hosts": Shape(
+        "200:SshHostsResponse", note="concrete Host aliases of ~/.ssh/config for Add computer; nothing is contacted"),
+    "POST /api/remote-sessions/{invocation}/permission": Shape(
+        "200:RemotePermissionResponse 400,409:ErrorResponse", "RemotePermissionRequest",
+        note="the owner's If MacBook Pro goes silent for one "
+        "running remote session, set at once on its engine; an owed stop or Panic refuses (409)"),
+    "POST /api/remote-sessions/{invocation}/release-copy": Shape(
+        "200:RemoteCopyReleaseResponse 409:ErrorResponse", note="lets go the files its record names now, so its host "
+        "copy may be removed once nothing else holds it; a record it cannot read or change is refused, nothing let go"),
+    "GET /api/update/remote-impact": Shape(
+        "200:RemoteImpactResponse", query="target", note="what a code change to target does to connected computers, "
+        "read before Restore, Replace or Update Apply is confirmed; the same report the door says in Main"),
     "GET /api/claudexor/maintenance/harnesses": Shape(
         "200:ClaudexorMaintenanceInventory 400,503:ClaudexorMaintenanceProblem", query="harness fresh checkLatest",
         note=f"passive; an engine refusal keeps the engine's status; {_ENGINE}"),

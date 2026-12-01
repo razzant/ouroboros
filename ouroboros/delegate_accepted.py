@@ -12,6 +12,9 @@ engine the invocation recorded and validates the engine's union:
 - ``turn_only``: an accepted thread turn with no retained command (run id or null; its enqueue error);
 - ``not_found``: this store's current partition holds no matching binding.
 
+A start on a remote engine is never read by its recorded body (that engine accepted the copy staged on its host): its
+own store answers by the start's task group and run folder instead (``remote_stops.locate_started``), in this union.
+
 Everything else is a typed gap: an engine that does not declare the route (``unsupported``, an old
 route's bare 404 and a build without durable turn reads, 501, too), a transport fault, a 503 or an
 answer missing its store identity (``unavailable``), a
@@ -95,6 +98,11 @@ def locate(gateway: Any, record: Dict[str, Any]) -> Lookup:
     if is_peer_ref(recorded_ref(record)) or is_peer_ref(getattr(gateway, "engine_ref", None)):
         return _locate_peer(gateway, key)
     thread_id = str(body.get("_thread_id") or "")
+    if getattr(gateway, "stages_workspace", False) and not thread_id:
+        # A remote engine accepted the copy staged on its host, never this body: its own store is read instead.
+        from ouroboros.remote_stops import locate_started
+
+        return locate_started(gateway, record)
     method, path = TURN_LOOKUP if thread_id else RUN_LOOKUP
     try:
         catalog = gateway.operations() if callable(getattr(gateway, "operations", None)) else []
@@ -315,6 +323,10 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     entry, shape = recovered_custody(drive_root, gateway, record, located.run_id, located.store_id)
     shape.update(facts or {}, accepted_start_lookup=located.outcome)
     bound = bind_started(drive_root, entry, shape=shape, exclusive=True, observed_state=located.state)
+    if bound.custody is not None and (bound.durable or bound.adopted) and getattr(gateway, "stages_workspace", False):
+        from ouroboros.remote_stops import grant_found  # its permission follows the found run: no second POST
+
+        grant_found(gateway, str(record.get("invocation_id") or ""), bound.custody.run_id)
     if bound.custody is not None and bound.adopted and not bound.durable:
         return bound.custody, {**receipt, "action": "accepted_start_adopted", "run_id": bound.custody.run_id,
                                "reason": "start_state_not_recorded"}
@@ -352,11 +364,19 @@ def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
         return None, receipt
     from ouroboros import delegate_custody as custody
 
+    named: Dict[str, Any] = {}
+    if getattr(gateway, "stages_workspace", False):  # a remote start: the job its own answer named is the one confirmed
+        from ouroboros.remote_deadline import accepted_job
+
+        job, _state, relation = accepted_job(error, str(getattr(gateway, "store_identity", "") or ""))
+        if relation == "foreign":  # another store's job: nothing of it is read or bound here
+            return None, {**receipt, "lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
+        named = {"accepted_job": job} if job else {}
     try:
         record = custody.invocation_record(drive_root, invocation_id) or {}
         if record.get("state") != "pending":  # a STARTED another reader bound, or no record: its own readers decide
             return None, {**receipt, "reason": f"invocation_{record.get('state') or 'unrecorded'}"}
-        held, read = recover(drive_root, gateway, {**record, "invocation_id": invocation_id},
+        held, read = recover(drive_root, gateway, {**record, "invocation_id": invocation_id, **named},
                              facts={"start_refusal": refusal})
     except Exception:  # a read that failed outright binds nothing; the start stays as unknown as before it
         log.warning("Accepted-start read behind the refused start of %s failed", invocation_id, exc_info=True)

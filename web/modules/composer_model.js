@@ -17,6 +17,11 @@
  * A pick that leaves the room on another model than it was arms this window: its next message is sent as new work on
  * that model (`newWork`), whatever work already runs here. The frame names only the saved choice's token; the host
  * assigns the model and tier from what is saved and says on the echo whether the message was taken so.
+ *
+ * A model on a server engine names its computer beside it, and its pick is saved with the owner's answer to what the
+ * server says goes there (recipient_disclosure.js): this room's or this chat's own consent, never Main's or a
+ * checker's, which stay in Settings. A room holding such a model without its own answer (a new room copies the model,
+ * never the answer) gives it by choosing that model again.
  */
 import { apiClient } from './api_client.js';
 import { fmt, tr } from './i18n.js';
@@ -28,6 +33,9 @@ import { sourceMark } from './model_source_mark.js';
 import { confirmChatUltrafast, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
 import { modalNotice } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
+import { openConfirmDialog } from './confirm_dialog.js';
+import { computerMarkHtml, computersOf, connected, engineOf } from './computers.js';
+import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import {
     MAIN_CHOICE, describeRoute, normalizeChoice, normalizeRoute, routeSource, sameRoute, sourceUnlisted,
 } from './chat_model_routes.js';
@@ -35,6 +43,14 @@ import {
 /** Whether two saved choices are one: both follow Main, or both name the same route. */
 export const sameChoice = (one, other) => one?.kind === other?.kind
     && (one?.kind === 'main' || sameRoute(normalizeRoute(one), normalizeRoute(other)));
+
+/** A room's sheet, the Main chat's included, says before the pick what a server engine's model carries for it (the
+ *  preview of the pick names the rest). */
+export const ROOM_SERVER_NOTE = 'On a server engine, this work\'s context can include other rooms\' memory; '
+    + 'checks of other rooms stay where they are.';
+/** Said instead while new work here has its own model on a server engine: a new room copies the model, never its
+ *  answer, and choosing that model again gives this room's own (`pick`). */
+export const ROOM_SERVER_OWN_NOTE = `${ROOM_SERVER_NOTE} Choose the current model again to confirm what goes there for new work here.`;
 
 /** Said instead of saving when this window is newer than the server it reached: nothing is sent there. */
 export const SERVER_OLDER = 'Ouroboros is running an older version than this window, so nothing was changed here. Finish the update or restart Ouroboros, then reload.';
@@ -44,15 +60,16 @@ export const CHAT_NOT_READ = 'This chat’s model is not read from Ouroboros yet
  * The capsule in its room's composer row. `save(body)` is the owner write (`apiClient.ownerChatModel`),
  * `saveTier(body)` the room's own processing tier (`apiClient.ownerChatProcessing`), `openSettings()`
  * Settings › Accounts and keys, `askTier(facts)` the question before the Main chat takes Ultrafast
- * (processing_choice.js), `onNewWork()` follows every change of what the next message would be sent as, `store` the
- * window's catalog store, `place(sheet, anchor)` the sheet's place above the row.
+ * (processing_choice.js), `askRecipients(options)` the shared dialog in which the owner answers what a pick of a server
+ * engine's model sends there (recipient_disclosure.js), `onNewWork()` follows every change of what the next message
+ * would be sent as, `store` the window's catalog store, `place(sheet, anchor)` the sheet's place above the row.
  * Returns `{ el, capsule, syncState(data), hasPendingSave, pendingSave, pick, chooseTier, newWork, open, destroy }`.
  */
 export function createModelControl({
     el, row, projectId = '', chatId = projectId ? null : 1, save = apiClient.ownerChatModel,
     saveTier = apiClient.ownerChatProcessing, openSettings = () => {},
     showToast = () => {}, refreshState = () => {}, onLayout, onSettled, onNewWork = () => {},
-    askTier = confirmChatUltrafast, store = modelCatalog,
+    askTier = confirmChatUltrafast, askRecipients = openConfirmDialog, store = modelCatalog,
     isStack = () => isStackLayout(), isCoarse = () => isCoarsePointer(),
     // Anchored to the row, as the hint is to its capsule: the composer under it never moves.
     place = (sheet) => bindPopoverPosition(sheet, { anchor: row, align: 'start' }),
@@ -64,12 +81,13 @@ export function createModelControl({
     el.setAttribute('aria-label', 'Model');
     el.dataset.known = 'false';
     // The head's words are written by render(): the mark, whose model this is, the model, and its tier when not Standard.
-    el.innerHTML = '<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog"><span class="chat-capsule-glyph" aria-hidden="true"></span><span class="chat-capsule-name"></span><span class="chat-capsule-value" data-i18n-skip></span><span class="chat-capsule-tier" data-i18n-skip hidden></span></button>';
+    el.innerHTML = '<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog"><span class="chat-capsule-glyph" aria-hidden="true"></span><span class="chat-capsule-name"></span><span class="chat-capsule-value" data-i18n-skip></span><span class="chat-capsule-tier" data-i18n-skip hidden></span><span class="chat-capsule-computer" hidden></span></button>';
     const head = el.querySelector('.chat-model-head');
     const glyph = el.querySelector('.chat-capsule-glyph');
     const name = el.querySelector('.chat-capsule-name');
     const value = el.querySelector('.chat-capsule-value');
     const tierWordEl = el.querySelector('.chat-capsule-tier');
+    const computerEl = el.querySelector('.chat-capsule-computer');  // the computer whose engine answers, beside the model
 
     // `main` is what Main the role is now (the state body's `main_route`), `choice` the room's own model for new work
     // (`projects[].model_choice`; the Main chat's is `main_chat.model_choice`) and `tier` its own processing tier
@@ -77,7 +95,8 @@ export function createModelControl({
     // `withheld`: the Main chat's saved Ultrafast names another model or account than its new work runs on now
     // (`main_chat.processing_withheld`), so its tier reads Default and the strip says why. `keepsChat`: whether the running server keeps the Main chat's own model
     // and tier apart from Main the role, which its state body says by carrying `main_chat` (null until one is read).
-    const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', withheld: false, keepsChat: null,
+    // `computers`: the state body's engines (computers.js `computersOf`, null until read), for the sheet's server note.
+    const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', withheld: false, keepsChat: null, computers: null,
         saving: null, tierSaving: null, lastOk: true, destroyed: false };
     // The scope each save names: a room by its id, the Main chat by `scope` (a body with neither is an older page's
     // write of Main the role, which the host refuses).
@@ -108,6 +127,9 @@ export function createModelControl({
     const tierOf = (route, { main = false, current = false } = {}) => (current ? resolved()
         : state.tier || resolvedTier({ follows: main, tiers: tiers() }));
     const describe = (route) => (route ? describeRoute(store.index(), route, { tier: resolved() }) : null);
+    // A server engine's computer by its saved name: as the state body names it now (a rename reaches it first), else as
+    // the window's catalog read named it (the list's words), else by its id; '' for a route on no server engine.
+    const computerName = (said) => (said?.computer ? engineOf(state.computers, said.computer)?.label || said.computerLabel || said.computer : '');
     // The account `route` runs on here: Main's own for what follows Main (its pin, '' for Auto, null until the
     // settings say which: then no account's word is taken), Auto for a room's own model (CLIENT_CONTRACT: a carried
     // model has no pinned account).
@@ -166,7 +188,18 @@ export function createModelControl({
         if (tierWordEl.textContent !== tierText) tierWordEl.textContent = tierText;
         tierWordEl.hidden = !tierText;
         el.dataset.tier = tier || 'default';
-        const facts = said ? { model: `${said.short}${tierText ? `, ${tierText}` : ''}`, source: said.sourceLabel } : null;
+        // The computer whose engine answers a server engine's model, by its saved name (a rename too), beside the model
+        // and in the head's name: the mark the list draws for it.
+        const computer = said?.computer || '';
+        const where = computerName(said);
+        if ((computerEl.dataset.computer || '') !== computer || (computerEl.dataset.computerLabel || '') !== where) {
+            computerEl.dataset.computer = computer;
+            computerEl.dataset.computerLabel = where;
+            computerEl.innerHTML = computer ? `<span class="chat-capsule-sep" aria-hidden="true">·</span>${computerMarkHtml(computer, { engines: [{ name: computer, label: where }] }, { size: 12 })}` : '';
+        }
+        computerEl.hidden = !computer;
+        const facts = said ? { model: `${said.short}${tierText ? `, ${tierText}` : ''}${where ? `, on ${where}` : ''}`,
+            source: said.sourceLabel } : null;
         head.setAttribute('aria-label', !facts ? 'Model for new work: not read yet'
             : isMain ? fmt(follows() ? 'Model for new work here and in new rooms: {model}, {source}. Set in Settings › Models.'
                 : 'Model for new work here and in new rooms: {model}, {source}.', facts)
@@ -205,8 +238,12 @@ export function createModelControl({
                 : tr('processing.scope.chat_helpers', 'for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
         return `${state_} · ${scope}`;
     }
+    // Whether a route's accounts are a subscription's own, this computer's or a server engine's (a pin names one of them).
+    const subscribed = (route) => /^(subscription|remote):/.test(routeSource(route));
+    // Whether new work here has its own model on a server engine (never one it follows Main to).
+    const ownRemote = () => !follows() && Boolean(shown()) && routeSource(shown()).startsWith('remote:');
     // Whether new work here runs pinned to a named subscription profile (never while its pin is Auto or not read).
-    const profiled = () => { const route = shown(); return Boolean(route && routeSource(route).startsWith('subscription:') && accountOf(route)); };
+    const profiled = () => { const route = shown(); return Boolean(route && subscribed(route) && accountOf(route)); };
     const tierView = () => ({ choice: state.tier, resolved: resolved(), busy: Boolean(state.tierSaving),
         scope: scopeWords(), ...tiersOf(shown()) });
     // The Main chat's Ultrafast asks first: for the route the sheet shows, with what the tier follows there, what
@@ -222,12 +259,14 @@ export function createModelControl({
         const fromSheet = sheet;
         const route = shown();
         if (!route) return null;
-        // This source's endpoints, never another's (the price below is theirs), and the settings that name Main's
-        // account and each connection's revision.
-        await Promise.all([store.readDetail?.(route), store.readConnections?.()]);
+        const subscription = subscribed(route);
+        // This source's endpoints, never another's (the price below is theirs), the settings that name Main's account
+        // and each connection's revision, and for a server engine's model that computer's own catalog: the accounts
+        // and tiers it serves, never this computer's.
+        await Promise.all([store.readDetail?.(route), store.readConnections?.(),
+            routeSource(route).startsWith('remote:') ? store.readRemoteSources?.() : null]);
         if (state.destroyed || sheet !== fromSheet || !sameRoute(route, shown())) return null;
         const said = describe(route);
-        const subscription = routeSource(route).startsWith('subscription:');
         // The profile's name where the route has accounts (null: its pin is not read), '' where it has none.
         const bound = () => ({ account: subscription ? accountOf(route) : '', revision: store.revisionOf?.(route) ?? '' });
         const first = bound();
@@ -237,7 +276,8 @@ export function createModelControl({
         }
         const here = tiersOf(route);
         closeSheet({ focus: true });  // the question opens alone
-        const yes = await askTier({ model: said?.short || '', source: [said?.sourceLabel, here.accountLabel].filter(Boolean).join(' · '),
+        // A server engine's model is asked for on that computer, by its name: its accounts are that computer's own.
+        const yes = await askTier({ model: said?.short || '', source: [said?.sourceLabel, computerName(said), here.accountLabel].filter(Boolean).join(' · '),
             follows: first.account ? 'profile' : subscription ? 'auto' : first.revision ? 'api' : '', account: first.account,
             explain: here.explain('ultrafast'), priceSaid: Boolean(here.priceOf('ultrafast')), doc });
         if (!yes || state.destroyed) return null;
@@ -259,7 +299,11 @@ export function createModelControl({
         el.dataset.disabled = 'true';
         state.saving = (async () => {
             try {
-                const reply = await save(scoped(choice));
+                // A model on a server engine: the server names what goes there and the owner answers on this same write
+                // (recipient_disclosure.js), for this room or this chat alone; Cancel saves and arms nothing.
+                const sent = scoped(choice);
+                const reply = await withRecipients((answer) => save(answer ? { ...sent, [CONFIRMATION_FIELD]: answer } : sent),
+                    { ask: (preview) => confirmRecipients({ preview, dialog: askRecipients, doc }) });
                 if (state.destroyed) return false;
                 if ((reply?.project_id || '') !== projectId) throw new Error('The answer belongs to another room.');
                 const saved = reply?.model_choice;
@@ -272,7 +316,8 @@ export function createModelControl({
             } catch (error) {
                 if (state.destroyed) return false;
                 state.lastOk = false;
-                showToast(error?.message || 'Could not change the model.', 'error');
+                if (error?.declined) showToast('Nothing was changed.', 'info');
+                else showToast(error?.message || 'Could not change the model.', 'error');
             } finally {
                 state.saving = null;
                 if (!state.destroyed) {
@@ -287,11 +332,14 @@ export function createModelControl({
         return state.saving;
     }
     /** One pick from the sheet. A row is always that route, Main's model now included; the row current now changes
-     *  nothing, so the room keeps what it has (a room that follows Main keeps following it). */
+     *  nothing, so the room keeps what it has (a room that follows Main keeps following it). Its own model on a server
+     *  engine is the exception: chosen again, the same choice is saved again, so the server asks for this room's own
+     *  answer when it has none (a new room copies the model, never the answer); it stays the choice and arms nothing. */
     function pick(route) {
         if (state.saving || state.destroyed || !normalizeRoute(route)) return undefined;
-        if (sameRoute(route, shown()) || serverOlder()) return undefined;
-        haptic('tick');  // another model, chosen by a press (haptics.js)
+        const again = sameRoute(route, shown());
+        if ((again && !ownRemote()) || serverOlder()) return undefined;
+        if (!again) haptic('tick');  // another model, chosen by a press (haptics.js)
         return saveChoice({ kind: 'model', model: route.model, use_local: route.use_local });
     }
     /** The room's own tier ('' = Default) for its new work. It moves nothing else and arms no new work. */
@@ -341,8 +389,16 @@ export function createModelControl({
         head.setAttribute('aria-expanded', 'true');
         el.dataset.sheetOpen = 'true';
         row.dataset.ownerSheet = 'true';
+        // A room, the Main chat included, with a connected server engine says before the pick what a model there
+        // carries (the preview of the pick names the engine and asks when it is not confirmed yet) and, while its own
+        // model is there, how its own answer is given.
+        const serverNote = (state.computers?.engines || []).some(connected) ? doc.createElement('p') : null;
+        if (serverNote) {
+            serverNote.className = 'model-sheet-note';
+            serverNote.textContent = ownRemote() ? ROOM_SERVER_OWN_NOTE : ROOM_SERVER_NOTE;
+        }
         sheet = openModelSheet({
-            anchor: row, label: isMain ? 'Model for new work here and in new rooms' : 'Model for new work here', doc, place,
+            anchor: row, label: isMain ? 'Model for new work here and in new rooms' : 'Model for new work here', doc, place, head: serverNote,
             stack: isStack, coarse: isCoarse, returnFocus: head,
             list: {
                 store, main: () => state.main, current: shown, mainRow: false, tierOf, lead: followNote,
@@ -389,10 +445,12 @@ export function createModelControl({
     return {
         el,
         capsule: control,
-        /** One `/api/state` body (or a room's own read): what Main is now and this room's own model and tier. A save
-         *  in flight answers for itself; a body without a field keeps what was last read. */
+        /** One `/api/state` body (or a room's own read): what Main is now, this room's own model and tier, and the
+         *  server engines (`computers`). A save in flight answers for itself; a body without a field keeps what was
+         *  last read. */
         syncState(data) {
             if (state.destroyed || !data) return;
+            if (data.computers !== undefined) state.computers = computersOf(data);
             if (data.processing_tiers) store.adoptTiers?.(data.processing_tiers);
             // A whole state body names Main's route; the server that also keeps the Main chat's own choice names it.
             if (isMain && data.main_route) {

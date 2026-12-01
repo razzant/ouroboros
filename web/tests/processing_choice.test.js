@@ -270,6 +270,22 @@ test('a question is asked for one binding: the route, its account, and the store
     assert.notEqual(tierBinding(null, ASTRA, ''), tierBinding(null, ASTRA, null), 'Auto and an unknown pin are told apart with no catalog at all');
 });
 
+test('a named server confirmation uses only that server’s exact account and model observation', () => {
+    const remote = route('claudexor@build::codex=gpt-6-astra');
+    const said = (store, modes = ['ultrafast']) => buildModelIndex({
+        catalog: { store_id: 'this-computer' }, remoteEngines: [{ name: 'build', state: 'connected', store_id: store,
+            sources: [{ id: 'codex', processingPreferences: CEILING,
+                account_tiers: [{ profile_id: 'work', fingerprint: 'server-fp', modes: { 'gpt-6-astra': modes } }] }] }],
+    });
+    const read = said('server-store');
+    assert.equal(tierSupport(read, remote, 'ultrafast', { account: 'work' }), 'listed');
+    const binding = [remote.model, false, 'work', 'server-store', 'server-fp'];
+    assert.deepEqual(JSON.parse(tierBinding(read, remote, 'work')), [...binding, 'listed']);
+    assert.deepEqual(JSON.parse(tierBinding(said('server-store', []), remote, 'work')), [...binding, 'unknown']);
+    assert.equal(tierBinding(said(''), remote, 'work', read), '', 'another read does not lend a server this observation');
+    assert.equal(tierBinding(read, remote, 'other'), '', 'another profile is not the shown one');
+});
+
 test('a role\'s Processing in Settings offers the same tiers for its route, an uncertain one worded so, the stored one always', () => {
     const base = ['standard', 'fast', 'economy'];
     const said = (answers) => ({ supportOf: (tier) => answers[tier] || 'unknown' });

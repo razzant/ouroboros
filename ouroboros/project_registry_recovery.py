@@ -46,6 +46,8 @@ _NO_DIRECTORY_LOCK = _NO_LINK | {errno.ENOLCK, errno.EBADF, errno.EACCES, errno.
 _EXCHANGE_PARTNER = ".projects.registry-writer"
 _EXCHANGE_MARKER = ".project-registry-writer"
 _HELD = contextvars.ContextVar("project_registry_writer", default=None)
+# Additive schema: unstamped rows are version 0; reconstructed rows may lack
+# optional provenance fields, whose defaults must remain compatible.
 SCHEMA_VERSION = 2
 
 

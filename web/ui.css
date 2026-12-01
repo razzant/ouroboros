@@ -976,6 +976,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      (confirm_dialog.js and the dialogs drawn on these classes): one veil, one backed box clear of the bars, a head, a
      scrolling body and a foot that is a primary slot. A dialog's own class sets its width and its body (the secret
      form keeps its opaque reading backing); a page never repaints the veil or the box.
+   - .recipient-engine .recipient-checker — what a change would send to a server engine, and where Safety checks it
+     (recipient_disclosure.js, drawn in the shared confirm dialog): long addresses and ids wrap inside their box.
+     A page composes them and adds no recipe of its own.
    - .ui-hint .ui-hint-body .ui-hint-line .ui-hint-rule .ui-hint-fact .ui-hint-word .ui-hint-action .ui-hint-host — what a control
      says about itself (ui_hint.js), above it and out of the flow, so showing, rewording or hiding it moves nothing.
    - .ui-hit-area — a small control's reach under a finger, out to the touch minimum: the shared control families have
@@ -1566,6 +1569,7 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
     line-height: var(--line-meta);
 }
 .ui-field-inline { flex-direction: row; align-items: center; flex-wrap: wrap; }
+.recipient-engine, .recipient-checker { min-inline-size: 0; overflow-wrap: anywhere; }
 /* A box or radio and its words: the words wrap beside the box, which sits on their first line (--checkbox-line). */
 label.ui-field-inline:has(> :is(input.ui-radio, input.ui-checkbox)) {
     display: grid;

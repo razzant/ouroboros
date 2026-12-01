@@ -136,8 +136,11 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # before buying an early look. Only those four strings changed from 263fd1d7….
     # #4511: the reviewed-commit contract both aliases share ends with one sentence naming code_review_allowance on
     # review outcomes and read-only readbacks. That sentence is the only change from a5f5cf95….
+    # One review history per work (31f085d86): review_rebuttal, which both aliases share, adds that every later code
+    # review of this task reads it, whichever copy or checkout it reviews. That description is the only change from
+    # 5b923344….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "5b92334488a87d98847454b56c47a10be36680038f2e81bffeeffd56f24decf3"
+        "c3337f718e93904aec0499b2f6d6740796bf1870c74ce02e51fb22649afa7578"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

@@ -8,7 +8,9 @@ patch, ``closed`` after). A pending start is the owner-held ``custody_open`` row
 reader needs without a run (the nudge stamp, a blocked attempt, patch verdicts) are the
 ``custody_marks`` row of the task. Closing a run also owes an addressed terminal-result
 refresh; its receipt travels in ``delegated_runs`` until that refresh lands. A retained output
-that lands after its run settled owes that receipt again (#1573): the receipt publishes it.
+that lands after its run settled owes that receipt again (#1573): the receipt publishes it with the
+local copy of the run's remote facts (``fact_snapshot``) its row pins, and that copy alone when its
+collection records it later.
 
 ``publish`` is ONE ``BEGIN IMMEDIATE``: the reduced rows and the event's outbox row commit
 together with its append ordinal and first-request/last-start invocation projection;
@@ -30,6 +32,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros import store
 from ouroboros.delegate_documents import DOCUMENT_IMPORT_TYPES, fold_document_import, opens_release
+from ouroboros.delegate_pending import OPEN_FACT_TYPES, open_facts
 from ouroboros.utils import append_jsonl
 
 log = logging.getLogger(__name__)
@@ -82,6 +85,7 @@ def collection_pending(entry, root=None) -> bool:
 
 def _held(entry) -> bool:
     return (not entry.settled or entry.project_owned or collection_pending(entry)
+            or ((entry.engine_ref or {}).get("kind") == "remote" and not entry.remote_copy_retired)  # its host copy
             or (entry.mode != "plan" and (entry.snapshot_id or (entry.resource_ref.get("workspace_kind") == "directory"
                                       and entry.resource_ref.get("strategy") == "copy"))
                 and not entry.patch_disposed))
@@ -647,12 +651,19 @@ def snapshot(root, closed: bool = True):
     return {"state": state, "pending": current_rows(root, invocations), "current": True}
 
 
+def _gained_fact_snapshot(before: Optional[Dict[str, Any]], entry: Any) -> bool:
+    """Whether the event just gave the run's collection receipt a local copy of its remote facts it did not hold
+    (``delegate_output.recorded_engine_locator`` publishes its folder beside the answer)."""
+    held = ((before or {}).get("collection_attempt") or {}).get("fact_snapshot")
+    now = (getattr(entry, "collection_attempt", None) or {}).get("fact_snapshot")
+    return isinstance(now, dict) and now != held
+
 
 def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Dict[str, Dict[str, Any]],
             pending=None) -> str:
     """Apply ONE event to the rows it touches (``state`` holds the decoded runs the caller
     loaded; a PROJECT_RETIRED needs its project's siblings, a STARTED its invocation row).
-    Returns the owner whose closing receipt a late retained output re-owed ("" otherwise)."""
+    Returns the owner whose closing receipt a late retained output or fact mirror re-owed ("" otherwise)."""
     from ouroboros import delegate_custody as c
     from ouroboros import delegate_invocation as inv
 
@@ -692,9 +703,11 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
             state[rid].request_event = dict(request)
             group = request.get("billing_group")
             state[rid].billing_group = dict(group) if isinstance(group, dict) else {}
-    # A retained output (its canonical ``source``) staged after the run settled: only the closing
-    # receipt publishes it, and an earlier refresh may already have acknowledged that receipt.
-    late = rid if kind == c.OUTPUT_SPILLED and event.get("staged") and isinstance(event.get("source"), dict) else ""
+    # A retained output (its canonical ``source``) staged after the run settled, with the local copy of its remote
+    # facts its row pins, or that copy alone as its collection records it after that: only the closing receipt
+    # publishes either, and an earlier refresh (the output's own) may already have acknowledged that receipt.
+    late = rid if (kind == c.OUTPUT_SPILLED and event.get("staged") and isinstance(event.get("source"), dict)
+                   or _gained_fact_snapshot(before.get(rid), state.get(rid))) else ""
     owed = ""
     for run_id, entry in state.items():
         facts = vars(entry)
@@ -718,6 +731,10 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
             continue
         txn.delete_row(name, key)  # a closed duty takes the uses linked to it along
         txn.conn.execute("DELETE FROM obligations WHERE set_name=? AND id>=? AND id<?", (_USES, *_use_range(key)))
+    if iid and not rid and kind in OPEN_FACT_TYPES:  # the open invocation's own incident or remote phase
+        open_row = txn.get_row("custody_open", f"invocation:{iid}")
+        if open_row is not None and (updated := open_facts(open_row, event)) != open_row:
+            txn.put_row("custody_open", f"invocation:{iid}", updated)
     closing = (kind == c.STARTED or (kind in (c.START_UNSENT, c.START_FAILED) and event.get("definite") is True
                and not (kind == c.START_FAILED and event.get("pre_admission_rejected") is True
                         and (invocation_row or {}).get("state") != "failed_definite")))
@@ -853,9 +870,10 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
                                            settled_holders, still_pending)
 
     owed, changed = "", []
-    from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, PROJECT_RETIRED, SETTLED, START_FAILED,
-                                            START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED, TERMINAL_STATES)
-    from ouroboros.delegate_pending import pending_invocations
+    from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, OUTPUT_SPILLED, PROJECT_RETIRED, SETTLED,
+                                            START_FAILED, START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED,
+                                            TERMINAL_STATES)
+    from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
     from ouroboros.execution_domain import registration_engine
     # Keep the canonical reference, never a replay-authorizing copy of its body.
     pending = pending_invocations(root, [event], materialize=False) if event.get("type") == START_REQUESTED else None
@@ -870,6 +888,8 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
                 if int(txn.meta("schema_version") or 1) >= store.SCHEMA_VERSION:
                     if not event.get("event_id") or txn.get_row(inv.EVENTS, str(event["event_id"])) is None:
                         if event["type"] == START_RISK_ACCEPTED and not still_pending(txn, event):
+                            return False
+                        if not remote_phase_admits(txn, event):  # one end of a remote staging: the first commit wins
                             return False
                         if event["type"] == START_FAILED and event.get("pre_admission_rejected") is True:
                             from ouroboros.delegate_continuation import can_settle_pre_admission_rejection
@@ -923,20 +943,21 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
         for tree in changed:
             recovered_writer_changed(root, tree)
     flush_outbox(root)
-    if owed:
-        _refresh_owed_receipt(root, owed)
+    if owed:  # the refreshed receipt names its cause: the spill, or the attempt that recorded the facts' folder
+        _refresh_owed_receipt(root, owed, "output_spilled" if event.get("type") == OUTPUT_SPILLED
+                              else "fact_snapshot_recorded")
     return True
 
 
-def _refresh_owed_receipt(root, task_id: str) -> None:
-    """The addressed refresh of a receipt a late output re-owed, after COMMIT and outside any
-    transaction: a terminal owner publishes the output now; a running owner keeps the receipt
+def _refresh_owed_receipt(root, task_id: str, trigger: str = "output_spilled") -> None:
+    """The addressed refresh of a receipt a late output (or the folder of its run's remote facts) re-owed, after
+    COMMIT and outside any transaction: a terminal owner publishes it now; a running owner keeps the receipt
     until its terminal write. A failure leaves the committed receipt owed for the sweep and the
     boot backfill, and never turns the committed custody fact into a failed emit."""
     from ouroboros.delegate_terminal import refresh_terminal_reconciliation
 
     try:
-        refresh_terminal_reconciliation(root, task_id, trigger="output_spilled")
+        refresh_terminal_reconciliation(root, task_id, trigger=trigger)
     except Exception:
         log.warning("Custody post-commit bookkeeping failed for %s; its closing receipt stays owed",
                     task_id, exc_info=True)
@@ -1060,6 +1081,7 @@ def fold(rows) -> Dict[str, Any]:
     state: Dict[str, Any] = {}
     requests: Dict[str, Dict[str, Any]] = {}
     pending_ids: List[str] = []
+    opened: Dict[str, Dict[str, Any]] = {}  # each open invocation's own incident and remote phase (``open_facts``)
     refused: Dict[str, Dict[str, Any]] = {}
     marks_by_task: Dict[str, Dict[str, Any]] = {}
     owed: Dict[str, Dict[str, Any]] = {}
@@ -1089,6 +1111,8 @@ def fold(rows) -> Dict[str, Any]:
         if kind == c.START_REQUESTED and iid and iid not in requests:
             requests[iid] = row
             pending_ids.append(iid)
+        if iid in requests and not rid and kind in OPEN_FACT_TYPES:
+            opened[iid] = open_facts(opened.get(iid, {}), row)
         c._apply(state, row)
         for name, key, value in _owed_updates(row, state, owed.get):
             if name == _USES:
@@ -1128,7 +1152,7 @@ def fold(rows) -> Dict[str, Any]:
                        (requests[iid].get("task_id"), requests[iid].get("root_task_id")))
     return {
         "runs": {rid: (vars(entry), HELD if _held(entry) else CLOSED) for rid, entry in state.items()},
-        "open": {f"invocation:{iid}": {"request": requests[iid], **inv.decision_facts(invocations[iid])}
+        "open": {f"invocation:{iid}": {"request": requests[iid], **inv.decision_facts(invocations[iid]), **opened.get(iid, {})}
                  for iid in pending_ids},
         "refused": refused, "registrations": owed, "removals": removals, "removal_stamp": removal_stamp,
         "registration_uses": {key: use for uses in linked.values() for key, use in uses.items()},

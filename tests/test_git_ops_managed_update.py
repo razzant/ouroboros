@@ -485,8 +485,8 @@ def test_restore_is_not_undone_by_the_restart_that_follows_it(source_checkout):
 
 @pytest.mark.parametrize("keeper", ["managed_checkout_disabled", "unmanaged_checkout_kept", "managed_by_deployment"])
 def test_a_kept_checkout_drops_a_stale_stamped_identity_and_nothing_else(source_checkout, monkeypatch, keeper):
-    """A branch/SHA an earlier tree move stamped would outrank the live read of a kept checkout, so the keep clears
-    it without stamping an observed SHA or forgetting the smoke receipt; the deployment's own projection stays."""
+    """A branch/SHA an earlier tree move stamped no longer describes a kept checkout, so the keep clears it without
+    stamping an observed SHA or forgetting the smoke receipt; the deployment's own projection stays."""
     from ouroboros import config
     from ouroboros.gateway.state import _runtime_repo_identity
     from supervisor import git_ops_reset

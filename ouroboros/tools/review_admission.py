@@ -138,16 +138,25 @@ def triad_fit_note() -> str:
 
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
-                     subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None) -> tuple:
+                     subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None,
+                     limits=None, seat_history=True, votes=None, layer=None) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
     duplicated by the complete staged diff — full snapshots first, then unchanged
     diff context. Each api slot's limit uses its REAL window from Capability
     Evidence (a hardcoded 1M treated a 200K reviewer as 1M-capable and lost its
     whole review to a deterministic prompt-too-long 400), with sub-1M windows
     scaling their reserves so a small-window slot gets a fit-sized pack, not a
-    zero limit; the shared prompt is sized to the review QUORUM — the same SSOT
-    plan review uses — so one small slot degrades its OWN seat rather than
-    blocking the gate for the whole panel. Session rows are not constrained by
+    zero limit. Only the history rung is sized to the seats: other checkouts'
+    rounds go short when that lets a voting seat hold the request the whole
+    reading does not fit (``votes``, ``layer``: RA7F), or when the quorum needs
+    it, never for nobody's gain (Fable ND1/NF3, the lead's RA5F decision); every
+    subject rung, the settlement and the admission
+    keep the review QUORUM rule — the same SSOT plan review uses — so one small
+    slot degrades its OWN seat rather than shrinking the panel's evidence or
+    blocking the gate, and the degraded reasons name every seat the request it is
+    handed exceeds (``layer``: ``packet_request_tokens``, the constitutional head
+    and user turn beside the packet). A recalibrated window restarts the ladder from the whole reading
+    (``assemble.reset``). Session rows are not constrained by
     this pack at all (5.2/5.7): they retrieve with their own tools.
     ``compact_diff`` is a frozen subject's own -U0 rendering (a zero-argument
     callable); without it the rung re-captures the staged diff of
@@ -187,9 +196,30 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     # ``calibrated``: the input limit a first pass of this ladder already measured (its fallback rendering's retry
     # buys no second cold-density probe for the same route).
     slot_limits = None if calibrated is not None else {key: _slot_input_limit(index) for index, key in enumerate(keys)}
-    input_limit = calibrated if calibrated is not None else _rv._quorum_input_token_limit(keys, slot_limits)
+    input_limit = calibrated if calibrated is not None else packet_quorum_limit(keys, slot_limits, votes)
+    caps = slot_limits or limits or {}
     rung = (current_files_section, diff_text)  # the rendering the ladder is on: what a settled selection is measured in
     prompt, stable_prefix_len = assemble(*rung)
+    # Other checkouts' rounds go short first, before any subject evidence (the owner's words, task evidence, files,
+    # diff): kept when the quorum needs it or a voting seat then holds what the whole reading did not, else undone. An
+    # adviser never shortens the voters' reading (Carbon RA7F-F1a, Astra RA7F R7), and a seat "holds" the request it
+    # is handed, the disclosure's own ruler (Fable RA7F N1, Astra RA7F R2).
+    def request(text: str, stable: int) -> int:
+        return packet_request_tokens(text, stable, layer) if layer else estimate_tokens(text)
+    seats = [caps[key] for key in keys if key in caps and (not votes or key in votes[0])] if seat_history else []
+    whole, kept_for = estimate_tokens(prompt), []
+    whole_sent = request(prompt, stable_prefix_len) if seats else whole
+    if input_limit and (whole > input_limit or (seats and whole_sent > min(seats))) and getattr(
+            assemble, "shorten_history", None):
+        assemble.shorten_history("shortened_unfit" if len(api_models) == 1 else "shortened_packet")
+        short_prompt, short_prefix = assemble(*rung)
+        short_sent = request(short_prompt, short_prefix)
+        kept_for = [] if whole > input_limit else [cap for cap in seats if short_sent <= cap < whole_sent]
+        if whole > input_limit or kept_for or not getattr(assemble, "reset", None):
+            prompt, stable_prefix_len = short_prompt, short_prefix
+        else:  # no seat gains: the whole reading stays
+            assemble.reset()
+            prompt, stable_prefix_len = assemble(*rung)
     if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "compact_optional_evidence", None):
         assemble.compact_optional_evidence()
         prompt, stable_prefix_len = assemble(*rung)
@@ -198,19 +228,20 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         # whose route has no fresh witness gets ONE bounded probe on a slice of
         # this very prompt; a recorded witness re-sizes the slots once, then
         # the ladder below runs unchanged on the recalibrated limit.
+        from ouroboros.remote_recipients import seated_review
         from ouroboros.tools.review_helpers import DENSITY_PROBE_SAMPLE_CHARS
-
         # EVERY overflowing slot is probed (a list, not a short-circuit): the
         # quorum cap is the quorum-th largest slot cap, so one witness alone
         # leaves the other cold slots — and the shared prompt — where they were.
         prompt_tokens = estimate_tokens(prompt)
-        outcomes = [
-            density_probe_before_size_refusal(
-                ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review",
-                window_binding=bindings[index],
-            )
-            for index, m in enumerate(api_models) if prompt_tokens > slot_limits[keys[index]]
-        ]
+        outcomes = []
+        for index, m in enumerate(api_models):
+            if prompt_tokens > slot_limits[keys[index]]:
+                seat = slots[index] if slots else None  # the probe is this seat's own send, admitted by its row
+                with seated_review(seat):
+                    outcomes.append(density_probe_before_size_refusal(
+                        ctx, m, prompt[:DENSITY_PROBE_SAMPLE_CHARS], surface="triad_review",
+                        window_binding={**bindings[index], **({"model_role": seat.model_role} if seat else {})}))
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
         waiter = current_model_wait()
@@ -222,7 +253,13 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             bindings = [reviewer_window_binding(slot) for slot in slots]
         if "measured" in outcomes or route_changed:
             slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
-            input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
+            input_limit = packet_quorum_limit(keys, slot_limits, votes)
+            if getattr(assemble, "reset", None):  # what the new witness holds is judged from the whole reading again
+                assemble.reset()
+                return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo,
+                                        ctx=ctx, subject=subject, slots=slots, compact_diff=compact_diff,
+                                        calibrated=input_limit, limits=slot_limits, seat_history=seat_history,
+                                        votes=votes, layer=layer)
     if input_limit and estimate_tokens(prompt) > input_limit:
         fit_note = triad_fit_note()
         rung = (fit_note, diff_text)
@@ -249,7 +286,8 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.fallback()  # the governance selection that fit before (``GovernanceContext.fallback``), once
         assemble.fallback = None
         return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
-                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit)
+                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit, limits=caps,
+                                seat_history=seat_history, votes=votes, layer=layer)
     if input_limit and getattr(assemble, "settle", None):
         # The inline share was provisional; this rendering's own size settles it (``settled_by_fit``, #4419).
         from ouroboros.tools.governance_context import settled_by_fit
@@ -261,6 +299,19 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         assemble.settle(settled_by_fit(assemble.governance(), prompt_tokens, input_limit, measure))
         prompt, stable_prefix_len = assemble(*rung)
         prompt_tokens = estimate_tokens(prompt)
+    sent = request(prompt, stable_prefix_len)  # what each seat is handed (Astra RA6D D6)
+    if kept_for and not any(sent <= cap for cap in kept_for) and getattr(assemble, "reset", None):
+        # The settlement filled the request past every seat the history cut was kept for: that cut serves nobody, so the
+        # whole reading goes and the settlement fills beside it (Fable seat RA6D NF4).
+        assemble.reset()
+        return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
+                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit,
+                                limits=caps, seat_history=False, votes=votes, layer=layer)
+    below = [f"{key} ({cap} tokens)" for key, cap in caps.items() if cap < sent]
+    if below and input_limit and prompt_tokens <= input_limit and isinstance(getattr(ctx, "_review_degraded_reasons", None), list):
+        ctx._review_degraded_reasons.append(
+            f"triad_packet_seat_exceeded: the request sent is {sent} tokens (its packet {prompt_tokens}), above the "
+            f"input limit of {', '.join(below)}; each degrades its own seat")
     if not input_limit or prompt_tokens > input_limit:
         # The split imperative is structurally impossible for a managed
         # resolution — its terminal REPLACES the clause (never appends the
@@ -344,12 +395,57 @@ def drop_api_rows(row_plan: dict) -> dict:
     # already carries them — by the SAME indices, so a critic the author added
     # beside the pool stays an added (uncounted) seat after the drop.
     vectors += [key for key in ("parts", "session_tasks", "session_policies", "brief_shas", "additional",
-                               "processing_preferences", "session_accesses")
+                               "processing_preferences", "session_accesses", "engines")
                 if key in row_plan]
     for key in vectors:
         rows = list(row_plan.get(key) or [])
         filtered[key] = [rows[i] for i in keep if i < len(rows)]
     return filtered
+
+
+def packet_request_tokens(prompt: str, stable_prefix_len: int, layer: str) -> int:
+    """The estimated tokens of the request a packet seat is handed: the exact messages the fan-out sends
+    (``review_multi_model.triad_api_messages``: the constitutional head — BIBLE.md on a body review — the packet and
+    the user turn), so a disclosure never misses a seat the head and the turn push past its limit."""
+    from ouroboros.tools import review as _rv
+    from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
+
+    messages, _bible = triad_api_messages(prompt, stable_prefix_len, TRIAD_USER_TURN, layer=layer)
+    return _rv.estimate_tokens("".join(str(block.get("text") or "") if isinstance(block, dict) else str(block)
+                                       for message in messages for block in (
+                                           message["content"] if isinstance(message["content"], list)
+                                           else [message["content"]])))
+
+
+def packet_seats(row_plan: dict, api_indices: Sequence[int]) -> tuple:
+    """``(a ReviewSlot per packet row, votes)``. ``votes`` is ``(the packet rows that vote, the counted votes the
+    packet must supply)``: an adviser the author added beside the pool never sizes the voters' packet, and the counted
+    retrieving seats supply their own votes, so a packet voter with no usable input degrades on its own instead of
+    taking the quorum with it (Astra RA6D D7, D8; ``packet_quorum_limit``)."""
+    from ouroboros.review_records import ReviewSlot
+
+    extra, (retrieving, required) = list(row_plan.get("additional") or []), counted_retrieving_seats(row_plan, api_indices)
+    slots = [ReviewSlot(slot_id=row_plan["slot_ids"][i], model=row_plan["models"][i],
+                        session_profile=row_plan["session_profiles"][i], use_local=row_plan["use_local"][i],
+                        subagent_id=str((row_plan.get("subagent_ids") or [""] * len(row_plan["models"]))[i]))
+             for i in api_indices]
+    voters = [slot.slot_id for i, slot in zip(api_indices, slots) if not (i < len(extra) and extra[i])]
+    return slots, (voters, required - retrieving)
+
+
+def packet_quorum_limit(keys: Sequence[str], limits: dict, votes=None) -> int:
+    """The input limit ONE packet is sized to: the largest cap that still leaves the review quorum callable
+    (``quorum_input_token_limit``), counted over the packet rows that vote when ``votes`` (``packet_seats``) says
+    which they are and how many votes the packet owes after the counted retrieving seats. A packet that owes no vote
+    (the retrieving voters make the quorum, or only advisers receive it) is sized to its roomiest row, so every row
+    that can receive it does and each other one degrades on its own limit (Astra RA7F R6, Carbon RA7F-F1a)."""
+    from ouroboros.tools import review as _rv
+
+    if not votes:
+        return _rv._quorum_input_token_limit(keys, limits)
+    voters, need = votes
+    owed = sorted((int(limits.get(key, 0) or 0) for key in keys if key in voters), reverse=True) if need > 0 else []
+    return owed[min(need, len(owed)) - 1] if owed else max((int(limits.get(key, 0) or 0) for key in keys), default=0)
 
 
 def counted_retrieving_seats(row_plan: dict, api_indices: Sequence[int]) -> Tuple[int, int]:
@@ -482,7 +578,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.reference_books import BOOK_GROWTH_RULE, CHAPTER_BAND_RULE
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
-    from ouroboros.review_history import history_material
+    from ouroboros.review_history_brief import history_material
     from ouroboros.tools.review_brief_coupling import retrieving_material
     from ouroboros.tools.review_change import wave_label_material
     from ouroboros.tools.review_file_pack import pack_exclusion_note, pack_omission_note
@@ -584,7 +680,7 @@ def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_su
                               intent: Any, parts: Sequence[str], delegated: bool, model: str, slot_id: str,
                               session_profile: str = "", use_local: Optional[bool] = None,
                               task_evidence_section: str = "", drive_root: Any = None, task_id: str = "",
-                              source_root: str = "", review_words: Any = None) -> Tuple[str, dict]:
+                              source_root: str = "", review_words: Any = None, history_root: Any = None) -> Tuple[str, dict]:
     """ONE retrieving seat's two-part brief and its manifest, from the subject's
     frozen trees: the touched paths, the candidate tree identity and the
     change-relative required-source manifest are computed here, the text by
@@ -608,7 +704,7 @@ def retrieving_brief_for_seat(*, review_root: Any, governance_root: Any, path_su
         touched_manifest=touched_manifest(repo_dir, touched), touched_paths=tuple(path for _s, path in touched),
         layer=layer, checklist_section=checklist_section, parts=tuple(parts), delegated=delegated, model=model,
         slot_id=slot_id, session_profile=session_profile, use_local=use_local, task_id=task_id, source_root=source_root,
-    ))
+        history_root=history_root))
 
 
 BRIEF_PREPARATION_FAILED_EVENT = "review_brief_preparation_failed"
@@ -681,7 +777,8 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
                 session_profile=str(row_plan["session_profiles"][i] or ""), use_local=row_plan["use_local"][i],
                 drive_root=getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
                 task_id=str(getattr(ctx, "task_id", "") or "") or "commit_review",
-                source_root=source_root_for(ctx, task_evidence), review_words=review_words)
+                source_root=source_root_for(ctx, task_evidence), review_words=review_words,
+                history_root=frozen.spec.root if frozen is not None else target_repo)
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             from ouroboros.llm_claudexor import propagate_model_error
             propagate_model_error(exc)
@@ -699,7 +796,7 @@ def prepare_retrieving_seats(ctx: Any, row_plan: dict, models: list, row_routes:
             policy["native_data_root"] = manifest["native_data_root"]
         session_policies[i] = policy
         retrieving_manifests.append({"slot_id": str(row_plan["slot_ids"][i]), **{
-            k: manifest.get(k) for k in ("delivery", "parts", "diff_delivery", "diff_source", "first_send_chars",
+            k: manifest.get(k) for k in ("delivery", "parts", "diff_delivery", "diff_source", "history_views", "first_send_chars",
                                          "first_send_bound", "brief_chars", "governance_manifest", "repository_index",
                                          "sha")}})
     row_plan.update(session_tasks=session_tasks, session_policies=session_policies, brief_shas=brief_shas)
@@ -712,7 +809,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
                          coupling_history: Sequence[dict] = (), owner_words: str = "",
                          task_evidence_section: str = "", drive_root: Any = None, task_id: str = "",
                          source_root: str = "", coupling_only: bool = False,
-                         preflight_execution: Optional[dict] = None) -> dict:
+                         preflight_execution: Optional[dict] = None, attempts_root: Any = None) -> dict:
     """The brief ONE seat would receive for a frozen subject — pure over the
     subject, callable outside the gate (step R).
 
@@ -728,18 +825,18 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     retrieving seat), ``user`` the one user turn every seat opens with, ``sha``
     = ``{"brief", "change_prompt_sha", "coupling_brief_sha"}``.
     ``preflight_execution`` is the frozen test execution exhibit a gate wave renders; the
-    diff pulse is read from the subject's reading root exactly as the wave reads it.
+    diff pulse is read from the subject's reading root exactly as the wave reads it. A retrieving seat's paged and
+    history sources are stored under ``source_root``, by default the canonical ``drive_root`` the gate uses.
     """
     from ouroboros.review_ledger import seat_parts
     from ouroboros.tools import review as _rv
     from ouroboros.tools.review_brief_coupling import BriefIntent
     from ouroboros.tools.review_helpers import (
-        build_goal_section, build_rebuttal_section, build_scope_section, goal_with_author_questions,
-        review_history_brief, review_subject_pulse,
-    )
+        build_goal_section, build_rebuttal_section, build_scope_section, goal_with_author_questions, review_subject_pulse)
     from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
     from ouroboros.review_records import ReviewSlot
-    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_history import wave_preparation
+    from ouroboros.review_history_brief import history_choice, packet_reader, shortened
 
     def _field(name: str, default: Any = "") -> Any:
         if isinstance(seat, dict):
@@ -760,10 +857,14 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     goal_section = build_goal_section(goal_text, scope, commit_message, owner_words, execution, pulse)
     scope_section = build_scope_section(scope)
     rebuttal_section = build_rebuttal_section(review_rebuttal)
-    review_history = review_dispute_history(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root,
-                                            task_id=task_id)
-    history_section = review_history_brief(review_history, drive_root=drive_root,
-                                           repo_root=frozen_subject.spec.root, task_id=task_id)
+    # The task's one dispute, found as the gate prepares a new wave (cold: the ledger index and the task's own folder
+    # ``attempts_root``, its comparison computed); a prepared or paid history passes as it was given.
+    if not (isinstance(review_history, dict) and review_history.get("kind") == "review_dispute_history"):
+        review_history = wave_preparation(None, frozen_subject, review_history, drive=drive_root, own=attempts_root,
+                                          task=task_id, surface=str(frozen_subject.spec.surface or "change"))
+    choice = history_choice(review_history, drive_root=drive_root, repo_root=frozen_subject.spec.root, task_id=task_id,
+                            reader=packet_reader)  # the packet branch below; a retrieving seat builds its own readers
+    history_section = choice["whole"]  # every round whole unless the seat cannot hold them (A2_REWORK 12)
     model, slot_id = str(_field("model") or ""), str(_field("slot_id") or "")
     route = _field("route", None)
     delegated = str(getattr(route, "value", route) or "") == "agent_session"
@@ -782,7 +883,8 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
             checklist_section=checklist_section, commit_message=commit_message, intent=intent, parts=parts,
             delegated=delegated, model=model, slot_id=slot_id, session_profile=str(_field("session_profile") or ""),
             use_local=_field("use_local", None), task_evidence_section=task_evidence_section, drive_root=drive_root,
-            task_id=task_id, source_root=source_root, review_words=frozen_subject.review_words)
+            task_id=task_id, source_root=source_root or str(drive_root or ""),  # the gate's root by default (Astra RA4D)
+            review_words=frozen_subject.review_words, history_root=frozen_subject.spec.root)
         return {"system": text, "user": TRIAD_USER_TURN, "parts": list(parts), "sha": manifest["sha"],
                 "delivery": "retrieving", "manifest": manifest, "stable_prefix_len": 0}
     # A packet seat: the assembled change evidence, fit to the seat's window.
@@ -826,6 +928,11 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
         words_section = words.omission()
     if words_section:
         _assemble.compact_optional_evidence = _compact_words
+
+    def _shorten(reason: str) -> None:
+        nonlocal history_section
+        history_section, _assemble.shorten_history = shortened(choice, reason), None
+    _assemble.shorten_history = _shorten if choice["choice"] else None
 
     def _fallback():  # the older selection, with the words compaction undone: they may fit beside it whole
         nonlocal governance, words_section

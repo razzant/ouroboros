@@ -956,6 +956,11 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
                 and str(getattr(ctx, "_acceptance_pending_review_choice", "") or "") == "finish"):
             return _ready_first(ctx, llm_trace, running, hold) or _finish_pending(ctx, llm_trace, running, subject)
     if record is None and earlier is None and (required and (other is None or blocking) or running):
+        from ouroboros.deadline_utils import review_deadline_reserve_exhausted
+
+        if not running and not blocking and review_deadline_reserve_exhausted(ctx) is not None:
+            record_review_decision(llm_trace, "deadline_reserve", ctx=ctx)
+            return False
         decision, record = _owed_wave(ctx, content, llm_trace, hold, subject, collect, running, required=required, other=other)
         if decision is not None:
             return decision

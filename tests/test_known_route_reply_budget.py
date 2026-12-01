@@ -452,7 +452,7 @@ def test_a_fitted_round_asks_its_measurements_raised_reply_and_otherwise_what_it
 @pytest.mark.parametrize(("output_source", "basis", "kind", "expected"), [
     ("owner_ack", "fresh_route_usage", "total", 131_072),  # the plan's stated maximum on its typed total: the raise
     ("legacy_owner_ceiling", "fresh_route_usage", "total", 65_536),  # a legacy ceiling only lowers
-    ("owner_ack", "cold_estimate", "total", 65_536),  # an unmeasured input does not measure the larger reply's room
+    ("owner_ack", "cold_estimate", "total", 131_072),  # 1M total window leaves >850k room after COLD_START_TOKEN_DENSITY
     ("owner_ack", "fresh_route_usage", "input", 65_536),  # an input-only window leaves the larger reply's room unknown
 ])
 def test_the_measurement_plans_a_raised_reply_only_on_the_plans_own_proof(monkeypatch, output_source, basis, kind,

@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { createConsciousnessStep } from '../modules/onboarding_consciousness.js';
 import { onboardingSettingsDraft } from '../modules/onboarding_agents_step.js';
+import { startSeat } from '../modules/agent_computer_field.js';
 import { createSummaryStep } from '../modules/onboarding_summary.js';
 
 const BOOTSTRAP = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
@@ -18,14 +19,19 @@ const ACCESS = Object.fromEntries(BOOTSTRAP.contract.runtimeModes.map((mode) => 
 const PACKET = { enabled: true, items: [{ subagent_id: 'packet', review_eligible: true, delivery: 'packet',
     route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } }] };
 
+const seatsOf = (catalog, computers) => new Map((catalog?.items || []).map((row) => [row.subagent_id, startSeat(row, computers)]));
+
 /** A Summary over a draft: by default a fresh Codex-only setup (no API key), as Review & start reaches it. */
-function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer, local = [] } = {}) {
+function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer, local = [], computers } = {}) {
     const state = { agentsConnected: ['codex'], runtimeMode: 'advanced', modelAccounts: {}, modelContextWindows: {},
         mainModel: CODEX, lightModel: CODEX, totalBudget: 10, perTaskCostUsd: 5, ...draft };
-    const reads = () => ({ api: false, subscription: true, local: false, profile: 'openrouter', connected: SOURCES, sources: SOURCES,
-        draft: onboardingSettingsDraft({ state, providerFields: BOOTSTRAP.contract.providerFields, modelSlots: BOOTSTRAP.contract.modelSlots }),
-        catalog: SUBSCRIPTION.preview.available_subagents, agents: { snapshot: null, catalogKnown: false }, mainBinding: 'main-now',
-        ...read });
+    const reads = () => {
+        const held = { api: false, subscription: true, local: false, profile: 'openrouter', connected: SOURCES, sources: SOURCES,
+            draft: onboardingSettingsDraft({ state, providerFields: BOOTSTRAP.contract.providerFields, modelSlots: BOOTSTRAP.contract.modelSlots }),
+            catalog: SUBSCRIPTION.preview.available_subagents, agents: { snapshot: null, catalogKnown: false }, mainBinding: 'main-now',
+            ...read };
+        return { ...held, agents: { ...held.agents, seats: seatsOf(held.catalog, computers) } };  // as the wizard reads them from the editor
+    };
     const step = createSummaryStep({ contract: BOOTSTRAP.contract, state, consciousness: createConsciousnessStep(offer),
         localSlot: (slot) => local.includes(slot), accessLabel: (mode) => ACCESS[mode] || 'Advanced',
         keyWords: (key) => (key === 'openaiKey' ? ['Responses'] : []), reads });
@@ -49,7 +55,7 @@ test('the choices lead in the rail\'s order, then the Skills row and the limits;
         'every role Start saves, then the agents and the reviewers');
     assert.deepEqual(assignments[0], ['Main', 'Codex · gpt-test · Auto rotation · Processing: Route default (inherited)'], 'Main whole');
     assert.equal(assignments[2][1], 'Uses Light · Codex · gpt-test · Auto rotation · Processing: Route default (inherited)');
-    assert.equal(assignments[7][1], 'codex=gpt-test · Effort: Auto · Processing: Route default (inherited)');
+    assert.equal(assignments[7][1], 'codex=gpt-test · Computer: This computer · Auto rotation · Effort: Auto · Processing: Route default (inherited)');
     // The parts stand in that order in one card: the Skills row (the starter list's own) between the choices and the
     // limits, the disclosure last, closed, with a summary a keyboard reaches and a screen reader names.
     assert.match(html, /<div class="summary-card">\s*<div class="summary-card-rows" data-summary-part="choices">[\s\S]*<\/div>\s*<div data-starter-skills="row"><\/div>\s*<div class="summary-card-rows" data-summary-part="limits">[\s\S]*<details class="ui-disclosure summary-assignments" data-summary-assignments>\s*<summary>Models, agents and reviewers<\/summary>/);
@@ -140,6 +146,24 @@ test('Safety inherits account, processing and a user-set window only as far as i
         /Account: checker · Processing: Fast/, 'a Safety pin wins without changing the inherited tier');
 });
 
+test('each reviewer names the computer its seat runs on and its account or Auto, as the Agents editor reads the row', () => {
+    const entry = (id, route, extra = {}) => ({ subagent_id: id, review_eligible: true, route, ...extra });
+    const worker = (id, pin) => entry(id, { kind: 'agent_session', target_id: 'codex=gpt-test', ...(pin ? { credential_profile_id: pin } : {}) });
+    const catalog = { enabled: true, items: [worker('home', 'mac-pin'), worker('moved', 'mac-pin'), worker('auto'),
+        entry('key', { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' }, { effort: 'high' }),
+        entry('lane', { kind: 'api_model', target_id: 'claudexor@test-box::codex=gpt-test (local)', credential_profile_id: 'mac-pin' }),
+        entry('legacy', { kind: 'api_model', target_id: 'claudexor@old-box::codex=a::b', credential_profile_id: 'old-pin' })] };
+    const computers = { agents: { moved: 'test-box', legacy: 'kept-box' }, new_sessions: 'other-box' };
+    const tail = 'Effort: Auto · Processing: Route default (inherited)';
+    assert.equal(rows(summaryOf({}, { catalog }, { computers }).step.html(), 'assignments').at(-1)[1], [
+        `codex=gpt-test · Computer: This computer · Account: mac-pin · ${tail}`,  // its own pin, on this computer
+        `codex=gpt-test · Computer: test-box · Auto rotation · ${tail}`,  // a pin of this computer asks Auto on another
+        `codex=gpt-test · Computer: This computer · Auto rotation · ${tail}`,  // the default for new sessions seats no reviewer
+        'openai/gpt-5.6-sol · Effort: high · Processing: Route default (inherited)',  // a key names no computer and no account
+        `claudexor@test-box::codex=gpt-test (local) · ${tail}`,  // a local lane has neither facet, despite the head
+        `claudexor::codex=a::b · Computer: kept-box · Auto rotation · ${tail}`].join('; '));
+});
+
 test('the assignments open by themselves when a note starts asking to check them, and otherwise stay as the owner left them', () => {
     const owner = { open: true, isConnected: true, listener: null, addEventListener(type, fn) { if (type === 'toggle') this.listener = fn; } };
     const root = { querySelector: (selector) => (selector === '[data-summary-assignments]' ? owner : null) };
@@ -160,11 +184,27 @@ test('the assignments open by themselves when a note starts asking to check them
     Object.assign(state, { recoveryPrepared: true, recoveryMain: 'main-now', skipSubscriptionPresets: true });
     html = step.html();
     assert.match(html, /data-summary-assignments open>/);
-    assert.match(html, /<div class="wizard-inline-note" data-recovery-note>Automatic subscription presets were skipped\. Reviewers were assigned to Main\. Check the assignments/);
+    assert.match(html, /<div class="wizard-inline-note" data-recovery-note>Automatic subscription presets were skipped\. Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them\. Check the assignments/);
     assert.match(html, /data-recovery-note>[\s\S]*<div class="form-section" data-i18n-settings/, 'before the Language control');
     assert.match(rows(html, 'assignments').at(-2)[1], /automatic subscription preset skipped$/);
     state.recoveryMain = 'main-before';  // Main changed after the recovery
     assert.match(step.html(), /Main changed; reviewers keep the assignments shown above\./);
+});
+
+test('the recovery note is true of a fresh list moved onto Main and of a saved one it kept', () => {
+    const fresh = { enabled: true, items: [{ subagent_id: 'reviewer', review_eligible: true, route: { kind: 'api_model', target_id: CODEX } }] };
+    const kept = { enabled: true, items: [{ subagent_id: 'saved', review_eligible: true, route: { kind: 'agent_session', target_id: 'codex=gpt-saved' } }] };
+    const rest = 'Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.';
+    for (const [catalog, reviewer] of [[fresh, CODEX], [kept, 'codex=gpt-saved']]) {
+        const { step, state } = summaryOf({ recoveryPrepared: true, recoveryMain: 'main-now', skipSubscriptionPresets: true }, { catalog });
+        const note = () => step.html().match(/data-recovery-note>([^<]*)</)?.[1];
+        assert.ok(rows(step.html(), 'assignments').at(-1)[1].startsWith(reviewer), 'the list the note points at is the one Start saves');
+        assert.match(rows(step.html(), 'assignments').at(-1)[1], /^\S+ · Computer: This computer · Auto rotation · Effort: Auto/, 'and says where each of its seats runs');
+        assert.equal(note(), `Automatic subscription presets were skipped. Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them. ${rest}`);
+        state.recoveryMain = 'main-before';  // Main changed after Skip agent defaults: no list of either kind moves with it
+        assert.equal(note(), `Automatic subscription presets were skipped. Main changed; reviewers keep the assignments shown above. ${rest}`);
+        assert.doesNotMatch(note(), /assigned to Main|again|update them/);
+    }
 });
 
 test('late reads paint the live warning and its rows without re-opening a manually closed disclosure', () => {

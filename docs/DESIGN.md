@@ -169,10 +169,10 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   curve, `--ease-sheet`, for `--motion-open` (340 ms, coming in), `--motion-close`
   (280 ms, going out) or `--motion-fade` (180 ms: a menu, the work list, a section's page
   arriving beside its list, a strip's fill travelling to the new choice; what leaves eases
-  in); it moves by position, opacity and a small scale, never blur. Three folds change a
-  height: the capsule row and the reply strip on that curve, and a stack of notes between works,
-  whose height lands at once inside the reading write while its cards glide by position and opacity on
-  that same curve; its ledges are part of the card's own box. The handover between rooms
+  in); it moves by position, opacity and a small scale, never blur. Four folds change a
+  height: the capsule row, the reply strip and a record's box on that curve, and a stack of notes
+  between works, whose height lands at once inside the reading write while its cards glide by position
+  and opacity on that curve; its ledges are part of the card's own box. The handover between rooms
   keeps its own beat (`web/modules/shell_motion.js`); the expensive write of a change
   waits for its motion's end (`web/modules/motion.js`).
 - Where it lives: the values are `web/ui.css` tokens, dark in `:root` and light in
@@ -203,10 +203,11 @@ one walk the same path; its quantities are records in the style sheets (below), 
 4. **States.** Each place draws its reading, empty, partial and failed states in its own words, at the counts and the
    longest names real installations reach; what is unknown is said, never drawn as zero (principles 5 and 7).
 5. **Messages.** News is the toast, a place's state stays in the place, a decision is its question card or dialog (§4,
-   the channel table beside the notices rule).
+   the channel table beside the notices rule); what may cover what is in §10 "Layers and dismissal".
 6. **Frames.** A visible change is looked at before and after on the flows it touches (CONTRIBUTING's evidence); a
-   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line and the scale on
-   the finished screen; it judges nothing and blocks nothing.
+   frame nobody looked at verifies nothing. `devtools/ui_physical_checks.py` measures the band's line, the scale and
+   what a notice, a floating command, a menu or a sheet lies on, on the finished screen; it judges nothing and blocks
+   nothing.
 
 ### Quantities
 
@@ -551,8 +552,8 @@ Enter as a line break.
 ### Composer owner controls
 
 Each composer saves its room's **Model**, **Subagents**, **Context** and **Effort** through the owner endpoints,
-in that order after Ouroboros's picture, with Model first. Main supplies a one-time copy of Model (its tier too), Subagents and Effort to new
-Projects, whose Context starts at Max; later changes stay in their room. Until a room chooses a Model it follows Main
+in that order after Ouroboros's picture, with Model first. Main supplies a one-time copy of Model (its tier too), Subagents, Effort
+and saved Context to new Projects; later changes stay in their room. Until a room chooses a Model it follows Main
 and says so (name `Main`, value Main's model); a Main chat that follows Main gives a new room no model.
 Readback comes from Main state or the named Project, never another room. Saves apply
 to new participants; running work retains its choices through Resume. A refusal
@@ -580,7 +581,7 @@ returns plain ones there): the next Send is ordinary.
 and leaves with its room. From the top: the field (`Model or source`), while the room follows Main one line
 naming `Settings › Models`, Main's pin and a pick's effect (new tasks take it on Auto with its own window;
 running keep theirs), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
-offers the Main role, never agent sessions): one source's models at once, several under `All sources · Codex,
+offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph): one source's models at once, several under `All sources · Codex,
 OpenRouter + 7`. No row follows Main: every row is that route, Main's model included, and the one current now changes nothing.
 A row is one model through one source, however many accounts list it, never an account: the source, whether it is a
 subscription or paid by key (in its place the price a role's line says, §7, where the tier this pick
@@ -715,7 +716,9 @@ still attach, and a pointer that opens it from the field leaves the focus in the
 The dictation mic has a slot between the field and Send that takes no room until an
 engine is chosen. Contributed chips have a slot at the end of the capsule row that takes
 only the room the capsules leave (never a second line: the chips that do not fit fold
-into one "+N" whose list holds them) and steps aside with them.
+into one "+N" whose list holds them) and steps aside with them. A room has no engine choice of its own and the header
+no engine switch: a model a server engine answers says it after the model (`gpt-6.2-astra ·
+build-box`), never This computer, and yields last.
 
 ### The composer field
 
@@ -1082,11 +1085,9 @@ status sentence's or a composer chip's dot is its tone, §4).
   paused, pausing, stopped, unconfirmed, work in flight, a mode, a level, a setting
   value — is never amber; the fallback above is amber because the work then runs on a model nobody chose for it.
 
-In a Project row the mark owns one trailing column at a fixed x across rows, beside a pinned row's resting pin; while controls are drawn (hover, keyboard focus in the row, or on touch a focused ⋯ or the menu it opened) it gives way (a pinned row's time stays on hover), its words kept in the row's name. Ouroboros's card puts Main's mark at the same x, its count just before it. A deleting row draws only `Deleting…`, its
-census fact kept in the accessible name. The Projects have no header and no mark of their own: each row
-carries its own, and what waits for the owner in any of them also shows as the amber dot on Ouroboros's
-picture (§10 "Navigation"). An activity repaint keeps the row and menu
-nodes. A mark never carries a counter, percent or text animation.
+A Project row's mark ends with its time, on the end line of every row and Ouroboros's card (Main's count just
+before it), and gives way with the time to the row's drawn controls (§10), its words kept in its name; a deleting row draws only `Deleting…`, its census fact kept in the accessible name. An
+activity repaint keeps the row and menu nodes. A mark never carries a counter, percent or text animation.
 
 Enforcement: `web/tests/status_marks.test.js` pins the mapping and that only
 `status_mark.js` builds the anatomy and writes its shape and hue;
@@ -1737,6 +1738,17 @@ reading` returns to the passage left, reading its page again if it was let go, o
 to the present the reader was following. Navigation never changes the next message's
 recipient, opens another pane or manufactures activity.
 
+**A session on another computer** keeps confirmed engine policy apart from the local return receipt. Without confirmed permission, its file receipt remains visible, without session controls. Once one of a card's runs is
+elsewhere, each delegated row names the computer its recorded run names (never this computer by absence). Each session has
+its own Details, kept once it ended: `Runs on` (the server glyph and the computer, `stops no later than 18:53:07`,
+`deadline not confirmed yet`, an unknown state or refusal by its word), `If MacBook Pro goes silent` (`Stop after 15
+min` | `Finish on its own until 23:30`: the choice its engine confirmed; a press says `Applying…`, then why not or
+`Sent, not confirmed`; none once a Stop is asked), `Started by` and the files there (`size unknown`). `Let them go`
+confirms discard and names the loss of uncopied files. A stop time is conditional on the engine stopping every process; a group line
+promises what each does. While its computer is silent, a stop is unconfirmed or the engine is stopping it, its foot says
+so with the ring and the word (`Stop asked, not confirmed`, `Stopping`) and `Check status`, never colour alone
+(`web/modules/remote_sessions.js`). A Panic press marks only the sessions then known to it; a new session keeps its own controls.
+
 ### List editors
 
 A list editor is a section where the owner adds and edits entries in place: setup's roster and
@@ -2023,7 +2035,7 @@ Work a Panic stopped comes back only by choice: one System message, `Stopped by 
 
 One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture (on his card, for a Project's) turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
-A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, which scrolls in it when longer and opens at a rest moving no line read. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
+A confirmed answer/closure locks the card at once: the field, its notes and a stale waiting line leave their box to the record, so the press moves no line. At a rest the box opens where that moves no line read; shown, a box the record fits closes to it on the sheet curve first (at once under reduced motion), and a longer record scrolls in it. Main's copy shows its first result five seconds or more, then leaves unseen at rest; the Project card stays. Pending canonical delivery keeps the read-only form and a compact pending fact. Focus remains until the copy leaves, then goes to the next Main question or keyboard owner's composer without summoning a touch keyboard. History, reconnect and stale snapshots cannot resurrect settled forms; a settled pointer never mounts unless its delivery is owed. A question closed before first exposure publishes only its closed state; an old answer without delivery debt creates no new owner turn.
 
 Unavailable canonical refresh retains text, references and drafts but disables affected controls. Missing, failed or wrong-Project reads say `Status unavailable`; absent form text says `Open the original question for its text.` The chip opens the original; owned refresh retries.
 
@@ -3201,7 +3213,11 @@ and quota-wait offer the same grouped menu. A returned subscription appears in t
 keyboard focus and a tap keep their source by value as rows arrive. In order: Subscriptions · models,
 API keys (one per enabled, credentialed connection, e.g. “OpenRouter” or “OpenRouter · Claude credits”,
 then a disabled pointer to Accounts; a saved “(no key)”, “(off)” or “(removed)” choice stays selectable),
-and Agents · sessions where supported. Each field reads suggestions from its selected source; any model id
+and Agents · sessions where supported. Main's editor alone (and a room's Model) adds `Remote engines`, each trusted
+computer's own models named where they answer (`On build-box · Codex`), a disconnected one saying so, and under it
+`If build-box is unreachable, Main tries: …` from its fallbacks, or that Main's next turn is refused; the confirming
+sheet says the same. An agent's computer is its Engine field, never its source. A selection survives every catalog
+arriving late. Each field reads suggestions from its selected source; any model id
 can be typed. The composer's Model capsule searches across sources, naming each row's source; place and circle fields also use the whole list. The
 stored spellings (`provider::model`, `claudexor::source=model`,
 `harness=model`) are serialization authored by the editor: never required from
@@ -3248,10 +3264,15 @@ Stored or edited values remain intact.
 
 Review & start computes the skipped model and reviewer steps before showing
 Summary. After a failed automatic setup, an explicit recovery action prepares
-all reviewers on the selected Main model, including its account and processing
-choice. It is disclosed as one model for every review, not diversity.
-Summary shows it before a separate Start saves it; later manual edits stay
-authoritative. Completion without the automatic preset
+the reviewers. Its name says what it does (Skip agent defaults), never a result
+setup cannot know before the press; its note afterwards says what it did: it
+kept the reviewers of a saved agent list and otherwise chose the selected Main
+model for them, disclosed as one model for every review, not diversity. Summary
+shows the result before a separate Start saves it. For a session or a
+subscription model, a reviewer's row also names the computer it runs on and
+its subscription account (the pin, else Auto); a model paid by key or the
+local one names neither. Later manual edits stay authoritative. Completion
+without the automatic preset
 leaves later configuration to Settings. Summary leads with the first hour's choices, one row each in the rail's
 order: connections, Main by source and model (a pinned account too), Access, Consciousness where offered, Skills with
 Change, the limits; where a first state is to come its copy says Start also begins the first conversation. One
@@ -3372,6 +3393,43 @@ call or wake, to new tasks, after restart, on the local model's restart; while a
 values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
 network, turning automatic grants on and a removal ask first. An editor of several fields and the owner's rules
 keep their own Save.
+
+**Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
+Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this
+computer. Add engine stands in its list's head. This computer (`Built-in` with its engine's state as Accounts reads it),
+each saved server engine (one server glyph; `Ready · accounts for Claude Code and Codex`) and the engines not built
+(`Claudexor app`, `Your other Ouroboros`, a `Soon` chip, secondary ink, no door) are heads. `Ready` means Check found
+the engine fit for sessions, not just a tunnel (`Connected`) or a switched-off engine (`Off`). An enabled account is not a verified login. `Default engine for agents` is a separate strip under the order sentence, `Who
+decides where it runs: a request in chat first, then the agent, then Settings.`, which an agent's `Engine` field under Source repeats. Its Save applies the form and engine together or keeps both as a draft on refusal.
+Add engine checks a host from ~/.ssh/config or user@host: the connection, the engine and whether it keeps a deadline
+by stopping the session's Linux cgroup (else it refuses and names why), the accounts there; an empty server offers
+`Install Claudexor` under what Claudexor's own preflight read (address, machine, system user, version, folder),
+one press without admin rights, then Check. Only a Linux runtime with the default home and no running engine gets
+a start command. Check before sign-in; unread stays unknown. An interrupted install reports known facts and offers Check again.
+Then `What a session there receives` with its recipient as Check proved it (user@host and the engine's store), `I
+trust <name> with this`, a test session, and `Add engine` once it answered; the trust is bound to that store and
+covers agents' sessions: their memory can include other rooms', and the card says that Main, a room's or a work's own
+model and the roles that follow Main send there only what is confirmed when they are chosen. An engine's page: `Accepts new
+sessions`, its state with Check, Accounts there, `What goes there` (its `Review what goes there` shows what Main and
+the roles that follow it already route there with no consent, and confirms it), its connection fields, Disconnect and Remove
+(`web/modules/settings_engine_connections.js`, `settings_computers.js`).
+
+**What goes to a server engine** (`web/modules/recipient_disclosure.js`; rules: `ouroboros/remote_recipients.py`) is
+said before it is saved, in the server's own words, never a guess of the page, and only what this change starts
+sending. Each recipient is a head (label · user@host · engine home), `Provider there: <source>` and `Engine store
+…xxxxxx`, a native disclosure that shows the whole store ID; then one line per thing that starts going there (Main
+with the rooms that follow it now, a role with no model of its own, a room, this work's role or its checks) and what
+it carries. Main's `Change Main` sheet carries it under the route's facts; elsewhere the shared confirm dialog (`What
+goes to a server engine`) asks: a room's pick, a work card's model and a wait card's switch (`Confirm and switch`),
+the first-run Start, a Settings save, a trust, a role returning to following Main. When Safety's checks would move
+there, `Where Safety checks actions` offers `Keep the checker it has now · <model>` and `Send its checks there too`,
+each only where it is open (else disabled, its reason under it), with what is known of that checker (set here,
+missing, or unknown); a checker on a server stays only while its checks are confirmed there, and Main's sheet saves
+`Send` through Safety's own owner settings. With neither open the dialog only explains and OK saves nothing.
+Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
+changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
+server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other
+rooms stay where they are.`; its confirmation names that room alone.
 
 **More and Advanced.** A page's rare rows fold under one `More` that names what it holds; what an install rarely
 changes is Host computer › Advanced. One word names one thing on a page. Search (the one search field, §3) is literal
@@ -3673,31 +3731,35 @@ feeds the shell gate, so a new page is a registry row and its module, checked at
 The column reads from the top: Find a project, with + (New project) at the end of its row, the column's first row:
 on a Mac the traffic lights' row, past the lights where that row has room for it; in the drawer beside its ×. Then Ouroboros's card, which is Main (its picture, with one 7 px amber dot on its rim
 while a Project in the list waits for the owner, the card's words for readers saying so, its name with a quiet `Main Chat`,
-Main's count and its room's mark in the Project rows' mark column, and under them what Main is doing now, nothing
-while it rests), in the Ouroboros voice: the strong crimson while Main is where you are, else the voice's calm note
-tint; then the Projects, the column's only scroller, down to the version
+Main's count and its room's mark on the rows' end line, and under them what Main is doing now, nothing while it rests;
+on a narrow card the work takes `Main Chat`'s place, keeping that label for readers and the height at two lines), in the
+Ouroboros voice: the strong crimson while Main is where you are, else the voice's calm note tint; then the Projects,
+the column's only scroller, down to the version
 (no heading, collapse or unread total). Outside the column, at its start, the rail (the room or the drawer's column
 gives its width): Circles, Files and Widgets at its top, Dashboard and Settings at its foot, each a glyph whose word
 is its accessible name, chosen in the strong crimson. The version is the column's one-line foot under the Projects
-in the meta ink: the number on the Project names' line, the check's glyph, its answer or the Update
-indicator (§4) beside it; a version too long for the column ellipsizes, the check's name whole. Where the rail's
-controls do not fit, the rail scrolls with the sidebar so keyboard focus can reach its foot. Extensions opens through
-Settings › Extensions (the Connections group), Settings chosen meanwhile. The version is the update check (no Check
-button; its glyph turns as it checks), its answer a tick or a warning in that glyph's place, a failure's reason its
-tooltip and description, on touch Updates' check. The Update indicator or an install with no check leaves it plain. A Project row is two
-lines: the name and its time, then one line with the row's mark (a name with no such line may take both): the
-opening words of the question that waits for the owner, or the sentence that says what waits where it has no words
-of its own (an action only the owner can take, an answer whose delivery is unknown), else what its work is doing;
-the row's name for readers ends with the same words. The list stands beside the room and is never louder than the
-room's own text: a name is the meta ink at the regular weight, its line the secondary ink, or the primary ink of
-the room's own text while it says what waits for the owner, and only the chosen row is strong. Its menu opens
-from its ⋯ (a fine pointer), a right-click, Shift+F10 or a long press; it first says the row's state as its mark
-and words, then offers Pin or Unpin; pinning neither opens nor reads it. Its Working folder… shows and repairs
+in the meta ink, the number on the Project names' line, and the update check (no Check button): beside it the check's
+glyph turns as it checks, its answer a tick or a warning in that glyph's place, a failure's reason its tooltip and
+description (on touch Updates' check); the Update indicator (§4) or an install with no check leaves it plain. A version too long for
+the column ellipsizes, the check's name whole. Where the rail's controls do not fit, the rail scrolls with the sidebar
+so keyboard focus can reach its foot. Extensions opens through Settings › Extensions (the Connections group), Settings
+chosen meanwhile. A Project row is two
+lines within equal insets: the name and its time, then one line with the row's mark (a name with no such line may
+take both, centred if markless): the opening words of the question that waits for the owner, or the sentence that
+says what waits where it has no words of its own (an action only the owner can take, an answer whose delivery is
+unknown), else what its work is doing; the row's name for readers ends with the same words and what
+its time is (the newest message, else the room's creation, as its own fact says), in the viewer's calendar and
+interface language. The list stands beside the room and is never louder than the
+room's own text: a name is the meta ink at the regular weight, its line the secondary ink, or the owner's-turn amber
+while it says what waits for the owner, and only the chosen row is strong. Only with a pointer or the keyboard in a row, or
+its ⋯'s menu open, do its ⋯ and Pin (no column) take a press and the time's place over the name's faded end; a pen that cannot hover keeps its ⋯ drawn at the row's end, in a column of its own. Its menu opens from its ⋯ (a fine pointer), a right-click, Shift+F10 or a long press;
+it first says the row's state as its mark and words and what its time is, then offers Pin or Unpin; pinning neither opens nor reads it. Its Working folder… shows and repairs
 missing, unusable or unset bindings. No folder stays until a folder is chosen. It names work keeping
-its folder before Save. Closing during Save reports an unknown outcome; reopening reads afresh. Pins lead the one list, one `--space-2`
-of air before the next shown row their only boundary: no caption, tint, rule or column. A pinned row keeps a quiet
-pin glyph at rest beside its shifted time where the hover Pin sits, swapping to Unpin in place only on the Pin's own
-hover or keyboard focus (mark-only on touch; chosen ink on the active row); its tooltip and accessible name say Pinned. Within each group the newest message
+its folder before Save. Closing during Save reports an unknown outcome; reopening reads afresh. Pins lead the one list of rows `--space-1`
+apart, one `--space-2` more before the next shown row their only boundary: no caption, tint, rule or column. A pinned
+row keeps a quiet pin glyph at rest beside its shifted time where its Pin is drawn, swapping to Unpin in place only on
+the Pin's own hover or keyboard focus (mark-only on touch; chosen ink on the active row); its tooltip and accessible
+name say Pinned. Within each group the newest message
 leads: what Unread (§4) counts, the owner's own, of System rows only a work's end or a reminder; unread only
 marks. The list rests on the pins and the fifty newest others, the rest a step away (owner's choice A1): the
 field matches every Project's name, older and closed ones too, by its letters (any case or accent, each word
@@ -3761,8 +3823,8 @@ scrolls sideways keep their own finger. Dragging it back closes it
 (`web/modules/drawer_drag.js`, switched off by one constant); the room card and its
 veil follow the same finger. A menu or dialog that opens under the finger, a long
 press's row menu included, ends the drag before it starts. Every gesture has a
-visible control, except a Project row's menu on touch: phone rows have no room
-for ⋯, so there a long press opens it, and the ⋯ and Pin stay in the row for the keyboard
+visible control, except a Project row's menu on touch, where no hover
+draws ⋯: a long press opens it, and the ⋯ and Pin stay in the row for the keyboard
 and screen readers, appearing when focused (`web/modules/row_menu_gesture.js`;
 a feed row keeps its own press, which sinks and lifts it).
 
@@ -3838,9 +3900,10 @@ first, then top layer. Dialogs, menus and the work list keep their dismissal; Es
 × and the scrim close their layer; a Project reached by a jump closes by ×, its scrim or Back to where the jump
 was pressed. A Project covering Main (phone card or finger's docked column) is modal, with
 the docked sidebar live and covered room inert once it arrives. Modal layers make the shell inert, never overlays;
-closing refocuses the opener unless focus moved somewhere live. One same-address history entry exists while any
-layer is open: Back closes it before leaving the app, without address routing. Close and More use the shared
-glyphs (`web/modules/page_icons.js`).
+closing refocuses the opener unless focus moved somewhere live. A menu or sheet may cover what lies under it while it
+owns the interaction; a notice or a floating command leaves other available controls reachable. One same-address
+history entry exists while any layer is open: Back closes it before leaving the app, without address routing. Close
+and More use the shared glyphs (`web/modules/page_icons.js`).
 
 ### Page header
 
@@ -3956,7 +4019,12 @@ failed read says so on that line, a place gone since disables its row; an own wa
 `Dashboard ›`, `Costs ›` while the allowance is the next step and no held wake's block says so,
 and, during a campaign, `Evolution ›`
 (`web/modules/consciousness_status.js`). Evolve and Review live in Dashboard › Evolution (`Run review…` opens
-`/review`'s picker). In Main and Project, the bar has no continuous backing strip:
+`/review`'s picker).
+**A computer that stops answering** is said under the bar, in flow, its height reserved so nothing is covered, on the
+product's floating surface: the server glyph, `build-box unreachable since 18:38 · its engine promised to stop this
+work by 18:53, in 11 min; not confirmed` and Check; after Panic, a line per computer, `2 sessions on build-box: stop
+asked, not confirmed; 1 allowed to finish on their own; the last stops no later than 23:30:00` (`web/modules/remote_sessions.js`).
+In Main and Project, the bar has no continuous backing strip:
 the title and status share one floating capsule (`--chip-float`, non-shrinking
 mark and caret with inline inset), and each command is its own floating capsule
 (owner 21.10). No band, mask or clip is drawn under or between them, so the capsules float over the transcript

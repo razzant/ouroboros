@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import review_history_view as view
+from ouroboros import review_resident_rows as resident
 
 TASK = "incident-task"
 WAVES, REVIEWERS, FINDINGS, ASKS = 8, 4, 3, 3
@@ -241,13 +242,14 @@ def test_updates_append_only_when_the_decisions_change_and_the_helper_names_only
     messages = [{"role": "user", "content": "assignment"}]
 
     def update():
-        updates, identities = view.review_context_updates(ctx, families={"plan": ""}, messages=messages, selection=None)
+        updates = view.review_context_updates(ctx, families={"plan": ""}, messages=messages, selection=None)
         indexes = [u for u in updates if view.REVIEW_CONTEXT_INDEX_KEY in u]
         messages.extend(updates)
-        return indexes, identities["plan"]
+        newest = [m for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m][-1]
+        return indexes, newest[view.REVIEW_CONTEXT_INDEX_KEY]["sha256"]
 
     first, identity = update()
-    assert len(first) == 1 and view.obsolete_review_index_positions(messages) == ()
+    assert len(first) == 1 and resident.obsolete_review_index_positions(messages) == ()
     bodies = [m for m in messages if view.REVIEW_HISTORY_MESSAGE_KEY in m]
     assert bodies, "exact bodies travel as their own rows"
     # Receipts and addresses churn, decisions stand: nothing is appended (bodies already present are not repeated).
@@ -263,11 +265,11 @@ def test_updates_append_only_when_the_decisions_change_and_the_helper_names_only
     third, changed = update()
     assert len(third) == 1 and changed != identity
     positions = [i for i, m in enumerate(messages) if view.REVIEW_CONTEXT_INDEX_KEY in m]
-    assert view.obsolete_review_index_positions(messages) == (positions[0],)
-    assert view.obsolete_review_index_positions(messages[positions[-1]:]) == ()
+    assert resident.obsolete_review_index_positions(messages) == (positions[0],)
+    assert resident.obsolete_review_index_positions(messages[positions[-1]:]) == ()
     # Another family's copy is its own identity: a commit row never supersedes a plan row.
     messages.append(view._index_message({"decision_rows": []}, "commit", "/repo"))
-    assert view.obsolete_review_index_positions(messages) == (positions[0],)
+    assert resident.obsolete_review_index_positions(messages) == (positions[0],)
 
 
 def test_decision_refs_resolve_from_the_row_alone_when_no_inspection_was_pinned():
@@ -285,6 +287,10 @@ def test_decision_refs_resolve_from_the_row_alone_when_no_inspection_was_pinned(
     # A pinned inspection still wins over the row.
     pinned = {"review_decisions": {"entries": [{"bound_decision": expected[list(expected)[0]]}]}, "messages": [row]}
     assert view.resolve_observed_review_notes(notes[:1], pinned)[0]["bound_decision"] == expected[list(expected)[0]]
+    # A partial pinned list (an older inspection) still resolves what it lacks from the verified resident row,
+    # and a reference neither holds stays as written.
+    partial = view.resolve_observed_review_notes(notes[1:2] + notes[4:], pinned)
+    assert partial[0]["bound_decision"] == expected[list(expected)[1]] and partial[1]["bound_decision"] == "decision_1"
 
 
 def test_attachment_stays_whole_until_transferred_then_only_its_marker_stays():
@@ -413,7 +419,7 @@ def test_a_folds_refresh_leaves_every_index_before_its_note_and_retires_or_repla
         deepcopy(shared["history"]), deepcopy(shared["operative"])))
     ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
     messages = [{"role": "user", "content": "assignment"}]
-    messages += view.review_context_updates(ctx, families={"plan": ""}, messages=messages)[0]
+    messages += view.review_context_updates(ctx, families={"plan": ""}, messages=messages)
     stale, = [m for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m]
     note = {"role": "assistant", "content": "The mind's note."}
     assert view.refresh_compacted_review_context(ctx, deepcopy([*messages, note]), floor=len(messages)) == [
@@ -425,7 +431,7 @@ def test_a_folds_refresh_leaves_every_index_before_its_note_and_retires_or_repla
     current = before[-1]
     assert before[:-1] == [*messages, note] and view.REVIEW_CONTEXT_INDEX_KEY in current
     assert current[view.REVIEW_CONTEXT_INDEX_KEY] != stale[view.REVIEW_CONTEXT_INDEX_KEY]
-    assert view.obsolete_review_index_positions(before) == (messages.index(stale),)  # the stale copy is superseded
+    assert resident.obsolete_review_index_positions(before) == (messages.index(stale),)  # the stale copy is superseded
 
     after = [messages[0], note, *messages[1:]]  # the stale copy after the note: replaced in place
     replaced = view.refresh_compacted_review_context(ctx, deepcopy(after), floor=1)
@@ -440,14 +446,14 @@ def test_a_folds_refresh_leaves_every_index_before_its_note_and_retires_or_repla
     last_stale = [*rest, current, stale, note]
     appended = view.refresh_compacted_review_context(ctx, deepcopy(last_stale), floor=len(last_stale) - 1)
     assert appended == [*last_stale, current]
-    assert view.obsolete_review_index_positions(appended) == (len(rest), len(rest) + 1)  # the appended copy stays
+    assert resident.obsolete_review_index_positions(appended) == (len(rest), len(rest) + 1)  # the appended copy stays
     last_current = [*rest, stale, current, note]
     assert view.refresh_compacted_review_context(ctx, deepcopy(last_current), floor=len(last_current) - 1) == last_current
 
 
 def _full_display(current):
     """The display a reader from before the display writes: the producer's view of a displayed one, no display keys."""
-    return {key: value for key, value in view._expanded_view(current).items() if key not in ("record_subjects", "display")}
+    return {key: value for key, value in resident._expanded_view(current).items() if key not in ("record_subjects", "display")}
 
 
 def without_sources(rows):
@@ -592,16 +598,21 @@ def test_the_envelope_decides_how_a_row_is_read_and_only_the_integer_1_is_the_di
         shown = rewritten(full, meta={"family": "commit", "checkout": "/repo", "display": 1})
         assert view._review_index_identity(shown) == ("commit", "/repo") and view._resident_view(shown) != current
     displayed = view._index_message(view.split_review_history(history)["mandatory"], "commit", "/repo", task_id=TASK)
-    assert view.obsolete_review_index_positions([displayed, displayed]) == (0,)
+    assert resident.obsolete_review_index_positions([displayed, displayed]) == (0,)
     for tag in (True, 1.0, "1", 2):
         tagged = {**displayed, view.REVIEW_CONTEXT_INDEX_KEY: {**displayed[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
         assert view._review_index_identity(tagged) is None, tag
-        assert view.obsolete_review_index_positions([tagged, displayed]) == (), tag
+        assert resident.obsolete_review_index_positions([tagged, displayed]) == (), tag
     assert view._review_index_identity(full) == ("commit", "/repo")  # the full shape: no tag at all
     for tag in (True, 1.0):  # a tag beside a full row's repo_root is unknown too and displaces no genuine row
         tagged = {**full, view.REVIEW_CONTEXT_INDEX_KEY: {**full[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
         assert view._review_index_identity(tagged) is None, tag
-        assert view.obsolete_review_index_positions([full, tagged]) == (), tag
+        assert resident.obsolete_review_index_positions([full, tagged]) == (), tag
+    part = _parts(history)[0]  # a change part under a tag no writer emits is unknown too, never retired (Astra RA2)
+    for tag in (True, 2):
+        tagged = {**part, view.REVIEW_CONTEXT_INDEX_KEY: {**part[view.REVIEW_CONTEXT_INDEX_KEY], "display": tag}}
+        assert view._review_index_identity(tagged) is None, tag
+        assert resident.obsolete_review_index_positions([tagged, part]) == (), tag
 
 
 def test_a_subject_leaves_its_rows_only_when_it_repeats():
@@ -679,21 +690,28 @@ def test_an_account_of_another_familys_decisions_is_no_gap_here_and_a_missing_me
     assert groups == [] and len(gaps) == 1  # its record unreadable now: still this family's account
 
 
+def full_part(row):
+    """The same part of the change dispute written in the full display: no display keys in its view and no
+    ``display`` flag in its envelope, its 6A hash kept."""
+    meta = {key: value for key, value in row[view.REVIEW_CONTEXT_INDEX_KEY].items() if key != "display"}
+    return rewritten(row, _full_display(json.loads(row["content"].partition("\n")[2])["current"]), meta=meta)
+
+
 def test_a_folds_refresh_never_resends_an_earlier_full_display_copy_of_the_same_decisions(tmp_path, monkeypatch):
-    """A running work's row written before the display (full, ``repo_root``) holds the same decisions as the current
-    compact row of its family and root: a fold never appends a second copy. Before the fold's floor it stays as it
-    is; where its position may be rewritten (no floor, or at or after it) it takes the current, smaller display in
-    place. Changed decisions still replace or follow it (the floor test above)."""
+    """A record's part written in the full display holds the same decisions as the current displayed part of that
+    record: a fold never appends a second copy. Before the fold's floor it stays as it is; where its position may be
+    rewritten (no floor, or at or after it) it takes the current, smaller display in place. Changed decisions still
+    replace or follow it (the floor test above)."""
     from ouroboros import review_history
 
     monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(commit_history()))
     ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
     messages = [{"role": "user", "content": "assignment"}]
-    messages += view.review_context_updates(ctx, families={"commit:/repo": "/repo"}, messages=messages)[0]
-    row = next(m for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m)
-    earlier = full_copy(row)
-    assert view._review_index_identity(earlier) == view._review_index_identity(row) == ("commit", "/repo")
-    assert len(earlier["content"]) > len(row["content"])
+    messages += view.review_context_updates(ctx, families={"commit": ""}, messages=messages)
+    row = next(m for m in messages if m.get(view.REVIEW_CONTEXT_INDEX_KEY, {}).get("record") == "rec-3")
+    earlier = full_part(row)
+    assert view._review_index_identity(earlier) == view._review_index_identity(row) == ("commit", "record:rec-3")
+    assert len(earlier["content"]) > len(row["content"]) and "display" not in earlier[view.REVIEW_CONTEXT_INDEX_KEY]
     note = {"role": "assistant", "content": "The mind's note."}
     transcript = [earlier if m is row else m for m in messages] + [note]
     at = transcript.index(earlier)
@@ -701,25 +719,23 @@ def test_a_folds_refresh_never_resends_an_earlier_full_display_copy_of_the_same_
     for floor in (None, at):
         assert view.refresh_compacted_review_context(ctx, deepcopy(transcript), floor=floor) == [
             row if m is earlier else m for m in transcript], floor
-    assert view.review_context_updates(ctx, families={"commit:/repo": "/repo"}, messages=transcript)[0] == []
+    assert view.review_context_updates(ctx, families={"commit": ""}, messages=transcript) == []
 
 
 def test_a_folds_refresh_ignores_only_another_familys_gap_on_an_old_full_row(tmp_path, monkeypatch):
     """After an Update a running work holds the rows a reader from before wrote: in full, with the gap that reader
-    stated in every family for an author group of another family's decisions (plan objections beside change
-    decisions), which the current reader no longer states. Such a row holds the same decisions as the current
-    compact row of its family and root, which supersedes it: before an ordinary fold's floor it stays and nothing is
-    appended; where its position may be rewritten it takes the current display in place, smaller. A gap of this
-    family's own group still differs: appended after it before the floor, replaced in place at or after it. The
-    plan row is judged the same way."""
-    from ouroboros import review_history
-
-    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(commit_history()))
+    stated in every family for an author group of another family's decisions (change decisions beside the plan),
+    which the current reader no longer states. Such a plan row holds the same decisions as the current compact row,
+    which supersedes it: before an ordinary fold's floor it stays and nothing is appended; where its position may be
+    rewritten it takes the current display in place, smaller. A gap of this family's own group still differs:
+    appended after it before the floor, replaced in place at or after it. (The change family's whole-checkout rows
+    are not refreshed in place: they leave once the parts after them represent them.)"""
+    plan, operative = incident_history()
+    monkeypatch.setattr(view, "current_plan_history", lambda ctx, state=None: (deepcopy(plan), deepcopy(operative)))
     ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
     messages = [{"role": "user", "content": "assignment"}]
-    messages += view.review_context_updates(ctx, families={"commit:/repo": "/repo"}, messages=messages)[0]
+    messages += view.review_context_updates(ctx, families={"plan": ""}, messages=messages)
     current = next(m for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m)
-    plan, operative = incident_history()
 
     def historical(history):
         return [e["bound_decision"] for e in view.decision_entries(history)
@@ -730,24 +746,20 @@ def test_a_folds_refresh_ignores_only_another_familys_gap_on_an_old_full_row(tmp
         gap = {"selection": {"bound_decisions": members, "remark": "an account", "reason": "folded"}, "reason": "'0'"}
         return rewritten(row, {**facts["current"], "unapplied_review_groups": [gap]})
 
-    stale = [{**member, "content_sha256": "0" * 64} for member in historical(commit_history())]
+    stale = [{**member, "content_sha256": "0" * 64} for member in historical(plan)]
     note = {"role": "assistant", "content": "The mind's note."}
-    for old, same in ((with_gap(full_copy(current), historical(plan)), True), (with_gap(full_copy(current), stale), False)):
-        assert view._review_index_identity(old) == view._review_index_identity(current) == ("commit", "/repo")
+    for old, same in ((with_gap(full_copy(current), historical(commit_history())), True),
+                      (with_gap(full_copy(current), stale), False)):
+        assert view._review_index_identity(old) == view._review_index_identity(current) == ("plan", "")
         assert view._same_index(old, current) is same and len(old["content"]) > len(current["content"])
         before = [old if m is current else m for m in messages] + [note]
-        assert view.obsolete_review_index_positions([*before, current]) == (before.index(old),)
+        assert resident.obsolete_review_index_positions([*before, current]) == (before.index(old),)
         kept = view.refresh_compacted_review_context(ctx, deepcopy(before), floor=len(before) - 1)
         assert kept == (before if same else [*before, current])
         after = [messages[0], note, *(old if m is current else m for m in messages[1:])]
         for floor in (None, 1):
             assert view.refresh_compacted_review_context(ctx, deepcopy(after), floor=floor) == [
                 current if m is old else m for m in after], (same, floor)
-        assert view.review_context_updates(ctx, families={"commit:/repo": "/repo"}, messages=before)[0] == []
-    plan_row = row_for(plan, operative)[1]
-    assert view._same_index(with_gap(plan_row, historical(commit_history())), plan_row)
-    assert not view._same_index(with_gap(plan_row, [{**m, "content_sha256": "0" * 64} for m in historical(plan)]),
-                                plan_row)
 
 
 # A rolled-back reader: frozen copies of the resident-row recognizer and binding reader as they stood before the
@@ -864,5 +876,827 @@ def test_a_reader_from_before_the_display_ignores_a_compact_row_and_binds_every_
     notes = [{"bound_decision": key, "remark": "r", "reason": "x"} for key in bound(changes)]
     resolved = view.resolve_observed_review_notes(notes, {"messages": [compact]})
     assert [note["bound_decision"] for note in resolved] == list(bound(changes).values())
-    assert view.obsolete_review_index_positions([older, compact]) == (0,)
-    assert view.obsolete_review_index_positions([compact, older]) == (0,)
+    assert resident.obsolete_review_index_positions([older, compact]) == (0,)
+    assert resident.obsolete_review_index_positions([compact, older]) == (0,)
+
+
+# ------------------------------------------------- one dispute per task: per-record parts
+
+
+def _display_review_index_identity(row):
+    """The resident-row recognizer of the display (frozen as merged before parts): ``repo_root``, or ``checkout`` in
+    the display envelope; any other tag unknown."""
+    meta, text = row.get(view.REVIEW_CONTEXT_INDEX_KEY), row.get("content")
+    if (not isinstance(meta, dict) or meta.get("family") not in {"plan", "commit"} or not _old_hash(meta.get("sha256"))
+            or not isinstance(text, str)
+            or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
+        return None
+    if isinstance(meta, dict) and type(meta.get("display")) is int and meta["display"] == 1:
+        root = meta.get("checkout")
+    elif "display" not in meta:
+        root = meta.get("repo_root")
+    else:
+        return None
+    return (meta["family"], root) if isinstance(root, str) else None
+
+
+def _dispute_updates(tmp_path, monkeypatch, state):
+    from ouroboros import review_history
+
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(state["history"]))
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    messages = [{"role": "user", "content": "assignment"}]
+
+    def update():
+        rows = [u for u in view.review_context_updates(ctx, families={"commit": ""}, messages=messages)
+                if view.REVIEW_CONTEXT_INDEX_KEY in u]
+        messages.extend(rows)
+        return [view._review_index_identity(row) for row in rows]
+    return ctx, messages, update
+
+
+def test_the_change_dispute_is_one_row_per_record_and_a_review_appends_only_what_changed(tmp_path, monkeypatch):
+    """Both directions of the append rule, per contribution: the first capture writes one row per record and the
+    task accounts row; a new record appends only its own row (and the row of the record it succeeds, whose standing
+    moved); nothing unchanged is re-sent; a contribution that returns to an earlier state (A, B, A) is appended
+    again, compared with the last copy of its identity, never with any earlier one."""
+    state = {"history": commit_history()}
+    _ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    first = update()
+    assert first == [("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "record:rec-3"),
+                     ("commit", "accounts")]
+    assert update() == []  # an unchanged dispute appends nothing
+    rows = [m for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m]
+    for rid, row in zip(("rec-1", "rec-2", "rec-3"), rows):
+        current = json.loads(row["content"].partition("\n")[2])["current"]
+        assert {r["review_record_id"] for r in current["decision_rows"]} == {rid}
+        assert "status" not in current and "gaps" not in current  # task-wide facts live once, in the accounts row
+    accounts = json.loads(rows[-1]["content"].partition("\n")[2])["current"]
+    assert accounts["status"] == "complete" and accounts["open_obligations"] == state["history"]["open_obligations"]
+    assert accounts["decision_rows"] == []
+
+    # A fourth record from another checkout: only its row appears; the others stand.
+    history = deepcopy(state["history"])
+    newest = deepcopy(history["rounds"][-1])
+    newest.update(review_record_id="rec-4", subject={"root": "/copy", "snapshot_hash": "c" * 64})
+    history["rounds"].append(newest)
+    history["decision_rows"] += [{**deepcopy(row), "review_record_id": "rec-4", "subject": newest["subject"]}
+                                 for row in history["decision_rows"] if row["review_record_id"] == "rec-3"]
+    state["history"] = history
+    assert update() == [("commit", "record:rec-4")]
+
+    # rec-3's standing changes (A -> B), then returns (B -> A): both are appended, the last copy is current.
+    changed = deepcopy(history)
+    for row in changed["decision_rows"]:
+        if row["review_record_id"] == "rec-3":
+            row["history_role"] = "historical"
+    state["history"] = changed
+    assert update() == [("commit", "record:rec-3")]
+    state["history"] = history
+    assert update() == [("commit", "record:rec-3")]
+    positions = [i for i, m in enumerate(messages) if view._review_index_identity(m) == ("commit", "record:rec-3")]
+    assert len(positions) == 3 and resident.obsolete_review_index_positions(messages) == tuple(sorted(positions[:2]))
+
+
+def test_a_whole_checkout_row_retires_only_once_contributions_cover_every_record_it_holds(tmp_path, monkeypatch):
+    """Migration from the per-checkout row a running work holds: it stays byte-identical and current until a
+    contribution of each record it holds and the task accounts row stand after it; then it is superseded host
+    state the next rewrite boundary retires. An unreadable old row is never retired by coverage."""
+    old = view._index_message(view.split_review_history(commit_history())["mandatory"], "commit", "/repo", task_id=TASK)
+    assert view._review_index_identity(old) == ("commit", "/repo")
+    state = {"history": commit_history()}
+    ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    contributions = view.review_context_updates(ctx, families={"commit": ""}, messages=messages)
+    messages.append(old)
+    by_identity = {view._review_index_identity(row): row for row in contributions}
+    partial = [*messages, by_identity[("commit", "record:rec-1")], by_identity[("commit", "record:rec-2")],
+               by_identity[("commit", "accounts")]]
+    assert resident.obsolete_review_index_positions(partial) == ()  # rec-3 is not covered yet: the old row stands
+    whole = [*partial, by_identity[("commit", "record:rec-3")]]
+    assert resident.obsolete_review_index_positions(whole) == (messages.index(old),)
+    no_accounts = [m for m in whole if view._review_index_identity(m) != ("commit", "accounts")]
+    assert resident.obsolete_review_index_positions(no_accounts) == ()
+    # A contribution BEFORE it covers it only as the same facts (an older binary's row appended after parts, Astra
+    # RA3): one that shows the record otherwise (a changed answer) covers nothing, whatever stands after the row.
+    before = [*messages[:-1], by_identity[("commit", "record:rec-3")], old]
+    assert resident.obsolete_review_index_positions([*before, *partial[len(messages):]]) == (before.index(old),)
+    stale = next(r for r in _parts(_with_changed_author_decision(commit_history()))
+                 if view._review_index_identity(r) == ("commit", "record:rec-3"))
+    assert resident.obsolete_review_index_positions([*messages[:-1], stale, old, *partial[len(messages):]]) == ()
+    opaque = {**old, "content": "[Current review decisions]\n{not json"}
+    opaque[view.REVIEW_CONTEXT_INDEX_KEY] = {**old[view.REVIEW_CONTEXT_INDEX_KEY], "visible_sha256": hashlib.sha256(
+        opaque["content"].encode("utf-8")).hexdigest()}
+    assert resident.obsolete_review_index_positions([*messages[:-1], opaque, *whole[len(messages):]]) == ()
+    # A fold retires the covered old row at or after its floor, writing its parts in the same candidate; before its
+    # floor the old row stays and no part it already shows is sent beside it (no doubling), only exact bodies.
+    assert old not in view.refresh_compacted_review_context(ctx, deepcopy(messages), floor=None)
+    kept = view.refresh_compacted_review_context(ctx, deepcopy(messages), floor=len(messages))
+    assert kept[:len(messages)] == messages and not [m for m in kept[len(messages):] if view.REVIEW_CONTEXT_INDEX_KEY in m]
+
+
+def test_a_rolled_back_reader_recognizes_no_contribution_and_so_retires_none(tmp_path, monkeypatch):
+    """Rollback safety: both readers from before parts (the one before the display, and the display's, frozen here)
+    return None for a record's row and the accounts row (no ``repo_root``, no ``checkout``), so neither treats N
+    records as copies of one checkout's row; the plan row stays recognized by all three."""
+    _ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, {"history": commit_history()})
+    update()
+    rows = [m for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m]
+    assert len(rows) == 4 and any("display" in row[view.REVIEW_CONTEXT_INDEX_KEY] for row in rows)
+    for reader in (_old_review_index_identity, _display_review_index_identity):
+        assert all(reader(row) is None for row in rows), reader
+    assert all({"repo_root", "checkout"}.isdisjoint(row[view.REVIEW_CONTEXT_INDEX_KEY]) for row in rows)
+    plan = view._index_message({"decision_rows": []}, "plan")
+    assert _old_review_index_identity(plan) == _display_review_index_identity(plan) == ("plan", "")
+    assert view._review_index_identity(plan) == ("plan", "")
+
+
+def test_the_reviewer_index_carries_each_repeated_delivery_once_over_twenty_waves():
+    """A 20-record task-wide brief: a review part's remark equal to a field of its reason and a record's subject
+    on each of its decisions are written once, so every finding's text appears once per seat that gave it and once
+    in its record's verdict, however many waves the task ran; nothing is capped."""
+    from ouroboros.review_history_brief import render_review_history
+
+    history = commit_history()
+    template = [r for r in history["rounds"] if r["review_record_id"] == "rec-3"][0]
+    rows = [r for r in history["decision_rows"] if r["review_record_id"] == "rec-3"]
+    rounds, decisions = [], []
+    for n in range(20):
+        rid = f"rl-wave-{n:02d}"
+        wave = {**deepcopy(template), "review_record_id": rid, "subject": {"root": f"/copy-{n}", "tree_sha": f"{n:040d}"}}
+        rounds.append(wave)
+        decisions += [{**deepcopy(r), "review_record_id": rid, "subject": wave["subject"]} for r in rows]
+    big = {**history, "rounds": rounds, "decision_rows": decisions}
+    text = render_review_history(big, drive_root=None, repo_root=None)
+    index = json.loads(text.split("### Recorded review dispute index", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert all("remark" not in r and r["remark_field"] == "findings" for r in index["decision_rows"]
+               if r["decision_kind"] == "review_part")
+    assert all("subject" not in r for r in index["decision_rows"]) and len(index["record_subjects"]) == 20
+    assert text.count('"root": "/copy-7"') == 2  # its round, and record_subjects once
+    seats = sum(r["decision_kind"] == "review_part" for r in rows)
+    assert text.count("OPEN CRITIC REASON " * 20) == 20 * (seats + 1)
+
+
+def test_a_parts_identity_follows_every_operative_fact_and_ignores_custody(tmp_path, monkeypatch):
+    """Both directions of a part's 6A identity (``content_identity``): a pending record with no decisions settling
+    as FAIL, a gap appearing and then repaired, an obligation opened and then resolved each append the part that
+    shows it; a revision and the seats' models churning alone (custody: the record's address entry and the
+    decisions' revision) append nothing."""
+    history = commit_history()
+    pending = {"review_record_id": "rec-4", "revision": 1, "surface": "change", "state": "pending",
+               "subject": {"root": "/copy", "snapshot_hash": "p" * 64}, "verdict": {"aggregate": "NOT_DISPATCHED"},
+               "reviewers": [], "author_decisions": [], "critical": [], "advisory": []}
+    history["rounds"].append(pending)
+    state = {"history": history}
+    _ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    assert ("commit", "record:rec-4") in update()
+    rec4 = [m for m in messages if view._review_index_identity(m) == ("commit", "record:rec-4")][-1]
+    shown = json.loads(rec4["content"].partition("\n")[2])["current"]
+    assert shown["decision_rows"] == [] and shown["review_record"] == {
+        "review_record_id": "rec-4", "surface": "change", "revision": 1, "state": "pending",
+        "aggregate": "NOT_DISPATCHED", "subject": pending["subject"]}  # its checkout inline, no decision says it
+
+    def changed(mutate):
+        state["history"] = deepcopy(state["history"])
+        mutate(state["history"])
+        return update()
+
+    settled = changed(lambda h: h["rounds"][-1].update(state="settled", verdict={"aggregate": "FAIL"}))
+    assert settled == [("commit", "record:rec-4")]
+    gap = {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": "a source became unreadable", "source": {"record_id": "rec-2"}}
+    assert changed(lambda h: h.update(gaps=[gap], status="source_unavailable")) == [("commit", "accounts")]
+    assert changed(lambda h: h.update(gaps=[], status="complete")) == [("commit", "accounts")]
+    obligation = {"obligation_id": "obl-2", "item": "tests", "severity": "critical", "reason": "NEW OBLIGATION"}
+    assert changed(lambda h: h["open_obligations"].append(obligation)) == [("commit", "accounts")]
+    assert changed(lambda h: h.update(open_obligations=h["open_obligations"][:1])) == [("commit", "accounts")]
+    for key in ("display", "record_subjects"):  # a producer's own field of these names is a fact (Astra RA2)
+        assert changed(lambda h: h.update({key: {"producer": 1}})) == [("commit", "accounts")], key
+        assert changed(lambda h: h.update({key: {"producer": 2}})) == [("commit", "accounts")], key
+
+    def churn(h):  # custody alone: every record's revision, and the seats' models its address entry names
+        for wave in h["rounds"]:
+            wave["revision"] = (wave.get("revision") or 0) + 5
+            for seat in wave.get("reviewers") or []:
+                seat["requested"] = {"model": "another/model"}
+        for row in h["decision_rows"]:
+            row["revision"] = row["revision"] + 5
+    assert changed(churn) == []
+
+
+def test_an_author_group_names_its_members_on_each_record_and_a_mixed_family_group_is_refused(tmp_path, monkeypatch):
+    """Astra R8, both directions. A group of two clean PASS answers (no finding prose for a reference to name) from
+    two records is one account in the task accounts row with its validated members, and each record's part names it
+    in ``grouped_in``; a record none of whose decisions it holds names nothing. A group joining a plan objection and
+    a change decision, each advertised as groupable, is refused at selection with its reason, so no receipt says it
+    applied while no family shows it."""
+    from ouroboros.review_resident_rows import change_parts
+
+    history = commit_history()
+    for row in history["decision_rows"]:
+        if row["decision_kind"] == "review_part" and row["seat_id"] == "seat1":
+            row["reason"]["findings"], row["remark"] = [], []  # a clean PASS: nothing for a prose walk to find
+    history = view.canonical_decision_projection({**history, "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in history["decision_rows"]]})
+    clean = [e for e in view.decision_entries(history) if e["bound_decision"] and e["row"]["decision_kind"] == "review_part"
+             and e["row"]["seat_id"] == "seat1" and e["row"]["review_record_id"] in ("rec-1", "rec-2")]
+    note = {"bound_decisions": [e["bound_decision"] for e in clean], "remark": "Closed parser passes.",
+            "reason": "Both earlier PASS answers concern the parser the later record replaced."}
+    shown, groups, gaps = view.project_decision_groups(history, [note], source_history=history,
+                                                       selected_source=ref("selected-view", {"v": 1}))
+    assert len(groups) == 1 and gaps == [] and groups[0]["covered_decisions"] == 2
+    assert groups[0]["members"] == [{"review_record_id": e["row"]["review_record_id"],
+                                     "decision_ref": "decision:" + view._sha(e["bound_decision"])} for e in clean]
+    parts = dict(change_parts(shown))
+    assert parts["rec-1"]["grouped_in"] == parts["rec-2"]["grouped_in"] == [groups[0]["group_ref"]]
+    assert "grouped_in" not in parts["rec-3"]
+    assert [r["group_ref"] for r in parts[""]["decision_rows"] if r["decision_kind"] == "actor_history_group"] == [
+        groups[0]["group_ref"]]
+    rows = {view._review_index_identity(row): row for row in view._change_rows(shown, TASK)}
+    record = json.loads(rows[("commit", "record:rec-1")]["content"].partition("\n")[2])["current"]
+    assert record["grouped_in"] == [groups[0]["group_ref"]]
+
+    plan, _operative = incident_history()
+    objection = next(e for e in view.decision_entries(plan) if e["bound_decision"]
+                     and e["row"]["decision_kind"] == "plan_objection" and e["row"]["history_role"] == "historical")
+    change = clean[0]
+    options = {"entries": [{"bound_decision": e["bound_decision"], "groupable": True} for e in (objection, change)],
+               "preserved_fields": []}
+    monkeypatch.setattr(view, "review_note_options", lambda ctx: options)
+    mixed = {"bound_decisions": [objection["bound_decision"], change["bound_decision"]], "remark": "Mixed.",
+             "reason": "One account across the plan and a change review."}
+    accepted, refused, _ = view._available_review_notes(SimpleNamespace(), [mixed], requested_from=0)
+    assert accepted == [] and [gap["reason"] for gap in refused] == [
+        "a group holds one family's decisions: plan and change decisions share no account"]
+    one_family = {**mixed, "bound_decisions": [e["bound_decision"] for e in clean]}
+    options["entries"] += [{"bound_decision": e["bound_decision"], "groupable": True} for e in clean[1:]]
+    accepted, refused, _ = view._available_review_notes(SimpleNamespace(), [one_family], requested_from=0)
+    assert len(accepted) == 1 and refused == []
+
+
+def _old_row(history):
+    """The whole-checkout change row a running work holds from before parts (the display's shape)."""
+    return view._index_message(view.split_review_history(history)["mandatory"], "commit", "/repo", task_id=TASK)
+
+
+def _parts(history, *, without=()):
+    """The change dispute's parts of ``history`` (``_change_rows``), leaving out the identities in ``without``."""
+    rows = view._change_rows(view.split_review_history(history)["mandatory"], TASK)
+    return [row for row in rows if view._review_index_identity(row) not in without]
+
+
+def test_a_whole_checkout_row_leaves_only_when_the_parts_after_it_represent_every_fact_it_holds(tmp_path, monkeypatch):
+    """Astra R2 / Carbon F1, both directions at every rewrite boundary that reads standing (the superseded host rows a
+    departure and a recovery pass retire, the renewal seed, the fold's refresh): an old row is retired only when the
+    parts after it show each of its decision bindings (or an author group holding it), each review record it names
+    (a record whose decisions it grouped, a pending record with no decision), each legacy round it kept whole (the
+    task's naming its checkout aside), each producer field and gap it holds. A gap for the plan's group is the plan's
+    fact. Twelve decisions are not represented by three records' empty parts. The accounts' own state (gaps, open
+    obligations, unapplied author groups) is the latest reading's, as a newer accounts copy supersedes an older one:
+    a gap repaired or a group applied since needs no item after the row (Carbon C2); an author group needs itself or
+    every member held, a seat's answer its own revision or a later one in its place (Astra RA2), and a field the row
+    holds, even empty, its key."""
+    from ouroboros.context_renewal import renewal_seed
+    from ouroboros.context_source_view import _obsolete_host_rows
+
+    base = commit_history()
+    members = [e["bound_decision"] for e in view.decision_entries(base) if e["bound_decision"]
+               and e["row"]["review_record_id"] == "rec-1" and e["row"]["history_role"] == "historical"]
+    grouped, groups, _gaps = view.project_decision_groups(base, [{"bound_decisions": members, "remark": "rec-1",
+        "reason": "closed"}], source_history=base, selected_source=ref("selected-view", {"v": 1}))
+    assert len(groups) == 1 and not [r for r in grouped["decision_rows"] if r.get("review_record_id") == "rec-1"
+                                     and r["decision_kind"] != "actor_history_group"]
+    pending = deepcopy(base)
+    pending["rounds"].append({"review_record_id": "rec-4", "revision": 1, "surface": "change", "state": "pending",
+                              "subject": {"root": "/repo"}, "verdict": {"aggregate": "NOT_DISPATCHED"}, "reviewers": []})
+    legacy = deepcopy(base)
+    legacy["rounds"].append({"attempt": 1, "commit_message": "legacy", "subject": {"snapshot_hash": "l" * 64},
+                             "critical": [{"item": "x", "reason": "OPEN LEGACY FINDING"}], "advisory": []})
+    named = deepcopy(legacy)  # the task's dispute names the legacy round's checkout
+    named["rounds"][-1]["subject"]["checkout"] = "/repo"
+    extra = {**deepcopy(base), "producer_note": {"kind": "unknown", "text": "KEEP ME"}}
+    plan, _operative = incident_history()
+    plan_members = [e["bound_decision"] for e in view.decision_entries(plan) if e["bound_decision"]
+                    and e["row"].get("history_role") == "historical"][:2]
+    plan_gap = {**deepcopy(base), "unapplied_review_groups": [
+        {"selection": {"bound_decisions": plan_members, "remark": "plan", "reason": "folded"}, "reason": "'0'"}]}
+    own_gap = {**deepcopy(base), "unapplied_review_groups": [
+        {"selection": {"bound_decisions": [{**m, "content_sha256": "0" * 64} for m in members], "remark": "stale",
+                       "reason": "folded"}, "reason": "current_or_unresolved_decision_stays_explicit"}]}
+    empty = {**deepcopy(base), "decision_rows": []}
+    more = [e["bound_decision"] for e in view.decision_entries(base) if e["bound_decision"]
+            and e["row"]["review_record_id"] == "rec-2" and e["row"]["history_role"] == "historical"]
+    wider, _groups, _gaps = view.project_decision_groups(base, [{"bound_decisions": members + more, "remark": "rec-1-2",
+        "reason": "closed"}], source_history=base, selected_source=ref("selected-view", {"v": 2}))
+    unheld = view.canonical_decision_projection({**deepcopy(base), "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in base["decision_rows"]
+        if not (row["review_record_id"] == "rec-1" and row["history_role"] == "historical")]})
+    repaired = {**deepcopy(base), "status": "source_unavailable", "gaps": [
+        {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": "earlier missing source", "source": {"record_id": "rec-2"}}]}
+    revised, later_answer = _with_changed_author_decision(base), _with_changed_author_decision(base)
+    for history, revision in ((revised, 3), (later_answer, 12)):
+        for row in history["decision_rows"]:
+            if row["review_record_id"] == "rec-3" and row.get("seat_id") == "seat0":
+                row["revision"] = revision
+    blank = {**deepcopy(base), "producer_checks": []}
+    settled_late = deepcopy(base)  # a zero-decision record the old row shows settled FAIL at revision 12
+    settled_late["rounds"].append({"review_record_id": "rec-4", "revision": 12, "surface": "change", "state": "settled",
+                                   "subject": {"root": "/repo"}, "verdict": {"aggregate": "FAIL"}, "reviewers": []})
+    pending_early = deepcopy(base)  # ... and the part after it from revision 2, still pending (Astra RA3)
+    pending_early["rounds"].append({"review_record_id": "rec-4", "revision": 2, "surface": "change", "state": "pending",
+                                    "subject": {"root": "/repo"}, "verdict": {"aggregate": "NOT_PERFORMED"}, "reviewers": []})
+    elsewhere = deepcopy(legacy)  # an equal attempt-1 gate of another checkout after it
+    elsewhere["rounds"][-1]["subject"]["checkout"] = "/other"
+    cases = {  # name: (the old row's history, the history of the parts after it, parts left out, retired?)
+        "complete": (base, base, (), True),
+        "twelve decisions, three empty records": (base, empty, (), False),
+        "grouped record, its part missing": (grouped, grouped, [("commit", "record:rec-1")], False),
+        "grouped record, its part present": (grouped, grouped, (), True),
+        "pending record without decisions, no part": (pending, base, (), False),
+        "pending record without decisions, its part": (pending, pending, (), True),
+        "legacy round, not after it": (legacy, base, (), False),
+        "legacy round, named by its checkout after it": (legacy, named, (), True),
+        "extra producer field, not after it": (extra, base, (), False),
+        "extra producer field, after it": (extra, extra, (), True),
+        "a gap for the plan's group": (plan_gap, base, (), True),
+        "a gap for this family's group, resolved since": (own_gap, base, (), True),
+        "a source gap repaired since": (repaired, base, (), True),
+        "an author group the newer selection dissolved, its members after it": (grouped, base, (), True),
+        "an author group widened since, its members in the wider one": (grouped, wider, (), True),
+        "an author group, neither it nor its members after it": (grouped, unheld, (), False),
+        "a seat's answer, its later revision in its place after it": (base, revised, (), True),
+        "a seat's answer of a later revision than the one after it": (later_answer, base, (), False),
+        "an empty producer field, not after it": (blank, base, (), False),
+        "an empty producer field, after it": (blank, blank, (), True),
+        "no accounts after it": (base, base, [("commit", "accounts")], False),
+        "a zero-decision record settled later than its part after it": (settled_late, pending_early, (), False),
+        "a zero-decision record, the same revision after it": (settled_late, settled_late, (), True),
+        "a legacy round of this checkout, an equal one of another checkout after it": (legacy, elsewhere, (), False),
+    }
+    head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    for name, (old_history, after, without, retired) in cases.items():
+        old = _old_row(old_history)
+        transcript = [*head, old, {"role": "assistant", "content": "a reply"}, *_parts(after, without=without)]
+        at = transcript.index(old)
+        assert (at in resident.obsolete_review_index_positions(transcript)) is retired, name
+        assert (at in _obsolete_host_rows(transcript)) is retired, name
+        seed, _left = renewal_seed(transcript)
+        assert (old not in seed) is retired, name
+        if retired:  # the fold's refresh retires it in the same candidate
+            monkeypatch.setattr("ouroboros.review_history.review_dispute_history", lambda *a, h=after, **k: deepcopy(h))
+            refreshed = view.refresh_compacted_review_context(ctx, deepcopy(transcript), floor=None, selection=None)
+            assert old not in refreshed, name
+    # Astra RA3, the same cases in the other order: an older binary after a rollback appends its row AFTER the parts.
+    # It is retired only where the standing parts show every fact it shows the same way; a fact it holds newer than
+    # them (a gap, an author group, a later answer, a later settlement) keeps it.
+    shown_the_same_way = {"complete", "grouped record, its part present", "pending record without decisions, its part",
+                          "legacy round, named by its checkout after it", "extra producer field, after it",
+                          "a gap for the plan's group", "an empty producer field, after it",
+                          "a zero-decision record, the same revision after it"}
+    for name, (old_history, before, without, _retired) in cases.items():
+        old = _old_row(old_history)
+        transcript = [*head, *_parts(before, without=without), {"role": "assistant", "content": "a reply"}, old]
+        at, retired = transcript.index(old), name in shown_the_same_way
+        assert (at in resident.obsolete_review_index_positions(transcript)) is retired, name
+        assert (at in _obsolete_host_rows(transcript)) is retired, name
+        seed, _left = renewal_seed(transcript)
+        assert (old not in seed) is retired, name
+
+
+def test_two_old_rows_of_equal_text_on_two_checkouts_are_each_covered_only_by_their_own_checkouts_parts():
+    """Astra RA4D (G8), both directions and both orders: two whole-checkout rows from before parts whose text is
+    identical but whose envelopes bind different checkouts hold different facts (a round without a checkout of its
+    own belongs to the row's); the parts of one checkout cover that row alone, whichever row is read first."""
+    legacy = commit_history()
+    legacy["rounds"].append({"attempt": 1, "commit_message": "legacy", "subject": {"snapshot_hash": "l" * 64},
+                             "critical": [{"item": "x", "reason": "OPEN LEGACY FINDING"}], "advisory": []})
+    named = deepcopy(legacy)  # the parts name the legacy round's checkout: /repo
+    named["rounds"][-1]["subject"]["checkout"] = "/repo"
+    a = _old_row(legacy)
+    b = {**deepcopy(a), view.REVIEW_CONTEXT_INDEX_KEY: {**a[view.REVIEW_CONTEXT_INDEX_KEY], "checkout": "/other"}}
+    assert a["content"] == b["content"] and view._review_index_identity(b) == ("commit", "/other")
+    head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
+    for first, second in ((a, b), (b, a)):
+        resident._FACTS.clear()  # a process that reads them now
+        transcript = [*head, first, second, {"role": "assistant", "content": "a reply"}, *_parts(named)]
+        obsolete = resident.obsolete_review_index_positions(transcript)
+        assert (transcript.index(a) in obsolete, transcript.index(b) in obsolete) == (True, False)
+
+
+def test_an_ordinary_turn_sends_what_the_old_row_contradicts_and_a_fold_never_doubles_it(tmp_path, monkeypatch):
+    """Astra RA2, repair 3 both ways. Beside a whole-checkout row from before parts, the first ordinary update sends
+    the accounts when their own state differs from the row's (a gap repaired, an obligation resolved, a new gap) and
+    a record's part when the record's account changed (its aggregate verdict); nothing that the row shows the same
+    way. A fold hands the rows after its floor over all or nothing: a row a fact of which no part holds stays, and
+    the parts it shows stay unsent beside it (the display is never doubled)."""
+    from ouroboros import review_history
+
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    head = [{"role": "system", "content": "core"}, {"role": "user", "content": "assignment"}]
+    base = commit_history()
+    aggregate = deepcopy(base)
+    aggregate["rounds"][-1]["verdict"]["aggregate"] = "NOT_PERFORMED"
+    gap = {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": "missing source", "source": {"record_id": "rec-2"}}
+    cases = {  # name: (the old row's history, the producer's history now, the parts sent)
+        "nothing changed": (base, base, []),
+        "a gap repaired": ({**base, "status": "source_unavailable", "gaps": [gap]}, base, [("commit", "accounts")]),
+        "an obligation resolved": ({**base, "open_obligations": [*base["open_obligations"], {"obligation_id": "o2"}]},
+                                   base, [("commit", "accounts")]),
+        "a new gap": (base, {**base, "status": "source_unavailable", "gaps": [gap]}, [("commit", "accounts")]),
+        "a record's aggregate verdict": (base, aggregate, [("commit", "record:rec-3")]),
+    }
+    for name, (old_history, now, sent) in cases.items():
+        monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, h=now, **k: deepcopy(h))
+        updates = view.review_context_updates(ctx, families={"commit": ""}, messages=[*head, _old_row(old_history)])
+        assert [view._review_index_identity(r) for r in updates if view.REVIEW_CONTEXT_INDEX_KEY in r] == sent, name
+    opaque = _old_row({**base, "producer_checks": {"checked": False}})  # no part holds this field
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(base))
+    folded = view.refresh_compacted_review_context(ctx, [*head, opaque, {"role": "assistant", "content": "note"}],
+                                                   floor=2, selection=None)
+    assert [view._review_index_identity(r) for r in folded if view.REVIEW_CONTEXT_INDEX_KEY in r] == [("commit", "/repo")]
+    revised = deepcopy(base)  # custody alone (a record revision) before the floor: the same part, nothing appended
+    revised["rounds"][0]["revision"] += 1
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(revised))
+    prior = [*head, *_parts(base), {"role": "assistant", "content": "note"}]
+    folded = view.refresh_compacted_review_context(ctx, prior, floor=len(prior) - 1, selection=None)
+    assert [view._review_index_identity(r) for r in folded[len(prior):] if view.REVIEW_CONTEXT_INDEX_KEY in r] == []
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(base))
+    plain = _old_row(base)  # the positive control: a represented row hands over in the same fold
+    folded = view.refresh_compacted_review_context(ctx, [*head, plain, {"role": "assistant", "content": "note"}],
+                                                   floor=2, selection=None)
+    assert plain not in folded and ("commit", "accounts") in [view._review_index_identity(r) for r in folded]
+
+
+def _with_changed_author_decision(history, record="rec-3"):
+    """``history`` with one seat's answer on ``record`` revised (a late answer settling): the dispute's one changed
+    decision, a new binding in the same place (record, seat, part)."""
+    changed = deepcopy(history)
+    for row in changed["decision_rows"]:
+        if row["review_record_id"] == record and row["decision_kind"] == "review_part" and row["seat_id"] == "seat0":
+            row["reason"] = {**row["reason"], "findings": [{**row["reason"]["findings"][0],
+                                                           "reason": "REVISED AUTHOR DECISION " * 10}]}
+            row["remark"] = row["reason"]["findings"]
+    return view.canonical_decision_projection({**changed, "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in changed["decision_rows"]]})
+
+
+def test_an_ordinary_turn_after_an_update_sends_only_what_changed_beside_the_old_row(tmp_path, monkeypatch):
+    """Astra R5 through the real tool-result publisher: a running work holds its whole-checkout row from before parts;
+    the window holds that row with the turn, and the parts alone, and not their union. The first producer update
+    after the Update sends only the record whose decision changed (it reaches the author at once), counts every part
+    the old row already shows as shown, rewrites nothing in place, delivers the tool result whole and clears the
+    notification. A rewrite that admits the old row then hands it over in one candidate (the next test)."""
+    from ouroboros import review_history
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.loop_tool_execution import process_tool_results
+    from ouroboros.tools.registry import ToolContext
+    from tests._tool_result_delivery_shared import measured_fit
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    ctx = ToolContext(task_id=TASK, drive_root=tmp_path / "data", repo_dir=repo)
+    history = commit_history()
+    old = _old_row(history)
+    changed = _with_changed_author_decision(history)
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(changed))
+    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"type": "function", "id": "review", "function": {"name": "review_change", "arguments": "{}"}}]}
+    messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old, call]
+    known = [m for m in view.review_context_updates(ctx, families={"commit": ""}, messages=[])
+             if view.REVIEW_HISTORY_MESSAGE_KEY in m]  # every exact body the work already holds
+    messages[3:3] = known  # the exact bodies the work already holds
+    every = view._change_rows(view.split_review_history(changed)["mandatory"], TASK)
+    rec3 = next(row for row in every if view._review_index_identity(row) == ("commit", "record:rec-3"))
+    reply = {"role": "tool", "tool_call_id": "review", "content": "Stored."}
+    alone = estimate_context_prompt_tokens([*messages, reply], [])
+    parts_alone = estimate_context_prompt_tokens([*(m for m in messages if m is not old), reply, *every], [])
+    union = estimate_context_prompt_tokens([*messages, reply, *every], [])
+    window = estimate_context_prompt_tokens([*messages, reply, rec3], []) + 200
+    assert alone < window and parts_alone < window < union  # each representation fits alone; their union does not
+    view.queue_review_history_context(ctx, family="commit", repo_root=repo, record_id="rec-3")
+    trace = {"tool_calls": []}
+    process_tool_results([{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": "Stored.",
+                           "args_for_log": {}, "trace_ref": {}}], messages, trace, lambda _text: None,
+                         SimpleNamespace(_ctx=ctx), fit_candidate=measured_fit(window=window), tool_schemas=[])
+    appended = [view._review_index_identity(m) for m in messages if view.REVIEW_CONTEXT_INDEX_KEY in m]
+    assert appended == [("commit", "/repo"), ("commit", "record:rec-3")]  # the old row, then the changed record
+    assert messages[2] is old and "REVISED AUTHOR DECISION" in messages[-1]["content"]
+    assert not trace["tool_calls"][-1].get("result_partial") and messages[-2]["content"].startswith("Stored.")
+    assert estimate_context_prompt_tokens(messages, []) <= window and ctx._pending_review_context == {}
+
+
+@pytest.mark.parametrize("notice", ["named", "generic", "long result", "image"])
+def test_an_ordinary_turn_whose_window_cannot_hold_the_old_row_beside_its_news_hands_it_over(tmp_path, monkeypatch,
+                                                                                               notice):
+    """Astra RA2 (critical, repair 3): through the real tool-result publisher, a window that holds the old row with
+    the turn and the parts with the turn but not the old row with the changed record and the result. The envelope
+    requires the rewrite: the old row hands over in this candidate (checkpointed, one host record), the changed
+    decision reaches the author at once, the result is delivered whole and the published view fits (before: the
+    9,521-token union published over an 8,426-token window as ``minimum_view_unfit``). A generic notice (the commit
+    gate's ``family="commit"``, no record named) keeps the new letters the turn sends through the hand-over (Carbon
+    RA3-F1: they were dropped). The decision is the publisher's own delivery (Astra RA3): a long result the ordinary
+    projection fits beside the old row keeps the prefix whole and the old row in place. An image the same batch
+    attaches is part of that request: the old row and the news fit without it, not with it, so the old row hands over
+    (Astra RA4D: the decision preceded the attachment)."""
+    from ouroboros import review_history
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.loop_tool_execution import process_tool_results
+    from ouroboros.tools.registry import ToolContext
+    from tests._tool_result_delivery_shared import measured_fit
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    ctx = ToolContext(task_id=TASK, drive_root=tmp_path / "data", repo_dir=repo)
+    history = commit_history()
+    old, changed = _old_row(history), _with_changed_author_decision(history)
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(changed))
+    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"type": "function", "id": "review", "function": {"name": "review_change", "arguments": "{}"}}]}
+    head = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}]
+    messages = [*head, old, call]
+    known = [m for m in view.review_context_updates(ctx, families={"commit": ""}, messages=[])
+             if view.REVIEW_HISTORY_MESSAGE_KEY in m]  # every exact body the work already holds
+    messages[2:2] = known
+    reply = {"role": "tool", "tool_call_id": "review", "content": "Stored."}
+    rec3 = next(row for row in _parts(changed) if view._review_index_identity(row) == ("commit", "record:rec-3"))
+    measure = lambda rows: estimate_context_prompt_tokens(rows, [])
+    window = max(measure([*messages, reply]), measure([*head, *known, *_parts(changed), call, reply])) + 400
+    assert measure([*messages, reply, rec3]) > window  # the old row beside the news does not fit (the host
+    # record naming what left is the 400 tokens' margin)
+    fresh = [m for m in known if "review-ledger-rec-3-seat0-response" in json.dumps(  # the letter of the decision
+        m[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"])] if notice == "generic" else []  # whose words are new this turn
+    messages[:] = [m for m in messages if m not in fresh]
+    view.queue_review_history_context(ctx, family="commit", repo_root=repo,
+                                      record_id="rec-3" if notice == "named" else "")
+    trace = {"tool_calls": []}
+    result = "Stored. " + "A LONG RESULT LINE\n" * 4000 if notice == "long result" else "Stored."
+    window += 8000 if notice == "long result" else 0  # the old row and the news fit; the result is projected
+    batch = [{"fn_name": "review_change", "is_error": False, "tool_call_id": "review", "result": result,
+              "args_for_log": {}, "trace_ref": {}}]
+    if notice == "image":  # the old row with the news fits by 100 tokens; the screenshot the batch attaches does not
+        import ouroboros.tools.vision as vision
+
+        window = measure([*messages, reply, rec3]) + 100
+        monkeypatch.setattr(vision, "attach_local_image_to_context", lambda c, path, **_k: (c.messages.append(
+            {"role": "user", "content": [{"type": "text", "text": "PIXELS " * 400}]}), (True, "attached"))[1])
+        messages[-1]["tool_calls"].append({"type": "function", "id": "shot", "function": {"name": "ext_1_r_shot",
+                                                                                         "arguments": "{}"}})
+        batch.append({"fn_name": "ext_1_r_shot", "is_error": False, "tool_call_id": "shot", "args_for_log": {},
+                      "trace_ref": {}, "result": json.dumps({"ok": True, "auto_attach_image": "/x/shot.png"})})
+    process_tool_results(batch, messages, trace, lambda _text: None,
+                         SimpleNamespace(_ctx=ctx), fit_candidate=measured_fit(window=window), tool_schemas=[])
+    if notice == "image":
+        assert old not in messages and "PIXELS" in str(messages) and measure(messages) <= window, measure(messages)
+        assert not trace.get("tool_result_delivery") and ctx._pending_review_context == {}
+        return
+    if notice == "long result":
+        assert old in messages and measure(messages) <= window  # the prefix is kept: the projection fits it
+        return
+    assert all(any(m.get(view.REVIEW_HISTORY_MESSAGE_KEY) == f[view.REVIEW_HISTORY_MESSAGE_KEY] for m in messages)
+               for f in fresh)  # every new letter of the turn reaches the author
+    assert old not in messages and measure(messages) <= window and ctx._pending_review_context == {}
+    assert "REVISED AUTHOR DECISION" in str(messages)
+    assert next(m for m in messages if m.get("role") == "tool")["content"].startswith("Stored.")
+    assert not trace.get("tool_result_delivery")  # delivered whole, no unfit minimum view
+    assert ("commit", "accounts") in [view._review_index_identity(m) for m in messages]
+
+
+def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_candidate(tmp_path, monkeypatch):
+    """Astra R5, the rewrite boundaries (a recovery pass, a renewal, a departure, a fold at or after its floor): the
+    parts the old row and the rows after it do not yet show are written right after it, so it is superseded in this
+    same candidate and leaves with the rewrite's superseded host rows (the recovery pass replaces it by one record,
+    the parts stay). A rewrite that starts after the old row admits nothing; a producer that cannot be read, or one
+    whose dispute no longer shows a record the old row holds, changes nothing (all or nothing). The recovery pass
+    that hands over itself (``hand_over``, every driver's host_copies rung) checkpoints and prices the request it
+    was given, never the union with the parts (Astra RA2: a 5,513-token request grew to 6,507 with a "saving")."""
+    from ouroboros import review_history
+    from ouroboros.context_source_view import _obsolete_host_rows, emergency_address_view
+    from tests.test_context_reclaim_materializer import _request
+
+    history = commit_history()
+    changed = _with_changed_author_decision(history)
+    state = {"history": changed}
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: deepcopy(state["history"]))
+    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    old = _old_row(history)
+    rec3 = next(row for row in _parts(changed) if view._review_index_identity(row) == ("commit", "record:rec-3"))
+    messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old,
+                {"role": "assistant", "content": "A reply."}, rec3]  # the changed record went out at once
+    handed = view.materialize_change_parts(ctx, deepcopy(messages))
+    added = [view._review_index_identity(m) for m in handed[3:-2]]
+    assert handed[:3] == messages[:3] and added == [("commit", "record:rec-1"), ("commit", "record:rec-2"),
+                                                     ("commit", "accounts")]  # rec-3's newest copy already stands
+    assert 2 in resident.obsolete_review_index_positions(handed) and 2 in _obsolete_host_rows(handed)
+    rebuilt, receipt = emergency_address_view(handed, _request(handed, 1), rung="host_copies", drive_root=tmp_path,
+                                              task_id=TASK)
+    assert receipt.status == "applied" and old not in rebuilt
+    assert {view._review_index_identity(m) for m in rebuilt if view.REVIEW_CONTEXT_INDEX_KEY in m} == {
+        ("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "record:rec-3"), ("commit", "accounts")}
+    from ouroboros import context_compaction
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    kept, persist = [], context_compaction._persist_reclaim_checkpoint
+    monkeypatch.setattr(context_compaction, "_persist_reclaim_checkpoint",
+                        lambda rows, *a, **k: kept.append(list(rows)) or persist(rows, *a, **k))
+    measure = lambda rows: estimate_context_prompt_tokens(rows, [])
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 1), rung="host_copies", drive_root=tmp_path,
+                                              task_id=TASK, measure_candidate=measure,
+                                              hand_over=lambda rows: view.materialize_change_parts(ctx, rows))
+    assert receipt.status == "applied" and old not in rebuilt and kept == [messages]
+    assert receipt.reclaimed_tokens == measure(messages) - measure(rebuilt) > 0
+    from ouroboros.context_renewal import renewal_view
+    seed, record = renewal_view(messages, observation=None, drive_root=tmp_path, task_id=TASK, measure=measure,
+                                hand_over=lambda rows: view.materialize_change_parts(ctx, rows))
+    raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    assert record is not None and old not in seed and record["host_rows"] >= 1  # the hand-over is progress
+    assert record["source"]["sha256"] == hashlib.sha256(raw).hexdigest()  # the record names the actual input
+    assert view.materialize_change_parts(ctx, deepcopy(messages), start=3) == messages  # starts after it
+    state["history"] = {**changed, "rounds": changed["rounds"][1:],  # rec-1 unreadable now: not representable
+                        "decision_rows": [r for r in changed["decision_rows"] if r["review_record_id"] != "rec-1"]}
+    assert view.materialize_change_parts(ctx, deepcopy(messages)) == messages
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a, **k: (_ for _ in ()).throw(OSError("x")))
+    assert view.materialize_change_parts(ctx, deepcopy(messages)) == messages
+
+
+@pytest.mark.parametrize("writer", ["late settlement", "author decision"])
+def test_a_hand_over_writes_a_record_revised_again_after_its_last_copy_so_the_newest_stands(tmp_path, writer):
+    """Astra RA2 (critical), with the real ledger writers: an ordinary turn already sent a record's part beside the
+    old whole-checkout row; the record is revised again (a late seat settles it FAIL with a new critical finding, or
+    the author replaces an acceptance with a deferral) before the next rewrite. The hand-over writes the newer copy
+    after that earlier copy, so the renewal seed keeps the newest words, never the stale copy."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.context_renewal import renewal_seed
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.tools.registry import ToolContext
+    from tests.test_review_ledger import _answer, _facts, _panel, _pending_panel_record, _raw
+
+    repo, task = tmp_path / "repo", "task-1"
+    (repo / ".git").mkdir(parents=True)
+    ctx = ToolContext(task_id=task, repo_dir=repo, drive_root=tmp_path)
+    rid = (_pending_panel_record(tmp_path) if writer == "late settlement" else ledger.write_record(
+        tmp_path, ledger.build_wave_record(_facts(_panel()), surface="change", drive_root=tmp_path)))["record_id"]
+    ledger.revise_record(tmp_path, rid, lambda r: {**r, "subject": {**r["subject"], "root": str(repo)},
+                                                   "brief": {**r["brief"], "dispute_input": {"previous_records": [], "gaps": []}}})
+    history = review_dispute_history(drive_root=tmp_path, repo_root=repo, task_id=task, previous_records=[rid])
+    old = view._index_message(view.split_review_history(history)["mandatory"], "commit", str(repo), task_id=task)
+    transcript = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old,
+                  {"role": "assistant", "content": "The author continues."}]
+    if writer == "late settlement":
+        ledger.settle_from_collected(tmp_path, rid, [_raw("s2", "anthropic/claude-x")])
+    else:
+        ledger.note_author_decision(tmp_path, rid, {"disposition": "accepted", "rationale": "MY PROVISIONAL ANSWER"})
+    transcript += view.review_context_updates(ctx, families={"record:" + rid: rid}, messages=transcript)
+    assert ("commit", "record:" + rid) in [view._review_index_identity(r) for r in transcript[4:]]
+    if writer == "late settlement":
+        marker = "LATE SOURCE-BOUND REFUTATION"
+        finding = {"item": "binding", "verdict": "FAIL", "severity": "critical", "reason": marker}
+        ledger.settle_from_collected(tmp_path, rid, [_raw("s3", "google/gemini", raw_text=marker, answers={
+            "change": _answer("change", "FAIL", findings=[finding])})])
+    else:
+        marker = "MY LATEST EXPLICIT DEFERRAL"
+        ledger.note_author_decision(tmp_path, rid, {"disposition": "deferred", "rationale": marker})
+    handed = view.materialize_change_parts(ctx, transcript)
+    seed, _left = renewal_seed(handed)
+    standing = [m for m in seed if view._review_index_identity(m) == ("commit", "record:" + rid)]
+    assert old not in seed and len(standing) == 1 and marker in standing[0]["content"]
+
+
+def test_a_body_a_cut_removed_comes_back_with_its_own_records_news_and_never_with_anothers(tmp_path, monkeypatch):
+    """Astra R11 / RA2, both directions: after a recorded cut took every selectable body, a notification naming rec-3
+    re-sends rec-3's own bodies and never rec-1's or rec-2's; a generic notification with nothing changed re-sends
+    none; a standing that moved on rec-1 (a successor wave made it current) sends rec-1's part and no body, the exact
+    body staying in custody; a decision whose words changed brings its body back with the part."""
+    history = commit_history()
+    state = {"history": history}
+    ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    update()  # the parts
+    owners = {}
+    for row in view.review_context_updates(ctx, families={"commit": ""}, messages=[]):
+        if view.REVIEW_HISTORY_MESSAGE_KEY in row:
+            path = row[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"]
+            owners[path] = next(rid for rid in ("rec-1", "rec-2", "rec-3") if rid in path)
+    assert set(owners.values()) == {"rec-1", "rec-2", "rec-3"}
+
+    def bodies(families):
+        rows = view.review_context_updates(ctx, families=families, messages=messages)
+        return sorted(owners[r[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"]] for r in rows
+                      if view.REVIEW_HISTORY_MESSAGE_KEY in r)
+    about_rec3 = bodies({"commit": "", "record:rec-3": "rec-3"})
+    assert about_rec3 and set(about_rec3) == {"rec-3"}  # its own bodies, never another record's
+    assert bodies({"commit": ""}) == []  # a generic notification with nothing changed re-sends none
+    changed = deepcopy(history)
+    for row in changed["decision_rows"]:
+        if row["review_record_id"] == "rec-1":
+            row["history_role"] = "current"
+    state["history"] = changed
+    assert bodies({"commit": ""}) == [] and ("commit", "record:rec-1") in [view._review_index_identity(r) for r in
+        view.review_context_updates(ctx, families={"commit": ""}, messages=messages)]  # the part, no body
+    state["history"] = _with_changed_author_decision(changed, record="rec-1")
+    assert set(bodies({"commit": ""})) == {"rec-1"}  # a decision with new words: its body with its part
+    state["history"] = changed  # the same standing news beside an old whole row that showed rec-1 (Astra RA3)
+    beside = view.review_context_updates(ctx, families={"commit": ""}, messages=[_old_row(history)])
+    assert ("commit", "record:rec-1") in [view._review_index_identity(r) for r in beside]
+    assert not [r for r in beside if view.REVIEW_HISTORY_MESSAGE_KEY in r]  # its cut letters stay cut
+
+
+
+def test_a_new_author_or_reviewer_repeating_a_cut_letter_gets_its_own_attributed_body(tmp_path, monkeypatch):
+    """Astra RA4D (G6), both directions: after a cut took the bodies, a new record whose seat repeats an earlier
+    critic's letter byte for byte, and whose author quotes it as the rebuttal, is shown each under its own binding
+    (the reading coalesced the equal bytes onto the cut letter): never the cut critic's body under the cut binding.
+    While the earlier body is resident the shared words are in view and nothing is sent twice."""
+    history = commit_history()
+    state = {"history": history}
+    ctx, messages, update = _dispute_updates(tmp_path, monkeypatch, state)
+    update()  # the parts of rec-1..3; no body resident: a cut took them
+    first = history["rounds"][0]["reviewers"][0]["response"]["source"]
+
+    def own(name, role):  # this record's own retained address of the same bytes
+        return {**first, "role": role, "ref": {**ref(name, {"own": name}), "sha256": first["ref"]["sha256"],
+                                               "size": first["ref"]["size"]}}
+    reply, rebuttal = own("review-ledger-rec-4-seat0-response", "response"), own("review-ledger-rec-4-rebuttal", "rebuttal")
+    new = deepcopy(history["rounds"][2])
+    new.update(review_record_id="rec-4", commit_message="fix 4", author_rebuttal={"source": rebuttal, "same_content_as": first})
+    new["reviewers"][0]["response"] = {"source": reply, "same_content_as": first}
+    rows = [{**deepcopy(row), "review_record_id": "rec-4", **({"source": reply} if row.get("seat_id") == "seat0" else {})}
+            for row in history["decision_rows"] if row["review_record_id"] == "rec-3"]
+    state["history"] = view.canonical_decision_projection({**deepcopy(history), "rounds": [*history["rounds"], new],
+        "decision_rows": [{k: v for k, v in row.items() if k != "decision_ref"} for row in [*history["decision_rows"], *rows]]})
+
+    def sent(resident):
+        return [r[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"] for r in view.review_context_updates(
+            ctx, families={"commit": "", "record:rec-4": "rec-4"}, messages=[*messages, *resident])
+            if view.REVIEW_HISTORY_MESSAGE_KEY in r]
+    paths = sent([])
+    assert reply["ref"]["path"] in paths and rebuttal["ref"]["path"] in paths  # each in its own name
+    assert first["ref"]["path"] not in paths  # the cut letter stays cut
+    held = next(b for b in view.split_review_history(history)["bodies"]
+                if b["binding"]["source_ref"]["path"] == first["ref"]["path"])
+    paths = sent([view._body_message(held, TASK)])  # the earlier letter resident: its words are in view
+    assert reply["ref"]["path"] not in paths and rebuttal["ref"]["path"] not in paths
+    # Astra RA5F F8: rec-4 shown while its seat was pending; the seat's late answer repeats the cut letter, and the
+    # next ordinary notice (naming nothing) brings that answer under rec-4's own binding, the cut one staying cut.
+    pending = deepcopy(state["history"])
+    pending["rounds"][-1]["reviewers"][0]["response"] = {"source": {**reply, "status": "pending"}}
+    pending["decision_rows"] = [row for row in pending["decision_rows"]
+                                if not (row["review_record_id"] == "rec-4" and row.get("seat_id") == "seat0")]
+    late, state["history"] = state["history"], view.canonical_decision_projection({**pending, "decision_rows": [
+        {k: v for k, v in row.items() if k != "decision_ref"} for row in pending["decision_rows"]]})
+    update()  # rec-4's part while its seat is pending
+    state["history"] = late
+    paths = [r[view.REVIEW_HISTORY_MESSAGE_KEY]["binding"]["source_ref"]["path"] for r in view.review_context_updates(
+        ctx, families={"commit": ""}, messages=messages) if view.REVIEW_HISTORY_MESSAGE_KEY in r]
+    assert reply["ref"]["path"] in paths and first["ref"]["path"] not in paths, paths
+
+
+def test_a_hand_over_reads_by_name_the_records_an_old_row_holds_that_no_attempt_binds(tmp_path):
+    """Repair 3 at the real producer: a whole-checkout row from before parts holds records the ledger index found
+    (no attempt row binds them, none is otherwise resident). The rewrite that admits it reads those records by name,
+    so their parts stand after it and it leaves in the same candidate; nothing else is written."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    rids = []
+    for words in ("FIRST", "SECOND"):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text=words)], task_id=TASK), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "subject": {**r["subject"], "root": "/repo"}})
+        rids.append(rid)
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=TASK, previous_records=rids)
+    old = view._index_message(view.selected_review_history(history, drive_root=tmp_path, task_id=TASK)["mandatory"],
+                              "commit", "/repo", task_id=TASK)
+    messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, old,
+                {"role": "assistant", "content": "A reply."}]
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    handed = view.materialize_change_parts(ctx, deepcopy(messages))
+    added = [view._review_index_identity(m) for m in handed[3:-1]]
+    assert sorted(added[:-1]) == sorted(("commit", "record:" + rid) for rid in rids) and added[-1] == ("commit", "accounts")
+    assert resident.obsolete_review_index_positions(handed) == (2,)
+
+
+def test_a_provable_checkout_hands_over_beside_one_that_must_stay(tmp_path, monkeypatch):
+    """Astra RA3 (an opaque neighbour), both directions: two whole-checkout rows from before parts stand; one holds a
+    producer field no part shows and must stay byte-exact, the other is provably covered. The covered one hands over
+    in the same candidate (its parts written, it leaves with the rewrite), the opaque one stays as it was and the
+    parts it shows stay unsent, so nothing is shown twice."""
+    from ouroboros import review_history
+
+    a, b = commit_history("a"), commit_history("b")
+    task_wide = view.canonical_decision_projection({**deepcopy(a), "rounds": [*a["rounds"], *b["rounds"]],
+        "decision_rows": [{k: v for k, v in r.items() if k != "decision_ref"} for r in [*a["decision_rows"], *b["decision_rows"]]],
+        "record_heads": [*a["record_heads"], *b["record_heads"]]})
+    monkeypatch.setattr(review_history, "review_dispute_history", lambda *a_, **k: deepcopy(task_wide))
+    monkeypatch.setattr(view, "_project_for_context", lambda c, h, o, s: view.project_review_history(h, operative_subject=o))
+    ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, _pending_review_context={})
+    row_a = view._index_message(view.split_review_history(a)["mandatory"], "commit", "/a", task_id=TASK)
+    opaque = view._index_message(view.split_review_history({**b, "producer_checks": {"checked": False}})["mandatory"],
+                                 "commit", "/b", task_id=TASK)
+    messages = [{"role": "system", "content": "Core"}, {"role": "user", "content": "Assignment"}, row_a, opaque,
+                {"role": "assistant", "content": "A reply."}]
+    handed = view.materialize_change_parts(ctx, deepcopy(messages))
+    obsolete = set(resident.obsolete_review_index_positions(handed))
+    assert 2 in obsolete and opaque in handed and handed.index(opaque) not in obsolete  # A leaves, B stays exactly
+    written = [view._review_index_identity(m) for m in handed[3:] if m is not opaque and view.REVIEW_CONTEXT_INDEX_KEY in m]
+    assert ("commit", "record:a-1") in written and not any(i[1].startswith("record:b-") for i in written)
