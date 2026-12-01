@@ -36,6 +36,7 @@ from ouroboros.outcomes import reviewable_effect_projection
 from ouroboros.task_finalization import schedule_report_ctx, set_terminal_host_notice, set_terminal_plan_review_open
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.task_carrier import execution_kind
+from ouroboros.tools.service_stop import finalization_evidence
 from ouroboros.utils import json_dumps_utf8
 
 
@@ -318,7 +319,7 @@ def delivery_evidence_fingerprint(
         ),
         # Bind teardown's outputs and failures, which can arise outside a tool call,
         # so result review cannot judge the pre-teardown state.
-        "service_finalization": _loop()._service_finalization_evidence(llm_trace),
+        "service_finalization": finalization_evidence(llm_trace),
     }
     return hashlib.sha256(json_dumps_utf8(
         evidence,

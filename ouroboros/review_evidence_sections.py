@@ -17,22 +17,11 @@ import logging
 import pathlib
 from typing import Any, Dict, List, Tuple
 
+from ouroboros.utils import truncate_review_artifact, truncate_within_limit
+
 # The parent logger name is pinned on purpose: records moved with their code
 # keep the exact `%(name)s` every handler and reader saw before the split.
 log = logging.getLogger("ouroboros.review_evidence")
-
-
-def _ev():
-    """The parent review-evidence module, read at call time.
-
-    The evidence members stay monkeypatch-addressable at their historical
-    ``ouroboros.review_evidence`` bindings (tests rebind them there), so this
-    leaf resolves every such cross-reference through the module at each call
-    instead of freezing whatever object a from-import saw at import time.
-    """
-    from ouroboros import review_evidence
-
-    return review_evidence
 
 
 _ACCEPT_NOTES_CAP = 8000               # commit-review exhibit preview bound
@@ -44,9 +33,9 @@ def _accept_cap(value: Any, limit: int | None, suffix: str = "") -> str:
     if limit is None:
         return red
     if not suffix:
-        return _ev().truncate_review_artifact(red, limit=limit)
+        return truncate_review_artifact(red, limit=limit)
     prefix = red[:-len(suffix)] if red.endswith(suffix) else red
-    return _ev().truncate_within_limit(prefix, max(0, limit - len(suffix))) + suffix
+    return truncate_within_limit(prefix, max(0, limit - len(suffix))) + suffix
 
 
 def _accept_task_contract(ctx: Any) -> Dict[str, Any]:
