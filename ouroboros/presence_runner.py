@@ -1327,7 +1327,8 @@ def run_presence_turn(
             log_dialogue(direction="in", user_id=actor_id, text=event.text or task["text"])
         if admission.place is not None:
             from ouroboros.place_intake import WAKE_IMPORT_PENDING, decide_attention, settle_heard
-            decision, allowance = decide_attention(Path(drive_root), admission, event)
+            # A call keeps the door's bot opt-in on this read; ordinary text wakes on a bot as on a person.
+            decision, allowance = decide_attention(Path(drive_root), admission, event, call=live_turn is not None)
             if decision == "silent":
                 return settle_heard(Path(drive_root), task, event, allowance["reason"],
                                     captured_task_id=_task_id(admission, event))

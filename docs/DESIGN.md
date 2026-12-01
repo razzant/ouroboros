@@ -2561,8 +2561,8 @@ offered is not offered again, nor a signal of a connector not on (listed, held).
 Sheet/reader prefer status over manifest labels, then core words. Signals keep declared labels/settings.
 Beside the kinds, explain an unfinished import or older choice with unchecked suggestions; offer
 “Add the suggested kinds” (if all save now) and “Keep my current choice”. Either saves it for this connection.
-Bot messages both wake and permit hearing bots. Other events are own-wake observations;
-the mind decides what to read, so the sheet must not promise exhaustive reading.
+Checked kinds apply equally to text from people and bots. The bot kind adds every bot message and is required
+for voice calls from bots. At its own wake the mind decides which other events to read.
 A cause that keeps the place quiet (the host's `quiet`: the switch off, Panic, the allowance spent, Advises) is the
 meta line's state and one sentence under the state strip with its door (`Consciousness ›`, or `Costs ›` for the
 allowance; no second switch); the strip keeps the stored choice chosen, the wake note says nothing here wakes it

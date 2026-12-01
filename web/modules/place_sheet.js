@@ -183,7 +183,7 @@ function wakesHtml(place, ui) {
                 <button type="button" class="btn btn-default btn-sm" data-place-act="add-suggestions"${addable ? '' : ' disabled data-disabled'}>${escapeHtml(tr('places.wake.add_suggestions', 'Add the suggested kinds'))}</button>
                 <button type="button" class="btn btn-default btn-sm" data-place-act="keep-wakes">${escapeHtml(tr('places.wake.keep', 'Keep my current choice'))}</button>
             </div>` : ''}
-        ${vocabulary.includes('from_bot') ? `<p class="place-sheet-note">${tr('places.wake.bots', 'Bot messages need this check; once checked, they can wake it without another checked kind.')}</p>` : ''}
+        ${vocabulary.includes('from_bot') ? `<p class="place-sheet-note">${escapeHtml(tr('places.wake.bots_additive', 'For text, checked kinds work for people and bots alike. The bot kind adds every bot message. Where voice calls are supported, bots need this kind checked to start one.'))}</p>` : ''}
         ${['off', 'panic'].includes(place.quiet?.cause) ? `<p class="place-sheet-note">${tr('places.wake.consciousness_off', 'While consciousness is off, nothing here wakes it.')}</p>`
         : place.quiet?.cause === 'allowance' ? `<p class="place-sheet-note">${tr('places.wake.allowance', 'While its allowance is spent, nothing here starts a new wake.')}</p>`
         : place.state === 'paused' ? ''
