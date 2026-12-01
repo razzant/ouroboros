@@ -60,6 +60,8 @@ from ouroboros.installation_stop import confirm_absent, panic_input
 from ouroboros.launch_roots import (
     APP_ROOT_BASIS,
     BASIS_KEY,
+    CURRENT_STORE_REL,
+    DIALOGUE_STORE_REL,
     RESETTING,
     adopted_basis,
     durable_basis,
@@ -128,9 +130,11 @@ def supervisor_evidence(drive_root: Any) -> Tuple[str, str]:
     walk is ``launch_roots.history_evidence``; only this reader can count the store's chat rows."""
     from ouroboros import dialogue_store as ds, store, store_bindings
 
-    # A task binding, or a genuine legacy bindings file imported (an empty one too), is a supervisor's history.
-    return history_evidence(drive_root, store_chat=lambda root: ds.present(root) and ds.stream_end(root, "chat") > 0
-                            or store_bindings.evidence(root), store_errors=(ds.StoreError, store.StoreError))
+    # A task binding, or a genuine legacy bindings file imported (an empty one too), is a supervisor's history:
+    # the answer names the store that supplied it.
+    return history_evidence(drive_root, store_chat=lambda root: str(DIALOGUE_STORE_REL) if ds.present(root) and ds.stream_end(
+        root, "chat") > 0 else str(CURRENT_STORE_REL) if store_bindings.evidence(root) else "",
+        store_errors=(ds.StoreError, store.StoreError))
 
 
 def _require_plain_directory(path: pathlib.Path) -> bool:

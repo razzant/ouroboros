@@ -176,8 +176,8 @@ def history_evidence(drive_root: Any, *, store_chat: Callable[[Path], bool],
                 return "present", str(rel)
             except FileNotFoundError:
                 confirm_absent(root / rel)
-        if store_chat(root):
-            return "present", str(DIALOGUE_STORE_REL)
+        if found := store_chat(root):  # the store that supplied it: the dialogue's chat rows, or the one it names
+            return "present", found if isinstance(found, str) else str(DIALOGUE_STORE_REL)
         # Before the first cutover an older body's nonempty live file is also
         # evidence. This is a stat only; initialization never imports history.
         for rel in EVIDENCE_NONEMPTY_FILES:

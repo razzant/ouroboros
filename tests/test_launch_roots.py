@@ -172,7 +172,13 @@ def test_task_bindings_are_history_to_the_full_reader_and_unread_to_the_stat_onl
     assert witness.supervisor_evidence(data) == ("none", "")
     assert launch_roots.durable_basis(data)[0] == launch_roots.UNKNOWN_BASIS, "its rows were not read"
     projects_registry.bind_task_to_project(data, "t1", "alpha", origin={"absent": "system"})
-    assert witness.supervisor_evidence(data)[0] == "present"
+    assert witness.supervisor_evidence(data) == ("present", str(store.STORE_REL)), "the store that supplied it"
+    from ouroboros import dialogue_store
+
+    talked = layout.home / "talked"
+    dialogue_store.create(talked)
+    dialogue_store.append(talked, "chat", {"ts": "2026-12-01T00:00:00Z", "direction": "in", "chat_id": 1, "text": "hi"})
+    assert witness.supervisor_evidence(talked) == ("present", str(launch_roots.DIALOGUE_STORE_REL))
     imported = layout.home / "imported-empty"
     store_bindings.legacy_path(imported).parent.mkdir(parents=True)
     store_bindings.legacy_path(imported).write_text('{"bindings":{},"_schema_version":1}', encoding="utf-8")
