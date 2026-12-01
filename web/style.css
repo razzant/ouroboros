@@ -2365,8 +2365,9 @@ html[data-layout="stack"] .chat-find {
    feed's inline end (measured, in both directions), where its rows give back the lane chat.js measures
    (--chat-feed-lane, none where scrollbars overlay the page). On a phone a room keeps the stack's smaller inset, so its
    bar keeps every control at the touch minimum: Main's 12 px, a Project's 14 px (its focus corners stand 11 px out from
-   the rows and keep 3 px from the screen's edge); a lane wider than that (a classic 15-17 px bar) widens it to the lane
-   and a little air. A wider Project's adds the lane, so its corners keep their gutter beside the scrollbar (§3 Focus). */
+   the rows and keep 3 px from the screen's edge), and Main's 12 px on a screen under 360 px, where the touch minimum wins
+   over the corners' clearance; a lane wider than that (a classic 15-17 px bar) widens it to the lane and a little air.
+   A wider Project's adds the lane, so its corners keep their gutter beside the scrollbar (§3 Focus). */
 :is(#page-chat, .project-panel, .chat-instance-panel) {
     --room-gutter: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
         calc((100% - var(--room-reading-width)) / 2));
@@ -2376,6 +2377,11 @@ html[data-layout="stack"] #page-chat {
 }
 html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     --room-inset: calc(var(--space-3) + 2px);
+}
+@media (max-width: 359.98px) {
+    html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
+        --room-inset: var(--space-3);
+    }
 }
 :is(.project-panel, .chat-instance-panel) {
     --room-inset: calc(var(--space-4) + var(--chat-feed-lane, 0px));
