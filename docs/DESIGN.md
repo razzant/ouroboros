@@ -1646,7 +1646,7 @@ Reviews in their actual nodes.
 
 ### Room work status
 
-The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens (on a narrow bar the shell's ⋯, §10). A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
+The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens (the shell's ⋯ where its bar has folded its own controls into the list, §10). A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
 A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
 working, then queued, waiting, paused, and its mark is the server's status mark
 (Status marks): moving dots while anything in it runs (a paused work's finishing review too), still dots while it queues or waits on
@@ -3934,8 +3934,9 @@ ink over a light veil, still glass beside its neighbours.
 
 A room's bar is the law of places (owner 24.10): it holds what has a state and the emergency exit, and a
 command lives under the capsule of the state it changes; there is no separate ⋯ or More: the status opens the room's
-list, whose last group, `Room commands`, starts with `Search this chat` in every room, and a narrow bar's status ends
-in ⋯ instead of its caret. Main's bar holds its status, the consciousness chip, Restart, Panic and the budget;
+list, whose last group, `Room commands`, starts with `Search this chat` in every room; where a narrow bar has folded its
+own controls into that group, its status ends in ⋯ instead of its caret, and a bar that folds nothing (a Project's)
+keeps its caret. Main's bar holds its status, the consciousness chip, Restart, Panic and the budget;
 whenever the bar itself is narrow, on a phone or in a narrow window, Restart and the budget follow in that group as
 `Restart` and `Budget` — the same controls, placed by the bar's width. In Telegram's shared row the consciousness chip joins them as the row `Consciousness`, its
 next wake and mark beside the name, before Restart and the budget (owner 17.11, 2A).

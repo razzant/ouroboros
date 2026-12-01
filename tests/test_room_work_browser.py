@@ -1620,7 +1620,8 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     """One status button (DESIGN "Room work status", owner 27.11.2026): a room at rest opens its list for Room
     commands, whose first is Search this chat in Main and in a Project, at every width. It closes the list and opens
     that room's own search; the search's Escape gives the keyboard back to the room's status, and the next Escape is
-    the room's own again (it closes a Project). A narrow bar ends its status in ⋯ and draws a question waiting for the
+    the room's own again (it closes a Project). A narrow Main, its Restart and budget folded into the list, ends its
+    status in ⋯, while a Project's bar, folding nothing, keeps its caret; a narrow bar draws a question waiting for the
     owner as the question glyph in the owner's hue, the dot's width kept; moving work keeps its amber dots, and a wide
     bar keeps its caret and the owner's dot."""
     transport = Transport(room_ui["page"], history={1: reading(6), 42: reading(4, 0, "Project")}, projects=[PROJECT])
@@ -1663,8 +1664,19 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["note"] == "Nothing running or queued.", "idle again")
     assert bar_signs(page)["commands"] == ["search"]
     page.keyboard.press("Escape")
-    # A Project's list has its own Search, for that room's search only; its next Escape closes the Project.
+    # A Project's list has its own Search, for that room's search only; its next Escape closes the Project. Its bar in a
+    # desk window is narrower than a full row but folds nothing into the list, so its status keeps its caret, idle and
+    # working (review P6, the chair's decision).
     open_project(page, PROJECT)
+    for when, works in (("idle", []), ("working", [activity("p-live", chat_id=PROJECT["chat_id"], project_id=PROJECT["id"])])):
+        transport.activities = works
+        transport.refresh()
+        wait_facts(page, "project", lambda f: f["tone"] == ("online" if when == "idle" else "live"), f"a {when} Project")
+        signs = bar_signs(page, "#project-panel")
+        width = page.evaluate("() => document.querySelector('#project-panel .project-panel-bar').clientWidth")
+        assert width < 640 and (signs["caret"], signs["more"]) == (True, False), (when, width, signs)
+    transport.activities = []
+    transport.refresh()
     trigger(page, "project").click()
     wait_facts(page, "project", lambda f: not f["surfaceHidden"], "the Project's list")
     assert bar_signs(page, "#project-panel")["commands"] == ["search"]
@@ -1676,7 +1688,7 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     wait_facts(page, "project", lambda f: f["active"]["isTrigger"], "Escape back to the Project's status")
     page.keyboard.press("Escape")
     page.wait_for_function("() => document.getElementById('project-panel').hidden")
-    # A narrow bar: ⋯, the bar's own commands after Search, and the question glyph for a question waiting.
+    # A narrow Main: its Restart and budget folded after Search, so ⋯, and the question glyph for a question waiting.
     page.set_viewport_size({"width": 390, "height": 844})
     page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
     states = dict(header_states("main"))

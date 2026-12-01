@@ -942,13 +942,16 @@ export function createRoomWork({
         trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
         trigger.title = text;  // the whole status, never clipped away (an extra, not the only path)
         caret.hidden = !listed;
-        // A narrow bar (page_header.js) keeps the room's commands in this list, and its status ends in the shell's ⋯.
-        const narrow = compactBar(bar);
-        const remade = (caret.dataset.more === '1') !== (narrow && listed);
+        // Where the bar has folded its own controls into this list (page_header.js: a narrow Main's Restart and budget;
+        // Telegram's row, its consciousness chip) its status ends in the shell's ⋯; a bar that folds nothing, as a
+        // Project's, keeps its caret.
+        const folded = listed && [...extras.children].some((node) => node !== searchRow);
+        const remade = (caret.dataset.more === '1') !== folded;
         if (remade) {
-            if (narrow && listed) caret.dataset.more = '1'; else delete caret.dataset.more;
-            caret.innerHTML = narrow && listed ? SHELL_ICONS.more : '';
+            if (folded) caret.dataset.more = '1'; else delete caret.dataset.more;
+            caret.innerHTML = folded ? SHELL_ICONS.more : '';
         }
+        const narrow = compactBar(bar);  // the question glyph's own measure (below)
         // The work's shape in the word's ink; while something in the room waits for the owner (a question, or an action
         // only the owner takes) the mark takes the owner's hue as status_mark.js markView draws it, and the word keeps
         // its own ink: Working with a question elsewhere stays Working. A pause by the owner or by Ouroboros is not the

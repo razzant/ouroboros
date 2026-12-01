@@ -987,11 +987,12 @@ test('Search this chat heads Room commands in every room: an idle Main opens for
     } finally { for (const work of made) work.destroy(); restoreDom(prior); }
 });
 
-// DESIGN "Room work status" (owner 27.11.2026, #4371 item 6): a narrow bar ends its status in the shell's ⋯, and draws
-// a question waiting for the owner's answer as the question glyph in the owner's dot's place. Moving work keeps its
-// moving dots, an action only the owner takes and an answer whose delivery is unknown keep the dot, and a wide bar
-// keeps its caret, its dot and its word.
-test('a narrow bar ends in ⋯ and draws a waiting question as the question glyph; an action, moving work and a wide bar do not', () => {
+// DESIGN "Room work status" (owner 27.11.2026, #4371 item 6): a bar that has folded its own controls into the room's list
+// ends its status in the shell's ⋯, and a bar that folds nothing (a Project's) keeps its caret. A narrow bar draws a
+// question waiting for the owner's answer as the question glyph in the owner's dot's place, whether or not it folded
+// anything. Moving work keeps its moving dots, an action only the owner takes and an answer whose delivery is unknown keep
+// the dot, and a wide bar keeps its caret, its dot and its word.
+test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting question as the question glyph; an action, moving work and a wide bar do not', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work;
     try {
@@ -1031,15 +1032,24 @@ test('a narrow bar ends in ⋯ and draws a waiting question as the question glyp
         assert.deepEqual(cases(), [['dot owner', ''], ['dot owner', ''], ['dot owner', ''], ['moving owner', ''],
             ['dot owner', ''], ['dot owner', ''], ['dot ok', '']]);
         assert.deepEqual([caret.hidden, Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, false, '']);
-        // A narrow bar: ⋯, and the question glyph only where the producer says a question waits on the owner's dot.
+        // A narrow bar that folds nothing (a Project's, only Search in its list): the caret stays, and the question glyph
+        // keeps its own rule.
         root.dataset.layout = 'stack';
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['', 'question']);
+        assert.deepEqual([caret.hidden, Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, false, '']);
+        // A narrow bar that folded its Restart into the list (page_header.js placement, which then updates the room): ⋯,
+        // and the question glyph only where the producer says a question waits on the owner's dot.
+        const restart = document.createElement('button');
+        restart.dataset.chatCommand = 'restart';
+        header.querySelector('.rw-extras').appendChild(restart);
         work.update();
         assert.deepEqual([caret.hidden, caret.dataset.more], [false, '1']);
         assert.ok(caret.innerHTML.includes('data-glyph="fluent"'), 'the shell\'s one ⋯ (page_icons.js SHELL_ICONS.more)');
         assert.deepEqual(cases(), [['', 'question'], ['', 'question'], ['', 'question'], ['moving owner', ''],
             ['dot owner', ''], ['dot owner', ''], ['dot ok', '']]);
         assert.equal(trigger.children.filter((el) => el.classList.contains('status-mark')).length, 1, 'one mark node still');
-        // Wide again: the caret and the dot come back.
+        // Wide again, its Restart back in the bar: the caret and the dot come back.
+        restart.remove();
         delete root.dataset.layout;
         assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', '']);
         assert.deepEqual([Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, '']);
