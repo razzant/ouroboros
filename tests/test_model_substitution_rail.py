@@ -19,6 +19,7 @@ from ouroboros.loop_transport import (
     emit_model_substitution, fallback_chain_allowed, provider_recovery_hint,
 )
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+from ouroboros.transport_custody import single_physical_send
 
 from tests.test_llm_claudexor import Gateway, MODEL, ROUTE, result
 from tests._usage_store_testing import ledger_rows
@@ -165,6 +166,49 @@ def test_a_redo_uses_a_send_the_caller_can_still_spare(setup):
     with ua.physical_attempt_limit(2):
         message, _usage = call(client)
     assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_strict_single_send_keeps_the_typed_model_mismatch(setup, monkeypatch, asynchronous):
+    root, gateway, client = setup
+    monkeypatch.setattr(transport.config, "get_model_substitution_redos", lambda: 1)
+    gateway.results = [substituted(), result()]
+    gateway.dispatch = ["response_received"] * 2
+    messages = [{"role": "user", "content": "go"}]
+    with single_physical_send(lambda _reservation: None), pytest.raises(transport.ClaudexorModelError) as raised:
+        if asynchronous:
+            asyncio.run(client.chat_async(messages, MODEL, None, "high"))
+        else:
+            call(client, messages)
+    assert raised.value.code == "model_substituted" and not raised.value.retryable
+    assert raised.value.problem["context"]["reason"] == "send_budget_spent"
+    assert raised.value.physical_attempt_capture is not None
+    assert len(gateway.creates) == len(gateway.acks) == 1
+    row, = events(root, "model_served_mismatch")
+    assert row["disposition"] == "send_budget_spent" and row["result_custody"]["state"] == "acknowledged"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_strict_no_start_reaches_the_caller_without_adapter_repair(setup, asynchronous):
+    _, gateway, client = setup
+    history = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "earlier",
+         "nativeContinuation": {"route": dict(ROUTE), "format": "codex.responses.v1",
+                                "payload": [{"type": "reasoning"}]}},
+        {"role": "user", "content": "second"},
+    ]
+    gateway.results = [result(outcome="failed", route=OTHER_ACCOUNT,
+                              problem={"code": "invalid_continuation", "message": "different account"}), result()]
+    gateway.dispatch = ["not_started", "response_received"]
+    with single_physical_send(lambda _reservation: None), pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
+        if asynchronous:
+            asyncio.run(client.chat_async(history, MODEL, None, "high"))
+        else:
+            call(client, history)
+    assert raised.value.code == "invalid_continuation"
+    assert raised.value.physical_attempt_capture.state == "released"
+    assert len(gateway.creates) == len(gateway.uploads) == 1
 
 
 def test_every_redo_of_one_call_carries_no_account_preference(setup, monkeypatch):
@@ -371,20 +415,8 @@ def test_an_unknown_outcome_is_never_treated_as_a_substitution(setup):
     assert not events(root, "model_served_mismatch") and len(gateway.creates) == 1
 
 
-def test_no_outer_paid_repeat_can_nest_another_redo_budget_on_this_transport(setup):
-    """The rail's budget cannot be multiplied by the transport-death repeat.
-
-    A reviewer read the two bounded budgets as a product. They never meet: a
-    dispatched Claudexor operation whose outcome is unknown surfaces without any
-    HTTP cause (the engine still owns it; control loss rejoins it), so the typed
-    transport-death walk finds no death and no outer repeat starts a second call
-    whose redos begin again. The daemon's loopback address is not the guard: each
-    attempt states that the model runs remotely, so a not-started receipt is a
-    free outage, never a stopped local server (12.10 incident).
-    """
-    import httpx
-    from ouroboros.transport_custody import is_retryable_transport_death
-
+def test_unknown_claudexor_outcome_is_not_a_loopback_provider_failure(setup):
+    """The local daemon's address says nothing about the remote model's outcome."""
     _root, gateway, client = setup
     gateway.results = [substituted()]
     gateway.dispatch = ["unknown"]
@@ -392,12 +424,6 @@ def test_no_outer_paid_repeat_can_nest_another_redo_budget_on_this_transport(set
         call(client)
     error = raised.value
     assert error.__cause__ is None and error.physical_attempt_capture.route_is_loopback is False
-    assert is_retryable_transport_death(error) is False
-    # Counter-direction: the walk still finds a real dispatched death.
-    died = transport.ClaudexorModelError({"code": "model_operation_failed", "message": "died"})
-    died.__cause__ = httpx.ReadError("connection reset")
-    died.physical_attempt_capture = SimpleNamespace(state="dispatched", provider="claudexor", route_is_loopback=False)
-    assert is_retryable_transport_death(died) is True
 
 
 def test_a_discarded_generation_never_becomes_the_live_turn(setup, monkeypatch):

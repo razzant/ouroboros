@@ -19,7 +19,7 @@ from ouroboros.context import build_incoming_user_content
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
-from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_messages import _append_addressed_reply_context, _append_reply_context
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
@@ -1163,7 +1163,7 @@ def _handle_model_wait_control(
         # Older transport episodes and unresolved wire attempts keep their no-call rails.
         no_call_source, _ = _loop().provider_no_call_source(ctx.accumulated_usage, False)
         if (no_call_source == "provider_outcome_unknown_no_resend"
-                and not isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
+                and not isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
             # Only OPEN custody may deny the owner's graceful stop its one bounded
             # turn. A SETTLED earlier attempt leaves the mutable error-kind
             # projection behind; the latch is the round's unresolved-attempt record.
@@ -1546,7 +1546,7 @@ def pre_admission_size_refusal(
     no unresolved transport attempt exists, and a fresh ``REFUSED_CANDIDATE_KEY`` record was stamped."""
     refused = usage.get(REFUSED_CANDIDATE_KEY)
     return (not admitted and current_capture is prior_capture and refused is not None and refused is not prior_refused
-            and not isinstance(usage.get(TRANSPORT_DEATHS_KEY), dict))
+            and not isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict))
 
 
 def book_yield_due(ctx: Any) -> bool:

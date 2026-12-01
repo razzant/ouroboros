@@ -1237,7 +1237,7 @@ def test_fresh_facts_kept_on_pre_admission_local_refusal_but_cleared_after_admis
     after genuine admission or unknown dispatch, FRESH_FACTS_KEY is cleared and prior messages are never mutated."""
     from ouroboros import llm_attempt, usage_accounting as ua
     from ouroboros.context_view_facts import FRESH_FACTS_KEY
-    from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, TRANSPORT_DEATHS_KEY
+    from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
     from ouroboros.loop_messages import append_context_facts
     from ouroboros.loop_model_call import _presend_context_fit
 
@@ -1270,16 +1270,16 @@ def test_fresh_facts_kept_on_pre_admission_local_refusal_but_cleared_after_admis
         assert append_context_facts(ctx)
         assert admitted_row in ctx.messages and len(_facts_rows(ctx)) == 2
 
-        # 3) Unknown dispatch (unresolved capture / TRANSPORT_DEATHS_KEY): clears FRESH_FACTS_KEY; prior row stays.
+        # 3) Unknown dispatch (unresolved capture / RESTORED_UNKNOWN_ROUND_KEY): clears FRESH_FACTS_KEY; prior row stays.
         unknown_row = _facts_rows(ctx)[-1]
         with _presend_context_fit(ctx, {}) as _admit:
             ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
                 "unknown-send-1", ctx.active_model, "openai", "unresolved", "canonical_json_v1"))
-            ctx.accumulated_usage[TRANSPORT_DEATHS_KEY] = {"attempt": "unknown-send-1"}
+            ctx.accumulated_usage[RESTORED_UNKNOWN_ROUND_KEY] = {"attempt": "unknown-send-1"}
             ctx.accumulated_usage[REFUSED_CANDIDATE_KEY] = {"provider": "local", "input_tokens": 88_090}
         assert FRESH_FACTS_KEY not in ctx.accumulated_usage
         ctx.accumulated_usage.pop(REFUSED_CANDIDATE_KEY, None)
-        ctx.accumulated_usage.pop(TRANSPORT_DEATHS_KEY, None)
+        ctx.accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
         ctx.messages.append({"role": "user", "content": "Note after unknown dispatch."})
         assert append_context_facts(ctx)
         assert unknown_row in ctx.messages and len(_facts_rows(ctx)) == 3
