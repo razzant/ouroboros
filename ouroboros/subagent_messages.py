@@ -45,13 +45,14 @@ DELIVERY_KINDS = ("document", "links", "photo", "video", "quiz", "card")
 def is_conversation_card_content(row, kind, child=lambda _row: False):
     """A host placement or a child's words, including lineage recovered from its task.
 
-    Delivered media/questions stand alone; a routing notice names its subject, not its speaker.
-    History and message dating use this same rule, with their own bounded lineage reader.
+    Delivered media/questions stand alone; a routing notice or a Stop's receipt names its subject, not its speaker
+    (``SUBJECT_ROW_TYPES``), whatever lineage the row carries. History, search, unread and message dating use this same
+    rule, with their own bounded lineage reader.
     """
-    from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES
+    from ouroboros.project_dialogue import SUBJECT_ROW_TYPES
 
     return row.get("card_row") in CARD_ROW_PLACEMENTS or (
-        kind not in DELIVERY_KINDS and kind not in ORIGIN_ADDRESSED_NOTICE_TYPES
+        kind not in DELIVERY_KINDS and kind not in SUBJECT_ROW_TYPES
         and (is_task_card_message(row) or child(row)))
 
 
@@ -76,7 +77,7 @@ def _display_api_model_target(target: str) -> str:
     text after ``::`` is shown as written. So bare/opaque ids and ``@`` inside model names stay
     intact, one trailing `` (local)`` suffix survives (a repeated mark no longer hides the head
     behind it), and malformed or model-less named heads return ``""`` without leaking the
-    connection name or fabricating a model.
+    connection name or fabricating a model. A named remote engine is the requested place, not an API key.
     """
     from ouroboros.provider_models import parse_model_route
 
@@ -95,7 +96,8 @@ def _display_api_model_target(target: str) -> str:
         return ""
     if "@" in head and head.partition("@")[0] == parts.kind:
         model = model.strip()
-        return f"{parts.kind}::{model}{suffix}" if model else ""
+        place = f"@{parts.connection}" if parts.kind == "claudexor" and parts.connection and not suffix else ""
+        return f"{parts.kind}{place}::{model}{suffix}" if model else ""
     return f"{text}{suffix}"
 
 

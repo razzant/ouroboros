@@ -92,18 +92,35 @@ def test_first_call_recording_its_languages_keeps_one_connection_on_every_engine
     asyncio.run(scenario())
 
 
+def written_text(wire):
+    """Every text the wire received, in order (an adapter may split one long row across items)."""
+    def texts(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield from ([item] if key == 'text' and isinstance(item, str) else texts(item))
+        elif isinstance(value, list):
+            for item in value:
+                yield from texts(item)
+    return ''.join(text for event in wire.sent for text in texts(event))
+
+
 @pytest.mark.parametrize('engine', ['grok', 'openai', 'gemini'])
-def test_full_stack_unfit_room_mail_ends_typed_instead_of_silently_waiting(host_world, monkeypatch, engine):
+def test_full_stack_room_mail_past_the_window_estimate_is_written_once_and_the_call_continues(
+        host_world, monkeypatch, engine):
+    """About one window of tokens by the host's estimate (four windows of characters): no refit can hold the owner's
+    words, and the estimate is no evidence the engine cannot. They are written whole, once, to the serving connection;
+    only the engine's own refusal of that write would end the call."""
     async def scenario():
         async with stack(host_world, monkeypatch, engine) as run:
             phrase = 'Synthetic pending room evidence. '
             text = phrase * (4 * run.host.model.facts.conversation_window_tokens // len(phrase) + 1)  # past the window
             run.mail.put({'text': text, 'msg_id': 'physical-overflow'})
-            await run.wait(run.running.done)
-        assert run.result[1]['reason_code'] == 'context_capacity', run.result
-        assert any(text in str(r) for r in run.host.messages), 'the refused delivery stays canonical'
+            await run.wait(lambda: written_text(run.wire).count(text) == 1)
+            await run.quiet()
+            assert written_text(run.wire).count(text) == 1 and not run.running.done()
+        assert run.result[1]['execution_status'] == 'ok', run.result
+        assert any(text in str(r) for r in run.host.messages), 'the delivery stays canonical'
         assert len(run.provider.connections) == 1
-        assert not any(text in str(row) for row in run.wire.sent), 'overflow is never written to the serving socket'
     asyncio.run(scenario())
 
 
@@ -122,12 +139,12 @@ def test_full_stack_gemini_retention_or_resume_preserves_conversation(host_world
                 if reason == 'compression':
                     # Intermediate provider sample crosses compression trigger;
                     # settled prompt is small, so the host itself need not renew.
-                    run.wire.put({'usageMetadata': {'promptTokenCount': 92000}})
+                    run.wire.put({'usageMetadata': {'promptTokenCount': 128000}})
                 run.wire.say('Synthetic before token fall.')
                 await run.wait(lambda: run.call.session.held_audio == 300)
                 await run.quiet()
                 if reason == 'compression':
-                    run.wire.put({'usageMetadata': {'promptTokenCount': 92000}})
+                    run.wire.put({'usageMetadata': {'promptTokenCount': 128000}})
                 run.wire.audio_tokens = 50
                 run.wire.say('Synthetic after token fall.')
                 if reason == 'compression':

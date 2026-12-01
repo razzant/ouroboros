@@ -122,6 +122,60 @@ def test_operator_checker_is_not_replaced_by_generic_save_of_the_disk_default(se
     assert config.load_settings()["OUROBOROS_MODEL_LIGHT"] == "operator/checker"
 
 
+COMPATIBLE = {"OPENAI_COMPATIBLE_API_KEY": "fixture-compatible", "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1"}
+SERVED = "openai-compatible::served-model"
+ANTHROPIC_MAIN = "anthropic::claude-opus-5-5"
+EXPLICIT_CHECKER = "anthropic::fictional-checker"
+# (document, the operator's Main, the connection edit). The operator's variable is Main, so no saved document authors
+# a model slot: the checker follows Light, which follows the connections that serve (blank when none reaches the
+# shipped OpenRouter ids), exactly as beside a saved Main.
+CONNECTION_EDITS = {
+    "router_removed_beside_compatible": ({"OPENROUTER_API_KEY": "fixture-router", **COMPATIBLE}, SERVED,
+                                         {"OPENROUTER_API_KEY": ""}),
+    "compatible_added_beside_sole_direct": ({"ANTHROPIC_API_KEY": "fixture-anthropic"}, ANTHROPIC_MAIN, COMPATIBLE),
+    "router_removed_beside_two_direct": (
+        {"OPENROUTER_API_KEY": "fixture-router", "ANTHROPIC_API_KEY": "fixture-anthropic", "OPENAI_API_KEY": "fixture-openai"},
+        ANTHROPIC_MAIN, {"OPENROUTER_API_KEY": ""}),
+}
+
+
+@pytest.mark.parametrize("resend_shown", [False, True], ids=["changed_fields", "whole_form"])
+@pytest.mark.parametrize("edit", CONNECTION_EDITS)
+def test_an_operators_main_is_effective_state_when_only_the_provider_connections_change(
+        settings_client, monkeypatch, edit, resend_shown):
+    """An unchanged operator's Main stands on both sides of a provider-only save, as a saved Main does (the audited
+    re-proposal of unauthored slots, DEVELOPMENT 06): the checker Safety inherits follows the connections. What the
+    owner's door alone may do stays refused here: an explicit checker edit, in that very save."""
+    from ouroboros import config
+
+    client, path = settings_client
+    document, main, change = CONNECTION_EDITS[edit]
+    path.write_text(json.dumps({"OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full", **document}))
+    monkeypatch.setenv("OUROBOROS_MODEL", main)  # an operator's variable: no saved document names Main
+    resolved = lambda: config.safety_configuration(config.load_settings())[:2]  # noqa: E731
+    body = lambda **more: {**(config.load_settings() if resend_shown else {}), **change, **more}  # noqa: E731
+    inherited = resolved()
+    assert not {"OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"} & set(json.loads(path.read_text()))
+
+    assert client.post("/api/settings", json={"TOTAL_BUDGET": "25"}).status_code == 200 and resolved() == inherited
+    before = path.read_bytes()
+    refused = client.post("/api/settings", json=body(OUROBOROS_MODEL_LIGHT=EXPLICIT_CHECKER))
+    assert refused.status_code == 400 and "owner-controlled" in refused.json()["error"]
+    assert path.read_bytes() == before and resolved() == inherited
+
+    saved = client.post("/api/settings", json=body())
+    assert saved.status_code == 200, saved.json()
+    stored = json.loads(path.read_text())
+    assert all((stored.get(key) or None) == (value or None) for key, value in change.items())
+    assert not {"OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"} & set(stored)
+    assert resolved() == (main, False), "the inherited checker follows the connections, to the operator's Main"
+
+    # Naming the checker stays the owner's door.
+    pinned = client.post("/api/owner/safety-model", json={"settings": {"OUROBOROS_MODEL_SAFETY": EXPLICIT_CHECKER}})
+    assert pinned.status_code == 200, pinned.json()
+    assert json.loads(path.read_text())["OUROBOROS_MODEL_SAFETY"] == EXPLICIT_CHECKER and resolved() == (EXPLICIT_CHECKER, False)
+
+
 def test_owner_roster_save_retires_legacy_lanes_only_with_catalog(settings_client):
     client, path = settings_client
     path.write_text(json.dumps({**json.loads(path.read_text()), "OUROBOROS_REVIEWER_SLOTS": "invalid legacy lanes"}))
@@ -180,3 +234,43 @@ def test_owner_checker_readiness_counts_an_environment_provider(settings_client,
     stored = json.loads(path.read_text())
     assert stored["USE_LOCAL_MAIN"] is False
     assert stored.get("OPENROUTER_API_KEY") != "fixture-environment-provider"
+# --- Finding 6 (wave-2 regression_surface): an unchanged environment Main derives sibling proposals like a disk Main ---
+
+def test_proposal_input_seeds_an_unauthored_main_from_the_effective_snapshot():
+    """The proposal access takes an UNAUTHORED Main at its effective value (the gateway snapshot carries an operator's
+    environment Main the raw documents lack); an authored Main keeps the write's own value, never the snapshot's."""
+    from ouroboros.safety_config import _proposal_input
+
+    effective = {"OUROBOROS_MODEL": "openrouter@a::vendor/model"}
+    assert _proposal_input({}, {}, {}, None, effective)["OUROBOROS_MODEL"] == "openrouter@a::vendor/model"
+    assert _proposal_input({}, {}, {}, effective, None)["OUROBOROS_MODEL"] == "openrouter@a::vendor/model"
+    authored = _proposal_input({"OUROBOROS_MODEL": "disk::m"}, {"OUROBOROS_MODEL": "written::m"},
+                               {"OUROBOROS_MODEL": "written::m"}, None, effective)
+    assert authored["OUROBOROS_MODEL"] == "written::m"
+
+
+def test_removing_a_builtin_key_beside_named_connections_treats_env_main_like_disk_main():
+    """A compatible endpoint and two named OpenRouter connections: removing the built-in key is a provider-only save.
+    An unchanged environment-supplied Main must resolve exactly like the identical disk-saved Main (no owner prompt),
+    while an explicit checker edit still requires the owner."""
+    import json as _json
+
+    from ouroboros.safety_config import safety_configuration_requires_owner
+
+    conns = _json.dumps([{"kind": "openrouter", "name": "a", "api_key": "ka"},
+                         {"kind": "openrouter", "name": "b", "api_key": "kb"}])
+    main = "openrouter@a::vendor/model"
+    base = {"OUROBOROS_CONNECTIONS": conns, "OPENAI_COMPATIBLE_BASE_URL": "https://compatible.invalid/v1",
+            "OPENAI_COMPATIBLE_API_KEY": "fixture"}
+    before = {**base, "OUROBOROS_MODEL": main, "OPENROUTER_API_KEY": "builtin-router"}
+    after = {**base, "OUROBOROS_MODEL": main}  # the built-in OpenRouter key is gone; Main itself unchanged
+    disk_prev = {**base, "OUROBOROS_MODEL": main}
+    env_prev = dict(base)  # Main lives only in the operator environment, absent from the disk document
+    disk = safety_configuration_requires_owner(disk_prev, {}, before=before, after=after)
+    env = safety_configuration_requires_owner(env_prev, {}, before=before, after=after)
+    assert disk == env, "an unchanged environment Main resolves like the identical disk-saved Main"
+    assert env is False, "a provider-only save beside an unchanged Main is not a checker edit"
+    # An explicit Light edit is still owner-controlled: the exception never authorizes a chosen checker change.
+    edited = safety_configuration_requires_owner(env_prev, {"OUROBOROS_MODEL_LIGHT": "openrouter@b::other/model"},
+                                                 before=before, after={**after, "OUROBOROS_MODEL_LIGHT": "openrouter@b::other/model"})
+    assert edited is True

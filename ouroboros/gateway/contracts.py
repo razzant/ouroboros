@@ -30,7 +30,10 @@ from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-e
     ClaudexorReadState, ClaudexorStatusReads, ClaudexorPassiveReadError, ClaudexorQuotaResponse,
     ClaudexorStatusResponse,
 )
-from ouroboros.gateway.work_contracts import MainChatChoice, ProcessingTiers, TaskCancelRequest, WorkLeadFields, WorkStateFields  # noqa: F401
+from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
+    ComputersFields, MainChatChoice, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
+    WorkStateFields,
+)
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
@@ -523,7 +526,9 @@ class HeartbeatOutbound(TypedDict):
     ts: NotRequired[str]
 
 
-class ExtensionLifecycleOutbound(TypedDict):  # On this notice, re-read GET /api/widgets and GET /api/extensions.
+# Re-read widgets/extensions on load/unload. An Ouroboros place_changed with
+# data.place_id invalidates only GET /api/places for Circles (CLIENT_CONTRACT §11).
+class ExtensionLifecycleOutbound(TypedDict):
     """Outbound extension lifecycle notification."""
 
     type: Literal["extension_lifecycle"]
@@ -629,6 +634,7 @@ class ProjectEntry(TypedDict, total=False):
     created_at: str
     last_active_at: str  # technical activity: any row, journal, binding (the agent's list order)
     last_message_at: str  # the order a client lists by: newest message, else created_at; absent while undated
+    last_message_source: Literal["message", "created"]  # which of the two last_message_at is; absent with it
     lifecycle: Literal["active", "deleting", "tombstoned"]
     closed: ProjectClosure  # independent of lifecycle; room, history and routing stay available; absent means open
     routing_generation: int
@@ -779,7 +785,7 @@ class OwnerSubagentsModeResponse(TypedDict):
     cognition: ProjectCognition
 
 
-class StateResponse(WorkStateFields):
+class StateResponse(WorkStateFields, ComputersFields):
     """Shape of ``GET /api/state`` (happy path); work and recovery fields come from ``WorkStateFields``."""
 
     uptime: int
@@ -817,7 +823,7 @@ class StateResponse(WorkStateFields):
     accounting: Dict[str, Any]  # physical-attempt ledger projection.
     # Multi-project sidebar feed: the pins and the 50 newest others by last_message_at (ProjectEntry rows).
     projects: list
-    project_messages_revision: Optional[str]  # moves with any Project's last_message_at; null until history is dated
+    project_messages_revision: Optional[str]  # moves with any Project's last_message_at or source; null while undated
     project_listable_count: Optional[int]  # Projects the sidebar can list; null when unavailable or rooms unknown
     project_chat_ids: Optional[list]  # COMPLETE (uncapped) registered chat_ids, the live WS fan-out isolation SSOT; null: unknown, keep the previously observed set
     # Main's room revision (its standalone messages, the kind a Project's visible_revision counts); null while unreadable.
@@ -1406,19 +1412,9 @@ class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding
     starter_skills: List[str]  # catalog ids installed once after completion; absent: the default starter list
     skill_source_trust: Dict[str, str]  # {hub row id: trusted|review}; marks those rows confirmed
     attempt_id: str  # client-made per save (16-128 of A-Z a-z 0-9 _ -); read back by GET with ?attempt=
+    assignments_if_unchanged: Dict[str, str]  # a preview's read of saved agents and engines; moved: 409, nothing saved
     consciousness: bool  # setup's Consciousness switch: true turns it on (owner's start); false and absent change nothing
-
-
-class OnboardingSubagentsPreviewResponse(TypedDict):
-    """Read-only canonical actor draft returned to Settings/onboarding."""
-
-    ok: bool
-    model_settings: Dict[str, Any]  # the model setting keys the draft would save
-    available_subagents: Dict[str, Any]
-    known_spend_gaps: List[str]  # what the draft's limits cannot count, as GET /api/settings names it after a save
-    partly_counted_spend: List[Dict[str, str]]  # what they count only under a price condition, the same way: {name, condition}, as SettingsMeta
-    source: str
-    diagnostics: list[Dict[str, Any]]
+    recipient_confirmation: RecipientConfirmation  # Start: the owner's answer about a server engine, not a setting
 
 
 class OnboardingPresetProjection(TypedDict):
@@ -1485,7 +1481,8 @@ class OnboardingPresetFailureResponse(TypedDict):
 # Human/test-visible contract index; routers own executable Route objects.
 from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, ServedUiState, SettingsPolicyState,
+    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, ServedUiState,
+    SettingsPolicyState,
 )
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (

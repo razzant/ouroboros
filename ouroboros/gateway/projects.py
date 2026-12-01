@@ -21,6 +21,10 @@ from ouroboros.project_admission import ProjectAdmissionError, project_admission
 
 log = logging.getLogger(__name__)
 
+# An owner's room edit waits for the registry writer longer than background writers do (4 s): it waits off the
+# event loop, holding up no other request, and so outlasts a long writer hold on a large, busy install.
+OWNER_EDIT_LOCK_WAIT_SEC = 30.0
+
 
 def _task_from_live_queue(drive_root: object, task_id: str) -> dict:
     """The read-back task record of a live or pending attempt."""
@@ -286,7 +290,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 status_code=409,
             )
 
-        _existing = get_project(drive_root, sanitize_project_id(raw_id), strict=True)
+        _existing = await run_in_threadpool(get_project, drive_root, sanitize_project_id(raw_id), strict=True)
         if _existing and (attach_path or git_url or with_workspace or no_folder):
             return _project_exists()
 
@@ -327,59 +331,61 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 return JSONResponse({"error": detail, "error_code": code}, status_code=status)
             working_dir, provenance, clone_url = cloned, "cloned", git_url
 
-        entry = create_project(
-            drive_root,
-            sanitize_project_id(raw_id),
-            name=name,
-            working_dir=working_dir,
-            origin="owner_ui",
-        )
-        if no_folder and not entry.get("created"):
-            return _project_exists()  # registered since the check above (a promoted source=): never re-chosen here
-        if with_workspace:
-            workspace = ensure_project_workspace(drive_root, entry["id"], repo_dir)
-            if workspace:
-                working_dir, provenance = workspace, "genesis"
-        if working_dir and not str(entry.get("working_dir") or "").strip():
-            # create_project was idempotent for an existing row — bind the folder now.
-            update_project(drive_root, entry["id"], working_dir=working_dir)
-        if not entry["created"] and provenance == "none":
-            # Source-less repeat create of an EXISTING project is a pure idempotent
-            # lookup: provenance/clone_url/trusted_at are ADDITIVE HISTORICAL FACTS
-            # (registry docstring + ARCHITECTURE) and must not be clobbered to
-            # "none" (triad r1 scope critical: a folder-bearing attached project
-            # would be relabeled provenance=none).
-            return JSONResponse({"project": entry})
-        trusted_at = utc_now_iso() if provenance in ("attached", "cloned") else str(entry.get("trusted_at") or "")
-        try:  # No folder binds the row this request registered: a folder attached since refuses it, never cleared
-            stamped = update_project(
-                drive_root, entry["id"], provenance=provenance, clone_url=clone_url, trusted_at=trusted_at,
-                **({"no_folder": {"at": utc_now_iso(), "by": "owner"},
-                    "admission_basis": project_admission_basis(entry["id"], entry)} if no_folder else {}),
-            )
-        except ProjectAdmissionError as exc:
-            return JSONResponse({"error": f"project {entry['id']!r} changed while it was being created, so No folder "
-                                          "was not recorded; see its Working folder…", "reason_code": exc.reason},
-                                status_code=409)
-        payload: dict = {"project": {**(stamped or entry), "created": entry["created"]}}
-        if init_git_warnings:
-            from ouroboros.utils import append_jsonl
-            payload["init_git_warnings"] = init_git_warnings
+        def register() -> JSONResponse:
+            """Registration through its broadcast in one worker: a cancelled request leaves no half-recorded room."""
+            entry = create_project(drive_root, sanitize_project_id(raw_id), name=name, working_dir=working_dir,
+                                   origin="owner_ui")
+            if (attach_path or git_url or with_workspace or no_folder) and not entry.get("created"):
+                return _project_exists()  # registered since the check above: an existing row is never re-sourced here
+            if not entry["created"]:
+                # Source-less repeat create of an EXISTING project is a pure idempotent
+                # lookup: provenance/clone_url/trusted_at are ADDITIVE HISTORICAL FACTS
+                # (registry docstring + ARCHITECTURE) and must not be clobbered to
+                # "none" (triad r1 scope critical: a folder-bearing attached project
+                # would be relabeled provenance=none).
+                return JSONResponse({"project": entry})
+            # A folder chosen while this worker runs (another tab, a promoted source=) stands: a stamp naming a
+            # source binds the row as this request left it and refuses if it moved; a source-less one fills blanks.
+            basis, source = project_admission_basis(entry["id"], entry), provenance
             try:
-                append_jsonl(drive_root / "logs" / "events.jsonl", {
-                    "ts": utc_now_iso(), "type": "project_capture_advisory", "project_id": entry["id"],
-                    "findings": init_git_warnings,
-                })
-            except Exception:
-                log.warning("Project capture advisory could not be logged", exc_info=True)
-        if init_git_skipped:
-            # Disclosed omission (P1): credential-shaped files excluded from the
-            # attach snapshot; they stay untracked via .git/info/exclude.
-            payload["init_git_skipped"] = init_git_skipped[:50]
-        # Other open tabs learn of the new project immediately, matching the
-        # update/delete/promote siblings (scope r6: creation relied on the 20s poll).
-        _broadcast_projects_changed(str(entry.get("id") or ""), entry.get("chat_id"))
-        return JSONResponse(payload)
+                if with_workspace:
+                    row = ensure_project_workspace(drive_root, entry["id"], repo_dir, return_project=True,
+                                                   admission_basis=basis)
+                    if row and str(row.get("working_dir") or "").strip():  # its provisioning recorded the folder
+                        basis, source = project_admission_basis(row["id"], row), "genesis"
+                guard = ({"admission_basis": basis} if source != "none" or no_folder or with_workspace
+                         else {"only_if_empty": ("provenance", "clone_url", "trusted_at")})
+                stamped = update_project(
+                    drive_root, entry["id"], provenance=source, clone_url=clone_url,
+                    trusted_at=utc_now_iso() if source in ("attached", "cloned") else "",
+                    lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC, **guard,
+                    **({"no_folder": {"at": utc_now_iso(), "by": "owner"}} if no_folder else {}),
+                )
+            except ProjectAdmissionError as exc:
+                return JSONResponse({"error": f"project {entry['id']!r} changed while it was being created, so its "
+                                              "folder choice was not recorded; see its Working folder…",
+                                     "reason_code": exc.reason}, status_code=409)
+            payload: dict = {"project": {**(stamped or entry), "created": entry["created"]}}
+            if init_git_warnings:
+                from ouroboros.utils import append_jsonl
+                payload["init_git_warnings"] = init_git_warnings
+                try:
+                    append_jsonl(drive_root / "logs" / "events.jsonl", {
+                        "ts": utc_now_iso(), "type": "project_capture_advisory", "project_id": entry["id"],
+                        "findings": init_git_warnings,
+                    })
+                except Exception:
+                    log.warning("Project capture advisory could not be logged", exc_info=True)
+            if init_git_skipped:
+                # Disclosed omission (P1): credential-shaped files excluded from the
+                # attach snapshot; they stay untracked via .git/info/exclude.
+                payload["init_git_skipped"] = init_git_skipped[:50]
+            # Other open tabs learn of the new project immediately, matching the
+            # update/delete/promote siblings (scope r6: creation relied on the 20s poll).
+            _broadcast_projects_changed(str(entry.get("id") or ""), entry.get("chat_id"))
+            return JSONResponse(payload)
+
+        return await run_sync_to_completion(register)
     except Exception as exc:
         return json_exception(exc)
 
@@ -394,7 +400,7 @@ async def api_project_update(request: Request) -> JSONResponse:
         if not isinstance(body, dict):
             return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
         drive_root = request_drive_root(request)
-        if get_project(drive_root, project_id, strict=True) is None:
+        if await run_in_threadpool(get_project, drive_root, project_id, strict=True) is None:
             return JSONResponse({"error": f"unknown project: {project_id}"}, status_code=404)
         updates = {}
         if "name" in body:
@@ -413,10 +419,16 @@ async def api_project_update(request: Request) -> JSONResponse:
             updates["closed"] = {"at": utc_now_iso(), "by": "owner", "note": "Closed by owner."} if body["closed"] else None
         if not updates:
             return JSONResponse({"error": "name, pinned or closed is required"}, status_code=400)
-        entry = update_project(drive_root, project_id, **updates)
+        def save():
+            """The edit and its broadcast in one worker: a cancelled request still publishes what it saved."""
+            entry = update_project(drive_root, project_id, lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC, **updates)
+            if entry is not None:
+                _broadcast_projects_changed(str(entry.get("id") or project_id), entry.get("chat_id"))
+            return entry
+
+        entry = await run_sync_to_completion(save)
         if entry is None:
             return JSONResponse({"error": "project is no longer active"}, status_code=409)
-        _broadcast_projects_changed(str((entry or {}).get("id") or project_id), (entry or {}).get("chat_id"))
         return JSONResponse({"project": entry})
     except Exception as exc:
         return json_exception(exc)
@@ -439,20 +451,26 @@ async def api_project_delete(request: Request) -> JSONResponse:
 
         project_id = str(request.path_params.get("project_id") or "").strip()
         drive_root = request_drive_root(request)
-        entry = get_reserved_project(drive_root, project_id, strict=True)
+        entry = await run_in_threadpool(get_reserved_project, drive_root, project_id, strict=True)
         if entry is None:
             return JSONResponse({"error": f"unknown project: {project_id}"}, status_code=404)
         # All queue/binding comparisons use the canonical registry id.  The
         # lookup accepts a case-variant for compatibility, but cancellation must
         # not compare that raw route token against canonical task.project_id.
         project_id = str(entry.get("id") or project_id)
-        fenced = begin_project_deletion(drive_root, project_id)
-        if fenced is None:
+
+        def fence():
+            """The fence, its broadcast and the deletion worker's start in one worker: a cancelled request starts
+            the deletion it fenced."""
+            fenced = begin_project_deletion(drive_root, project_id)
+            if fenced is not None:
+                _broadcast_projects_changed(project_id, fenced.get("chat_id"))
+                if str(fenced.get("lifecycle") or "") != PROJECT_TOMBSTONED:
+                    start_project_deletion(drive_root, project_id, fenced.get("chat_id"))
+            return fenced
+
+        if await run_sync_to_completion(fence) is None:
             return JSONResponse({"error": f"unknown project: {project_id}"}, status_code=404)
-        chat_id = fenced.get("chat_id")
-        _broadcast_projects_changed(project_id, chat_id)
-        if str(fenced.get("lifecycle") or "") != PROJECT_TOMBSTONED:
-            start_project_deletion(drive_root, project_id, chat_id)
         return JSONResponse({"ok": True, "project_id": project_id, "folder_untouched": True})
     except Exception as exc:
         return json_exception(exc)
@@ -477,15 +495,21 @@ async def api_project_folder(request: Request) -> JSONResponse:
         errors = validate_ingress(body, ProjectFolderRequest)
         if errors:
             return JSONResponse({"error": f"invalid request body: {errors[0]}"}, status_code=400)
-        outcome = await run_in_threadpool(
-            lambda: project_folder.change_folder(
+        def change():
+            """The change and its broadcast in one worker: a cancelled request still publishes what it changed."""
+            outcome = project_folder.change_folder(
                 drive_root, project_id, action=body["action"], expected=body["expected"], actor="owner",
-                repo_dir=repo_dir, path=str(body.get("path") or "")))
+                repo_dir=repo_dir, path=str(body.get("path") or ""), lock_wait_sec=OWNER_EDIT_LOCK_WAIT_SEC)
+            if outcome["status"] == "changed":
+                view = outcome["view"]  # None: changed, but the look after it failed (``folder_error``)
+                _broadcast_projects_changed(outcome["receipt"]["project_id"], view["chat_id"] if view else None)
+            return outcome
+
+        outcome = await run_sync_to_completion(change)
         if outcome["status"] != "changed":
             status = {"unknown_project": 404, "invalid_folder": 400}.get(outcome["reason"], 409)
             return JSONResponse({"error": outcome["detail"], "reason_code": outcome["reason"]}, status_code=status)
-        view = outcome["view"]  # None: changed, but the look after it failed (``folder_error``); the change stands
-        _broadcast_projects_changed(outcome["receipt"]["project_id"], view["chat_id"] if view else None)
+        view = outcome["view"]  # the change stands even when the look after it failed
         return JSONResponse({"folder": view, "receipt": outcome["receipt"],
                              **({"folder_error": outcome["view_error"]} if view is None else {})})
     except Exception as exc:
@@ -584,8 +608,15 @@ async def api_project_from_task(request: Request) -> JSONResponse:
         if owner_text:
             from ouroboros.project_naming import llm_project_name_async
 
-            project_name = await llm_project_name_async(owner_text, drive_root=drive_root, task_id=task_id)
-            refusal, reason = ("" if project_name else "project_name_unavailable"), "model_name"
+            named: dict = {}
+            project_name = await llm_project_name_async(owner_text, drive_root=drive_root, task_id=task_id, outcome=named)
+            refusal = "" if project_name else (
+                "project_naming_route_confirmation" if named.get("route_confirmation")
+                else "project_naming_route_upgrade" if named.get("route_upgrade")
+                else "project_naming_route_engine_scope" if named.get("route_engine_scope")
+                else "project_naming_route_unavailable" if named.get("route_unavailable")
+                else "project_name_unavailable")
+            reason = "model_name"
         outcome = await run_sync_to_completion(
             move_task_to_project, drive_root, task_id, project_id, name=project_name, origin=origin, basis=basis,
             running=workers.RUNNING, pending=workers.PENDING, initiated_by="owner",

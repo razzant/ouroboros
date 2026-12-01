@@ -121,15 +121,35 @@ def _cited_choice(basis):
     return {"source": "owner_press" if basis["source"] == "owner_press" else "owner_words", "cited": basis["cited"]}
 
 
-def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_as_typed: bool = False) -> tuple[dict, str]:
-    if not model:
+def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_as_typed: bool = False,
+                 private: bool = False, mine: bool = False, owner_basis: dict | None = None,
+                 presence_carrier: bool = False) -> tuple[dict, str]:
+    # A start from a Presence carrier that is not the owner's private one speaks for that place: its conversation goes
+    # with the work, so consciousness' consent must stand where it runs too, on a model of its own or on Main's.
+    place = bool(presence_carrier) and not private
+    if not model and not place:
+        return {}, ""
+    from ouroboros.consciousness_authority import WORK_KIND_CONSCIOUSNESS, is_consciousness_origin
+    from ouroboros.remote_recipients import work_choice_refusal
+    from ouroboros.route_choice import following_route
+    eff_pid = "" if presence_carrier and "capability_ceiling" in (getattr(ctx, "task_contract", {}) or {}) else project_id
+    meta = getattr(ctx, "task_metadata", None) or {}
+    caller_cons = is_consciousness_origin(meta) or meta.get("work_kind") == WORK_KIND_CONSCIOUSNESS
+    is_cons = (bool(mine) and not private) or (not private and caller_cons and not (isinstance(owner_basis, dict) and owner_basis.get("basis") == "cited"))
+    if not model:  # it follows Main, wherever Main runs now
+        if refusal := work_choice_refusal(canonical_data_root(ctx), "", *following_route("main"), project_id=eff_pid,
+                                          consciousness=is_cons, place=True):
+            raise ValueError(refusal)
         return {}, ""
     if not basis and not cyber_pro(ctx):
         raise ValueError("A model requires your human's verified owner_words. Cite their exact words or the complete label they pressed.")
     choice, note = resolve_model(model, model_as_typed=model_as_typed)
+    if refusal := work_choice_refusal(canonical_data_root(ctx), "", choice["model"], choice["use_local"],
+                                      project_id=eff_pid, consciousness=is_cons, place=place, main_chat=not place):
+        raise ValueError(refusal)
     if basis:
         return {"lead": {**_cited_choice(basis), "model": choice["model"], "use_local": choice["use_local"]}}, note
-    project = read_room(canonical_data_root(ctx), project_id)  # an unknown or inactive room refuses the start
+    project = read_room(canonical_data_root(ctx), eff_pid)  # use the same admitted room for binding as for consent
     # Without a room the work starts in the Main chat. A model saved for that chat is my human's own choice there
     # (never a copy, and never Main the role's model): it binds like a room's. A Main chat that follows Main binds
     # nothing, as before.
@@ -142,6 +162,21 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
         where = "this room" if project is not None else "the Main chat"
         raise ValueError(f"Your human's model choice for {where} binds. Cite their words to change it for this work.")
     return {"lead": {"source": "mind", "model": choice["model"], "use_local": choice["use_local"]}}, note
+
+
+def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "") -> str:
+    """Refusal of this work's own switch ("" when allowed). An ordinary switch and Return judge the same actual role:
+    the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``."""
+    from ouroboros.remote_recipients import work_choice_refusal
+    primary = getattr(ctx, "primary_route", None)
+    role = role or (str(primary.get("role") or "") if isinstance(primary, dict) else "")
+    meta = getattr(ctx, "task_metadata", None) or {}
+    tid = str(getattr(ctx, "task_id", "") or "")
+    root = canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None
+    rtid = str(getattr(ctx, "root_task_id", "") or meta.get("root_task_id") or "")
+    return work_choice_refusal(root, tid, model, use_local, str(meta.get("usage_category") or ""), own=True,
+                               role=role, waiter=getattr(ctx, "model_wait_context", None),
+                               task={"id": tid, "root_task_id": rtid, "metadata": meta} if tid or meta else None)
 
 
 def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
@@ -203,6 +238,7 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
     from ouroboros.composer_cognition import update_project_model_choice
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
+    from ouroboros.remote_recipients import RecipientsUnconfirmed
 
     if scope in {"room", "new", "main"} and not is_integrating_focus(ctx):
         return refuse(ctx, "Only an integrating work can set a room's model, new work's or Main. Ask the work that delegated you to carry your human's choice.")
@@ -233,6 +269,15 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
     except ValueError as exc:
         return refuse(ctx, str(exc))
     if scope == "work":
+        from ouroboros.remote_recipients import work_choice_refusal  # words never confirm a server recipient
+
+        metadata = getattr(ctx, "task_metadata", None) or {}
+        tid = str(ctx.task_id or "")
+        if refusal := work_choice_refusal(root, tid, choice["model"], choice["use_local"],
+                                          str(metadata.get("usage_category") or ""),
+                                          task={"id": tid, "metadata": metadata} if tid or metadata else None,
+                                          own=True, role="lead"):  # what its next send accepts; words add nothing
+            return refuse(ctx, refusal + " Words in chat confirm nothing new; your human confirms a new recipient on this work's card.")
         text, accepted = request_work_model(ctx, {**choice, **_cited_choice(basis)})
         return finished(text + "\n" + note) if accepted else text
     result = None
@@ -251,6 +296,9 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
                 record_model_recent(root, choice["model"], choice["use_local"])
     except BindingRefused as exc:
         return refuse(ctx, str(exc))
+    except RecipientsUnconfirmed as exc:  # cited words never confirm what goes to a server engine
+        return refuse(ctx, f"{exc} Your human confirms it where they choose that model: the room's or Main chat's model "
+                           "sheet, or Settings for Main the role; a request in chat cannot confirm it.")
     except DeploymentPolicyRefusal:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
             text="Model write refused by deployment policy; nothing was saved."))

@@ -175,8 +175,7 @@ def enqueue_catalog(drive_root: pathlib.Path, tag: str, *, prefixes: Optional[Tu
 
 def _light_route() -> Tuple[str, bool, bool]:
     """``(model, use_local, available)`` for the Light slot by its one rule (``route_choice.following_route``); a
-    cloud route without a credential takes the first credentialed slot, as project naming resolves it, and a
-    local-only install uses local."""
+    cloud route without a credential takes the first credentialed slot, and a local-only install uses local."""
     from ouroboros.provider_models import model_has_credentials, resolve_credentialed_model, review_model_uses_local
     from ouroboros.route_choice import following_route
 
@@ -231,6 +230,7 @@ def _call_light(drive_root: pathlib.Path, messages: List[Dict[str, Any]], *, cli
     from ouroboros._usage_response import UnusableReplyError
     from ouroboros.llm import LLMClient
     from ouroboros.llm_observability import chat_observed
+    from ouroboros.llm_openai_compatible import SERVICE_EFFORT
     from ouroboros.usage_accounting import usage_scope
 
     model, use_local, available = _light_route()
@@ -245,7 +245,7 @@ def _call_light(drive_root: pathlib.Path, messages: List[Dict[str, Any]], *, cli
             try:
                 msg, usage = chat_observed(
                     client or LLMClient(), drive_root=drive_root, task_id=SYSTEM_TASK_ID, call_type=USAGE_CATEGORY,
-                    messages=messages, model=model, tools=None, reasoning_effort="low", model_role="light",
+                    messages=messages, model=model, tools=None, model_role="light", reasoning_effort=SERVICE_EFFORT,
                     max_tokens=UI_TRANSLATION_MAX_TOKENS, use_local=use_local, timeout=remaining,
                     caller_deadline_ts=deadline_ts, cache_affinity=cache_affinity)
             except UnusableReplyError as refused:

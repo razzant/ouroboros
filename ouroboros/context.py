@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from ouroboros.config import runtime_setting
-from ouroboros.tool_access_reads import canonical_runtime_reader as _canonical_runtime_reader
+from ouroboros.tool_access_reads import canonical_runtime_path, canonical_runtime_reader as _canonical_runtime_reader
 
 import hashlib
 import json
@@ -401,16 +401,28 @@ def _task_authority_projection(env: Any, task: Dict[str, Any]) -> Dict[str, Any]
         projection["plan_review_authority"] = plan_review_source_gap(task_id, exc, source=source)
     from ouroboros.review_history import review_dispute_history
 
-    for repo in dict.fromkeys(str(p) for p in (task.get("workspace_root"), getattr(env, "repo_dir", None)) if p):
-        history = review_dispute_history(drive_root=canonical_root, repo_root=repo, task_id=task_id, attempts_root=env.drive_root)
-        if history.get("rounds") or history.get("gaps"):
-            projection.setdefault("commit_review_authority", []).append({"repo_root": repo, "dispute_history": history})
+    # The task's one change dispute (owner 6A): every record of this exact task, whatever checkout or task-drive
+    # copy it reviewed, found cold in the ledger index as well as through the attempt rows.
+    history = review_dispute_history(drive_root=canonical_root, repo_root=None, task_id=task_id,
+                                     attempts_root=env.drive_root, discover=True)
+    if history.get("rounds") or history.get("gaps"):
+        projection["commit_review_authority"] = [{"repo_root": "", "dispute_history": history}]
     return projection
+
+
+_CANONICAL_TEXTS = {"identity": "memory/identity.md", "deep_review": "memory/deep_review.md"}
+
+
+def _readers_of(ctx: Any, canonical_root: pathlib.Path, shown: Tuple[str, ...]) -> Dict[str, Dict[str, str]]:
+    """This actor's reader of each canonical text the shared block showed and named by role only (``shown``)."""
+    readers = {name: _canonical_runtime_reader(ctx, canonical_root, _CANONICAL_TEXTS[name]) for name in shown}
+    return {"canonical_readers": readers} if readers else {}
 
 
 @timed_section("runtime")
 def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, scheduled_tasks_digest_out: Optional[Dict[str, Any]] = None,
-                          captured_at: str = "", supplementary_messages_out: Optional[List[Dict[str, Any]]] = None) -> str:
+                          captured_at: str = "", supplementary_messages_out: Optional[List[Dict[str, Any]]] = None,
+                          canonical_readers: Tuple[str, ...] = ()) -> str:
     declared = task_input_sources(task) == "declared"
     canonical_root = pathlib.Path(task.get("budget_drive_root") or getattr(env, "budget_drive_root", None) or env.drive_root)
     try:
@@ -482,7 +494,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
     runtime_data["effort_range"] = {**effort_range(), "binds": effort_range_binds(task.get("metadata"))}
     # What Ouroboros owns on disk and its body's dated facts: facts, no threshold.
     runtime_data.update(body_facts(canonical_root, observed_at=runtime_data["context_captured_at"]))
-    runtime_data.update(_task_authority_projection(env, task))
+    runtime_data.update(_task_authority_projection(env, task), **_readers_of(ctx, canonical_root, canonical_readers))
     from ouroboros.chat_references import reply_target
 
     _meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -765,8 +777,11 @@ def _scratchpad_for_context(memory: "Memory", ctx: Any = None) -> Tuple[str, str
 
 
 def build_memory_sections(memory: Memory, partition: str = "all", *, include_scratchpad: bool = True,
-                          ctx: Any = None) -> List[str]:
-    """Identity and WORLD (stable), the scratchpad (volatile); my story and rooms are ``memory_view``'s."""
+                          ctx: Any = None, runtime_reader: bool = False) -> List[str]:
+    """Identity and WORLD (stable: the request puts WORLD in the changing block after its declared head), the
+    scratchpad (volatile); my story and rooms are ``memory_view``'s. ``runtime_reader``: the request whose Runtime
+    context carries this actor's ``canonical_readers`` names identity's reader by that role; any other text keeps the
+    reader itself."""
     sections = []
 
     include_stable = partition in {"all", "stable"}
@@ -781,7 +796,10 @@ def build_memory_sections(memory: Memory, partition: str = "all", *, include_scr
     if include_stable:
         identity_raw = memory.load_identity()  # one byte capture: the text shown and its revision
         _warn_if_over_budget("identity", identity_raw)
-        reader = _canonical_runtime_reader(ctx, memory.drive_root, "memory/identity.md")
+        # The reader's spelling is the actor's (relative on the canonical drive, absolute on a fork): in a request it
+        # rides the Runtime context (``canonical_readers``), so this shared section is one text on every drive.
+        reader = ("`canonical_readers.identity` in the Runtime context" if runtime_reader
+                  else _canonical_runtime_reader(ctx, memory.drive_root, "memory/identity.md"))
         sections.append(HostSection("identity", f"## Identity (already loaded from `{memory.identity_path()}`; the "
                                    "revision under it is update_identity's expected_revision)\n"
                                    f"Source reader: {reader}\n\n" + identity_raw + revision_line(
@@ -790,7 +808,8 @@ def build_memory_sections(memory: Memory, partition: str = "all", *, include_scr
         if world_file.strip():
             # The map loads whole; oversize is the mind's to compact (detail to knowledge).
             _warn_if_over_budget("world", world_file)
-            sections.append(_world_section(world_file))
+            path = canonical_runtime_path(ctx, memory.drive_root, "memory/WORLD.md")  # C carries it: the actor's own
+            sections.append(_world_section(world_file, path))
 
     if partition == "all":
         registry_path = memory.drive_root / "memory" / "registry.md"
@@ -803,12 +822,12 @@ def build_memory_sections(memory: Memory, partition: str = "all", *, include_scr
     return sections
 
 
-def _world_section(world_file: str) -> HostSection:
+def _world_section(world_file: str, path: str = "memory/WORLD.md") -> HostSection:
     """WORLD.md whole, exactly as stored, with its revision; its own heading map is the operative view (line ranges
-    into the file), which says it is partial."""
+    into the canonical file, ``path`` as this actor names it: absolute on a fork), which says it is partial."""
     from ouroboros.context_layout import generate_doc_nav_map
 
-    reader = "read_file(root='runtime_data', path='memory/WORLD.md', start_line=A, max_lines=N)"
+    reader = f"read_file(root='runtime_data', path={path!r}, start_line=A, max_lines=N)"
     revision = sha256_text(world_file)
     full = ("## My World (from `memory/WORLD.md` — already loaded; the measured block refreshes at startup, "
             "the rest is mine to keep current with update_world; compact, detail in knowledge)\n\n" + world_file
@@ -1047,8 +1066,14 @@ def _capture_context_core(
         semi_stable_parts.append(timed("review_facts", review_facts_block, activity_out=review_activity))
     except Exception:
         log.warning("Failed to build the Review block", exc_info=True)
-    if not declared:
-        semi_stable_parts.extend(build_memory_sections(context_memory, partition="stable", ctx=ctx))
+    stable_memory = [] if declared else build_memory_sections(context_memory, partition="stable", ctx=ctx,
+                                                              runtime_reader=True)
+    # WORLD's measured block is dated at every startup: the map, whole with its revision, rides the changing block
+    # after its declared head (the dynamic sections, never the head the local lanes keep), so a restart on another
+    # day leaves the shared block and the local system message byte for byte (#3231).
+    world = [part for part in stable_memory if getattr(part, "section_id", "") == "world"]
+    semi_stable_parts.extend(part for part in stable_memory if getattr(part, "section_id", "") != "world")
+    shown_readers = ("identity",) if stable_memory else ()  # what B names by role: Runtime ``canonical_readers``
     from ouroboros.skill_catalogue import always_in_context_section, discover_context_skills
     skills = [] if declared else timed("installed_skills", discover_context_skills, canonical_root)  # and the catalog below
     if always_on := always_in_context_section(skills or []):  # a failure (empty, or None) is no skills here
@@ -1073,12 +1098,14 @@ def _capture_context_core(
                   helper_navigation_sections(canonical_root, project_id, global_capture=global_knowledge))
     if design_nav:
         head_parts.append(design_nav)
+    # The overview stays first (``held_notes.continuation_capture``); WORLD rides the dynamic part below, not this head.
 
     if not is_child:
         deep_review = _deep_review_pointer(context_env.drive_path("memory/deep_review.md"),
-                                           lambda: _canonical_runtime_reader(ctx, canonical_root, "memory/deep_review.md"))
+                                           lambda: "`canonical_readers.deep_review` in the Runtime context")
         if deep_review:
             semi_stable_parts.append(deep_review)
+            shown_readers += ("deep_review",)
 
     semi_stable_text = "\n\n".join(semi_stable_parts)
 
@@ -1093,7 +1120,8 @@ def _capture_context_core(
 
     # A shelf that could not be listed names no omission (its outline names the gap); it is never listed twice.
     omitted = held_notes.claimed_topics(canonical_root, names, global_knowledge.get("inventory", ())) if declared else ()
-    dynamic_parts = [declared_receipt_section(task, omitted)] if declared else [health_section] if health_section else []
+    dynamic_parts = [*world]  # WORLD rides the changing block after its declared head, never the local system message
+    dynamic_parts += [declared_receipt_section(task, omitted)] if declared else [health_section] if health_section else []
     dynamic_parts.extend(review_activity)
     try:
         from ouroboros.subagent_runtime import review_records_block, subagent_supervision_fact_line
@@ -1122,7 +1150,7 @@ def _capture_context_core(
         *([] if declared else [labelled_section(_drive_state_section(context_env),
                                                 lambda text: snapshot_labelled(text, captured_at))]),
         build_runtime_section(env, task, ctx=ctx, captured_at=captured_at,
-                              supplementary_messages_out=supplementary_messages),
+                              supplementary_messages_out=supplementary_messages, canonical_readers=shown_readers),
         (
             "## Task Contract Discipline\n\n"
             "For non-trivial work, state your success criteria early in your plan or reasoning, "
@@ -1310,7 +1338,8 @@ def _start_frame_texts(env: Any, memory: Memory, ctx: Any, spec: Any, connection
     root = memory.drive_root
     texts = [("system prompt", _read_governance_source(env, _BASE_PROMPT_PATH, _BASE_PROMPT_FALLBACK)[0]),
              ("constitution", "## BIBLE.md\n\n" + _read_governance_source(env, "BIBLE.md")[0])]
-    sections = [*build_memory_sections(memory, partition="stable", ctx=ctx), *build_memory_sections(memory, partition="volatile", ctx=ctx)]
+    sections = [*build_memory_sections(memory, partition="stable", ctx=ctx, runtime_reader=True),  # as sent
+                *build_memory_sections(memory, partition="volatile", ctx=ctx)]
     if spec.knowledge:
         sections.append(_shared_understanding(resolve_knowledge_address(root, OVERVIEW_TOPIC, "global"))[0])
     names = {"shared_understanding": "overview"}

@@ -129,13 +129,13 @@ test('the intent word is the read\'s fact: Automatic, Generated draft, Saved, an
 });
 
 test('fields are labelled Source and wide Model, then Account, Effort and Access; Description, meta, Processing, Details follow', () => {
-    const html = availableSubagentRowMarkup(session({ route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-test', credential_profile_id: 'koshak' } }), QUIET, 0);
+    const html = availableSubagentRowMarkup(session({ route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-test', credential_profile_id: 'lagoon' } }), QUIET, 0);
     const grid = html.slice(html.indexOf('class="available-subagent-route"'), html.indexOf('available-subagent-purpose'));
     const labels = [...grid.matchAll(/class="ui-field available-subagent-field[^"]*">(\w[\w ]*?) </g)].map((m) => m[1]);
     assert.deepEqual(labels, ['Source', 'Model', 'Account', 'Reasoning effort', 'Access']);
     assert.match(grid, /available-subagent-field-model">Model /);
     assert.match(grid, /<option value="full" selected>Full system access<\/option><option value="workspace_write">Workspace write<\/option>/);
-    assert.match(grid, />koshak \(not checked\)</, 'the labelled field names the account alone and keeps the saved pin');
+    assert.match(grid, />lagoon \(not checked\)</, 'the labelled field names the account alone and keeps the saved pin');
     const order = ['available-subagent-route', 'available-subagent-purpose', 'data-subagent-meta', 'data-processing-details', 'data-subagent-details']
         .map((marker) => html.indexOf(marker));
     assert.deepEqual(order, [...order].sort((a, b) => a - b));

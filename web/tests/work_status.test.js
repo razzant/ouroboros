@@ -15,6 +15,7 @@ import {
     censusTaskPhase, desiredLiveCardPhase, observeChildPhase, pausePhaseLabel, taskActivityPresentation,
 } from '../modules/task_phase_chip.js';
 import { markView } from '../modules/status_mark.js';
+import { clockTime } from '../modules/utils.js';
 import { summarizeRoom } from '../modules/project_activity.js';
 import {
     OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
@@ -1102,10 +1103,13 @@ test('helpers and external runs still working side by side are said once; either
 });
 
 test('the line\'s clock: the time today, the date as well on another day; seconds or an ISO instant; nothing without one', () => {
-    const time = (date) => date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    // The chat's one compact clock (utils.js clockTime): the 24-hour day, whatever the device's own format, so a Pause's
+    // time reads as the sidebar row's time and its menu's do beside it.
+    const time = (date) => `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
     const now = new Date();
     assert.equal(clock(now.getTime() / 1000), time(now));
     assert.equal(clock(now.toISOString()), time(now));
+    assert.equal(clock(now.toISOString()), clockTime(now.getTime()), 'the shared clock, not a second one');
     const earlier = new Date(now.getTime() - 3 * 86400000);
     assert.notEqual(clock(earlier.toISOString()), time(earlier), 'another day is never read as today');
     assert.ok(clock(earlier.toISOString()).includes(time(earlier)));
@@ -1162,7 +1166,6 @@ test('a refused Resume is dated history at the end of the line, its words in the
 });
 
 test('a refused Resume\'s words read in the install language by their exact text; a sentence the memory lacks stays English', () => {
-    const REFUSED = clock('2026-10-17T15:05:00Z');
     const prior = currentPayload();
     const attempt = (text) => ({ at: '2026-10-17T15:05:00Z', by: { actor: 'owner' }, error: 'e', text });
     try {
@@ -1170,6 +1173,9 @@ test('a refused Resume\'s words read in the install language by their exact text
             'Resume refused at {time}': { text: 'Resume отклонён в {time}' },
             'task h1 is queued to run': { text: 'задача h1 ждёт запуска' },
         } });
+        // Its time is the chat's one clock, which says a day in the interface language as the sentence around it is
+        // (utils.js clockTime), so it is read in that language too.
+        const REFUSED = clock('2026-10-17T15:05:00Z');
         assert.equal(resumeAttemptWords(attempt('task h1 is queued to run')), `Resume отклонён в ${REFUSED}: задача h1 ждёт запуска`);
         assert.equal(resumeAttemptWords(attempt('  task h2 is queued to run ')), `Resume отклонён в ${REFUSED}: task h2 is queued to run`);
         assert.equal(resumeAttemptWords(attempt('')), `Resume отклонён в ${REFUSED}`);

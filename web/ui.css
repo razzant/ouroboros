@@ -249,6 +249,8 @@
     --tone-amber: rgba(255, 255, 255, 0.09);
     --tone-amber-hover: rgba(255, 255, 255, 0.135);
     --tone-quiet-hover: rgba(var(--neutral-rgb), 0.08);
+    /* One step deeper than the quiet tone: a quiet plate's hover and press (.ui-icon-button). */
+    --tone-quiet-deep: rgba(var(--neutral-rgb), 0.14);
     /* The owner's recorded answer (DESIGN "Quiz card"): on dark the chosen option of a settled question is the owner's
        sapphire under white ink, keeps its rest lift and shows the `Your choice` word (--chosen-answer-cue-display; its
        accessible name says so in every theme); the `You answered` word and its dot take the owner's blue. The asker's
@@ -468,6 +470,7 @@
     --tone-amber: rgba(245, 158, 11, 0.18);
     --tone-amber-hover: rgba(245, 158, 11, 0.26);
     --tone-quiet-hover: rgba(28, 33, 51, 0.06);
+    --tone-quiet-deep: rgba(28, 33, 51, 0.11);
     --press: brightness(0.95);
     --press-solid: brightness(0.92);
     /* The light theme's own values of tokens the dark seed in :root sets differently (hues, status triples, the
@@ -527,6 +530,7 @@
     --status-neutral-bg: var(--surface-capsule);
     --status-neutral-fg: var(--text-secondary);
     --tone-quiet-hover: var(--surface-capsule);
+    --tone-quiet-deep: var(--surface-capsule-hover);
     --tone-green: var(--surface-capsule);
     --tone-green-hover: var(--surface-capsule-hover);
     --tone-red: var(--surface-capsule);
@@ -674,6 +678,51 @@
 .btn-float:not(:disabled):active { filter: var(--press) var(--press); }
 /* A control inside a row is the small capsule: the row height, a tighter inset, the meta text size. */
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
+/* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
+   tone, which reads on the object's surface in both themes (the capsule surface is that same white in the light one),
+   with no shadow of its own. Hover and a press take the plate one quiet step deeper (a press also under a finger,
+   where nothing hovers), easing as every tone does; focus rings the plate. At a fine pointer the box is the plate;
+   under a finger it is the touch minimum with the plate centred in it, the control's own target, so a strip that
+   scrolls clips none of it (DESIGN "Touch and containment"). */
+.ui-icon-button {
+    box-sizing: border-box;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: var(--space-5);
+    height: var(--space-5);
+    padding: 0;
+    border: 0;
+    border-radius: var(--pill-radius);
+    background: none;
+    color: var(--text-primary);
+    cursor: pointer;
+}
+.ui-icon-button[hidden] { display: none; }
+.ui-icon-button::before,
+.ui-icon-button > svg { grid-area: 1 / 1; }
+.ui-icon-button::before {
+    content: "";
+    box-sizing: border-box;
+    width: var(--space-5);
+    height: var(--space-5);
+    border: 1px solid transparent;  /* forced colours paint its edge */
+    border-radius: var(--pill-radius);
+    background-color: var(--tone-quiet-hover);
+    transition: var(--motion-tone);
+}
+.ui-icon-button > svg { display: block; width: var(--space-4); height: var(--space-4); }
+@media (hover: hover) {
+    .ui-icon-button:not(:disabled):hover::before { background-color: var(--tone-quiet-deep); }
+}
+.ui-icon-button:not(:disabled):active::before { background-color: var(--tone-quiet-deep); }
+.ui-icon-button:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.ui-icon-button:disabled { cursor: not-allowed; opacity: var(--control-disabled-opacity); }
+@media (pointer: coarse) {
+    /* The touch minimum, the ring still 2px around the plate in its middle. */
+    .ui-icon-button { width: var(--touch-target-min); height: var(--touch-target-min); }
+    .ui-icon-button:focus-visible { outline-offset: calc(2px - (var(--touch-target-min) - var(--space-5)) / 2); }
+}
 
 /* Tabs: the pages of a place, where they are few and fit whole in the header. Navigation has no body (bible, principle
    4): a tab is its word in the meta ink; the chosen tab is the soft crimson with its ink, as the chosen row of a
@@ -789,8 +838,9 @@
    is put in place. A track nobody bound fills its chosen option itself, as before. The layout is never measured or
    written: a track wider than its row wraps onto another line inside its own body and an option alone wider than its
    line breaks its words, so a strip never scrolls sideways. The track is the control's height and its options that
-   height less the inset, their corners concentric with its own. Under a finger the track is the touch minimum: an
-   option's reach ends at the track's edge, and the lines of a wrapped track lie further apart than two reaches. */
+   height less the inset; its corner is a card's (the object radius), or the larger one concentric with its options
+   where they need it (under a finger). Under a finger the track is the touch minimum: an option's reach ends at the
+   track's edge, and the lines of a wrapped track lie further apart than two reaches. */
 .ui-segment-group {
     --segment-inset: 3px;
     --control-h: var(--control-h-sm);
@@ -801,7 +851,7 @@
     width: fit-content;
     max-width: 100%;
     padding: var(--segment-inset);
-    border-radius: calc(var(--control-h) / 2 + var(--segment-inset));
+    border-radius: max(var(--radius-object), calc(var(--control-h) / 2 + var(--segment-inset)));
     background: var(--surface-capsule);
     box-shadow: var(--elev-rest);
 }
@@ -976,10 +1026,17 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      (confirm_dialog.js and the dialogs drawn on these classes): one veil, one backed box clear of the bars, a head, a
      scrolling body and a foot that is a primary slot. A dialog's own class sets its width and its body (the secret
      form keeps its opaque reading backing); a page never repaints the veil or the box.
+   - .recipient-engine .recipient-checker — what a change would send to a server engine, and where Safety checks it
+     (recipient_disclosure.js, drawn in the shared confirm dialog): long addresses and ids wrap inside their box.
+     A page composes them and adds no recipe of its own.
    - .ui-hint .ui-hint-body .ui-hint-line .ui-hint-rule .ui-hint-fact .ui-hint-word .ui-hint-action .ui-hint-host — what a control
      says about itself (ui_hint.js), above it and out of the flow, so showing, rewording or hiding it moves nothing.
    - .ui-hit-area — a small control's reach under a finger, out to the touch minimum: the shared control families have
      it by selector, and a page's own small control adds this class.
+   - .ui-icon-button — one glyph on a round plate inside an object (a staged file's ×): a quiet plate that reads in
+     both themes and no shadow; hover and press deepen the plate, focus rings it; the box is the plate at a fine pointer
+     and the touch minimum under a finger, the plate in its middle. The caller gives the shared glyph and the
+     accessible name; a page never repaints or resizes it.
    - .ui-chrome-group .ui-chrome-control — controls floating over scrolling content (Main's header): one box, baseline
      and pill corner; the group is invisible and moves no control.
    - .status-mark — what a work or a room is doing (status_mark.js creates and paints it): its shape says what the
@@ -1161,6 +1218,9 @@ details.ui-disclosure[open] > summary::before { transform: rotate(45deg); }
 details.ui-disclosure > summary:hover { color: var(--text-primary); }
 details.ui-disclosure > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
 details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
+@media (prefers-reduced-motion: reduce) {
+    details.ui-disclosure > summary::before { transition: none; }
+}
 
 /* The row: one fact as a tray inside its object — a title the CSS clamps to two lines, one meta line under it, and
    its actions at the end; in a narrow row the actions move under the words (a container query, never a viewport
@@ -1563,6 +1623,7 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
     line-height: var(--line-meta);
 }
 .ui-field-inline { flex-direction: row; align-items: center; flex-wrap: wrap; }
+.recipient-engine, .recipient-checker { min-inline-size: 0; overflow-wrap: anywhere; }
 /* A box or radio and its words: the words wrap beside the box, which sits on their first line (--checkbox-line). */
 label.ui-field-inline:has(> :is(input.ui-radio, input.ui-checkbox)) {
     display: grid;
@@ -1836,7 +1897,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {
-    .btn, .ui-control, .ui-switch-thumb { transition: none; }
+    .btn, .ui-control, .ui-switch-thumb, .ui-icon-button::before { transition: none; }
 }
 
 /* Measured popup placement and its floating material are shared; menu/listbox interaction stays separate. The paint

@@ -148,6 +148,59 @@ def test_surface_sheets_carry_no_near_white_ink():
     assert not leftovers, "near-white literals outside the token sheet:\n" + "\n".join(leftovers)
 
 
+def _resolved(value: str, palette: dict, seen: tuple = ()) -> str:
+    """``value`` with each ``var(--name)`` in it replaced by that name's value in ``palette``, through any chain of
+    aliases, spacing normalised as ``_palette_values`` does; a name the palette does not hold stays ``var(--name)``."""
+    def one(found):
+        name = found.group(1)
+        return found.group(0) if name in seen or name not in palette else _resolved(palette[name], palette, seen + (name,))
+    return re.sub(r"(?<![\d])\.(\d)", r"0.\1", re.sub(r"\s+", "", re.sub(r"var\((--[\w-]+)\)", one, value)))
+
+
+def _plate_faults(css: str, part: str = ".ui-icon-button::before") -> list[str]:
+    """Each plate the part's rules paint, resolved through its aliases in each theme, that draws nothing (a name no
+    theme holds, transparent, the shorthand's reset `none` or a CSS-wide keyword, which leave the button's own empty
+    background) or is the paint of the objects it lies on (the float and object surfaces), so the round button it draws
+    is not there."""
+    plates = [plate.strip() for selector, body in _rules(css) if selector == part
+              for plate in re.findall(r"(?:^|[;\s])background(?:-color)?\s*:\s*([^;]+)", body)]
+    if not plates:
+        return [f"{part} has no plate"]
+    dark = _palette_values(css, ":root")
+    themes = {"dark": dark, "light": {**dark, **_palette_values(css, ':root[data-theme="light"]')}}
+    faults = []
+    for plate in plates:
+        for theme, palette in themes.items():
+            paint = _resolved(plate, palette)
+            if "var(" in paint or paint in {"transparent", "none", "initial", "unset", "inherit", "revert", "revert-layer"}:
+                faults.append(f"{theme}: {plate} draws no plate")
+            faults += [f"{theme}: {plate} is {paint}, as {surface} is" for surface in ("--surface-float", "--surface-object")
+                       if paint == _resolved(palette[surface], palette)]
+    return faults
+
+
+def test_a_round_icon_buttons_plate_reads_on_its_object_in_both_themes():
+    """A staged file's × is a round button inside the staged capsule (owner's choice of 27.11.2026, #4374 item 7); a
+    plate in the capsule surface is the capsule's own white in the light theme. Every plate the part paints counts, each
+    resolved through its aliases in each theme; the specimens are that plate, the chip alias that is the same white in
+    the light theme, a later rule that repaints the plate, a name no theme holds, a transparent plate and a later
+    shorthand reset of it (`background: none`, as the button itself writes)."""
+    ui = _read("web/ui.css")
+    assert _plate_faults(ui) == []
+    plate = lambda paint: re.sub(r"(\.ui-icon-button::before\s*\{[^}]*?background(?:-color)?\s*:\s*)[^;]+",  # noqa: E731
+                                 lambda found: found.group(1) + paint, ui, count=1)
+    white = lambda name: [f"light: var({name}) is #ffffff, as --surface-float is",  # noqa: E731
+                          f"light: var({name}) is #ffffff, as --surface-object is"]
+    assert _plate_faults(plate("var(--surface-capsule)")) == white("--surface-capsule")
+    assert _plate_faults(plate("var(--chip-float)")) == white("--chip-float")
+    assert _plate_faults(ui + "\n.ui-icon-button::before { background-color: var(--surface-capsule); }") == white("--surface-capsule")
+    assert _plate_faults(plate("var(--tone-quiet-hvoer)")) == [f"{theme}: var(--tone-quiet-hvoer) draws no plate"
+                                                               for theme in ("dark", "light")]
+    assert _plate_faults(plate("transparent")) == [f"{theme}: transparent draws no plate" for theme in ("dark", "light")]
+    assert _plate_faults(ui + "\n.ui-icon-button::before { background: none; }") == [f"{theme}: none draws no plate"
+                                                                                     for theme in ("dark", "light")]
+
+
 # ---- Screens before the interface (#1111): what paints before, or outside, the page that reads the choice ----
 
 def _constant(rel: str, name: str) -> str:

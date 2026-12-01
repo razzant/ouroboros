@@ -505,7 +505,7 @@ def test_the_schema_builds_on_this_engine(tmp_path, monkeypatch, mode):
     with contextlib.closing(sqlite3.connect(path)) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert tables == {"tasks", "task_bodies", "task_cards", "obligations", "task_handoffs", "custody_runs",
-                          "custody_outbox", "meta"}
+                          "custody_outbox", "meta", "task_bindings", "binding_texts"}
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == ("wal" if mode == "WAL" else "delete")
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0  # the version lives in meta
 

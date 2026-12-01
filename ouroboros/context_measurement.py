@@ -123,8 +123,14 @@ def estimate_context_prompt_tokens(
     provider: str = "",
     reasoning_effort: str = "",
     chars: bool = False,
+    base_url: str = "",
 ) -> int:
-    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters)."""
+    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
+
+    A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
+    own predicate) is sent a declared leading system message as one system message and a notice opening the task
+    (``llm_messages.split_local_system_prefix``), and is priced so; any other route, a compatible one whose
+    address is not given included, is priced as it is sent, without the notice."""
     from ouroboros.anthropic_native_custody import (
         context_custody_proxy,
         custody_private_key,
@@ -170,19 +176,35 @@ def estimate_context_prompt_tokens(
     # Do not strip same-named keys inside native payloads or user/tool arguments.
     hidden = {HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
               TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY}
-    messages = [{key: value for key, value in message.items() if key not in hidden} for message in messages]
-    messages = [{**message, "content": [
-        {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
-        if isinstance(block, dict) else block for block in message["content"]]}
-        if isinstance(message.get("content"), list) else message for message in messages]
+
+    def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        rows = [{key: value for key, value in message.items() if key not in hidden} for message in rows]
+        return [{**message, "content": [
+            {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
+            if isinstance(block, dict) else block for block in message["content"]]}
+            if isinstance(message.get("content"), list) else message for message in rows]
 
     def serialized(projected_messages: Any, projected_tools: Any) -> str:
         text = _compact_json({"messages": project(projected_messages, envelope=True), "tools": projected_tools})
         counted("request_serializations", key=hash(text))
         return text
 
-    longest = max(len(serialized(*shape)) for shape in _request_shapes(messages, tools, provider, reasoning_effort))
+    shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort)
+    if sends_local_copy(provider, base_url):  # from the declarations visible() drops
+        from ouroboros.llm_messages import split_local_system_prefix
+
+        local, moved = split_local_system_prefix(messages)
+        shapes = ((visible(local), shapes[0][1]),) if moved else shapes
+    longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
+
+
+def sends_local_copy(provider: str, base_url: str) -> bool:
+    """Whether a request on this route goes out as a local server's copy (``llm_openai_compatible.local_server_route``):
+    the estimator counts that copy, and a start walk keyed on it walks again only where it changes (#4620)."""
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    return local_server_route({"provider": provider, "base_url": base_url})
 
 
 def required_book_addition(plan: Any, mode: str) -> int:
@@ -349,7 +371,8 @@ def measure_main_fit(
         reply_allowance_tokens,
     )
 
-    raw_input = int(estimate_context_prompt_tokens(messages, tools, provider=plan.provider, reasoning_effort=reasoning_effort))
+    raw_input = int(estimate_context_prompt_tokens(messages, tools, provider=plan.provider, reasoning_effort=reasoning_effort,
+                                                   base_url=getattr(plan, "route_base_url", "")))
     anchored = anchor is not None and plan.window_basis != "estimator" and not refused_density
     density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
                       (float(refused_density), "refused_input") if refused_density else
@@ -383,14 +406,15 @@ def measure_main_fit(
     # Past the reserve the reply is planned only on the plan's own proof (``main_reply_ceiling``), as the send asks.
     hinted = bool(getattr(plan, "first_contact", "") and getattr(plan, "first_contact_normal", None) is not None)
     proof = current.output.tokens if current.output is not None and current.output.source != "legacy_owner_ceiling" and (
-        main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis)) else 0
+        main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis, nano=nano)) else 0
     raised = main_reply_ceiling(ceiling, proof, current.total is not None)
     if raised > ceiling and plan.provider == "local":  # the local send keeps a quarter of its serving window
         from ouroboros.llm_local import local_context_limits
         raised = max(ceiling, local_context_limits(raised)[1])
     reply = reply_allowance_tokens(caller_max_tokens=raised,
         nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
-        raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current)
+        raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current,
+        cold_estimate=(basis == "cold_estimate"))
     target_deficit = max(0, total - target) if target is not None else None
     physical_input = current.input_room(reply if book else 0, under_way=True)
     capacity_deficit = max(0, estimated_input - physical_input) if physical_input is not None else None

@@ -39,6 +39,7 @@ owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text 
 owner | web/style.css | .costs-spend-bar[data-reached="1"] > i | background
 owner | web/style.css | .chat-live-phase[data-chip-tone="owner"] | background, color
 owner | web/style.css | .chat-question-nav | background, color
+owner | web/style.css | .nav-project-row:not(.active) .nav-project-says[data-kind="ask"] | color
 owner | web/peer_links.css | .peer-letter-word[data-tone="owner"] | color
 owner | web/style.css | .skills-trust-value.is-suggested | color
 owner | web/style.css | .update-pill:is(.has-local, [data-tone="warn"]):not(:disabled) | background, color

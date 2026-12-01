@@ -45,10 +45,10 @@ from ouroboros.project_completion_facts import (
     apply_current_ending, attach_current_outcomes, copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, remember_terminal, same_attempt_ending,
 )
-from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES
+from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES, SUBJECT_ROW_TYPES
 from ouroboros.room_appearances import frame_project, room_project
 from ouroboros.store import StoreError, StoreMigrating
-from ouroboros.subagent_messages import SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
+from ouroboros.subagent_messages import DELIVERY_KINDS, SUBAGENT_MESSAGE_FIELDS, delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
 from ouroboros.task_results import TASK_COST_META_FIELDS as _TASK_COST_META_FIELDS
 from ouroboros.utils import json_dumps_utf8, strip_markdown, utc_now_iso
 
@@ -192,10 +192,11 @@ def _project_history_context(
         raise StoreError("Project bindings unavailable") from None
     source_refs: list[dict] = []
     if thread_id in project_chat_ids:
+        bindings = rooms.bindings  # read outside the origins' guard: unreadable, the map raises its own typed error
         try:
             from ouroboros.project_dialogue import source_refs_for_project
 
-            source_refs = source_refs_for_project(data_dir, thread_id, bindings=rooms.bindings)
+            source_refs = source_refs_for_project(data_dir, thread_id, bindings=bindings)
         except Exception:
             if strict:
                 raise StoreError("Project origins unavailable") from None
@@ -256,7 +257,10 @@ def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=N
             omitted = sum(later["origin_id"] not in emitted_origins for later in origin_rows[index + 1:])
             if omitted:
                 text, said = phrase("origin_omission", "{n} more archived Project start message(s) are not shown here; their "
-                                    "full copies are kept.", details="state/project_task_bindings.json (source_text)", n=omitted)
+                                    "full copies are kept: ask in this Project for its retained openings.", n=omitted, details=(
+                                    f"room {thread_id}; query_data db='current': SELECT b.task_id, t.text FROM task_bindings b JOIN "
+                                    f"binding_texts t ON t.digest=b.text_digest WHERE b.project_chat_id={thread_id} (raw rows "
+                                    "include openings this room's visibility rule hides)"))
                 synthesized.append({  # where they are kept is its notice's detail (DESIGN principle 7)
                     "text": text, **notice_view({"text": text, **said}), **omission, "ts": str(ref.get("ts") or ""),
                 })
@@ -291,6 +295,27 @@ def _history_identity(entry):
 
 
 _READS = ("task_reads",)  # the request's batch reader inside its result cache (never a task id)
+_NAMING_ROWS = ("project_question_pointer", *SUBJECT_ROW_TYPES)  # a row that only names its task
+
+
+def _unended_child_row(message: Dict[str, Any], lent: bool, stale: bool, deferred: Optional[set]) -> None:
+    """A child's chat row whose task no readable stored result has ended (an ended child's never comes here, #4549).
+
+    Its plain words with no ending recorded on the row itself are unfinished, never done, on the newest, an older and an
+    exact page alike: no page's floor or quota decides an outcome. Nor does it take the lineage a row was written with:
+    its card holds its words, shown alone until its parent can be placed (CLIENT_CONTRACT §5). Only lineage an open
+    result ``lent`` a legacy row is stripped where the window cannot place that child (``stale``: below the floor,
+    unanchored, #496), and the older page sends the row again.
+    """
+    if not any(message.get(key) for key in ("system_type", "task_phase", "task_terminal_status", "subagent_event", "historical_terminal")):
+        message["task_phase"] = "unfinished"
+    if not (lent and stale):
+        return
+    if deferred is not None and message.get("history_id"):
+        deferred.add(message["history_id"])
+    for key in SUBAGENT_MESSAGE_FIELDS:
+        message.pop(key, None)
+    log.debug("Stripped stale subagent lineage from chat final %s", message.get("task_id"))
 
 
 def _load_terminal_result(data_dir: pathlib.Path, task_id: str, cache: Dict[Any, Any]) -> Dict[str, Any]:
@@ -327,7 +352,7 @@ def _annotate_terminal_task_truth(
     """Project task truth AFTER quotas, paying only for represented/current tasks.
 
     Use in-window cost/axes/review and inert evidence carriers; share the pre-floor cache.
-    Strip unanchored pre-floor child identity AFTER injection (#496), without extra reads.
+    A child's row without an ending is decided AFTER injection (``_unended_child_row``), with no new read.
     Anchor live children or those with represented/live immediate parents, transitively.
     """
 
@@ -355,8 +380,9 @@ def _annotate_terminal_task_truth(
             # notice and lifecycle rows); tool evidence follows the task's own route.
             if evidence_scope is None or evidence_scope(task_id):
                 represented.setdefault(task_id, str(message.get("ts") or ""))
-            if message.get("system_type") == "subagent_admission_notice":
-                # A parent-addressed refusal carries its own request, not the result of a task with that child id.
+            if message.get("system_type") in ("subagent_admission_notice", "cancel_receipt"):
+                # A parent-addressed refusal carries its own request, not the result of a task with that child id; a Stop's
+                # receipt names a task whose own recorded tools are still that task's evidence, and adds no fact of it.
                 continue
             if type(message.get("tool_calls")) is int:
                 tool_counts[task_id] = max(tool_counts.get(task_id, 0), message["tool_calls"])
@@ -375,16 +401,17 @@ def _annotate_terminal_task_truth(
                 continue
             elif progress:
                 latest = latest_progress_by_task
-            elif message.get("role") == "assistant" and not message.get("system_type") and not message.get("msg_type"):
-                latest = plain_finals
+            elif message.get("role") in {"assistant", "system"} and not message.get("system_type") and not message.get("msg_type"):
+                latest = plain_finals  # the model's final, or the host's own (``host_notice``: an untyped System row)
             else:
                 continue
             if str(message.get("ts") or "") >= str(latest.get(task_id, {}).get("ts") or ""):
                 latest[task_id] = message
         carriers = {**latest_progress_by_task, **summaries}
-        # A parent anchored by its child's row carries that row's ts; a census anchor has none.
+        # A parent anchored by its child's row carries that row's ts, never an earlier delivery's of its own (one stands
+        # alone, #496); a census anchor has none.
         for task_id, ts in (evidence_anchors or {}).items():
-            represented.setdefault(task_id, ts)
+            represented[task_id] = ts or represented.get(task_id, "")
         if _READS in cache:  # anchored parents and current work were not in the page's first batch
             cache[_READS].prefetch([*represented, *result_task_ids])
         tool_evidence_by_task = replay_evidence_for_tasks(data_dir, represented)
@@ -522,8 +549,7 @@ def _annotate_terminal_task_truth(
                              exact_row)
         for message in combined:
             task_id = str(message.get("task_id") or "")
-            if not task_id or message.get("peer_letter_card") or message.get("system_type") in (
-                    "subagent_admission_notice", "project_question_pointer", *ORIGIN_ADDRESSED_NOTICE_TYPES):
+            if not task_id or message.get("peer_letter_card") or message.get("system_type") in ("subagent_admission_notice", *_NAMING_ROWS):
                 continue  # a letter's card carries only its own facts (place_projection), no task replay stamp
             if message.get("system_type") in {"project_started", "project_handoff"} and not message.get("task_name"):
                 message["task_name"] = task_presentation_name(  # a legacy row reuses this request's result read;
@@ -540,6 +566,7 @@ def _annotate_terminal_task_truth(
                 waits = cache.get(task_id, {}).get("model_waits")
                 if isinstance(waits, dict):
                     message["model_waits"] = waits
+            written = message.get("delegation_role")  # before a result lends a legacy row its lineage
             if same_attempt and message.get("system_type") != "skill_review":
                 for key, value in legacy_child_meta_by_task.get(task_id, {}).items():
                     message.setdefault(key, value)
@@ -569,6 +596,7 @@ def _annotate_terminal_task_truth(
                     message["review_overrides"] = running_gate_by_task[task_id]  # the card's line on a reload
             is_latest = latest_progress_by_task.get(task_id) is message
             plain_final = task_id not in carriers and plain_finals.get(task_id) is message
+            child = str(message.get("delegation_role") or "").lower() == "subagent"
             # #496: an anchored child whose progress rows fell out of the read tail keeps its executor receipt (its harness
             # chip needs no "Load older") on one answer row: its selected summary of this attempt, else its selected plain words.
             answer = task_id in anchored and task_id not in latest_progress_by_task and message is next(
@@ -576,6 +604,8 @@ def _annotate_terminal_task_truth(
                  if row is not None and matches_history_attempt(row, recorded_attempt(cache.get(task_id, {})))), None)
             if (same_attempt and task_id in terminal_status_by_task
                     and (message.get("is_progress") or is_summary or plain_final or message.get("system_type") == "task_evidence")):
+                if plain_final and child and not message.get("task_terminal_status"):  # words saved without an end: they show
+                    message["outcome_attempt"] = recorded_attempt(cache[task_id])  # their result's, not an attempt of their own
                 message["task_terminal_status"] = terminal_status_by_task[task_id]
                 if is_latest or answer:
                     message.update(terminal_receipt_by_task.get(task_id) or {})
@@ -590,21 +620,9 @@ def _annotate_terminal_task_truth(
                 message["delegated_runs_unreconciled"] = truth["delegated_runs_unreconciled"]
             if same_attempt and (message.get("is_progress") or system_type in {"task_summary", "task_evidence"}) and task_id in suggested_name_by_task:
                 message["suggested_name"] = suggested_name_by_task[task_id]
-            # Strip stale chat lineage after legacy injection. Anchored children keep their
-            # identity on speech and finals alike, including under a represented or live parent (#496).
-            stale = (
-                not message.get("is_progress")
-                and str(message.get("delegation_role") or "").lower() == "subagent"
-                and bool(floor)
-                and str(message.get("ts") or "") < floor
-                and task_id not in anchored
-            )
-            if stale:
-                if deferred_lineage is not None and message.get("history_id"):
-                    deferred_lineage.add(message["history_id"])
-                for key in SUBAGENT_MESSAGE_FIELDS:
-                    message.pop(key, None)
-                log.debug("Stripped stale subagent lineage from chat final %s", task_id)
+            if child and not message.get("is_progress") and task_id not in terminal_status_by_task:
+                _unended_child_row(message, not written, task_id not in anchored and str(message.get("ts") or "") < floor,
+                                   deferred_lineage)
     except StoreMigrating:
         raise
     except Exception as exc:
@@ -1140,7 +1158,7 @@ def _apply_window_quotas(
     # Separate quotas protect conversation from telemetry bursts; recent child
     # lineage survives on top so the client can rebuild its cards. Older lineage
     # survives only under represented/live topology (#496), preventing orphaned
-    # Working parents whose own terminal rows have aged out of the window.
+    # Working cards whose own terminal rows have aged out of the window.
     def _is_subagent_lineage(m: dict) -> bool:
         # Only true SUBAGENT lifecycle (delegation_role 'subagent' or any
         # subagent_event) is lineage-critical. delegation_role can also be
@@ -1233,7 +1251,7 @@ def _apply_window_quotas(
     other_tail = other[-n_progress:] if n_progress > 0 else []
     # Recency floor = oldest retained telemetry row. Lineage older than it is
     # dropped unless anchored below, so an ABSENT finished swarm cannot
-    # re-materialise as a stuck "Working" parent card.
+    # re-materialise as stuck "Working" cards.
     floor = str(other_tail[0].get("ts") or "") if other_tail else ""
     waits = [m for m in waits if len(other) <= n_progress or str(m.get("ts") or "") >= floor] if n_progress > 0 else []
     lineage_rows = [m for m in progress if _is_subagent_lineage(m)]
@@ -1263,13 +1281,9 @@ def _apply_window_quotas(
             # host project lifecycle row does not.
             return task_id if str(m.get("system_type") or "") in ("", "task_summary") else ""
 
-        # Seeded outside the lineage still being decided: a PRE-FLOOR child's own
-        # final cannot represent it to its children before the window has decided
-        # whether that child belongs at all. At or after the floor a lineage row
-        # is never stripped, so it is closable and counts like any other.
-        seed = (*other_tail, *folded_reviews, *review_references,
-                *(m for m in human_tail
-                  if not _is_subagent_lineage(m) or str(m.get("ts") or "") >= floor))
+        # A child's own report seeds at any age, as every kept row ``_represents`` counts:
+        # the lineage it was written with is never stripped (#4549), so its card is closable.
+        seed = (*other_tail, *folded_reviews, *review_references, *human_tail)
         represented = {owner for owner in map(_represents, seed) if owner}
         try:
             from ouroboros.task_status import FINAL_STATUSES
@@ -1299,11 +1313,11 @@ def _apply_window_quotas(
                     task_id = str(m.get("task_id") or "")
                     if task_id in anchored_children:
                         continue
-                    # The IMMEDIATE parent only: anchoring to a represented tree
-                    # ROOT would keep a leaf whose own parent is absent and dead,
-                    # and the client mints that missing parent's card from the
-                    # leaf's lineage — a card this response cannot close. The
-                    # fixed point carries a live root down one real link at a time.
+                    # The IMMEDIATE parent only: the progress quota keeps a leaf's old
+                    # lifecycle for the card it nests in, and a represented tree ROOT
+                    # places no such card. A leaf whose own parent is absent and dead
+                    # keeps its words, shown alone (CLIENT_CONTRACT §5), not that lifecycle.
+                    # The fixed point carries a live root down one real link at a time.
                     parent = str(m.get("parent_task_id") or "")
                     if (
                         (parent and (parent in represented or parent in anchored_children))
@@ -1497,9 +1511,13 @@ def _render_history_response(
         evidence_anchors = dict.fromkeys(current_work_in_room(
             data_dir, bindings_by_task, row_matches_thread.evidence_matches,
             **({"copied": live["activities"]} if live is not None else {})), "")
-    represented = {str(row.get("task_id") or "") for row in messages} | evidence_anchors.keys()
-    # A notice names its target, never a speaker (no parent); a legacy child row's parent is in the facts index.
-    parents = ["" if row.get("system_type") in ("project_question_pointer", *ORIGIN_ADDRESSED_NOTICE_TYPES) else str(
+    # A notice, a pointer or a Stop's receipt only names its task, never a speaker, and a delivery stands alone:
+    # neither is a row of that task's card (#496), so neither represents it nor anchors its parent. A legacy child
+    # row's parent is in the facts index.
+    alone = (*_NAMING_ROWS, *DELIVERY_KINDS)
+    represented = {str(row.get("task_id") or "") for row in messages
+                   if row.get("system_type") not in alone} | evidence_anchors.keys()
+    parents = ["" if row.get("system_type") in alone else str(
         row.get("parent_task_id") or rooms.lineage(row.get("task_id")).get("parent_task_id") or "") for row in messages]
     rooms.warm(set(parents) - represented - {""})  # the parents this pass resolves, read together
     for row, parent in zip(messages, parents):

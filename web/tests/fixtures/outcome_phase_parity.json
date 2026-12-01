@@ -924,6 +924,20 @@
       "acceptance_clause": "This subagent could not start because its route was unavailable; it spent nothing."
     },
     {
+      "name": "a helper whose working folder could not be prepared says so, not that its route was unavailable",
+      "record": {"status": "failed", "reason_code": "subagent_workspace_unprepared", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "subagent_workspace_unprepared"}}},
+      "phase": "error",
+      "headline": "Failed",
+      "acceptance_clause": "No start sent: working folder not prepared; nothing was spent."
+    },
+    {
+      "name": "a helper whose input files could not be prepared says so, not that its route was unavailable or its folder",
+      "record": {"status": "failed", "reason_code": "subagent_inputs_unprepared", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "subagent_inputs_unprepared"}}},
+      "phase": "error",
+      "headline": "Failed",
+      "acceptance_clause": "No start sent: input files not prepared; nothing was spent."
+    },
+    {
       "name": "a reaped task names its absolute ceiling in owner words",
       "record": {"status": "failed", "reason_code": "absolute_ceiling", "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "absolute_ceiling"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
       "phase": "error",

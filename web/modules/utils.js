@@ -40,17 +40,18 @@ export function safeExternalHrefAttr(value) {
 }
 
 /**
- * ` · since HH:MM` in the viewer's own 24-hour clock, for an instant the host
- * actually recorded. A wait that began on an earlier local day carries that day
- * too, so `since 23:50` can never be misread as tonight. A missing or
- * unparseable value yields '': a moment is never invented or inferred.
+ * ` · since HH:MM` in the viewer's own 24-hour clock and the interface language,
+ * for an instant the host actually recorded. A wait that began on an earlier
+ * local day carries that day too, so `since 23:50` can never be misread as
+ * tonight. A missing or unparseable value yields '': a moment is never invented
+ * or inferred.
  */
 export function sinceLocalTime(value, now = Date.now()) {
     const at = new Date(Date.parse(String(value ?? '').trim()));
     if (Number.isNaN(at.getTime())) return '';
-    const clock = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-    if (at.toDateString() === new Date(now).toDateString()) return ` · since ${clock}`;
-    return ` · since ${at.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${clock}`;
+    const today = new Date(now);
+    const time = `${dayNumber(at) === dayNumber(today) ? '' : `${dayOf(at, today)} `}${hhmm(at)}`;
+    return ` · ${fmt('since {time}', { time })}`;
 }
 
 /**
@@ -67,26 +68,90 @@ export function isoMicros(value) {
     return Date.parse(whole) * 1000 + micros;
 }
 
+// The interface's one calendar (DESIGN §10 "Navigation"): the viewer's own clock and calendar days, said in the
+// interface language whatever the device speaks. English keeps this hand format byte for byte; an install language
+// takes its names, their order and its calendar from Intl where this engine's date formatter holds that language (for
+// any other, an invented one included, Intl would answer in the device's language: it keeps the English names) and its
+// two words from the catalog (web/modules/i18n.js).
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const hhmm = date => `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-// English keeps this hand format byte for byte; an install language takes its month
-// names from Intl and its two words from the catalog (web/modules/i18n.js).
-function monthName(date) {
-    if (!isEnglish()) {
-        try { return new Intl.DateTimeFormat(currentLanguage(), { month: 'short' }).format(date); } catch { /* hand list below */ }
+// A local calendar day as its UTC midnight: the date the viewer's zone reads now, as an instant no zone moves.
+const civil = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+// `language|form` → its Intl formatter of day names, made once and set to UTC: it names `civil` midnights only, so a
+// system zone changed under an open window renames days as a reload would (a formatter keeps its first zone).
+const formats = new Map();
+const FORMS = { weekday: { weekday: 'short' }, day: { day: 'numeric', month: 'short' },
+    dated: { day: 'numeric', month: 'short', year: 'numeric' }, year: { year: 'numeric' } };
+// The interface language for Intl, '' where the English hand format speaks: English, or a language this engine's date
+// formatter does not hold (its plural rules may: the two tables differ), asked once per language.
+const calendars = new Map();
+function dateLanguage() {
+    const language = isEnglish() ? '' : currentLanguage();
+    if (language && !calendars.has(language)) {
+        let held = false;
+        try { held = Intl.DateTimeFormat.supportedLocalesOf([language]).length > 0; } catch { /* no tag Intl reads */ }
+        calendars.set(language, held);
     }
-    return MONTHS[date.getMonth()];
+    return language && calendars.get(language) ? language : '';
 }
-// The chat's one compact clock: the local time, the day only off today (`18:46`, `Oct 16, 18:46`).
-const clockOf = (date, now) => (date.toDateString() === now.toDateString()
-    ? hhmm(date) : `${monthName(date)} ${date.getDate()}, ${hhmm(date)}`);
+function named(date, form, english) {
+    const language = dateLanguage();
+    if (!language) return english;
+    const key = `${language}|${form}`;
+    try {
+        if (!formats.has(key)) formats.set(key, new Intl.DateTimeFormat(language, { ...FORMS[form], timeZone: 'UTC' }));
+        return formats.get(key).format(civil(date));
+    } catch { return english; }
+}
+// A local calendar day as a number: days are counted by the date, never by hours elapsed, so a DST day is one day.
+const dayNumber = date => civil(date) / 864e5;
+const weekdayOf = date => named(date, 'weekday', WEEKDAYS[date.getDay()]);
+// The year a day stands in, in the calendar its words are said in (a Persian year turns at Nowruz, a Hijri one with
+// its own months), asked once per language and day: the rows of a list share today's and most of their own.
+const years = new Map();
+function yearOf(date) {
+    const key = `${dateLanguage()}|${dayNumber(date)}`;
+    if (!years.has(key)) {
+        if (years.size >= 512) years.clear();
+        years.set(key, named(date, 'year', String(date.getFullYear())));
+    }
+    return years.get(key);
+}
+// A day (`Nov 20`), with its year when that is not this one or `year` asks for it (`Dec 3, 2025`).
+const dayOf = (date, now, year = yearOf(date) !== yearOf(now)) => named(date, year ? 'dated' : 'day',
+    `${MONTHS[date.getMonth()]} ${date.getDate()}${year ? `, ${date.getFullYear()}` : ''}`);
+// The chat's one compact clock: the local time, the day only off today (`18:46`, `Oct 16, 18:46`, `Dec 3, 2025, 13:00`).
+const clockOf = (date, now) => (dayNumber(date) === dayNumber(now) ? hhmm(date) : `${dayOf(date, now)}, ${hhmm(date)}`);
 function msgTimeOf(date, now) {
-    const yesterday = new Date(now);
-    yesterday.setDate(now.getDate() - 1);
-    const short = date.toDateString() === yesterday.toDateString()
+    const short = dayNumber(now) - dayNumber(date) === 1
         ? `${tr('time.yesterday', 'Yesterday')}, ${hhmm(date)}` : clockOf(date, now);
-    const full = `${monthName(date)} ${date.getDate()}, ${date.getFullYear()} ${tr('time.at', 'at')} ${hhmm(date)}`;
+    const full = `${dayOf(date, now, true)} ${tr('time.at', 'at')} ${hhmm(date)}`;
     return { short, full, exact: `${full}:${String(date.getSeconds()).padStart(2, '0')}` };
+}
+
+/** When a room's newest message came, as a list says it beside a name: the clock today, Yesterday, the weekday within
+ *  the week, then the day, with its year when that is not this calendar year; '' when unreadable. */
+export function listTime(value, now = Date.now()) {
+    const date = readDate(value);
+    if (!date) return '';
+    const today = new Date(now);
+    const days = dayNumber(today) - dayNumber(date);
+    if (days <= 0) return hhmm(date);
+    if (days === 1) return tr('time.yesterday', 'Yesterday');
+    return days < 7 ? weekdayOf(date) : dayOf(date, today);
+}
+
+/** A moment this window saw itself (when a list it shows was read), as the chat's compact clock says it. */
+export function clockTime(value, now = Date.now()) {
+    const date = readDate(value);
+    return date ? clockOf(date, new Date(now)) : '';
+}
+
+/** The same moment in words, for a tooltip or a menu: its weekday, its day and its clock (`Sat, Nov 28, 23:40`). */
+export function dayTime(value, now = Date.now()) {
+    const date = readDate(value);
+    return date ? `${weekdayOf(date)}, ${dayOf(date, new Date(now))}, ${hhmm(date)}` : '';
 }
 
 /** {short, full, exact} presentation of a message timestamp (`exact`: the full form to the second), or null when
@@ -101,17 +166,19 @@ export function formatMsgTime(isoStr) {
     }
 }
 
-const readDate = (value) => {
+function readDate(value) {
     const date = value ? new Date(value) : null;
     return date && !Number.isNaN(date.getTime()) ? date : null;
-};
-export const absoluteTime = (value, zone = false) => readDate(value)?.toLocaleString(undefined, {
-    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-    ...(zone ? { timeZoneName: 'short' } : {}),
-}) || '';
+}
+/** A named moment (a task's end, a reading's time) in full: the day with its year and the clock (`Nov 27, 2026,
+ *  23:50`), and with `zone` its zone's name, which tells apart two minutes a DST fallback writes alike. */
+export function absoluteTime(value, zone = false) {
+    const date = readDate(value);
+    return date ? [`${dayOf(date, date, true)}, ${hhmm(date)}`, zone ? zoneName(date) : ''].filter(Boolean).join(' ') : '';
+}
 const zoneName = (date) => {
     try {
-        return new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' }).formatToParts(date)
+        return new Intl.DateTimeFormat(dateLanguage() || 'en', { timeZoneName: 'short' }).formatToParts(date)
             .find((part) => part.type === 'timeZoneName')?.value || '';
     } catch { return ''; }
 };
@@ -135,8 +202,8 @@ export function terminalTimeNote(terminalTime, addedAt, now = new Date()) {
     const added = readDate(addedAt);
     const zone = Boolean(ended && added) && absoluteTime(ended) === absoluteTime(added) && minuteOf(ended) !== minuteOf(added);
     const endFact = ended ? fmt(cancelled ? 'Task cancelled {time}' : 'Task ended {time}', { time: absoluteTime(ended, zone) })
-        : 'Task end time not recorded';
-    const full = added ? `${endFact} · Notification added ${absoluteTime(added, zone)}` : endFact;
+        : fmt('Task end time not recorded');
+    const full = added ? `${endFact} · ${fmt('Notification added {time}', { time: absoluteTime(added, zone) })}` : endFact;
     if (ended && added && minuteOf(ended) === minuteOf(added)) {
         const end = msgTimeOf(added, now).short;
         return { short: cancelled ? fmt('Cancelled {end}', { end }) : end, full };
@@ -160,6 +227,13 @@ export function savedTerminalRowNote(row) {
     if (!fact || typeof fact !== 'object' || !absoluteTime(row.ts)) return '';
     const ended = observedTerminalDate(fact);
     return ended && minuteOf(ended) === minuteOf(row.ts) ? '' : terminalTimeNote(fact, row.ts).full;
+}
+
+/** The text's user-perceived characters (grapheme clusters), or its code points where the engine has no segmenter. */
+export function graphemes(text) {
+    const Segmenter = globalThis.Intl?.Segmenter;
+    if (typeof Segmenter === 'function') return Array.from(new Segmenter(undefined, { granularity: 'grapheme' }).segment(text), (part) => part.segment);
+    return Array.from(text);
 }
 
 /** Bound untrusted text with a visible marker before it reaches DOM surfaces. */

@@ -183,6 +183,27 @@ def test_no_uppercase_label_pattern_in_any_sheet() -> None:
     )
 
 
+def test_every_font_weight_is_on_the_published_scale(tmp_path) -> None:
+    """The type ladder publishes three weights (docs/DESIGN.md design bible, "Type": 400 to read, 500 for a status word,
+    a root's title or a setting's name, 600 for labels, controls and a setting's value): a big figure stays the main
+    element by its size, never by an in-between weight (#4375 item 4, owner 27.11.2026). Weights are read exactly as the
+    physical report reads the scale (devtools/ui_physical_checks.py), and they carry no recorded debt there."""
+    import devtools.ui_physical_checks as checks
+
+    def weights(web: pathlib.Path) -> list[tuple[str, str, list[int]]]:
+        literals = checks.scale_literals(checks.first_party_sheets(web), web.parent)
+        return sorted((sheet, value, lines) for (sheet, prop, value), lines in literals.items() if prop == "font-weight")
+
+    assert weights(WEB) == [], f"a first-party weight outside 400, 500 and 600: {weights(WEB)}"
+    debt = checks.read_debt(checks.DEBT_PATH)
+    assert debt is not None and not [key for key in debt if key[1] == "font-weight"], "weights keep no debt"
+    specimen = tmp_path / "web"
+    specimen.mkdir()
+    (specimen / "page.css").write_text(".a { font-weight: 650; }\n.b { font-weight: 600; }\n/* font-weight: 700 */\n"
+                                       ".c { font-weight: bold; }\n.d { font-weight: inherit; }\n", encoding="utf-8")
+    assert weights(specimen) == [("web/page.css", "650", [1]), ("web/page.css", "bold", [4])]
+
+
 # ---------------------------------------------------------------------------
 # Token hygiene: declared <-> used, in both directions
 # ---------------------------------------------------------------------------
@@ -282,17 +303,14 @@ FOCUS_REACTIONS = {
     "web/style.css: .nav-project-pin:focus-visible ~ .nav-project-row .nav-mark-slot": (
         "web/style.css: .nav-project-pin:focus-visible", {"visibility": "hidden"},
     ),
-    "web/style.css: .nav-project-row:focus-visible .nav-mark-slot": (
-        "web/style.css: .nav-row:focus-visible", {"visibility": "hidden"},
+    # The keyboard anywhere in a Project row draws its controls (R1, owner 28.11): the item holds the fact for its
+    # children, the ⋯ and Pin, the time and mark that give way, and the name's fade (each its direction).
+    "web/style.css: .nav-project-item:not(.is-deleting):has(:focus-visible)": (
+        "web/style.css: .nav-row:focus-visible", {"--nav-row-controls": "1", "--nav-row-hit": "auto", "--nav-row-end": "hidden",
+            "--nav-row-fade": "linear-gradient(to right, var(--edge-curve)), linear-gradient(#000, #000)"},
     ),
-    "web/style.css: .nav-project-row:has(~ .nav-project-kebab:focus-visible)": (
-        "web/style.css: .nav-project-kebab:focus-visible", {"--nav-row-mark": "hidden"},
-    ),
-    "web/style.css: .nav-project-pin:focus-visible ~ .nav-project-kebab": (
-        "web/style.css: .nav-project-pin:focus-visible", {"opacity": "1"},
-    ),
-    "web/style.css: .nav-project-row:focus-visible ~ .nav-project-kebab": (
-        "web/style.css: .nav-row:focus-visible", {"opacity": "1"},
+    "web/style.css: [dir=\"rtl\"] .nav-project-item:not(.is-deleting):has(:focus-visible)": (
+        "web/style.css: .nav-row:focus-visible", {"--nav-row-fade": "linear-gradient(to left, var(--edge-curve)), linear-gradient(#000, #000)"},
     ),
 }
 
@@ -550,14 +568,15 @@ def test_progress_notes_and_field_examples_read_in_the_meta_ink() -> None:
 
 
 def test_the_cards_quiet_label_keeps_its_words_in_a_narrow_sidebar() -> None:
-    """Main Chat moves below the name in a narrow card; a wide card keeps the existing single row."""
+    """Main Chat moves below the name in a narrow card; a wide card keeps the existing single row. How it keeps one
+    line wherever it stands, and what Main is doing takes its place on a narrow card (C1), is measured where it is
+    drawn: tests/test_status_marks_nav_browser.py holds the card's height at every width, count, language and theme."""
     source = _decommented(_read("web/style.css"))
     narrow = re.search(r"@container ourocard \(max-width: 200px\)\s*\{(.*?)\n\}", source, re.S)
     assert narrow, "the card needs its own container rule at the narrow sidebar widths"
     assert _declarations(source, ".nav-ouro-text").get("container") == "ourocard / inline-size"
     wide = source[:narrow.start()] + source[narrow.end():]
     label = _declarations(wide, ".nav-ouro-line1 > .nav-row-label")
-    assert label.get("white-space") == "normal" and label.get("overflow") == "visible", label
     assert "height" not in label and "--label-line" not in label, "no one-line clipping trap"
     assert not _declarations(source, ".nav-ouro-line1 > .nav-row-label::before"), "no spacer that hides the room name"
     assert "order" not in label and "flex-basis" not in label, "wide cards keep the label beside the name"
@@ -569,7 +588,7 @@ def test_the_cards_quiet_label_keeps_its_words_in_a_narrow_sidebar() -> None:
         "overflow": "hidden", "white-space": "nowrap", "text-overflow": "ellipsis"}, name
     assert _declarations(source, ".nav-ouro-line1 > .nav-mark-slot").get("flex") == "0 0 18px"
     label = _declarations(small, ".nav-ouro-line1 > .nav-row-label")
-    assert label == {"order": "4", "flex-basis": "100%"}, label
+    assert {key: label.get(key) for key in ("order", "flex-basis")} == {"order": "4", "flex-basis": "100%"}, label
 
 
 # ---------------------------------------------------------------------------

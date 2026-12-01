@@ -3,7 +3,7 @@
 The owner's decision of 27.11.2026 (#4383, mechanism 1): a few cheap checks that measure what can be measured and
 judge nothing. Each answers ``clean``, ``warn`` or ``not_run`` with its reason and the facts it saw, and the exit code
 is 0 whatever they find: the report sits beside review and never gates a commit. Where a page cannot be drawn (no
-Playwright, no browser, no page given) the browser check says ``not_run`` and why, never ``clean``.
+Playwright, no browser, no page given) the two checks of the drawn screen say ``not_run`` and why, never ``clean``.
 
 1. ``top_band_line``: the visible controls of a page's top band stand on one line. A band's controls are every control
    its header holds (in the macOS window the sidebar's first row too), by structure, so a control that left the line is
@@ -28,8 +28,25 @@ Playwright, no browser, no page given) the browser check says ``not_run`` and wh
    rewritten with ``--write-debt`` (which is also how a literal someone accepts enters it: never by itself). With no
    sheet to read the check is ``not_run`` and ``--write-debt`` refuses, leaving the record as it is. Type sizes, the
    edge's curve, and the floating objects' named material have their own tests and are not read here.
-3. ``floating_cover``: toasts and floating buttons lying on other controls. ``not_run`` until docs/DESIGN.md says in
-   one line what may cover what (a menu or a sheet covers what it owns on purpose); the measurement starts with it.
+3. ``floating_cover``: what lies on the controls of the pages the line check walks (DESIGN §10 "Layers and dismissal": a
+   menu or sheet may cover what lies under it while it owns the interaction; a notice or a floating command leaves other
+   available controls reachable). The layers are the product's: a notice is a toast stack's (a stack cut to scroll
+   takes the pointer itself and counts whole), a floating command a control standing on the float shadow (DESIGN
+   principle 4), a menu or a sheet a popup, dialog or the room's search sheet that floats by itself, is carried alone by
+   its nearest out-of-flow box (a dialog in its backdrop, whose scrim takes its own presses) or is modal. A control is
+   available when it is shown, enabled, takes the pointer and lies in no inert, hidden or transparent box; an input that
+   shows nothing of its own (transparent or without size, as a switch's checkbox over its track) is pressed on a label
+   of it that shows, since a press there operates it. A box counts by the part of it that shows, inside the window and
+   every box whose overflow cuts it, at that box's edges as drawn, a scale included (up to a fixed box; a row scrolled
+   wholly out of its feed is not shown). A layer lies on a control where a press at one of nine points across the
+   overlap of those parts lands on the layer and, under the box the layer floats in, on the control. A notice or a
+   floating command lying on a control that a press reaches at none of the nine points read across it (a sampling
+   limit: nine points, not every pixel) leaves it unreachable and warns, with both, their boxes, the overlap and the
+   points it takes; one over part of a control a press still reaches is a fact beside the result, with that reach, and
+   reads clean. What a menu or a sheet lies over is counted beside it, never warned and its reach not read (a frame
+   cannot tell how long it owns the interaction). Counts are of overlaps, a layer's with a control. A walk that met none
+   of these layers measured nothing (``not_run``), and a page that does not open leaves it incomplete, as it does the
+   line's; so does a page whose cover read fails, named with its error, while its line stays measured.
 
     python devtools/ui_physical_checks.py [--url http://127.0.0.1:8765] [--engine chromium|webkit]
         [--viewport 1280x860 --viewport 390x844] [--window-chrome TOP,START[,MID]] [--out report.json]
@@ -37,8 +54,10 @@ Playwright, no browser, no page given) the browser check says ``not_run`` and wh
 
 ``--window-chrome`` writes what the macOS shell writes (its band's height, the lights' far edge and their centre, in
 CSS px) into a page served without the shell; the numbers come from a real window. ``measure_pages`` takes a page a
-caller has already opened (a stand over frozen data, a test's fixture) and ``report`` turns measurements into the
-three results.
+caller has already opened (a stand over frozen data, a test's fixture) and measures every page the sidebar opens for the
+line and for what covers what; ``judge_band`` and ``judge_cover`` turn such measurements into their results, and
+``report(band, web, debt_path, cover=...)`` sets the three side by side (without ``cover`` that check says it was not
+measured by this caller).
 """
 from __future__ import annotations
 
@@ -54,8 +73,6 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 WEB = REPO / "web"
 DEBT_PATH = pathlib.Path(__file__).with_name("ui_scale_debt.json")
 CLEAN, WARN, NOT_RUN = "clean", "warn", "not_run"
-COVER_RULE_MISSING = ("docs/DESIGN.md does not say yet in one line what may cover what; the line waits for the owner's "
-                      "wording, and this check starts with it")
 
 
 def result(check: str, status: str, reason: str, observations: Iterable[dict] = ()) -> dict:
@@ -218,8 +235,8 @@ UNWALKED_JS = "(walked) => [...document.querySelectorAll('#content > .page[id^=\
 
 
 def measure_pages(page: Any, viewport: str) -> list[dict]:
-    """Every page the sidebar offers, opened by its row in an already drawn UI, as BAND_JS reads it; a page no row opens
-    (a place behind another's door) is listed as not walked."""
+    """Every page the sidebar offers, opened by its row in an already drawn UI, as BAND_JS and COVER_JS read it; a page
+    no row opens (a place behind another's door) is listed as not walked."""
     measured = []
     places = page.evaluate(PLACES_JS)
     for place in places:
@@ -231,7 +248,12 @@ def measure_pages(page: Any, viewport: str) -> list[dict]:
             measured.append({"page": place, "viewport": viewport, "bands": [], "missing": reason})
             continue
         page.evaluate(SETTLE_JS)
-        measured.append({"page": place, "viewport": viewport, **page.evaluate(BAND_JS)})
+        view = {"page": place, "viewport": viewport, **page.evaluate(BAND_JS)}
+        try:  # read apart from the line: a failure here leaves that view's cover unmeasured and its line as it was read
+            view.update(page.evaluate(COVER_JS))
+        except Exception as exc:
+            view["cover_error"] = f"{type(exc).__name__}: {(str(exc).splitlines() or [''])[0][:160]}"
+        measured.append(view)
     return measured + [{"page": place, "viewport": viewport, "bands": [], "not_walked": "no sidebar row opens it"}
                        for place in page.evaluate(UNWALKED_JS, places)]
 
@@ -320,14 +342,15 @@ def chrome_script(spec: tuple[float, ...]) -> str:
             " if (document.documentElement) { o.disconnect(); set(); } }).observe(document, { childList: true }); })();")
 
 
-def run_top_band(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]] = ((1280, 860), (390, 844)),
-                 window_chrome: tuple[float, ...] | None = None) -> dict:
+def draw(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]] = ((1280, 860), (390, 844)),
+         window_chrome: tuple[float, ...] | None = None) -> tuple[list[dict], str]:
+    """Every page the sidebar offers at each viewport, drawn and measured; ([], why) when nothing could be drawn."""
     if not url:
-        return judge_band(None, "no page to draw: give --url of a running Ouroboros UI")
+        return [], "no page to draw: give --url of a running Ouroboros UI"
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
-        return judge_band(None, f"Playwright is not installed here ({exc})")
+        return [], f"Playwright is not installed here ({exc})"
     measured: list[dict] = []
     try:
         with sync_playwright() as pw:
@@ -344,20 +367,174 @@ def run_top_band(url: str, engine: str = "chromium", viewports: Iterable[tuple[i
             finally:
                 browser.close()
     except Exception as exc:  # no browser, no server, a closed target: the screen was not drawn, so nothing is known
-        return judge_band(None, f"the page could not be drawn: {type(exc).__name__}: {str(exc).splitlines()[0][:200]}")
-    return judge_band(measured)
+        return [], f"the page could not be drawn: {type(exc).__name__}: {(str(exc).splitlines() or [''])[0][:200]}"
+    return measured, ""
 
 
 # ---- 3. what covers what -----------------------------------------------------------------------------------------------
 
-def check_floating_cover() -> dict:
-    return result("floating_cover", NOT_RUN, COVER_RULE_MISSING)
+# One page as drawn, read-only but for a moment's probe of the float shadow: the available controls (shown, enabled, in
+# no inert, hidden or transparent box; a control inside another is its outer one; an input that shows nothing of its
+# own, as a switch's transparent checkbox, pressed on its label that shows), then every layer of the four kinds
+# DESIGN §10 names, each with the controls it lies on. A notice is a toast stack's, unless its stack takes the pointer
+# itself (cut to scroll: toast.js, style.css), when the stack counts whole; a floating command stands on the float shadow
+# (DESIGN principle 4: ↓ latest, Back to reading, a photo's •••); a menu or a sheet is a popup, dialog or the room's
+# search sheet (chat_search.js) that floats by itself, is carried alone by its nearest out-of-flow box (every box between
+# holds nothing else: a dialog in its backdrop) or is modal (aria-modal, an open modal dialog), a nested one belonging to
+# its outer one. A layer lies on a control at a point where the press lands on the layer and the first box under the one
+# the layer floats in is the control's: a notice's or a floating command's is itself, or the positioned box around it
+# that has its own size (a •••'s details); a carried menu's or sheet's is its carrier, so its backdrop's scrim, which
+# takes its own presses, is not what it lies on. Every box counts by the part of it that shows (the window and each box
+# whose overflow cuts it, at its edges as drawn, up to a fixed box); nine points across the overlap of those parts are
+# read, and for a notice or a floating command nine across the control's part say where a press still reaches it.
+COVER_JS = r"""() => {
+  const round = (v) => Math.round(v * 100) / 100, style = (n) => getComputedStyle(n);
+  const CONTROLS = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [contenteditable="true"], '
+    + '[role="button"], [role="link"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"], '
+    + '[role^="menuitem"]';
+  const LAYERS = '[role="menu"], [role="listbox"], [role="dialog"], dialog, .ui-popup, .chat-find';
+  const named = (ids) => (ids || '').split(/\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' ').trim();
+  const name = (n) => (n.getAttribute('aria-label') || named(n.getAttribute('aria-labelledby')) || n.getAttribute('title')
+    || n.textContent || n.getAttribute('placeholder') || n.tagName.toLowerCase()).trim().replace(/\s+/g, ' ').slice(0, 60);
+  const out = (n) => ['absolute', 'fixed'].includes(style(n).position);
+  const clear = (n) => style(n).visibility !== 'hidden' && !n.closest('[hidden], [inert], [aria-hidden="true"]');
+  const opaque = (n) => { for (let at = n; at; at = at.parentElement) if (style(at).opacity === '0') return false; return true; };
+  // The box whose overflow can cut n: its parent, or for an absolute box its containing block (a static box between
+  // does not cut it); the page's own boxes are the window's.
+  const holder = (n) => {
+    let up = n.parentElement;
+    if (style(n).position === 'absolute') while (up && style(up).position === 'static') up = up.parentElement;
+    return up === document.body || up === document.documentElement ? null : up;
+  };
+  const seen = (n) => {  // the part of its box the window and every box that cuts it show, or null where nothing shows
+    const b = n.getBoundingClientRect();
+    let r = [Math.max(b.left, 0), Math.max(b.top, 0), Math.min(b.right, innerWidth), Math.min(b.bottom, innerHeight)];
+    for (let at = n, up; style(at).position !== 'fixed' && (up = holder(at)); at = up) {  // up to a fixed box
+      const s = style(up), c = up.getBoundingClientRect();
+      if (['inline', 'contents'].includes(s.display)) continue;  // overflow cuts only a box that holds its content
+      // Its client box is in its own layout units: drawn with a scale (a lifted card), it is scaled as its box is drawn.
+      const sx = c.width / up.offsetWidth || 1, sy = c.height / up.offsetHeight || 1;
+      const x = c.left + up.clientLeft * sx, y = c.top + up.clientTop * sy;
+      if (s.overflowX !== 'visible') r = [Math.max(r[0], x), r[1], Math.min(r[2], x + up.clientWidth * sx), r[3]];
+      if (s.overflowY !== 'visible') r = [r[0], Math.max(r[1], y), r[2], Math.min(r[3], y + up.clientHeight * sy)];
+    }
+    return r[2] > r[0] && r[3] > r[1] && clear(n) && opaque(n) ? r : null;
+  };
+  const box = (r) => [r[0], r[1], r[2] - r[0], r[3] - r[1]].map(round);
+  const nine = (r) => [1, 3, 5].flatMap((i) => [1, 3, 5].map((j) => [r[0] + (r[2] - r[0]) * i / 6, r[1] + (r[3] - r[1]) * j / 6]));
+  // Each available control with the box a press meets it on: its own, or for an input that shows nothing of its own
+  // (transparent or without size, as a switch's checkbox over its track) a label of it that shows, which operates it.
+  const controls = [...document.querySelectorAll(CONTROLS)].filter((n) => !n.parentElement.closest(CONTROLS)
+    && !n.matches(':disabled, [aria-disabled="true"]') && style(n).pointerEvents !== 'none').map((n) => {
+    const own = seen(n), label = !own && clear(n) && opaque(n.parentElement) && [...(n.labels || [])].find(seen);
+    return label ? [n, label, seen(label)] : [n, n, own];
+  }).filter(([, , r]) => r);
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;box-shadow:var(--elev-float)';
+  document.documentElement.append(probe);
+  const float = style(probe).boxShadow;
+  probe.remove();
+  const carrier = (n) => { let at = n; while (at && !out(at)) at = at.parentElement; return at; };  // itself, or above it
+  const alone = (up, n) => {  // every box from the carrier down to the layer holds nothing else
+    for (let at = n; at !== up; at = at.parentElement) if (at.parentElement.children.length > 1) return false;
+    return true;
+  };
+  const same = (a, b) => { const p = a.getBoundingClientRect(), q = b.getBoundingClientRect();
+    return Math.max(Math.abs(p.left - q.left), Math.abs(p.top - q.top), Math.abs(p.right - q.right), Math.abs(p.bottom - q.bottom)) <= 1; };
+  const lifted = (n) => { const up = carrier(n); return up && same(up, n) ? up : n; };
+  const layers = [
+    ...[...document.querySelectorAll('.toast-stack')].flatMap((stack) => (style(stack).pointerEvents === 'none'
+      ? [...stack.querySelectorAll(':scope > .toast:not(.is-hiding)')] : [stack]).map((n) => ['notice', n, lifted(n)])),
+    ...(float === 'none' ? [] : controls.filter(([n]) => style(n).boxShadow.includes(float))
+      .map(([n]) => ['floating command', n, lifted(n)])),
+    ...[...document.querySelectorAll(LAYERS)].filter((n) => !n.parentElement.closest(LAYERS)).flatMap((n) => {
+      const up = carrier(n), carried = up && alone(up, n);
+      return carried || n.matches('[aria-modal="true"], dialog:modal')
+        ? [[n.matches('[role="menu"], [role="listbox"]') ? 'menu' : 'sheet', n, carried ? up : n]] : [];
+    }),
+  ].map(([kind, n, lift]) => [kind, n, lift, seen(n)]).filter(([, , , r]) => r);
+  return { available: controls.length, layers: layers.map(([kind, layer, lift, edge]) => {
+    const over = [];
+    for (const [control, press, own] of controls) {
+      const r = [Math.max(edge[0], own[0]), Math.max(edge[1], own[1]), Math.min(edge[2], own[2]), Math.min(edge[3], own[3])];
+      if (lift.contains(press) || press.contains(lift) || !(r[2] > r[0] && r[3] > r[1])) continue;
+      const taken = nine(r).filter(([x, y]) => {
+        const hits = document.elementsFromPoint(x, y), under = hits.find((n) => !lift.contains(n));
+        return layer.contains(hits[0]) && Boolean(under) && press.contains(under);
+      }).length;
+      if (!taken) continue;
+      const row = { control: name(control), box: box(own), overlap: box(r), taken };
+      // A menu or a sheet may cover what lies under it: where a press still reaches a control is read for the others.
+      if (kind !== 'menu' && kind !== 'sheet') {
+        row.reachable = nine(own).filter(([x, y]) => press.contains(document.elementFromPoint(x, y))).length;
+      }
+      over.push(row);
+    }
+    return { kind, cover: name(layer), box: box(edge), over };
+  }) };
+}"""
+
+KINDS = ("notice", "floating command", "menu", "sheet")  # the order a reason names them in
+LIES_ON = ("notice", "floating command")  # they leave other controls reachable; a menu or sheet may cover what lies under
+
+
+def judge_cover(measured: list[dict] | None, unavailable: str = "") -> dict:
+    """What covers what, from measurements: a notice or a floating command lying on an available control that a press
+    reaches at none of the nine points read across it leaves that control unreachable and warns, with both, their
+    boxes, the overlap and the points it takes; one over part of a control a press still reaches is a fact with that
+    reach, named in the reason, and reads clean. What a menu or a sheet lies over is counted beside it and never warns
+    (its reach is not read). Counts are of overlaps, a layer's with a control: two notices on one control are two.
+    Every layer measured is in the observations with its box. A walk that met none of these layers measured nothing
+    (not_run); a page that did not open, or whose cover read failed (named with its error), leaves it incomplete
+    (not_run unless a control is already left unreachable); a page no row opens is named."""
+    if unavailable:
+        return result("floating_cover", NOT_RUN, unavailable)
+    views = measured or []
+    lying, seen, kinds = [], [], Counter()
+    for view in views:
+        for layer in view.get("layers", []):
+            where = {"page": view["page"], "viewport": view["viewport"], "kind": layer["kind"], "cover": layer["cover"]}
+            kinds[layer["kind"]] += 1
+            seen.append({**where, "box": layer["box"], "over": len(layer["over"])})
+            if layer["kind"] in LIES_ON:
+                lying += [{**where, "cover_box": layer["box"], **control, "lies_on": True} for control in layer["over"]]
+    unreached = [row for row in lying if not row.get("reachable")]
+    reach = sorted(row["reachable"] for row in lying if row.get("reachable"))
+    drawn = [view for view in views if "layers" in view]
+    missing = [{"page": v["page"], "viewport": v["viewport"], "missing": v["missing"]} for v in views if v.get("missing")]
+    unread = [{"page": v["page"], "viewport": v["viewport"], "cover_error": v["cover_error"]} for v in views if v.get("cover_error")]
+    unwalked = [{"page": v["page"], "viewport": v["viewport"], "not_walked": v["not_walked"]} for v in views if v.get("not_walked")]
+    allowed = sum(row["over"] for row in seen if row["kind"] not in LIES_ON)
+    walked = (f"{', '.join(f'{kinds[kind]} {kind}(s)' for kind in KINDS if kinds[kind])} on {len(drawn)} page view(s), "
+              f"against {sum(view.get('available', 0) for view in drawn)} available control(s)")
+    notes = "".join(f"; {note}" for note in (
+        reach and f"{len(reach)} overlap(s) cover part of a control, each still reached at "
+                  f"{reach[0]}{f' to {reach[-1]}' if reach[-1] != reach[0] else ''} of 9 points",
+        allowed and f"{allowed} overlap(s) with a menu or a sheet, which may cover what lies under it while it owns "
+                    "the interaction",
+        missing and f"{len(missing)} page view(s) did not open",
+        unread and f"{len(unread)} page view(s) not measured ({unread[0]['cover_error']})",
+        unwalked and f"not walked: {', '.join(sorted({row['page'] for row in unwalked}))} (no sidebar row opens it)") if note)
+    facts = lying + seen + missing + unread + unwalked
+    rule = "an available control that a press reaches at none of the nine points read across it"
+    if unreached:
+        return result("floating_cover", WARN, f"{len(unreached)} overlap(s) of a notice or a floating command on {rule}; "
+                      f"{walked}{notes}", facts)
+    if not seen:
+        return result("floating_cover", NOT_RUN, f"no notice, floating command, menu or sheet on the {len(drawn)} page "
+                      f"view(s) drawn: nothing to measure{notes}", facts)
+    if missing or unread:
+        return result("floating_cover", NOT_RUN, f"incomplete: no notice or floating command lies on {rule}; "
+                      f"{walked}{notes}", facts)
+    return result("floating_cover", CLEAN, f"no notice or floating command lies on {rule}; {walked}{notes}", facts)
 
 
 # ---- the report ----------------------------------------------------------------------------------------------------------
 
-def report(band: dict, web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH) -> dict:
-    checks = [band, check_scale(web, debt_path), check_floating_cover()]
+def report(band: dict, web: pathlib.Path = WEB, debt_path: pathlib.Path = DEBT_PATH, cover: dict | None = None) -> dict:
+    """The three checks side by side; a caller that measured the line alone gives no ``cover``, which then says so."""
+    cover = cover or result("floating_cover", NOT_RUN, "not measured by this caller")
+    checks = [band, check_scale(web, debt_path), cover]
     return {"advisory": True, "checks": checks, "summary": {c["check"]: c["status"] for c in checks}}
 
 
@@ -375,7 +552,7 @@ def _chrome(text: str) -> tuple[float, ...]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--url", default="", help="a running Ouroboros UI to draw (without it the line check is not_run)")
+    parser.add_argument("--url", default="", help="a running Ouroboros UI to draw (without it the line and cover checks are not_run)")
     parser.add_argument("--engine", default="chromium", choices=("chromium", "webkit"))
     parser.add_argument("--viewport", action="append", type=_viewport, help="WIDTHxHEIGHT in CSS px; repeatable")
     parser.add_argument("--window-chrome", type=_chrome, help="TOP,START[,MID]: what the macOS shell writes, in CSS px")
@@ -391,8 +568,8 @@ def main(argv: list[str] | None = None) -> int:
         count = write_debt(args.debt, scale_literals(sheets, args.web.parent))
         print(f"recorded {count} off-scale literal(s) in {args.debt}")
         return 0
-    band = run_top_band(args.url, args.engine, args.viewport or ((1280, 860), (390, 844)), args.window_chrome)
-    data = report(band, args.web, args.debt)
+    measured, unavailable = draw(args.url, args.engine, args.viewport or ((1280, 860), (390, 844)), args.window_chrome)
+    data = report(judge_band(measured, unavailable), args.web, args.debt, cover=judge_cover(measured, unavailable))
     text = json.dumps(data, indent=1, ensure_ascii=False)
     if args.out:
         args.out.write_text(text + "\n", encoding="utf-8")

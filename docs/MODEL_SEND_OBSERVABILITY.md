@@ -169,6 +169,11 @@ The retained attempt can carry `assembly_source_map` from the chosen context
 render: logical sections, selected forms, bounded source addresses and captured
 book-file identities. A carrier digest binds a block to one supported placement;
 changed or ambiguous carriers keep their selected groups but no physical range.
+On a local route only the send's insertion fact in the sealed manifest
+(`local_notice`) attests the host's notice: a block whose head ends the system
+item and whose rest sits inside the notice gets two ranges (`prepared_text`,
+`continued_text`), and the first turn the notice opened is located by that fact
+alone, never by text that reads like a notice.
 Ranges use Python Unicode positions before masking. They do not index the redacted
 body. Chapter identities attest the navigation's inputs, not delivery of whole
 chapter text. Conversation address samples are not a list of members or evidence
@@ -344,7 +349,7 @@ blocks, messages. A cache mark closes a reuse scope: the shared blocks (tool sch
 governance A′, the handbook D, resident memory B) are reused across captures and so
 are bytes of their sources alone; the changing context C and the transcript are
 reused within one captured view (DEVELOPMENT "Cache-friendliness invariant"). Resident
-memory is two scopes: its head (identity, the catalogue, the maps) follows the state of
+memory is two scopes: its head (identity, the catalogue, the connections map) follows the state of
 memory, the mode and the forms the host gave its sections, while my story after it is one
 text only until a work has it narrowed for its window. On Anthropic routes, where the
 transport gives the changing context the spare mark

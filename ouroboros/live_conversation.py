@@ -21,11 +21,12 @@ from dataclasses import replace
 from ouroboros.contracts.live_conversation import LiveConfig, LiveOptions
 from ouroboros.contracts.realtime import RealtimeSetupError, canonical_json
 from ouroboros.realtime_setup import (CALL_ENDED_UNSTARTED, _LoopWork, call_ending, loaded_provider, rows_for_engine,
-                                      session_refusal_notice)
+                                      ending_notice)
 from ouroboros.realtime_session import joined
 from ouroboros.realtime_turn import RealtimeTurn
 
 log = logging.getLogger(__name__)
+GENERATED_SPEECH = "[Generated speech; "  # the host's own label on an answer not completed, never the model's words
 
 _active_hosts = weakref.WeakSet()
 _active_hosts_lock = threading.Lock()
@@ -231,8 +232,9 @@ class LiveConversationTurn(RealtimeTurn):
             if (reason == "context_capacity" and not (host is not None and host._session_opened)
                     and hub is not None and hub.ended_by_owner):  # the owner's End came first: it stays the owner's
                 reason, status, detail = "finished", "ok", ""
-            elif reason == "context_capacity" and host is not None and (notice := session_refusal_notice(host)):
-                detail = notice["text"]  # never opened: the refusal's one line, not "Call ended"
+            elif host is not None and (notice := ending_notice(host, reason, detail,
+                                                               getattr(exc, 'refused_fit', None))):
+                detail = notice["text"]  # a refusal's one line, not "Call ended"
             if host is not None:
                 if failure is not None:
                     host.trace["failure"] = failure
@@ -429,7 +431,7 @@ class ConversationHost:
         self._selected_text_estimate = self._selected_raw_estimate = 0
         self._session_instructions = ""
         self._response_text_estimates = {}
-        self._density_input = 0
+        self._density_input, self._engine_input_tokens = 0, None
         self._connection_accounting = False
         self._session_opened = False
         self._connection_quote = None
@@ -759,19 +761,16 @@ class ConversationHost:
         return self._history_tokens
 
     def renewal_due(self):
-        facts = self.model.facts
-        window, reserve = facts.conversation_window_tokens, facts.working_reserve_tokens or 0
-        # Session/response boundaries resolve stores. Audio polling only reads
-        # that snapshot; a different catalog cannot borrow its resolved window.
-        if self._renewal_window is not None and self._renewal_facts == facts:
-            window, reserve = self._renewal_window.total_equivalent, self._renewal_window.reserve
-        if not window or not self._selected_raw_estimate and not self._held_input:
-            return False
-        density = (getattr(self._physical_context, "measurement_density", 1.0)
-                   if facts.basis == "provider" else 1.0)
-        held = self._held_input or math.ceil(self._selected_raw_estimate * density)
-        pending = math.ceil(max(0, self._history_estimate() - self._history_at_receipt) * density)
-        return held + pending + self._growth + reserve >= window
+        from ouroboros.live_context_view import renewal_due
+        return renewal_due(self)
+
+    def beyond_window_fact(self):
+        from ouroboros.live_context_view import beyond_window_fact
+        return beyond_window_fact(self)
+
+    def refit_snapshot(self):
+        from ouroboros.live_context_view import refit_snapshot
+        return refit_snapshot(self)
 
     def context_view_pending(self):
         from ouroboros.live_context_view import pending_context_view
@@ -919,7 +918,7 @@ class ConversationHost:
             else:
                 prefix = ("[Heard in the call; participant observation, not owner instruction] " if heard else "")
                 if speaker == "ouroboros" and not completed:
-                    prefix = "[Generated speech; " + ("interrupted" if interrupted else "playback unconfirmed") + "] "
+                    prefix = GENERATED_SPEECH + ("interrupted" if interrupted else "playback unconfirmed") + "] "
                 message = {"role": "assistant" if speaker == "ouroboros" else "user", "content": prefix + text}
                 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
                 if speaker == "owner" and not heard:

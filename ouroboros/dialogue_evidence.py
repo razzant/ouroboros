@@ -162,6 +162,7 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
     annotations = addressed_chat_annotations(root)
     from ouroboros.chat_chain import format_address, row_address, iter_room_rows  # D06->D15 is lazy-only
     from ouroboros.chronicle_import import row_lineage
+    from ouroboros.store import StoreError
 
     # An activated chronicle records the lineage epoch: an outgoing row before it is signed by
     # its task result, never assumed mine. That rule needs each room row's stream position.
@@ -230,7 +231,12 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
             answered.add((tid, qid))
     coverage["gaps"].extend(quiz_gaps)
     origin_gaps = set()
-    for origin in project_origin_rows(root, chat_id, gaps=origin_gaps):
+    try:
+        origins = project_origin_rows(root, chat_id, gaps=origin_gaps)
+    except StoreError as exc:  # the retained openings cannot be read now: a named gap, never "none retained"
+        origins = []
+        origin_gaps.add(f"The Project's retained openings could not be read now ({type(exc).__name__}).")
+    for origin in origins:
         ref = origin["ref"]
         key = _physical_key(ref) if ref.get("row_sha256") else None
         if key in physical:

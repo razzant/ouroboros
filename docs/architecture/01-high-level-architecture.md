@@ -52,7 +52,7 @@ APK `MainActivity` hosts the SPA while `CoreService` and `BootReceiver` run in `
 
 #### Platform substrate
 
-`platform_layer.py` owns OS observations and lock/process primitives; callers own policy. Shared locks accept non-blocking probes on read-only descriptors. `kernel_file_locks_enforced` probes each directory once (never from failed live acquisition): unsupported locks/`ENOLCK` select a recorded name-only tier (`O_EXCL` + identity recheck, no kernel exclusion; callers like money may refuse); unprobeable dirs stay enforced for that call, other errors fail closed. Won locks require readable descriptor/path inode identities (unreadable is no proof); stale recovery skips age grace on confirmed owner death and keeps live writers (unknown keeps grace; permission denial proves no death). Refresh returns ownership (loss abandons work); release unlinks only held identity (POSIX under hold; Windows post-close with bounded retry; `LockFileEx` byte: `platform_layer.py`).
+`platform_layer.py` owns OS observations and lock/process primitives; callers own policy. Shared probes can use read-only descriptors; owner-aware POSIX sidecars on the enforced tier prefer writable descriptors for `LOCK_EX`. `kernel_file_locks_enforced` probes each directory once, never on a failed live hold: unsupported locks/`ENOLCK` select a recorded name tier (`O_EXCL` + identity recheck, no kernel exclusion; callers like money may refuse). Unprobeable directories stay enforced for that call; technical lock refusals fail closed. A hold requires matching readable descriptor/path inode identities. Only an enforced owner-aware POSIX recovery uses the completion marker, and only under a fresh same-inode flock; the stamp is evidence of an earlier hold, never present ownership. Confirmed death skips age grace for owner-aware stamps; permission denial does not prove death (format and legacy handling: [PERSISTENCE](../PERSISTENCE.md)). Refresh reports lost ownership (abandon work); release unlinks only the held identity (POSIX under hold; Windows after `LockFileEx` unlock and close, with bounded retry).
 
 Birth ≠ PID presence: Linux uses boot-qualified ticks, ps time, then bare ticks (cross-boot collision limit; ledger keeps `start_time` + qualified sibling); macOS `process_identity` reads kernel `p_starttime`; Windows uses creation FILETIME and non-signalling handles. Unknown birth permits no kill. Win32 HANDLEs are full-width; false Job termination BOOL is failure. `shell_process.contained_popen` births Windows children suspended in non-breakaway Jobs; POSIX `WNOWAIT` retains leaders until `retire_tracked` measures no live members (Linux group probes use call-local `/proc` census). Root results return; owner/idle/stop retire; Linux `tracked_start` retries pending retirements; unknown retains custody and blocks idle-worker exit. Panic uses held groups/Jobs; group records transfer no Job handle. Bundles: CLI / Headless Boundary; Node: `node_runtime` (lazy export); TCP keepalive: §6 Context fitting.
 
@@ -78,7 +78,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   ├── state/
 │   │   ├── state.json ← runtime state and cost projection (not monetary authority)
 │   │   ├── queue_snapshot.json ← PENDING/RUNNING projection, `worker_pool_disabled_reason` (§5)
-│   │   ├── peer_links.json ← peer links (peer_links/<id>/, peer/door.sock)
+│   │   ├── peer_links.json ← links; peer_links/<id>/ receipts, peer/ sockets
 │   │   ├── current.sqlite ← current-facts authority (`.exported-<UTC>` retired)
 │   │   ├── usage.sqlite ← monetary authority (docs/USAGE_STORE.md)
 │   │   ├── usage_attempts.jsonl ← imported journal/downgrade export
@@ -118,7 +118,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── update_material.json ← checked range for writer
 │   │   ├── projects.json ← durable tombstones
 │   │   ├── projects.json.committed ← witness/copy; freshness: `projects.json.lock` (§6)
-│   │   ├── project_task_bindings.json
+│   │   ├── project_task_bindings.json ← an older body's bindings (rows: current.sqlite); imported at boot
 │   │   ├── ui_preferences.json ← layout prefs, seen-revision ACKs
 │   │   ├── i18n/<tag>.json ← beside `<tag>.pending.json`
 │   │   ├── cancel_intents.json

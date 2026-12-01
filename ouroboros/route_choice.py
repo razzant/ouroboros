@@ -58,6 +58,8 @@ own connection; a replacement or an unproven identity does not take the old tier
 from __future__ import annotations
 
 import copy
+import contextlib
+import contextvars
 import json
 import os
 import threading
@@ -88,7 +90,10 @@ ROUTE_CREDENTIAL_SETTING_KEYS: frozenset = frozenset(provider_models.ROUTE_CREDE
 ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY,
-    "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", *ROUTE_CREDENTIAL_SETTING_KEYS,
+    "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
+    # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
+    "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
+    "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_ENGINE_SCOPES",  # remote recipients and consent for the next send
 })
 _EXPORTED_ROUTE_KEYS = frozenset(settings_env_keys()) & ROUTE_SETTING_KEYS
 # The operator variables a read lets stand in, and the projection records that tell them from our echo.
@@ -96,6 +101,10 @@ _SIGNATURE_KEYS = (*sorted(ROUTE_SETTING_KEYS), PROJECTED_PROPOSALS_ENV, PROJECT
 
 _VIEW_LOCK = threading.Lock()
 _VIEW: Optional[tuple] = None  # (document stamp, operator-variable signature, effective document, env-shaped projection)
+_UNPINNED = object()  # no scope held: distinct from a pinned unreadable view (None), which the scope must keep
+_PINNED_VIEW: contextvars.ContextVar = contextvars.ContextVar("route_choice_pinned_view", default=_UNPINNED)
+_PINNED_ENV: contextvars.ContextVar = contextvars.ContextVar("route_choice_pinned_env", default=None)
+_PINNED_SNAPSHOT: contextvars.ContextVar = contextvars.ContextVar("route_choice_pinned_snapshot", default=_UNPINNED)
 
 
 # --- the live view ------------------------------------------------------------------------------------
@@ -149,6 +158,42 @@ def route_view(read_settings) -> Tuple[dict, dict]:
     return effective, _project(effective)
 
 
+def _route_view_reading() -> Tuple[Optional[Tuple[dict, dict]], tuple]:
+    """The live route view paired with the ``_document_stamp`` of the document its keys were read from, as one
+    reading: a caller witnesses that very document (``live_route_scope``) instead of re-statting it after the read.
+    The cold read re-stats after loading and retries while a save moves the document, so the stamp and projection it
+    memoises and returns are never a pair from two documents. No scope pin is consulted here; the caller holds one."""
+    global _VIEW
+    from ouroboros import config
+    from ouroboros.settings_integrity import read_settings_json_verified
+
+    source = _read_source()
+    signature = tuple(source.get(key) for key in _SIGNATURE_KEYS)
+    stamp = _document_stamp()
+    for _ in range(3):  # a save landing mid-read is a moment, not a steady state: bound the cold retries
+        if stamp[1] is None:
+            return _ABSENT, stamp
+        view = _VIEW
+        if view is not None and view[0] == stamp and view[1] == signature:
+            return (view[2], view[3]), stamp
+        with _VIEW_LOCK:
+            view = _VIEW
+            if view is not None and view[0] == stamp and view[1] == signature:
+                return (view[2], view[3]), stamp
+            try:
+                if not isinstance(read_settings_json_verified(config.SETTINGS_PATH), dict):
+                    return None, stamp
+                effective, projection = route_view(lambda: config.load_settings_lock_held(_settings_lock_held=False))
+            except Exception:
+                return None, stamp
+            if _document_stamp() == stamp:
+                _VIEW = (stamp, signature, effective, projection)
+                return (effective, projection), stamp
+            # a save landed during the cold read: read again against the document the stamp now names
+        stamp = _document_stamp()
+    return None, stamp  # repeated churn: the existing unreadable answer, never memoised, never an unproven pair
+
+
 def route_settings_view() -> Optional[Tuple[dict, dict]]:
     """``(effective document, env-shaped projection)`` of the route keys as the document reads now.
 
@@ -158,29 +203,19 @@ def route_settings_view() -> Optional[Tuple[dict, dict]]:
     refused it, or it does not decode): the failure is never memoised, so the next read tries again. The
     read takes no lock and persists no compatibility migration (writers rename atomically); integrity-pinned
     isolated runs keep the verified reader the loader already uses."""
-    global _VIEW
-    from ouroboros import config
-    from ouroboros.settings_integrity import read_settings_json_verified
+    pinned = _PINNED_VIEW.get()
+    if pinned is not _UNPINNED:
+        return pinned
+    return _route_view_reading()[0]
 
-    source = _read_source()
-    stamp, signature = _document_stamp(), tuple(source.get(key) for key in _SIGNATURE_KEYS)
-    if stamp[1] is None:
-        return _ABSENT
-    view = _VIEW
-    if view is not None and view[0] == stamp and view[1] == signature:
-        return view[2], view[3]
-    with _VIEW_LOCK:
-        view = _VIEW
-        if view is not None and view[0] == stamp and view[1] == signature:
-            return view[2], view[3]
-        try:
-            if not isinstance(read_settings_json_verified(config.SETTINGS_PATH), dict):
-                return None
-            effective, projection = route_view(lambda: config.load_settings_lock_held(_settings_lock_held=False))
-        except Exception:
-            return None
-        _VIEW = (stamp, signature, effective, projection)
-        return _VIEW[2], _VIEW[3]
+
+def _served(view: Optional[Tuple[dict, dict]], key: str, default: Any = None) -> Tuple[bool, Any]:
+    """``(served, value)`` of a route key from one reading of the view."""
+    if view is _ABSENT:
+        return False, None
+    if view is None:
+        return (True, default) if key in ROUTE_CREDENTIAL_SETTING_KEYS else (False, None)
+    return True, view[1].get(key, default)
 
 
 def live_setting(key: str, default: Any = None) -> Tuple[bool, Any]:
@@ -188,12 +223,7 @@ def live_setting(key: str, default: Any = None) -> Tuple[bool, Any]:
     the document leaves it unset or an unreadable document makes a credential key unavailable. ``served`` is
     False without a saved document, and for a non-credential key of an unreadable one: the caller keeps its
     entry view."""
-    view = route_settings_view()
-    if view is _ABSENT:
-        return False, None
-    if view is None:
-        return (True, default) if key in ROUTE_CREDENTIAL_SETTING_KEYS else (False, None)
-    return True, view[1].get(key, default)
+    return _served(route_settings_view(), key, default)
 
 
 def live_environ_overlay(env: dict) -> None:
@@ -253,6 +283,90 @@ def _runtime(key: str) -> Any:
     return runtime_setting(key, "")
 
 
+def _typed(read: Callable[[str], Any]) -> bool:
+    """Whether ``read`` answers with the live settings' typed spellings (``box_checked(..., typed=True)``)."""
+    return read is _runtime or bool(getattr(read, "typed", False))
+
+
+def live_reader() -> Callable[[str], Any]:
+    """``_runtime`` over ONE reading, for a rule that asks several keys at once (a role's model and its box): a Settings
+    save landing between per-key reads could name one configuration's model for the other's lane. The live view is read
+    once; a key it does not serve (no saved document, or one that cannot be read) answers from the entry view over one
+    copy of the process environment (``settings_integrity.entry_setting``), never from a later read. Inside
+    ``live_route_scope`` it reuses that scope's one view and environment, so every reader there is the same reading."""
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.settings_integrity import SETTINGS_ENV_LOCK, entry_setting
+
+    view = route_settings_view()
+    environ = pinned_route_environ()
+    if environ is None:
+        with SETTINGS_ENV_LOCK:
+            environ = dict(os.environ)
+
+    def read(key: str) -> Any:
+        if key not in ROUTE_SETTING_KEYS:
+            return _runtime(key)
+        served, value = _served(view, key, "")
+        return effective_value(key, value) if served else entry_setting(key, "", environ)
+
+    read.typed = True  # type: ignore[attr-defined]  # env-shaped, as ``runtime_setting`` serves it
+    return read
+
+
+def pinned_route_environ() -> Optional[dict]:
+    """The one operator environment a scoped route reading captured, or None outside that scope."""
+    return _PINNED_ENV.get()
+
+
+def witnessed_settings_snapshot() -> Optional[tuple]:
+    """The saved document's identity the credentials of a route read came from.
+
+    Inside ``live_route_scope`` it is the document stamp of that scope's one reading — the same read as its view, in
+    ``settings_snapshot``'s shape (no device number) — so a connection's revision is named for the very document its
+    key was read from: a save landing after the capture leaves the two unequal, no dispatch account is bound, and the
+    dispatch seam refuses the moved connection instead of sending an old model with a new account. Outside a scope it
+    is the document as it reads now."""
+    from ouroboros.provider_connections import settings_snapshot
+
+    held = _PINNED_SNAPSHOT.get()
+    return settings_snapshot() if held is _UNPINNED else held
+
+
+@contextlib.contextmanager
+def live_route_scope():
+    """One reading of the live route view and its operator environment, held for every route read inside the scope.
+
+    A naming call chooses its model, its lane and its connection together: the scope keeps the view and the
+    environment fallback that ``live_reader`` captured, so ``resolve_target`` and the dispatch-account witness read
+    the same configuration the slot was chosen from. An unreadable view (``None``) pins like any other, so a repair
+    landing mid-scope never swaps the configuration under the slot. The witness is the document stamp of that same
+    reading (``witnessed_settings_snapshot``), never a second stat taken after it, so the revision a dispatch account
+    names belongs to the document the key came from. A nested scope reuses the outer reading rather than taking a
+    second one. Outside the scope the live view is read as usual; a save that lands before the send is caught by the
+    dispatch seam's own connection check, never by sending a stale target."""
+    from ouroboros.settings_integrity import SETTINGS_ENV_LOCK
+
+    held = _PINNED_SNAPSHOT.get()
+    if held is not _UNPINNED:
+        view, environ, snapshot = _PINNED_VIEW.get(), _PINNED_ENV.get(), held
+    else:
+        view, stamp = _route_view_reading()
+        environ = pinned_route_environ()
+        if environ is None:
+            with SETTINGS_ENV_LOCK:
+                environ = dict(os.environ)
+        snapshot = None if stamp[1] is None else (stamp[0], stamp[2], stamp[3], stamp[4])
+    view_token = _PINNED_VIEW.set(view)
+    env_token = _PINNED_ENV.set(environ)
+    snapshot_token = _PINNED_SNAPSHOT.set(snapshot)
+    try:
+        yield live_reader()
+    finally:
+        _PINNED_SNAPSHOT.reset(snapshot_token)
+        _PINNED_ENV.reset(env_token)
+        _PINNED_VIEW.reset(view_token)
+
+
 def model_role_slot_override(task_metadata: Mapping, read: Callable[[str], Any] = _runtime) -> Optional[Tuple[str, bool]]:
     """The ``(model, use_local)`` pinned by a task's ``metadata.model_role``; ``None`` = Main.
 
@@ -276,9 +390,9 @@ def model_role_slot_override(task_metadata: Mapping, read: Callable[[str], Any] 
         role, key = "light", MODEL_ROLE_SETTINGS["light"]  # the Supervisor has no box: an empty slot checks on Light's route
     model = str(read(key) or "").strip()
     box = f"USE_LOCAL_{role.upper()}"  # Vision, the Supervisor's own slot and the helper roles have none
-    use_local = box in SETTINGS_DEFAULTS and box_checked(read(box), typed=read is _runtime)
+    use_local = box in SETTINGS_DEFAULTS and box_checked(read(box), typed=_typed(read))
     if not model:
-        if not use_local or box_checked(read("USE_LOCAL_MAIN"), typed=read is _runtime):
+        if not use_local or box_checked(read("USE_LOCAL_MAIN"), typed=_typed(read)):
             return None
         return _main_of(read), True
     return model, use_local
@@ -297,11 +411,13 @@ def _main_of(read: Callable[[str], Any]) -> str:
 def following_route(role: str, llm: Any = None, read: Callable[[str], Any] = _runtime) -> Tuple[str, bool]:
     """The binding a following route uses NOW: the role's own slot (an empty one is Main's model, local when its
     own box is checked under a cloud Main), else Main and its local flag; ``llm`` is the loop's client if any,
-    ``read`` the settings asked (the live ones, or a document's ``get``)."""
+    ``read`` the settings asked (the live ones, or a document's ``get``). Main runs where its route says: a remote
+    Main is its explicit ``claudexor@<name>::…`` source, never a placement (``remote_placement``)."""
     slot = model_role_slot_override({"model_role": role}, read)
     if slot is not None:
         return slot
-    return str(llm.default_model() if llm is not None else _main_of(read)), box_checked(read("USE_LOCAL_MAIN"), typed=read is _runtime)
+    model = str(llm.default_model() if llm is not None else _main_of(read))
+    return model, box_checked(read("USE_LOCAL_MAIN"), typed=_typed(read))
 
 
 def _local_flag(key: str) -> bool:
@@ -309,10 +425,9 @@ def _local_flag(key: str) -> bool:
 
 
 def configured_references() -> dict:
-    """Main's current route, which rooms without a chosen model follow live."""
-    from ouroboros.model_slots import _main_model
-
-    return {"main": {"model": _main_model(), "use_local": _local_flag("USE_LOCAL_MAIN")}}
+    """Main's current route where it runs now (``following_route``), which rooms without a chosen model follow live."""
+    model, use_local = following_route("main")
+    return {"main": {"model": model, "use_local": use_local}}
 
 
 def lead_snapshot(value: Any) -> Optional[dict]:
@@ -435,22 +550,29 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
 
     given = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     canonical_root, actor = _actor_scope(task, drive_root)
+    # A root speaking for a place outside a schedule is autonomous: it takes no Main-chat model or tier, yet it is
+    # stamped with the recipient it starts on while that place's consent stands there, as a scheduled one is
+    # (``started_recipient(place=True)``), so a later settings change leaves it its own route. A Presence turn is
+    # stamped where it is admitted (``presence_context``); a role-named wake by its own start (``consciousness``).
+    place_root = bool(actor.get("presence") and not actor.get("scheduled") and not task.get("_presence_turn"))
     if (restricted_return(task)
             or str(task.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
             or str(given.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
-            or actor.get("parent_task_id") or actor.get("autonomous")
+            or actor.get("parent_task_id") or (actor.get("autonomous") and not place_root)
             or str(task.get("delegation_role") or given.get("delegation_role") or "").lower() == "subagent"
-            or (task.get("actor_id") == "consciousness" and not actor.get("scheduled"))):
+            or (task.get("actor_id") == "consciousness" and not actor.get("scheduled") and not place_root)):
         return
-    lead = not (LEAD_KEY in given or task.get("model"))
+    lead = not place_root and not (LEAD_KEY in given or task.get("model"))
     # The tier is the first admission's: a resumed or retried step keeps what it carries and never reads the room's
     # current tier (#2547's rule for the basis), so work admitted before tiers keeps the default resolution.
     try:
         first = int(task.get("_attempt") or 1) <= 1
     except (TypeError, ValueError):
         first = True
-    tier = PROCESSING_KEY not in given and first
-    if not (lead or tier):
+    from ouroboros.remote_recipients import STARTED_KEY
+    tier = not place_root and PROCESSING_KEY not in given and first
+    stamp = STARTED_KEY not in given and first
+    if not (lead or tier or stamp):
         return
     metadata = task.setdefault("metadata", {})
     if not isinstance(metadata, dict):
@@ -462,7 +584,7 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         if room is not None:
             choice, own = project_model_choice(room), project_processing_choice(room)
             copied = room.get("model_choice_copied") is True
-        elif actor.get("scheduled"):
+        elif actor.get("scheduled") or place_root:
             choice, own = dict(MAIN_REFERENCE), ""
         else:
             saved = main_chat_choice(settings)
@@ -482,6 +604,56 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         # The room's own tier, once: a later change of the room reaches only work admitted after it.
         metadata[PROCESSING_KEY] = ({"source": "room", "tier": own, **bound}
                                     if own else dict(DEFAULT_PROCESSING))
+    if stamp:
+        _stamp_started_recipient(task, room, project_id, actor, choice, settings)
+
+
+def _stamp_started_recipient(task: dict, room: Mapping | None, project_id: str, actor: Mapping,
+                             choice: Mapping, settings: Mapping | None) -> None:
+    from ouroboros.consciousness_authority import WORK_KIND_CONSCIOUSNESS, is_consciousness_origin
+    from ouroboros.remote_recipients import MAIN_CHAT_SCOPE, STARTED_KEY, started_recipient
+
+    tid = str(task.get("id") or task.get("task_id") or "").strip()
+    if not tid or (project_id and (not isinstance(room, Mapping)
+            or (room.get("project_id") or room.get("id") or project_id) != project_id
+            or room.get("lifecycle") not in (None, "active"))):
+        return
+    metadata = task["metadata"]
+    carrier = lead_snapshot(metadata.get(LEAD_KEY))
+    named = carrier and carrier["source"] != "main"
+    if named:
+        model, local = carrier["model"], carrier["use_local"]
+    elif task.get("model"):
+        model, local = str(task["model"]), bool(task.get("use_local_model"))
+    else:
+        model, local = following_route("main", read=settings.get if settings is not None else _runtime)
+    # A place root carries no lead: whether its room follows Main is that room's own choice.
+    room_follows = bool(project_id and not task.get("model")
+                        and (carrier["source"] == "main" if carrier else choice.get("kind") != "model"))
+    stamp_room = room if project_id and not room_follows else None
+    place = bool(actor.get("presence"))
+    scope = "main"
+    # A place's work with no model of its own runs on Main's route (``bind_task_route``) whoever started it: only Main's
+    # consent can have stood for it there, never consciousness' alone.
+    if not project_id and (named or task.get("model") or not place) and (
+            is_consciousness_origin(metadata) or metadata.get("work_kind") == WORK_KIND_CONSCIOUSNESS):
+        scope = "consciousness"
+    elif not (project_id or place or actor.get("scheduled")) and (named or task.get("model")):
+        # New Send keeps what its acceptance assigned; the chat may already show a later pick. A root started with
+        # a named model outside that path needs the chat's currently saved choice, not authority from an old pick.
+        chosen_here = (model, local) == (choice.get("model"), choice.get("use_local"))
+        admitted_here = bool(named and carrier["source"] == "room" and task.get("_is_direct_chat")
+                             and actor.get("chat_id") in (1, "1"))
+        if actor.get("chat_id") in (None, "", 1, "1") and (chosen_here or admitted_here):
+            scope = MAIN_CHAT_SCOPE
+    try:
+        if stamped := started_recipient(model, local, scope=scope, settings=settings, room=stamp_room,
+                                        task_id=tid, project_id=project_id, place=place):
+            metadata[STARTED_KEY] = stamped
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning("Remote start stamp unreadable for %s", project_id or "Main", exc_info=True)
 
 
 def _processing_destination(saved: Mapping) -> dict:
@@ -615,8 +787,23 @@ def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool]) -> Optional[Tuple[
     return None if current in (acting, bound) else current
 
 
+#: A refused call's wait yields with this reason when the role its turn follows moved (``following_moved``).
+ROUTE_MOVED_WAKE = "route_moved"
+
+
+def following_moved(ctx: Any) -> bool:
+    """Whether the role this turn follows is bound elsewhere now than where it acts: ``round_route``'s test, read
+    only. A refused call's resource wait yields to such a move (a Settings save of Main, the Remote switch) so the
+    next round's handover moves the turn (``owner_model.waiting_wake``)."""
+    role = follows(getattr(ctx, "route_choice", None))
+    if not role:
+        return False
+    acting = (str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False)))
+    return following_route(role) not in (acting, tuple(getattr(ctx, "_route_binding", None) or acting))
+
+
 def note_settings_change(ctx: Any, previous: str, current: str, role: str) -> None:
-    """One route-facts notice to the mind: its following route moved with Settings."""
+    """One route-facts notice to the mind: its following route changed in Settings."""
     label = ROLE_LABELS.get(role, role)
     ctx._route_facts_pending = (
         f"[ROUTE FACTS] {label} changed in Settings: {previous} → {current}. This task follows {label}, so this "

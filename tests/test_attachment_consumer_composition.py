@@ -5,6 +5,10 @@ Three paths the first file does not walk, each through the real candidate server
 
 * a phone's composer by touch: "+" → Attach file opens the file chooser, a finger removes a staged
   file, an IME's Enter never sends, a failed upload is retried and cleaned up, thumbnails are released;
+  and, in the real shell over routed reads (``card_room``), a staged file's × keeps its whole target when the
+  strip scrolls, in Main and a Project, both themes, a resting strip with four files shows the next row's top
+  under its fade while two files stand whole, a narrow strip keeps a document's mark whole, and its round plate
+  deepens under the pointer on the composer and inside an Ouroboros voice;
 * a Project room with a mixed message (photos, a playable video, audio, a document), live and in
   replay (reload, a new tab, a server restart), then at phone width;
 * the bundled Telegram adapter's real poller, real ``TelegramClient`` download logic and real
@@ -134,11 +138,24 @@ _COMPOSER_GEOMETRY = """() => {
     const view = window.innerWidth;
     const box = sel => { const n = document.querySelector(sel); const r = n && n.getBoundingClientRect();
         return r && { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    const strip = document.getElementById('chat-attachment-preview').getBoundingClientRect();
+    const staged = [...document.querySelectorAll('#chat-attachment-preview .attach-badge')];
+    const meets = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
     return {
-        badges: [...document.querySelectorAll('#chat-attachment-preview .attach-badge')].map(n => {
+        badges: staged.map(n => {
             const r = n.getBoundingClientRect(); return { left: r.left, right: r.right, name: n.textContent.trim() }; }),
-        removes: [...document.querySelectorAll('#chat-attachment-preview .attach-remove')].map(n => {
-            const r = n.getBoundingClientRect(); return { width: r.width, height: r.height, right: r.right }; }),
+        // Each × of a capsule the strip shows whole, as a finger meets it: the points 21px out from its centre each
+        // way are still the × (a touch minimum's reach that the strip clips nowhere), and that reach meets no other file.
+        reaches: staged.filter(n => { const r = n.getBoundingClientRect(); return r.top >= strip.top && r.bottom <= strip.bottom; })
+            .map(n => {
+                const remove = n.querySelector('.attach-remove'), r = remove.getBoundingClientRect();
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                const reach = { left: x - 22, right: x + 22, top: y - 22, bottom: y + 22 };
+                return { hits: [[x - 21, y], [x + 21, y], [x, y - 21], [x, y + 21]]
+                    .map(([px, py]) => remove.contains(document.elementFromPoint(px, py))),
+                    box: Math.min(r.width, r.height),
+                    covers: staged.filter(o => o !== n && meets(o.getBoundingClientRect(), reach)).length };
+            }),
         send: box('#chat-send'), input: box('#chat-input'), view, height: window.innerHeight,
         hint: document.getElementById('chat-input').enterKeyHint,
     };
@@ -193,8 +210,9 @@ def test_phone_composer_touch_removal_ime_failed_upload_and_cleanup(direct_serve
             assert geometry["send"] and 0 <= geometry["send"]["left"] and geometry["send"]["right"] <= geometry["view"], geometry["send"]
             assert geometry["send"]["bottom"] <= geometry["height"] and geometry["input"]["bottom"] <= geometry["height"], geometry
             assert geometry["hint"] == "send", "the touch keyboard's Enter is labelled Send"
-            if engine == "chromium":  # coarse-pointer emulation: a finger-sized remove target
-                assert all(r["width"] >= 36 and r["height"] >= 36 for r in geometry["removes"]), geometry["removes"]
+            if engine == "chromium":  # coarse-pointer emulation: a finger-sized remove target, whole inside the strip
+                reaches = geometry["reaches"]
+                assert reaches and all(all(r["hits"]) and r["box"] >= 44 and not r["covers"] for r in reaches), reaches
             _phone_fits(page, f"{engine} phone, six staged files")
             thumbs = page.eval_on_selector_all("#chat-attachment-preview .attach-thumb", "els => els.map(e => e.src)")
             assert len(thumbs) == 3 and all(src.startswith("blob:") for src in thumbs), thumbs
@@ -278,6 +296,209 @@ def test_phone_composer_touch_removal_ime_failed_upload_and_cleanup(direct_serve
             phone.close()
         finally:
             browser.close()
+
+
+# The strip scrolled until a whole interior capsule meets an edge of its scrollport, then its × as a finger meets it: the
+# button's own box is the touch minimum and lies inside its capsule (a target borrowed past the capsule is cut by the
+# strip that scrolls, DESIGN "Touch and containment"), and its centre and the points 21px out from it are the ×.
+_STAGED_AT_EDGE = """([index, edge]) => {
+    const strip = document.getElementById('chat-attachment-preview'), style = getComputedStyle(strip);
+    const badge = strip.querySelectorAll('.attach-badge')[index], remove = badge.querySelector('.attach-remove');
+    const port = () => { const s = strip.getBoundingClientRect();
+        return {top: s.top + parseFloat(style.borderTopWidth), bottom: s.bottom - parseFloat(style.borderBottomWidth)}; };
+    const start = badge.getBoundingClientRect(), from = port();
+    strip.scrollTop += edge === 'top' ? start.top - from.top : start.bottom - from.bottom;
+    const b = badge.getBoundingClientRect(), p = port(), r = remove.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    return {atEdge: Math.abs(edge === 'top' ? b.top - p.top : b.bottom - p.bottom) < 0.5,
+        whole: b.top >= p.top - 0.5 && b.bottom <= p.bottom + 0.5, box: Math.min(r.width, r.height),
+        inside: r.left >= b.left - 0.5 && r.right <= b.right + 0.5 && r.top >= b.top - 0.5 && r.bottom <= b.bottom + 0.5,
+        hits: [[x, y], [x - 21, y], [x + 21, y], [x, y - 21], [x, y + 21]]
+            .map(([px, py]) => remove.contains(document.elementFromPoint(px, py)))};
+}"""
+
+
+def _four_staged() -> list[dict]:
+    return [{"name": "ridge-morning.png", "mimeType": "image/png", "buffer": _png(64, 40, (230, 150, 90))},
+            {"name": "architecture-notes.md", "mimeType": "text/markdown", "buffer": b"# notes\n"},
+            {"name": "quarterly-site-survey-results-for-the-north-wing-2026.csv", "mimeType": "text/csv", "buffer": b"a,b\n"},
+            {"name": "budget.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n"}]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("chat_id,theme", [(1, "dark"), (1, "light"), (7, "dark"), (7, "light")],
+                         ids=["main-dark", "main-light", "project-dark", "project-light"])
+def test_a_scrolled_strip_cuts_no_whole_capsules_remove_target(engine, chat_id, theme):
+    """Under a finger a staged file's × is its own touch-minimum box inside its capsule, so scrolling the strip until a
+    whole interior capsule meets its top or bottom edge leaves the whole target to the finger (Main and a Project, the
+    real shell over routed reads)."""
+    from tests.test_task_card_b_browser import card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 390, 844, coarse=True, chat_id=chat_id) as room:
+        page = room["page"]
+        page.locator("#chat-file-input").set_input_files(_four_staged())
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 4")
+        _settle(page)
+        floor = page.evaluate("""() => matchMedia('(pointer: coarse)').matches
+            && parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'))""")
+        assert floor == 44, floor
+        cases = {(index, edge): page.evaluate(_STAGED_AT_EDGE, [index, edge]) for index in (1, 2) for edge in ("top", "bottom")}
+        for edge in ("top", "bottom"):
+            assert any(case["atEdge"] for (_, at), case in cases.items() if at == edge), (edge, cases)
+        for key, case in cases.items():
+            assert case["whole"] and case["inside"] and all(case["hits"]) and case["box"] >= floor, (key, case)
+
+
+# The resting strip under a finger, read from the top of its scrollport: its height, what it holds, whether its lower
+# fade is on, and each capsule's top and bottom.
+_STRIP_AT_REST = """() => {
+    const strip = document.getElementById('chat-attachment-preview'), style = getComputedStyle(strip);
+    const top = strip.getBoundingClientRect().top + parseFloat(style.borderTopWidth);
+    return {height: strip.clientHeight, content: strip.scrollHeight, fading: strip.hasAttribute('data-scroll-below'),
+        rows: [...strip.querySelectorAll('.attach-badge')].map((b) => {
+            const r = b.getBoundingClientRect(); return [r.top - top, r.bottom - top]; })};
+}"""
+_HIDE_FROM_THIRD = """hidden => document.querySelectorAll('#chat-attachment-preview .attach-badge')
+    .forEach((badge, index) => { if (index >= 2) badge.style.visibility = hidden ? 'hidden' : ''; })"""
+
+
+def _strip_ink(page, top: float) -> int:
+    """How many pixels of the strip from ``top`` (CSS px, scrollport) down to its bottom the third and later rows
+    paint: the strip as shown against the same strip with those rows hidden, a pixel counted when a channel moves by
+    24 levels or more (the rows' lettering and mark; under the fade's last pixels a capsule moves a channel by a few)."""
+    from io import BytesIO
+    from PIL import Image, ImageChops
+
+    strip = page.locator("#chat-attachment-preview")
+    shown = Image.open(BytesIO(strip.screenshot())).convert("RGB")
+    page.evaluate(_HIDE_FROM_THIRD, True)
+    try:
+        hidden = Image.open(BytesIO(strip.screenshot())).convert("RGB")
+    finally:
+        page.evaluate(_HIDE_FROM_THIRD, False)
+    scale = shown.height / page.evaluate("() => document.getElementById('chat-attachment-preview').offsetHeight")
+    band = (0, int(top * scale), shown.width, shown.height)
+    moved = ImageChops.difference(shown.crop(band), hidden.crop(band)).getdata()
+    return sum(1 for pixel in moved if max(pixel) >= 24)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_a_resting_touch_strip_shows_more_files_as_more(engine, theme):
+    """Under a finger two staged files stand whole in the resting strip; with four the strip scrolls and the third
+    row's top shows under its lower fade, so four files never look like two (a phone, the real shell over routed
+    reads)."""
+    from tests.test_task_card_b_browser import card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 390, 844, coarse=True) as room:
+        page = room["page"]
+        page.locator("#chat-file-input").set_input_files(_four_staged()[:2])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 2")
+        _settle(page)
+        two = page.evaluate(_STRIP_AT_REST)
+        assert two["content"] <= two["height"] and not two["fading"], two
+        assert all(top >= -0.5 and bottom <= two["height"] + 0.5 for top, bottom in two["rows"]), two
+        page.locator("#chat-file-input").set_input_files(_four_staged()[2:])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 4")
+        _settle(page)
+        four = page.evaluate(_STRIP_AT_REST)
+        third = four["rows"][2][0]
+        assert four["content"] > four["height"] and four["fading"] and third < four["height"], four
+        ink = _strip_ink(page, third)
+        assert ink >= 100, (ink, four)
+
+
+# A staged document in a narrow docked room: the strip 260 and then 200 CSS px wide, the file's mark keeps its size, the
+# name gives way and ends in an ellipsis, and the capsule stays inside the strip.
+_NARROW_STRIP = """width => {
+    const strip = document.getElementById('chat-attachment-preview');
+    strip.style.width = `${width}px`;
+    const badge = strip.querySelector('.attach-badge'), mark = badge.querySelector(':scope > svg');
+    const name = badge.querySelector('.attach-name'), b = badge.getBoundingClientRect(), s = strip.getBoundingClientRect();
+    const m = mark.getBoundingClientRect();
+    return {mark: [Math.round(m.width * 10) / 10, Math.round(m.height * 10) / 10], cut: name.scrollWidth > name.clientWidth,
+        ends: getComputedStyle(name).textOverflow, inside: b.left >= s.left - 0.5 && b.right <= s.right + 0.5};
+}"""
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_narrow_strip_keeps_the_files_mark_and_cuts_its_name(engine):
+    """In a narrow docked room a staged document keeps its 14px mark and its long name ends in an ellipsis."""
+    from tests.test_task_card_b_browser import card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750) as room:
+        page = room["page"]
+        page.locator("#chat-file-input").set_input_files(_four_staged()[2:3])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 1")
+        _settle(page)
+        for width in (260, 200):
+            facts = page.evaluate(_NARROW_STRIP, width)
+            assert facts == {"mark": [14, 14], "cut": True, "ends": "ellipsis", "inside": True}, (width, facts)
+
+
+# The round plate's paint, what its change eases and over how long, read from the ::before plate once its tone has
+# settled: on the composer's capsule, and on a probe of the part inside an Ouroboros voice (no consumer puts it there
+# yet; the register places it inside any object, and the voices restate the quiet tones as their own opaque steps).
+_PLATE = """sel => { const plate = getComputedStyle(document.querySelector(sel), '::before');
+    return {paint: plate.backgroundColor, moves: plate.transitionProperty.split(', '),
+        ease: [...new Set(plate.transitionDuration.split(', '))]}; }"""
+_PLATE_STILL = "sel => document.querySelector(sel).getAnimations({ subtree: true }).every((a) => a.playState !== 'running')"
+_VOICE_PROBE = """() => { const bubble = [...document.querySelectorAll('#chat-messages .chat-bubble.assistant')]
+    .find((node) => node.getClientRects().length);
+    if (!bubble) return false;
+    const probe = document.createElement('button');
+    probe.type = 'button'; probe.className = 'ui-icon-button'; probe.id = 'voice-plate'; probe.setAttribute('aria-label', 'Probe');
+    probe.innerHTML = document.querySelector('#chat-attachment-preview .attach-remove').innerHTML;
+    (bubble.querySelector(':scope > .message') || bubble).append(probe);
+    probe.scrollIntoView({ block: 'center' });
+    return probe.getClientRects().length > 0; }"""
+_COMPOSER_X = "#chat-attachment-preview .attach-remove"
+
+
+def _settled_plate(page, sel: str) -> dict:
+    page.wait_for_function(_PLATE_STILL, arg=sel)
+    page.wait_for_timeout(200)  # a pseudo-element's transition may not be listed by every engine
+    return page.evaluate(_PLATE, sel)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_the_round_plate_deepens_under_the_pointer_on_the_composer_and_in_a_voice(engine, theme):
+    """The plate at rest and under the pointer differ on the composer's capsule and inside an Ouroboros voice, where the
+    quiet tone is the voice's own opaque step, and a press takes the hover's plate; the change eases on the tone motion
+    and holds still under reduced motion."""
+    from tests.test_task_card_b_browser import _at, card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    words = "A reply in Ouroboros's voice."
+    # A running clock: a pinned one holds the plate's transition at its start.
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 750, now=None) as room:
+        page = room["page"]
+        room["emit"]([("chat", {"chat_id": 1, "role": "assistant", "content": words, "text": words, "ts": _at("22:50")})])
+        page.locator("#chat-file-input").set_input_files(_four_staged()[1:2])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 1")
+        page.wait_for_function("() => document.querySelector('#chat-messages .chat-bubble.assistant')")
+        assert page.evaluate(_VOICE_PROBE)
+        _settle(page)
+        for sel in (_COMPOSER_X, "#voice-plate"):
+            page.mouse.move(2, 2)
+            rest = _settled_plate(page, sel)
+            page.hover(sel)
+            hover = _settled_plate(page, sel)
+            assert rest["paint"] != hover["paint"] and rest["ease"] == hover["ease"] == ["0.12s"], (sel, rest, hover)
+            assert {"all", "background", "background-color"} & set(hover["moves"]), (sel, hover)  # the colour eases
+        # A press deepens the plate as hover does, with nothing hovered (a key holds the voice's probe pressed).
+        page.mouse.move(2, 2)
+        page.focus("#voice-plate")
+        page.keyboard.down("Space")
+        pressed = _settled_plate(page, "#voice-plate")
+        page.keyboard.up("Space")
+        assert pressed["paint"] == hover["paint"], (rest, hover, pressed)
+        page.emulate_media(reduced_motion="reduce")
+        assert [page.evaluate(_PLATE, sel)["ease"] for sel in (_COMPOSER_X, "#voice-plate")] == [["0s"], ["0s"]]
 
 
 # ---------------------------------------------------------------------------------------------

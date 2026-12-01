@@ -9,7 +9,7 @@ import os
 import pathlib
 import socket
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
@@ -50,6 +50,7 @@ from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
     canonical_builtin_consent, connection_references, connections_meta, normalize_connections, seed_new_api_surfaces,
 )
+from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
 from ouroboros.gateway.secret_rows import (
     ConnectionSecretIdentityAmbiguous, MCPSecretIdentityAmbiguous, mask_connections, rehydrate_connections,
@@ -354,6 +355,7 @@ async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse
     landed is genuinely unknown then, so neither ``true`` nor ``false`` would
     be honest. Later writers keep getting ``settings_busy`` meanwhile.
     """
+    from ouroboros import remote_recipients
     from ouroboros.config import get_settings_document_lock_timeout_sec
     from ouroboros.gateway.onboarding_host import _reset_interrupted_response
 
@@ -361,9 +363,17 @@ async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse
         return refusal
 
     bound_sec = get_settings_document_lock_timeout_sec()
+    field = remote_recipients.CONFIRMATION_FIELD  # the owner's answer about a server engine, beside any writer door
+    try:
+        answer = remote_recipients.normalize_answer(body.get(field) if isinstance(body, dict) else None)
+    except ValueError as exc:
+        return unsaved_error(str(exc), 400, code="recipient_confirmation_invalid")
+    if isinstance(body, dict) and field in body:  # never a setting: the door's own body does not carry it
+        body = {key: value for key, value in body.items() if key != field}
     # The body runs in its own task so a timeout of the WAIT can be told apart from a
     # TimeoutError raised BY the body (asyncio.TimeoutError is the builtin on 3.11+).
-    episode = asyncio.ensure_future(asyncio.to_thread(fn, context, body))
+    with remote_recipients.owner_answer(answer):  # the task copies it: the writer's thread judges with it
+        episode = asyncio.ensure_future(asyncio.to_thread(fn, context, body))
     try:
         return await asyncio.wait_for(asyncio.shield(episode), timeout=2 * bound_sec)
     except SettingsDocumentBusy as exc:
@@ -582,12 +592,12 @@ def review_pool_save_judgement(raw: Any, stored: Dict[str, Any], *, allow_empty:
 def _review_pool_costs(items: list) -> Dict[str, Dict[str, Any]]:
     """The price of every catalog row. A session, or a model call through a subscription,
     uses a seat and time; an API row's price is what one review by that row actually cost
-    (``review_price``: the median of its recent reviews on its model, with their count and
+    (``review_price_reader``: the median of its recent reviews on its model, with their count and
     range), the number ``## Review`` shows for its seat; a row without history stays unknown."""
     from ouroboros.provider_models import provider_for_model, review_model_uses_local
-    from ouroboros.review_price import review_price
+    from ouroboros.review_price import review_price_reader
 
-    costs: Dict[str, Dict[str, Any]] = {}
+    costs, price_of = {}, review_price_reader(DATA_DIR, publish=False)
     for item in items:
         row_id, route = str(item.get("subagent_id") or ""), item.get("route") or {}
         target = str(route.get("target_id") or "")
@@ -595,7 +605,7 @@ def _review_pool_costs(items: list) -> Dict[str, Dict[str, Any]]:
         if target and not seat and review_model_uses_local(target):
             costs[row_id] = {"usd_per_review": 0.0, "basis": "local_route"}
             continue
-        price = None if seat or not target else review_price(DATA_DIR, row_id, target)
+        price = None if seat or not target else price_of(row_id, target)
         costs[row_id] = ({"usd_per_review": None, "basis": "subscription_seat" if seat else "unknown"}
                          if price is None else price.as_cost())
     return costs
@@ -833,8 +843,8 @@ async def api_review_pool(request: Request) -> JSONResponse:
     with its effective effort and delivery, its per-review price, and what it
     REALLY ran as last time. A catalog that cannot be read comes back as a typed
     ``config_error`` with an empty pool instead of a 500: the page renders the
-    error beside the editor that can fix it. The price estimate may refresh a
-    route tariff over the network, so the read runs off the event loop.
+    error beside the editor that can fix it. A cold price lookup can scan the
+    local usage ledger, so the read runs off the event loop.
     """
     try:
         return JSONResponse(await asyncio.to_thread(review_pool_payload))
@@ -1160,6 +1170,31 @@ def _network_exposure_warning(current: Dict[str, Any]) -> str:
     return ""
 
 
+def _retire_unsaved_engine_tunnels(before: Dict[str, Any], after: Dict[str, Any]) -> List[str]:
+    """After a save removed a remote engine or re-pointed its address or home, this computer's tunnel to the old one
+    closes (nothing on that host is touched). Work already recorded there continues there; it is reached again only
+    through a row naming the same address and home. Returns the save's warnings."""
+    from ouroboros import remote_engines
+
+    old = {row["name"]: row for row in remote_engines.engine_connection_rows(before)}
+    new = {row["name"]: row for row in remote_engines.engine_connection_rows(after)}
+    warnings = []
+    for name, row in old.items():
+        kept = new.get(name)
+        if kept is not None and all(kept.get(key) == row.get(key) for key in ("ssh_host", "engine_home")):
+            continue
+        try:
+            closed = remote_engines.retire(name, reason="removed" if kept is None else "repointed")
+        except Exception:
+            log.warning("The tunnel to the remote engine %s did not close", name, exc_info=True)
+            closed = None
+        warnings.append(f"Remote engine {row.get('label') or name}: " + (
+            "this computer's tunnel to it is closed" if closed is not None else
+            "this computer could not confirm its tunnel to it stopped; its process stays in custody")
+            + "; work already running there continues on that host.")
+    return warnings
+
+
 def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True) -> JSONResponse:
     """Merge a patch; the boundary separates its durable commit from subsequent projection."""
     boundary = CommitBoundary()
@@ -1218,26 +1253,18 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if effort_error:
             return unsaved_error(effort_error, 400)
         old_settings, document = settings_read_view(strict=True)
-        # The catalog is judged as THIS save produces it: twins, then the review pool.
+        # The catalog is normalized here; its twins, then its review pool, are judged beside the placements below.
         subagents_key = "OUROBOROS_SUBAGENTS"
         catalog_saved = subagents_key in body and body.get(subagents_key) not in (None, "")
         if catalog_saved:
-            from ouroboros.configured_subagents import (
-                normalize_configured_subagents,
-            )
+            from ouroboros.configured_subagents import normalize_configured_subagents
+            carry_legacy_computers(body, old_settings, keep_clear=True)  # this save's strict read: a PR-era row's route.engine moves beside the roster
             try:
                 _subagents, canonical_subagents = normalize_configured_subagents(
                     body.get(subagents_key)
                 )
             except ValueError as exc:
                 return unsaved_error(str(exc), 400)
-            # Twins are refused only when THIS save changes the roster.
-            twin_error = settings_roster_error(canonical_subagents, old_settings, body)
-            if twin_error:
-                return unsaved_error(twin_error, 400)
-            pool_error = review_pool_save_judgement(canonical_subagents, old_settings, allow_empty=allow_empty_pool)
-            if pool_error:
-                return unsaved_error(pool_error, 400, code="empty_review_pool")
             body[subagents_key] = canonical_subagents
         parsed_budget: dict[str, float] = {}
         for budget_key in BUDGET_SETTING_KEYS:
@@ -1248,8 +1275,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(budget_error, 400)
             if budget_value is not None:
                 parsed_budget[budget_key] = budget_value
-        if parsed_budget:
-            body.update(parsed_budget)
+        body.update(parsed_budget)
         from ouroboros.config import get_runtime_mode, normalize_runtime_mode as _norm_runtime_mode
 
         mode_key = "OUROBOROS_RUNTIME_MODE"
@@ -1269,6 +1295,16 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(str(exc), 409, code=exc.code)
             except ValueError as exc:
                 return unsaved_error(str(exc), 400, code="MCP_CONFIG_ERROR")
+        if (remote_error := placement_save_error(body, old_settings))[0]:  # computer rows and placements
+            return unsaved_error(remote_error[0], 400, code=remote_error[1])
+        # Compare this roster, or the saved one if the new default/dedicated assignment changes where it would run.
+        judged_roster = (canonical_subagents if catalog_saved else old_settings.get(subagents_key)
+                         if any(key in body for key in PLACEMENT_KEYS) else "")
+        if judged_roster and (twin_error := settings_roster_error(judged_roster, old_settings, body)):
+            return unsaved_error(twin_error, 400)
+        # Only a roster that can be saved at all asks the owner to confirm an empty review pool.
+        if catalog_saved and (pool_error := review_pool_save_judgement(canonical_subagents, old_settings, allow_empty=allow_empty_pool)):
+            return unsaved_error(pool_error, 400, code="empty_review_pool")
         if CONNECTIONS_KEY in body:
             rows, connections_error = normalize_connections(body.get(CONNECTIONS_KEY))
             if connections_error:
@@ -1282,7 +1318,6 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             without = settings_in_place_of({k: v for k, v in document.items() if k not in unset})
             current.update({key: without[key] for key in unset})
         from ouroboros.runtime_mode_policy import runtime_mode_at_least
-
         requested_runtime_mode = _norm_runtime_mode(current.get("OUROBOROS_RUNTIME_MODE"))
         runtime_authored = "OUROBOROS_RUNTIME_MODE" in body and runtime_mode_at_least(current_runtime_mode, "cyber_pro")
         runtime_changed = runtime_authored and requested_runtime_mode != pending_runtime_mode
@@ -1355,6 +1390,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         record_settings_change(request, changes)
         from ouroboros.gateway.safety_settings import audit_safety_change
         audit_safety_change(request, old_effective_settings, current)
+        carry_legacy_computers(current, old_settings)
         boundary.at("environment projection")
         _apply_settings_to_env(current)
         boundary.at("supervisor start")
@@ -1400,6 +1436,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 changes = merged_changes(changes, followup)
                 boundary.receipt = settings_receipt(changes)
                 os.environ["GITHUB_REPO"] = resolved_slug
+        warnings.extend(_retire_unsaved_engine_tunnels(old_effective_settings, current))  # a removed or re-pointed engine
         immediate_changed, next_task_changed = _effect_buckets(all_changed)
         # Owner decision (2026-08-05): the task-start snapshot boundary STAYS for reviewers, subagents, context and
         # effort, said loudly so "Saved" never reads as "applied to the task you are watching". Models, accounts and

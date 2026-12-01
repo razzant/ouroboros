@@ -9,6 +9,7 @@ import {
     stampNodeTimestamp,
 } from '../modules/chat_activity.js';
 import { insertTimelineNode } from '../modules/chat_render_batch.js';
+import { anchorCard } from '../modules/chat_timeline_order.js';
 import { normalizeLogTs } from '../modules/log_events.js';
 
 function makeNode(id, ts = null, { height = 20, top = 100 } = {}) {
@@ -122,6 +123,34 @@ test('timeline stamps normalize time zones; exact ties use physical position', (
     assert.equal(stampNodeTimestamp(c, '2026-11-04T09:40:00.123001Z', { anchor: true }), true);
     insertTimelineNode(timeline, c);
     assert.deepEqual(ids(timeline), ['legacy', 'third', 'first', 'tie']);
+});
+
+test('a card\'s time and position are one row\'s; a later row\'s position only names a page that holds it (#4549)', () => {
+    const at = (source, offset) => ({ source, offset });
+    const card = () => ({ root: makeNode('card') });
+    const place = ({ root: { dataset }, historyPosition: own }) => `${dataset.ts} ${dataset.historySource}:${dataset.historyOffset}`
+        + `${dataset.historyLater ? ' (page)' : ''}${own ? ` own ${own.source}:${own.offset}` : ''}`;
+    const walk = (...steps) => { const record = card(); return steps.map(([ts, position]) => [anchorCard(record, ts, position), place(record)]); };
+    // Its first row, a later one, the same time before and after it, an earlier one whose position is greater: cross-stream too.
+    assert.deepEqual(walk([50, at('progress', 2)], [90, at('chat', 20)], [50, at('progress', 5)], [50, at('progress', 1)], [40, at('progress', 9)]), [
+        [true, '50 progress:2 own progress:2'], [false, '50 progress:2 own progress:2'], [false, '50 progress:2 own progress:2'],
+        [true, '50 progress:1 own progress:1'], [true, '40 progress:9 own progress:9']]);
+    // A time no row gives: nothing to compare, and the known row stays the page's; the row of that time makes it its own again.
+    assert.deepEqual(walk([90, at('chat', 20)], [50, null], [60, at('progress', 7)], [60, at('chat', 3)], [50, at('progress', 8)]), [
+        [true, '90 chat:20 own chat:20'], [true, '50 chat:20 (page)'], [false, '50 chat:20 (page)'], [false, '50 chat:3 (page)'],
+        [true, '50 progress:8 own progress:8']]);
+    // Seen live first: a later saved row names a page, an earlier time leaves it one.
+    assert.deepEqual(walk([50, null], [80, at('progress', 30)], [60, at('progress', 10)], [40, null], ['', at('chat', 1)]), [
+        [false, '50 undefined:undefined'], [false, '50 progress:30 (page)'], [false, '50 progress:10 (page)'], [true, '40 progress:10 (page)'],
+        [false, '40 progress:10 (page)']]);
+    // At one time two cards order by their own rows; a page's position orders nothing, whichever arrived first stays first.
+    const [first, second, third] = [card(), card(), card()];
+    anchorCard(first, 50, at('progress', 4)); anchorCard(second, 50, at('progress', 2));
+    anchorCard(third, 90, at('chat', 1)); anchorCard(third, 50, null);
+    Object.assign(first.root, { id: 'first' }); Object.assign(second.root, { id: 'second' }); Object.assign(third.root, { id: 'third' });
+    const timeline = makeTimeline([]);
+    for (const { root } of [first, second, third]) insertTimelineNode(timeline, root);
+    assert.deepEqual(ids(timeline), ['second', 'first', 'third']);
 });
 
 test('log timestamps include the date outside today', () => {

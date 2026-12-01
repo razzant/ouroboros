@@ -292,10 +292,28 @@ def runtime_setting(key: str, default=None):
         served, value = live_setting(key, default)
         if served:
             return effective_value(key, value)
+    return entry_setting(key, default)
+
+
+def entry_setting(key: str, default=None, environ: Mapping | None = None):
+    """The read a key keeps where no live view answers it: a next-task key from the task's snapshot, else the process
+    environment, or ``environ`` (a copy taken earlier) for a rule that must read one moment. Deployment policy last.
+
+    The task's snapshot outranks a scoped route reading's pinned environment just as it outranks the process's: every
+    route key is a next-task key, so a reader handed one environment and a reader that finds the scope's own answer a
+    task's key from the same place (``route_choice.live_reader``), and a later process projection cannot make the
+    capture and the dispatch seam name different endpoints for one task."""
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.route_choice import ROUTE_SETTING_KEYS, pinned_route_environ
+
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None and _next_task_setting(key):
         return effective_value(key, snapshot.environ.get(key, default))
-    return effective_value(key, os.environ.get(key, default))
+    if environ is None and key in ROUTE_SETTING_KEYS:
+        pinned = pinned_route_environ()
+        if pinned is not None:
+            return effective_value(key, pinned.get(key, default))
+    return effective_value(key, (os.environ if environ is None else environ).get(key, default))
 
 
 def runtime_environ() -> dict[str, str]:
@@ -326,6 +344,7 @@ def runtime_environ() -> dict[str, str]:
 
 def _actor_project(scope: tuple[Path, Mapping], *, scheduled_room: bool = False) -> str:
     """Current room from lineage or admitted facts, never a working directory."""
+    from ouroboros.contracts.chat_id_policy import is_project_chat_id
     from ouroboros.project_admission import reserved_project_for_chat
     from ouroboros.projects_registry import RoomResolver, get_reserved_project
 
@@ -338,7 +357,9 @@ def _actor_project(scope: tuple[Path, Mapping], *, scheduled_room: bool = False)
     project = get_reserved_project(root, actor.get("project_id"), strict=True)
     if project:
         return project["id"]
-    return reserved_project_for_chat(root, actor["chat_id"]).get("id", "") if actor.get("chat_id") else ""
+    # A chat outside the Project range names no Project room (``is_project_chat_id``): no registry read, and with it no
+    # read of the bindings that prove a missing registry's history, in a turn's unstarted preparation.
+    return reserved_project_for_chat(root, actor["chat_id"]).get("id", "") if is_project_chat_id(actor.get("chat_id")) else ""
 
 
 def _with_cognition(snapshot: TaskSettingsSnapshot, cognition: Mapping) -> TaskSettingsSnapshot:
@@ -402,9 +423,13 @@ def captured_cognition() -> dict | None:
     snapshot = _TASK_SETTINGS.get()
     if snapshot is None:
         return None
-    cognition = cognition_from_settings(snapshot.environ)
+    raw_mode = snapshot.environ.get("OUROBOROS_CONTEXT_MODE") or snapshot.settings.get("OUROBOROS_CONTEXT_MODE", "max")
+    cognition = cognition_from_settings({**snapshot.environ, "OUROBOROS_CONTEXT_MODE": raw_mode})
     cognition.pop("subagents_mode")
-    marker = snapshot.environ.get("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "")
+    marker = snapshot.environ.get(
+        "OUROBOROS_CONTEXT_MODE_AUTO_LOW",
+        "false" if not snapshot.environ.get("OUROBOROS_CONTEXT_MODE") else "",
+    )
     if cognition["context_mode"] == "low" and not owner_declared_low(marker):
         cognition["context_mode_auto_low"] = marker
     return cognition

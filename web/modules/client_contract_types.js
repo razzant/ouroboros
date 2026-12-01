@@ -5,6 +5,7 @@
  * @property {'working'|'done'|'warn'|'error'|'cancelled'=} outcome_phase
  * @property {boolean=} outcome_final
  * @property {number=} task_attempt
+ * @property {?number=} outcome_attempt  // of the ending shown on words saved without one, never the row's own
  * @property {(string|Object)=} task_outcome
  * @property {Object=} current_outcome  // its own attempt and terminal_time, never the publication's
  * @property {Object=} historical_terminal — Python contract: `ouroboros/gateway/history_contracts.py::HistoricalTerminal`.

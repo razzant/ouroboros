@@ -39,28 +39,35 @@ def _emit_error(args: argparse.Namespace, *, code: str, detail: str, status: int
     return exit_code
 
 
-def _call_json(args: argparse.Namespace, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[Any, int]:
+def _request_json(args: argparse.Namespace, method: str, path: str,
+                  body: dict[str, Any] | None = None) -> tuple[Any, dict[str, Any] | None]:
     sent_request = False
     try:
         client = cli._client(args)
         sent_request = True
-        return client.request(method, path, body), 0
+        return client.request(method, path, body), None
     except StreamInterruptedCLIError as exc:
         status = int(getattr(exc, "status_code", 0) or 0)
         mutating = sent_request and method.upper() != "GET"
         detail = (f"{exc}; whether the server completed this {method.upper()} is unknown" if mutating else str(exc))
         payload = {"outcome": "unknown"} if mutating else None
-        return None, _emit_error(args, code="response_interrupted", detail=detail, status=status, payload=payload, exit_code=2)
+        return None, {"code": "response_interrupted", "detail": detail, "status": status,
+                      "payload": payload, "exit_code": 2}
     except ConnectionCLIError as exc:
-        return None, _emit_error(args, code="server_unreachable", detail=str(exc), exit_code=2)
+        return None, {"code": "server_unreachable", "detail": str(exc), "exit_code": 2}
     except CLIError as exc:
         payload = getattr(exc, "payload", None)
         status = int(getattr(exc, "status_code", 0) or 0)
         if isinstance(payload, dict):
             code = str(payload.get("refusal_code") or payload.get("error") or "request_failed")
             detail = str(payload.get("detail") or payload.get("error") or str(exc))
-            return None, _emit_error(args, code=code, detail=detail, status=status, payload=payload, exit_code=1)
-        return None, _emit_error(args, code="request_failed", detail=str(exc), status=status, exit_code=1)
+            return None, {"code": code, "detail": detail, "status": status, "payload": payload}
+        return None, {"code": "request_failed", "detail": str(exc), "status": status}
+
+
+def _call_json(args: argparse.Namespace, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[Any, int]:
+    data, refusal = _request_json(args, method, path, body)
+    return data, _emit_error(args, **refusal) if refusal is not None else 0
 
 
 def _link_invite_command(args: argparse.Namespace) -> int:
@@ -153,23 +160,30 @@ def _link_show_command(args: argparse.Namespace) -> int:
         if not isinstance(link_row, dict):
             return _emit_error(args, code="link_unknown", detail=f"no such link: {link_id}", status=404, exit_code=1)
         merged = dict(link_row)
-        places_data, places_err = _call_json(args, "GET", "/api/places")
-        if places_err:
-            return places_err
-        if isinstance(places_data, dict):
-            for place in places_data.get("places") or ():
+        # This second read enriches the owner's view; it never replaces the pairing snapshot or erases it.
+        places_data, refusal = _request_json(args, "GET", "/api/places")
+        raw_places = places_data.get("places") if isinstance(places_data, dict) else None
+        place_error = refusal["code"] if refusal is not None else ""
+        if not place_error and not isinstance(raw_places, list):
+            place_error = "places_unreadable"
+        if not place_error:
+            for place in raw_places:
                 if isinstance(place, dict) and place.get("connector") == "ouroboros":
                     candidate = _place_link_entry(place)
                     if candidate is not None and (candidate["link_id"] == link_id or candidate["place_id"] == merged.get("place_id")):
-                        merged = {**candidate, **merged, "code": merged.get("code") or candidate.get("code") or "",
-                                  "code_check": merged.get("code_check") or candidate.get("code_check") or ""}
+                        merged = {**candidate, **merged}
                         break
         if args.json:
-            cli._print_json({"link": merged})
+            data = {"link": merged}
+            if place_error:
+                data.update(place=None, place_error=place_error)
+            cli._print_json(data)
         else:
             print(f"link_id={merged.get('link_id', '')} label={merged.get('peer_label', '')} "
                   f"code={merged.get('code', '')} code_check={merged.get('code_check', '')} "
                   f"state={merged.get('state', '')}")
+            if place_error:
+                print(f"place details unavailable: {place_error}", file=sys.stderr)
         return 0
 
     places_data, err = _call_json(args, "GET", "/api/places")
