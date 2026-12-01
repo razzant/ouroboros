@@ -318,6 +318,9 @@ def test_catchup_does_not_offer_its_own_speech_but_pending_mail_is_answered(host
                 assert run.wire.spoken == ['Answer to the new room request.']
             else:
                 assert not run.wire.spoken, 'catching up our own answered conversation never offers another turn'
+            # The fixed schedule is over: no switch after the expected one (E3REV2 Astra 3.3).
+            assert (run.host.connection_number, len(run.provider.connections)) == (expected, expected), (
+                run.host.connection_number, len(run.provider.connections))
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
@@ -417,8 +420,14 @@ def test_an_answer_written_after_the_seal_reaches_the_successor_as_the_models_wo
                 archive = [r for r in _archive_records(run.provider.connections[-1]) if marker in str(r.get('content'))]
                 assert [(r['role'], r['content']) for r in archive] == [('assistant', marker)], archive
                 assert not updates, 'no candidate got the answer as a user-role update'
-            elif engine == 'gemini':
-                assert [r['role'] for r in updates] == [wanted], updates  # one catch-up, as the owner's or host's words
+            elif engine == 'gemini':  # one silent catch-up: the complete record, its label and its outer user turn
+                from ouroboros.contracts.realtime import canonical_json
+                content = marker if row == 'owner' else '[Host fact; not owner words]\n' + marker
+                text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(
+                    [{'content': content, 'role': 'user'}])
+                frames = [e for w in run.provider.connections[1:] for e in w.sent if marker in json.dumps(e) and 'setup' not in e]
+                assert frames == [{'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}]}],
+                                                     'turnComplete': False}}], frames
             else:
                 native = [r for r in updates if r.get('role') == wanted]
                 assert len(native) == 1 and len(updates) == 1, updates  # caught up natively once, in its own role
@@ -607,4 +616,86 @@ def test_a_talking_owner_spends_one_refit_per_renewal_and_the_call_still_switche
             assert len(run.provider.connections) == 3, (asked, len(run.provider.connections))  # one refit, then adopted
             assert late and all(text.startswith('Brisk answer ') for text in late), late
             assert 'p2-call' in json.dumps(serving.sent), 'the withheld result is in the adopted connection'
+    asyncio.run(exercise())
+
+
+def test_a_thinking_turn_left_in_progress_does_not_hold_the_fit_that_carries_its_withheld_result(host_world, monkeypatch):
+    """E3REV2 Opus F1/S6, Astra 3.1: on Gemini's extended thinking a turn that issued enable_tools ends IN_PROGRESS and IDLE
+    comes much later (paid EM4, D3: 20-65 s, never before the switch), while the result waits for a fresh connection. The
+    wait before sealing reads what makes an answer in flight as refit_ready does, not response_open, so the candidate is
+    fitted at once: the call switches with two sockets and the result reaches the new connection, with no IDLE ever sent."""
+    import time
+    _slow_open(monkeypatch, 1.2)
+
+    async def exercise():
+        async with stack(host_world, monkeypatch, 'gemini', thinking=True) as run:
+            first = run.wire
+            first.calls_in_progress = True
+            await run.quiet()  # the opening greeting's own IDLE comes before the call
+            called, before = time.monotonic(), len(first.received)
+            first.tool('s6-call', 'enable_tools', {'tools': 'read_file'})
+            await run.wait(lambda: run.call.tool_refit.is_set(), 60)
+            assert run.call.response_open, 'the turn is left IN_PROGRESS, as the paid journals show'
+            await run.wait(lambda: run.host.connection_number > 1 and run.call.connected.is_set(), 30)
+            switched = round(time.monotonic() - called, 2)
+            await run.wait(lambda: 's6-call' in json.dumps(run.provider.connections[1].sent), 30)
+            print('S6 call_to_switch', switched, 'sockets', len(run.provider.connections), flush=True)
+            assert len(run.provider.connections) == 2 and not any(
+                'IDLE' in json.dumps(e) for e in first.received[before:]), 'switched with no IDLE, on the first candidate'
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('ending', ['candidate-transport-closed', 'renewal-abandoned-after-the-refit'])
+def test_the_one_answer_refit_belongs_to_one_renewal(host_world, monkeypatch, ending):
+    """E3REV2 Opus F3, Astra 3.2: the one refit a late answer earns is charged only when an answer replaced a healthy
+    candidate, and belongs to that renewal. A candidate lost at its own transport with a late answer in its tail charges
+    nothing; a renewal that spent its refit and then ended without adoption (its next open failed) leaves the next
+    renewal its own. Either way the next renewal's candidate that misses a late answer is refitted: the answer reaches
+    the serving connection in its setup archive as the model's words, never as a catch-up turn."""
+    import threading
+    _slow_open(monkeypatch, .3)
+
+    async def exercise():
+        async with stack(host_world, monkeypatch, 'gemini') as run:
+            quiet, allow = run.call.quiet, threading.Event()
+            monkeypatch.setattr(run.call, 'quiet', lambda: allow.is_set() and quiet())
+            original, opens = run.host.prepare_session, []
+
+            async def prepare(options):
+                opens.append(1)
+                if ending == 'renewal-abandoned-after-the-refit' and len(opens) == 2:
+                    raise OSError('synthetic failed candidate open')  # after the first candidate was replaced
+                return await original(options)
+            monkeypatch.setattr(run.host, 'prepare_session', prepare)
+
+            async def late(text):
+                async def written():
+                    await run.call.rows.put(dict(speaker='ouroboros', text=text, item_id=text, heard=False,
+                                                 played_ms=1000, completed=True))
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(written(), run.call.writer.get_loop()))
+                await run.wait(lambda: any(text in str(r.get('content')) for r in run.host.messages), 45)
+
+            await request(run)
+            await run.wait(lambda: run.call.preparing is not None and run.call.preparing.done(), 45)
+            await late('E3-FIRST-RENEWAL-LATE-ANSWER')
+            if ending == 'candidate-transport-closed':
+                await run.provider.connections[1].websocket.close(code=1012, reason='synthetic candidate loss')
+            allow.set()
+            await run.wait(lambda: run.call.preparing is None and not run.call.renewing, 45)  # the renewal ended unadopted
+            assert run.host.connection_number == 1, run.host.connection_number
+            spent = run.host.state.get('answer_refit_spent')
+            assert spent == (None if ending == 'candidate-transport-closed' else run.host._renewal_number), spent
+            await run.quiet()
+            await late('E3-AN-EXCHANGE-BETWEEN')  # a completed exchange opens the retry latch the failed renewal left
+            allow.clear()
+            await request(run)  # the next renewal
+            await run.wait(lambda: run.call.preparing is not None and run.call.preparing.done(), 45)
+            answer = 'E3-NEXT-RENEWAL-LATE-ANSWER'
+            await late(answer)
+            allow.set()
+            await run.wait(lambda: run.host.connection_number > 1 and run.call.connected.is_set(), 60)
+            serving = run.provider.connections[run.host.connection_number - 1]
+            archive = [(r['role'], r['content']) for r in _archive_records(serving) if answer in str(r.get('content'))]
+            turns = [e for w in run.provider.connections[1:] for e in w.sent if answer in json.dumps(e) and 'setup' not in e]
+            assert archive == [('assistant', answer)] and not turns, (archive, turns)
     asyncio.run(exercise())

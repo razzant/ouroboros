@@ -265,6 +265,27 @@ def test_a_live_update_carries_the_models_answer_as_its_own_turn_in_order(gemini
     asyncio.run(scenario())
 
 
+def test_an_answer_the_host_labelled_not_completed_stays_a_labelled_record(gemini):
+    """E3REV2 Opus F5a: an answer not completed carries the host's own label ("[Generated speech; interrupted] ...");
+    as a model-role turn that label would become the model's own words, so such a row stays today's labelled user-role
+    record, while a completed answer beside it still goes as the model's turn."""
+    from ouroboros.contracts.live_conversation import ContextUpdate
+    from ouroboros.contracts.realtime import canonical_json
+    from ouroboros.live_conversation import GENERATED_SPEECH
+    labelled = "Host context update; preserve each original role and trust boundary:\n"
+    cut = GENERATED_SPEECH + "interrupted] On Thursday at"
+    async def scenario():
+        session, wire = make_session(gemini)
+        await session.open()
+        await session.send(ContextUpdate(({"role": "assistant", "content": cut},
+                                          {"role": "assistant", "content": "On Thursday at 14:10."}), respond=False))
+        assert wire.sent[-1]["clientContent"] == {"turnComplete": False, "turns": [
+            {"role": "user", "parts": [{"text": labelled + canonical_json([{"content": cut, "role": "assistant"}])}]},
+            {"role": "model", "parts": [{"text": "On Thursday at 14:10."}]}]}
+        await session.close()
+    asyncio.run(scenario())
+
+
 def test_a_tool_change_is_named_as_needing_a_new_session(gemini):
     """28.10: a live Gemini session keeps its declarations; the driver asks this before delivering a result."""
     tool = {"type": "function", "function": {"name": "send_user_message", "description": "Send",

@@ -156,7 +156,7 @@ class PreparedConnection:
         it again), once per renewal (``close``)."""
         return bool(row.get('tool_calls') or row.get('role') == 'tool' or row.get('role') == 'assistant'
                     and not getattr(getattr(self, 'session', None), 'context_updates_carry_model_role', True)
-                    and not getattr(self.host, '_answer_refit_spent', False))
+                    and self.host.state.get('answer_refit_spent') != getattr(self.host, '_renewal_number', 0))
 
     def catch_up(self):
         """The current append-only tail's measured verdict: True fits (or nothing to catch up), False refused, None
@@ -180,14 +180,16 @@ class PreparedConnection:
         return None if main_context_fit_refusal(request) is not None else (request, evidence)
 
     async def close(self):
-        # A candidate dropped unadopted because an answer came after its seal spends this renewal's one such refit: the
-        # next ready candidate is adopted with today's catch-up. Without the bound an owner who answers sooner than a fit
-        # plus an open never lets a call switch (Opus P2: 8 exchanges, 9 sockets): it limits spent fits and open sockets
-        # per renewal. Adoption ends the renewal and restores the refit.
+        # A healthy candidate dropped unadopted because an answer came after its seal spends its renewal's one such refit
+        # (keyed to the renewal's number, so a renewal that ends without adoption leaves the next one its own): the next
+        # ready candidate is adopted with today's catch-up. Without the bound an owner who answers sooner than a fit plus
+        # an open never lets a call switch (Opus P2: 8 exchanges, 9 sockets): it limits spent fits and open sockets.
         tail = self.host.messages[len(self.source):] if self.ahead and hasattr(self, 'source') else ()
         unadopted = getattr(self.host, '_connection_view', None) is not getattr(self, 'view', None)
-        if unadopted and any(map(self._refit_row, tail)) and not any(r.get('tool_calls') or r.get('role') == 'tool' for r in tail):
-            self.host._answer_refit_spent = True
+        healthy = (reader := getattr(self, 'reader', None)) is not None and not reader.task.done()  # a failed one is no refit
+        if unadopted and healthy and any(map(self._refit_row, tail)) and not any(
+                r.get('tool_calls') or r.get('role') == 'tool' for r in tail):
+            self.host.state['answer_refit_spent'] = getattr(self.host, '_renewal_number', 0)
         if not self.task.done():
             self.task.cancel()
         await joined(asyncio.gather(self.task, return_exceptions=True))
@@ -295,7 +297,7 @@ class PreparedConnection:
             view.messages, view.schemas = host.messages, host.schemas
             view._history_at_receipt = view._history_estimate()
             view._serving_history_at_receipt = view._serving_history_estimate()
-            host._connection_view, host._answer_refit_spent = view, False
+            host._connection_view = view
             if host._prepared_successor is self:
                 host._prepared_successor = None
             publish(host, view)

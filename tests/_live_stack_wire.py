@@ -28,6 +28,9 @@ class NativeWire(VoiceWire):
         # Ordinary Gemini (recorded 28.10) sends no interactionStatus and no caption
         # `finished`; extended thinking reports native IDLE. ProviderServer sets the route.
         self.thinking = False
+        # Extended thinking may end a turn that issued a call IN_PROGRESS and send IDLE only much later (paid EM4, D3:
+        # 20-65 s, or never before the switch): a scenario sets this to answer its calls that way, with no IDLE.
+        self.calls_in_progress = False
 
     def start_tool(self):
         pass  # The scenario scripts native VAD, not an in-memory driver event.
@@ -57,9 +60,9 @@ class NativeWire(VoiceWire):
             self.put({'type': 'response.created', 'response': {'id': self.active}})
         return f'item-{self.number}-{self.responses}'
 
-    def complete(self, *, output=(), status='completed'):
+    def complete(self, *, output=(), status='completed', interaction='IDLE'):
         if self.engine == 'gemini':
-            self.put({'serverContent': {'turnComplete': True, **({'interactionStatus': 'IDLE'} if self.thinking else {})},
+            self.put({'serverContent': {'turnComplete': True, **({'interactionStatus': interaction} if self.thinking else {})},
                       'usageMetadata': self.usage()})
         else:
             self.put({'type': 'response.done', 'response': {'id': self.active, 'status': status,
@@ -86,7 +89,7 @@ class NativeWire(VoiceWire):
         self.begin()
         if self.engine == 'gemini':
             self.put({'toolCall': {'functionCalls': [{'id': cid, 'name': name, 'args': arguments}]}})
-            self.complete()
+            self.complete(interaction='IN_PROGRESS' if self.calls_in_progress else 'IDLE')
         else:
             self.complete(output=[{'type': 'function_call', 'call_id': cid, 'name': name,
                                    'arguments': json.dumps(arguments)}])

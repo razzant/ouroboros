@@ -696,11 +696,13 @@ class GeminiSession(JsonSession):
                     # inline image part, as at setup; JSON text would carry its base64 as words (I1-gemini F1).
                     shown = 0
                     for message in command.messages:
+                        from ouroboros.live_conversation import GENERATED_SPEECH
                         from ouroboros.llm_messages import project_wire_messages
                         record = project_wire_messages([message])[0]
-                        if record.get('role') == 'assistant' and isinstance(record.get('content'), str) and not record.get('tool_calls'):
-                            # The model's own answer goes as its own turn: as quoted user text Gemini took it for the
-                            # person's words and said it again (paid run EM3, E3; the A/B: REPORT_E3_MODEL_ROLE).
+                        text = record.get('content') if record.get('role') == 'assistant' and not record.get('tool_calls') else None
+                        if isinstance(text, str) and not text.startswith(GENERATED_SPEECH):
+                            # The model's own completed answer goes as its own turn (the paid A/B: accepted 9 of 9). One the
+                            # host labelled as not completed stays a labelled record: that label is the host's, not its words.
                             user_turn()
                             turns.append({'role': 'model', 'parts': [{'text': record['content']}]})
                             continue
