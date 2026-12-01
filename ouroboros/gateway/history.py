@@ -192,10 +192,11 @@ def _project_history_context(
         raise StoreError("Project bindings unavailable") from None
     source_refs: list[dict] = []
     if thread_id in project_chat_ids:
+        bindings = rooms.bindings  # read outside the origins' guard: unreadable, the map raises its own typed error
         try:
             from ouroboros.project_dialogue import source_refs_for_project
 
-            source_refs = source_refs_for_project(data_dir, thread_id, bindings=rooms.bindings)
+            source_refs = source_refs_for_project(data_dir, thread_id, bindings=bindings)
         except Exception:
             if strict:
                 raise StoreError("Project origins unavailable") from None
