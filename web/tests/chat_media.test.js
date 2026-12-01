@@ -978,13 +978,17 @@ test('a late HEAD answer for a retired message wires nothing: the fallback ends 
 // A staged file's remove control as the markup draws it: the shared round button (ui.css .ui-icon-button) holding the
 // shared × glyph, with the accessible name it has always had for its file.
 const removeControls = (html) => [...html.matchAll(/<button\b([^>]*\bdata-attachment-remove="[^"]*"[^>]*)>([\s\S]*?)<\/button>/g)]
-    .map(([, attrs, inner]) => ({ round: /\bclass="(?:[^"]*\s)?ui-icon-button[\s"]/.test(attrs), glyph: inner === SHELL_ICONS.close,
+    .map(([, attrs, inner]) => ({ round: /\bclass="(?:[^"]*\s)?ui-icon-button[\s"]/.test(attrs), glyph: inner.trim() === SHELL_ICONS.close,
         name: attrs.match(/\baria-label="([^"]*)"/)?.[1] || '' }));
 
 test('a staged file is removed by the shared × in the shared round button, named for its file', () => {
-    // The scanner sees the old typed × in a private button.
+    // The scanner sees the old typed × in a private button, and the shared glyph however the markup breaks its lines.
     assert.deepEqual(removeControls('<button class="attach-remove" type="button" aria-label="Remove attachment a.md" '
         + 'data-attachment-remove="1">×</button>'), [{ round: false, glyph: false, name: 'Remove attachment a.md' }]);
+    assert.deepEqual(removeControls(`<button class="ui-icon-button attach-remove" type="button" aria-label="Remove attachment a.md"
+        data-attachment-remove="1">
+            ${SHELL_ICONS.close}
+        </button>`), [{ round: true, glyph: true, name: 'Remove attachment a.md' }]);
     const fx = fixture();
     try {
         const parts = Object.fromEntries(['preview', 'attachBtn', 'fileInput', 'input'].map((key) => [key, new NodeStub('div', fx.tracker)]));
