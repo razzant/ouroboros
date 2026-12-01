@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import consciousness_wake as wake, dialogue_store as ds
+from tests._bindings import load_bindings, save_bindings
 from tests._dialogue import import_all
 from tests._store_shared import read_result, result_exists, seed_result
 from tests._wake_summary_shared import seed_wake
@@ -575,6 +576,818 @@ def _write(root, task_id, **fields):
 
 def _wake(root, boundary, now):
     return wake.observe_wake(root, boundary=boundary, since=T0 - 3600, now=now, reason="heartbeat")
+
+
+def _promoted_turn(root, task_id, *, placement=True, **fields):
+    """My human's Main turn their move took to a project (the move's own binding, ``move_task_to_project``), ended as
+    ``fields`` say. ``placement=False``: a turn typed in the project room, bound as its admission binds it
+    (``worker_chat_lane``: no placement)."""
+    from ouroboros.project_admission import direct_turn_basis
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    project = create_project(root, "fixture-project", name="Fixture project")
+    text = "Please take this conversation work into a project."
+    ref = {"chat_id": 1, "ts": _iso(T0 - 300), "client_message_id": "origin",
+           "text_sha256": hashlib.sha256(text.encode()).hexdigest()}
+    birth = {"_is_direct_chat": True, "chat_id": project["chat_id"], "ts": _iso(T0 - 300),
+             "updated_at": _iso(T0 - 30), "status": "failed", "description": "Fixture report",
+             "reason_code": "provider_unavailable", "terminal_origin": "host_notice",
+             "_execution_owner": {"kind": "direct", "lane": "project", "executor": "worker"}}
+    if placement:
+        move_task_to_project(root, task_id, project["id"], origin={"ref": ref, "text": text}, initiated_by="owner",
+                             basis=placement_basis(root, task_id, project["id"]), running={}, pending=[])
+    else:
+        bind_task_to_project(root, task_id, project["id"], project["chat_id"],
+                             origin={"ref": {**ref, "chat_id": project["chat_id"]}},
+                             admission_basis=direct_turn_basis(root, project["id"]))
+    return _write(root, task_id, **{**birth, **fields})
+
+
+_TYPED_REFUSAL = {"reason_code": "resource_refusal_no_resend", "outcome_axes": {
+    "execution": {"status": "infra_failed", "reason_code": "resource_refusal_no_resend"}}}
+
+
+@pytest.mark.parametrize(("receipt_state", "delivery", "extra", "offer"), [
+    ("delivered", "confirmed", {}, "Continue open (provider_unavailable)"),
+    ("exhausted", "unconfirmed (automatic attempts given up)", {}, "Continue open (provider_unavailable)"),
+    ("owed", "pending", {}, "Continue open (provider_unavailable)"),
+    ("wrong-answer", "unknown", _TYPED_REFUSAL, "Continue refused (interruption_cause_unrecorded)"),
+    ("file-only", "unknown", {"continued_by": {"successor_task_id": "fixture-next", "state": "bound"}},
+     "Continue admission unconfirmed (successor fixture-next)"),
+    ("file-only", "unknown", {"continued_by": {"successor_task_id": "fixture-next", "state": "admitted"}},
+     "Continue refused (already_continued; successor fixture-next)"),
+])
+def test_moved_failed_turn_names_the_answer_receipt_and_continue_separately(tmp_path, receipt_state, delivery, extra, offer):
+    """The project room's answer by its own receipt (given-up automatic attempts are no proof it never arrived) and
+    the Continue offer exactly as the card offers it (``offer_view``): a bound claim's same retry, an admitted
+    successor's refusal named. My human's turn has no place, so no place reply is said."""
+    from supervisor.terminal_delivery import delivery_id_for
+
+    tid, answer = "fixturework001", "The selected model answer."
+    state = {} if receipt_state == "file-only" else {"terminal_origin": "model_final", "result": answer}
+    row = _promoted_turn(tmp_path, tid, **{**state, **extra})
+    if state:
+        _write(tmp_path, tid, terminal_delivery={"state": "delivered" if receipt_state == "wrong-answer" else receipt_state,
+                                                "delivery_id": delivery_id_for(tid, "Earlier answer" if receipt_state == "wrong-answer" else answer),
+                                                "chat_id": row["chat_id"]})
+    else:  # A file can land via its tool; this is no receipt for a final answer.
+        _chat(tmp_path, {"type": "presence_delivery", "direction": "out", "task_id": tid, "chat_id": row["chat_id"],
+                         "ts": _iso(T0 - 25), "text": "Fixture attachment delivered"})
+    _chat(tmp_path, _summary(tid, T0 - 24, status="failed"), _summary(tid, T0 - 23, status="failed"))
+    observation = _wake(tmp_path, None, T0)
+    lines = [line for kind, _, line in observation.events if kind == "interrupted_project_turn"]
+    assert len(lines) == 1 and f"; project room answer {delivery}; {offer}; get_task_result(" in lines[0]
+    assert row["reason_code"] in lines[0] and "Fixture report" in lines[0] and "Fixture project" in lines[0]
+    assert "place reply" not in lines[0]
+    assert f"get_task_result(task_id='{tid}')" in lines[0]
+    assert all(text.count(lines[0]) == 1 for text in (observation.full_text(), observation.overview_text({}),
+                                                    observation.overview_text({}, mine=False)))
+    assert lines[0] not in _wake(tmp_path, observation.boundary, T0 + 25).full_text()
+
+
+@pytest.mark.parametrize(("origin", "expected"), [("model_final", "confirmed"), ("host_salvage", "unknown")])
+def test_recovered_project_receipt_only_confirms_a_model_final(tmp_path, origin, expected):
+    from ouroboros.consciousness_observation_views import interrupted_project_turn
+    from ouroboros.task_finalization import prepare_terminal_send_event, register_final_answer_owed
+    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor import terminal_delivery
+
+    tid, text = "fixture-recovery", "Synthetic result before the crash."
+    row = _promoted_turn(tmp_path, tid, status="running", task_attempt=1)
+    task = {**row, "id": tid, "type": "task", "_attempt": 1}
+    event = prepare_terminal_send_event(tmp_path, task, text, {"terminal_origin": origin}, {
+        "type": "send_message", "task_id": tid, "chat_id": row["chat_id"], "text": text}, presence=False)
+    assert register_final_answer_owed(task, event, env_drive_root=tmp_path) == "registered"
+    assert terminal_delivery.register_delivery(tmp_path, event["delivery_id"], emitted=event)
+    stored = adopt_registered_answer(tmp_path, task, tid, attempt=1, cause="worker_crash")
+    assert stored["finalization_recovery"]["answer"] == "delivered" and stored["terminal_origin"] == origin
+    assert (event.get("role") == "system") is (origin == "host_salvage")
+    assert f"; project room answer {expected}; " in interrupted_project_turn(tmp_path, tid, stored, {}, "just now")
+
+
+@pytest.mark.parametrize("stored", ["integer", "fraction", "text"])
+def test_the_bound_project_room_is_matched_only_by_the_integer_its_sender_wrote(tmp_path, stored):
+    """The sender's receipt (``register_delivery`` capturing ``_capture_emitted_answer``) keeps the room as an
+    integer. Read at the project room the move bound, only that integer confirms the answer: a damaged copy of the
+    same room in the receipt (a JSON real, its text) is never rounded into it. Readers without an explicit room keep
+    their own reading of ``admitted_chat``."""
+    from ouroboros.task_results import load_task_result
+    from ouroboros.terminal_projection import current_answer_delivery
+    from supervisor import terminal_delivery
+    from supervisor.terminal_delivery import _registry_path, delivery_id_for
+
+    tid, answer = "fixturework001", "The selected model answer."
+    row = _promoted_turn(tmp_path, tid, terminal_origin="model_final", result=answer)
+    room, did = row["chat_id"], delivery_id_for(tid, answer)
+    assert load_bindings(tmp_path)["bindings"][tid]["project_chat_id"] == room
+    assert terminal_delivery.register_delivery(tmp_path, did, emitted={
+        "type": "send_message", "task_id": tid, "chat_id": room, "text": answer})
+    path = _registry_path(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert type(data["receipts"][did]["chat_id"]) is int and data["receipts"][did]["chat_id"] == room
+    if stored != "integer":
+        data["receipts"][did]["chat_id"] = room + 0.5 if stored == "fraction" else str(room)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    line, = (line for kind, _, line in _wake(tmp_path, None, T0).events if kind == "interrupted_project_turn")
+    assert f"; project room answer {'confirmed' if stored == 'integer' else 'unknown'}; " in line
+    assert current_answer_delivery(tmp_path, {**load_task_result(tmp_path, tid), "task_id": tid}) == {"state": "delivered"}
+
+
+@pytest.mark.parametrize("binding_chat", ["missing", "damaged", "different"])
+def test_project_delivery_never_falls_back_to_the_original_chat(tmp_path, binding_chat):
+    """A receipt at the chat the work began in never confirms its project room's answer: not beside a binding that names
+    that room, nor beside a held row that names no room address (none, or a damaged one: a JSON ``true`` is no chat 1).
+    Such an address is unavailable to the strict reader of a delivery's room, never unbound and never the task's own
+    chat; the wake still names the project the row holds."""
+    from ouroboros.store import StoreError
+    from supervisor.terminal_delivery import delivery_id_for, lineage_chat_id
+
+    tid, answer = "fixture-destination", "Synthetic answer for the original chat."
+    row = _promoted_turn(tmp_path, tid, chat_id=1, terminal_origin="model_final", result=answer, terminal_delivery={
+        "state": "delivered", "delivery_id": delivery_id_for(tid, answer), "chat_id": 1})
+    data = load_bindings(tmp_path)
+    binding = data["bindings"][tid]
+    if binding_chat == "different":
+        assert lineage_chat_id(tmp_path, row, tid) == binding["project_chat_id"] != row["chat_id"]
+    else:
+        if binding_chat == "missing":
+            del binding["project_chat_id"]
+        else:
+            binding["project_chat_id"] = True
+        save_bindings(tmp_path, data)
+        with pytest.raises(StoreError, match=f"Project binding of task {tid} is unavailable"):
+            lineage_chat_id(tmp_path, row, tid)
+    line, = (line for kind, _, line in _wake(tmp_path, None, T0).events if kind == "interrupted_project_turn")
+    assert f"({tid}) in \"Fixture project\", " in line and "; project room answer unknown; " in line
+
+
+@pytest.mark.parametrize(("names", "expected"), [
+    ({"title": "Authored title", "suggested_name": "Another label"}, "Authored title"),
+    ({"suggested_name": "Coined name"}, "Coined name"),
+    ({}, "Fixture report "),
+], ids=["authored", "coined", "request"])
+def test_interrupted_project_work_keeps_a_bounded_name_in_all_wake_forms(tmp_path, names, expected):
+    from ouroboros.projects_registry import PROJECT_NAME_MAX
+
+    tid = "fixturework001"
+    description = "**Fixture report** " + "first line " * 25 + "first tail\nSecond line of the work order."
+    _promoted_turn(tmp_path, tid, description=description, **names)
+    observation = _wake(tmp_path, None, T0)
+    line, = [line for kind, _, line in observation.events if kind == "interrupted_project_turn"]
+    name, _ = json.JSONDecoder().raw_decode(line.removeprefix("- Interrupted project work "))
+    assert 0 < len(name) <= PROJECT_NAME_MAX
+    if names:
+        assert name == expected
+    else:
+        assert name.startswith(expected) and name.endswith("…")
+    for form in (observation.full_text(), observation.overview_text({}), observation.overview_text({}, mine=False)):
+        assert line in form and "first tail" not in form and "Second line of the work order" not in form
+    assert f"get_task_result(task_id={tid!r})" in line
+
+
+def test_moved_project_signal_follows_the_placement_never_a_call_a_wake_a_stop_or_an_unmoved_turn(tmp_path):
+    """The recorded move decides, not the carrier: a moved turn a degraded inline carrier ran is named. A live call (its
+    carrier or transport), an own-clock wake, my human's Stop, a normal finish, a child and a turn never moved (unbound,
+    or bound in the room it was typed in) keep their earlier event."""
+    for task_id, patch in [
+        ("inline", {"_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "inline_degraded"}}),
+        ("call", {"_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "inline_call"}}),
+        ("transport", {"metadata": {"execution_transport": {"kind": "live_conversation"}}}),
+        ("own-clock", {"metadata": wake.wake_task_metadata("act", "heartbeat")}),
+        ("cached-stop", {"status": "cancelled", "cancel_origin": {"source": "owner"}}),
+        ("panic", {"status": "cancelled", "cancel_origin": {"source": "panic"}}),
+        ("done", {"status": "completed", "reason_code": ""}),
+        ("child", {"parent_task_id": "other-fixture"}),
+    ]:
+        _promoted_turn(tmp_path, task_id, **patch)
+    _promoted_turn(tmp_path, "typed-here", placement=False)
+    _write(tmp_path, "never-moved", status="failed", reason_code="provider_unavailable",
+           _is_direct_chat=True, ts=_iso(T0 - 100), updated_at=_iso(T0 - 50),
+           _execution_owner={"kind": "direct", "executor": "worker", "lane": "conversation"})
+    result = _wake(tmp_path, None, T0)
+    named = [line for kind, _, line in result.events if kind == "interrupted_project_turn"]
+    assert len(named) == 1 and "(inline) in \"Fixture project\"" in named[0]
+    assert len(result.events) == 10  # every other terminal keeps its own carrier: one event per transition
+
+
+def _moved_focus_turn(root, monkeypatch, *, carrier="pool", move=True, call=False, peer=False):
+    """A place focus turn (consciousness work, ``wake_cause`` focus) from its real producers (``tests.test_place_focus``'s
+    ``focus``), the row its first attempt left (``_boot_window_row``) and an attachment that attempt sent; my human's
+    move (``move_task_to_project``) unless ``move`` is False; its next attempt as ``carrier`` takes it: the pool
+    (``worker_assignment._mirror_assigned_running_status``) or an inline carrier of its conversation. ``call``: a live
+    call's turn (its ``execution_transport``). ``peer``: a linked Ouroboros place, the waking message itself naming
+    the message a reply answers. Returns the turn's id; it is still running."""
+    from dataclasses import replace
+
+    from ouroboros import places
+    from ouroboros.gateway.projects import _owner_task_origin
+    from ouroboros.presence_admission import admit_presence_turn
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import PresenceTurnEvent, _build_task
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.projects_registry import create_project
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_status import execution_owner_record
+    from supervisor.worker_assignment import _mirror_assigned_running_status
+    from tests.test_presence_moved_lifecycle import _boot_window_row
+
+    monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)
+    monkeypatch.setattr("ouroboros.presence_admission.focus_allowance",
+                        lambda _root: {"status": "available", "remaining_usd": 2, "settled_usd": 1})
+    monkeypatch.setattr("ouroboros.presence_context._own_work_section", lambda *_args: "")
+    connector, provider = ("ouroboros", "ouroboros") if peer else ("bridge", "chat")
+    places.connect_place(root, connector=connector, provider=provider, account_id="fixture-account",
+                         conversation_id="fixture-room", wakes=["mention"])
+    event = PresenceTurnEvent("fixture-event", provider, "fixture-account", "fixture-room", "",
+                              conversation_key(provider, "fixture-account", "fixture-room", ""),
+                              {"platform_actor_id": "fixture-person"}, conversation={},
+                              message={"message_id": "fixture-parent"} if peer else {},
+                              text="Synthetic words of a correspondent.", facts=("mention",))
+    admission = admit_presence_turn(drive_root=root, authenticated_transport_skill=connector, provider=provider,
+                                    account_id="fixture-account", conversation_id="fixture-room")
+    built = _build_task(replace(admission, allowance={"status": "available", "remaining_usd": 2}), event,
+                        drive_root=root, staged_files=())
+    if call:
+        built["metadata"]["execution_transport"] = {"kind": "live_conversation"}
+    tid = built["id"]
+    # The reply reader targets the message the waking event itself names, so the real producer's storage of that
+    # field is asserted here, on the built task's own row, before any later reader or receipt comparison.
+    stored_event = built["metadata"]["presence"]["event"]
+    assert stored_event["conversation"] == {} and stored_event["message"] == (
+        {"message_id": "fixture-parent"} if peer else {})
+    _boot_window_row(root, tid, built, move=False)
+    create_project(root, "fixture-moved", name="Fixture moved work")
+    if move:
+        move_task_to_project(root, tid, "fixture-moved", initiated_by="owner", origin=_owner_task_origin(root, tid),
+                             basis=placement_basis(root, tid, "fixture-moved"), running={}, pending=[])
+    _chat(root, {"type": "presence_delivery", "direction": "out", "task_id": tid, "chat_id": built["chat_id"],
+                 "ts": _iso(T0 - 600), "text": "Synthetic attachment of the first attempt."})
+    task = {**built, "drive_root": str(root), "budget_drive_root": str(root), "_attempt": 2}
+    if carrier == "pool":
+        _mirror_assigned_running_status(task)
+    else:
+        owner = execution_owner_record(root, {**task, "_execution_owner": {"lane": "conversation", "executor": carrier}},
+                                       "presence")
+        write_task_result(root, tid, "running", execution_owner=owner, task_attempt=2)
+    return tid
+
+
+def _end_technically(root, tid):
+    """The end its attempt records: a typed temporary refusal no route recovered, its words kept by the host."""
+    from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.task_results import write_task_result
+
+    draft = "Synthetic draft the host kept."
+    outcome = derive_loop_outcome(draft, {"execution_status": "infra_failed",
+                                          "reason_code": "resource_refusal_no_resend"}, {})
+    write_task_result(root, tid, "failed", reason_code="resource_refusal_no_resend", terminal_origin="host_salvage",
+                      result=draft, outcome_axes=outcome["outcome_axes"])
+
+
+@pytest.mark.parametrize("carrier", ["pool", "inline_degraded"])
+def test_a_moved_place_focus_turn_that_ended_technically_is_named_once_after_the_accepted_wake(
+        tmp_path, monkeypatch, carrier):
+    """#3070's own case: a focus turn is a consciousness turn (``initiator`` and ``work_kind`` consciousness,
+    ``wake_cause`` focus) and a Presence one. My human moved it to a project; it ended technically on the pool's
+    worker or a degraded inline carrier. The next wake names it once in every form, its first attempt's attachment no
+    receipt of this answer and its Continue as recorded; the wake after accepting that one does not repeat it."""
+    from ouroboros.presence_carrier import moved_text_turn
+    from ouroboros.task_results import load_task_result
+
+    tid = _moved_focus_turn(tmp_path, monkeypatch, carrier=carrier)
+    accepted, _ = _bind(tmp_path, _wake(tmp_path, None, T0), "fixture-wake-a")
+    _end_technically(tmp_path, tid)
+    row = load_task_result(tmp_path, tid)
+    meta, owner = row["metadata"], row["execution_owner"]
+    assert (meta["initiator"], meta["work_kind"], meta["wake_cause"], row["source"], row["_is_direct_chat"]) == (
+        "consciousness", "consciousness", "focus", "presence", True)
+    assert moved_text_turn(tmp_path, tid, meta) and "execution_transport" not in meta and owner["task_attempt"] == 2
+    assert (owner["kind"], owner["lane"], owner["executor"]) == (
+        ("pooled", "project", "worker") if carrier == "pool" else ("presence", "conversation", carrier))
+    observation = _wake(tmp_path, accepted, T0 + 60)
+    line, = (line for kind, _, line in observation.events if kind == "interrupted_project_turn")
+    assert line.startswith("- Interrupted project work ") and f"({tid}) in \"Fixture moved work\"" in line
+    assert (": resource_refusal_no_resend; project room answer unknown; place reply outcome not recorded; "
+            "final words unknown; ") in line
+    assert line.endswith(f"Continue refused (interruption_cause_unrecorded); get_task_result(task_id={tid!r})")
+    assert not any(private in line for private in ("fixture-account", "fixture-room", "fixture-person", "Synthetic"))
+    forms = observation.full_text(), observation.overview_text({}), observation.overview_text({}, mine=False)
+    assert [form.count(line) for form in forms] == [1, 1, 1]
+    accepted, _ = _bind(tmp_path, observation, "fixture-wake-b")
+    assert "Interrupted project work" not in _wake(tmp_path, accepted, T0 + 120).full_text()
+
+
+@pytest.mark.parametrize("variant", ["unmoved", "origin_bound", "conflicting_placement", "live_call"])
+def test_a_focus_turn_without_a_provable_move_keeps_its_earlier_event(tmp_path, monkeypatch, variant):
+    """Never moved (a plain degraded inline turn), an origin-bound row (a conversion gate's fact, never a binding), a
+    placement that names another project than its binding, a live call: no project line, the earlier accounting."""
+    from ouroboros.presence_carrier import moved_text_turn
+    from ouroboros.task_results import load_task_result
+
+    tid = _moved_focus_turn(tmp_path, monkeypatch, move=variant != "unmoved", call=variant == "live_call",
+                            carrier="inline_call" if variant == "live_call" else "inline_degraded")
+    if variant in {"origin_bound", "conflicting_placement"}:
+        data = load_bindings(tmp_path)
+        binding = data["bindings"][tid]
+        if variant == "origin_bound":
+            binding["origin_bound"] = True
+        else:
+            binding["placement_admission"] = {**binding["placement_admission"], "project_id": "fixture-other"}
+        save_bindings(tmp_path, data)
+    accepted, _ = _bind(tmp_path, _wake(tmp_path, None, T0), "fixture-wake-a")
+    _end_technically(tmp_path, tid)
+    observation = _wake(tmp_path, accepted, T0 + 60)
+    assert [kind for kind, _offset, _line in observation.events] == ["direct_turn"]
+    assert moved_text_turn(tmp_path, tid, load_task_result(tmp_path, tid)["metadata"]) is (
+        variant == "conflicting_placement")  # the Presence lifecycle reads the binding; this line needs its placement
+
+
+def _final_words(root, tid, *, output_ref="", second_input=False):
+    """The moved turn ends technically with its selected final: the project room's copy of it bound by its own receipt
+    (``terminal_delivery`` at the chat the move bound), its place result recorded as the producer stamps it: no
+    selected-input anchor is invented, the reply reader targets the message the stored waking event names.
+    ``second_input``: a version-2 turn whose output covered a second arrival; its producer's own selection
+    (``presence_continuation.reply_anchor``, kept as ``presence_reply_anchor``) names that arrival instead."""
+    from ouroboros.presence_continuation import EARLY_CONTINUATION_VERSION, reply_anchor
+    from ouroboros.task_results import load_task_result
+    from supervisor.terminal_delivery import delivery_id_for, lineage_chat_id
+
+    answer, row = "Synthetic selected answer.", load_task_result(root, tid)
+    metadata = {**row["metadata"], "presence": {**row["metadata"]["presence"], "delivery_reporting_version": 1},
+                "presence_outcome": "message", "presence_result_text": answer,
+                **({"presence_output_ref": output_ref} if output_ref else {})}
+    if second_input:
+        arrival = {"source_event_id": "fixture-second-event", "message": {"message_id": "fixture-second-input"}}
+        metadata["presence_continuation_version"] = EARLY_CONTINUATION_VERSION
+        metadata["presence_reply_anchor"] = reply_anchor(
+            SimpleNamespace(_presence_delivered=[arrival], _presence_covered=1), metadata)
+        assert metadata["presence_reply_anchor"] == arrival
+    _write(root, tid, status="failed", reason_code="llm_api_error", terminal_origin="model_final", result=answer,
+           metadata=metadata, terminal_delivery={"state": "delivered", "delivery_id": delivery_id_for(tid, answer),
+                                                 "chat_id": lineage_chat_id(root, row, tid)})
+    return answer
+
+
+def test_a_moved_presence_turns_place_words_stay_unconfirmed_beside_its_confirmed_project_answer(tmp_path,
+                                                                                                    monkeypatch):
+    """#3070 with both destinations ``emit_task_results`` gives a moved Presence root: the project room's final,
+    confirmed by its own receipt, and the place reply, said apart by its recorded outcome. The connector's real v1
+    receipts of the same words, task, event and conversation (an earlier released selection's) and of a tool's file
+    send name no output or attempt: the final words stay unconfirmed, and neither is counted or quoted."""
+    from ouroboros.consciousness_standing import continue_offer_words
+    from ouroboros.owner_continue import offer_view
+    from ouroboros.presence_delivery import PresenceDeliveryRecorder
+    from ouroboros.task_results import load_task_result
+
+    tid = _moved_focus_turn(tmp_path, monkeypatch)
+    accepted, _ = _bind(tmp_path, _wake(tmp_path, None, T0), "fixture-wake-a")
+    answer = _final_words(tmp_path, tid)
+    for delivery_id, kind, text in (("fixture-earlier-selection", "automatic", answer),
+                                    ("fixture-file", "tool", "Synthetic attachment of the first attempt.")):
+        assert PresenceDeliveryRecorder(tmp_path).record("bridge", {
+            "schema_version": 1, "delivery_id": delivery_id, "part_id": "0", "state": "delivered", "provider": "chat",
+            "account_id": "fixture-account", "conversation_id": "fixture-room", "thread_id": "", "text": text,
+            "format": "markdown", "message": {},
+            "origin": {"kind": kind, "task_id": tid, "source_event_id": "fixture-event"}})["recorded"]
+    line, = (line for kind, _, line in _wake(tmp_path, accepted, T0 + 60).events if kind == "interrupted_project_turn")
+    offer = continue_offer_words(offer_view(load_task_result(tmp_path, tid), tid))
+    assert (f": llm_api_error; project room answer confirmed; place reply outcome message; final words unconfirmed; "
+            f"{offer}; get_task_result(task_id={tid!r})") in line
+    assert not any(private in line for private in (answer, "Synthetic attachment", "fixture-room", "fixture-account",
+                                                   "fixture-event", "tool"))
+
+
+@pytest.mark.parametrize(("receipt", "state"), [
+    ("exact", "delivered (its own receipt)"),
+    ("exact-uncertain", "unconfirmed (its receipt uncertain)"),
+    ("earlier-selection", "unconfirmed"),
+    ("other-words", "unconfirmed"),
+    ("tool-with-same-key-and-words", "unconfirmed"),
+    ("other-source", "unconfirmed"),
+    ("other-target", "unconfirmed"),
+    ("legacy-key", "unconfirmed"),
+    ("exact-after-disconnect", "delivered (its own receipt)"),
+    ("second-input-after-disconnect", "delivered (its own receipt)"),
+    ("waking-parent-beside-second-input", "unconfirmed"),
+])
+def test_only_the_linked_ouroboros_receipt_of_that_very_output_confirms_its_final_words(tmp_path, monkeypatch,
+                                                                                        receipt, state):
+    """A linked Ouroboros's letter is sent under the identity of the very output it carries (``peer_replies``:
+    ``message_letter_id`` of the link and that output's ref) and its receipt is read back by that identity: only it,
+    at that link and of exactly the final words, confirms them. The same words under an earlier selection's letter, or
+    wrong provenance or address under this one, never do. The place and receipt are read through their real stores;
+    old task-only letter keys do not prove the final selection. My human's Disconnect removes the place from today's
+    configuration, not the receipt: it is read at the address the turn kept at admission. A version-2 output that
+    answered a second arrival is confirmed at that arrival, never at the waking message."""
+    from ouroboros import peer_replies, places
+    from ouroboros.presence_continuation import output_ref
+    from ouroboros.task_results import load_task_result
+
+    tid = _moved_focus_turn(tmp_path, monkeypatch, peer=True)
+    accepted, _ = _bind(tmp_path, _wake(tmp_path, None, T0), "fixture-wake-a")
+    presence = load_task_result(tmp_path, tid)["metadata"]["presence"]
+    key = presence["event"]["conversation_key"]
+    assert (presence["place"]["place_id"], presence["place"]["conversation_id"]) == (presence["place_id"], "fixture-room")
+    second = receipt in {"second-input-after-disconnect", "waking-parent-beside-second-input"}
+    answer = _final_words(tmp_path, tid, output_ref="" if receipt == "legacy-key" else output_ref(tid, "terminal", key),
+                          second_input=second)
+    selection = "earlier-selection" if receipt == "earlier-selection" else "terminal"
+    letter = peer_replies.message_letter_id("fixture-room", f"{tid}:terminal" if receipt == "legacy-key" else
+                                           output_ref(tid, selection, key))
+    assert peer_replies.record_receipt(
+        tmp_path, "fixture-room", "fixture-account", letter, "uncertain" if receipt == "exact-uncertain" else
+        "delivered", text="Synthetic other words." if receipt == "other-words" else answer,
+        reply_to={"other-target": "other-parent", "second-input-after-disconnect": "fixture-second-input"}.get(
+            receipt, "fixture-parent"),
+        origin={"kind": "tool" if receipt == "tool-with-same-key-and-words" else "automatic", "task_id": tid,
+                "source_event_id": "earlier-event" if receipt == "other-source" else "fixture-event"})
+    if receipt.endswith("after-disconnect"):
+        monkeypatch.setattr("ouroboros.peer_ssh_manager.sync_place", lambda *_args, **_kwargs: None)
+        assert places.edit_place(tmp_path, presence["place_id"], "disconnect", author=places.AUTHOR_OWNER) is None
+        assert presence["place_id"] not in places.place_records(tmp_path).places
+    line, = (line for kind, _, line in _wake(tmp_path, accepted, T0 + 60).events if kind == "interrupted_project_turn")
+    assert f"; project room answer confirmed; place reply outcome message; final words {state}; " in line
+    assert answer not in line and "fixture-room" not in line and letter not in line
+
+
+@pytest.mark.parametrize(("presence", "answer_fields", "expected"), [
+    pytest.param({"presence_outcome": "deferred", "presence_work_ref": "fixture-child"}, {},
+                 "place reply outcome deferred, work fixture-child; final words unknown", id="deferred"),
+    pytest.param({"presence_outcome": "message", "presence_result_text": "Synthetic reply words.",
+                  "presence_work_ref": "fixture-child"}, {"terminal_origin": "model_final"},
+                 "place reply outcome message, work fixture-child; final words unconfirmed", id="message-with-work"),
+    pytest.param({"presence_outcome": "message"}, {"terminal_origin": "model_final", "result": "Synthetic reply words."},
+                 "place reply outcome message; final words unconfirmed", id="legacy-result-text"),
+    pytest.param({"presence_outcome": "message", "presence_result_text": ""},
+                 {"terminal_origin": "model_final", "result": "Synthetic reply words."},
+                 "place reply outcome message; no final words", id="explicit-empty"),
+    pytest.param({"presence_outcome": "message"}, {"result": "Synthetic host notice."},
+                 "place reply outcome message; no final words selected", id="host-legacy-result"),
+    pytest.param({"presence_outcome": "tool_delivered"}, {}, "place reply outcome tool_delivered; no final words",
+                 id="tool-delivered"),
+    pytest.param({"presence_work_ref": "fixture-child",
+                  "presence_unknown_outcome": {"source": "fixture-source", "error_kind": "fixture-error"}}, {},
+                 "place reply outcome not recorded, work fixture-child, outcome unknown (source fixture-source, "
+                 "error_kind fixture-error); final words unknown", id="unknown-outcome"),
+    pytest.param({"presence_outcome": "silent", "continuation": {"child_work_ref": "fixture-child-2",
+                                                                  "initial": {"work_ref": "fixture-child-1"}}}, {},
+                 "place reply outcome silent, work fixture-child-2; no final words", id="continuation-child"),
+])
+def test_a_moved_correspondents_turn_keeps_its_recorded_place_outcome_and_work(tmp_path, presence, answer_fields, expected):
+    """A correspondent's own turn (no focus: not consciousness work) that a move took to a project and that ended
+    technically keeps the facts its earlier line gave: its recorded outcome, its owed work wherever its row keeps it
+    (``retained_turn_facts``: the stamp, else its continuation's child) and an unknown outcome's typed facts, never
+    its words, event or conversation."""
+    tid, presence = "fixturework001", dict(presence)
+    continuation = presence.pop("continuation", None)
+    event = {"source_event_id": "fixture-event", "conversation_key": "chat:fixture-account:fixture-room",
+             "provider": "chat", "account_id": "fixture-account", "conversation_id": "fixture-room", "thread_id": ""}
+    metadata = {"presence": {"event": event, "observed_text": "Synthetic words of a correspondent.",
+                             "delivery_reporting_version": 1}, **presence}
+    _promoted_turn(tmp_path, tid, metadata=metadata, source="presence",
+                   _execution_owner={"kind": "presence", "lane": "project", "executor": "worker"},
+                   **({"presence_continuation": continuation} if continuation else {}), **answer_fields)
+    line, = (line for kind, _, line in _wake(tmp_path, None, T0).events if kind == "interrupted_project_turn")
+    assert f"): provider_unavailable; project room answer unknown; {expected}; " in line
+    assert not any(private in line for private in ("Synthetic words", "Synthetic reply words", "Synthetic host notice", "fixture-event",
+                                                   "fixture-room", "fixture-account", "chat:"))
+
+
+@pytest.mark.parametrize(("fields", "named"), [
+    ({"reason_code": "billing_authority_refused", "outcome_axes": {"execution": {
+        "status": "infra_failed", "reason_code": "billing_authority_refused"}}}, "billing_authority_refused"),
+    ({"reason_code": "", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": ""}}},
+     "cause not recorded"),
+    ({"status": "cancelled", "reason_code": "", "cancel_origin": {"source": "owner_restart"}}, "owner_restart"),
+    ({"reason_code": "fixture_untyped_cause"}, None),
+    ({"status": "cancelled", "reason_code": "", "cancel_origin": {"source": "agent_tool"}}, None),
+], ids=["typed-billing", "typed-unrecorded", "technical-cancel", "untyped", "tool-cancel"])
+def test_a_moved_ending_is_technical_by_its_typed_record_never_by_a_guess(tmp_path, fields, named):
+    """A typed ``infra_failed`` end outside the named catalogues stays (its cause as recorded, or said unrecorded); a
+    technical cancel source too. An untyped cause and another actor's cancel keep their earlier event."""
+    tid = "fixturework001"
+    _promoted_turn(tmp_path, tid, **fields)
+    lines = [line for kind, _, line in _wake(tmp_path, None, T0).events if kind == "interrupted_project_turn"]
+    assert len(lines) == (named is not None)
+    if named:
+        assert f"): {named}; project room answer unknown; " in lines[0]
+    if named == "billing_authority_refused":
+        assert "; Continue refused (billing_lineage_refused); get_task_result(" in lines[0]
+
+
+@pytest.mark.parametrize(("reason", "extracted", "moved", "expected"), [
+    ("budget_exhausted", True, True, True),
+    ("deadline_local", True, True, True),
+    ("owner_requested_finalization", True, True, False),
+    ("budget_exhausted", True, False, False),
+    ("budget_exhausted", False, True, False),
+], ids=["budget", "deadline", "wrap-up", "unmoved", "without-best-effort-axis"])
+def test_a_partial_answer_at_a_hard_limit_keeps_its_cause_and_continue_refusal(
+        tmp_path, reason, extracted, moved, expected):
+    from ouroboros.outcomes import derive_loop_outcome
+
+    tid, answer = "fixturework001", "Synthetic selected answer."
+    outcome = derive_loop_outcome(answer, {"execution_status": "failed", "reason_code": reason,
+                                          "_best_effort_extracted": extracted}, {})
+    assert (outcome["outcome_axes"]["execution"]["status"] == "best_effort") == extracted
+    _promoted_turn(tmp_path, tid, placement=moved, status="completed", reason_code=reason,
+                   terminal_origin="model_final", result=answer, outcome_axes=outcome["outcome_axes"])
+    lines = [line for kind, _, line in _wake(tmp_path, None, T0).events if kind == "interrupted_project_turn"]
+    assert len(lines) == int(expected)
+    if expected:
+        assert f"): {reason}; project room answer unknown; Continue refused (hard_limit_reached); " in lines[0]
+
+
+@pytest.mark.parametrize("reason", ["provider_unavailable", "round_limit"])
+def test_a_named_moved_work_still_stands_without_a_second_copy_of_its_line(tmp_path, reason):
+    """The same root ended technically in this window and stands as a work that ended without success: the standing
+    row points at the one detailed line and reader. The transition retains the author's summary even at a round
+    limit; the next wake lists the standing row with its own reader again."""
+    tid = "fixturework001"
+    summary = "A synthetic authored summary.\nThe second line is still mine."
+    _promoted_turn(tmp_path, tid, reason_code=reason, wake_summary=summary)
+    observation = _wake(tmp_path, None, T0)
+    line, = (line for kind, _, line in observation.events if kind == "interrupted_project_turn")
+    stands, = next(section for section in observation.standing if section.kind == "fallen_work").lines
+    reader = f"get_task_result(task_id='{tid}')"
+    assert stands.startswith(f"- task {tid} ") and reader not in stands
+    assert "title, cause, Continue and reader on its interrupted project work line above" in stands
+    assert "Fixture report" not in stands and "Continue" not in stands.split("line above")[1]
+    for form in (observation.full_text(), observation.overview_text({})):
+        assert form.count("Continue ") >= 1 and stands in form and line in form
+        assert form.count(reader) == 1 and form.count(json.dumps(summary)) == 1
+    if reason == "provider_unavailable":
+        assert line.count("Continue open (provider_unavailable)") == 1
+    assert f": {reason}; " in line and "author's summary " + json.dumps(summary) in line
+    assert line in observation.overview_text({}, mine=False)
+    accepted, _ = _bind(tmp_path, observation, "fixture-wake-a")
+    later = _wake(tmp_path, accepted, T0 + 60)
+    whole, = next(section for section in later.standing if section.kind == "fallen_work").lines
+    assert "Interrupted project work" not in later.full_text() and "Fixture report" in whole
+    assert f"; cause {reason}; Continue " in whole and reader in whole
+
+
+def test_an_unreadable_project_binding_is_a_gap_and_only_that_transition_is_asked_again(tmp_path, monkeypatch):
+    """A strict binding read that fails names a gap with the work's reader, never a guessed move; only that terminal
+    leaves the accepted inventory (and its task's signature, so the unchanged-result reuse reads it again). The next
+    wake, the binding readable, names the work once; an unrelated terminal is not repeated."""
+    from ouroboros import projects_registry
+
+    tid = "fixturework001"
+    _promoted_turn(tmp_path, tid)
+    _write(tmp_path, "neighbour", status="completed", ts=_iso(T0 - 200), updated_at=_iso(T0 - 40),
+           description="Synthetic neighbour work")
+    original = projects_registry.project_binding_for_task
+
+    def unreadable(root, task_id, *, strict=False, **kwargs):
+        if strict and task_id == tid:
+            raise OSError("fixture: bindings unreadable")
+        return original(root, task_id, strict=strict, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(projects_registry, "project_binding_for_task", unreadable)
+        first = _wake(tmp_path, None, T0)
+    assert "interrupted_project_turn" not in [kind for kind, _, _ in first.events]
+    gap, = (gap for gap in first.gaps if gap.startswith(f"project binding of {tid} unreadable (OSError)"))
+    assert gap.endswith(f"get_task_result(task_id='{tid}')")
+    assert gap in first.full_text() and gap in first.overview_text({}, mine=False)
+    state = first.boundary["transitions"]
+    assert not any(key.startswith(f"terminal:{tid}:") for key in state["inventory"][tid])
+    assert tid not in state["signatures"] and "neighbour" in state["signatures"]
+    assert "Synthetic neighbour work" in first.full_text()
+    accepted, _ = _bind(tmp_path, first, "fixture-wake-a")
+    second = _wake(tmp_path, accepted, T0 + 60)
+    named = [line for kind, _, line in second.events if kind == "interrupted_project_turn"]
+    assert len(named) == 1 and f"({tid}) in \"Fixture project\"" in named[0]
+    assert "Synthetic neighbour work" not in second.full_text()
+    assert not any(gap.startswith("project binding of") for gap in second.gaps)
+    accepted, _ = _bind(tmp_path, second, "fixture-wake-b")
+    assert "Interrupted project work" not in _wake(tmp_path, accepted, T0 + 120).full_text()
+
+
+def _telegram_fixture(ident, text, *, account="47", room="-620", thread="", actor=52, **message):
+    """A place row as ``presence_runner._log_dialogue`` stores the telegram-bot (0.13.1) ``parse_telegram_update``
+    event of a group: its actor and message facts with every key that producer always writes."""
+    sent = int(T0 - 100 + ident)
+    return {"ts": _iso(T0 - (100 - ident)), "direction": "in", "chat_id": 803, "source": "presence:telegram",
+            "text": text, "context_source_ref": {"kind": "chat_row"},
+            "transport": {"provider": "telegram", "account_id": account, "conversation_id": room, "thread_id": thread,
+                          "actor": {"platform": "telegram", "platform_actor_id": str(actor), "username": "",
+                                    "first_name": "A", "last_name": "", "language_code": "", "is_bot": False},
+                          "message": {"event_kind": "message", "message_id": ident, "sent_at_epoch": sent,
+                                      "sent_at": _iso(sent), "reply_to_message_id": None, "attachments": [],
+                                      **message}}}
+
+
+def _telegram_reply(parent):
+    transport = parent["transport"]
+    message, actor = transport["message"], transport["actor"]
+    return {"message_id": message["message_id"], "date": message["sent_at_epoch"], "text": parent["text"],
+            "from": {"id": int(actor["platform_actor_id"]), "is_bot": False, "first_name": actor["first_name"]},
+            "chat": {"id": int(transport["conversation_id"])}}
+
+
+def _read_wake_ref(root, line):
+    import re
+
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    ref = json.loads(re.search(r"memory_read\(source_ref=(\{[^\n]*?\})\)", line)[1])
+    return _memory_read(ToolContext(repo_dir=root, drive_root=root, task_id="wakereader001", current_chat_id=1),
+                        source_ref=ref)
+
+
+def test_wake_reuses_a_listed_reply_parent_but_keeps_the_selection_and_its_row(tmp_path, monkeypatch):
+    body = "Начало принадлежит автору. " + " Original plain text." * 150
+    parent = _telegram_fixture(1, body)
+    reply = _telegram_fixture(2, "This answer is independent.", actor=54, reply_to_message_id=1,
+                              reply_to_message=_telegram_reply(parent), quote={"text": "Начало принадлежит автору."})
+    unique = "ONE UNIQUE MESSAGE. " + "Unique not repeated. " * 200 + " ITS END."
+    _chat(tmp_path, parent, reply, _telegram_fixture(3, unique))
+    full = _wake(tmp_path, None, T0).full_text()
+    line = next(line for line in full.splitlines() if "same words are shown above" in line)
+    assert "Original plain text" not in line and "Quotes from it: \"Начало принадлежит автору.\"" in full
+    assert full.count(body) == 1 and unique in full and "This answer is independent." in full
+    assert body in _read_wake_ref(tmp_path, line)
+    with monkeypatch.context() as patch:
+        patch.setattr(wake.WakeMessageViews, "presentation", lambda *_: {})
+        old = _wake(tmp_path, None, T0).full_text()
+    before, after = len(old.encode()), len(full.encode())
+    print(f"Telegram + unique message UTF-8: {before} -> {after}; unique {len(unique.encode())} bytes unchanged")
+    assert old.count(body) == 2 and after < before
+
+
+@pytest.mark.parametrize("difference", ["account", "room", "thread", "author", "words", "entities", "date", "edited",
+                                         "revised-same-text", "reply-forward", "reply-caption", "no-row", "later-row",
+                                         "no-reader", "own"])
+def test_wake_keeps_reply_parent_when_its_full_same_projection_is_unproved(tmp_path, difference):
+    parent = _telegram_fixture(1, "Full reply parent remains unless proven identical. " * 12)
+    facts = _telegram_reply(parent)
+    reply = _telegram_fixture(2, "Response", actor=54, reply_to_message_id=1, reply_to_message=facts)
+    if difference in {"account", "room", "thread"}:
+        reply["transport"][{"account": "account_id", "room": "conversation_id", "thread": "thread_id"}[difference]] = "123"
+    elif difference == "author":
+        facts["from"]["id"] = 555
+    elif difference == "words":
+        facts["text"] += " A revised condition."
+    elif difference == "date":
+        facts["date"] -= 1
+    elif difference == "entities":
+        facts["entities"] = [{"type": "bold", "offset": 0, "length": 1}]
+    elif difference == "edited":
+        parent["transport"]["message"]["event_kind"] = "edited_message"
+    elif difference == "reply-forward":  # a field ``_reply_context`` copies and this row does not show
+        facts["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Fixture"}
+    elif difference == "reply-caption":
+        facts["caption"] = facts.pop("text")
+    elif difference == "no-reader":
+        parent["ts"] = ""
+    elif difference == "own":
+        parent["transport"]["actor"]["platform_actor_id"] = parent["transport"]["account_id"]
+        facts["from"]["id"] = int(parent["transport"]["account_id"])
+    preceding = [] if difference in {"no-row", "later-row"} else [parent]
+    following = [parent] if difference == "later-row" else []
+    if difference == "revised-same-text":
+        following = [{**parent, "ts": _iso(T0 - 5), "transport": {**parent["transport"], "message": {
+            **parent["transport"]["message"], "event_kind": "edited_message"}}}]
+    _chat(tmp_path, *preceding, reply, *following)
+    text = _wake(tmp_path, None, T0).full_text()
+    words = facts.get("text") or facts["caption"]
+    assert "same words are shown above" not in text
+    assert any(words.strip() in line for line in text.splitlines() if "Replies to message 1" in line)
+
+
+def test_wake_keeps_a_short_reply_parent_whose_reader_would_be_longer(tmp_path):
+    """A listed parent of a few words: its reader would be longer than the words, so they stay inline."""
+    parent = _telegram_fixture(1, "Да, ок.")
+    reply = _telegram_fixture(2, "Response", actor=54, reply_to_message_id=1, reply_to_message=_telegram_reply(parent))
+    _chat(tmp_path, parent, reply)
+    text = _wake(tmp_path, None, T0).full_text()
+    assert "same words are shown above" not in text
+    assert any('"Да, ок."' in line for line in text.splitlines() if "Replies to message 1" in line)
+
+
+def _red_issue_fixture(body, *, bot=True, action="observed", chat=903, kind="issue", writer="40"):
+    """A place row as the github connector (0.2.0, ``gh_presence.events.make_event``) reports an issue the post-merge
+    bot opened: its first observed words, or (``edited``) a revision whose editor GitHub's records leave unknown, its
+    words' origin then reported as their first author's (``word_origin``). The dispatch snapshots its verified App
+    writer separately from the installation account (``connector_identity``, then ``presence_runner._log_dialogue``)."""
+    author = {"platform": "github", "platform_actor_id": "91", "username": "fixture-bot[bot]",
+              "display_name": "fixture-bot[bot]", "is_bot": bot}
+    edited = action == "edited"
+    raw = {"title": "Synthetic issue", "body": body, "number": 11,
+           "user": {"login": author["username"], "id": 91, "type": "Bot" if bot else "User"}}
+    message = {"kind": kind, "action": action, "revision": 2 if edited else 1, "raw": raw, "original_author": author,
+               "sent_at": _iso(T0 - 900), **({"edited_at": _iso(T0 - 60), "forward_origin": {"sender_user": {
+                   "id": "91", "username": author["username"], "display_name": author["display_name"]}}}
+                                              if edited else {})}
+    return {"ts": _iso(T0 - 50), "chat_id": chat, "source": "presence:github", "direction": "in",
+            "text": "Synthetic issue\n\n" + body, "context_source_ref": {"kind": "chat_row"},
+            "transport": {"provider": "github", "account_id": "gh1." + b"https://example.test".hex() + ".app.12.installation.23",
+                          "identity": {"sends_as": {"id": writer, "label": "fixture-writer[bot]", "kind": "bot"}},
+                          "conversation_id": "repo.23", "thread_id": "issue.11", "message": message,
+                          "actor": {"platform": "github", "attribution": "unknown"} if edited else author}}
+
+
+@pytest.mark.parametrize("action", ["observed", "edited"])
+def test_wake_removes_only_the_ordered_red_ids_and_keeps_other_machine_facts(tmp_path, monkeypatch, action):
+    """The post-merge bot's issue lists each test once as words and once in its machine record (``issue_body``). In its
+    first words or in a revision whose editor is unknown, the wake keeps the words, every other machine field and the
+    reported word origin, and points at the whole row instead of the record's copy of the list."""
+    from scripts.post_merge_routing import issue_body
+
+    ids = [f"tests/test_synthetic.py::test_fixture_{i:03d}[{'param' * 12}]" for i in range(259)]
+    ids[1] = "tests/test_synthetic.py::test_sample[<value>]"  # a literal `<` inside the ID's own code span
+    block = {"base": "0" * 40, "format": 1, "ids": ids, "kind": "unattributed", "os": "linux"}
+    body = issue_body(block, head="f" * 40, run_url="https://example.test/runs/1")
+    row = _red_issue_fixture(body, action=action)
+    unique = "Completely different GitHub issue. " + "One-only body. " * 300
+    _chat(tmp_path, row, _red_issue_fixture(unique, chat=904))
+    full = _wake(tmp_path, None, T0).full_text()
+    assert unique in full and '"base": "' + "0" * 40 + '", "format": 1, "kind": "unattributed", "os": "linux"}' in full
+    assert all(full.count(f"- `{nodeid}`") == 1 for nodeid in ids) and '"ids": [' not in full
+    line = next(line for line in full.splitlines() if "repeats the visible list in order" in line)
+    assert "whole block" in line and "bot" not in line.lower()  # nothing said about who wrote the revision
+    assert ("Reported text origin: " in full) is (action == "edited")  # the connector's own fact, kept
+    assert "Synthetic issue" in _read_wake_ref(tmp_path, line)
+    from ouroboros.chat_chain import context_address, recorded_context
+
+    assert json.loads(recorded_context(tmp_path, context_address(row))[1])["transport"]["message"]["raw"]["body"] == body
+    with monkeypatch.context() as patch:
+        patch.setattr(wake.WakeMessageViews, "presentation", lambda *_: {})
+        old = _wake(tmp_path, None, T0).full_text()
+    before, after = len(old.encode()), len(full.encode())
+    print(f"GitHub {action} 259 ids + unique issue UTF-8: {before} -> {after}; unique {len(unique.encode())} bytes unchanged")
+    assert '"ids": [' in old and after < before and full.startswith(old[:old.index('"ids": [')])
+
+
+@pytest.mark.parametrize("difference", ["not-bot", "own", "own-observed", "own-editor", "no-identity", "unknown-author",
+                                         "comment", "words", "order", "multiplicity", "only-prose", "two-blocks",
+                                         "duplicate-key", "compact-writer", "number-spelling", "missing-reader",
+                                         "malformed-action", "hidden-comment", "html-block", "inline-details", "fence",
+                                         "angle-suffix", "angle-prose"])
+def test_wake_keeps_the_original_machine_block_without_a_matching_visible_list(tmp_path, difference):
+    """Ids long enough that the reference would be shorter: each difference alone keeps the block."""
+    from scripts.post_merge_routing import machine_block
+
+    ids = [f"tests/test_fixture.py::case_{index}[{'p' * 150}]" for index in (1, 2)]
+    prose = "Names already mentioned: " + ", ".join(ids)
+    if difference == "angle-prose":  # a `<` in prose code words is no bullet's ID: unproved, keeps the block
+        prose += "\nrun `<value>` before the list"
+    display = ids[::-1] if difference == "order" else ids + ids[:1] if difference == "multiplicity" else ids
+    machine = machine_block({"format": 1, "ids": ids, "kind": "unattributed"})
+    # A multiline comment, a raw HTML block or a fence around the list's own paragraph: nothing proves it shown.
+    wrap = {"hidden-comment": ("<!--\n\n", "\n\n-->"), "html-block": ("<details>\n\n", "\n\n</details>"),
+            "inline-details": ("Details: <details>\n\n", "\n\nEnd </details>"),
+            "fence": ("```text\n\n", "\n\n```")}.get(difference, ("", ""))
+    if difference == "duplicate-key":
+        machine = machine.replace('"ids":', '"ids": [], "ids":')
+    elif difference == "compact-writer":  # the same record by another writer's spacing
+        machine = machine.replace(", ", ",").replace(": ", ":")
+    elif difference == "number-spelling":
+        machine = machine.replace('"format": 1', '"format": 1.00')  # a spelling json.dumps never writes
+    angle = " <outside-the-id>" if difference == "angle-suffix" else ""  # after the closing backtick: unproved
+    listed = wrap[0] + "\n".join(f"- `{n}`{angle}" for n in display) + wrap[1]
+    body = (prose + "\n\n" + ("" if difference == "only-prose" else listed + "\n\n")
+            + (machine + "\n\n" if difference == "two-blocks" else "") + machine)
+    row = _red_issue_fixture(body, bot=difference != "not-bot", action="observed" if difference == "own-observed" else "edited",
+                             kind="comment" if difference == "comment" else "issue",
+                             writer="91" if difference in {"own", "own-observed"} else "40")
+    if difference == "missing-reader":
+        row["chat_id"] = "903"
+    elif difference == "malformed-action":  # a connector's stored value the view cannot hash: whole, never a crash
+        row["transport"]["message"]["action"] = ["edited"]
+    elif difference == "words":  # a row whose text is not the object's words (a connector's placeholder)
+        row["text"] = "[GitHub structured observation: issue]\n" + body
+    elif difference == "own-editor":  # The foreign bot opened the issue, but the connector names my app as its editor.
+        row["transport"]["actor"] = {"platform": "github", "platform_actor_id": "40", "is_bot": True}
+    elif difference == "no-identity":  # A retained dispatch may predate the connector's sending identity snapshot.
+        del row["transport"]["identity"]
+    elif difference == "unknown-author":  # The connector knows the object's author was a bot, but not its numeric ID.
+        author = row["transport"]["message"]["original_author"]
+        del author["platform_actor_id"]
+        author["attribution"] = "unknown"
+        del row["transport"]["message"]["raw"]["user"]["id"]
+    _chat(tmp_path, row)
+    shown = _wake(tmp_path, None, T0).full_text()
+    assert "repeats the visible list in order" not in shown and machine in shown
+
+
+@pytest.mark.parametrize("width", [2, 150])
+def test_wake_removes_a_machine_list_only_where_its_reference_is_shorter(tmp_path, width):
+    """The producer's own body (``issue_body``): two short ids stay whole, as the reader would be longer; the same
+    list of long ids is replaced by it."""
+    from scripts.post_merge_routing import issue_body
+
+    ids = [f"tests/test_fixture.py::case_{index}[{'p' * width}]" for index in (1, 2)]
+    body = issue_body({"format": 1, "ids": ids, "kind": "unattributed", "os": "linux"}, head="f" * 40,
+                      run_url="https://example.test/runs/1")
+    _chat(tmp_path, _red_issue_fixture(body))
+    shown = _wake(tmp_path, None, T0).full_text()
+    assert ("repeats the visible list in order" in shown) is (width == 150)
+    assert all(shown.count(f"- `{nodeid}`") == 1 for nodeid in ids)
 
 
 def test_terminals_no_chat_row_announced_reach_the_next_wake_once(tmp_path):

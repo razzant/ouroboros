@@ -497,8 +497,13 @@ def _vary_reviews(env, monkeypatch, **_kw):
     from ouroboros import review_ledger, review_price, reviewer_slot_config
     settled = {"review-1": {"status": "ok", "ts": "2026-10-29T08:00:00+00:00", "cost_usd": 0.4321}}
     price = review_price.ReviewPrice(usd=0.4321, reviews=2, low=0.21, high=0.65)
+
+    class _Seats(dict):  # a coherent return table: every pair the fixture's seats ask answers with their price
+        def get(self, _pair, default=None):
+            return price
+
     monkeypatch.setattr(reviewer_slot_config, "reviewer_slot_last_executions", lambda: settled)
-    monkeypatch.setattr(review_price, "review_price", lambda *_a, **_kw: price)
+    monkeypatch.setattr(review_price, "review_price_table", lambda *_a, **_kw: _Seats())
     for task in ("another-task", "other-task"):
         review_ledger.write_record(env.drive_root, {"record_id": f"rv-{task}", "state": "settled", "task_id": task,
                                                     "root_task_id": task, "surface": "commit_gate",

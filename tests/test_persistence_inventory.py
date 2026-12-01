@@ -1058,7 +1058,8 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # still writes before-<n> and after-<n> under the existing inventory row.
 # 530 -> 531: ``archive/*.json``, the legacy bindings file the boot import archived by its digest
 # (``store_bindings._archive``, the ``archive/**`` row).
-EXPECTED_SCAN_PATHS = 531
+# 531 -> 532: the published review price hint ``state/review_price_table.*.json`` (``review_price``), its own row.
+EXPECTED_SCAN_PATHS = 532
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

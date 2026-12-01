@@ -3,7 +3,7 @@
 A wake-up is an ordinary Main turn nobody typed: ``prompts/CONSCIOUSNESS.md`` is its USER message (system prompt,
 memory and tools are Main's own, owner decision В15). ``observe_wake`` captures, with no count cut or category
 priority, what happened since the last ACCEPTED wake: chat-chain positions in append order (people's words by
-producer provenance, each row whole under its host-known author and exact address; runner failures; the rows that
+provenance, full words except proved repeats, with author and exact address; runner failures; the rows that
 announce a transition), the transitions task results record, by identity, announced or not (a task's terminal, a
 card's closed state: an orphan sweep, a lost ``task_done``, an expired card), and the memory journal records after the
 accepted sequence (``memory_inventory.memory_changes``), other foci's changed knowledge pages (``knowledge_versions``),
@@ -29,6 +29,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.consciousness_authority import (CONSCIOUSNESS_CATEGORY, CONSCIOUSNESS_INITIATOR, WAKE_CAUSE_OWN_CLOCK,
                                                WORK_KIND_CONSCIOUSNESS, disabled_tools_for, is_consciousness_origin,
                                                normalize_level, runtime_mode_cap_for)
+from ouroboros.consciousness_observation_views import (INTERRUPTED_PROJECT_TURN, ProjectMoveUnreadable,
+                                                       WakeMessageViews, interrupted_project_turn)
 from ouroboros.consciousness_standing import (StandingFacts, StandingSection, _answered_card_line, _card_line,
                                               _clip_preview, _closed_card_line, _parse_iso, outstanding_cards,
                                               standing_sections)
@@ -354,6 +356,7 @@ _KIND_WORDS = {  # (one, many)
     "direct_turn": ("own direct turn ended (counted, not listed: its exchange is the dialogue itself)",
                     "own direct turns ended (counted, not listed: their exchange is the dialogue itself)"),
     "direct_turn_summary": ("own direct turn ended, listed", "own direct turns ended, listed"),
+    INTERRUPTED_PROJECT_TURN: ("interrupted project work from a conversation", "interrupted project works from conversations"),
     "task_error": ("task runner failure", "task runner failures"),
     "card_state": ("card closed unanswered", "cards closed unanswered"),
     "outstanding_card": ("outstanding card", "outstanding cards"),
@@ -389,17 +392,20 @@ def _presence_failure(result: Dict[str, Any]) -> bool:
 
 def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any]],
                 rooms: Any, projects: Dict[str, str], now: float, *, when: str = "", accounts: Any = None,
-                attention: Optional[Dict[str, Any]] = None) -> str:
+                attention: Optional[Dict[str, Any]] = None, views: Optional[WakeMessageViews] = None) -> str:
     """One chat-row event, or (``when`` given) a task terminal read from its result. ``attention``: a place arrival's
     heard decision (``place_arrivals.heard_attention``), said beside it; absent says nothing."""
     stamp = _parse_iso(row.get("ts"))
     when = when or (ago_text(now - stamp) if stamp is not None else "at an unknown time")
     task_id = str(row.get("task_id") or "")
-    if kind in {"owner_message", "correspondent_message", "agent_note"}:  # under the author the host knows now, words never cut
+    if kind in {"owner_message", "correspondent_message", "agent_note"}:  # host-known author; only proved copies may yield
         heard = (f" (heard: {attention.get('reason') or 'reason not recorded'}"
                  + (f"; given to {attention['recipient']}" if attention.get("recipient") else "") + ")") if attention else ""
-        words = render_memory_row(row_address(row), row, author=row_author(row, owner_accounts=accounts),
-                                  indent="  ", model_reply=True)
+        author = row_author(row, owner_accounts=accounts)
+        presentation = (views.presentation(row) if views is not None and kind == "correspondent_message"
+                        and author["kind"] != "ouroboros" else {})
+        words = render_memory_row(row_address(row), row, author=author,
+                                  indent="  ", model_reply=True, **presentation)
         return f"- {_KIND_WORDS[kind][0].split(' (counted', 1)[0]} in {rooms.label(row)}, {when}{heard}: {words}"
     if kind == "correspondent_reaction":  # who acted, the gesture and its target, in the host's words
         transport = row.get("transport") if isinstance(row.get("transport"), dict) else {}
@@ -523,8 +529,9 @@ def _transitions_since(transitions: Dict[str, Dict[str, Dict[str, Any]]], accept
 
 
 def _transition_line(fact: Dict[str, Any], results: Dict[str, Dict[str, Any]], rooms: Any,
-                     now: float, projects: Dict[str, str]) -> Tuple[str, str]:
-    """``(kind, line)`` for one canonical transition."""
+                     now: float, projects: Dict[str, str], *, root: Optional[pathlib.Path]) -> Tuple[str, str]:
+    """``(kind, line)`` for one canonical transition; ``root`` None leaves a project move unasked (its binding read
+    failed: ``ProjectMoveUnreadable`` from the asking call)."""
     kind, task_id, stamp = fact["kind"], fact["task_id"], fact["stamp"]
     ago = ago_text(now - stamp) if stamp is not None else "at an unknown time"
     if kind == "card_answer":
@@ -538,6 +545,8 @@ def _transition_line(fact: Dict[str, Any], results: Dict[str, Dict[str, Any]], r
         return kind, _card_line(task_id, fact["quiz_id"], block, now=now, owner_wait=wait, closed=closed)
     result = results.get(task_id) or {}
     when = ago if fact["proven"] or stamp is None else f"completion time not recorded (last updated {ago})"
+    if root is not None and (line := interrupted_project_turn(root, task_id, result, projects, when)):
+        return INTERRUPTED_PROJECT_TURN, line
     if result.get("_is_direct_chat") and not _presence_failure(result):
         kind = "direct_turn_summary" if result.get("wake_summary") or _continue_open(result, task_id) else "direct_turn"
     return kind, _event_line(kind, {"task_id": task_id}, results, rooms, projects, now, when=when)
@@ -630,7 +639,7 @@ class WakeObservation:
     def overview_text(self, source: Dict[str, Any], *, mine: bool = True) -> str:
         """Composition, window, coverage and the exact pointer; ``mine`` adds my human's card answers whole (their
         other words are in my view) and the standing sections whole, which the bare pointer folds to each section's
-        count and the kind of its rows at the source. Nothing else."""
+        count and the kind of its rows at the source. Every fitting form keeps the one-time project interruption lines."""
         lines = [self.trigger] if self.trigger else []
         lines.append(
             "The complete observation of this wake does not fit this request beside the tools and the "
@@ -647,7 +656,9 @@ class WakeObservation:
             "priority order.")
         own = [line for kind, _offset, line in self.events if kind == "card_answer"]
         if mine and own:
-            lines += ["My human's card answers in this window, whole (every other event stays at the source):", *own]
+            lines += ["My human's card answers in this window, whole:", *own]
+        if interrupted := [line for kind, _offset, line in self.events if kind == INTERRUPTED_PROJECT_TURN]:
+            lines += ["Project work from conversations that ended technically in this window:", *interrupted]
         lines += self._standing_lines() if mine else [
             f"{section.title} ({len(section.lines)}): rows of kind {section.kind} at the source" for section in self.standing]
         return "\n" + "\n".join(lines)
@@ -762,7 +773,21 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
     except Exception as exc:
         heard = {}
         gaps.add(f"place attention unreadable: {type(exc).__name__}")
-    events, announced = [], set()
+    events, announced, views = [], set(), WakeMessageViews(chat_rows)
+    named, unasked = set(), {}  # tasks an interrupted project work line names; transitions whose move is unknown
+
+    def transition(key: str, fact: Dict[str, Any]) -> Tuple[str, str]:
+        try:
+            kind, line = _transition_line(fact, results, rooms, now, projects, root=root)
+        except ProjectMoveUnreadable as exc:
+            unasked[key] = fact["task_id"]
+            gaps.add(f"project binding of {fact['task_id']} unreadable ({exc}): whether a move took it is asked "
+                     f"again by the next wake; get_task_result(task_id='{fact['task_id']}')")
+            kind, line = _transition_line(fact, results, rooms, now, projects, root=None)
+        if kind == INTERRUPTED_PROJECT_TURN:
+            named.add(fact["task_id"])
+        return kind, line
+
     for offset, row in chat_rows:
         kind = _row_kind(row, accounts)
         if not kind:
@@ -782,7 +807,7 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
             # written late under an older stamp) is still new to this position: at least once.
             fact = fresh.setdefault(key, facts[key])
             announced.add(key)
-            kind, line = _transition_line(fact, results, rooms, now, projects)
+            kind, line = transition(key, fact)
             events.append((kind, offset, line))
             continue
         result = results.get(str(row.get("task_id") or "")) or {}
@@ -790,11 +815,18 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
             listed = result.get("wake_summary") or _continue_open(result, str(row.get("task_id") or ""))
             kind = "direct_turn_summary" if listed else "direct_turn"
         events.append((kind, offset, _event_line(kind, row, results, rooms, projects, now, accounts=accounts,
-                                                 attention=heard.get(offset))))
+                                                 attention=heard.get(offset), views=views)))
     for key, fact in sorted(((key, fact) for key, fact in fresh.items() if key not in announced),
                             key=lambda item: (item[1]["stamp"] is None, item[1]["stamp"] or 0.0, item[0])):
-        kind, line = _transition_line(fact, results, rooms, now, projects)
+        kind, line = transition(key, fact)
         events.append((kind, None, line))
+    if unasked and isinstance(state, dict):
+        # Only those transitions stay new: out of the accepted inventory, and their tasks' signatures dropped so the
+        # unchanged-result reuse fetches them again; every other key of the task stays accepted.
+        for key, task_id in unasked.items():
+            state["inventory"][task_id] = [known_key for known_key in state["inventory"].get(task_id, ())
+                                           if known_key != key]
+            (state.get("signatures") or {}).pop(task_id, None)
     memory_boundary = accepted.get("memory")
     knowledge_boundary = accepted.get("knowledge")
     if not source_unreadable:
@@ -807,7 +839,8 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
             window["memory"] = memory_window
         changes, knowledge_boundary = knowledge_changes(root, knowledge_boundary, gaps)
         events.extend(changes)
-    standing = standing_sections(StandingFacts(root=root, now=now, registry=registry, clock=clock), gaps)
+    standing = standing_sections(StandingFacts(root=root, now=now, registry=registry, clock=clock,
+                                               named_above=frozenset(named)), gaps)
     trigger = _trigger_line(reason)
     chat_boundary = window.get("boundary") or {key: accepted[key] for key in CHAT_BOUNDARY_KEYS if key in accepted}
     state_to_accept = {**chat_boundary, **({"transitions": state} if isinstance(state, dict) else {}),
