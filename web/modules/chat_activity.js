@@ -1304,9 +1304,11 @@ export function syncCandidateRemainderItem(record, detail) {
     const same = previous && JSON.stringify(previous.remainderFact) === JSON.stringify(fact);
     const full = candidateRemainderBody(detail, fact);
     const fullRef = fact.snapshot_at ? String(fact.task_id || detail.task_id || record.groupId) : '';
-    const body = fact.state === 'known' && fact.count === 0 ? '' : full
-        ?? (same && !previous.truncated ? previous.body : null)
-        ?? remainderPreview(fact, fullRef, Boolean(same && previous.fetchedFull));
+    // Read on demand once, the list stays a line its reader opens: a later detail of the same observation, compact or
+    // full, keeps the count as the closed line's words and leaves the line open or closed as it was.
+    const read = Boolean(same && previous.fetchedFull);
+    const body = fact.state === 'known' && fact.count === 0 ? '' : read ? remainderPreview(fact, fullRef, true)
+        : full ?? (same && !previous.truncated ? previous.body : null) ?? remainderPreview(fact, fullRef, false);
     if (!body) {
         if (index < 0) return false;
         record.items.splice(index, 1);
@@ -1317,7 +1319,7 @@ export function syncCandidateRemainderItem(record, detail) {
         body, fullBody: body, bodyFormat: 'text', receipt: true, count: 1, ts: '', sourceTs: String(detail.ts || ''),
         dedupeKey: key, lineKey: `candidate-remainder-${String(record.groupId).replace(/[^A-Za-z0-9_-]/g, '-')}`,
         remainderFact: fact, fullField: 'candidate_remainder', fullRef,
-        truncated: full === null && Boolean(fullRef) && !(same && !previous.truncated),
+        truncated: read || (full === null && Boolean(fullRef) && !(same && !previous.truncated)),
         fetchedFull: same ? previous.fetchedFull : '', fullReadError: same ? previous.fullReadError : '' };
     if (index < 0) record.items.push(item);
     else Object.assign(record.items[index], item);

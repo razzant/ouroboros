@@ -74,8 +74,8 @@ test('bounded terminal fact loads all exact paths from the existing task detail,
 });
 
 // A list read on demand: until it is read the closed line says how many paths wait and what reads them (Show full, the
-// line's own command); once read and kept, the line keeps the count alone and its Details unfolds the paths in place.
-// No hint names the old Expand (review W5).
+// line's own command); once read and kept, the line keeps the count alone, also when the same observation arrives
+// whole later, and its Details unfolds the paths in place. No hint names the old Expand (review W5, W8).
 test('read once, the closed line keeps its count and stops asking to be read', () => {
     const compact = { state: 'known', count: 2, paths_omitted: 2, task_id: 'owning-root',
         snapshot_at: '2026-10-25T12:00:00Z', baseline_hash: 'baseline' };
@@ -89,8 +89,10 @@ test('read once, the closed line keeps its count and stops asking to be read', (
         assert.match(line(), /2 recorded file paths are not loaded\.\n\nShow full reads the saved file list\./);
         assert.match(line(), /class="chat-live-line-expand-label">Show full</);
         record.items[0].fetchedFull = readCandidateRemainder(record.items[0], source);  // the read chat.js makes
-        for (const when of ['read', 'a later compact frame']) {
-            if (when !== 'read') syncCandidateRemainderItem(record, detail(compact));
+        // The card's own read of the same observation may answer later, whole: it unfolds nothing (review W8).
+        const later = { 'the same full detail': { ...detail(compact), ...source }, 'a later compact frame': detail(compact) };
+        for (const when of ['read', 'the same full detail', 'a later compact frame']) {
+            if (when !== 'read') syncCandidateRemainderItem(record, later[when]);
             assert.match(line(), /2 recorded file paths\.</, when);
             assert.doesNotMatch(line(), /not loaded|reads the saved file list|Expand/, when);
             assert.match(line(), /class="chat-live-line-expand-label">Details</, when);
