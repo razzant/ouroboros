@@ -1752,22 +1752,29 @@ so with the ring and the word (`Stop asked, not confirmed`, `Stopping`) and `Che
 
 ### List editors
 
-A list editor is a section where the owner adds and edits entries in place: setup's roster and
-keys, an MCP server's headers. Settings draws a list as heads (§7 “Settings”).
+A list editor adds and edits entries in place: setup's roster and keys, an MCP server's headers.
+Settings draws a list as heads (§7 “Settings”).
 
-- A new entry, added from its group's header (§6), appears at the end of its own group, is
-  scrolled into view (the shortest distance, without animation) and takes the caret in its
-  first field; one saved from its own page is revealed in its list the same way. Remove hands
-  the caret to the entry now in its place (the next, else the previous), or to the add action
-  once the group is empty, never to the page.
-- A freshly added entry is an invitation, not an error: where a list validates in the browser
-  (setup's roster) it shows a neutral hint in its meta line until the owner tries to save; the
-  error then names the entry and stands beside it (tinted with the status pair, never dimmed),
-  the section-level line its summary, and an entry added later is an invitation again.
-- A per-entry on/off switch is a `.ui-switch` closing that entry's head and acts at once (a
-  `.ui-checkbox` in setup's form), with its own accessible name and target. An entry switched
-  off is not dimmed, locked or removed: it stays editable and keeps its own status, and the
-  switch never merges into the availability axis beside it.
+- A new entry, added from its group's header (§6), joins the end of its group, is scrolled into
+  view (the shortest distance, without animation) and takes the caret in its first field; one
+  saved from its own page is revealed in its list the same way. Remove hands the caret to the
+  entry now in its place (the next, else the previous), or to Add once the group is empty,
+  never to the page.
+- A fresh entry is an invitation, not an error: where a list validates in the browser (setup's
+  roster) it shows a neutral hint in its meta line until the owner tries to save; the error then
+  names the entry and stands beside it (tinted, never dimmed, §6), the section-level line its
+  summary, and an entry added later is an invitation again.
+- A per-entry on/off is a `.ui-switch` closing its head (a `.ui-checkbox` in setup's form), with
+  its own accessible name and target. An entry switched off is not dimmed, locked or removed:
+  it stays editable with its own status, and the switch never merges into the availability
+  axis beside it.
+- Which entries hold a role (Settings › Agents › Reviewers) is its own view, there even when
+  none does: they stand without a switch, one that is off says `Off`, under how many take part
+  now and one action. It opens one choice over every entry, those on top, each part in list
+  order: a head is its check's label and opens nothing, a press moves no row, and one taken out
+  stays on top for the visit. Its bar (count, Cancel, Save) floats over the rows; Save writes
+  the changed marks alone, once, into the list as it stands; a failure or a declined question
+  keeps the choice.
 
 ### Reviews inside task cards
 
@@ -3379,9 +3386,8 @@ screen's working area, so that edge is on screen.
 **A row is a question with its current answer, and a setting has one row** (§6); its one line says what it
 means and what a change did, and a paragraph waits behind `More`; before its value is first read the line says
 Reading… (Could not be read after a failed read) and the control waits. Settings is a section with pages (§10): its
-list is search, Ouroboros's card and groups of navigation rows (§10), each a page's name over its current answer;
-the list and an open page stand together, and a page is always open, Models the first time and later the last
-one. A row opens its page or is a door: what lives elsewhere (a Dashboard page beside its live state, Main's
+list is search, Ouroboros's card and groups of navigation rows, each a page's name over its current answer. A row
+opens its page or is a door: what lives elsewhere (a Dashboard page beside its live state, Main's
 composer) shows its value here and leads there with ↗; its accessible name names the destination. A list of entries (agents, MCP servers, keys, fallbacks)
 is heads: a press opens the entry's page, Add an unsaved one. The card speaks in Ouroboros's voice: what it has
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
@@ -3398,8 +3404,8 @@ value is written when its field is left, and its line says `Saved`, the value it
 secret: `Saved` alone). A change that waits says when in that line, as the server answers: from the next model
 call or wake, to new tasks, after restart, on the local model's restart; while a restart waits the row shows both
 values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
-network, turning automatic grants on and a removal ask first. An editor of several fields and the owner's rules
-keep their own Save.
+network, turning automatic grants on and a removal ask first. An editor of several fields, a choice of several
+entries (§5) and the owner's rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this

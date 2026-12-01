@@ -21,6 +21,13 @@ html[data-layout="docked"] .settings-page { overflow-y: scroll; }
 .settings-home { container: settingsrail / inline-size; }
 /* A page is the box its content measures (the pane: 493 px at the owner's window), never the window. */
 .settings-page { container: settingspane / inline-size; }
+/* Where a page may pin a part of its own, from the level's top: clear of the scroller's fade and, under a floating band,
+   of the band, so the part is whole and takes its presses. Each rule that sets the level's top padding says it again
+   (--settings-pad-top), since a sticky part's inset counts from below it (web/tests/settings_paths.test.js). */
+.settings-page {
+    --settings-pad-top: var(--space-2);
+    --settings-pin-top: var(--edge-length);
+}
 html[data-layout="stack"] .settings-page { padding-inline: 12px; }
 .settings-levels > .settings-page { grid-area: 1 / 1; }
 .settings-page[hidden] { display: none; }
@@ -46,8 +53,8 @@ html[data-layout="stack"] .settings-page { padding-inline: 12px; }
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) { position: absolute; inset: 0 0 auto; z-index: 2; }
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell > .settings-home { margin-top: var(--page-header-row-h); }
     /* A page's first card stands on the line of the list's first row (ui.css --section-top), under the band. */
-    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell .settings-page { padding-top: calc(var(--page-header-row-h) + var(--section-top)); }
-    .settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
+    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]) + .settings-shell .settings-page { padding-top: calc(var(--page-header-row-h) + var(--section-top)); --settings-pad-top: calc(var(--page-header-row-h) + var(--section-top)); --settings-pin-top: max(var(--edge-length), var(--page-header-row-h)); }
+    .settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top); --settings-pad-top: var(--section-top); padding-inline-start: var(--space-4); }
     .settings-shell[data-section-view="page"] > .settings-home .settings-overview { margin-block-end: var(--space-3); }
     .settings-shell[data-section-view="page"] .settings-door-glyph.settings-overview-glyph { width: 20px; height: 20px; margin-inline-end: var(--space-2); }
 }
@@ -1539,15 +1546,52 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 
 /* ---- What one page adds -------------------------------------------------------------------------------------------- */
 
-/* Agents (subagents_settings.js): the list's filters, a head's source and rate (wrapped whole, never cut) over what
-   the agent is for (two lines at most), and
+/* Agents (subagents_settings.js, agents_list_view.js): the list's filters, who reviews and the choice of it, a head's
+   source and rate (wrapped whole, never cut) over what the agent is for (two lines at most), and
    an agent's page, whose form keeps the card recipe of setup (.available-subagent-*), each part in its own card;
    the page is the container their columns read, as a card is in setup. */
 .agents-filters { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-inline: calc(-1 * var(--space-1)); }
 .agents-filters > .filter-chip { --control-h: var(--control-h-sm); }
 /* Under a finger the small capsules reach 8px past their look: in a narrow card Add agent wraps to stand right above
    the filters, so the two rows part by both reaches and neither covers the other (DESIGN "Touch and containment"). */
-@media (pointer: coarse) { .agents-filters { margin-top: var(--space-1); } }
+@media (pointer: coarse) { .agents-filters, .agents-reviewers { margin-top: var(--space-1); } }
+/* Who reviews: at rest one line of words and the action that changes it, under them where both do not fit; while it is
+   chosen, a bar that floats over the rows passing under it (DESIGN principle 2), so Save and Cancel stay in reach at any
+   length: its words wrap beside its buttons, and stand over them only in a bar too narrow for both. A result takes a
+   line of its own. Where nobody reviews, the line is the warning, in its ink. The bar wears the one float material
+   (the toast's: tests/test_floating_material_static.py); no part in ui.css's register holds words with their commands
+   over a list (.btn-float is one command, .ui-chrome-group a header's controls, setup's footer is its card's own row). It
+   pins on the level's pin line, counted as a sticky inset is, from below the level's top padding. */
+.agents-reviewers, .agents-choice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); min-width: 0; }
+.agents-reviewers { scroll-margin-top: var(--settings-pin-top); }
+.agents-reviewers-said { min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.agents-reviewers-said[data-tone="warn"] { color: var(--status-warn-fg); }
+.agents-choice {
+    position: sticky;
+    top: calc(var(--settings-pin-top) - var(--settings-pad-top));
+    z-index: 1;  /* over the rows, each a container and so a layer of its own */
+    padding-block: var(--space-2);
+    padding-inline: var(--space-4) var(--space-2);
+    border-radius: var(--radius-object);
+    background: var(--surface-float);
+    box-shadow: var(--elev-float);
+    outline: 1px solid transparent;  /* forced colours drop the shadow and paint this edge */
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+}
+.agents-choice-words { display: flex; flex: 1 1 9rem; flex-direction: column; min-width: 0; }
+.agents-choice-title { color: var(--text-primary); font-size: var(--type-body); font-weight: 600; line-height: var(--line-body); }
+.agents-choice > .ui-section-actions { flex: none; margin-inline-start: auto; }
+:is(.agents-reviewers, .agents-choice) > .ui-result { flex: 1 0 100%; min-height: 0; }
+:is(.agents-reviewers, .agents-choice) > .ui-result:empty { display: none; }
+/* The agents that stand under the reviewers while they are chosen. */
+.agents-choice-rest { margin: var(--space-2) 0 0; color: var(--text-meta); font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); }
+/* A head that is its check's label: pressing it twice selects no words, and a check focus reaches comes out from under
+   the bar to its real edge, the pin line and the bar's height as drawn (agents_list_view.js writes --agents-choice-h on
+   the level); the keyboard's brings its whole head with it, and so does Reviewer origin's summary between the bar and
+   the rows. Their own margin, not the level's scroll padding, which would move the list for the bar's own buttons too. */
+label.settings-head { -webkit-user-select: none; user-select: none; }
+label.settings-head, label.settings-head .ui-checkbox, .agents-choice ~ details > summary { scroll-margin-top: calc(var(--settings-pin-top) + var(--agents-choice-h) + var(--space-2)); }
 .agents-root .settings-head-open > .agents-head-use { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .agent-page { container: subagentcard / inline-size; }
 .agent-page .available-subagent-purpose textarea { min-height: 84px; max-height: none; }
