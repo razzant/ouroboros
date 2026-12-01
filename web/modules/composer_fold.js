@@ -55,16 +55,27 @@ export const shortRoom = (el) => {
 // field gives way to its one line before the feed does (style.css), so the composer is read with its field at one line:
 // what it then still needs beyond that room is the staged content's, and a field still settling to its cap (the room's
 // chrome not yet measured) cannot mark the room. The short room's composer it then takes (style.css) can no longer show
-// that need, so the room stays short for them while the reply and the files stay and the room does not grow
+// that need, so the room stays short for them while the reply and the files stay, until it has more room below the bar,
+// a wider composer (a split screen widened) or fewer files: then the composer as laid out decides again
 // (`data-short-room="staged"`).
-const stagedBelow = new WeakMap();
-function shortForStaged(room) {
+const stagedHolds = new WeakMap();
+const stagedOf = (room) => {
     const area = room.querySelector?.('#chat-input-area, .chat-input-area');
-    const strip = area?.querySelector?.('.chat-attachment-preview.visible');
-    const reply = area?.querySelector?.('.chat-field > .chat-quote--composer:not([data-motion="shut"])');
+    return { area, strip: area?.querySelector?.('.chat-attachment-preview.visible'),
+        reply: area?.querySelector?.('.chat-field > .chat-quote--composer:not([data-motion="shut"])') };
+};
+// What the room had when it became short for them: the height below its bar, its composer's width, its staged files.
+const holdOf = (room, { area, strip }) => ({ below: belowBar(room), width: area.getBoundingClientRect().width || 0,
+    files: strip.querySelectorAll?.('.attach-badge')?.length ?? 0 });
+function shortForStaged(room) {
+    const staged = stagedOf(room);
+    const { area, strip, reply } = staged;
     const below = belowBar(room);
     if (!strip || !reply || below === null) return false;
-    if (room.getAttribute('data-short-room') === 'staged') return below <= (stagedBelow.get(room) ?? 0) + 1;
+    if (room.getAttribute('data-short-room') === 'staged') {
+        const held = stagedHolds.get(room), now = holdOf(room, staged);
+        return Boolean(held) && now.below <= held.below + 1 && now.width <= held.width + 1 && now.files >= held.files;
+    }
     const field = area.querySelector?.('textarea');
     const style = field && room.ownerDocument?.defaultView?.getComputedStyle?.(field);
     const px = (value) => parseFloat(value) || 0;
@@ -80,7 +91,7 @@ export const syncShortRoom = (room) => {
     const next = !typing ? null : shortRoom(room) ? '' : shortForStaged(room) ? 'staged' : null;
     const now = room.hasAttribute?.('data-short-room') ? room.getAttribute('data-short-room') : null;
     if (now === next) return false;
-    if (next === 'staged') stagedBelow.set(room, belowBar(room));
+    if (next === 'staged') stagedHolds.set(room, holdOf(room, stagedOf(room)));
     if (next === null) room.removeAttribute('data-short-room');
     else room.setAttribute('data-short-room', next);
     return true;

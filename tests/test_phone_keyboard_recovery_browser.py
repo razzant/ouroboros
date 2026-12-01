@@ -1584,6 +1584,91 @@ def test_a_reply_staged_while_typing_in_a_low_room_gives_it_the_short_form(shell
     assert not fit['unreached'], ('every control in reach', fit)
 
 
+# The composer a typing room gives its staged reply and files, as a finger meets it: whether the room is short for them,
+# the capsules in sight, the field's height and the feed it leaves above the composer.
+def staged_composer(page, field_id):
+    staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
+    return {'kind': staged['kind'], 'capsules': fit['capsules'], 'field': fit['field'], 'feed': fit['clearHeight'],
+            'focused': fit['focused'], 'files': len(staged['removes'])}
+
+
+def same_composer(a, b):
+    return (a['kind'], a['capsules']) == (b['kind'], b['capsules']) and abs(a['field'] - b['field']) <= 1 \
+        and abs(a['feed'] - b['feed']) <= 1
+
+
+def typing_with_reply_and_files(shell_ui, project_room, names, *, width, visible):
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=844,
+                                                addressed=True)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': name, 'mimeType': 'text/plain', 'buffer': b'text'} for name in names])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    return page, area, field_id
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_widened_typing_room_asks_again_whether_its_staged_files_fit(shell_ui, project_room):
+    """A typing room short for a staged reply and files (review R4) asks again when its composer widens, as a split
+    screen widened while the owner types (review R5): at the same final size, widening alone and widening through a
+    taller room end in the same composer (its capsules, its field's height, the feed it leaves), the ordinary one where
+    the files now lie in a row, while a room still too narrow for them stays compact. 375 px wide and 375 px visible,
+    then 400 and 640 px wide; a reply, four short file names and a three-line draft."""
+    page, area, field_id = typing_with_reply_and_files(shell_ui, project_room, [f'file-{n}.txt' for n in range(1, 5)],
+                                                       width=375, visible=375)
+    narrow = staged_composer(page, field_id)
+    page.set_viewport_size({'width': 400, 'height': 844})
+    still(page)
+    nearly = staged_composer(page, field_id)
+    page.set_viewport_size({'width': 640, 'height': 844})
+    still(page)
+    widened = staged_composer(page, field_id)
+    for visible in (420, 375):  # the same size reached through a taller room
+        page.evaluate('h => window.__viewport(h)', visible)
+        still(page)
+    through = staged_composer(page, field_id)
+    name = f'staged-widen-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    facts(name, {'narrow': narrow, 'nearly': nearly, 'widened': widened, 'through': through})
+    shot(page, name, {'x': 0, 'y': 0, 'width': 640, 'height': 375})
+    assert narrow['kind'] == 'staged' and narrow['capsules'] == 0, ('the narrow room compact', narrow)
+    assert nearly['kind'] == 'staged' and nearly['capsules'] == 0, ('400 px still too narrow: compact', nearly)
+    assert same_composer(widened, through), ('both routes to 640 px end in one composer', widened, through)
+    assert widened['kind'] is None and widened['capsules'] > 0 and widened['feed'] >= 59.5, (
+        'the ordinary composer where the files fit', widened)
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_staged_files_removed_with_the_field_focused_let_the_rest_take_the_ordinary_composer(shell_ui, project_room):
+    """A typing room short for a staged reply and files (review R4) asks again when files are removed while the field
+    keeps its focus (review R6): at 390×844 with 385 px visible, a reply, four long file names and a three-line draft,
+    the room stays compact while what is left still cannot lie in the ordinary composer, and once one file is left it
+    takes the ordinary composer, the same one the room shows when it reaches that size afresh."""
+    names = [STAGED_NAME.format(n) for n in range(1, 5)]
+    page, area, field_id = typing_with_reply_and_files(shell_ui, project_room, names, width=390, visible=385)
+    steps = [staged_composer(page, field_id)]
+    for _ in range(3):  # each × activated without taking the focus from the field
+        remove = area.locator('.attach-remove').last
+        remove.evaluate(REVEAL)
+        remove.evaluate('b => b.click()')
+        still(page)
+        steps.append(staged_composer(page, field_id))
+    for visible in (420, 385):  # the same room and content reached afresh
+        page.evaluate('h => window.__viewport(h)', visible)
+        still(page)
+    fresh = staged_composer(page, field_id)
+    name = f'staged-removed-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    facts(name, {'steps': steps, 'fresh': fresh})
+    assert [s['files'] for s in steps] == [4, 3, 2, 1] and all(s['focused'] for s in steps), ('focus kept', steps)
+    assert all(s['kind'] == 'staged' and s['capsules'] == 0 for s in steps[:3]), ('compact while they overfill', steps)
+    assert steps[3]['kind'] is None and steps[3]['capsules'] > 0, ('one file left: the ordinary composer', steps)
+    assert same_composer(steps[3], fresh), ('the composer a fresh room of that size shows', steps[3], fresh)
+
+
 # A one-finger move over the staged row as the page's own handlers meet it: whether the keyboard's boundary lock
 # cancels a sideways move and a vertical one (cancelable synthetic touches, which no browser scrolls for).
 GESTURE = """strip => {

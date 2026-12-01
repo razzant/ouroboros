@@ -402,6 +402,60 @@ test('a taller typing room is short for a staged reply and files its composer ca
     }
 });
 
+test('a room short for its staged reply and files asks again when its composer widens or holds fewer files', () => {
+    const prior = globalThis.document;
+    globalThis.document = { documentElement: { dataset: { layout: 'stack' } } };
+    try {
+        // 300px of room under a 56px bar: the composer may take 184px and keep the feed's 60.
+        const strip = { files: 4,
+            querySelectorAll: (selector) => (selector === '.attach-badge' ? new Array(strip.files).fill({}) : []) };
+        const reply = {};
+        const area = { height: 235, width: 375,
+            getBoundingClientRect() { return { height: this.height, width: this.width }; },
+            querySelector: (selector) => (selector.includes('attachment-preview') ? strip
+                : selector.includes('chat-quote--composer') ? reply : null) };
+        const bar = { getBoundingClientRect: () => ({ height: 56 }) };
+        const attrs = new Map();
+        const room = { height: 300, getBoundingClientRect() { return { height: this.height }; },
+            querySelector: (selector) => (selector.includes('page-header') ? bar : area),
+            hasAttribute: (name) => attrs.has(name),
+            getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+            setAttribute: (name, value) => attrs.set(name, value), removeAttribute: (name) => attrs.delete(name),
+            ownerDocument: { body: { classList: { contains: (c) => c === 'keyboard-open' } }, defaultView: {} } };
+        const mark = () => room.getAttribute('data-short-room');
+        assert.equal(syncShortRoom(room), true, 'a composer of 235px with four files: short for them');
+        area.height = 168;  // the short room's form it takes
+        area.width = 360;
+        strip.files = 5;
+        assert.equal(syncShortRoom(room), false, 'a narrower composer or more files keep the room short');
+        assert.equal(mark(), 'staged');
+        area.width = 640;
+        assert.equal(syncShortRoom(room), true, 'a wider composer (a split screen widened) asks again');
+        assert.equal(mark(), null);
+        area.height = 180;
+        assert.equal(syncShortRoom(room), false, 'there the ordinary composer holds them in 180px: not short for them');
+        assert.equal(mark(), null);
+        area.width = 375;
+        area.height = 235;
+        assert.equal(syncShortRoom(room), true, 'narrow again, the ordinary composer cannot hold the five files');
+        area.height = 168;
+        strip.files = 4;
+        assert.equal(syncShortRoom(room), true, 'a file removed asks again');
+        assert.equal(mark(), null);
+        area.height = 235;
+        assert.equal(syncShortRoom(room), true, 'four files still overfill the ordinary composer: short again');
+        assert.equal(mark(), 'staged');
+        area.height = 168;
+        strip.files = 1;
+        assert.equal(syncShortRoom(room), true, 'three files removed ask again');
+        area.height = 150;
+        assert.equal(syncShortRoom(room), false, 'the one file left lies in the ordinary composer: not short for it');
+        assert.equal(mark(), null);
+    } finally {
+        globalThis.document = prior;
+    }
+});
+
 test('composerHeightAtRest matches offsetHeight across fractional reply-strip motion frames', () => {
     const prior = globalThis.getComputedStyle;
     let margins = { marginTop: '0px', marginBottom: '0px' };
