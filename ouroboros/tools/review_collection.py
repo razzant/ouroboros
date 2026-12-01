@@ -13,9 +13,8 @@ SHOWN_OUTCOMES = "shown_outcomes"  # the delivery a commit reference answers (``
 
 
 def reference_for(record, attempt=None):
-    reference = {"record_id": record["record_id"], "task_id": record["task_id"],  # a legacy vcs_ row is a commit's too
-                 "surface": "commit" if attempt and attempt.tool_name in {"commit_reviewed", "vcs_commit_reviewed"}
-                 else (record["surface"] if record["surface"] in {"result", "skill"} else "change")}
+    reference = {"record_id": record["record_id"], "task_id": record["task_id"],
+                 "surface": "commit" if attempt and attempt.tool_name == "commit_reviewed" else (record["surface"] if record["surface"] in {"result", "skill"} else "change")}
     if attempt is not None:
         reference.update({key: getattr(attempt, key) for key in
                           ("repo_key", "tool_name", "attempt", "pre_review_fingerprint")})

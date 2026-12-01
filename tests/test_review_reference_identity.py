@@ -158,25 +158,3 @@ def test_the_authors_conclusion_by_reference_is_a_free_word_apart_from_every_dec
     bare = {"record_id": rid, "review_record_id": rid, "task_id": "task-1"}  # no paid attempt needed for a mark
     mark("in_work", "Again.", reference=bare)
     assert rid not in reading().get("concluded", {})
-
-
-def test_a_legacy_commit_attempt_is_referenced_as_the_commit_it_was(tmp_path):
-    """RQ1D (Carbon A1): an attempt row the legacy ``vcs_commit_reviewed`` spelling recorded is a commit review, as the
-    commit collection and the continuation's own reference name it (``surface: commit``); ``commit_reviewed`` rows the
-    same, a ``review_change`` row a change. The author's word by that reference is kept."""
-    import json
-
-    from ouroboros.tools.review_change import _handle_review_change
-
-    ctx, row, record, ref = _source(tmp_path, commit=True, tool_name="vcs_commit_reviewed")
-    assert ref["surface"] == "commit" and ref["tool_name"] == "vcs_commit_reviewed"
-    (tmp_path / "plain").mkdir()
-    assert reference_for(record, _source(tmp_path / "plain")[1])["surface"] == "change"
-    named = {"surface": "commit", "repo_key": row.repo_key, "task_id": row.task_id, "tool_name": row.tool_name,
-             "attempt": row.attempt, "pre_review_fingerprint": row.pre_review_fingerprint,
-             "review_record_id": record["record_id"]}  # as default_commit_continuation names it
-    ledger.revise_record(tmp_path, record["record_id"], lambda now: {**now, "state": "settled"})
-    ctx._pending_review_context = {}
-    kept = json.loads(_handle_review_change(ctx, review_reference=named, author_conclusion={
-        "state": "merged", "rationale": "Landed by the legacy spelling."}))
-    assert kept["dispatched"] is False and ledger.load_record(tmp_path, record["record_id"])["author_conclusions"]
