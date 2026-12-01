@@ -945,8 +945,10 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
             project_basis = _prepare_project_room(q, predecessor, task)
         except (OSError, ValueError, RuntimeError) as exc:
             # The claim stays: the same nonce retries once the authority is readable.
-            return {"ok": False, "error": getattr(exc, "reason", "project_routing_fence_lookup_failed"),
-                    "successor_task_id": successor}
+            from ouroboros.projects_registry import ProjectAdmissionError  # only its reason is a refusal code
+
+            return {"ok": False, "error": exc.reason if isinstance(exc, ProjectAdmissionError)
+                    else "project_routing_fence_lookup_failed", "successor_task_id": successor}
     token = binding["admission_token"]
     reservation = q.reserve_task_admission(successor, token)
     if reservation.get("status") == "existing_same_token":

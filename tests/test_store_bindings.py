@@ -268,6 +268,57 @@ def test_a_handoff_receipt_and_a_reply_room_never_read_an_unreadable_binding_as_
     assert chat_references._project_work_here(root, registry.RoomResolver(root), "t1", 101) is True
 
 
+def test_a_promotion_refused_by_a_busy_store_names_its_own_code_and_an_admission_refusal_keeps_its_reason(monkeypatch):
+    from ouroboros import project_placement
+    from ouroboros.project_admission import ProjectAdmissionError
+    from supervisor import worker_promotion
+
+    monkeypatch.setattr(worker_promotion, "_pool", lambda: type("Pool", (), {"DRIVE_ROOT": "/nonexistent"}))
+    monkeypatch.setattr(worker_promotion, "_report_binding_failure", lambda *_a, **_k: None)
+    monkeypatch.setattr(project_placement, "placement_basis", lambda *_a, **_k: {})
+    for raised, reason in ((store.StoreBusy("database is locked", reason="contention"), "project_binding_failed"),
+                           (ProjectAdmissionError("project_routing_fence_changed", "moved"), "project_routing_fence_changed")):
+        def move(*_args, _raised=raised, **_kwargs):
+            raise _raised
+
+        monkeypatch.setattr(project_placement, "move_task_to_project", move)
+        result = worker_promotion.ensure_project_scope({"task_id": "t1", "project_id": "alpha", "origin_absent": "x"},
+                                                       type("Ctx", (), {"RUNNING": {}, "PENDING": []})())
+        assert (result["status"], result["reason"]) == ("rejected", reason)
+
+
+def test_a_continue_opening_names_an_unreadable_binding_as_a_gap(root):
+    """owner_continue.owner_sources: an opening whose card answer only its binding retained, while the bindings
+    cannot be read, records ``project_binding_unreadable`` (admission refuses on a gap) instead of sealing a
+    degraded opening quietly; readable, no such gap."""
+    from ouroboros import owner_continue
+    from tests._bindings import break_bindings, heal_bindings
+
+    ref = {**_ref(client="c-card"), "row_sha256": "1" * 64}
+    _bind(root, _row("t1", ref=ref, text="yes", source_input={"source": "owner_card_input", "content": "yes"}))
+    result = {"metadata": {"origin_message_ref": ref, "origin_message_text": "yes"}}
+    assert "project_binding_unreadable" not in owner_continue.owner_sources(root, result, "t1")["gaps"]
+    break_bindings(root)
+    assert "project_binding_unreadable" in owner_continue.owner_sources(root, result, "t1")["gaps"]
+    heal_bindings(root)
+
+
+def test_a_sealed_page_never_silently_omits_a_founding_message_while_the_bindings_cannot_be_read(root):
+    from ouroboros.tools import chronicle
+    from tests._bindings import break_bindings, heal_bindings
+
+    _bind(root, _row("t1", origin_absent="system"))
+
+    def call():
+        return chronicle._task_rows(root, "101", ["t1"])
+
+    call()  # readable: the covered task's rows are read
+    break_bindings(root)
+    with pytest.raises(StoreMigrating):
+        call()  # the page write fails typed rather than sealing without the task's founding message
+    heal_bindings(root)
+
+
 def test_room_rows_and_supplied_rows_carry_their_copies(root):
     _bind(root, _row("a", chat=101, ref=_ref(client="ca"), text="for room a"))
     _bind(root, _row("b", chat=202, ref=_ref(client="cb"), text="for room b"))

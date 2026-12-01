@@ -207,8 +207,8 @@ def _task_rows(root: Path, room: str, task_ids: Iterable[Any]) -> List[Tuple[Dic
     wanted = {str(task).strip() for task in task_ids if str(task or "").strip()}
     if not wanted:
         raise ValueError("covers.task_ids names at least one task")
-    refs = [row["source_ref"] for task, row in project_task_bindings(root).items()
-            if task in wanted and isinstance(row.get("source_ref"), dict)]
+    refs = [row["source_ref"] for task, row in project_task_bindings(root, strict=True).items()  # read now: a sealed
+            if task in wanted and isinstance(row.get("source_ref"), dict)]  # page never silently omits a founding message
     messages = {address for (_room, _message, address), row in addressed_chat_annotations(root).items()
                 if address and str(row.get("target") or "") in wanted}
     selected, owner = [], []
