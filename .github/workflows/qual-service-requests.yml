@@ -11,12 +11,10 @@ jobs:
   ordinary-routes:
     runs-on: ubuntu-latest
     timeout-minutes: 18
-    env:
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/service-request-browsers
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -26,12 +24,15 @@ jobs:
           node-version: '22'
       - run: python -m pip install -e '.[browser]' pytest
       - run: python -m playwright install --with-deps chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/service-request-browsers
       - name: Convert a synthetic Main task in the actual browser
         env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/service-request-browsers
           OUROBOROS_EXPECT_BROWSER_ENGINES: '1'
           OUROBOROS_BROWSER_EVIDENCE_OUT: ${{ runner.temp }}/naming-proof
         run: |
-          git show -s --format='Qualification ancestor %H tree %T' HEAD~2
+          git show -s --format='Qualification ancestor %H tree %T' HEAD~3
           python -m pytest -q -o addopts= -p no:cacheprovider \
             tests/test_qual_service_request_naming_journey.py | tee "$RUNNER_TEMP/naming-browser-result.txt"
           grep -q '1 passed' "$RUNNER_TEMP/naming-browser-result.txt"
