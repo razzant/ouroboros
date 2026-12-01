@@ -17,12 +17,12 @@ jobs:
     timeout-minutes: 35
     env:
       QA_REF: 'refs/heads/qa/review-readback-w4-e2877bf2'
-      PRIOR_QA: '859b96197f6f0a99ced08a98acd5a5a7a61adcb0'
-      BASE_SHA: '5b525a22b7ff0fe54c6aeabc1f2913b67124afd5'
-      A_SHA: '5eff65b8bf702272f9ee8723ca18b86050055440'
-      A_TREE: '893bcea42fed14dcdc1d8e01fcf777537fcac283'
-      B_SHA: 'bc047518f44022c3614210421728707fa6bc0336'
-      B_TREE: '159c6e03f349fc94c1b2edb3cc9b1c1f6689287e'
+      PRIOR_QA: '67510a88b4cb6ef026f8d4c2e7eece606acd7f58'
+      BASE_SHA: '39f54640e1ff0335b48076933c7f6d21c2170959'
+      A_SHA: '17a01d14712a7442ca1a53ba39273768a0b979ed'
+      A_TREE: 'c55b4b4b77aaf131c8cff8ce5987b4d6201edcf1'
+      B_SHA: '302f58f863d8ccdb5818a20aa87e48b84931a4e4'
+      B_TREE: '30da5b8b1245ef2d367f27e7f5ee7049ba76da92'
       RED_NODE: 'tests/test_commit_historical_collection.py::test_an_older_checkpoint_cold_collection_knows_its_owed_earlier_answer'
       RED_MARKER: 'OLD_CHECKPOINT_COLD_COLLECTION_EARLIER_REPORT_NOT_SHOWN'
       CONTROL_DELTA: |-

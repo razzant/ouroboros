@@ -511,10 +511,12 @@ def obsolete_review_index_positions(messages: Sequence[dict]) -> tuple[int, ...]
 
     The newest copy is never named; a row whose visible text no longer matches its
     binding is unknown and stays whole. Superseded copies are typed host state: the
-    host retires them at its rewrite boundaries (an applied fold, a recovery pass
-    after a provider refusal, a renewal) after retaining the exact transcript
-    checkpoint; ``refresh_compacted_review_context`` does the same at an applied
-    authored fold. Transcript identity only, never a read of producer state.
+    host retires them at its rewrite boundaries after retaining their exact rows: an
+    applied fold and a renewal keep the whole transcript checkpoint, while a recovery
+    pass after a provider refusal (``host_copies``) and a departure keep only the rows
+    they remove, with their positions; ``refresh_compacted_review_context`` does the
+    same at an applied authored fold. Transcript identity only, never a read of
+    producer state.
     """
     latest, obsolete = {}, []
     for index, row in enumerate(messages):

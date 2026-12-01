@@ -112,7 +112,10 @@ def forbid_review_effects(monkeypatch):
         def fail(*_args, **_kwargs):
             pytest.fail(f"a read of recorded review seats reached {name}")
         return fail
-    for target in ("ouroboros.review_substrate.run_review_request", "ouroboros.review_substrate.ReviewCoordinator.run",
+    # Resolve and guard the consumer's writer aliases before patching exports.
+    # A first import under a patched review_ledger would retain a stub past teardown.
+    for target in ("ouroboros.tools.review_change.write_record", "ouroboros.tools.review_change.revise_record",
+                   "ouroboros.review_substrate.run_review_request", "ouroboros.review_substrate.ReviewCoordinator.run",
                    "ouroboros.llm.LLMClient.chat", "ouroboros.review_verdict_extraction._extract_verdict_via_light_model",
                    "ouroboros.claudexor_daemon.ensure_owned_gateway", "ouroboros.claudexor_daemon.read_owned_gateway",
                    "ouroboros.delegate_custody.record_start_requested", "ouroboros.review_ledger.write_record",
