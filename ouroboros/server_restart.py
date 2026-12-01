@@ -18,7 +18,7 @@ from ouroboros.server_process import (
     DATA_DIR, _owner_restart_requested, _request_restart_exit, _restart_requested, end_task_runs, log,
     restart_gate_line,
 )
-from ouroboros.store_switch import capture_history_handoff
+from ouroboros.store_switch import capture_history_handoff, restart_preflight
 
 _RESTARTABLE_UPDATE_PHASES = frozenset({"pending_boot_smoke", "applying_replace"})
 _LAST_RETURNING: set = set()  # this process's Restart: the ids its transaction returns
@@ -628,7 +628,9 @@ def _safe_restart_serialized(safe_restart_fn, *, reason: str, unsynced_policy: s
         if status == "valid" and str(tx.get("phase") or "") not in _RESTARTABLE_UPDATE_PHASES:
             managed = " It began before this deployment was managed; its administrator resolves it." if body_replacement_refusal() else ""
             return False, f"Managed update merge is still being resolved; restart was deferred.{managed}"
-        return safe_restart_fn(reason=reason, unsynced_policy=unsynced_policy)
+        outcome = safe_restart_fn(reason=reason, unsynced_policy=unsynced_policy)
+        refusal = outcome[0] and restart_preflight(DATA_DIR, getattr(git_ops, "REPO_DIR", ""))  # S10a: before teardown
+        return (False, refusal) if refusal else outcome
     finally:
         release_update_lock(lock_fh)
 

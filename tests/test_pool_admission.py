@@ -538,31 +538,73 @@ def test_byte_noise_keeps_the_census_and_a_changed_verdict_moves_it(assigning, m
 
 
 def test_a_macos_measurement_rides_the_dated_facts_and_darwin_admission_uses_f_tight(
-        assigning, monkeypatch):
+        assigning, monkeypatch, request):
     """Diagnostic VM figures (``DarwinVM.measurement``) ride ``vm_measurement`` rated against the previous reading,
-    while ``admission_available_bytes`` governs starts: the 14:05Z 128 GiB compressed snapshot admits 2 instead of 7,
-    tightened below reserve + T holds at 0 while slot 0 acts, ``floor = 1`` still admits when ``acting == 0`` unless
-    pressure is critical (0), and both ``available_bytes`` and ``admission_available_bytes`` appear in ``facts()``,
-    ``/status`` and ``engine_pool_line``."""
+    while Darwin ``physical_memory()`` engages ``F_tight`` only under kernel ``warn`` (``level >= 2``): at ``normal``
+    (``level == 1``) the 14:05Z 128 GiB snapshot admits 7 and a 16 GiB compressed Mac admits 6, whereas at ``warn``
+    (``level == 2``) the 14:05Z snapshot narrows 7 -> 2, tightened below reserve + T holds at 0 while slot 0 acts,
+    ``floor = 1`` still admits when ``acting == 0`` unless pressure is critical (0), and both ``available_bytes`` and
+    ``admission_available_bytes`` appear in ``facts()``, ``/status`` and ``engine_pool_line``."""
+    from types import SimpleNamespace
+    from ouroboros import host_memory
     from ouroboros.engine_facts import engine_pool_line
     from supervisor.state import status_text
 
-    # 1. Exact 14:05Z pressured 128 GiB Mac snapshot: 30.88 GB available, 19.42 GB F_tight, T = 2.24 GB => 2 starts (not 7).
+    # 1. Real Darwin physical_memory() on the 14:05Z 128 GiB snapshot: level 1 (normal) -> 7 starts; level 2 (warn) -> 2.
+    vm_1405 = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                               42110.\n"
+        "Pages inactive:                         1842524.\n"
+        "Pages speculative:                            0.\n"
+        "File-backed pages:                      1143395.\n"
+        "Pages occupied by compressor:           4180938.\n"
+        "Swapouts:                                   100.\n"
+    )
+    answers = {"hw.memsize": f"{128 * GIB}\n", "kern.memorystatus_vm_pressure_level": "1\n", "/usr/bin/vm_stat": vm_1405}
+    host_memory._darwin_total.cache_clear()
+    request.addfinalizer(host_memory._darwin_total.cache_clear)
+    monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(host_memory, "_native_output", lambda argv: answers[argv[-1]])
+    monkeypatch.setattr(pool_admission, "physical_memory", host_memory.physical_memory)
     assigning.original.rss = {"rss_bytes": 2_238_709_185, "rss_measure": "current"}
-    monkeypatch.setattr(pool_admission, "physical_memory", lambda: MemorySnapshot(
-        137_438_953_472, 30_877_843_456, False,
-        DarwinVM(16384, {"Pages free": 42110, "Pages speculative": 0, "Pages inactive": 1842524,
-                         "File-backed pages": 1143395, "Swapouts": 100}, 2, 1.0),
-        19_423_313_920))
+
+    assert starts() == 7
+    calm_facts = pool_admission.facts()
+    assert (calm_facts["available_bytes"], calm_facts["admission_available_bytes"],
+            calm_facts["starts_admitted"], calm_facts["reason"]) == (
+        30_877_843_456, 30_877_843_456, 7, "memory_room")
+    assert calm_facts["vm_measurement"]["pressure_level"] == "normal"
+    assert calm_facts["vm_measurement"]["file_bounded_upper_bytes"] == 19_423_313_920
+    queue.persist_queue_snapshot("darwin_1405_normal")
+    assert "available 28.8 GiB of 128.0 GiB, reserve 12.8 GiB" in engine_pool_line(assigning.root)
+
+    answers["kern.memorystatus_vm_pressure_level"] = "2\n"
     assert starts() == 2
     facts = pool_admission.facts()
     assert (facts["available_bytes"], facts["admission_available_bytes"], facts["starts_admitted"], facts["reason"]) == (
         30_877_843_456, 19_423_313_920, 2, "memory_room")
+    assert facts["vm_measurement"]["pressure_level"] == "warn"
     queue.persist_queue_snapshot("darwin_1405")
     line = engine_pool_line(assigning.root)
     assert "available 28.8 GiB (admission 18.1 GiB) of 128.0 GiB, reserve 12.8 GiB" in line
     owner_status = status_text(workers.WORKERS, workers.PENDING, workers.RUNNING)
     assert "admission_available=18.1 GiB, available=28.8 GiB, reserve=12.8 GiB" in owner_status
+
+    # Real Darwin physical_memory() on a 16 GiB compressed Mac (8 GiB available, 1 GiB F_tight < 1.6 GiB reserve):
+    # level 1 (normal) admits 6 starts; level 2 (warn) narrows to 0 (memory_full) while slot 0 acts.
+    vm_16g = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                               32768.\n"
+        "Pages inactive:                          491520.\n"
+        "Pages speculative:                            0.\n"
+        "File-backed pages:                        32768.\n"
+    )
+    host_memory._darwin_total.cache_clear()
+    answers.update({"hw.memsize": f"{16 * GIB}\n", "kern.memorystatus_vm_pressure_level": "1\n", "/usr/bin/vm_stat": vm_16g})
+    assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    assert starts() == 6 and pool_admission.facts()["reason"] == "memory_room"
+    answers["kern.memorystatus_vm_pressure_level"] = "2\n"
+    assert starts() == 0 and pool_admission.facts()["reason"] == "memory_full"
 
     # 2. Tighter F_tight (< reserve + T) admits 0 while acting == 1 (memory_full), floor = 1 when acting == 0, 0 on critical.
     assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}

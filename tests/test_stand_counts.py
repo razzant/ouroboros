@@ -37,6 +37,7 @@ from tests.test_cost_live_set import (
     RESTING,
     _gap,
     _gap_mark,
+    heartbeat_reads_only_its_bindings_revision,
     judged_pass,
     live_rest_breaches,
     live_set_breaches,
@@ -101,9 +102,8 @@ def test_e2_the_set_was_really_there(stand):
 
 # ---- E3: the heartbeat ---------------------------------------------------------------------------------------------------
 
-def test_e3_a_heartbeat_touches_no_store(stand):
-    counts = _pass(stand, STAGES[-1], "heartbeat")["counts"]
-    assert not {key: counts[key] for key in ("begins", "statements", "connect") if counts.get(key)}, counts
+def test_e3_a_heartbeat_touches_no_store_but_its_rooms_bindings_revision(stand):
+    heartbeat_reads_only_its_bindings_revision(_pass(stand, STAGES[-1], "heartbeat"))
 
 
 def test_e3_one_stamp_and_one_frame_per_client(stand):

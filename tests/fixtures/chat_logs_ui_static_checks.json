@@ -386,8 +386,8 @@
   {
     "id": "test_styles_cover_chat_header_controls_and_grouped_cards",
     "path": "web/style.css",
-    "kind": "contains",
-    "value": ".chat-live-summary-side[aria-expanded=\"true\"] > .chat-live-chevron {"
+    "kind": "regex",
+    "value": "\\.chat-live-summary-side\\[aria-expanded=\"true\"\\] > \\.chat-live-chevron(?:,[^{,]+)*\\s*\\{\\s*transform: rotate\\(180deg\\);"
   },
   {
     "id": "test_styles_cover_chat_header_controls_and_grouped_cards",

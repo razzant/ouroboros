@@ -134,11 +134,12 @@ def test_macos_reads_reclaimable_pages_and_only_the_kernels_critical_level(monke
 ], ids=["apple-silicon-16k-capture", "4k-pages"])
 def test_macos_keeps_measurement_figures_from_the_same_two_reads(monkeypatch, request, text, total, available,
                                                                  figures):
-    """The vm_stat and level reads give available_bytes (free + inactive + speculative for overload supervision)
-    and admission_available_bytes (free + min(inactive + speculative, file_backed) for spawn admission), plus
-    file-backed pages, the compressor's occupancy and the level in words. Nothing more is run. When File-backed
-    pages is absent, file_bounded_upper_bytes is None and admission_bytes falls back cleanly to available_bytes."""
-    answers = {"hw.memsize": f"{total}\n", "kern.memorystatus_vm_pressure_level": "2\n", "/usr/bin/vm_stat": text}
+    """The vm_stat and level reads give available_bytes (free + inactive + speculative for overload supervision and
+    normal pressure) and admission_available_bytes (free + min(inactive + speculative, file_backed) under warn
+    pressure level >= 2), while vm.measurement() always reports file_bounded_upper_bytes, file-backed pages, the
+    compressor's occupancy and the level in words. When File-backed pages is absent, file_bounded_upper_bytes is
+    None and admission_bytes falls back cleanly to available_bytes."""
+    answers = {"hw.memsize": f"{total}\n", "kern.memorystatus_vm_pressure_level": "1\n", "/usr/bin/vm_stat": text}
     calls = []
     host_memory._darwin_total.cache_clear()
     request.addfinalizer(host_memory._darwin_total.cache_clear)
@@ -151,12 +152,22 @@ def test_macos_keeps_measurement_figures_from_the_same_two_reads(monkeypatch, re
 
     monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(host_memory, "_native_output", native)
+    normal = host_memory.physical_memory()
+    assert normal == MemorySnapshot(total, available, False, admission_available_bytes=None)
+    assert normal.admission_available_bytes is None and normal.admission_bytes == available
+    assert normal.room_bytes == normal.admission_room_bytes == max(0, available - normal.reserve_bytes)
+    assert calls == ["hw.memsize", "/usr/bin/vm_stat", "kern.memorystatus_vm_pressure_level"], "no extra probe"
+    assert normal.vm.measurement() == {
+        "pressure_level": "normal", "file_bounded_upper_bytes": figures[0], "file_backed_bytes": figures[1],
+        "compressor_occupied_bytes": figures[2], "compressor_stored_bytes": figures[3],
+        "rate_interval_sec": None, "rates_bytes_per_sec": dict.fromkeys(RATES)}
+
+    answers["kern.memorystatus_vm_pressure_level"] = "2\n"
     memory = host_memory.physical_memory()
     assert memory == MemorySnapshot(total, available, False, admission_available_bytes=figures[0])
     assert (memory.available_bytes, memory.admission_bytes) == (available, figures[0])
     assert memory.room_bytes == max(0, available - memory.reserve_bytes)
     assert memory.admission_room_bytes == max(0, figures[0] - memory.reserve_bytes)
-    assert calls == ["hw.memsize", "/usr/bin/vm_stat", "kern.memorystatus_vm_pressure_level"], "no extra probe"
     assert memory.vm.measurement() == {
         "pressure_level": "warn", "file_bounded_upper_bytes": figures[0], "file_backed_bytes": figures[1],
         "compressor_occupied_bytes": figures[2], "compressor_stored_bytes": figures[3],
@@ -176,9 +187,9 @@ def test_macos_keeps_measurement_figures_from_the_same_two_reads(monkeypatch, re
 def test_darwin_f_tight_never_double_counts_speculative_and_separates_admission_from_overload(monkeypatch, request):
     """XNU's printed Pages free already subtracts Pages speculative, while File-backed pages includes speculative
     alongside active and inactive file pages. F_tight = free + min(inactive + speculative, file_backed) avoids
-    double-counting speculative when file_active=10, file_inactive=0, speculative=40, anon_inactive=50; narrows the
-    2026-11-30T14:05:48Z 128 GiB compressed snapshot from 30.88 GB available to 19.42 GB admission; leaves Linux and
-    Windows on available_bytes; and leaves OverloadWatch reading available_bytes so a 2-worker 8 GiB Mac tree runs."""
+    double-counting speculative; engages as admission_available_bytes only at kernel warn (level >= 2) while normal
+    (level == 1) and unreadable (None) keep available_bytes; narrows the 2026-11-30T14:05:48Z 128 GiB warn snapshot
+    from 30.88 GB available to 19.42 GB admission; and leaves OverloadWatch reading available_bytes."""
     from ouroboros import config, process_overload
 
     # 1. Algebra: file_active=10, file_inactive=0, speculative=40 => file_backed=50; anon_inactive=50 => inactive=50.
@@ -194,7 +205,48 @@ def test_darwin_f_tight_never_double_counts_speculative_and_separates_admission_
         partial.pop(missing)
         assert host_memory.DarwinVM(4096, partial, 1, 1.0).file_bounded_upper_bytes() is None
 
-    # 2. Exact 2026-11-30T14:05:48Z 128 GiB Mac snapshot (68.5 GB compressor, warn level 2).
+    # 2. Both directions on a 16 GiB compressed Mac reading (8 GiB available, 1 GiB F_tight):
+    #    level 1 / None keep available_bytes; level 2 (warn) and 4 (critical) engage F_tight.
+    vm_16g = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                               32768.\n"
+        "Pages inactive:                          491520.\n"
+        "Pages speculative:                            0.\n"
+        "File-backed pages:                        32768.\n"
+        "Pages occupied by compressor:            262144.\n"
+    )
+    host_memory._darwin_total.cache_clear()
+    request.addfinalizer(host_memory._darwin_total.cache_clear)
+    answers = {
+        "hw.memsize": f"{16 * GIB}\n",
+        "kern.memorystatus_vm_pressure_level": "1\n",
+        "/usr/bin/vm_stat": vm_16g,
+    }
+
+    def native(argv):
+        if answers[argv[-1]] is None:
+            raise subprocess.CalledProcessError(1, argv)
+        return answers[argv[-1]]
+
+    monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(host_memory, "_native_output", native)
+    for raw_level, expected_pressure in (("1\n", False), (None, None)):
+        answers["kern.memorystatus_vm_pressure_level"] = raw_level
+        calm_16g = host_memory.physical_memory()
+        assert calm_16g is not None and calm_16g.pressure is expected_pressure
+        assert calm_16g.admission_available_bytes is None
+        assert calm_16g.admission_bytes == calm_16g.available_bytes == 8 * GIB
+        assert calm_16g.vm.measurement()["file_bounded_upper_bytes"] == GIB
+    answers["kern.memorystatus_vm_pressure_level"] = "2\n"
+    warn_16g = host_memory.physical_memory()
+    assert warn_16g is not None and warn_16g.pressure is False
+    assert warn_16g.admission_available_bytes == GIB and warn_16g.admission_bytes == GIB
+    assert warn_16g.admission_room_bytes == 0 and warn_16g.room_bytes > 6 * GIB
+    answers["kern.memorystatus_vm_pressure_level"] = "4\n"
+    crit_16g = host_memory.physical_memory()
+    assert crit_16g is not None and crit_16g.pressure is True and crit_16g.admission_available_bytes == GIB
+
+    # 3. Exact 2026-11-30T14:05:48Z 128 GiB Mac snapshot (68.5 GB compressor): normal vs warn level 2.
     vm_1405 = (
         "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
         "Pages free:                               42110.\n"
@@ -204,14 +256,18 @@ def test_darwin_f_tight_never_double_counts_speculative_and_separates_admission_
         "Pages occupied by compressor:           4180938.\n"
     )
     host_memory._darwin_total.cache_clear()
-    request.addfinalizer(host_memory._darwin_total.cache_clear)
-    answers = {
+    answers.update({
         "hw.memsize": f"{128 * GIB}\n",
-        "kern.memorystatus_vm_pressure_level": "2\n",
+        "kern.memorystatus_vm_pressure_level": "1\n",
         "/usr/bin/vm_stat": vm_1405,
-    }
-    monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(host_memory, "_native_output", lambda argv: answers[argv[-1]])
+    })
+    normal_128g = host_memory.physical_memory()
+    assert normal_128g is not None and normal_128g.admission_available_bytes is None
+    assert normal_128g.admission_bytes == normal_128g.available_bytes == 30_877_843_456
+    assert normal_128g.admission_room_bytes == normal_128g.room_bytes == 17_133_948_109
+    assert normal_128g.vm.measurement()["file_bounded_upper_bytes"] == 19_423_313_920
+
+    answers["kern.memorystatus_vm_pressure_level"] = "2\n"
     pressured = host_memory.physical_memory()
     assert pressured is not None
     assert (pressured.total_bytes, pressured.available_bytes, pressured.admission_bytes) == (

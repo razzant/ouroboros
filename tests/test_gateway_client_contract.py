@@ -84,12 +84,15 @@ def test_host_notice_is_nested_and_optional_in_live_history_and_search(tmp_path)
     # refuses a notice whose nested template is not a string.
     said, carried = host_notice.phrase(
         "origin_omission",
-        "{n} more archived Project start message(s) are not shown here; their full copies are kept.",
-        details="state/project_task_bindings.json (source_text)", n=2)
-    assert said == "2 more archived Project start message(s) are not shown here; their full copies are kept."
+        "{n} more archived Project start message(s) are not shown here; their full copies are kept: ask in this "
+        "Project for its retained openings.",
+        details="room 7; query_data db='current': SELECT b.task_id, t.text FROM task_bindings b JOIN binding_texts t "
+                "ON t.digest=b.text_digest WHERE b.project_chat_id=7", n=2)
+    assert said == ("2 more archived Project start message(s) are not shown here; their full copies are kept: ask in "
+                    "this Project for its retained openings.")
     assert carried["notice"]["values"] == {"n": "2"}
     assert carried["notice"]["template"] == ("{n} more archived Project start message(s) are not shown here; "
-                                              "their full copies are kept.")
+                                              "their full copies are kept: ask in this Project for its retained openings.")
     emitted_keys = set(carried["notice"])
     projected = host_notice.view({"text": said, **carried})
     projected_keys = set(projected["notice"])

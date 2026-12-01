@@ -13,6 +13,7 @@
 // holds.js), rests as its face until Open, on this device.
 import { apiClient, apiFetch, fetchJson } from './api_client.js';
 import { createCardPresses, mountCardComponents, setCardPinned } from './card_components.js';
+import { isPlaceChange } from './contributions.js';
 import { createInlineFit, mountCardApp } from './card_frames.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad, START_SETTLE_MS } from './holds.js';
 import { errorWords } from './ui_primitives.js';
@@ -530,8 +531,9 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         return true;
     }
 
-    /** `extension_lifecycle`: a kept card's pin, or a skill's widget that changed or left. */
+    /** `extension_lifecycle`: a kept card's pin, or a skill's widget that changed or left (a place notice is neither). */
     function lifecycle(msg) {
+        if (isPlaceChange(msg)) return;
         if (msg?.skill === '_cards') {
             const record = records.get(String(msg.data?.card_id || ''));
             const pinned = msg.action === 'card_pinned';

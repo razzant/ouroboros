@@ -152,15 +152,18 @@ def _answer_copy(root, tid, receipt, exhausted, text) -> str | None:
         return None
 
 
-def _matches_answer(receipt, answer_id, chat, attempt):
-    """False for a known different subject, None where the binding is incomplete."""
+def _matches_answer(receipt, answer_id, chat, attempt, exact=False):
+    """False for a known different subject, None where the binding is incomplete. ``exact``: an explicitly given
+    destination is bound only by the integer its senders write (``_capture_emitted_answer``), never a rounded value."""
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.store_hot_facts import admitted_chat
 
     other_attempt = recorded_attempt(receipt)
     if other_attempt is None and isinstance(receipt.get("progress_meta"), dict):
         other_attempt = recorded_attempt(receipt["progress_meta"])
-    did, destination = receipt.get("delivery_id"), admitted_chat(receipt.get("chat_id"))
+    raw = receipt.get("chat_id")
+    did = receipt.get("delivery_id")
+    destination = "" if exact and type(raw) is not int else admitted_chat(raw)
     if ((answer_id and did and did != answer_id)
             or (destination and chat is not None and destination != str(chat))
             or (other_attempt is not None and attempt is not None and other_attempt != attempt)):
@@ -171,8 +174,8 @@ def _matches_answer(receipt, answer_id, chat, attempt):
     return True
 
 
-def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_result=True):
-    """The current answer's delivery at its source chat, from this read and any retained evidence."""
+def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_result=True, destination_chat_id=None):
+    """The current answer's delivery at an already bound destination, else its ordinary lineage chat."""
     from ouroboros.project_completion_facts import projected_delivery, recorded_attempt
     from ouroboros.store_hot_facts import admitted_chat
     from supervisor.terminal_delivery import lineage_chat_id
@@ -206,16 +209,19 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
     except Exception:
         log.debug("Current answer identity unavailable for %s", tid, exc_info=True)
         answer_id, text = None, None
-    bound = lineage_chat_id(root, row, tid) if root is not None else None
-    source = admitted_chat(row.get("chat_id"))
-    chat = bound or (int(source) if source else None)  # lineage_chat_id uses 0 for an absent address too
-    if sent and _matches_answer({**cancel, "chat_id": cancel["delivered_chat_id"]}, answer_id, chat, attempt) is True:
+    chat, exact = destination_chat_id, destination_chat_id is not None
+    if chat is None:
+        bound = lineage_chat_id(root, row, tid) if root is not None else None
+        source = admitted_chat(row.get("chat_id"))
+        chat = bound or (int(source) if source else None)  # lineage_chat_id uses 0 for an absent address too
+    if sent and _matches_answer({**cancel, "chat_id": cancel["delivered_chat_id"]}, answer_id, chat, attempt,
+                                exact) is True:
         return {"state": "delivered"}  # the sender stamped this episode at this destination
     unbound = False
     different_ids = set()
     for state in ("owed", "exhausted", "delivered"):
         for receipt in receipts.get(state, ()):
-            match = _matches_answer(receipt, answer_id, chat, attempt)
+            match = _matches_answer(receipt, answer_id, chat, attempt, exact)
             if match is True:
                 if state == "exhausted":
                     return {"state": state, "delivery_id": receipt["delivery_id"], "chat_id": chat,
@@ -226,7 +232,7 @@ def current_answer_delivery(root, row, recorded=None, *, receipts=None, bind_res
                 different_ids.add(receipt["delivery_id"])
 
     for fact in retained:
-        match = _matches_answer(fact, answer_id, chat, attempt)
+        match = _matches_answer(fact, answer_id, chat, attempt, exact)
         did = fact.get("delivery_id")
         if match is False or (isinstance(did, str) and did in different_ids):
             continue

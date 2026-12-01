@@ -55,10 +55,18 @@ def matches_result_attempt(row, attempt):
     return True  # a legacy unnumbered carrier can still display the task's result
 
 
+def _child_report(row) -> bool:
+    """A child's own final as it was saved with its end: its words, status and ordinal, or no ordinal, publish one
+    attempt; its lineage says only who wrote it (CLIENT_CONTRACT §5, #4549). Words saved without an end are not one."""
+    return (row.get("role") == "assistant" and str(row.get("delegation_role") or "").lower() == "subagent"
+            and bool(row.get("task_terminal_status")) and not row.get("is_progress") and not row.get("system_type"))
+
+
 def matches_history_attempt(row, attempt):
-    """Only the same attempt, or a wholly unnumbered legacy pair, shares a publication's facts."""
+    """Only the same attempt, or a wholly unnumbered legacy pair, shares a publication's facts: a summary's, or a child's
+    saved report (``_child_report``); any other row keeps the result's legacy reading (``matches_result_attempt``)."""
     recorded = recorded_attempt(row)
-    if row.get("system_type") == "task_summary" and (attempt is not None or recorded is not None):
+    if (row.get("system_type") == "task_summary" or _child_report(row)) and (attempt is not None or recorded is not None):
         return recorded == attempt
     return matches_result_attempt(row, attempt)
 

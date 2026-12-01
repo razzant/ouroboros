@@ -294,6 +294,33 @@ test('a widget card whose skill is off keeps its words and says so', async () =>
     }
 });
 
+test('a place notice on the lifecycle socket is no widget change: a shown widget card reads no list', async () => {
+    const dom = installCardDom();
+    const server = serve({
+        'GET /api/cards/card_w1': json(200, { card_id: 'card_w1', kind: 'widget', title: 'Clock', fallback_text: '10:00', revision: 1,
+            widget: { skill: 'clock', tab_id: 'face' }, submissions_summary: [] }),
+        'GET /api/widgets': () => json(200, { ui_tabs: [{ key: 'clock:face', skill: 'clock', tab_id: 'face', revision: '1', generation: 'g1',
+            render: { kind: 'module', entry: 'widget.js' } }] }),
+    });
+    const cards = feed();
+    try {
+        cards.buildCard(identity('card_w1', 'widget', { card: { card_id: 'card_w1', kind: 'widget', title: 'Clock', revision: 1 }, fallback_text: '10:00' }));
+        await flush();
+        const listReads = () => server.calls.filter((call) => call === 'GET /api/widgets').length;
+        const before = listReads();
+        cards.lifecycle({ skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
+        await flush();
+        assert.equal(listReads(), before, 'the list is not read');
+        cards.lifecycle({ skill: 'clock', action: 'enabled' });
+        await flush();
+        assert.equal(listReads(), before + 1, 'a skill\'s notice reads it');
+    } finally {
+        cards.destroy();
+        server.restore();
+        dom.restore();
+    }
+});
+
 test('a classic widget frame survives a same-bytes republication; an ESM card follows its publication', async () => {
     const dom = installCardDom();
     let tab = { key: 'clock:face', skill: 'clock', tab_id: 'face', revision: '1', generation: 'g1',

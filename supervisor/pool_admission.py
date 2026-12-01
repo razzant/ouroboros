@@ -1,10 +1,11 @@
 """Physical admission of new project processes: the machine is the limit (pool-capacity D, owner Q1 = D).
 
 ``worker_pool_lifecycle.admissible_starts`` answers with this rule: a new project process starts while one more of
-ours fits, ``admission_bytes - R >= T * (B + 1)``, and the macOS kernel reports no critical pressure (warn refuses
-nothing). ``admission_bytes`` comes from ``host_memory.physical_memory`` (macOS's non-anonymous ``file_bounded_upper_bytes``
-when ``vm_stat`` reports ``File-backed pages``, else ``available_bytes``; Linux's ``MemAvailable`` within this process's
-own cgroup limits; Windows's ``psutil``), ``R`` is the host
+ours fits, ``admission_bytes - R >= T * (B + 1)``, and the macOS kernel reports no critical pressure (warn tightens
+``admission_bytes`` without holding the floor). ``admission_bytes`` comes from ``host_memory.physical_memory`` (macOS's
+non-anonymous ``file_bounded_upper_bytes`` under kernel ``warn`` pressure ``level >= 2`` when ``vm_stat`` reports
+``File-backed pages``, else ``available_bytes`` as at ``normal`` ``level == 1`` or unreadable ``None``; Linux's
+``MemAvailable`` within this process's own cgroup limits; Windows's ``psutil``), ``R`` is the host
 reserve (``config.HOST_MEMORY_RESERVE_FRACTION`` of the total), ``T`` the typical size of one of our workers (the mean
 of the live workers' own heartbeat reports, both lanes; else this generation's last ``worker_ready`` size; else
 unknown) and ``B`` the processes of both lanes still starting. With no project process acting or starting one start is

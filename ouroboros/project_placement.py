@@ -18,6 +18,16 @@ NAMING_REFUSALS = {
     "project_name_source_unavailable": "This work couldn't be named automatically, so it stayed in Main.",
     "project_name_unavailable": "The naming model gave no title, so the work stayed in Main. "
                                 "Press Turn into project to try again.",
+    "project_naming_route_unavailable": "The model that names projects has no usable connection, so the work stayed in "
+                                        "Main. Check Light in Settings › Models, then press Turn into project to try again.",
+    "project_naming_route_confirmation": "The naming model's connection is a private server awaiting your confirmation, "
+                                         "so the work stayed in Main. Confirm the connection in Settings › Accounts and "
+                                         "keys, then press Turn into project.",
+    "project_naming_route_upgrade": "The naming model's local server is too old to keep the whole conversation, so the "
+                                    "work stayed in Main. Update that server, then press Turn into project.",
+    "project_naming_route_engine_scope": "The naming model's server engine is not confirmed for Light's jobs, so nothing "
+                                         "was sent there and the work stayed in Main. Confirm Light for that engine in "
+                                         "Settings › Claudexor engines, then press Turn into project.",
     "continuation_pending": "This Continue is still being admitted, so it stayed in Main. "
                             "Press Turn into project again in a moment.",
     "continuation_family_too_long": "This work couldn't be named automatically, so it stayed in Main.",
@@ -73,6 +83,9 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
     from ouroboros.project_lease import mark_task_project
     from supervisor.queue import _queue_lock, persist_queue_snapshot
 
+    from ouroboros.store_bindings import prepare
+
+    prepare(drive_root)  # the bindings' schema and any first-touch import, before Q and the registry lock
     with origin_claim_lock():
         episodes = ()
         if adopt_work_room and not _work_binding(drive_root, task_id):
@@ -155,11 +168,13 @@ def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, a
 def pending_placement(drive_root: Any, task: dict, *, bindings_snapshot: dict | None = None) -> dict:
     """Read the move this pending attempt has not consumed; never consult siblings."""
     from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store_bindings import projection
 
     if task.get("delegation_role") == "subagent":
         return {}
-    binding = project_binding_for_task(drive_root, str(task.get("id") or ""), strict=True,
-                                       bindings_snapshot=bindings_snapshot) or {}
+    binding = project_binding_for_task(  # the slim map holds its facts: one revision read, or the operation's own
+        drive_root, str(task.get("id") or ""), strict=True,
+        bindings_snapshot=projection(drive_root) if bindings_snapshot is None else bindings_snapshot) or {}
     return binding if (binding.get("placement_admission")
                        and (task.get("placement_applied_at") or (task.get("metadata") or {}).get("placement_applied_at"))
                        != binding.get("bound_at")) else {}

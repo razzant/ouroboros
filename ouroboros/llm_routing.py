@@ -13,6 +13,8 @@ or capability-learning paths.
 from __future__ import annotations
 
 import copy
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -26,8 +28,9 @@ from ouroboros.openrouter_attribution import (
     openrouter_connection_base_url,
 )
 from ouroboros.transport_custody import (  # noqa: F401 -- the names this module published before they moved
-    apply_processing_preference, attempt_pricing_fields, carries_add_on_charge, processing_transport_modes,
-    provider_reported_cost_only, routing_admits_any_endpoint, sealed_provider_routing, submitted_processing_mode,
+    ProviderNotDispatched, apply_processing_preference, attempt_pricing_fields, carries_add_on_charge,
+    processing_transport_modes, provider_reported_cost_only, routing_admits_any_endpoint, sealed_provider_routing,
+    single_physical_send_active, submitted_processing_mode,
 )
 from ouroboros.provider_connections import (
     connection_dispatch_account, connection_rows, connection_values, settings_snapshot,
@@ -134,6 +137,10 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     A runtime read of one saved document, with no override, also names the saved
     connection it read when the settings writer's record names that document
     (``dispatch_account``: ``provider_connections.connection_dispatch_account``).
+    Where no revision names it, the target carries the generation of the document
+    its reads came from instead (``connection_document``: the file's identity, never a
+    credential and never an accounted account); a read no single document proves
+    carries a value no other read matches.
     """
     explicit_settings = settings is not None
     snapshot = {}
@@ -169,7 +176,9 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
         }
     # Only the runtime view of a saved document names a connection; a mapping or an override may hold any key.
     overridden = explicit_settings or api_key_override is not None
-    witnessed = None if overridden else settings_snapshot()
+    from ouroboros.route_choice import witnessed_settings_snapshot
+
+    witnessed = None if overridden else witnessed_settings_snapshot()
     get = connection_values(route, configured, connection_rows(configured(CONNECTIONS_KEY, None)))
     if provider == "anthropic":
         resolved_model = normalize_anthropic_model_id(resolved_model)
@@ -192,10 +201,45 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                            else capability_base_url(model, snapshot))
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint}
-    if witnessed is not None and settings_snapshot() == witnessed:  # every read above was of that one document
-        if account := connection_dispatch_account(route, witnessed):
+    if witnessed is not None:
+        proven = settings_snapshot() == witnessed  # every read above was of that one document
+        if account := (connection_dispatch_account(route, witnessed) if proven else ""):
             target["dispatch_account"] = account
+        elif proven:
+            target["connection_document"] = "document:" + ":".join(str(part) for part in witnessed[1:])
+        else:
+            import uuid
+
+            target["connection_document"] = f"unproven:{uuid.uuid4().hex}"  # two unproven reads never match
     return target
+
+
+_EXPECTED_CONNECTION: contextvars.ContextVar = contextvars.ContextVar("llm_routing_expected_connection", default=None)
+
+
+def target_connection_identity(target: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+    """The selected remote connection's identity ``(provider, connection, endpoint, dispatch account)``.
+
+    The same tuple the naming call captures beside its route and the dispatch seam checks on the target it actually
+    resolved: a credential is never part of it (no digest of one is kept). Without a revision on either side the last
+    part is the generation of the document each read came from (``resolve_target``'s ``connection_document``), so two
+    empty accounts never stand for one connection across a save; with no saved document (an operator's environment)
+    it stays empty on both."""
+    return (str(target.get("provider") or ""), str(target.get("connection") or ""), str(target.get("base_url") or ""),
+            str(target.get("dispatch_account") or target.get("connection_document") or ""))
+
+
+@contextlib.contextmanager
+def expect_connection(model: str, identity: Tuple[str, str, str, str]):
+    """Bind the connection a caller selected to the normal dispatch of ``model`` in this context.
+
+    ``_resolve_remote_target`` checks the target it resolves for this send against ``identity`` and refuses a moved
+    connection before anything is sent; the target it returns is the one checked, never a later third reading."""
+    token = _EXPECTED_CONNECTION.set((str(model), tuple(identity)))
+    try:
+        yield
+    finally:
+        _EXPECTED_CONNECTION.reset(token)
 
 
 _DIRECT_LANE = {"supports_openrouter_extensions": False, "supports_generation_cost": False}
@@ -240,10 +284,13 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
     SDK fallback if a redirect-free transport cannot be built."""
     from ouroboros.net_transport import keepalive_http_client
 
-    refuses = target.get("follow_redirects") is False
+    single_send = single_physical_send_active()
+    refuses = single_send or target.get("follow_redirects") is False
     http_client = keepalive_http_client(async_client=async_client, follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
+        if single_send:
+            raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free client for this single send")
         if target.get("provider") == "openrouter":
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenRouter")
         if is_go_chat_route(target.get("provider"), target.get("base_url")):
@@ -670,7 +717,15 @@ class _ProviderRoutingMixin:
         model: str,
         settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        return resolve_target(model, settings, api_key_override=self._api_key_override)
+        target = resolve_target(model, settings, api_key_override=self._api_key_override)
+        expected = _EXPECTED_CONNECTION.get()
+        if (expected is not None and settings is None and self._api_key_override is None
+                and expected[0] == str(model)):
+            if target_connection_identity(target) != expected[1]:
+                from ouroboros.llm_attempt import ConnectionUnavailable
+
+                raise ConnectionUnavailable(expected[1][1] or expected[1][0], "changed")
+        return target
 
     # Non-chat provider facets share the same route, credential and header owner.
     resolve_remote_target = _resolve_remote_target
@@ -710,7 +765,7 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import extra_ca_bundle
 
         cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")))
+                     bool(target.get("keyless")), single_physical_send_active())
         if cache_key not in self._remote_clients:
             self._remote_clients[cache_key] = self._new_remote_client(target)
         return self._remote_clients[cache_key]
@@ -730,15 +785,30 @@ class _ProviderRoutingMixin:
         from ouroboros.local_model import local_dispatch_port
 
         port = local_dispatch_port()
-        if self._local_client is None or self._local_port != port:
-            from openai import OpenAI
-            self._local_client = OpenAI(
-                base_url=f"http://127.0.0.1:{port}/v1",
-                api_key="local",
-                max_retries=0,
-            )
-            self._local_port = port
-        return self._local_client
+        single_send = single_physical_send_active()
+        cached = self._local_clients.get(single_send)
+        if cached is not None and cached[0] == port:
+            return cached[1]
+
+        from openai import OpenAI
+
+        kwargs: Dict[str, Any] = {
+            "base_url": f"http://127.0.0.1:{port}/v1",
+            "api_key": "local",
+            "max_retries": 0,
+        }
+        if single_send:
+            from ouroboros.net_transport import keepalive_http_client
+
+            # A received redirect does not authorize a second model POST.
+            http_client = keepalive_http_client(follow_redirects=False)
+            if http_client is None:
+                raise ProviderNotDispatched(
+                    "the OpenAI SDK cannot build a redirect-free local client for this single send")
+            kwargs["http_client"] = http_client
+        client = OpenAI(**kwargs)
+        self._local_clients[single_send] = (port, client)
+        return client
 
     def _get_async_remote_client(self, target: Dict[str, Any]):
         base_url = str(target.get("base_url") or "")
@@ -748,7 +818,7 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import extra_ca_bundle
 
         cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")))
+                     bool(target.get("keyless")), single_physical_send_active())
 
         client = self._async_remote_clients.get(cache_key)
         if client is None:

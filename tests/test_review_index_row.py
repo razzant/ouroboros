@@ -1471,8 +1471,9 @@ def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_can
     same candidate and leaves with the rewrite's superseded host rows (the recovery pass replaces it by one record,
     the parts stay). A rewrite that starts after the old row admits nothing; a producer that cannot be read, or one
     whose dispute no longer shows a record the old row holds, changes nothing (all or nothing). The recovery pass
-    that hands over itself (``hand_over``, every driver's host_copies rung) checkpoints and prices the request it
-    was given, never the union with the parts (Astra RA2: a 5,513-token request grew to 6,507 with a "saving")."""
+    that hands over itself (``hand_over``, every driver's host_copies rung) retains the removed rows at their
+    positions in the request it was given and prices that request, never the union with the parts (Astra RA2: a
+    5,513-token request grew to 6,507 with a "saving")."""
     from ouroboros import review_history
     from ouroboros.context_source_view import _obsolete_host_rows, emergency_address_view
     from tests.test_context_reclaim_materializer import _request
@@ -1498,16 +1499,44 @@ def test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_can
     assert {view._review_index_identity(m) for m in rebuilt if view.REVIEW_CONTEXT_INDEX_KEY in m} == {
         ("commit", "record:rec-1"), ("commit", "record:rec-2"), ("commit", "record:rec-3"), ("commit", "accounts")}
     from ouroboros import context_compaction
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_budget import bound_host_row
     from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.loop_messages import CONTEXT_FACTS_NAME
     kept, persist = [], context_compaction._persist_reclaim_checkpoint
     monkeypatch.setattr(context_compaction, "_persist_reclaim_checkpoint",
                         lambda rows, *a, **k: kept.append(list(rows)) or persist(rows, *a, **k))
     measure = lambda rows: estimate_context_prompt_tokens(rows, [])
-    rebuilt, receipt = emergency_address_view(messages, _request(messages, 1), rung="host_copies", drive_root=tmp_path,
-                                              task_id=TASK, measure_candidate=measure,
-                                              hand_over=lambda rows: view.materialize_change_parts(ctx, rows))
-    assert receipt.status == "applied" and old not in rebuilt and kept == [messages]
-    assert receipt.reclaimed_tokens == measure(messages) - measure(rebuilt) > 0
+    # A fact superseded after the parts' place stands at 5 in the request and at 8 in the union with the parts.
+    stale = bound_host_row(CONTEXT_FACTS_NAME, "Stale exact facts. " * 200)
+    later = [*messages, stale, {"role": "assistant", "content": "Another reply."},
+             bound_host_row(CONTEXT_FACTS_NAME, "Current facts.")]
+    for given, positions, in_union in ((messages, [2], [2]), (later, [2, 5], [2, 8])):
+        before, unions = deepcopy(given), []
+
+        def hand_over(rows):
+            unions.append(view.materialize_change_parts(ctx, rows))
+            return unions[-1]
+
+        rebuilt, receipt = emergency_address_view(given, _request(given, 1), rung="host_copies", drive_root=tmp_path,
+                                                  task_id=TASK, measure_candidate=measure, hand_over=hand_over)
+        assert receipt.status == "applied" and old not in rebuilt and given == before
+        (union,) = unions
+        assert [union.index(given[i]) for i in positions] == in_union
+        source = json.loads(read_actor_source_bytes(tmp_path, TASK, receipt.checkpoint_ref))
+        assert source["positions"] == positions and source["rows"] == [given[i] for i in positions]
+        assert source["observed_view_revision"] == context_compaction.context_reclaim_transcript_sha256(given)
+        assert "messages" not in source
+        (card,) = [row for row in rebuilt if context_compaction._capsule_metadata(row)[1]]
+        assert rebuilt == [*given[:2], card, *union[3:6],
+                           *(row for i, row in enumerate(given) if i > 2 and i not in positions)]
+        assert [view._review_index_identity(row) for row in union[3:6]] == added
+        assert receipt.reclaimed_tokens == measure(given) - measure(rebuilt) > 0
+    unchanged, declined = emergency_address_view(later, _request(later, 1), rung="host_copies", drive_root=tmp_path,
+                                                 task_id=TASK, measure_candidate=lambda _rows: 1,
+                                                 hand_over=lambda rows: view.materialize_change_parts(ctx, rows))
+    assert unchanged is later and declined.status == "no_measurable_shrink" and declined.checkpoint_ref is None
+    assert kept == []  # the removed rows are the whole source: no full checkpoint of any request
     from ouroboros.context_renewal import renewal_view
     seed, record = renewal_view(messages, observation=None, drive_root=tmp_path, task_id=TASK, measure=measure,
                                 hand_over=lambda rows: view.materialize_change_parts(ctx, rows))

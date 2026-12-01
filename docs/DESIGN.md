@@ -552,8 +552,8 @@ Enter as a line break.
 ### Composer owner controls
 
 Each composer saves its room's **Model**, **Subagents**, **Context** and **Effort** through the owner endpoints,
-in that order after Ouroboros's picture, with Model first. Main supplies a one-time copy of Model (its tier too), Subagents and Effort to new
-Projects, whose Context starts at Max; later changes stay in their room. Until a room chooses a Model it follows Main
+in that order after Ouroboros's picture, with Model first. Main supplies a one-time copy of Model (its tier too), Subagents, Effort
+and saved Context to new Projects; later changes stay in their room. Until a room chooses a Model it follows Main
 and says so (name `Main`, value Main's model); a Main chat that follows Main gives a new room no model.
 Readback comes from Main state or the named Project, never another room. Saves apply
 to new participants; running work retains its choices through Resume. A refusal
@@ -1720,8 +1720,9 @@ pausable at its own target. Known refusals hide controls.
 An author-stop Continue offer reads saved facts; its press checks money and explains a refusal
 (owner 04.11, explicit unfinished work under unchanged limits). A waiting Continue names its wait and starts
 when earlier work settles. Running work offers no Resume there. If only recorded unknown starts remain,
-Resume asks the server to check; only its fresh offer asks for the owner's choice. A paused or saved
-Continue resumes into its wait if all earlier work is running or queued (owner 1.11,
+its individual Resume asks the server to check. A fresh choice lists the requests. A Continue returning to its
+working checkpoint after a plain app stop keeps its earlier choice for the same requests. A
+paused or saved Continue resumes into its wait if all earlier work is running or queued (owner 1.11,
 «Один Resume возвращает в существующее ожидание»); other unknowns refuse. A newer Pause,
 Stop, Panic or the owner's Restart replaces the wait. A
 refused Resume stays as dated history beside the stop it answered about, never
@@ -2475,7 +2476,13 @@ Only me permits its work requests here, Other people too permits messages only. 
 the other side’s choice at introduction is not live permission. Its suggested rule is Ouroboros’s until edited;
 the later switch changes work requests without gating messages. A linked Ouroboros also appears in its assigned
 circle; the rule edit keeps the draft and shows the saved rule if it changed elsewhere. Open work opens the room the
-latest accepted work’s record names. Then one
+latest accepted work’s record names. Introduce has one optional SSH name: filled, it connects over
+the owner's own ssh and shows both computers' codes, They match confirming both only while they agree (a code it
+cannot read there holds They match); I have an invitation asks for it when the invitation comes from
+another computer. A cross-machine row adds Channel above Link, with Reconnect when the channel is not up or its
+last check failed. Channel reports transport, not permission or a Stop receipt; a receiver
+says its letters door is listening. Pause holds letters and new work; a confirmed channel stays, opening at
+launch or by Reconnect unless Panic holds, for Stop of accepted work and its state-only read-back. Then one
 card: circles in the owner's order, one open, then “Not in a circle” (open while
 no circle exists). An open circle shows its words whole in their author's voice (owner tint for
 the owner's only), Edit (name, words, model, Delete), Add a place and its rows; Delete names how many
@@ -2678,7 +2685,7 @@ changes the earliest transcript anchor, explicit name, child identity or final
 lifecycle.
 The collapsed line names the recorded cause in the same words as the durable row and expanded body, so `Done with warnings` never stands beside an unrelated last action. A clean ending's summary replaces the last narration (owner 01.11 10:52, A). The badge means “look at this”. A loud leftover is an undelivered effect, a Safety-stopped send or command, a failed tool of unknown kind (including MCP/extensions), or a command killed by a signal or missing its declared output. Failed `PURE_READ_TOOLS` reads, commands that failed or timed out, argument refusals and unknown tools stay in details. A handled Git/review refusal shows its own warning detail without adding an error. `tool_error_words` names the first loud failure (step noun and what happened, not a tool name, raw result or path) and counts the rest; a row predating the flags keeps its recorded word. For a failed check show its cause as in its “Check did not pass” row if the receipt supports it, and the number of later passes. That row includes the command, if any; file observations have none. Disclose what an older record cannot tell. Successful calls fold
 into ONE evidence row per block (`N tool calls`, `N tool calls · M errors` once
-a call failed) at the first call's position and time, patched in place; Expand
+a call failed) at the first call's position and time, patched in place; its Details
 shows per-tool counts (`read_file ×3 · web_search`), and the phase (`calling`
 while a tracked call runs, `warn` once one failed, `result` otherwise) shows in
 ink, not words. A failed or timed-out call keeps its own diagnostic row and
@@ -2716,7 +2723,7 @@ producers without a named bound keep their old label.
 
 A delegated executor keeps its attributed voice in the root or child timeline:
 messages lead, thinking folds into its details, technical events count with
-detail under Expand. Problems, unread ranges and omitted previews stay visible
+detail under the line's Details. Problems, unread ranges and omitted previews stay visible
 with their source. Overlapping reads show each sequence once and keep an unseen
 tail's notice. An engine-keyed utterance shows once where it began: its complete
 text replaces the draft (`Updated`, with its source, if changed), an abandoned

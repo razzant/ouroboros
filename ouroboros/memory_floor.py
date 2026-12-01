@@ -253,12 +253,13 @@ def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, governan
     stable = sent(core.semi_stable_sections, "subagents", "always_on_skills")  # the stable block's skills and subagents
     skills = sent(core.dynamic_sections, "installed_skills")
     design = sent(core.dynamic_head_sections, "design_bible")  # my human's DESIGN slice by the form the request carries
+    world = sent(core.dynamic_sections, "world")  # my map rides the changing block; still my core's, by its served form
     mine = {"knowledge": view_tokens(core.dynamic_head_text) - design, "design bible": design,
             "source registry": sent(core.dynamic_sections, "registry"),
             "scratchpad": sent(core.dynamic_sections, "scratchpad"), "held note heads": sent(core.dynamic_sections, "held_note:")}
     parts = {"body map": max(0, sum(map(view_tokens, governance)) - base),
-             "core": max(0, base + view_tokens(core.semi_stable_text) - stable),
-             "runtime facts": max(0, view_tokens(core.dynamic_text) - skills - sum(  # the changing block's other sections
+             "core": max(0, base + view_tokens(core.semi_stable_text) + world - stable),
+             "runtime facts": max(0, view_tokens(core.dynamic_text) - skills - world - sum(  # the changing block's other sections
                  mine[name] for name in ("source registry", "scratchpad", "held note heads"))),
              **{name: tokens for name, tokens in {**mine, "skills and subagents": stable + skills}.items() if tokens},
              **({"connections": view_tokens(core.connections[0])} if core.connections[0] else {})}  # Max's map (``_system_blocks``)

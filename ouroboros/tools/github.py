@@ -535,8 +535,9 @@ def _project_is_bound(ctx: ToolContext) -> bool:
                 or metadata.get("_project_room_dir") or metadata.get("_project_room_note"))
 
 
-def _selected_target(ctx: ToolContext, *, refuse: bool = True) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
-    """The repository of a ``repo=""`` call as GitHub names it, resolved once per public invocation.
+def _selected_target(ctx: ToolContext, *, refuse: bool = True, repo: str = "",
+                     timeout: int = 30) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
+    """The selected repository or a named hostless repo as GitHub names it, once per public invocation.
 
     ``gh repo view`` chooses it as ``gh pr`` and ``gh issue`` do, and its URL is the one answer that carries the
     host. An unresolved target is a typed refusal, never gh's default host; ``refuse=False`` leaves that refusal
@@ -546,9 +547,16 @@ def _selected_target(ctx: ToolContext, *, refuse: bool = True) -> Tuple[Optional
     if pinned:
         return pinned[0], None
     launched = bool(submitted and submitted[0])
-    res = _gh_run(["repo", "view", "--json", "nameWithOwner,url"], ctx, repo=_ambient_repo(ctx))
-    if submitted is not None:
-        submitted[0] = launched
+    if timeout < 1:
+        res = GhResult(False, "⚠️ GH_TIMEOUT: the deadline of this call was reached before the request.",
+                       None, None, "deadline")
+    else:
+        try:
+            res = _gh_run(["repo", "view", "--json", "nameWithOwner,url"], ctx,
+                          repo=repo or _ambient_repo(ctx), timeout=timeout)
+        finally:
+            if submitted is not None:
+                submitted[0] = launched
     if res.failure in ("target", "cli_missing"):  # The transport already refused.
         return None, res
     try:
@@ -562,22 +570,27 @@ def _selected_target(ctx: ToolContext, *, refuse: bool = True) -> Tuple[Optional
             pinned.append(target)
         return target, None
     detail = res.text.removeprefix("⚠️ ") if not res.ok else f"gh named no repository URL: {res.text[:300]}"
-    text = (f"⚠️ GH_TARGET_UNAVAILABLE: the selected repository's GitHub host could not be resolved ({detail}), so "
-            "nothing else was sent; pass repo='[HOST/]OWNER/REPO' to name it.")
+    subject, form = (f"the host of {repo}", "HOST/OWNER/REPO") if repo else (
+        "the selected repository's GitHub host", "[HOST/]OWNER/REPO")
+    text = (f"⚠️ GH_TARGET_UNAVAILABLE: {subject} could not be resolved ({detail}), so "
+            f"nothing else was sent; pass repo='{form}' to name it.")
     return None, _refused(ctx, text, "target") if refuse else GhResult(False, text, None, None, "target")
 
 
-def _leg_target(ctx: ToolContext, repo: str, *, require_target: bool = False) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
+def _leg_target(ctx: ToolContext, repo: str, *, require_target: bool = False,
+                host_lookup_timeout: Optional[int] = None) -> Tuple[Optional[GhTarget], Optional[GhResult]]:
     """The destination of one REST or GraphQL leg: an explicit repo as written, else the selected repository."""
     if not repo:
         if not (_project_is_bound(ctx) or _ambient_repo(ctx) or require_target):
             # Routes such as ``user`` and viewer-only GraphQL have no repository to resolve. Preserve the
             # generic transport; a bound Project or explicit ambient GH_REPO is handled by _selected_target below.
             return GhTarget("", "", ""), None
-        return _selected_target(ctx)
+        return _selected_target(ctx) if host_lookup_timeout is None else _selected_target(ctx, timeout=host_lookup_timeout)
     parts = _split_repo(repo)
     if parts is None:
         return None, _target_refusal(ctx, "⚠️ GH_TARGET_INVALID: repo must be [HOST/]OWNER/REPO; omit it to use the selected Project.")
+    if not parts[0] and host_lookup_timeout is not None:
+        return _selected_target(ctx, repo=repo, timeout=host_lookup_timeout)
     return GhTarget(*parts), None
 
 

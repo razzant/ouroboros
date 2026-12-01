@@ -60,7 +60,7 @@ from ouroboros.config import (
     get_task_idle_timeout_sec,
 )
 from ouroboros.deadline_utils import parse_deadline_ts
-from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY, _TRANSIENT_BACKOFF_CAP_SEC
+from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY, _TRANSIENT_BACKOFF_CAP_SEC
 from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_WORDS, codex_content_policy_denial, daemon_not_delivered
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
@@ -168,13 +168,13 @@ def new_generation_after_unknown(ctx: Any, accumulated_usage: Optional[Dict[str,
     Typed, never from prose or elapsed time: the receiving call has ended with no usable
     answer and no same-operation rejoin is viable. It is refused for an accepted operation
     whose READ failed (it may still finish; only it is rejoined), and for a round still
-    holding paid repeats. Completed tools stay in the transcript and do not prevent this
+    holding unresolved work from a legacy checkpoint. Completed tools stay in the transcript and do not prevent this
     model call's recovery. It proves nothing about remote computation.
     """
     usage = accumulated_usage if accumulated_usage is not None else (getattr(ctx, "_accumulated_usage", None) or {})
     pending = usage.get("_pending_transport_outcome") or {}
     return bool(ctx is not None and getattr(ctx, "task_id", "")
-                and not isinstance(usage.get(TRANSPORT_DEATHS_KEY), dict)
+                and not isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
                 and not (pending.get("same_operation_recoverable") or pending.get("processing_refusal_conflict")
                          or pending.get("retain_partial_reply")))
 
@@ -242,7 +242,7 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
     # primary's lost answer, a configured route may have lost its own.
     append_unknown_recovery_input(messages, accumulated_usage, previous, connectivity=observed,
                                   lead="Upstream connectivity is available again.", continuation="new_physical_attempt")
-    accumulated_usage.pop(TRANSPORT_DEATHS_KEY, None)
+    accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
     accumulated_usage.pop("_pending_transport_outcome", None)
     episode.continuation_granted = True
     emit_network_wait_event(drive_logs, task_id=task_id, phase="recovered",
@@ -316,9 +316,8 @@ def fallback_chain_allowed(
     usage = accumulated_usage or {}
     if bool(getattr(ctx, "exact_model_route", False)):
         return False
-    if isinstance(usage.get(TRANSPORT_DEATHS_KEY), dict):
-        # The round still holds an unresolved attempt (a granted transport-death
-        # repeat with no usable response since): no paid candidate may dial over
+    if isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
+        # The restored round still holds unresolved work: no paid candidate may dial over
         # it, whatever the last kind says.
         return False
     if last_error_kind == CODEX_CONTENT_POLICY_DENIED:
@@ -554,8 +553,8 @@ def interruptible_wait_sleep(seconds: float, wake_check: Callable[[], bool]) -> 
         time.sleep(min(1.0, remaining))
 
 
-def transport_repeat_stop_requested(ctx: Any, *, mailbox_peek: Any = None) -> bool:
-    """Accept a current finalize control at the unsent-repeat boundary.
+def transport_repeat_stop_requested(ctx: Any) -> bool:
+    """Accept a current finalize control before sending again from a provider wait.
 
     Mail remains unacknowledged; direct Stop retains its existing prohibition
     on post-task model work even though the unknown-outcome rail owns this exit.
@@ -568,8 +567,6 @@ def transport_repeat_stop_requested(ctx: Any, *, mailbox_peek: Any = None) -> bo
         from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, _owner_stop_control_is_current
 
         root, seen, attempt = pathlib.Path(ctx.drive_root), set(getattr(ctx, "_loop_mailbox_seen_ids", ()) or ()), getattr(ctx, "task_attempt", None) or 1
-        if mailbox_peek is not None and not mailbox_peek.pending(root, ctx.task_id, seen, attempt):
-            return False
         entries = drain_owner_entries(root, ctx.task_id, seen, attempt)
         for entry in entries:
             if entry.get("kind") != KIND_FINALIZE_NOW:
@@ -586,40 +583,6 @@ def transport_repeat_stop_requested(ctx: Any, *, mailbox_peek: Any = None) -> bo
     except Exception:
         log.debug("finalize-control peek failed during transport repeat", exc_info=True)
         return False
-
-
-def wait_transport_repeat(ctx: Any) -> bool:
-    """Stop a granted transport repeat only before its new physical dispatch."""
-    from ouroboros.loop_llm_call import _emit_retry_deadline_exhausted, _sleep_within_deadline, _uncount_transport_death
-
-    # Granted, counted and deadline-checked in _record_llm_call_error; only
-    # the recorded backoff (by death ordinal) is left before the loop sends
-    # a NEW physical attempt. Not a spent wall either — the unknown
-    # no-resend terminal outranks the wall.
-    backoff = (ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY) or {}).get("backoff_sec")
-    if backoff is None:
-        return True
-    interrupted = False
-
-    def wake_check() -> bool:
-        nonlocal interrupted
-        interrupted = bool(ctx.stop_retry_check())
-        return interrupted
-
-    options = {"wake_check": wake_check} if ctx.stop_retry_check is not None else {}
-    if _sleep_within_deadline(backoff, ctx.deadline_ts, **options):
-        return False
-    _uncount_transport_death(ctx.accumulated_usage)  # only this never-sent grant; prior custody stays
-    if interrupted:
-        append_jsonl(ctx.drive_logs / "events.jsonl", {
-            "ts": utc_now_iso(), "type": "llm_not_dispatched", "task_id": ctx.task_id,
-            "round": ctx.round_idx, "model": ctx.model, "reason_code": "finalize_control_pending",
-        })
-    else:
-        _emit_retry_deadline_exhausted(ctx.drive_logs, task_id=ctx.task_id, execution_id=ctx.execution_id,
-            round_id=ctx.round_id, round_idx=ctx.round_idx, attempt=ctx.attempt,
-            model=ctx.model, error_kind="provider_outcome_unknown")
-    return True
 
 
 def _owner_signal_pending(
@@ -873,15 +836,6 @@ def _unknown_wait_note(unknown: bool, waited_sec: float, interactive: bool) -> s
     return f" {subject} spent {waited_sec / 60.0:.1f} min in the provider wait; that wait did not confirm the attempt's outcome."
 
 
-def _unknown_terminal_recovery_hint(usage: Dict[str, Any]) -> str:
-    # Wording only, confined to unknown terminals. Stop/Wrap up keep their
-    # existing byte-for-byte control sentence and recovery hint.
-    return provider_recovery_hint(usage).replace(
-        "the dead ones stay unresolved at their upper bound",
-        "the dead ones stay unresolved; any recorded bound is retained",
-    )
-
-
 def provider_terminal_fallback_text(accumulated_usage: Dict[str, Any], *, round_idx: Any = None, **facts: Any) -> str:
     """The terminal text, then every failure of the ending round ``round_idx`` whose calls met a provider content refusal,
     each by its own kind (``round_failure_words``): such a refusal is never called an outage, an outage keeps its words."""
@@ -917,11 +871,11 @@ def _provider_terminal_text(
     """
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, refusal_frame_facts, request_window_fact
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.transport_custody import legacy_transport_round, round_provider_outcome_unknown
     from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
 
-    unknown = (isinstance(accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)
-               or bool(accumulated_usage.get("_pending_transport_outcome"))
-               or accumulated_usage.get("_last_llm_error_kind") == "provider_outcome_unknown")
+    unknown = round_provider_outcome_unknown(accumulated_usage)
+    legacy = legacy_transport_round(accumulated_usage) is not None
     if control_reason in {REASON_OWNER_REQUESTED_FINALIZATION, REASON_OWNER_STOPPED_DIRECT_TURN}:
         action = "Stop" if control_reason == REASON_OWNER_STOPPED_DIRECT_TURN else "Wrap up"
         waited = f" The wait ended after {waited_sec / 60.0:.1f} min;" if waited_sec else ""
@@ -947,10 +901,11 @@ def _provider_terminal_text(
         if unknown:
             # A wait duration does not prove a redial, nor a numeric price bound.
             return (
-                "⚠️ The dispatched attempt has no confirmed provider outcome."
-                f"{_unknown_wait_note(True, waited_sec, interactive)}"
+                ("⚠️ The saved round has no confirmed provider outcome." if legacy
+                 else "⚠️ The dispatched attempt has no confirmed provider outcome.")
+                + f"{_unknown_wait_note(True, waited_sec, interactive)}"
                 " Inspect the preserved facts before starting another run."
-                f"{_unknown_terminal_recovery_hint(accumulated_usage)}{UNKNOWN_ATTEMPT_COST_NOTE}"
+                f"{provider_recovery_hint(accumulated_usage)}{UNKNOWN_ATTEMPT_COST_NOTE}"
                 + request_window_fact(accumulated_usage, round_idx=round_idx, earlier_only=True)
             )
         # A released attempt proves only that the request never reached the provider: a broken
@@ -978,8 +933,12 @@ def _provider_terminal_text(
     if is_deadline_exhausted:
         text = "⚠️ The owner deadline ended primary model work; any files written so far are preserved."
         if unknown:
-            text += _unknown_terminal_recovery_hint(accumulated_usage) + UNKNOWN_ATTEMPT_COST_NOTE
+            text += provider_recovery_hint(accumulated_usage) + UNKNOWN_ATTEMPT_COST_NOTE
         return text + request_window_fact(accumulated_usage, round_idx=round_idx, earlier_only=True)
+    if legacy:
+        return ("⚠️ The saved round ended without a usable response."
+                + provider_failure_hint(accumulated_usage) + provider_recovery_hint(accumulated_usage)
+                + UNKNOWN_ATTEMPT_COST_NOTE + request_window_fact(accumulated_usage, round_idx=round_idx))
     withheld = accumulated_usage.get("_last_llm_route_withheld")
     displaced = accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     if withheld and not unknown and not displaced.get("reached"):  # no received alternative to report
@@ -1011,7 +970,7 @@ def _provider_terminal_text(
         ("⚠️ The model request did not start generation." if released else "⚠️ The model provider returned no usable response.")
         + f"{_unknown_wait_note(unknown, waited_sec, interactive)}"
         f"{provider_failure_hint(accumulated_usage)}"
-        f"{_unknown_terminal_recovery_hint(accumulated_usage) if unknown else provider_recovery_hint(accumulated_usage)}"
+        f"{provider_recovery_hint(accumulated_usage)}"
         f"{UNKNOWN_ATTEMPT_COST_NOTE if unknown else ''} "
         "Any files written so far are preserved in the workspace."
         + request_window_fact(accumulated_usage, round_idx=round_idx)
@@ -1378,38 +1337,10 @@ def emit_route_notice(accumulated_usage: Dict[str, Any], emit_progress: Optional
 def provider_recovery_hint(accumulated_usage: Dict[str, Any]) -> str:
     """Explain whether retrying later is likely to help."""
     kind = str(accumulated_usage.get("_last_llm_error_kind") or "").strip()
-    deaths = accumulated_usage.get(TRANSPORT_DEATHS_KEY)
-    repeats = int(deaths.get("count") or 0) if isinstance(deaths, dict) else 0
-    if repeats:
-        # Paid repeats already spent on the last dispatched round's typed transport
-        # deaths (the record is round-keyed and cleared only by a usable response):
-        # name them, and the class the repeat failed with, so the terminal never
-        # reads as "sent once" and never promises a retry the fence forbids. That
-        # class lives on the record, stamped by the repeat's own failure once that
-        # failure is classified as an exception: the sticky kind may by now belong to
-        # a later free redial of the round, or to a refusal, and would misname the
-        # paid attempt. A record without the stamp falls back to the sticky kind, and
-        # on those paths the sticky kind IS the repeat's own outcome: a repeat that
-        # returned an empty response left the host and stamps no exception class, so
-        # the sticky kind is that response's own class (provider_incomplete_response,
-        # rate_limit, provider_body_error, ...); a repeat refused before it was sent
-        # by the admission gate or the sleep gate (each writes its own durable row) is
-        # un-counted and keeps the unknown class. A budget refusal does not un-count:
-        # the budget rail cannot prove the repeat never left the host, so the record
-        # keeps the attempt booked and the budget terminal, not this hint's provider
-        # terminal, ends the round.
-        failed_as = str(deaths.get("error_kind") or kind)
-        last = (
-            " the dispatched request has no terminal provider outcome;"
-            if failed_as == "provider_outcome_unknown" else f" the repeat failed as {failed_as};"
-        )
-        return (
-            f" {repeats} earlier physical attempt(s) of the last dispatched round died "
-            "with a typed transport death and were repeated as new attempts (the dead "
-            f"ones stay unresolved at their upper bound);{last} no further retry or paid "
-            "fallback was sent while the earlier request has no terminal outcome, since "
-            "either could duplicate live work."
-        )
+    if isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
+        return (" An earlier request in this saved round may have been sent and has no terminal provider outcome. "
+                "The saved record does not establish how many requests were sent or what they cost. "
+                "No further retry or paid fallback was sent; either could duplicate work.")
     if kind == "provider_outcome_unknown" or accumulated_usage.get("_pending_transport_outcome"):
         if accumulated_usage.get("transport_recovery"):
             return (" An earlier dispatched attempt still has no confirmed provider outcome. "

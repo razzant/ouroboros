@@ -25,7 +25,7 @@ mid-production makes the next probe differ: one more production, never a stale b
              production read (a task's ``budget_drive_root``); ``usage`` the usage ledger's
              ``publication_marker`` of the same roots;
 ``dialogue`` one aggregate over the dialogue store's rooms (unread/activity facts, Main's revision);
-``bindings`` ``projects_registry.bindings_revision`` (bindings and registry files: the census names Projects too);
+``bindings`` ``projects_registry.bindings_revision`` (the bindings' store revision and the registry file: the census names Projects too);
 ``files``    the identities of ``state.json`` (and its last-good copy), ``settings.json`` and the
              evolution campaign; ``places`` those of the place store and the link registry, which the
              consciousness state line reads (a linked Ouroboros that may start work names the switch's Off);
@@ -39,7 +39,7 @@ mid-production makes the next probe differ: one more production, never a stale b
              is its work's ``stop_requested``, which no queue or store revision announces.
 ``panic_recovery_ready`` whether task startup and saved queue custody were established before the census.
 
-A component that cannot prove itself unchanged (a bindings file written within the clock tick, a
+A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. A store that
 cannot be read is a value (its failure kind): the production reads it as unavailable too.
 

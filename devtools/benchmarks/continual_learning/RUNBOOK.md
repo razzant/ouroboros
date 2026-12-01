@@ -43,13 +43,11 @@ Field-tested configuration and operational hazards from the 2026-07-20 full 1-se
   holds indefinitely. The wait is visible as durable `network_wait` events in the isolated
   server's `events.jsonl`. Note: waiting progress notes count as progress only with a real
   chat thread, so a headless task without a `chat_id` gets that attention during a long
-  wait. A transport
-  death AFTER dispatch (the socket dies mid-request) is repeated by the primary dispatch at
-  most twice per round as new physical attempts. One call has one outer attempt budget
-  (`OUROBOROS_TRANSIENT_RETRY_MAX` bounds every attempt of the call, repeats included),
-  within which up to three `llm_api_error` rows can be typed transport-death failures (the
-  first death plus at most two repeats), reserving up to three upper bounds against
-  `OUROBOROS_TOTAL_BUDGET`.
+  wait. A lost answer after dispatch no longer has its own automatic paid repeat.
+  Ordinary recovery follows the task's wait and route choices and keeps each observed
+  physical attempt separate. An unresolved attempt's upper bound is not confirmed spend.
+  Count the ledger attempts actually made; don't infer up to two additional sends from
+  a transport error or from the legacy counter in an old checkpoint.
 - `OUROBOROS_TOTAL_BUDGET=200` per domain-seed (measured 1-seed domain costs:
   poker $117 · bsm $60 · cohort $58 · code $33 · sales $26 · db $25 — a $60 cap silently
   truncates poker mid-rollout).

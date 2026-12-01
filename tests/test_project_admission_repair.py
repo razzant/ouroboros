@@ -9,6 +9,7 @@ import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
+from tests._bindings import save_bindings
 from tests._store_shared import unreadable_result
 from tests.test_project_semantic_admission import room, task  # noqa: F401
 from tests.test_schedule_occurrence import q  # noqa: F401
@@ -193,7 +194,7 @@ def test_source_preparation_does_not_recreate_a_vanished_room(room, tmp_path, mo
 @pytest.mark.parametrize("bad_id", [7, {"bad": "authority"}, " target "])
 def test_legacy_malformed_binding_is_unknown_not_unregistered(room, bad_id):  # noqa: F811
     _drop_project(room.root)
-    registry._save_bindings(room.root, {"bindings": {"legacy": {"project_id": bad_id}}})
+    save_bindings(room.root, {"bindings": {"legacy": {"project_id": bad_id}}})
     rejected = room.queue.enqueue_task(task("legacy"), restoring_snapshot=True)
     assert rejected["_admission_blocked"] == "project_routing_fence_lookup_failed"
     assert not room.pending

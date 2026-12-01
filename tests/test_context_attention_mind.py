@@ -211,13 +211,13 @@ def test_memory_step_passes_the_actual_window_and_current_transcript(tmp_path, m
 
 def test_fallback_chain_admits_an_overflow_after_the_passes_and_keeps_its_other_gates():
     from ouroboros import loop_transport
-    from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
     ctx = SimpleNamespace(task_id="t", exact_model_route=False, route_wait_on_primary=False)
     assert loop_transport.fallback_chain_allowed(ctx, "context_overflow", None, {}) is True
     assert loop_transport.fallback_chain_allowed(ctx, "deadline_exhausted", None, {}) is False
     assert loop_transport.fallback_chain_allowed(ctx, "llm_output_exhausted", None, {}) is False
-    assert loop_transport.fallback_chain_allowed(ctx, "context_overflow", None, {TRANSPORT_DEATHS_KEY: {}}) is False
+    assert loop_transport.fallback_chain_allowed(ctx, "context_overflow", None, {RESTORED_UNKNOWN_ROUND_KEY: {}}) is False
     assert loop_transport.fallback_chain_allowed(replace_ns(ctx, exact_model_route=True), "context_overflow", None, {}) is False
 
 

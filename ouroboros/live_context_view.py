@@ -83,6 +83,84 @@ async def drain_exposure(host):
         await joined(job)
 
 
+def serving_frame(host):
+    """The window a connection is compared against, and the reserve kept inside it: (window, reserve).
+
+    By default the conservative public frame: the resolved window with its whole reserve held back. A feature that
+    opts into serving at its host boundary (``state["serving_policy"]``, the bundled call) plans a serving connection
+    against the window itself on provider-token routes: the declared total, or once an acceptance superseded it, that
+    accepted input plus the route's working reserve (scheduling only: never saved as an admission, never added to a
+    refusal). The estimator route keeps its admission line, the window less its working reserve.
+    """
+    facts = host.model.facts
+    window, reserve = facts.conversation_window_tokens, facts.working_reserve_tokens or 0
+    record = host._renewal_window if host._renewal_window is not None and host._renewal_facts == facts else None
+    if not (host.state.get('serving_policy') and facts.basis == 'provider'):
+        return (record.total_equivalent, record.reserve) if record is not None else (window, reserve)
+    if record is not None:
+        limits = [record.total.tokens] if record.total else []
+        if record.input:
+            limits.append(record.input.tokens + (reserve if record.input.source == 'accepted' else 0))
+        window = min(limits, default=window)
+    return window, 0
+
+
+def renewal_due(host):
+    """Held input + pending history + growth + the frame's reserve against its window (``serving_frame``); equality
+    serves in both frames, so one past it is due."""
+    import math
+    facts = host.model.facts
+    window, reserve = serving_frame(host)
+    if not window or not host._selected_raw_estimate and not host._held_input:
+        return False
+    density = getattr(host._physical_context, 'measurement_density', 1.0) if facts.basis == 'provider' else 1.0
+    held = host._held_input or math.ceil(host._selected_raw_estimate * density)
+    pending = math.ceil(max(0, host._history_estimate() - host._history_at_receipt) * density)
+    need = held + pending + host._growth + reserve
+    return need > window  # equality serves; a fit at the edge keeps its whole reserve (#4515)
+
+
+def refit_snapshot(host):
+    """What a fresh fit could do differently after one was refused: an authored view waiting or applied, the declared
+    tools, the usable window (read live: a raised window needs no history edit), the newest act and the units the
+    physical cut may spend (a completed exchange, or a newer owner turn, can free an older one). A caption that only
+    lengthens the same turn moves none of them. The history-bound parts are computed once per revision."""
+    from ouroboros.context_renewal import _cut_units
+    version = getattr(host, '_history_version', 0)
+    cached = getattr(host, '_refit_snapshot', None)
+    if cached is None or cached[0] != version:
+        messages = host.messages
+        act = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get('role') in ('assistant', 'tool')), -1)
+        cached = host._refit_snapshot = (version, (act, tuple(map(tuple, _cut_units(messages)[0]))))
+    window = host._renewal_window
+    return (pending_context_view(host), getattr(host, '_views_applied', 0),
+            tuple(schema.get('function', {}).get('name') for schema in host.schemas),
+            window.usable if window is not None else None, *cached[1])
+
+
+def beyond_window_fact(host):
+    """What the mind is told once its serving connection holds more than the engine's declared window (the driver
+    tells each serving conversation once); None while it is inside."""
+    facts = host.model.facts
+    window, held = facts.conversation_window_tokens, host._held_input
+    if not window or not held or held <= window:
+        return None
+    unit = ("tokens by the engine's own count" if facts.basis == 'provider'
+            else "units of the host's own estimate (it counts no audio)")
+    status = getattr(host, '_held_status', 'completed')
+    answer = "a completed answer's receipt" if status == 'completed' else f"an answer receipt ({status})"
+    known = (f" This engine's catalogue records an accepted input of {facts.accepted_input_tokens:,} tokens."
+             if facts.accepted_input_tokens else "")
+    # Only what the host did and what the engine reported: an engine may drop or compress early words past its window
+    # (Gemini's own compression starts at its trigger), and the host is not told which.
+    # It names the receipt it measured: the room records it at once, the wire may carry it after later receipts.
+    return (f"A host fact for my own planning: this call's connection held {held:,} {unit} on {answer} that first "
+            f"crossed this engine's declared window of {window:,}. The host has cut none of its history to fit that "
+            f"window; whether the engine still keeps the earliest words past its window, or compresses them, it does "
+            f"not report.{known} This room's record keeps every word and memory_read reads it. Folding my memory into "
+            "my own shorter tellings lets a fresh connection fit.")
+
+
 def serving_delivery_fits(host, rows, schemas):
     room = serving_delivery_room(host, rows, schemas)
     return room is None or room >= 0
@@ -100,9 +178,7 @@ def serving_delivery_room(host, rows, schemas):
     from ouroboros.llm_messages import project_wire_messages
     from ouroboros.contracts.realtime import canonical_json
     facts = host.model.facts
-    window, reserve = facts.conversation_window_tokens, facts.working_reserve_tokens or 0
-    if host._renewal_window is not None and host._renewal_facts == facts:
-        window, reserve = host._renewal_window.total_equivalent, host._renewal_window.reserve
+    window, reserve = serving_frame(host)
     if not window:
         return None  # no measured window has been declared
     density = getattr(host._physical_context, 'measurement_density', 1.0) if facts.basis == 'provider' else 1.0
@@ -170,6 +246,7 @@ def apply_context_view(host):
     candidate = _run_authored_context_view(host.messages, context, pending, selected_names)
     host.plan = host.ctx.context_fit_plan
     host.messages[:] = candidate
+    host._views_applied = getattr(host, '_views_applied', 0) + 1
     host._context_changed()
     receipt = host.ctx._context_view_receipt
     receipt['fit_before'] = before
@@ -206,7 +283,7 @@ def record_response_context(host, key, usage, raw_usage, status):
     if measured:
         if host._held_input:
             host._growth = max(host._growth, measured - host._held_input)
-        host._held_input = measured
+        host._held_input, host._held_status = measured, status
         host._history_at_receipt = host._history_estimate()
         host._serving_history_at_receipt = host._serving_history_estimate()
 
@@ -232,8 +309,7 @@ def project_call_tool_results(host, ctx, results, messages, schemas, fit_candida
     def measure(candidate, tools):
         facts = dict(fit_candidate(candidate, tools))
         room = serving_delivery_room(host, candidate[len(messages):], tools)
-        window = host._renewal_window.total_equivalent if host._renewal_window else host.model.facts.conversation_window_tokens
-        reserve = host._renewal_window.reserve if host._renewal_window else host.model.facts.working_reserve_tokens or 0
+        window, reserve = serving_frame(host)  # the one measurement the room and the scheduler read
         if room is not None:
             facts.update(estimated_input_tokens=window-reserve-room, capacity_total_tokens=window,
                          target_total_tokens=window, response_reserve_tokens=reserve)
@@ -242,10 +318,14 @@ def project_call_tool_results(host, ctx, results, messages, schemas, fit_candida
     saved = getattr(host, '_tool_delivery_fallbacks', None)
     if saved is None:
         saved = host._tool_delivery_fallbacks = {}
+    projected = False
     for result, view in zip(results, views):
-        if view.get('result_partial'):
+        # Only a range whose omitted text has an exact saved address: without one the whole body is the only deliverable.
+        if view.get('result_partial') and view.get('result_source_status') == 'ready':
             saved[result['tool_call_id']] = result, view
-    host.state['refit'] = True
+            projected = True
+    if projected:  # a saved range waits for a fresh fit to hold the whole; nothing projected asks for none
+        host.state['refit'] = True
     return results  # receipts and the next fitted rows carry the complete effect, never a second execution
 
 
@@ -266,8 +346,8 @@ def fallback_call_tool_results(host, rows, schemas):
     reader_available = any(schema.get('function', {}).get('name') == 'read_file' for schema in schemas)
     replacements = {}
     for row in rows:
-        if row.get('tool_call_id') not in saved:
-            continue
+        if row.get('tool_call_id') not in saved or not reader_available and host.state.get('serving_policy'):
+            continue  # the serving connection without a reader for the omitted middle takes the whole
         result, view = saved[row['tool_call_id']]
         allocation = view['result_source_view']
         start, end = allocation['omitted_ranges'][0]
@@ -279,6 +359,8 @@ def fallback_call_tool_results(host, rows, schemas):
     if not replacements:
         return None
     candidate = [copy.deepcopy(replacements.get(row.get('tool_call_id'), row)) for row in rows]
-    view = copy.copy(host)
+    if host.state.get('serving_policy'):
+        return candidate  # the bundled driver: with no fit coming, the saved range goes whatever the estimate says
+    view = copy.copy(host)  # the public contract: a fitting range, else none
     view.messages = [replacements.get(row.get('tool_call_id'), row) for row in host.messages]
     return candidate if serving_delivery_fits(view, candidate, schemas) else None

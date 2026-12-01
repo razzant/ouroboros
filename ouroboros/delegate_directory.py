@@ -162,16 +162,22 @@ def worked_in_place_block(drive, entry, gateway=None):
 
 def started_receipt(payload, resource_ref, target_root, *, durable, investigation, receipt=""):
     """Receipt facts and note of a folder or in-place start (delegate_start's started result); ``receipt``, what
-    reached the run (``helper_receipt``), follows the folder's own statement."""
+    custody holds beside it (``delegate_accepted.ended_note``), then what reached the run (``helper_receipt``),
+    follows the folder's own statement. While custody's binding is not shown to be the command this start's receipt
+    names (``bound_elsewhere``), the folder is stated as this request's setting, never as that run's effect, and no
+    delegate_wait is offered for its result: ``receipt`` says what that call reaches."""
     lead = "CUSTODY IS NOT DURABLE. " if not durable else ""
+    asked = "bound_elsewhere" in payload  # the folder this request chose; the binding custody holds may be another's
     if is_in_place_run({"resource_ref": resource_ref}):
         payload.update(workspace=IN_PLACE, authority_target_root=target_root, execution_root=target_root)
-        payload["note"] = (lead + f"This run works DIRECTLY in your write root {target_root}, as you chose "
-                           "(workspace='in_place'): its edits land there as it makes them. Nothing is captured for apply "
-                           "or reject (integrate_delegated_patch refuses); undo through git. Do not edit the same files "
-                           "meanwhile and do not start a second in-place writer in this folder: their edits would mix. "
-                           "When this folder is the Ouroboros body, its protected paths are not checked for this writer "
-                           "(the commit gate still checks them). Use delegate_wait for its result.\n" + receipt)
+        where = (f"This request chose to work DIRECTLY in your write root {target_root} (workspace='in_place'), where "
+                 "a writer's edits land as it makes them" if asked else f"This run works DIRECTLY in your write root "
+                 f"{target_root}, as you chose (workspace='in_place'): its edits land there as it makes them")
+        payload["note"] = (lead + where + ". Nothing is captured for apply or reject (integrate_delegated_patch refuses); "
+                           "undo through git. Do not edit the same files meanwhile and do not start a second in-place "
+                           "writer in this folder: their edits would mix. When this folder is the Ouroboros body, its "
+                           "protected paths are not checked for this writer (the commit gate still checks them)."
+                           + ("" if asked else " Use delegate_wait for its result.") + "\n" + receipt)
         return
     direct = resource_ref.get("strategy") == "direct"
     payload.update(authority_target_root=target_root,
@@ -179,9 +185,12 @@ def started_receipt(payload, resource_ref, target_root, *, durable, investigatio
                    directory_strategy=resource_ref["strategy"], scope_paths=resource_ref["scopePaths"])
     payload["note"] = (
         lead
-        + ("This run writes directly in the selected folder; effects are already on site, without a full rollback promise. "
-           if direct else "The engine prepares a separate copy of the selected inputs; its actual execution directory is not yet observed. ")
-        + "Use delegate_wait for its complete file manifest and result. "
+        + (("This request chose direct work in the selected folder, where effects land on site, without a full "
+            "rollback promise. " if direct else "This request chose a separate copy of the selected inputs. ") if asked
+           else ("This run writes directly in the selected folder; effects are already on site, without a full "
+                 "rollback promise. " if direct else "The engine prepares a separate copy of the selected inputs; its "
+                 "actual execution directory is not yet observed. ") + "Use delegate_wait for its complete file "
+           "manifest and result. ")
         + ("This evidence-only investigation's results are kept as evidence, never applied "
            "(integrate_delegated_patch refuses); never let it commit." if investigation
            else "Copy results use integrate_delegated_patch for apply or reject.")
@@ -276,8 +285,35 @@ def blocked_geometry_refusal(ctx, authority, selector_root, strategy, scope_path
                  DIRECTORY_OPTIONS_NEED_WRITE, definitely_unrun=True)
 
 
+def directory_execution_refusal(exc):
+    """The typed pre-POST refusal of a folder start ``prepare_directory_execution`` refused. Only a folder its
+    validation refused (``WorkspaceRootError``: missing, overlapping, or not its Git root) adds that the working
+    folder was not prepared (``workspace_unprepared``); an engine without folder work, or options it cannot serve,
+    are refused as before, without that word."""
+    from ouroboros.delegate_shared import _fail
+    from ouroboros.workspace_admission import WorkspaceRootError
+
+    return _fail("delegate_start", "directory_execution_unavailable", str(exc), definitely_unrun=True,
+                 **({"workspace_unprepared": True} if isinstance(exc, WorkspaceRootError) else {}))
+
+
+def engine_scope_path(path: str) -> str:
+    """One scope path as the engine reads it. Its scope grammar (Claudexor's ``WorkspaceScopePath``) refuses a ``.``
+    segment, so a leading ``./``, or a run of them, before an ordinary relative path is dropped: ``./docs`` is
+    ``docs``. Every other spelling is sent as written and answered by the engine as before, a trailing ``/`` or
+    ``/.`` among them (it asks for a folder where a file or a future output may be meant), as are ``./`` and every
+    spelling other than ``.`` itself, which alone selects the whole folder. Nothing on disk is read."""
+    rest = path
+    while rest.startswith("./"):
+        rest = rest[2:]
+    ordinary = rest != path and not re.match(r"[A-Za-z]:", rest) and "\\" not in rest and "\0" not in rest and all(
+        part not in ("", ".", "..") for part in rest.split("/"))
+    return rest if ordinary else path
+
+
 def directory_execution(gateway, strategy=None, scope_paths=None):
-    """Compile the already-authorized folder strategy against engine capability."""
+    """Compile the already-authorized folder strategy against engine capability. A new start's request and its
+    custody record carry each scope path as ``engine_scope_path`` spells it; a retry replays its recorded request."""
     kinds = gateway.agent_capabilities().get("mutability", {}).get("workspaceKinds", [])
     if "directory" not in kinds:
         raise ValueError("the serving engine does not support directory work products")
@@ -291,6 +327,7 @@ def directory_execution(gateway, strategy=None, scope_paths=None):
         raise ValueError("scope_paths must contain relative paths within the selected folder")
     if strategy == "copy" and not scope_paths:
         raise ValueError("choose scope_paths for a copy; use '.' for the complete folder")
+    scope_paths = None if scope_paths is None else [engine_scope_path(path) for path in scope_paths]
     execution = {"workspaceKind": "directory", "isolation": "live" if strategy == "direct" else "envelope"}
     if scope_paths is not None:
         execution["scopePaths"] = list(scope_paths)
@@ -324,8 +361,8 @@ def prepare_directory_execution(ctx, gateway, target_root, authority, strategy, 
                 if hint := child_source_hint(exc, operation="delegated"):
                     raise WorkspaceRootError(f"{exc}{hint}") from exc
                 raise
-            raise ValueError(f"{exc}; an evidence-only investigation has no private copy for this folder, "
-                             "so lower this call with access='readonly' to read it in place") from exc
+            raise WorkspaceRootError(f"{exc}; an evidence-only investigation has no private copy for this folder, "
+                                     "so lower this call with access='readonly' to read it in place") from exc
     if investigation:
         # An evidence-only investigation (#1609) never writes the folder itself: it
         # works in the engine's private copy of the whole folder unless it names a scope.

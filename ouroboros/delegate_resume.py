@@ -5,6 +5,9 @@ as permission. Every create handoff for the invocation shares its starter's shor
 A never-started Continue may take that decision for its predecessor's start only when custody
 proves the start had no write authority (owner, 24 Nov); the start then joins the Continue's own
 custody (``CARRIED``), and the first proof of its activity holds that Continue again.
+Once that Continue has worked, its saved work held by an application stop returns on its own
+addressed Resume past exactly the starts it chose, proven again unbound and read-only; nothing
+is chosen, recorded or sent again (owner, 30 Nov).
 """
 from __future__ import annotations
 
@@ -186,14 +189,12 @@ def _record(root, start, selected, author, reason, *, choice_id=None, fence_id="
             successor_of="", hold_id=""):
     from ouroboros import delegate_custody as custody
     from ouroboros import store
-    from ouroboros.delegate_invocation import _read
 
-    iid, member = start["invocation_id"], start["task_id"]
     try:
-        with custody.actor_decision_lock(root, member, wait=False), store.acquisition_budget(0):
+        with custody.actor_decision_lock(root, start["task_id"], wait=False), store.acquisition_budget(0):
             with store.open_store(root, write=False) as txn:
-                record = _read(txn, iid) or {}
-            if record.get("state") != "pending" or address(record.get("request") or {}) != start:
+                record = _pending(txn, start)
+            if record is None:
                 return None
             key = choice_id or start["choice_id"]
             prior = (record.get("resume_decisions") or {}).get(selected) or {}
@@ -210,6 +211,36 @@ def _record(root, start, selected, author, reason, *, choice_id=None, fence_id="
     except (custody.ActorDecisionLockUnavailable, store.StoreError):
         return None
     return None
+
+
+def _pending(txn, start):
+    """The indexed record of exactly this start while nothing has bound or definitely refused it, else ``None``."""
+    from ouroboros.delegate_invocation import _read
+
+    record = _read(txn, start["invocation_id"]) or {}
+    return record if record.get("state") == "pending" and address(record.get("request") or {}) == start else None
+
+
+@contextmanager
+def starts_standing(root, rows, successor):
+    """Whether each census row's start is still unbound under the decision ``successor`` recorded, read again by its own
+    id where a release goes past it and kept so until that release ends: a binding takes its starter's decision lock
+    first (``delegate_accepted.bind_started``). The queue lock is held, so nothing is waited for: custody that is busy
+    or cannot be read is not standing."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import store
+
+    with ExitStack() as held:
+        try:
+            for member in sorted({row["task_id"] for row in rows}):
+                held.enter_context(custody.actor_decision_lock(root, member, wait=False))
+            with store.acquisition_budget(0), store.open_store(root, write=False) as txn:
+                standing = all((record := _pending(txn, row["ordinary_start"])) is not None
+                               and (record.get("resume_decisions") or {}).get(successor)
+                               == row["resume_decisions"][successor] for row in rows)
+        except (OSError, ValueError, TypeError, RuntimeError):  # a busy lock or store is one of these
+            standing = False
+        yield standing
 
 
 class StartHeld(OwnerPauseRefused):
@@ -459,14 +490,16 @@ def _read_only_chain(root, tree, invocation_id):
     return all(_read_only_link(row, request_body(root, row), grant) for row, grant in evidence)
 
 
-def predecessor_starts(root, predecessor, successor, blockers):
+def predecessor_starts(root, predecessor, successor, blockers, *, chosen=False):
     """``{invocation_id: its tree}`` that ``successor`` (a never-started Continue) may name when its predecessor census
     ``blockers`` is solely unbound ordinary starts, each proven no-write (``_read_only_chain``) and reached from its tree
     by the verified chain (``_chain``) through ``predecessor``: the predecessor's own, or one the predecessor carried by
-    its own recorded choice (``successor_of``), offered afresh and never inherited. Otherwise ``{}``: the refusal stays."""
+    its own recorded choice (``successor_of``), offered afresh and never inherited. ``chosen``: ``successor`` has since
+    worked, and each start must be exactly one it chose itself (its own lookup-only decision, the same address in its
+    record's ``CARRIED``), proven the same way and never named again. Otherwise ``{}``: the refusal stays."""
     from ouroboros.task_results import load_task_result
 
-    starts = {}
+    starts, members = {}, {}
     try:
         for row in blockers or ():
             start = row.get("ordinary_start") if isinstance(row, dict) else None
@@ -474,10 +507,16 @@ def predecessor_starts(root, predecessor, successor, blockers):
                     or row.get("stop_outcome") != "pending_invocation_unbound"
                     or start.get("task_id") != row.get("task_id") or start.get("invocation_id") != row.get("invocation_id")):
                 return {}
-            tree, accepted = str(start.get("root_task_id") or ""), (row.get("resume_decisions") or {}).get(predecessor) or {}
+            decisions = row.get("resume_decisions") or {}
+            tree, accepted = str(start.get("root_task_id") or ""), decisions.get(predecessor) or {}
             if tree != predecessor and (accepted.get("successor_of"), accepted.get("creation")) != (tree, "lookup_only"):
                 return {}
+            own = decisions.get(successor) or {}
+            if chosen and (own.get("successor_of"), own.get("creation"), own.get("resuming_task_id")) != (
+                    tree, "lookup_only", successor):
+                return {}
             starts[start["invocation_id"]] = tree
+            members[start["invocation_id"]] = start.get("task_id")
         load = partial(load_task_result, root, strict=True)
         for tree in set(starts.values()):
             roots, rows, gap = _chain(load, tree, successor)
@@ -486,6 +525,12 @@ def predecessor_starts(root, predecessor, successor, blockers):
                 return {}
             if roots[-2:-1] != [predecessor] or any(_owner_ended(rows[tid]) for tid in roots[:-1]):
                 return {}
+            if chosen:  # the same address that choice wrote into its own record (``owe_risk_notice``)
+                carried = rows[successor].get(CARRIED)
+                if not isinstance(carried, dict) or any(
+                        carried.get(iid) != {"root_task_id": tree, "task_id": members[iid], "invocation_id": iid}
+                        for iid, its in starts.items() if its == tree):
+                    return {}
         return starts if all(_read_only_chain(root, tree, iid) for iid, tree in starts.items()) else {}
     except Exception:
         log.warning("Start evidence of %s's predecessor is unreadable; nothing is offered", successor, exc_info=True)

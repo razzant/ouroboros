@@ -13,6 +13,7 @@ from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import queue, state, workers
 from tests.test_swarm_host_admission import host  # noqa: F401
+from tests._bindings import load_bindings, save_bindings
 from tests._store_shared import delete_result, unreadable_result
 from tests.test_pending_deadline_continuations import expiry  # noqa: F401
 
@@ -439,10 +440,9 @@ def test_replaced_binding_cannot_authorize_old_snapshot(host, tmp_path, monkeypa
     registry.create_project(host.root, "new-room")
     # Bindings are immutable through the production writer. Inject replacement
     # authority to prove an old snapshot cannot silently overrule it.
-    binding_path = registry._bindings_path(host.root)
-    bindings = json.loads(binding_path.read_text(encoding="utf-8"))
+    bindings = load_bindings(host.root)
     bindings["bindings"]["held"]["project_id"] = "new-room"
-    binding_path.write_text(json.dumps(bindings), encoding="utf-8")
+    save_bindings(host.root, bindings)
     sent = worker(host, monkeypatch)
     workers.assign_tasks()
     assert not sent and host.pending[0]["_terminalization_retry"]

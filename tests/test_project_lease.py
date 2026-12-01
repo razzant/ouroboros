@@ -281,27 +281,21 @@ def _empty_legacy_registry(drive_root):
 
 
 def _write_bindings(drive_root, rows):
-    """Write the durable task->project bindings file directly.
+    """Write the durable task->project binding rows directly (``tests._bindings``).
 
     bind_task_to_project would CREATE the registry row it binds to, which is
     exactly the state these tests must not have: the guard only matters for a
     store whose registry row is missing.
     """
-    import json
+    from tests._bindings import save_bindings
 
-    state = drive_root / "state"
-    state.mkdir(parents=True, exist_ok=True)
-    (state / "project_task_bindings.json").write_text(
-        json.dumps({"bindings": rows}), encoding="utf-8"
-    )
+    save_bindings(drive_root, {"bindings": rows})
 
 
 def _read_bindings(drive_root):
-    import json
+    from tests._bindings import load_bindings
 
-    return json.loads(
-        (drive_root / "state" / "project_task_bindings.json").read_text(encoding="utf-8")
-    )["bindings"]
+    return load_bindings(drive_root)["bindings"]
 
 
 def _binding(project_id, task_id="t-1"):
@@ -520,6 +514,26 @@ def test_marker_follows_a_rename_on_the_next_tick(tmp_path):
         (tmp_path / "projects" / _GHOST_ID / ".project.json").read_text(encoding="utf-8")
     )
     assert marker["name"] == "After"
+
+
+def test_unreadable_bindings_skip_only_legacy_registration_and_the_markers_are_still_repaired(tmp_path):
+    """The reconcile pass reads the bindings only to decide whether a legacy store registers: while they cannot be
+    read now that decision is skipped for the pass (no store registers) and the due marker repairs still run."""
+    import json
+
+    from ouroboros.projects_registry import create_project, reconcile_projects, update_project
+    from tests._bindings import break_bindings, heal_bindings, save_bindings
+
+    create_project(tmp_path, _GHOST_ID, name="Before")
+    _store(tmp_path, _GHOST_ID)
+    reconcile_projects(tmp_path)
+    update_project(tmp_path, _GHOST_ID, name="After")
+    save_bindings(tmp_path, {"bindings": {}})
+    break_bindings(tmp_path)
+    reconcile_projects(tmp_path)
+    marker = json.loads((tmp_path / "projects" / _GHOST_ID / ".project.json").read_text(encoding="utf-8"))
+    assert marker["name"] == "After", "the marker repair ran though the bindings could not be read"
+    heal_bindings(tmp_path)
 
 
 def _writer_free(drive_root) -> bool:

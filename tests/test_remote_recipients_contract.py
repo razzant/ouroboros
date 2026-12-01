@@ -7,6 +7,7 @@ import pytest
 from ouroboros import owner_model, places as places_mod, projects_registry as projects, remote_recipients as recipients, route_choice
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.usage_accounting import UsageScope, usage_scope
+from tests._bindings import save_bindings
 from tests.test_remote_recipients import (  # noqa: F401
     CIRRUS, ENGINE, HERE, OTHER, THERE, THERE_TOO, _admitted, _answer, _grant, _settings, _who, _write, save_owner,
     composer as composer, isolated_runtime as isolated_runtime,  # explicit re-export of the real fixtures
@@ -226,9 +227,9 @@ def test_a_start_stamp_speaks_for_its_work_only_in_the_room_it_started_in(isolat
             return _admitted(model, role)
 
     assert admitted() and admitted(role="main"), "restarted in the room it started in (Main), its stamp holds"
-    projects._save_bindings(isolated_runtime, {"bindings": {"moved-1": {"project_id": "atlas"}}})
+    save_bindings(isolated_runtime, {"bindings": {"moved-1": {"project_id": "atlas"}}})
     assert not admitted() and not admitted(role="main"), "moved where nothing was confirmed: none of its data goes"
-    projects._save_bindings(isolated_runtime, {"bindings": {"moved-1": {"project_id": "garden"}}})
+    save_bindings(isolated_runtime, {"bindings": {"moved-1": {"project_id": "garden"}}})
     assert admitted() and not admitted(CIRRUS), "there the new room's own consent decides, recipient by recipient"
     room = {recipients.ROOM_KEY: [_who()]}
     assert recipients.started_recipient(THERE, False, room=room, task_id="t-room", project_id="garden") == {
@@ -256,10 +257,10 @@ def test_a_main_root_moved_into_a_room_keeps_mains_grant_only_where_that_room_fo
 
     for room, ok in ((None, True), ("follows-main", True), ("own-model", False), ("confirmed-room", True)):
         if room:
-            projects._save_bindings(isolated_runtime, {"bindings": {"root-1": {"project_id": room}}})
+            save_bindings(isolated_runtime, {"bindings": {"root-1": {"project_id": room}}})
         assert admitted() is ok, room
         assert admitted("reviewer:main") and admitted("light"), "a review on Main's model and Light keep their own scope"
-    projects._save_bindings(isolated_runtime, {"bindings": {"root-1": {"project_id": "own-model"}}})
+    save_bindings(isolated_runtime, {"bindings": {"root-1": {"project_id": "own-model"}}})
     waiter = types.SimpleNamespace(overrides={"main": {"model": THERE}}, recipients={"main": {**_who(), "purpose": "work"}})
     assert not admitted() and admitted(waiter=waiter), "where the room confirmed nothing, only this work's card consent"
 
@@ -278,7 +279,7 @@ def test_a_room_works_start_stamp_holds_there_after_the_room_picks_its_own_model
     write_task_result(isolated_runtime, "room-1", "running", metadata=started["metadata"])
     write_task_result(isolated_runtime, "room-0", "running", metadata={  # an earlier stamp: it names no room
         recipients.STARTED_KEY: {**_who(), "purpose": "work", "scope": "main", "task_id": "room-0"}})
-    projects._save_bindings(isolated_runtime, {"bindings": {tid: {"project_id": "garden"} for tid in ("room-1", "room-0")}})
+    save_bindings(isolated_runtime, {"bindings": {tid: {"project_id": "garden"} for tid in ("room-1", "room-0")}})
     for pid in ("garden", "atlas"):  # then each room picks its own model, confirming nothing on this engine
         _update_room(isolated_runtime, pid, lambda row: row.update(
             {"model_choice": {"kind": "model", "model": HERE, "use_local": False}}))
@@ -290,10 +291,10 @@ def test_a_room_works_start_stamp_holds_there_after_the_room_picks_its_own_model
     assert admitted(), "resumed in the room it started in, its own start stamp still speaks for it there"
     assert admitted(role="reviewer:main"), "a review on Main's model keeps Main's grant"
     assert not admitted("room-0"), "a stamp naming no room confers nothing"
-    projects._save_bindings(isolated_runtime, {"bindings": {"room-1": {"project_id": "atlas"}}})
+    save_bindings(isolated_runtime, {"bindings": {"room-1": {"project_id": "atlas"}}})
     waiter = types.SimpleNamespace(overrides={"main": {"model": THERE}}, recipients={"main": {**_who(), "purpose": "work"}})
     assert not admitted() and admitted(waiter=waiter), "moved to another room: only this work's own card consent"
-    projects._save_bindings(isolated_runtime, {"bindings": {"room-1": {"project_id": "garden"}}})
+    save_bindings(isolated_runtime, {"bindings": {"room-1": {"project_id": "garden"}}})
     _write(_settings(HERE, grants=[_grant("main")]))  # Main moved away: whatever it does, the stamp speaks here
     assert admitted(), "back in its room, its stamp holds"
     closed = {**projects.get_reserved_project(isolated_runtime, "garden", strict=True), "lifecycle": "archived"}
