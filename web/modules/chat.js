@@ -143,7 +143,6 @@ import {
     mergeStickyCostMeta,
     applyToolObservation,
     noteToolHostMetrics,
-    partitionLocalEchoJournal,
     projectCollapsedActivity,
     positiveTaskTerminalFact,
     TERMINAL_SUBAGENT_EVENTS,
@@ -389,17 +388,6 @@ export function createChatInstance({
     // Queue-loss candidates and single-flight detail reads.
     const missingManagedTaskIds = new Set();
     const managedTaskDetailReads = new Set();
-    // Owner rows kept until history confirms client_message_id.
-    const localEchoJournal = new Map();
-    const LOCAL_ECHO_JOURNAL_MAX = 50;
-
-    function recordLocalEcho(clientMessageId, text, ts) {
-        if (!clientMessageId) return;
-        localEchoJournal.set(clientMessageId, { clientMessageId, text, ts, annotation: null });
-        while (localEchoJournal.size > LOCAL_ECHO_JOURNAL_MAX) {
-            localEchoJournal.delete(localEchoJournal.keys().next().value);
-        }
-    }
 
     function recordConcludedActivity(activityId, phase = '') {
         const aid = taskKey(activityId);
@@ -2142,11 +2130,6 @@ export function createChatInstance({
                     releaseMessageNode(old); seenMessageKeys.delete(`history:${row.history_id}`);
                     return true;
                 });
-                // Retire only local echoes this source snapshot confirms.
-                const localEcho = partitionLocalEchoJournal(localEchoJournal, new Set(ownerSends.ids(messages)));
-                for (const entry of localEcho.confirmed) {
-                    localEchoJournal.delete(entry.clientMessageId);
-                }
                 for (const msg of messages) {
                     learnSubagentLineage(msg);
                     // A notice names its target, not a speaker: no evidence of that task here.
@@ -2510,10 +2493,7 @@ export function createChatInstance({
             { views, reply, ts: sentTs, queued: result?.status === 'queued' });
         // Chat sends carry their minted client_message_id.
         const pendingId = result?.clientMessageId || '';
-        if (pendingId) {
-            catchUp.trackSend(pendingId, result?.status === 'queued');
-            recordLocalEcho(pendingId, text, sentTs);
-        }
+        if (pendingId) catchUp.trackSend(pendingId, result?.status === 'queued');
         syncChatStatus();
         composer.resize();
         reading.followAfterLayout();
@@ -3225,7 +3205,7 @@ export function createChatInstance({
         // Only the host places relay reads, including resolved older quotes.
         if (msg.action === 'steer_task' && msg.status === 'read' && !msg.source_row_address) return;
         const own = isMyThread(msg);
-        const apply = () => chatDecision.applyRoutingAck(messagesDiv, msg, { own, journal: localEchoJournal });
+        const apply = () => chatDecision.applyRoutingAck(messagesDiv, msg, { own });
         (own && msg.status === 'needs_manual_target' ? withRemoteActivity : withStableViewport)(apply);
 
         const receiptCid = String(msg.client_message_id || '');
@@ -3243,7 +3223,6 @@ export function createChatInstance({
         if (!cid) return;
         unconfirmed.flushed(cid);  // the kept frame offers Send again from now on
         markPendingDropped(cid);
-        localEchoJournal.delete(cid);
         if (pendingSubmissions.delete(cid)) syncChatStatus();
     });
 
@@ -3489,7 +3468,7 @@ export function createChatInstance({
             // The buffered collections go last; a page replay never clears the subagent lineage, only this does.
             for (const held of [explicitCardExpansion, reviewDisclosureByTask, pendingSuggestedNames, subagentChildParents,
                 subagentTerminalChildren, cancelableTaskIds, missingManagedTaskIds, managedTaskDetailReads, pendingUserBubbles,
-                localEchoJournal, seenMessageKeys, pageHistoryIds, historicalTerminals, pendingHistoryEvictions,
+                seenMessageKeys, pageHistoryIds, historicalTerminals, pendingHistoryEvictions,
                 pendingHistoryUpserts, pendingLiveEvictions]) held.clear();
             messageKeyOrder.length = 0;
             recentCoverage = null;
