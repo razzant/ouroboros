@@ -1,0 +1,64 @@
+# Qualification branch only. This workflow is not part of the product change.
+name: Plan session input limits on Ubuntu
+on:
+  push:
+    branches: [qual/4638-plan-window]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODULE: tests/test_plan_session_input_limits.py
+      PRODUCT_TREE: 6093eca7b595cfe541bf3012d6360f1b47f15c70
+      TEST_BLOB: 97ef87e0c0395c097a99dd7acbeb89917e7d9cbf
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 3, persist-credentials: false}
+      - name: Check the wrapper and detach to the product
+        run: |
+          set -eu
+          test "$GITHUB_REF" = refs/heads/qual/4638-plan-window
+          read -r wrapper product extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          [[ "$wrapper" == "$GITHUB_SHA" && -n "$product" && -z "$extra" ]]
+          test "$(git diff --no-renames --name-status "$product" HEAD)" = $'A\t.github/workflows/qual-4638.yml'
+          git switch --detach "$product"
+          test "$(git rev-parse HEAD^{tree})" = "$PRODUCT_TREE"
+          test "$(git rev-parse "HEAD:$MODULE")" = "$TEST_BLOB"
+          test "$(git hash-object "$MODULE")" = "$TEST_BLOB"
+          printf 'Product %s, tree %s, test blob %s\n' "$product" "$PRODUCT_TREE" "$TEST_BLOB"
+      - uses: ./.github/actions/setup-python-env
+        with: {interpreter: shipped, profile: test, install-project: 'false'}
+      - name: Run the test module once
+        id: producer
+        run: |
+          .venv/bin/python -B -m pytest -o addopts= -v --color=no --tb=no --show-capture=no "$MODULE" --ci-evidence-dir "$RUNNER_TEMP/qual-4638"
+      - name: Check every outcome, including the originally failing case
+        if: ${{ !cancelled() && steps.producer.outcome != 'skipped' }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          e = os.environ
+          d = json.loads(Path(e['RUNNER_TEMP'], 'qual-4638', 'results.json').read_text(encoding='utf-8'))
+          ids = d['selected_nodeids']
+          named = e['MODULE'] + '::test_asserted_and_transport_bounds_are_independent[40000-500000-1]'
+          assert d['github'] == {k: e['GITHUB_' + k.upper()] for k in ('sha', 'run_id', 'run_attempt')}
+          assert d['session_exit_code'] == 0 and not d['collection_failures'] and not d['collection_skips']
+          assert d['tests_collected'] == len(ids) == len(set(ids)) == 12
+          assert named in ids and all(n.startswith(e['MODULE'] + '::') for n in ids)
+          rows = d['reports']
+          assert not any('wasxfail' in r for r in rows)
+          assert sorted((r['nodeid'], r['phase'], r['outcome']) for r in rows) == sorted((n, p, 'passed') for n in ids for p in ('setup', 'call', 'teardown'))
+          print('12/12 passed, including ' + named)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() && steps.producer.outcome != 'skipped' }}
+        with:
+          name: qual-4638-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qual-4638/results.json
+          if-no-files-found: error
