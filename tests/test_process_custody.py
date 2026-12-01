@@ -77,6 +77,9 @@ _SPAWN_ALLOWLIST = {
     # under the executor's foreground record (execution_domain.attached_launch), waited and settled before return.
     "ouroboros/work_domain.py",
     "ouroboros/local_model.py",           # custody record added at spawn
+    # ControlMaster uses spawn_supervised; short-lived mux/oneshot ssh helpers use new process group + _ACTIVE_SUBPROCS panic/stop sweep.
+    "ouroboros/peer_ssh.py",
+    "ouroboros/peer_ssh_exec.py",
     "ouroboros/extension_companion.py",   # custody write-through added at spawn
     "ouroboros/tools/services.py",        # routed through spawn_supervised
     # A remote engine's short SSH commands: each ONE waited child published through
@@ -184,6 +187,8 @@ _PROCESS_KINDS = {
     "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap
     "ouroboros/maintenance.py::MaintenanceChild._recover_dialogue": "maintenance child",
     "ouroboros/maintenance.py::MaintenanceChild._run": "maintenance child",
+    "ouroboros/peer_ssh.py::PeerSshHolder._spawn_master": "peer ssh",
+    "ouroboros/peer_ssh_exec.py::_run_ssh_subproc": "peer ssh",
     "ouroboros/storage.py::StorageCounter._run": "storage count",
     "ouroboros/storage_free.py::FreeSpace._size": "free space sizing",
     "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
@@ -256,6 +261,12 @@ _STOPPERS = {
         "restart": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
         "panic": ("panic: maintenance_child.stop",),
         "fault": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
+    },
+    "peer ssh": {
+        "quit": ("teardown: stop_owned_work",),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
+        "panic": ("panic: panic_stop_peer_ssh",),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "room history reader": {
         "quit": ("teardown: history_reader.stop",),

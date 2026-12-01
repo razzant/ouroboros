@@ -1,8 +1,8 @@
 # 4. Server API Endpoints
 
-This part gives me every route my server answers. Browser/CLI routes: `gateway/router.py` collects them and `server.py` adds `/` and the static mounts; Host Service: §12. Tests check this table in both directions, so a new or changed route updates it in the same commit; an unchanged path's new behaviour still needs review. Shapes: `GET /api/contract`.
+I collect browser/CLI routes in `gateway/router.py`; `server.py` adds `/` and static mounts. Host Service: §12. Update this two-way tested table with routes; review unchanged paths too. Shapes: `GET /api/contract`.
 
-`NetworkAuthGate` runs `browser_boundary.py` first: foreign/opaque pages get 403 (WS 4403), passive files pass (DEPLOYMENT). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback via HMAC cookie (WS 4401); unset leaves remote open (CLIENT_CONTRACT §3). `X-Ouroboros-Link` reaches letter routes only (§12); on POSIX, `peer_door.py` (`door.sock`, peer-only) serves `/api/letters*`, `POST /api/letters/channel`, and `POST /api/peer-links/introduce`. Widget leases authenticate only their reads (§3).
+`NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. `X-Ouroboros-Link` reaches only letters (§12). POSIX peer-only `door.sock`: `/api/letters*` (channel announce resumes delivery; check only reads) and `POST /api/peer-links/introduce`. Widget leases cover their reads (CLIENT_CONTRACT §3).
 
 `server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. `GzipText` gzips GET 200 text from 1 KiB (checked against declared `Content-Length`, else the first body chunk, so a stream without `Content-Length` whose first chunk is short passes uncompressed; weak ETag), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
 
@@ -126,17 +126,20 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/places/{place_id}` | atomic owner choices |
 | GET | `/api/places/{place_id}/rooms` | captured canonical rooms (§12) |
 | DELETE | `/api/places/{place_id}` | disconnect, keeping room history |
-| POST | `/api/letters` | a linked Ouroboros's letter, answer or message (§12) |
+| POST | `/api/letters` | linked work, answer or message (§12) |
 | GET | `/api/letters/{letter_id}` | |
 | GET | `/api/letters/{letter_id}/state` | |
 | GET | `/api/letters/{letter_id}/result` | |
 | POST | `/api/letters/{letter_id}/cancel` | |
-| POST | `/api/peer-links/invite` | owner doors (§12) |
+| POST | `/api/peer-links/invite` | owner (§12) |
 | POST | `/api/peer-links/accept` | |
+| POST | `/api/peer-links/connect-ssh` | |
 | POST | `/api/peer-links/introduce` | invite token |
-| GET | `/api/peer-links/{link_id}` | owner: pairing status |
+| GET | `/api/peer-links/{link_id}` | pairing read |
+| POST | `/api/peer-links/{link_id}/remote-code` | owner |
 | POST | `/api/peer-links/{link_id}/confirm` | |
-| POST | `/api/peer-links/{link_id}/revoke` | |
+| POST | `/api/peer-links/{link_id}/revoke` | local first |
+| POST | `/api/peer-links/{link_id}/reconnect` | |
 | POST | `/api/circles` | |
 | POST | `/api/circles/{circle_id}` | |
 | DELETE | `/api/circles/{circle_id}` | |

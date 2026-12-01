@@ -7,12 +7,25 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros.local_model_server import input_fingerprint, measure_chat_input, with_measurement_route
+from ouroboros.local_model_server import (
+    input_fingerprint,
+    install_served_formatter_call,
+    measure_chat_input,
+    with_measurement_route,
+    with_template_arguments,
+)
 
 
 @pytest.fixture
-def native_model():
+def native_model(monkeypatch):
+    """A model whose handler the owned server built: its patches installed first, as ``main`` does, and
+    restored after the test."""
     llama = pytest.importorskip("llama_cpp")
+    chat_format = llama.llama_chat_format
+    monkeypatch.setattr(chat_format.Jinja2ChatFormatter, "__call__", chat_format.Jinja2ChatFormatter.__call__)
+    monkeypatch.setattr(chat_format, "chat_formatter_to_chat_completion_handler",
+                        chat_format.chat_formatter_to_chat_completion_handler)
+    install_served_formatter_call()
     seen = []
 
     def formatter(**kwargs):
@@ -39,6 +52,18 @@ def test_selected_formatter_tokenizer_and_serving_capacity_are_used(native_model
     assert native_model.seen == [{**{key: None for key in ("functions", "function_call")},
                                  **{key: payload[key] for key in ("messages", "tools", "tool_choice")}}]
     assert "actual rendered template" not in str(result)
+
+
+def test_the_count_renders_and_fingerprints_the_requests_template_switch(native_model):
+    """The switch a ``none`` request carries reaches the counted render and its fingerprint, which then equals the
+    host candidate's (the switch still in ``extra_body`` there) and differs from a request without it."""
+    plain = {"model": "local-model", "messages": [{"role": "user", "content": "exact"}]}
+    switch = {"enable_thinking": False}
+    result = measure_chat_input(native_model, {**plain, "chat_template_kwargs": switch})
+    assert native_model.seen[-1]["enable_thinking"] is False
+    assert result["native_input_sha256"] == input_fingerprint({**plain, "extra_body": {"chat_template_kwargs": switch}})
+    assert result["native_input_sha256"] != measure_chat_input(native_model, plain)["native_input_sha256"]
+    assert "enable_thinking" not in native_model.seen[-1]
 
 
 def test_measurement_fingerprint_is_after_host_metadata_scrubbing(native_model):
@@ -108,3 +133,23 @@ def test_count_waits_for_generation_without_using_its_interrupt_lock(native_mode
             assert not inner.locked() and not outer.locked()
 
     asyncio.run(run())
+
+
+def test_the_count_route_fingerprints_the_switch_the_host_sent(native_model, monkeypatch):
+    """The route itself (Opus A2, PR-S3 r1): the vendor request model drops ``chat_template_kwargs``, so the carrier's
+    binding is what reaches both the counted render and the fingerprint the host compares with its candidate."""
+    FastAPI = pytest.importorskip("fastapi").FastAPI
+    server = pytest.importorskip("llama_cpp.server.app")
+    candidate = {"model": "local-model", "messages": [{"role": "user", "content": "exact"}],
+                 "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+
+    async def run():
+        monkeypatch.setattr(server, "_llama_proxy", lambda _model: native_model)
+        app = with_template_arguments(with_measurement_route(FastAPI()))
+        app.dependency_overrides[server.authenticate] = lambda: None
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            return (await client.post("/extras/measure_chat", json=candidate)).json()
+
+    result = asyncio.run(run())
+    assert native_model.seen[-1]["enable_thinking"] is False
+    assert result["native_input_sha256"] == input_fingerprint(candidate)

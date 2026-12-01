@@ -433,14 +433,16 @@ def test_an_ended_waves_attempt_reads_each_seat_from_what_was_kept_and_hides_no_
     assert [read_seats(again)[slot]["read_words"] for slot in ("s-answer", "s-cancelled")] == [
         read_seats(second)[slot]["read_words"] for slot in ("s-answer", "s-cancelled")], again
 
-    real = delegate_custody.invocation_record
+    from ouroboros import delegate_invocation  # the passive reader's late lookup, not delegate_custody's re-export
+
+    real = delegate_invocation.invocation_record
 
     def busy(root, token, *args, **kwargs):  # one seat's custody store is contended while its neighbours read
         if token == rows["s-cancelled"]["pending_invocation_id"]:
             raise StoreBusy("custody store busy", reason="contention")
         return real(root, token, *args, **kwargs)
     with monkeypatch.context() as patched:
-        patched.setattr(delegate_custody, "invocation_record", busy)
+        patched.setattr(delegate_invocation, "invocation_record", busy)
         partial = review_status_json(ctx, read_attempt=address)
     contended = read_seats(partial)["s-cancelled"]
     assert contended["read"] == "unavailable" and "StoreBusy" in contended["cause"], contended

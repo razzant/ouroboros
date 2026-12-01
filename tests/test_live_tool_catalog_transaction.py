@@ -107,6 +107,7 @@ def test_a_stale_refusal_cannot_remove_a_newer_tool_choice(host_world):
     host.schemas.append(addition)
     request = copy.deepcopy(host.schemas)
     host._context_changed()
+    host._catalog_revision = host._history_version  # as the effect that loads tools stamps its choice
     assert asyncio.run(host.restore_serving_catalog(request, original, rev)) is None
     assert host.schemas == request
     # Even with a matching revision the physical catalog comparison is mandatory.

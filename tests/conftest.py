@@ -890,11 +890,19 @@ def _isolate_restart_generation(monkeypatch):
     """Panic and parent observation belong to one process generation, not later tests;
     so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
     looks' memory and a launcher's Quit."""
-    from ouroboros import delegate_recovery, launcher_bootstrap, launcher_server_reaper, server_control, store_checkpoint
+    from ouroboros import (
+        delegate_recovery,
+        launcher_bootstrap,
+        launcher_server_reaper,
+        peer_ssh,
+        server_control,
+        store_checkpoint,
+    )
     from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, worker_assignment
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
     monkeypatch.setattr(launcher_bootstrap, "source_handoff", launcher_bootstrap._SourceHandoff())
     if (launcher := sys.modules.get("launcher")) is not None:
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
