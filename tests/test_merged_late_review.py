@@ -301,7 +301,8 @@ def test_a_merge_naming_another_works_record_is_noted_on_it_alone_and_changes_no
     merging task's accounts are told by the family alone, so the foreign record enters none of its rows and no gap,
     and no body returns as news. The note, and the author's later word, each name the revision they wrote: the card
     reads no later review from them (RQ1D, Astra D12), while a real later seat settlement still is one, an adviser's
-    own verdict beside an unchanged counted verdict included. A repeated readback of the receipt notes nothing."""
+    own verdict beside an unchanged counted verdict included, and a word after it leaves the card on that settlement's
+    revision (RQ1M, Astra M3). A repeated readback of the receipt notes nothing."""
     from ouroboros import review_history_view as view
     from ouroboros.review_doctrine import MERGED_UNDER_KEY
     from ouroboros.review_history import review_dispute_history
@@ -334,5 +335,10 @@ def test_a_merge_naming_another_works_record_is_noted_on_it_alone_and_changes_no
         "additional": True}], "verdict": {**now["verdict"], "per_row": {"critic": "PASS", "adviser": "FAIL"}}})
     late = merge_receipts.card_row_projection(world.root, receipt)["late_evidence"]  # the counted verdict still PASS
     assert late["kind"] == "merge_review" and late["verdict"] == "PASS" and late["revision"] == noted["revision"] + 2
+    review_ledger.revise_record(world.root, rid, lambda now: {**now, "author_conclusions": [
+        *now["author_conclusions"], {"state": "merged", "rationale": "Delivered.",
+                                     "recorded_at": "2099-01-02T00:00:00+00:00", "revision": now["revision"] + 1}]})
+    assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"] == late  # the settlement's revision
     review_ledger.revise_record(world.root, rid, lambda now: {**now, "verdict": {"aggregate": "FAIL"}})
-    assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"]["verdict"] == "FAIL"
+    late = merge_receipts.card_row_projection(world.root, receipt)["late_evidence"]
+    assert late["verdict"] == "FAIL" and late["revision"] == noted["revision"] + 4
