@@ -11167,10 +11167,12 @@ html[data-layout="stack"] .project-panel {
 /* Touch: actions are always visible (no hover), and big enough for a finger. The photo's ••• is a locked .btn, so it
    takes the minimum through its height token (the lock, ui.css). A staged file's × is the touch minimum itself (ui.css
    .ui-icon-button, its plate in the middle) and the capsule wraps it end to end, so the whole target lies inside the
-   capsule and the strip, which scrolls, cuts none of it. */
+   capsule and the strip, which scrolls, cuts none of it. Two rows of those capsules fill 104px of the strip, so its cap
+   is 136px: with more files the next row's top shows under the strip's lower fade, and four files never look like two. */
 @media (pointer: coarse) {
     .chat-photo-actions summary { --control-h: var(--touch-target-min); min-width: var(--touch-target-min); }
     .attach-badge { padding-block: 0; padding-inline-end: 0; }
+    .chat-attachment-preview { max-height: 136px; }
 }
 
 @container chatcol (max-width: 620px) {

@@ -6,8 +6,9 @@ Three paths the first file does not walk, each through the real candidate server
 * a phone's composer by touch: "+" → Attach file opens the file chooser, a finger removes a staged
   file, an IME's Enter never sends, a failed upload is retried and cleaned up, thumbnails are released;
   and, in the real shell over routed reads (``card_room``), a staged file's × keeps its whole target when the
-  strip scrolls, in Main and a Project, both themes, a narrow strip keeps a document's mark whole, and its round
-  plate deepens under the pointer on the composer and inside an Ouroboros voice;
+  strip scrolls, in Main and a Project, both themes, a resting strip with four files shows the next row's top
+  under its fade while two files stand whole, a narrow strip keeps a document's mark whole, and its round plate
+  deepens under the pointer on the composer and inside an Ouroboros voice;
 * a Project room with a mixed message (photos, a playable video, audio, a document), live and in
   replay (reload, a new tab, a server restart), then at phone width;
 * the bundled Telegram adapter's real poller, real ``TelegramClient`` download logic and real
@@ -347,6 +348,66 @@ def test_a_scrolled_strip_cuts_no_whole_capsules_remove_target(engine, chat_id, 
             assert any(case["atEdge"] for (_, at), case in cases.items() if at == edge), (edge, cases)
         for key, case in cases.items():
             assert case["whole"] and case["inside"] and all(case["hits"]) and case["box"] >= floor, (key, case)
+
+
+# The resting strip under a finger, read from the top of its scrollport: its height, what it holds, whether its lower
+# fade is on, and each capsule's top and bottom.
+_STRIP_AT_REST = """() => {
+    const strip = document.getElementById('chat-attachment-preview'), style = getComputedStyle(strip);
+    const top = strip.getBoundingClientRect().top + parseFloat(style.borderTopWidth);
+    return {height: strip.clientHeight, content: strip.scrollHeight, fading: strip.hasAttribute('data-scroll-below'),
+        rows: [...strip.querySelectorAll('.attach-badge')].map((b) => {
+            const r = b.getBoundingClientRect(); return [r.top - top, r.bottom - top]; })};
+}"""
+_HIDE_FROM_THIRD = """hidden => document.querySelectorAll('#chat-attachment-preview .attach-badge')
+    .forEach((badge, index) => { if (index >= 2) badge.style.visibility = hidden ? 'hidden' : ''; })"""
+
+
+def _strip_ink(page, top: float) -> int:
+    """How many pixels of the strip from ``top`` (CSS px, scrollport) down to its bottom the third and later rows
+    paint: the strip as shown against the same strip with those rows hidden, a pixel counted when a channel moves by
+    24 levels or more (the rows' lettering and mark; under the fade's last pixels a capsule moves a channel by a few)."""
+    from io import BytesIO
+    from PIL import Image, ImageChops
+
+    strip = page.locator("#chat-attachment-preview")
+    shown = Image.open(BytesIO(strip.screenshot())).convert("RGB")
+    page.evaluate(_HIDE_FROM_THIRD, True)
+    try:
+        hidden = Image.open(BytesIO(strip.screenshot())).convert("RGB")
+    finally:
+        page.evaluate(_HIDE_FROM_THIRD, False)
+    scale = shown.height / page.evaluate("() => document.getElementById('chat-attachment-preview').offsetHeight")
+    band = (0, int(top * scale), shown.width, shown.height)
+    moved = ImageChops.difference(shown.crop(band), hidden.crop(band)).getdata()
+    return sum(1 for pixel in moved if max(pixel) >= 24)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_a_resting_touch_strip_shows_more_files_as_more(engine, theme):
+    """Under a finger two staged files stand whole in the resting strip; with four the strip scrolls and the third
+    row's top shows under its lower fade, so four files never look like two (a phone, the real shell over routed
+    reads)."""
+    from tests.test_task_card_b_browser import card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 390, 844, coarse=True) as room:
+        page = room["page"]
+        page.locator("#chat-file-input").set_input_files(_four_staged()[:2])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 2")
+        _settle(page)
+        two = page.evaluate(_STRIP_AT_REST)
+        assert two["content"] <= two["height"] and not two["fading"], two
+        assert all(top >= -0.5 and bottom <= two["height"] + 0.5 for top, bottom in two["rows"]), two
+        page.locator("#chat-file-input").set_input_files(_four_staged()[2:])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 4")
+        _settle(page)
+        four = page.evaluate(_STRIP_AT_REST)
+        third = four["rows"][2][0]
+        assert four["content"] > four["height"] and four["fading"] and third < four["height"], four
+        ink = _strip_ink(page, third)
+        assert ink >= 100, (ink, four)
 
 
 # A staged document in a narrow docked room: the strip 260 and then 200 CSS px wide, the file's mark keeps its size, the
