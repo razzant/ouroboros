@@ -503,6 +503,24 @@ def start_view(plan: Any, user_content_json: str, *, core: Any = None, governanc
         base_url=getattr(plan, "route_base_url", ""))
 
 
+def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot: Any) -> Optional[int]:
+    """The first user input's index while no response consumed it, else ``None``: only then may the round boundary
+    deliver it by a source (``loop_model_call._project_wake_input``, ``_project_start_input``). A response consumed
+    it when a reply read it (``transcript_prefix.note_prefix_answer``, an empty or output-limited one included), the
+    work came back cold (``slot``), or an assistant row follows it beyond the start's own rows
+    (``plan.core.supplementary_messages_json``: a review history's applied capsules, never a reply)."""
+    from ouroboros.loop_round_limits import COLD_RETURN_ATTR
+    from ouroboros.transcript_prefix import _answer
+
+    index = next((i for i, message in enumerate(messages) if message.get("role") == "user"), None)
+    if index is None:
+        return None
+    core = getattr(plan, "core", None)
+    own = sum(row.get("role") == "assistant" for row in json.loads(getattr(core, "supplementary_messages_json", "[]")))
+    replies = sum(isinstance(row, dict) and row.get("role") == "assistant" for row in messages[index + 1:])
+    return None if _answer(usage)[0] or getattr(slot, COLD_RETURN_ATTR, False) or replies > own else index
+
+
 def _wake_forms(wake: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[str]:
     """A wake's bound deliveries in rescue order (``consciousness_wake.bind_wake_observation``): the projection (my
     human's card answers, any interrupted project work lines and the standing sections whole beside the exact

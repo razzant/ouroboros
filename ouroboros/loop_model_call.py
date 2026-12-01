@@ -14,7 +14,6 @@ import logging
 import contextlib
 import copy
 from datetime import datetime, timezone
-import json
 import math
 import pathlib
 import queue
@@ -1200,7 +1199,7 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     """Deliver a wake's observation by its exact source when the whole one cannot fit.
 
     Re-decided at every round boundary until a response has consumed the wake
-    input (``_input_consumed``), on that round's actual request: tool-inclusive measurement (the tools
+    input (``unconsumed_input``), on that round's actual request: tool-inclusive measurement (the tools
     and route of THIS call, so a grown tool set or a switched route is measured
     again), the answer reserve and one clock line against a KNOWN capacity.
     Unknown capacity sends the whole input, as any call does; a real provider
@@ -1215,12 +1214,11 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     wake = meta.get("wake_observation") if isinstance(meta, dict) else None
     if not isinstance(wake, dict):
         return False
-    index = next((i for i, message in enumerate(ctx.messages) if message.get("role") == "user"), None)
-    if index is None or _input_consumed(ctx, index):
-        return False  # consumed history, never rewritten
     from ouroboros.consciousness_authority import is_own_clock_wake
-    from ouroboros.context_input_selection import (nano_wake_start_pointer, wake_deliveries, wake_input_checkpoint,
-                                                  wake_projection_inputs, whole_wake_input)
+    from ouroboros.context_input_selection import (nano_wake_start_pointer, unconsumed_input, wake_deliveries,
+                                                  wake_input_checkpoint, wake_projection_inputs, whole_wake_input)
+    if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, tool_ctx)) is None:
+        return False  # consumed history, never rewritten
     captured = getattr(tool_ctx, "_wake_input_delivery", None)
     if captured is None:
         current = ctx.messages[index]
@@ -1235,8 +1233,6 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
         captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)
     full, forms, exact_start = captured
     if exact_start is not None:
-        from ouroboros.loop_round_limits import start_unread
-
         # Before an answer, this work's attempts carry the opening. Unknown custody needs no paid repeat
         # or sent baseline, and transport recovery keeps the fact even after it clears the pending row.
         usage = ctx.accumulated_usage
@@ -1283,29 +1279,14 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     return True
 
 
-def _input_consumed(ctx: _RoundModelCallContext, index: int) -> bool:
-    """A response consumed the first user input (``index``): a reply read it (``transcript_prefix.note_prefix_answer``,
-    an empty or output-limited one included), the work came back cold, or an assistant row follows it beyond the
-    start's own rows (``core.supplementary_messages_json``: a review history's applied capsules, never a reply)."""
-    from ouroboros.loop_round_limits import COLD_RETURN_ATTR
-    from ouroboros.transcript_prefix import _answer
-
-    core = getattr(getattr(ctx, "context_fit_plan", None), "core", None)
-    own = sum(row.get("role") == "assistant" for row in json.loads(getattr(core, "supplementary_messages_json", "[]")))
-    replies = sum(isinstance(row, dict) and row.get("role") == "assistant" for row in ctx.messages[index + 1:])
-    return bool(_answer(getattr(ctx, "accumulated_usage", None))[0] or getattr(ctx.tools._ctx, COLD_RETURN_ATTR, False)
-                or replies > own)
-
-
 def _project_start_input(ctx: _RoundModelCallContext) -> bool:
     """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
     beside the minimum view its start's local exact count admitted without the round's own lines, with the view the
     start walks for that pointer (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's
     source, then the passes, its reply following that view (``_recover_context_overflow``)."""
-    index = next((i for i, message in enumerate(ctx.messages) if message.get("role") == "user"), None)
-    if index is None or _input_consumed(ctx, index):
+    from ouroboros.context_input_selection import exact_input_delivery, unconsumed_input
+    if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
         return False  # consumed history, never rewritten
-    from ouroboros.context_input_selection import exact_input_delivery
     root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
     delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
                                      ctx.active_context_mode, ctx.messages[index])
