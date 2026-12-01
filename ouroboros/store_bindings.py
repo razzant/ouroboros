@@ -67,6 +67,7 @@ _SURROGATE = re.compile("[\ud800-\udfff]")
 _HELD: Dict[str, Tuple[Any, str, int, Dict[str, Any]]] = {}  # root -> (store file, epoch, seq, the slim map then)
 _HELD_LOCK = threading.Lock()
 _ONE_READ: contextvars.ContextVar = contextvars.ContextVar("bindings_one_read", default=None)
+_BINDS = [0]  # binds this process committed: a map read before Q is stale once another thread's bind moved it
 
 
 # ---------------------------------------------------------------------------------------------- the codec
@@ -331,16 +332,24 @@ def read_before(root: Any, wait_sec: Optional[float] = None):
     """An operation that reads ROOT's bindings under a lock it must never hold through a store wait (the queue lock):
     their one current read is taken here, before that lock (within ``wait_sec`` when given), and every read inside
     is served from it (``one_read``): the lock spans memory only. A failure is remembered and raised where the
-    bindings are read, typed, with no wait there."""
+    bindings are read, typed, with no wait there. A bind another thread of this process commits meanwhile makes that
+    read stale: the reads inside answer contention, and the operation retries with a new read."""
     from ouroboros import store
 
-    with one_read():
-        try:
-            with store.acquisition_budget(wait_sec) if wait_sec is not None else contextlib.nullcontext():
-                projection(root)
-        except store.StoreError:
-            pass  # remembered by the scope: the read under the lock raises it again
-        yield
+    outer = _ONE_READ.get()  # inside a plain operation (an events pass) a before-Q read is its own
+    token = _ONE_READ.set({}) if outer is not None and None not in outer else None
+    try:
+        with one_read():
+            _ONE_READ.get().setdefault(None, _BINDS[0])  # the bind generation this read belongs to, taken before it
+            try:
+                with store.acquisition_budget(wait_sec) if wait_sec is not None else contextlib.nullcontext():
+                    projection(root)
+            except store.StoreError:
+                pass  # remembered by the scope: the read under the lock raises it again
+            yield
+    finally:
+        if token is not None:
+            _ONE_READ.reset(token)
 
 
 def projection(root: Any) -> Dict[str, Any]:
@@ -351,6 +360,9 @@ def projection(root: Any) -> Dict[str, Any]:
 
     key = str(pathlib.Path(root))
     scope = _ONE_READ.get()
+    if scope is not None and None in scope and scope[None] != _BINDS[0]:  # read before Q, then another thread bound:
+        # this operation retries with a new read (never one under its lock)
+        raise store.StoreBusy("task bindings changed since this operation read them before its lock", reason="contention")
     if scope is not None and key in scope:
         if isinstance(scope[key], store.StoreError):
             raise scope[key]
@@ -481,9 +493,13 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
         if not state["epoch"]:
             txn.set_meta(EPOCH, epoch)
         txn.set_meta(SEQ, seq)
+    with _HELD_LOCK:
+        _BINDS[0] += 1
     scope = _ONE_READ.get()
     if scope is not None:
         scope.pop(str(pathlib.Path(root)), None)  # this operation's later reads see its own bind
+        if None in scope:
+            scope[None] = _BINDS[0]
     return dict(row), outcome, start, [epoch, seq]
 
 
