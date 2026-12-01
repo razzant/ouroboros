@@ -167,6 +167,7 @@ import {
     createSubagentCardSummarizer,
     refitCollapsedActivity,
     LIVE_CHEVRON as CHEVRON,
+    resayLiveCard,
 } from './chat_activity.js';
 
 
@@ -2867,7 +2868,7 @@ export function createChatInstance({
     }
     const handleHistoryLanguage = () => withStableViewport(() => {
         syncLoadOlderControl();
-        for (const record of liveCardRecords.values()) renderLiveCardMeta(record);  // its line's own words (modelWords, clockLabel)
+        for (const record of liveCardRecords.values()) { renderLiveCardMeta(record); resayLiveCard(record); }  // its line's own words (modelWords, clockLabel), its disclosures'
         replies.retranslateDerivedQuotes();  // a mounted derived question quote's lead, room label and aria follow the new dictionary
     });
     window.addEventListener('ouro:language-changed', handleHistoryLanguage);

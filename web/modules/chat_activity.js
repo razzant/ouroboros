@@ -29,10 +29,22 @@ import {
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
 import { renderSkillIcon } from './page_icons.js';
+import { syncLiveCardToggle } from './chat_render_batch.js';
 
 // The work card's chevron, the shared control glyph as an element (::after stays the touch hit area): chat.js draws it
 // after Details and on Reviews, and a line that unfolds in place wears the same one after the same word.
 export const LIVE_CHEVRON = renderSkillIcon('chevron', { size: 14, className: 'chat-live-chevron' });
+
+// A dictionary that arrives or changes later (ouro:language-changed; chat.js handleHistoryLanguage) says a mounted card's
+// disclosure words again in place, through the seam they were drawn with: the card's Details and each line's Details,
+// or Show full where the full text still waits (that label holds no chevron). Nothing is rebuilt.
+export function resayLiveCard(record) {
+    syncLiveCardToggle(record);
+    for (const label of record?.timelineEl?.querySelectorAll?.('.chat-live-line-expand-label') || []) {
+        const word = label.querySelector('.chat-live-chevron') ? tr('chat.live.details', 'Details') : tr('chat.live.show_full', 'Show full');
+        if (label.firstChild?.nodeType === 3) label.firstChild.nodeValue = word;
+    }
+}
 
 export function withTaskCostMeta(summary, payload, { replace = false, rawTs = '' } = {}) {
     const projection = taskCostProjection(payload, rawTs);

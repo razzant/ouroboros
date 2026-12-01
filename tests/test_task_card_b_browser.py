@@ -868,6 +868,41 @@ def test_a_translated_install_says_its_own_details_on_the_card_and_its_lines(eng
         assert line.locator(".chat-live-line-expand-label > .chat-live-chevron").count() == 1
 
 
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_dictionary_that_arrives_later_resays_the_mounted_cards_words(engine):
+    """A card already open in English says its Details and its line's in the install's language as soon as a dictionary
+    arrives, before any press; a line whose report still waits says its Show full there too (review W10)."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw:
+        with card_room(pw, engine, "light", 1100, 750, state=state) as room:
+            page = room["page"]
+            room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+            _settle(page)
+            card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+            card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+            _settle(page)
+            line = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking")
+            words = lambda: [card.locator(":scope > .chat-live-summary-button [data-live-toggle]").inner_text(),  # noqa: E731
+                             line.locator(".chat-live-line-expand-label").inner_text()]
+            assert words() == ["Details", "Details"], words()
+            page.evaluate(FRENCH)
+            _settle(page)
+            assert words() == ["Détails", "Détails"], words()
+            assert line.locator(".chat-live-line-expand-label > .chat-live-chevron").count() == 1
+        with card_room(pw, engine, "light", 900, 650, chat_id=7, rows=REPORT_ROWS, details={"child-1": REPORT_DETAIL}) as room:
+            page = room["page"]
+            card = page.locator('.chat-live-card[data-task-id="child-1"]')
+            card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+            owed = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Show full").first
+            owed.wait_for()
+            key = owed.get_attribute("data-live-line-toggle")
+            page.evaluate(FRENCH)
+            _settle(page)
+            label = card.locator(f'[data-live-line-toggle={json.dumps(key)}] .chat-live-line-expand-label')
+            assert label.inner_text() == "Tout afficher", label.inner_text()
+
+
 # A Swarm root's stored detail in the host's receipt facts. Details reads it, the way the line reaches a card.
 SWARM = {"status": "failed", "metadata": {"subagents_mode": "swarm"}, "swarm_efficiency": {"subagent_count": 2}}
 SWARM_SHORT = "Swarm · 2 subagents requested"
