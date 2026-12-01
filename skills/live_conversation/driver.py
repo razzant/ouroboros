@@ -477,11 +477,11 @@ class _Call:
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
 
     async def prepare_after_answer(self, prepare):
-        """Gemini cannot take a late answer as its own words (E3): a candidate seals once the answer in flight is a row,
-        read as refit_ready reads it (a response only awaiting a withheld result, or left IN_PROGRESS, is none)."""
-        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
-                self.rows.qsize() or self.pending_spoken or self.spoken_rows or self.unheard()
-                or self.active_responses - self.tool_responses):
+        """A candidate seals once the answer in flight is a row, on every engine: sealed before it, Gemini cannot take it as
+        its own words (E3) and an estimator line drops the candidate whose tail it no longer fits (EM5). Read as
+        refit_ready reads it (a response only awaiting a withheld result, or left IN_PROGRESS, is none)."""
+        while (self.rows.qsize() or self.pending_spoken or self.spoken_rows or self.unheard()
+               or self.active_responses - self.tool_responses):
             await asyncio.sleep(.01)  # the staleness check (one refit per renewal) stays the net after the seal
         return await prepare(self.preparing_options)
 

@@ -224,8 +224,8 @@ async def restore_serving_catalog(host, rejected, delivered, revision):
         host.schemas[:] = copy.deepcopy(list(delivered))  # the registry's resident list keeps its identity
         host.ctx._actor_loaded_tool_names.difference_update(not_loaded)
         note = bound_host_row("call_tool_residency", "[Host fact; not owner words]\n"
-            "The proposed tool catalog did not fit the next connection, so it was not loaded: "
-            + ", ".join(sorted(not_loaded)) + ". My previous tools are still loaded. "
+            "The tool list my last enable_tools reported as loaded did not fit the next connection, so it was not "
+            "loaded: " + ", ".join(sorted(not_loaded)) + ". My previous tools are still loaded. "
             "I can use enable_tools to request a smaller set.")
         host.messages.append(note)
         host._context_changed()

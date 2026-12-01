@@ -161,6 +161,25 @@ def beyond_window_fact(host):
             "my own shorter tellings lets a fresh connection fit.")
 
 
+def at_line_fact(host):
+    """What the mind is told once its serving connection, on a route the host measures by its own estimate, works at
+    its admission line: the fit left it less working room than one exchange has grown it by (both the fit's and the
+    receipts' own measurements). A fresh connection is fitted to the same line, so it gains nothing unless the
+    mind folds; None otherwise."""
+    facts = host.model.facts
+    room = ((getattr(host.ctx, '_last_context_observation', None) or {}).get('work_room') or {}).get('remaining_tokens')
+    if facts.basis != 'estimator' or room is None or not host._growth or room >= host._growth:
+        return None
+    window, reserve = serving_frame(host)
+    return (f"A host fact for my own planning: this call's connection works at its line of {window - reserve:,} units of "
+            f"the host's own estimate (it counts no audio), the engine's window less its working reserve. It was fitted "
+            f"with {room:,} units of room, and one exchange here has grown it by {host._growth:,}, so a fresh "
+            f"connection is due at its next exchange; it is fitted to the same line by setting aside the call's "
+            f"earliest words (this room's record keeps every word and memory_read reads it), and gains no room by "
+            f"itself. Folding my own memory into shorter tellings, with their addresses, would let the next one "
+            f"breathe.")
+
+
 def serving_delivery_fits(host, rows, schemas):
     room = serving_delivery_room(host, rows, schemas)
     return room is None or room >= 0

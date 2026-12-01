@@ -74,7 +74,13 @@ def test_rejected_large_catalog_does_not_follow_a_smaller_request(host_world):
             await call.release_serving()
             output = next(o for o in sent if isinstance(o, ToolOutputs))
             assert names(output.tools) == previous and any(r.get("tool_call_id") == "large" for r in output.messages)
-            assert any("did not fit" in str(r.get("content")) for r in output.messages)
+            # The note names the enable_tools result it corrects and follows it, so the mind never holds the "loaded"
+            # output alone or after its correction (EM5, t=40.04: "Call schemas loaded" then "did not fit").
+            told = [i for i, r in enumerate(output.messages) if r.get("tool_call_id") == "large"]
+            notes = [i for i, r in enumerate(output.messages) if "did not fit the next connection" in str(r.get("content"))]
+            assert len(told) == len(notes) == 1 and told[0] < notes[0], (told, notes)
+            assert output.messages[notes[0]]["content"].startswith("[Host fact; not owner words]\nThe tool list my last "
+                "enable_tools reported as loaded did not fit the next connection, so it was not loaded: "), output.messages
             assert any(r.get("_host_context_kind") == "call_tool_residency" for r in host.messages)
             await ask("small", small)
             assert set(names(host.schemas)) == {*previous, *small}

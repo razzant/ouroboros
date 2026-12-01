@@ -996,3 +996,31 @@ def test_the_beyond_window_fact_is_recorded_once_and_told_once_on_the_wire(host_
         call.tell_beyond_window()
         assert sum(fact in str(row.get("content")) for row in call.pending_context_rows) == 1, "told once on the wire"
     asyncio.run(exercise())
+
+
+def test_a_call_working_at_its_line_is_told_so_once_by_its_own_measurements(host_world):
+    """EM5 (E4): a Grok call admitted at its line (70,000 of 80,000) had 6-226 units of room after each fit while one
+    exchange grew it by far more, so every successor was cut to the same line and renewal was due at the next row. The
+    host's one planning fact for the serving conversation says so (the fit's room against the receipts' measured growth,
+    no count or timer), only on a route measured by the host's own estimate, and only while the room is short."""
+    from dataclasses import replace
+    host = host_world.host
+    facts = replace(host.model.facts, basis="estimator", conversation_window_tokens=80_000, working_reserve_tokens=10_000)
+    host.model = replace(host.model, facts=facts)
+    host._renewal_window = None
+    host._held_input, host._held_status = 69_900, "completed"
+    host.ctx._last_context_observation = {"work_room": {"remaining_tokens": 100}}
+    for growth, basis, told in ((900, "estimator", True), (100, "estimator", False), (0, "estimator", False),
+                                (900, "provider", False)):
+        host.model = replace(host.model, facts=replace(facts, basis=basis))
+        host._growth = growth
+        fact = host.beyond_window_fact()
+        assert bool(fact) is told, (growth, basis, fact)
+        if told:
+            assert fact.startswith("A host fact for my own planning: this call's connection works at its line of 70,000 "
+                                   "units of the host's own estimate") and "with 100 units of room" in fact, fact
+            assert "grown it by 900" in fact and "memory_read" in fact and "Folding my own memory" in fact, fact
+    host.ctx._last_context_observation = {}
+    host._growth = 900
+    host.model = replace(host.model, facts=facts)
+    assert host.beyond_window_fact() is None, "no fit measurement, no claim"
