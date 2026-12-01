@@ -742,6 +742,41 @@ def test_a_line_unfolds_under_the_cards_details_and_chevron(engine):
         _settle(page)
         assert page.evaluate(LINE_DOOR, "w-root")["motion"] == "0s", "reduced motion: the chevron turns without moving"
 
+# The open line's arrow and what is drawn behind it, each composited down to the page as the eye sees them: the tray, the
+# card and the page under it (review W4).
+LINE_ARROW_INK = """id => { const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
+    const toggle = [...card.querySelectorAll(':scope > .chat-live-timeline [data-live-line-toggle]')]
+        .find((el) => el.querySelector('.chat-live-line-title')?.textContent.trim() === 'Thinking');
+    const arrow = toggle.querySelector('.chat-live-line-expand-label > .chat-live-chevron');
+    const rgba = (color) => { const n = color.match(/[\\d.]+/g).map(Number); return [n[0], n[1], n[2], n.length > 3 ? n[3] : 1]; };
+    const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
+    const layers = [];
+    for (let node = arrow.parentElement; node; node = node.parentElement) layers.push(rgba(getComputedStyle(node).backgroundColor));
+    const fill = layers.reverse().reduce((under, layer) => over(layer, under), [255, 255, 255, 1]);
+    const css = (c) => `rgb(${c.slice(0, 3).map((v) => v.toFixed(3)).join(', ')})`;
+    return {open: toggle.getAttribute('aria-expanded') === 'true', ink: css(over(rgba(getComputedStyle(arrow).color), fill)),
+        fill: css(fill)}; }"""
+
+
+@pytest.mark.parametrize("engine,theme", [(engine, theme) for engine in ("webkit", "chromium") for theme in ("light", "dark")])
+def test_an_open_lines_arrow_reads_on_its_tray(engine, theme):
+    """The open line's arrow alone says it is open, beside the same word: it reads at 4.5:1 or more on the open line's
+    tray in either theme (the word's secondary ink, not the card's quiet chevron ink)."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 750, state=state) as room:
+        page = room["page"]
+        room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+        _settle(page)
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking").click()
+        _settle(page)
+        seen = page.evaluate(LINE_ARROW_INK, "w-root")
+        ratio = _contrast(seen["ink"], seen["fill"])
+        assert seen["open"] and ratio is not None and ratio >= 4.5, (theme, seen, ratio)
+
+
 # A child's saved report, capped on the wire: its line reads the rest on demand (Show full) and keeps what it read.
 REPORT = "REPORT_HEAD\n" + "The saved report reconciles the three weekly stock counts.\n" * 110 + "REPORT_TAIL"
 REPORT_TRACE = "Checked the dated records.\n" * 180 + "TRACE_TAIL"

@@ -4293,6 +4293,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     padding-top: 1px;
 }
 
+/* The line's arrow says the line's own state beside the same word, so it takes the word's secondary ink, not the card's
+   quiet chevron ink, and stays legible on the open line's tray in either theme. */
+.chat-live-line-expand-label > .chat-live-chevron { color: var(--text-secondary); }
+
 
 .chat-live-line-body {
     color: var(--text-secondary);
