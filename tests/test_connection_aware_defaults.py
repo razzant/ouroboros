@@ -533,6 +533,7 @@ DEEPSEEK_WORK = {"kind": "deepseek", "name": "work", "api_key": "row-deepseek"}
 OPUS, OPUS_WORK = "anthropic::claude-opus-5-5", "anthropic@work::claude-opus-5-5"
 TWO_DIRECT = {"ANTHROPIC_API_KEY": "k-a", "DEEPSEEK_API_KEY": "k-d", "OUROBOROS_MODEL": OPUS}
 STRAY_URL = "http://127.0.0.1:9/v1"
+COMPATIBLE_MAIN = "openai-compatible::served-model"
 COMPATIBLE_OFF = {"kind": "openai-compatible", "name": "default", "enabled": False}
 
 
@@ -626,14 +627,99 @@ def _router(name=""):
 @pytest.mark.parametrize(("document", "expected"), [
     ({"OPENROUTER_API_KEY": "k-or", **TWO_DIRECT}, _router()),
     (_doc(BYOK, ANTHROPIC_WORK, DEEPSEEK_WORK, OUROBOROS_MODEL=OPUS_WORK), _router("byok")),
-    ({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, **TWO_DIRECT}, _router()),  # its key is optional
-    ({**TWO_DIRECT, "OPENAI_API_KEY": "k-o", "OPENAI_BASE_URL": STRAY_URL}, _router()),  # the legacy pair, on
+    # A compatible endpoint beside a usable router: the router's ids run, as they always did.
+    ({"OPENROUTER_API_KEY": "k-or", "OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, "OUROBOROS_MODEL": COMPATIBLE_MAIN}, _router()),
+    (_doc(BYOK, LAB, OUROBOROS_MODEL=LAB_MAIN["OUROBOROS_MODEL"]), _router("byok")),
     (_doc({"kind": "deepseek", "name": "default", "enabled": False}, **TWO_DIRECT),
      (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
     # One direct kind beside the legacy URL keeps the shipped ids it always had (``exclusive_direct_kind``).
     ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL}, _router()),
-], ids=["router", "named-router", "compatible", "legacy-pair", "second-kind-off", "one-kind-beside-url"])
-def test_a_router_a_compatible_endpoint_or_one_direct_kind_keeps_its_proposals(tmp_path, monkeypatch, document, expected):
+], ids=["router", "named-router", "compatible-beside-router", "named-compatible-beside-named-router",
+        "second-kind-off", "one-kind-beside-url"])
+def test_a_router_or_one_direct_kind_keeps_its_proposals(tmp_path, monkeypatch, document, expected):
     _clear_provider_and_slot_env(monkeypatch)
     body = settings_read(tmp_path, monkeypatch, document)
     assert (body["OUROBOROS_MODEL_LIGHT"], body["OUROBOROS_MODEL_FALLBACKS"]) == expected
+
+
+# --- a compatible server and no router: the shipped OpenRouter ids reach no key (owner 2026-11-29, "3") ------------
+
+COMPATIBLE_ONLY = [
+    # (document, operator environment, Main the install runs). The address is the only credential a compatible
+    # endpoint needs (its key is optional), whichever way it is saved.
+    ({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, "OUROBOROS_MODEL": COMPATIBLE_MAIN}, {}, COMPATIBLE_MAIN),
+    (_doc(LAB, **LAB_MAIN), {}, LAB_MAIN["OUROBOROS_MODEL"]),
+    ({"OPENAI_API_KEY": "k-o", "OPENAI_BASE_URL": STRAY_URL, "OUROBOROS_MODEL": COMPATIBLE_MAIN}, {}, COMPATIBLE_MAIN),
+    ({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL}, {"OUROBOROS_MODEL": COMPATIBLE_MAIN}, COMPATIBLE_MAIN),  # operator Main
+    ({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, "ANTHROPIC_API_KEY": "k-a", "OUROBOROS_MODEL": COMPATIBLE_MAIN},
+     {}, COMPATIBLE_MAIN),
+    ({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, **TWO_DIRECT}, {}, OPUS),  # Main on a direct key beside it
+]
+COMPATIBLE_ONLY_IDS = ["built-in", "named", "legacy-pair", "operator-main", "beside-one-direct-key",
+                       "beside-two-direct-keys"]
+
+
+@pytest.mark.parametrize(("document", "environ", "main"), COMPATIBLE_ONLY, ids=COMPATIBLE_ONLY_IDS)
+def test_a_compatible_server_without_a_router_leaves_unauthored_light_and_fallbacks_blank(
+        tmp_path, monkeypatch, document, environ, main):
+    """A compatible server (built-in, named or the legacy pair) and no serving OpenRouter, as the wizard's
+    ``openai-compatible`` profile reads it: Settings shows unauthored Light and Fallbacks blank and leaves them off
+    the disk, and a Light call is sent where Main's is, with no fallback chain. Nothing is sent: the transport is a fake."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.model_slots import get_light_model, parse_fallback_chain
+    from ouroboros.settings_integrity import task_settings_scope
+    from ouroboros.subagent_runtime import apply_task_start_settings
+
+    _clear_provider_and_slot_env(monkeypatch)
+    body = settings_read(tmp_path, monkeypatch, document, **environ)
+    assert (body["OUROBOROS_MODEL"], body["OUROBOROS_MODEL_LIGHT"], body["OUROBOROS_MODEL_FALLBACKS"]) == (main, "", "")
+    on_disk = json.loads((tmp_path / "data" / "settings.json").read_text(encoding="utf-8"))
+    assert not {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"} & set(on_disk)
+    sent = []
+
+    def fake_transport(self, target, *args, **kwargs):
+        sent.append(target)
+        return {"role": "assistant", "content": "ok"}, {}
+
+    monkeypatch.setattr(LLMClient, "_chat_remote", fake_transport)
+    with task_settings_scope(apply_task_start_settings()):
+        assert get_light_model() == main and parse_fallback_chain() == []
+        LLMClient(api_key="unused").chat([{"role": "user", "content": "name this"}], get_light_model(), model_role="light")
+        where = LLMClient()._resolve_remote_target(main)
+        assert [(t["provider"], t["base_url"], t["resolved_model"]) for t in sent] == [
+            (where["provider"], where["base_url"], where["resolved_model"])]
+
+
+def test_a_compatible_server_keeps_saved_values_operator_variables_and_local_lanes(tmp_path, monkeypatch):
+    """Only unauthored slots follow the rule, as without a router beside several direct kinds: an absent Main keeps the
+    shipped id (the wizard asks), saved values and an operator's variables win, and a lane routed local while Main is
+    not keeps the shipped id it runs."""
+    from ouroboros import config as cfg
+
+    _clear_provider_and_slot_env(monkeypatch)
+    base = {"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL}
+    shipped = cfg.SETTINGS_DEFAULTS
+    assert [settings_read(tmp_path, monkeypatch, base)[key] for key in MODEL_SLOTS] == [shipped["OUROBOROS_MODEL"], "", ""]
+    blank_main = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL": ""})
+    assert [blank_main[key] for key in MODEL_SLOTS] == ["", "", ""]
+    saved = {"OUROBOROS_MODEL_LIGHT": "openai-compatible::light", "OUROBOROS_MODEL_FALLBACKS": "openai-compatible::spare"}
+    kept = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL": COMPATIBLE_MAIN, **saved})
+    assert {key: kept[key] for key in saved} == saved
+    operator = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL": COMPATIBLE_MAIN}, **saved)
+    assert {key: operator[key] for key in saved} == saved
+    blank_saved = settings_read(tmp_path, monkeypatch, {**base, "OUROBOROS_MODEL": COMPATIBLE_MAIN,
+                                                        "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": ""})
+    assert (blank_saved["OUROBOROS_MODEL_LIGHT"], blank_saved["OUROBOROS_MODEL_FALLBACKS"]) == ("", "")
+    local = {**base, "LOCAL_MODEL_SOURCE": "/m.gguf"}
+    assert provider_slot_proposals({**local, "USE_LOCAL_MAIN": True}) == {
+        "OUROBOROS_MODEL": shipped["OUROBOROS_MODEL"], "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": ""}
+    local_fallback = provider_slot_proposals({**local, "USE_LOCAL_FALLBACK": True})
+    assert (local_fallback["OUROBOROS_MODEL_LIGHT"], local_fallback["OUROBOROS_MODEL_FALLBACKS"]) == (
+        "", shipped["OUROBOROS_MODEL_FALLBACKS"])
+    local_light = provider_slot_proposals({**local, "USE_LOCAL_LIGHT": True})
+    assert (local_light["OUROBOROS_MODEL_LIGHT"], local_light["OUROBOROS_MODEL_FALLBACKS"]) == (
+        shipped["OUROBOROS_MODEL_LIGHT"], "")
+    # A compatible endpoint that is switched off, and no key of any kind, are no access to be matched.
+    assert provider_slot_proposals({"OPENAI_COMPATIBLE_BASE_URL": STRAY_URL, CONNECTIONS_KEY: [COMPATIBLE_OFF],
+                                    "ANTHROPIC_API_KEY": "k-a"})["OUROBOROS_MODEL_LIGHT"] == ANTHROPIC_DIRECT_DEFAULTS["light"]
+    assert provider_slot_proposals({}) == {key: shipped[key] for key in MODEL_SLOTS}
