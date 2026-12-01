@@ -70,6 +70,13 @@ class WindowRecord:
         the reply refuses such a request once, and that refusal proves the total."""
         return self.input_room(under_way=True)
 
+    @property
+    def admitted_floor(self) -> Optional[int]:
+        """The reply floor ``admitted`` charges the total: ``floor`` while nothing proves the total holds the reply,
+        None where it charges the whole reserve. With the limits it decides ``admitted`` at every reserve (a start
+        walk's key holds it: ``context_fit.build_context_fit_plan``)."""
+        return self.floor if self.total and self.total.source not in _REPLY_INSIDE else None
+
     def input_room(self, reply: int = 0, *, under_way: bool = False) -> Optional[int]:
         """Compare the input limit whole, and charge any extra wire reserve only to a total.
 
@@ -78,8 +85,8 @@ class WindowRecord:
         """
         limits = [self.input.tokens] if self.input else []
         if self.total:
-            floor = (min(self.reserve, self.floor) if under_way and self.floor is not None
-                     and self.total.source not in _REPLY_INSIDE else self.reserve)
+            floor = (min(self.reserve, self.admitted_floor) if under_way and self.admitted_floor is not None
+                     else self.reserve)
             limits.append(max(0, self.total.tokens - floor) - max(0, reply - self.reserve))
         return min(limits) if limits else None
 
