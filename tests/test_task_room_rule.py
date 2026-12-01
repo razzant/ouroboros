@@ -243,9 +243,12 @@ def test_a_task_addressed_send_reads_its_room_within_one_slice_and_names_content
     with pytest.raises(store.StoreBusy):
         bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice", require_write=True)
     assert waits == [ACQUISITION_SLICE_SEC] and sent == []
-    requeued = []
+    from supervisor import workers
+
+    requeued = []  # the supervisor's own events context names no bus: the handler takes the server's
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: SimpleNamespace(put=requeued.append))
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, send_with_budget=bus.send_with_budget,
-                          EVENT_Q=SimpleNamespace(put=requeued.append), append_jsonl=lambda *a, **k: None)
+                          append_jsonl=lambda *a, **k: None)
     event = {"type": "send_message", "chat_id": 1, "task_id": "root-1", "text": "Words", "role": "system",
              "system_type": "host_notice"}
     assert _send_message(event, ctx) is False
