@@ -160,11 +160,11 @@ def _drop_meta(txn: Any, key: str) -> None:
 
 
 def _state(txn: Any) -> Dict[str, Any]:
-    """The bindings' meta keys in ONE query."""
+    """The bindings' meta keys and the store's phase in ONE query."""
     found = {record[0]: json.loads(record[1]) for record in txn.conn.execute(
-        "SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?)", (EPOCH, SEQ, IMPORT, EXPORT))}
+        "SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?, 'phase')", (EPOCH, SEQ, IMPORT, EXPORT))}
     return {"epoch": str(found.get(EPOCH) or ""), "seq": int(found.get(SEQ) or 0),
-            "import": found.get(IMPORT) or {}, "export": found.get(EXPORT)}
+            "import": found.get(IMPORT) or {}, "export": found.get(EXPORT), "phase": found.get("phase")}
 
 
 def _point(epoch: str, seq: int) -> list:
@@ -174,9 +174,12 @@ def _point(epoch: str, seq: int) -> list:
 
 
 def _require_readable(state: Dict[str, Any]) -> None:
-    """An import recorded failed or owed makes every bindings reader typed-unavailable, never empty."""
+    """Bindings read only from a published store (or by the store's own service steps) whose import is ready: an
+    export's or a retired store's rows, and an import recorded failed or owed, are typed-unavailable, never a map."""
     from ouroboros import store
 
+    if (state.get("phase") or store.PUBLISHED) != store.PUBLISHED and not getattr(store._SERVICE, "active", False):
+        raise store.StoreRetired(f"task bindings unavailable: the current store's phase is {state['phase']}")
     receipt = state["import"] if isinstance(state["import"], dict) else {}
     if receipt.get("state") in ("failed", "owed"):
         raise store.StoreMigrating(f"task bindings unavailable: their import is {receipt['state']}"

@@ -236,6 +236,23 @@ def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from
     assert list(sb.projection(root)) == ["a", "c"], "the same (epoch, seq) of another file is read anew"
 
 
+def test_bindings_are_read_only_from_a_published_store_or_by_its_own_service_steps(root):
+    _bind(root, _row("t1", origin_absent="system"))
+    with store.open_store(root, write=True, service=True) as txn:
+        txn.set_meta("phase", store.EXPORTING)  # an export's rows: the files are the authority now
+    sb.forget(root)
+    for read in (lambda: sb.projection(root), lambda: sb.task_row(root, "t1"), lambda: sb.room_rows(root, 101),
+                 lambda: sb.revision(root), lambda: registry.project_id_for_task(root, "t1", strict=True)):
+        with pytest.raises(StoreRetired):
+            read()
+    assert registry.project_id_for_task(root, "t1") == "", "a display with no map of its own shows none"
+    with store.service_thread():
+        assert list(sb.projection(root)) == ["t1"], "the store's own service steps read it"
+    with store.open_store(root, write=True, service=True) as txn:
+        txn.set_meta("phase", store.PUBLISHED)
+    assert list(sb.projection(root)) == ["t1"]
+
+
 def test_room_rows_and_supplied_rows_carry_their_copies(root):
     _bind(root, _row("a", chat=101, ref=_ref(client="ca"), text="for room a"))
     _bind(root, _row("b", chat=202, ref=_ref(client="cb"), text="for room b"))
