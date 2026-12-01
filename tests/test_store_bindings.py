@@ -7,6 +7,8 @@ import errno
 import hashlib
 import json
 import pathlib
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -179,6 +181,14 @@ def test_a_failed_refresh_is_never_remembered_and_only_a_display_takes_the_last_
     with pytest.raises(store.StoreBusy):
         sb.projection(root)  # cannot answer now: never "b is unbound"
     assert sb.display(root) is held is sb.last_known(root), "a display may show the last map it read"
+
+    def untyped(*args, **kwargs):  # a read-only report's immutable reader raises SQLite's own errors
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(store, "open_store", untyped)
+    with pytest.raises(sqlite3.OperationalError):
+        sb.projection(root)  # an effect read still fails loudly
+    assert sb.display(root) is held, "a display shows its last map on a stand-in reader's untyped error too"
     monkeypatch.setattr(store, "open_store", real)
     assert list(sb.projection(root)) == ["a", "b"]
 
@@ -238,11 +248,11 @@ def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from
         sb._state(txn)
         txn.conn.set_trace_callback(None)
     assert sum("FROM meta" in sql for sql in statements) == 1
-    import sqlite3
 
     _bind(root, _row("a", origin_absent="system"))
     path, copy = store.store_path(root), root / "backup.sqlite"
-    with sqlite3.connect(path) as source, sqlite3.connect(copy) as target:
+    # closed, not only committed: an open handle keeps the store's -wal busy, and Windows refuses to delete it below
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(copy)) as target:
         source.backup(target)  # the store at revision 1
     _bind(root, _row("b", origin_absent="system"))
     assert list(sb.projection(root)) == ["a", "b"]  # held at revision 2
@@ -407,8 +417,6 @@ def test_a_bind_commits_inside_the_registry_hold_a_deletion_waits_for(root, monk
     assert registry.project_binding_for_task(root, "t1", strict=True)["project_id"] == "alpha"
     monkeypatch.setattr(sb, "_put", real)
     registry.create_project(root, "beta", name="beta")
-    import sqlite3
-
     holder = sqlite3.connect(store.store_path(root), timeout=0, isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")  # another writer holds the store
     try:
