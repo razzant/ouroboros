@@ -503,6 +503,7 @@ def test_only_a_job_its_own_store_names_makes_a_refused_start_accepted():
     record = deadline.read("inv-acc")
     assert (record["state"], record["ended"], record["end_cause"], record["accepted_job"]) == (
         "terminal", "cancelled", "deadline_before_run", "job-7")
+    assert (record["accepted_state"], record["accepted_store"]) == ("cancelled", STORE), "what that answer said of it"
     assert record["run_id"] == "", "custody binds the job through its store's read, never from this answer"
     for key, body, store in (("inv-nostore", {"context": ours}, ""),
                              ("inv-unnamed", {"context": {"jobId": "job-8", "state": "cancelled"}}, STORE),
@@ -512,13 +513,15 @@ def test_only_a_job_its_own_store_names_makes_a_refused_start_accepted():
         unproven = _answer(409, "run_deadline_expired", **body)
         assert deadline.start_refusal(key, unproven, store=store) is False and not definite(unproven), key
         assert "is not confirmed" in str(unproven) and "before a run" not in str(unproven), key
-        assert deadline.read(key)["state"] != "terminal", key
+        assert deadline.read(key)["state"] != "terminal" and not deadline.read(key).get("accepted_store"), key
     _posted("inv-live")
     live = _answer(409, "run_deadline_expired", context={**ours, "state": "queued"})
     assert deadline.start_refusal("inv-live", live, store=STORE) is False and not definite(live)
     assert deadline.read("inv-live")["state"] != "terminal", "a job not yet ended ends no record"
     assert "accepted this session" in str(live) and "before a run" not in str(live), "no end its job does not show"
-    assert deadline.read("inv-live")["accepted_job"] == "job-7", "kept for its store's next read"
+    record = deadline.read("inv-live")
+    assert (record["accepted_job"], record["accepted_state"], record["accepted_store"]) == ("job-7", "queued", STORE), (
+        "kept for its store's next read, as its answer named it")
     _posted("inv-passed")
     passed = _answer(409, "run_deadline_passed")
     assert deadline.start_refusal("inv-passed", passed, store=STORE, engine_ref=_POSTED_REF, at=_POSTED_AT) is True
@@ -532,7 +535,8 @@ def test_only_a_job_its_own_store_names_makes_a_refused_start_accepted():
 
 
 class _Engine:
-    """A remote engine's store as its task group lists it (``remote_stops.find_started_runs``), nothing more."""
+    """A remote engine's store as its task group lists it (``remote_stops.find_started_runs``), and a deadline read
+    (``remote_deadline.read_after_start``) that finds none there, nothing more."""
     stages_workspace, store_identity = True, STORE
     engine_ref = {"kind": "remote", "store": STORE, "workspace": "ws"}
 
@@ -541,6 +545,9 @@ class _Engine:
 
     def serves(self, *_route):
         return True
+
+    def _request(self, method, path, **_kwargs):
+        raise ClaudexorUnavailable("http_404", f"{method} {path}: no deadline here", status_code=404)
 
     def task_group_members(self, _group, *, expected_store=""):
         return list(self.members), {"complete": True, **({"job_runs": self.job_runs} if self.job_runs else {})}
@@ -566,6 +573,7 @@ def test_the_job_a_refused_start_named_is_bound_only_once_its_own_store_lists_it
     # Once a run is bound to that job its store lists it by the run: the same member, found by its pair.
     paired = remote_stops.locate_started(_Engine(["job-1", "run-7"], {"job-7": "run-7"}), named)
     assert paired[:3] == ("found", STORE, "run-7"), "the named job, by the run its store bound to it"
+    assert paired.facts == {"alias": "job-7"}, "one member, both names its store gives it"
     assert remote_stops.locate_started(_Engine(["job-1", "run-7"]), named).outcome == "unavailable", "no pair named"
     # The next ordinary read carries no answer: the job its 409 named, still queued, is kept on its permission.
     whole = {"kind": "remote", "connection": "vps", "ssh_host": "vps", "engine_home": "/srv/claudexor", "store": STORE,
@@ -580,6 +588,543 @@ def test_the_job_a_refused_start_named_is_bound_only_once_its_own_store_lists_it
     plain = {**record, "engine_ref": whole}
     assert remote_stops.locate_started(_Engine(["job-1", "job-7"]), plain).run_id == "job-7", "never the group's first"
     assert remote_stops.locate_started(_Engine(["job-1"]), plain).outcome == "unavailable", "unlisted: not confirmed"
+
+
+class _ListedGroup(_Engine):
+    """That store's listing, counted. ``reader`` runs inside it once, before its answer leaves."""
+
+    def __init__(self, members, job_runs=None, reader=None):
+        super().__init__(members, job_runs)
+        self.reader, self.listings = reader, 0
+
+    def task_group_members(self, group, *, expected_store=""):
+        reader, self.reader = self.reader, None
+        self.listings += 1
+        if reader is not None:
+            reader()
+        return super().task_group_members(group, expected_store=expected_store)
+
+
+_JOB_7 = {"jobId": "job-7", "state": "cancelled", "storeId": STORE}
+_WHOLE_REF = {**_POSTED_REF, "workspace": "ws"}
+
+
+def _requested_remote_start(monkeypatch, tmp_path, handshake=STORE, **actor):
+    """Custody's request row of a remote start (``inv-d`` of task ``t-remote``, of ``actor`` when named) on this store's
+    engine, its POST entered and its outcome not yet known (``handshake``: the store the attempt recorded). Returns its
+    request body."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import remote_stops
+
+    monkeypatch.setattr(remote_stops, "task_group_id", lambda invocation: f"group-{invocation}")
+    deadline._dir().mkdir(parents=True, exist_ok=True)
+    custody._CUSTODY.clear()
+    request = {"prompt": "p", "mode": "ask", "access": "readonly", "scope": {"kind": "project", "root": "/x"}}
+    assert custody.record_start_requested(
+        tmp_path, run_id="", task_id="t-remote", invocation_id="inv-d", idempotency_key="inv-d", request=request,
+        route="codex", project_id="", project_owned=False, engine_ref=dict(_WHOLE_REF), handshake_store_id=handshake,
+        store_identity_unproven=True, **actor)
+    return request
+
+
+def _settled(tmp_path, engine, refusal, request):
+    """The start's own settlement of the error that answered its POST (``tools/delegate._settle_failed_start``)."""
+    from types import SimpleNamespace
+
+    from ouroboros.tools import delegate
+
+    return delegate._settle_failed_start(
+        SimpleNamespace(task_id="t-remote", task_metadata={}, drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+        engine, refusal, recovering=False, start_attempted=True, requested=True, invocation_id="inv-d",
+        owned_project_id="", project_persistent=False, history_facts=None, registration_resolution=None,
+        snapshot_id="", request_body=request, drive=tmp_path, inputs=SimpleNamespace(selected=None, lineage=None))
+
+
+def _refused_beside_a_binding(monkeypatch, tmp_path, *, held, context, bound="before", handshake=STORE, paired=None,
+                              observed="", refused=(409, "run_deadline_expired")):
+    """A remote start whose POST the engine answers with an error (``refused``, its own 409 expiry by default, with
+    ``context``) while custody binds its invocation to the member ``held``: read from the group by another reader before
+    any answer named one (``before``) or inside the start's own read (``inside``), or bound by that read itself when no
+    reader came first (``none``). ``paired``: the store lists job-7 by the run it bound to it (by default when job-7 is
+    the member bound). ``observed`` (with ``before``): the terminal state custody then records of that binding, observed
+    and not yet collected. Returns the start's settled answer; custody holds that one binding and nothing is settled."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_accepted import recover
+
+    request = _requested_remote_start(monkeypatch, tmp_path, handshake)
+
+    def another_reader_binds():
+        record = {**custody.invocation_record(tmp_path, "inv-d"), "invocation_id": "inv-d"}
+        run, read = recover(tmp_path, _Engine([held]), record)
+        assert (read["action"], run.run_id, run.daemon_store_id) == ("accepted_start_bound", held, STORE), read
+
+    paired = held in ("job-7", "run-7") if paired is None else paired
+    engine = _ListedGroup(["job-1", "run-7"] if paired else ["job-1", "job-7"], {"job-7": "run-7"} if paired else None,
+                          another_reader_binds if bound == "inside" else None)
+    if bound == "before":
+        another_reader_binds()
+    if observed:
+        assert custody.emit(tmp_path, custody.TERMINAL_OBSERVED, {
+            "run_id": held, "task_id": "t-remote", "state": observed, "observation_seq": 1,
+            "source_ref": {"sha256": "a" * 64}})
+    result = _settled(tmp_path, engine, _answer(*refused, context=context), request)
+    assert engine.listings == (0 if bound == "before" else 1), "only a still-pending start's own read asks, as before"
+    assert custody.invocation_record(tmp_path, "inv-d")["run_id"] == held
+    rows = custody.custody_rows(tmp_path)
+    assert {row["run_id"] for row in rows if row["type"] == custody.STARTED} == {held}, "bound once, never again"
+    assert not [row for row in rows if row["type"] == custody.SETTLED or row.get("definite")], "nothing is settled"
+    custody._CUSTODY.clear()
+    return result
+
+
+def _refused_with_nothing_bound(monkeypatch, tmp_path, refusal, *, fault=None):
+    """The same remote start answered by ``refusal`` while nothing binds its invocation: no reader came first, and its
+    own read finds no member it may bind (its group lists job-1 alone) or fails outright (``fault``, raised inside that
+    read). Returns ``(the start's settled answer, the listings asked)``; custody still holds the start pending, with no
+    binding, and nothing is settled."""
+    from ouroboros import delegate_custody as custody
+
+    request = _requested_remote_start(monkeypatch, tmp_path)
+
+    def read_fails():
+        raise fault
+
+    engine = _ListedGroup(["job-1"], reader=read_fails if fault else None)
+    result = _settled(tmp_path, engine, refusal, request)
+    assert custody.invocation_record(tmp_path, "inv-d")["state"] == "pending"
+    rows = custody.custody_rows(tmp_path)
+    assert not [row for row in rows if row["type"] in (custody.STARTED, custody.SETTLED) or row.get("definite")], rows
+    custody._CUSTODY.clear()
+    return result, engine.listings
+
+
+def _told_apart(facts, named, held="job-1"):
+    """The words for ``facts``' two commands (``apart_note``, their one author), once ``facts`` keep each apart: the
+    command as the answer ``named`` it, and custody's binding ``held`` (job-1 unless named) of this store, whatever id
+    the answer gives. They say whether that answer confirms its command (``start_admitted``) or an error only names it
+    (``start_reported``), that ``held`` is not shown to be it, and that delegate_wait addresses ``held``."""
+    from ouroboros.delegate_accepted import APART, apart_note
+
+    said, other = apart_note(facts), facts["bound_elsewhere"]
+    assert {key: facts[key] for key in APART if key in facts} == {**named, "bound_elsewhere": other}, facts
+    assert (other["run_id"], other["store_id"]) == (held, STORE), facts
+    assert ("as the command it accepted for this start" in said) is ("start_admitted" in named), said
+    assert ("does not confirm that the engine accepted that command" in said) is ("start_reported" in named), said
+    assert "nothing here shows whether that is the command named" in said, said
+    assert f'delegate_wait(run_id="{held}") addresses the saved binding.' in said, said
+    return said
+
+
+def _job_7_ended():
+    """The 409's own words for job-7 once that answer proves its end: its id, its store and its state."""
+    import json
+
+    return (f'When the engine answered this start, it named "job-7" in store {json.dumps(STORE)} as the command it '
+            "accepted and said it had already ended (cancelled).")
+
+
+def _answered_end(binding, recorded=""):
+    """What every first answer says once the 409 itself proves job-7's end: that answer's own name, store and state
+    for it, then a different end custody records of that same command (``recorded``), then the run_id custody holds it
+    under to collect it."""
+    return " ".join(filter(None, (_job_7_ended(), recorded, (
+        f'Use delegate_wait(run_id="{binding}") to collect its outcome; if collection is still pending, the call may '
+        "wait. What it reports is evidence to check."))))
+
+
+def _unbound_end():
+    """What every first answer says once the 409 itself proves job-7's end while no binding holds it: that answer's
+    own name, store and state for it, and that no local handle exists to wait on or cancel it by."""
+    import json
+
+    return (f'The engine names "job-7" in store {json.dumps(STORE)} (cancelled) as the command it accepted for this '
+            "start; its local handle is not established, so delegate_wait and delegate_cancel have no run_id for it.")
+
+
+def _first_answers(monkeypatch, tmp_path, result, status="configured_session_started"):
+    """``(payload, said, guidance)``: a start's settled answer, the first line of its note (a refusal's: its detail),
+    and the nanny's first receipt of that answer as its bootstrap delivers it (``status``)."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import subagent_bootstrap, subagent_runtime
+    from ouroboros.delegate_shared import delegate_payload
+
+    payload = delegate_payload(result)
+    monkeypatch.setattr(subagent_runtime, "exact_start", lambda *_a: result)  # as the nanny's bootstrap sends it
+    wake = subagent_bootstrap._pre_start_leaf(SimpleNamespace(task_id="t-nanny"), {"configured_subagent": {}},
+                                              {"canonical_work_order": "p"})
+    assert json.loads(wake)["status"] == status, wake
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)),
+                                              messages, wake)
+    said = str(payload.get("note") or payload.get("detail") or "").split("\n", 1)[0]
+    return payload, said, messages[0]["content"]
+
+
+@pytest.mark.parametrize("bound, held, named_in, refused", [
+    ("before", "job-1", STORE, "run_deadline_expired"),  # the group's first, bound by a reader with no answer to go by
+    ("before", "job-1", "", "run_deadline_expired"),  # the same; an answer naming no store confirms nothing here
+    ("before", "job-1", STORE, "run_deadline_record_unavailable"),  # nor does one that says it could not read it
+    ("inside", "job-1", STORE, "run_deadline_expired"),  # bound inside the start's own read, which finds job-7 itself
+    ("inside", "job-1", "", "run_deadline_expired"),  # the same: that read of its own store is what confirms job-7
+    ("before", "job-7", STORE, "run_deadline_expired"),  # the very job the answer names
+    ("inside", "job-7", STORE, "run_deadline_expired"),  # that job, which the start's read lists by its store's run
+])
+def test_a_remote_refusals_own_job_is_told_apart_from_another_member_custody_binds(monkeypatch, tmp_path, bound, held,
+                                                                                   named_in, refused):
+    """The POST's own HTTP error names job-7 (cancelled) while custody already binds this invocation, in that same
+    store, to another member of its group (job-1). A remote store lists the group and finds nothing by the start's key,
+    so one store does not make the two one command: the start stays custody's job-1 for every operation, and its answer
+    and the nanny's first receipt tell both, job-7 with the state its answer gave and job-1 by its own id with none,
+    never one for the other. Only a 409 expiry naming this very store, or the start's own read of it, establishes job-7
+    as accepted; any other error is told as naming it, and no answer calls the start accepted for that. Bound to job-7
+    itself, under either name its store gives it, the start answers as one command and says at once the end its own 409
+    proves, in that answer's words for it. Nothing is sent, cancelled, bound again or asked of the engine but the
+    listing a pending start already reads."""
+    from ouroboros.delegate_accepted import APART
+
+    context = _JOB_7 if named_in else {key: value for key, value in _JOB_7.items() if key != "storeId"}
+    payload, said, guidance = _first_answers(monkeypatch, tmp_path, _refused_beside_a_binding(
+        monkeypatch, tmp_path, held=held, context=context, bound=bound,
+        refused=(409 if refused == "run_deadline_expired" else 503, refused)))
+    assert (payload["status"], payload["run_id"], payload["invocation_id"]) == ("started", held, "inv-d"), payload
+    if held == "job-7":
+        assert payload["start_admitted"] == {"run_id": "job-7", "store_id": STORE, "state": "cancelled"}, payload
+        assert "bound_elsewhere" not in payload and not set(APART) & set(payload["lookup"]), payload
+        assert said == ("The engine answered this start with an error, yet it had accepted it; it is now in custody and "
+                        f"nothing was sent again. {_answered_end('job-7')}"), said
+        assert guidance.endswith(f"\nThe engine had accepted this start. {_answered_end('job-7')} Never rebuild its "
+                                 "work; an explicit selector and new prompt create an independent run. Every captured "
+                                 "result still needs your disposition."), guidance
+        return
+    assert "already ended" not in guidance, guidance  # job-7's state is told by its own id, never as job-1's end
+    store = named_in or (STORE if bound == "inside" else "")  # the start's own read names the store it was read in
+    established = bound == "inside" or (named_in and refused == "run_deadline_expired")
+    note = _told_apart(payload, {"start_admitted" if established else "start_reported": {
+        "run_id": "job-7", **({"store_id": store} if store else {}), "state": "cancelled"}})
+    assert not {"lookup_detail", *APART} & set(payload["lookup"]), "what the read listed for job-7 never rides job-1's id"
+    assert said == f"The engine answered this start with an error; nothing was sent again. {note}", said
+    assert guidance.endswith(f"\n{note} Never rebuild its work; an explicit selector and new prompt create an "
+                             "independent run. Every captured result still needs your disposition."), guidance
+    assert "the receipt carries the id to supervise" not in guidance, guidance
+
+
+def test_a_remote_refusals_own_job_keeps_its_answers_name_beside_another_member_when_its_store_lists_its_run(
+        monkeypatch, tmp_path):
+    """As above, job-1 bound by another reader inside the start's own read while the 409 names job-7, but the store
+    now lists job-7 by the run it bound to it (run-7), and the start's read finds it by that run: the answer and the
+    nanny's first receipt still name job-7 as the 409 did, with that answer's state, never the store's other name in
+    its place, and job-1 by its own id."""
+    payload, said, guidance = _first_answers(monkeypatch, tmp_path, _refused_beside_a_binding(
+        monkeypatch, tmp_path, held="job-1", context=_JOB_7, bound="inside", paired=True))
+    note = _told_apart(payload, {"start_admitted": {"run_id": "job-7", "store_id": STORE, "state": "cancelled"}})
+    assert note in said and f"\n{note} Never rebuild its work; " in guidance, (said, guidance)
+    assert "run-7" not in guidance and "already ended" not in guidance, guidance
+
+
+@pytest.mark.parametrize("bound, held, context", [
+    ("none", "run-7", _JOB_7),  # no reader came first: the start's own read binds job-7 by the run its store lists
+    ("before", "job-7", {key: value for key, value in _JOB_7.items() if key != "storeId"}),  # it names no store
+    ("inside", "job-7", {key: value for key, value in _JOB_7.items() if key != "storeId"}),  # its own read finds it
+    ("inside", "job-7", {**_JOB_7, "state": "queued"}),  # a job of this store, not ended when it answered
+], ids=["none-run-7-ended", "before-job-7-storeless", "inside-job-7-storeless", "inside-job-7-queued"])
+def test_a_remote_refusal_says_its_own_jobs_end_only_where_that_answer_proves_it(monkeypatch, tmp_path, bound, held,
+                                                                                   context):
+    """Custody binds the very job the 409 names: by that start's own read when no reader came first (under the run id
+    its store lists the job by), or by a reader before or inside it. Only an answer naming the job in this engine's own
+    store in a terminal state proves its end (as ``remote_deadline.start_refusal`` takes it): the start's answer and
+    the nanny's first receipt then say so at once, in that answer's own words (job-7 in its store, cancelled; never
+    the run id the store also gives it, nor the error's other words), beside the run_id custody holds it under. An
+    answer that names no store confirms nothing by itself, not even of the very id custody binds: beside a binding a
+    reader made before it, it is told as that error's report, apart from the binding, whose run_id and end stay its
+    own; the start's own read of its store, which finds that job there, makes them one. That, or a job not yet ended,
+    claims no end: the accepted start and its id, as before. Nothing is sent, settled or bound twice."""
+    from ouroboros.delegate_accepted import APART
+
+    payload, said, guidance = _first_answers(monkeypatch, tmp_path, _refused_beside_a_binding(
+        monkeypatch, tmp_path, held=held, context=context, bound=bound))
+    assert (payload["status"], payload["run_id"], payload["invocation_id"]) == ("started", held, "inv-d"), payload
+    assert not set(APART) & set(payload["lookup"]), payload
+    if bound == "before" and "storeId" not in context:  # the error alone names the job a reader bound before it
+        note = _told_apart(payload, {"start_reported": {"run_id": "job-7", "state": "cancelled"}}, held="job-7")
+        assert payload["bound_elsewhere"] == {"run_id": "job-7", "store_id": STORE}, "its own facts, never the error's"
+        assert said == f"The engine answered this start with an error; nothing was sent again. {note}", said
+        assert guidance.endswith(f"\n{note} Never rebuild its work; an explicit selector and new prompt create an "
+                                 "independent run. Every captured result still needs your disposition."), guidance
+        assert "already ended" not in said + guidance and "accepted this start" not in guidance, guidance
+        return
+    assert "bound_elsewhere" not in payload, payload
+    kept = ("The engine answered this start with an error, yet it had accepted it; it is now in custody and nothing was "
+            "sent again.")
+    if context == _JOB_7:
+        assert payload["start_admitted"] == {"run_id": "job-7", "store_id": STORE, "state": "cancelled"}, payload
+        assert said == f"{kept} {_answered_end(held)}", said
+        assert guidance.endswith(f"\nThe engine had accepted this start. {_answered_end(held)} Never rebuild its work; "
+                                 "an explicit selector and new prompt create an independent run. Every captured result "
+                                 "still needs your disposition."), guidance
+        return
+    assert not set(APART) & set(payload) and "already ended" not in said + guidance, (payload, guidance)
+    assert said == (f'{kept} Use delegate_wait(run_id="{held}") to collect its outcome; if collection is still pending, '
+                    "the call may wait. What it reports is evidence to check."), said
+    assert "the receipt carries the id to supervise it by" in guidance, guidance
+
+
+def test_a_pending_remote_refusals_own_job_is_told_apart_from_a_binding_its_attempt_does_not_prove(monkeypatch,
+                                                                                                   tmp_path):
+    """The same 409 over a binding the attempt's recorded store does not prove (``attempt_binding``): the start stays
+    pending with its token, as before, and its answer tells the job the engine named and custody's binding apart instead
+    of calling unknown what that answer itself said."""
+    from ouroboros.delegate_shared import delegate_payload
+
+    payload = delegate_payload(_refused_beside_a_binding(monkeypatch, tmp_path, held="job-1", context=_JOB_7,
+                                                         handshake="store-earlier"))
+    assert (payload["status"], payload["reason"], payload["pending_invocation_id"]) == (
+        "refused", "run_deadline_expired", "inv-d"), payload
+    assert not {"run_id", "definitely_unrun", "lookup"} & set(payload), payload
+    note = _told_apart(payload, {"start_admitted": {"run_id": "job-7", "store_id": STORE, "state": "cancelled"}})
+    assert payload["detail"].endswith(f" {note}") and "is not known here" not in payload["detail"], payload
+
+
+@pytest.mark.parametrize("read", ["unlisted", "failed"])
+def test_a_remote_refusals_proven_end_is_named_when_its_read_binds_nothing_or_fails(monkeypatch, tmp_path, read):
+    """The POST's own 409 names job-7 of this very store and proves its end (cancelled), as the remote gateway words
+    it, but the start's own read binds nothing: its store does not list job-7, or that read fails outright. The start
+    stays pending with its token, as before, and nothing is bound, sent or settled; yet its answer, after the words its
+    refusal carries, and the nanny's first receipt keep what that 409 said of job-7, by its own id and store, and say
+    that no local handle exists to wait on or cancel it by: no run_id is offered, and no run is called live."""
+    _posted("inv-d")
+    refusal = _answer(409, "run_deadline_expired", context=_JOB_7)
+    assert deadline.start_refusal("inv-d", refusal, store=STORE) is False
+    result, listings = _refused_with_nothing_bound(monkeypatch, tmp_path, refusal, fault=(
+        RuntimeError("the store's listing broke") if read == "failed" else None))
+    payload, said, guidance = _first_answers(monkeypatch, tmp_path, result, "configured_session_startup_fault")
+    assert listings == 1, "only the start's own read asks, once"
+    assert (payload["status"], payload["reason"], payload["pending_invocation_id"]) == (
+        "refused", "run_deadline_expired", "inv-d"), payload
+    assert not {"run_id", "definitely_unrun", "bound_elsewhere", "lookup"} & set(payload), payload
+    assert payload["start_admitted"] == {"run_id": "job-7", "store_id": STORE, "state": "cancelled"}, payload
+    assert "before a run was bound" in str(refusal) and said == f"{refusal} {_unbound_end()}", said
+    assert f"\n{_unbound_end()} Physical custody is unresolved: " in guidance, guidance
+    assert "delegate_wait(run_id=" not in guidance, guidance
+
+
+@pytest.mark.parametrize("answer", ["queued", "storeless", "another_store", "unanswered"])
+def test_a_remote_refusal_that_proves_no_end_in_its_own_store_names_none_when_nothing_binds(monkeypatch, tmp_path,
+                                                                                            answer):
+    """The same start with nothing bound, answered by what proves no end of a job in this engine's own store: the
+    named job still queued, an answer naming no store or another store, or no HTTP answer at all (even an error that
+    carries a job's facts). Beyond the words that answer itself carries, its first answer and the nanny's first receipt
+    claim no end and no handle: the start stays pending with its token, and only a read that answer permits is asked."""
+    _posted("inv-d")
+    context = {"queued": {**_JOB_7, "state": "queued"}, "storeless": {"jobId": "job-7", "state": "cancelled"},
+               "another_store": {**_JOB_7, "storeId": "another-store"}, "unanswered": _JOB_7}[answer]
+    if answer == "unanswered":
+        refusal = ClaudexorUnavailable("daemon_unreachable", "the engine did not answer this start")
+        refusal.problem = {"code": "daemon_unreachable", "context": context}
+    else:
+        refusal = _answer(409, "run_deadline_expired", context=context)
+        assert deadline.start_refusal("inv-d", refusal, store=STORE) is False
+    result, listings = _refused_with_nothing_bound(monkeypatch, tmp_path, refusal)
+    payload, said, guidance = _first_answers(monkeypatch, tmp_path, result, "configured_session_startup_fault")
+    assert listings == (1 if answer in ("queued", "storeless") else 0), listings
+    assert (payload["status"], payload["pending_invocation_id"]) == ("refused", "inv-d"), payload
+    assert not {"run_id", "definitely_unrun", "start_admitted", "bound_elsewhere"} & set(payload), payload
+    assert said == str(refusal), said
+    assert "already ended" not in guidance and "local handle" not in guidance, guidance
+    assert "Physical custody is unresolved: " in guidance and "delegate_wait(run_id=" not in guidance, guidance
+
+
+@pytest.mark.parametrize("placement, held, observed", [
+    ("adopted", "job-7", "cancelled"),  # bound on the attempt's own store; custody observed the end the 409 gave
+    ("adopted", "job-7", "failed"),  # the same binding, observed to end otherwise
+    ("held_apart", "job-7", "cancelled"),  # job-7 itself, bound where this attempt recorded another store
+    ("held_apart", "job-7", "failed"),
+    ("held_apart", "job-1", "cancelled"),  # another member: told apart with its own end, even an equal one
+])
+def test_a_remote_refusals_own_words_stay_beside_the_end_custody_records_of_its_binding(monkeypatch, tmp_path,
+                                                                                        placement, held, observed):
+    """Before the 409 arrives another reader bound this invocation, and custody observed that binding end (not yet
+    collected). Where the binding is job-7 itself, on the attempt's own store (the start answers with it) or held apart
+    from this attempt (the start stays pending), the first answer and the nanny's first receipt keep job-7 as the 409
+    named it, never only custody's record under the binding's id, and add custody's end only where it differs from the
+    one the 409 gave. A binding of another member (job-1) keeps its own end beside job-7, equal or not. Nothing is sent,
+    bound again or settled."""
+    import json
+
+    adopted = placement == "adopted"
+    result = _refused_beside_a_binding(monkeypatch, tmp_path, held=held, context=_JOB_7,
+                                       handshake=STORE if adopted else "store-earlier", observed=observed)
+    payload, said, guidance = _first_answers(monkeypatch, tmp_path, result, "configured_session_started" if adopted
+                                             else "configured_session_startup_fault")
+    assert payload["start_admitted"] == {"run_id": "job-7", "store_id": STORE, "state": "cancelled"}, payload
+    if adopted:
+        recorded = "" if observed == "cancelled" else f"Custody records that it had already ended ({observed})."
+        assert (payload["status"], payload["run_id"], payload["terminal_state"]) == ("started", "job-7", observed)
+        assert said == ("The engine answered this start with an error, yet it had accepted it; it is now in custody "
+                        f"and nothing was sent again. {_answered_end('job-7', recorded)}"), said
+        assert guidance.endswith(f"\nThe engine had accepted this start. {_answered_end('job-7', recorded)} Never "
+                                 "rebuild its work; an explicit selector and new prompt create an independent run. "
+                                 "Every captured result still needs your disposition."), guidance
+        return
+    same = held == "job-7"
+    relation = "that same command" if same else "and nothing here shows whether that is the command named"
+    recorded = "" if same and observed == "cancelled" else (
+        f"Custody records that run_id {json.dumps(held)} had already ended ({observed}).")
+    told = " ".join(filter(None, (
+        f'The engine names "job-7" in store {json.dumps(STORE)} (cancelled) as the command it accepted for this start; '
+        f"custody holds this invocation under run_id {json.dumps(held)} in store {json.dumps(STORE)} "
+        f"(bound_elsewhere), {relation}.", recorded, f"delegate_wait(run_id={json.dumps(held)}) addresses the saved "
+        "binding.")))
+    assert (payload["status"], payload["pending_invocation_id"]) == ("refused", "inv-d"), payload
+    assert payload["bound_elsewhere"] == {"run_id": held, "store_id": STORE, "terminal_state": observed,
+                                          "settled": False}, payload
+    assert said.endswith(f" {told}") and "is not known here" not in said, said
+    assert f"\n{told} Physical custody is unresolved: " in guidance, guidance
+
+
+def test_a_binding_with_the_answers_id_but_no_store_recorded_is_named_apart_with_its_own_end():
+    """Pure: custody holds job-7 itself with no store recorded (an older or unconfirmed receipt) beside the 409's job-7
+    of this very store. One id without that same named store proves no one command: the answer's job-7 is named as
+    that 409 gave it, the saved binding only as a binding recorded apart, with its own end even where it is equal."""
+    import json
+
+    from ouroboros.delegate_accepted import apart_note
+
+    said = apart_note({"pending_invocation_id": "inv-d", "start_admitted": {"run_id": "job-7", "store_id": STORE,
+                                                                            "state": "cancelled"},
+                       "bound_elsewhere": {"run_id": "job-7", "store_id": "", "terminal_state": "cancelled",
+                                           "settled": False}})
+    assert said == (f'The engine names "job-7" in store {json.dumps(STORE)} (cancelled) as the command it accepted for '
+                    'this start; custody holds this invocation under run_id "job-7" with no store recorded '
+                    "(bound_elsewhere), and nothing here shows whether that is the command named. Custody records "
+                    'that run_id "job-7" had already ended (cancelled). delegate_wait(run_id="job-7") addresses the '
+                    "saved binding."), said
+
+
+@pytest.mark.parametrize("answer, job_1", [
+    ("confirmed", "running"),  # the 409 names job-7 of this very store, ended: kept on the start's permission
+    ("confirmed", "succeeded"),  # the same, and job-1 has ended since: that read writes job-1's end on that permission
+    ("storeless", "running"),  # a 409 naming no store: kept as named, never as accepted
+    ("unreadable", "running"),  # the permission cannot be read: what the POST's answer said is unknown
+    ("names_job_1", "running"),  # the 409 names the very job custody bound, in this store: one command, its end kept
+    ("names_job_1", None),  # the same while job-1's own engine cannot be read: adoption defers it, that end is kept
+    ("names_job_1_storeless", "running"),  # the same job named with no store: still the error's report, apart
+    ("own_receipt", "running"),  # control: the start's own receipt bound job-1, whatever its permission says
+])
+def test_a_crash_successor_keeps_what_the_refused_start_was_answered_beside_the_member_custody_bound(
+        monkeypatch, tmp_path, answer, job_1):
+    """Another reader binds job-1 of the start's group, the POST's own 409 is kept on the start's permission, and the
+    worker dies before any answer is told. The crash successor adopts the bound job-1 with no replay and no wake,
+    or defers it while job-1's own engine cannot be read. Its first receipt, and a later retry_of of that same start,
+    tell what the answer said of job-7 beside job-1, each by its own id, store and known end, by the rule the start
+    itself answers by: job-7 as accepted (cancelled) only where the answer confirmed it, as named where it did not,
+    and, where that permission cannot be read, only that what the POST did is not known here. job-1's own later end
+    changes nothing of what is told of job-7. A binding that is the job a confirmed answer named keeps that answer's
+    end beside its own id, adopted or deferred, and is never told it has no local handle; one the start's own
+    receipt made keeps its ordinary words; an answer naming that very job with no store stays its report, beside it.
+    No engine is asked but the one exact read adoption already makes of job-1, and custody stays as it was."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import config, execution_domain, subagent_bootstrap
+    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_recovery as recovery
+    from ouroboros.delegate_accepted import APART, apart_note, recover
+    from ouroboros.tools.delegate_integration import _validated_invocation
+    from ouroboros.tools.registry import ToolContext
+
+    root, reads = config.DATA_DIR, []  # one installation: its permissions name the run its custody binds
+    root.mkdir(parents=True)
+    task = {"id": "t-remote", "_attempt": 2, "drive_root": str(root), "task_constraint": {},
+            "task_contract": {"objective": "Build"}}
+    actor = {"selected_subagent_id": "row", "config_fingerprint": "config", "work_order_fingerprint": "work",
+             "authority_fingerprint": recovery.authority_fingerprint_from_task(task)}
+    _requested_remote_start(monkeypatch, root, **actor)
+    _posted("inv-d")
+    if answer == "own_receipt":
+        assert custody.record_started(root, custody.RunCustody(
+            run_id="job-1", task_id="t-remote", route_id="codex", invocation_id="inv-d", daemon_store_id=STORE,
+            engine_ref=dict(_WHOLE_REF), **actor))
+    else:
+        engine = _Engine(["job-1"])
+        engine.engine_ref = dict(_WHOLE_REF)
+        _run, read = recover(root, engine, {**custody.invocation_record(root, "inv-d"), "invocation_id": "inv-d"})
+        assert read["action"] == "accepted_start_bound" and deadline.read("inv-d")["run_id"] == "job-1", read
+        context = {"storeless": {"jobId": "job-7", "state": "cancelled"}, "names_job_1": {**_JOB_7, "jobId": "job-1"},
+                   "names_job_1_storeless": {"jobId": "job-1", "state": "cancelled"}}.get(answer, _JOB_7)
+        refusal = _answer(409, "run_deadline_expired", context=context)  # as the remote gateway settles that error
+        assert deadline.start_refusal("inv-d", refusal, store=STORE, engine_ref=dict(_WHOLE_REF)) is False
+    if answer in ("unreadable", "own_receipt"):
+        deadline._path("inv-d").write_text("{", encoding="utf-8")
+    started = [row for row in custody.custody_rows(root) if row["type"] == custody.STARTED]
+    custody._CUSTODY.clear()
+    assert recovery.prepare_handoff(root, task, cause=recovery.CAUSE_WORKER_CRASH, old_attempt=1, new_attempt=2,
+                                    worker_id=1, exitcode=1)["run_id"] == "job-1"
+
+    class Gateway:  # job-1's engine, as ``RemoteEngineGateway.get_run`` reads it: its end goes on the permission
+        store_identity, engine_ref = STORE, dict(_WHOLE_REF)
+
+        def get_run(self, run_id):
+            reads.append(run_id)
+            if job_1 is None:  # job-1's engine cannot be read now: that one exact read fails, adoption defers job-1
+                raise OSError("job-1's engine did not answer")
+            summary = {"runId": run_id, "state": job_1}
+            deadline.note_run_end(run_id, summary, engine_ref=self.engine_ref)
+            return {"summary": summary, "lastSeq": 1}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(execution_domain, "run_gateway", lambda *_a, **_k: Gateway())
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id=task["id"])
+    ctx.budget_drive_root = str(root)
+    wake = subagent_bootstrap._adopt_recovery_handoff(ctx, task)
+    messages = []
+    subagent_bootstrap.append_startup_receipt(SimpleNamespace(drive_root=root, budget_drive_root=str(root)), messages,
+                                              wake)
+    receipt, guidance = json.loads(wake), messages[0]["content"]
+    retry = json.loads(_validated_invocation(root, "inv-d", task["id"], "")[1].text)
+    adopted = receipt["recovery"]
+    assert (receipt["status"], adopted["run_id"], retry["reason"], retry["run_id"]) == (
+        "configured_session_started" if job_1 else "configured_session_recovery_wake", "job-1",
+        "invocation_already_started", "job-1"), (receipt, retry)
+    assert reads == ["job-1"], "one exact read of what is adopted: nothing is asked about the start"
+    assert [row for row in custody.custody_rows(root) if row["type"] == custody.STARTED] == started
+    assert not [row for row in custody.custody_rows(root) if row["type"] == custody.SETTLED], "nothing settles"
+    accepted = "The engine accepted this start of the exact configured leaf"
+    if answer == "own_receipt":
+        assert not set(APART) & (set(adopted) | set(retry)) and accepted in guidance, (receipt, retry, guidance)
+        return
+    assert accepted not in guidance and "the receipt carries the id to supervise" not in guidance, guidance
+    if answer == "names_job_1":  # one command: the end its 409 proved, beside the id custody holds it by
+        assert adopted.get("reason") == (None if job_1 else "run_unobserved"), adopted
+        ended = (f'When the engine answered this start, it named "job-1" in store {json.dumps(STORE)} as the command '
+                 "it accepted and said it had already ended (cancelled).")
+        wait = ('Use delegate_wait(run_id="job-1") to collect its outcome; if collection is still pending, the call '
+                "may wait.")
+        for facts in (adopted, retry):
+            assert {key: facts[key] for key in APART if key in facts} == {"start_admitted": {
+                "run_id": "job-1", "store_id": STORE, "state": "cancelled"}} and not apart_note(facts), facts
+        assert retry["detail"].endswith(f" {ended} {wait}") and "local handle" not in guidance, (retry, guidance)
+        assert (f"\nThe engine had accepted this start. {ended} {wait} " if job_1 else
+                f'\nFor run_id "job-1": {ended} Physical custody is unresolved: ') in guidance, guidance
+        return
+    for facts, told in ((adopted, guidance), (retry, retry["detail"])):
+        note = apart_note(facts)
+        assert note in told, told
+        if answer == "unreadable":
+            assert set(APART) & set(facts) == {"bound_elsewhere"} and "job-7" not in told, facts
+            assert note.startswith("What this start's POST did is not known here; "), note
+        else:
+            named = {"run_id": "job-1" if answer == "names_job_1_storeless" else "job-7", "state": "cancelled"}
+            assert note == _told_apart(facts, {"start_admitted": {**named, "store_id": STORE}} if answer == "confirmed"
+                                       else {"start_reported": named})
+    assert ('run_id "job-1" had already ended (succeeded)' in guidance) is (job_1 == "succeeded"), guidance
+    if answer == "confirmed":
+        kept = deadline.read("inv-d")
+        assert kept["ended"] == ("cancelled" if job_1 == "running" else job_1), "its one end: the last read's"
+        assert (kept["accepted_job"], kept["accepted_state"], kept["accepted_store"]) == ("job-7", "cancelled", STORE)
 
 
 def test_every_reader_takes_the_same_named_job_from_the_installations_permission():

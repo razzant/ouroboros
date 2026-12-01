@@ -761,10 +761,18 @@ def _origins(root: pathlib.Path, room: str, lane_rows: List[Entry], *, gaps=None
     """The owner's words that started this Project, when no open row of the room carries them (``opening_view``)."""
     from ouroboros.project_dialogue import _source_ref_identity, opening_view, project_origin_rows  # D03->D17 is lazy-only
 
+    from ouroboros.store import StoreError
+
     present = {tuple(key) for _address, meta, _pos in lane_rows for key in meta.get("source_keys") or ()}
+    try:
+        origins = project_origin_rows(root, int(room), gaps=gaps)
+    except StoreError as exc:  # the retained openings cannot be read now: a named gap, never "none retained"
+        if gaps is not None:
+            gaps.add(f"The Project's retained openings could not be read now ({type(exc).__name__}).")
+        return []
     return [{"ts": str(origin["ref"].get("ts") or ""), **opening_view(origin), "origin_ref": dict(origin["ref"]),
              "ref": f"chat {origin['ref'].get('chat_id')} / {origin['ref'].get('client_message_id') or 'no client id'}"}
-            for origin in project_origin_rows(root, int(room), gaps=gaps)
+            for origin in origins
             if not origin.get("text_placeholder") and _source_ref_identity(origin["ref"]) not in present]
 
 

@@ -31,6 +31,7 @@ _SESSION_CALL = "ouroboros.review_session_reads.session_read_facts"
 _PRICE_ONLY = {
     "ouroboros.context_renewal.physical_window_cut",
     "ouroboros.context_renewal.renewal_view",
+    "ouroboros.context_source_view._emergency_host_copies",
     "ouroboros.context_source_view.fresh_room_rows",
     "ouroboros.section_floor.predicted_section",
     "ouroboros.tools.process_facts.check_output_views",

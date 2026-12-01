@@ -197,12 +197,14 @@ def bootstrap_before_context(ctx: Any, task: Mapping[str, Any], dispatch: Any) -
         from ouroboros import delegate_custody as custody
 
         try:
+            from ouroboros.delegate_accepted import saved_start
             from ouroboros.delegate_custody_current import task_snapshot
 
             known = task_snapshot(custody.custody_root(ctx), str(getattr(ctx, "task_id", "") or task.get("id") or ""))
-            facts = {
-                "runs": [{"run_id": run.run_id, "settled": run.settled,
-                          "terminal_state": run.terminal_state, "liveness": "unobserved"}
+            facts = {  # an uncollected run with what is saved of its end and of its start's own answer beside it
+                "runs": [{"run_id": run.run_id, "settled": run.settled, "terminal_state": run.terminal_state,
+                          "liveness": "unobserved", **({} if run.settled else saved_start(
+                              custody.custody_root(ctx), run.invocation_id, run.run_id))}
                          for run in known["runs"].values() if not run.review_owned],
                 "pending_invocations": [{"pending_invocation_id": item["invocation_id"],
                                          "retry_of": item["invocation_id"]}
@@ -415,9 +417,10 @@ def _adopt_recovery_handoff(ctx: Any, task: Mapping[str, Any]) -> str:
                 "reason": "adopted_without_run_id",
             },
         }, ensure_ascii=False, indent=2)
-    # An adopted run with no pending wake is simply LIVE: the host does not
-    # wait inside bootstrap (owner 2026-08-29, 1=A) — the model supervises it
-    # with delegate_wait on its own first round.
+    # An adopted, unsettled run or accepted command with no pending wake: its id is known, and an end its replay's read
+    # saw (recovery.lookup) or that is recorded (terminal_state, accepted_start_state) is named by the receipt, like a
+    # command its start's own answer named that it is not shown to be (delegate_accepted.APART). The host does not wait
+    # inside bootstrap (owner 2026-08-29, 1=A): the model supervises it with delegate_wait on its own first round.
     return json.dumps({
         "status": "configured_session_started",
         "recovery": adoption, "run_id": run_id,
@@ -837,9 +840,30 @@ def _custody_guidance(receipt: dict, ctx: Any) -> str:
         "never authorizes native/API fallback.")
 
 
+def _named_works(receipt: Any, facts: dict) -> list:
+    """The works one receipt names, each with its own facts: a budget continuation's runs, a crash successor's holders,
+    else its one startup or recovery."""
+    continuation = receipt.get("continuation") if isinstance(receipt, dict) else None
+    continuation = continuation if isinstance(continuation, dict) else {}
+    listed = next((rows for rows in (continuation.get("runs"), facts.get("holders")) if isinstance(rows, list)), [facts])
+    return [work for work in listed if isinstance(work, dict)]
+
+
+def _known_ends(works: list) -> str:
+    """``known_end`` of each uncollected work told by one id (a work told apart says its own end), by that id; "" when
+    none is known."""
+    from ouroboros.delegate_accepted import apart_note, known_end
+
+    return " ".join(f"For run_id {json.dumps(str(work['run_id']))}: {said}" for work in works
+                    if work.get("run_id") and not work.get("settled") and not apart_note(work)
+                    and (said := known_end(work.get("lookup"), work)))
+
+
 def append_startup_receipt(
     ctx: Any, messages: list[dict[str, Any]], startup_wake: str, seen: Optional[set] = None,
 ) -> None:
+    from ouroboros.delegate_accepted import apart_note, known_end, wait_words
+
     if not startup_wake:
         return
     try:
@@ -847,27 +871,52 @@ def append_startup_receipt(
     except (TypeError, ValueError):
         receipt = {}
     receipt_status = str(receipt.get("status") or "") if isinstance(receipt, dict) else ""
-    if receipt_status == "configured_session_started":
+    # What the receipt established of the accepted work, from the start's own answer (startup) or a crash successor's
+    # adoption (recovery): the state its engine read observed (lookup), else the end already recorded on that store
+    # and invocation (custody's terminal_state, or the accepted_start_state the read that bound it validated).
+    where = "startup" if isinstance(receipt, dict) and isinstance(receipt.get("startup"), dict) else "recovery"
+    facts = receipt.get(where) if isinstance(receipt, dict) and isinstance(receipt.get(where), dict) else {}
+    works = _named_works(receipt, facts)
+    # A work whose engine answer named a command its binding is not shown to be is told apart, each by its own id,
+    # whatever else this receipt says; an end is said under one id only where no such answer stands beside it.
+    apart = " ".join(filter(None, map(apart_note, works)))
+    ended = "" if apart else known_end(facts.get("lookup"), facts, f"The receipt's {where}.")
+    if receipt_status == "configured_session_started" and (apart or ended):
+        # An end already known before collection: a run that began shares its command's state; none is claimed.
+        guidance = (apart or f"The engine had accepted this start. {ended} {wait_words(facts.get('run_id'))} What it "
+                    "reports is evidence to check.") + (
+            " Never rebuild its work; an explicit selector and new prompt create an independent run. "
+            "Every captured result still needs your disposition."
+        )
+    elif receipt_status == "configured_session_started":
+        # A fresh start, an accepted start read queued, running or with no state, or an adopted run: the acceptance
+        # and its id are established here, never that a run is going.
         guidance = (
-            "The exact configured leaf run is LIVE — the receipt carries its id. "
-            "Waiting is your decision: call delegate_wait when you want its facts, "
-            "or use this round for parallel judgment first (schedule auxiliary "
+            "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise "
+            "it by, and delegate_wait reads its state. Waiting is your decision: call delegate_wait when you want "
+            "its facts, or use this round for parallel judgment first (schedule auxiliary "
             "children, prepare how you will verify its result). Never rebuild its work. "
             "Replay an unresolved start with retry_of; an explicit selector and new "
             "prompt create an independent run. Every captured result still needs your disposition."
         )
     elif receipt_status == "configured_session_recovered_wake":
+        # A crash successor adopted what custody holds: a run or a command the engine accepted, possibly already
+        # collected (a job that failed before any run has none); the words claim no run beyond that record.
         guidance = (
-            "The receipt proves an existing physical run was started or recovered, "
-            "with its wake facts attached. Verify and "
-            "integrate what the run produced, supervise with the existing "
-            "wait/answer/cancel controls. Independent new prompts may start additional runs; "
-            "retry_of replays only the recorded invocation."
+            (f"{ended} " if ended else "")
+            + "The host adopted the work this task's custody already holds: its recovery facts name the id to "
+            "supervise (recovery.run_id: a run or a command the engine accepted) and what custody recorded of it "
+            "(settled, terminal_state), with its wake facts if any. Check what it reported before integrating it, "
+            "and supervise with the existing wait/answer/cancel controls. Independent new prompts may start "
+            "additional runs; retry_of replays only the recorded invocation."
         )
     elif receipt_status in {"configured_session_continuation", "configured_session_budget_continuation"}:
+        ends = _known_ends(works)  # a saved work whose end is already known is never offered as live
         guidance = (
             "This saved episode is continuing; the host did not start another leaf. "
-            "Liveness is unobserved. Use delegate_wait for a known run, or retry_of with "
+            + (f"{ends} delegate_wait collects such an outcome; if collection is still pending, the call may wait. "
+               "Otherwise liveness" if ends else "Liveness")
+            + " is unobserved. Use delegate_wait for a known run, or retry_of with "
             "the exact pending_invocation_id to resolve a pending start. Use the restored "
             "conversation and custody facts to decide; do not repeat completed effects "
             "or resend an unresolved invocation under a new identity. A further delegate_start remains your decision "
@@ -883,8 +932,10 @@ def append_startup_receipt(
             "or a typed delegation_zero_run decision, stays yours; this receipt never authorizes native/API "
             "fallback."
         )
-    else:
-        guidance = _custody_guidance(receipt, ctx)
+    else:  # what is already known of how a held work ended comes before custody's words (``_known_ends``)
+        guidance = " ".join(filter(None, (_known_ends(works), _custody_guidance(receipt, ctx))))
+    if apart and receipt_status != "configured_session_started":
+        guidance = f"{apart} {guidance}"
     delivered = _startup_view(
         startup_wake, receipt, getattr(ctx, "_loop_mailbox_seen_ids", None) if seen is None else seen, ctx, messages)
     messages.append({

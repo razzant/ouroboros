@@ -941,7 +941,7 @@ def project_terminal_result_event(
     event = dict(base_event or {})
     event.setdefault("type", "send_message")
     event.setdefault("task_id", tid)
-    event.setdefault("chat_id", lineage_chat_id(drive_root, task or {}, tid))
+    event["chat_id"] = event["chat_id"] if "chat_id" in event else send_address(drive_root, task or {}, tid)
     event["delivery_id"] = delivery_id_for(tid, core_text)
     origin = str(terminal_origin or "")
     if origin in HOST_AUTHORED_TERMINAL_ORIGINS:
@@ -1210,26 +1210,33 @@ def _preview_note_line(preserved_path: str, omitted: int) -> str:
 
 
 def lineage_chat_id(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
-    """The task's OWN lineage chat (project binding first), never owner_chat_id."""
-    try:
-        from ouroboros.projects_registry import project_chat_for_task
+    """The task's OWN lineage chat (project binding first), never owner_chat_id. Bindings the store cannot read now,
+    or a held binding naming no room, raise its typed error: the delivery stays owed, never sent to the task's own
+    chat as if unbound."""
+    from ouroboros.projects_registry import project_chat_for_task
+    from ouroboros.store import StoreError
+    from ouroboros.store_hot_facts import admitted_chat
 
-        for candidate in (
-            task_id,
-            str(task.get("parent_task_id") or ""),
-            str(task.get("root_task_id") or ""),
-        ):
-            if not candidate:
-                continue
-            bound = int(project_chat_for_task(drive_root, candidate) or 0)
-            if bound:
-                return bound
-    except Exception:
-        log.debug("terminal-delivery project chat lookup failed", exc_info=True)
+    for candidate in (task_id, str(task.get("parent_task_id") or ""), str(task.get("root_task_id") or "")):
+        try:
+            bound = project_chat_for_task(drive_root, candidate, strict=True) if candidate else 0
+        except ValueError as exc:
+            raise StoreError(f"the Project binding of task {candidate} is unavailable") from exc
+        if bound:
+            return bound
+    return 0 if isinstance(chat := task.get("chat_id"), bool) else int(admitted_chat(chat) or 0)  # text, a JSON real
+
+
+def send_address(drive_root: Any, task: Dict[str, Any], task_id: str) -> int:
+    """The address of an owed row the send seam delivers: the lineage chat, else (bindings unreadable now) the task's
+    own chat as its unbound address, which the seam's strict room rule corrects, or holds the row owed while the
+    bindings still cannot be read (``message_bus.send_with_budget``)."""
+    from ouroboros.store import StoreError
+
     try:
-        return int(task.get("chat_id") or 0)
-    except (TypeError, ValueError):
-        return 0
+        return lineage_chat_id(drive_root, task, task_id)
+    except StoreError:
+        return lineage_chat_id(drive_root, {"chat_id": task.get("chat_id")}, "")  # its own chat alone, no bindings read
 
 
 def _stop_episode_delivery_id(drive_root: Any, task_id: str) -> str:
@@ -1435,7 +1442,7 @@ def build_unreviewed_salvage_event(
         root_row = load_task_result(pathlib.Path(drive_root), tid, strict=True)
     except Exception:
         root_row = None
-    chat_id = lineage_chat_id(pathlib.Path(drive_root), {**task_row, **(root_row or {})}, tid)
+    chat_id = send_address(pathlib.Path(drive_root), {**task_row, **(root_row or {})}, tid)
     if not chat_id:
         log.debug("terminal-delivery skipped for %s: no lineage chat", tid)
         return None

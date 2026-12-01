@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import logging
 import pathlib
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.answer_facts import (
     OWNER_CARD_INPUT, OWNER_PRESS, answered_card, answered_card_reply, answered_card_source,
@@ -55,6 +55,7 @@ from ouroboros.answer_facts import (
 )
 from ouroboros.chat_references import _same_selection as _same_selection, reply_target as reply_target, selected_reply_target
 from ouroboros.chat_uploads import retained_attachments_note as attachments_line
+from ouroboros.store import StoreError
 
 log = logging.getLogger(__name__)
 
@@ -537,7 +538,6 @@ def _opening_identity(ctx: Any, *, read: bool = False) -> Dict[str, str]:
                          or _ctx_metadata(ctx).get("held_owner_messages")) if origin else None
     if not known and read and origin.get("ts") and origin.get("text_sha256") and (root := _data_root(ctx)):
         from ouroboros.project_dialogue import resolve_owner_message_source
-        from ouroboros.store import StoreError
         try:
             known = resolve_owner_message_source(root, dict(origin))
         except (OSError, StoreError):
@@ -995,6 +995,8 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
             found[0]["room_id"] = str(room)
         return found
 
+    if room is None:  # an unknown room gives neither a Project's rows nor Main's marks
+        return [], ["[Host fact: the room of this work could not be read here (its task bindings cannot be read now); chat_history reads a room.]"]
     rows: List[Dict[str, Any]] = []
     gaps: List[str] = []
     lacking: set = set()
@@ -1097,10 +1099,14 @@ def governing_words_for_schedule(ctx: Any, *, session: bool = False) -> Dict[str
     return facts
 
 
-def _room_of(drive_root: Any, task_id: Any, parent_id: Any, root_id: Any) -> int:
+def _room_of(drive_root: Any, task_id: Any, parent_id: Any, root_id: Any) -> Optional[int]:
+    """The work's room by the room rule read now (0: Main); ``None`` while the bindings cannot be read now."""
     from ouroboros.projects_registry import project_chat_for_task_tree
 
-    return int(project_chat_for_task_tree(drive_root, task_id, parent_id, root_id) or 0)
+    try:
+        return int(project_chat_for_task_tree(drive_root, task_id, parent_id, root_id, strict=True) or 0)
+    except StoreError:
+        return None
 
 
 def work_words(ctx: Any) -> Tuple[List[Dict[str, Any]], str, List[str]]:
@@ -1115,7 +1121,7 @@ def work_words(ctx: Any) -> Tuple[List[Dict[str, Any]], str, List[str]]:
                                                 metadata.get("root_task_id")), accounts)
         rows = _deduped(rows + _held_words(getattr(ctx, "_held_owner_messages", None), root, task_id, context=True,
                                            accounts=accounts, read=True) + live)
-    return rows, "" if rows else _absent(ctx), gaps
+    return rows, "" if rows or gaps else _absent(ctx), gaps  # an unknown coverage is never a claimed absence
 
 
 def source_refs(item: Mapping[str, Any]) -> set:
@@ -1297,7 +1303,6 @@ def _message_rows(drive_root: Any, task_id: str, text: Any, ref: Any, carrier: s
     snapshot = _mapping(snapshot)
     from ouroboros.answer_facts import retained_card_input
     from ouroboros.project_dialogue import opening_input, opening_words, resolve_owner_message_source
-    from ouroboros.store import StoreError
 
     try:
         row = _held_origin(ref, held) or (resolve_owner_message_source(drive_root, dict(ref)) if ref else None)
@@ -1348,7 +1353,6 @@ def _corpus_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any], ac
     elif origin and not origin.get("client_message_id"):
         from ouroboros.project_dialogue import resolve_owner_message_source
         from ouroboros.owner_relay import owner_row_address
-        from ouroboros.store import StoreError
         try:
             saved = (_held_origin(origin, record.get("held_owner_messages"))
                      or resolve_owner_message_source(drive_root, dict(origin)))
@@ -1381,14 +1385,16 @@ def _origin_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any], ac
 
 
 def _binding_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any], accounts: Any) -> List[Dict[str, str]]:
-    from ouroboros.projects_registry import project_task_bindings
+    """The opening the task's binding retained, read now: a store that cannot answer, or a retained copy missing or
+    damaged (``store_bindings.COPY_UNREADABLE``), raises: the words are unknown, never "not recorded"."""
+    from ouroboros.projects_registry import project_binding_for_task
 
-    binding = _mapping(project_task_bindings(drive_root).get(task_id))
+    if (binding := _mapping(project_binding_for_task(drive_root, task_id, strict=True))).get("source_text_unreadable"):
+        raise StoreError(f"the retained opening of task {task_id}'s binding is missing or damaged")
     words = "" if binding.get("source_text_placeholder") else binding.get("source_text")
-    return _message_rows(drive_root, task_id, words, binding.get("source_ref"), "binding",
-                         accounts, record.get("held_owner_messages"), snapshot={
-                             "placeholder_text": binding.get("source_text_placeholder"), "attachments": binding.get("source_attachments"),
-                             "input": binding.get("source_input")})
+    return _message_rows(drive_root, task_id, words, binding.get("source_ref"), "binding", accounts, record.get(
+        "held_owner_messages"), snapshot={"placeholder_text": binding.get("source_text_placeholder"),
+                                          "attachments": binding.get("source_attachments"), "input": binding.get("source_input")})
 
 
 def _annotation_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any],
@@ -1470,6 +1476,8 @@ def _task_record(drive_root: Any, task_id: str) -> Dict[str, Any]:
 
     try:
         record = load_effective_task_result(drive_root, task_id, materialize_artifacts=False)
+    except StoreError:
+        raise  # cannot answer now: the caller's typed gap, never a record without words
     except Exception:
         log.debug("owner words: task record unreadable for %s", task_id, exc_info=True)
         return {}
@@ -1480,7 +1488,8 @@ def task_owner_words(drive_root: Any, task_id: str, *,
                      task: Mapping[str, Any] | None = None, include_mailbox: bool = True) -> Tuple[List[Dict[str, str]], str]:
     """The words for a task: its carried field, else the first carrier of its root that yields a row; a message the
     task holds (``owner_relay.held_owner_messages``) under the carriers' reference, so one message is one row, with
-    the card it answers beside it. A caller supplying its own authoritative mailbox read omits the legacy fallback."""
+    the card it answers beside it. A caller supplying its own authoritative mailbox read omits the legacy fallback.
+    A record or binding the store cannot read now raises its typed error: the words are unknown, never absent."""
     record = dict(task) if isinstance(task, Mapping) else _task_record(drive_root, task_id)
 
     accounts = owner_place_accounts(drive_root)  # one snapshot for every row this read judges
@@ -1511,7 +1520,7 @@ def render_owner_words(rows: Any, absent: str = "", *, audience: str, root_task_
     rows = [row for row in (rows if isinstance(rows, list) else []) if isinstance(row, Mapping) and _kept(row)]
     gaps = [str(line) for line in gaps or () if str(line).strip()]
     if not rows:
-        none = f"No words of my human are recorded for this work (host marker: {absent})." if absent else ""
+        none = f"No words of my human are recorded for this work (host marker: {absent})." if absent and not gaps else ""
         return "\n".join([*([none] if none else []), *gaps])
     origin = _ORIGIN.format(root=root_task_id) if root_task_id else ""
     heading, frame = _LAUNCHED_SESSION if audience == "session" and not current else (_HEADINGS[audience], _FRAMES[audience])
