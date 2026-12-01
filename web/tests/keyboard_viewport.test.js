@@ -656,12 +656,24 @@ const docked = (w, width, height, pointer) => {
     w.win.innerHeight = w.vv.height = height;
     Object.assign(w.doc.documentElement.dataset, { layout: 'docked', pointer });
 };
-// The room's two custom properties as written (null where the rule leaves one out), and the keyboard state.
+// A custom property's value in the runtime rule, however the rule spaces its declarations (null where it leaves it out).
+const declared = (css, name) => css.match(new RegExp(`${name}\\s*:\\s*([^;}]*)`))?.[1]?.trim() ?? null;
+// The room's two custom properties and the keyboard state.
 const room = (w) => {
     const css = w.head.children[0]?.textContent || '';
-    const value = (name) => css.match(new RegExp(`${name}:([^;}]+)`))?.[1] ?? null;
-    return { vvh: value('--vvh'), cap: value('--chat-viewport-input-cap'), open: w.doc.body.classList.contains('keyboard-open') };
+    return { vvh: declared(css, '--vvh'), cap: declared(css, '--chat-viewport-input-cap'),
+        open: w.doc.body.classList.contains('keyboard-open') };
 };
+
+test('the room\'s properties are read however the runtime rule spaces or orders them; a wrong value stays wrong', () => {
+    const spaced = ':root{--vvh: 150px ;--chat-viewport-input-cap :37px}';
+    const reordered = ':root{--chat-viewport-input-cap:37px;--vvh:150px}';
+    for (const [css, label] of [[spaced, 'spaced'], [reordered, 'reordered']]) {
+        assert.deepEqual([declared(css, '--vvh'), declared(css, '--chat-viewport-input-cap')], ['150px', '37px'], label);
+    }
+    assert.equal(declared(':root{--vvh:151px;--chat-viewport-input-cap:37px}', '--vvh'), '151px', 'a wrong value as written');
+    assert.equal(declared(':root{--vvh:100dvh}', '--chat-viewport-input-cap'), null, 'a property left out');
+});
 
 test('docked under a finger the room takes the visible height while a field is focused; with a mouse it stays 100dvh', () => {
     // 110 of 402 px is less than a keyboard's shrink: the room follows it as a phone's does, without the typing form.
