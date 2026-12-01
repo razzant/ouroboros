@@ -44,6 +44,7 @@ from ouroboros.task_finalization import (
 from ouroboros.tools.join_ledger import _child_disposition_state, _load_direct_child_results  # noqa: F401 -- loop re-exports both
 from ouroboros.tools.join_ledger import _child_result_sha256
 from ouroboros.tools.registry import ToolRegistry
+from ouroboros.tools.service_stop import finalization_evidence
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable, PhysicalAttemptPreconditionFailed
 from ouroboros.utils import json_dumps_utf8
 
@@ -734,15 +735,14 @@ def _finalize_forced_services(
 
 
 def _service_finalization_projection(
-    llm_trace: Dict[str, Any], *, drive_root: Any = None, task_id: str = "",
+    projection: List[Dict[str, Any]], *, drive_root: Any = None, task_id: str = "",
 ) -> List[Dict[str, Any]]:
-    """Complete redacted task-local service facts, shared by author and panel.
+    """Render a complete redacted display from the stable task-local service facts.
 
     Per-field summaries remain marked, but no whole service row may disappear.
     A complete log becomes this task's readable text source (``source_ref``) and
     replaces its tail. Existing context/packet delivery owns fitting.
     """
-    projection = _loop()._service_finalization_evidence(llm_trace)
     if not projection:
         return []
     from ouroboros.observability import redact_projection
@@ -753,8 +753,8 @@ def _service_finalization_projection(
     return redact_projection(shown).value
 
 
-def _service_finalization_text(llm_trace: Dict[str, Any], *, drive_root: Any = None, task_id: str = "") -> str:
-    shown = _service_finalization_projection(llm_trace, drive_root=drive_root, task_id=task_id)
+def _service_finalization_text(projection: List[Dict[str, Any]], *, drive_root: Any = None, task_id: str = "") -> str:
+    shown = _service_finalization_projection(projection, drive_root=drive_root, task_id=task_id)
     return json_dumps_utf8(shown, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str) if shown else ""
 
 
@@ -765,8 +765,7 @@ def _disclose_service_finalization(ctx: _RoundLimitContext, llm_trace: Dict[str,
     """
     # Identity belongs to the full stable projection, not its display: two
     # changes hidden by a compact tail can have identical visible bytes.
-    projection = _loop()._service_finalization_evidence(llm_trace)
-    if not projection:
+    if not (projection := finalization_evidence(llm_trace)):
         return
     payload = json_dumps_utf8(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     fingerprint = hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -774,7 +773,7 @@ def _disclose_service_finalization(ctx: _RoundLimitContext, llm_trace: Dict[str,
         return
     ctx.forced_service_evidence_fingerprint = fingerprint
     safe_payload = _service_finalization_text(
-        llm_trace, drive_root=getattr(ctx, "drive_root", None), task_id=str(getattr(ctx, "task_id", "") or ""))
+        projection, drive_root=getattr(ctx, "drive_root", None), task_id=str(getattr(ctx, "task_id", "") or ""))
     _loop()._append_or_merge_user_message(
         ctx.messages,
         "[SERVICE_FINALIZATION_EVIDENCE]\n"

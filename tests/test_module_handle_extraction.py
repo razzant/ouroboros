@@ -347,20 +347,18 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_emit_round_progress", "_delivery_evidence_state", "_replace_delivery_candidate",
     })),
     "ouroboros/loop_delivery.py": ("ouroboros/loop.py", "_loop", frozenset({
-        'DeliveryCandidate', 'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',
+        'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',
         '_append_or_merge_user_message', '_arm_delivery_control', '_begin_task_acceptance_fence',
         '_child_disposition_state', '_claim_pre_delivery_notice', '_compute_subagent_handoff',
-        '_current_delivery_candidate',
         '_delivery_evidence_state', '_disclose_service_finalization',
         '_drain_incoming_messages', '_emit_checkpoint_event',  # a held completion's diagnostic row
         '_end_task_acceptance_fence', '_enforce_plan_gate', '_extract_plain_text_from_content',
         '_finalize_forced_services', '_finalize_task_services', '_plan_gate_disclosure',
         '_forced_fallback_result', '_forced_orphan_note', '_handle_text_response',
-        '_latch_final_answer_marker', '_live_delivery_candidate', '_load_direct_child_results',
+        '_latch_final_answer_marker', '_load_direct_child_results',
         '_maybe_early_finalize', '_maybe_inject_finalization_nudges',
         '_merge_finalization_trace', '_no_tool_final_answer', '_project_child_result_dispositions',
-        '_publish_delivery_candidate', '_replace_delivery_candidate', '_resolve_delivery_control',
-        '_service_finalization_evidence',
+        '_resolve_delivery_control',
         # The fold: the result review is its own tool, so the leaf reads no acceptance
         # decision, binding or review mode; the seal's owner follow-up names its new home.
         '_owner_generation_changed', '_release_for_owner_followup',
@@ -378,7 +376,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         'provider_no_call_source',
         '_publish_delivery_candidate', '_record_forced_finalization', '_release_for_owner_followup',
         '_replace_delivery_candidate', '_resolve_forced_delivery_control_body', '_retire_main_reasoning',
-        '_server_web_allowed_by_task', '_service_finalization_evidence',
+        '_server_web_allowed_by_task',
         'call_llm_with_retry',
         '_rebind_context_fit_plan',  # fit the forced candidate's acting route before pricing or sending
         'last_physical_attempt_capture',  # a usable wrap-up answers its own send's start hint (#3896)
@@ -418,9 +416,6 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # projection-only review_records leaf carries no handle reads and stays
     # off this table (D07/D08 precedent). The state custody leaf is a NEW
     # owner (post-cutoff upstream growth, decision 5.3=B one-cut).
-    "ouroboros/review_evidence_sections.py": ("ouroboros/review_evidence.py", "_ev", frozenset({
-        "truncate_review_artifact", "truncate_within_limit",
-    })),
     "ouroboros/review_projection.py": ("ouroboros/review_substrate.py", "_sub", frozenset({
         "DIALOGUE_STATUS_VALUES", "HARDNESS_ADVISORY_VISIBLE", "HARDNESS_HARD_GATE",
         "MAX_PROJECTED_ACTOR_FINDINGS", "OUTCOME_TIER_BEST_EFFORT", "OUTCOME_TIER_BLOCKED",
