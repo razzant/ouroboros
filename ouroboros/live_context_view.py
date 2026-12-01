@@ -153,12 +153,11 @@ def beyond_window_fact(host):
              if facts.accepted_input_tokens else "")
     # Only what the host did and what the engine reported: an engine may drop or compress early words past its window
     # (Gemini's own compression starts at its trigger), and the host is not told which.
-    return ("For your own planning only: the person did not ask about this and need not hear it unless it bears on "
-            f"what they ask. This call's connection held {held:,} {unit} on its {answer}, past this engine's declared "
-            f"window of {window:,}. The host has cut none of its history to fit that window; whether the engine still "
-            f"keeps the earliest words past its window, or compresses them, it does not report.{known} This room's "
-            "record keeps every word and memory_read reads it. Folding my memory into my own shorter tellings lets a "
-            "fresh connection fit.")
+    return (f"A host fact for my own planning: this call's connection held {held:,} {unit} on its {answer}, past this "
+            f"engine's declared window of {window:,}. The host has cut none of its history to fit that window; whether "
+            f"the engine still keeps the earliest words past its window, or compresses them, it does not "
+            f"report.{known} This room's record keeps every word and memory_read reads it. Folding my memory into my "
+            "own shorter tellings lets a fresh connection fit.")
 
 
 def serving_delivery_fits(host, rows, schemas):

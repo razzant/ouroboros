@@ -495,6 +495,8 @@ def test_the_beyond_window_fact_claims_only_what_the_host_did_and_the_engine_rep
     fact = beyond_window_fact(host)
     assert fact and f"{window + 1000:,}" in fact and "Nothing was cut" not in fact
     assert "removed nothing" not in fact, fact  # a replaced frame is a real removal the fact must not deny (3.10)
+    # Its origin and purpose, in the mind's own voice; nothing about what the person asked (EDGEREV E1 Astra 4, Opus F5).
+    assert fact.startswith("A host fact for my own planning: ") and "the person" not in fact, fact
     assert ("last completed answer" in fact) is (status == "completed"), fact
 
 
