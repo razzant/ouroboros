@@ -905,7 +905,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 str(invocation.operation_id or ""), detail, hold=run_state != "succeeded" and bool(summary.get("resumable") or detail.get("resumable")))
         settlement = custody.settle_run(custody_drive, gateway, entry, detail)
         if run_state == "succeeded":
-            text, earlier = full_session_answer(gateway, run_id, detail, checkpoint=(custody_drive, entry, invocation.answer_binding if custody_durable else None), timeout_sec=poll_deadline - time.monotonic())
+            origin: Dict[str, str] = {}  # which output the text is, kept beside it on the producer's receipt
+            text, earlier = full_session_answer(gateway, run_id, detail, checkpoint=(custody_drive, entry, invocation.answer_binding if custody_durable else None), timeout_sec=poll_deadline - time.monotonic(), origin=origin)
             spend, estimated, combined_summary = _combined_session_usage(custody, stopped_details, detail)
             thread_receipt: Dict[str, Any] = {}
             if use_thread:
@@ -919,6 +920,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             "run_id": run_id, "thread_id": thread_id, "turn_id": turn_id, "thread_receipt": thread_receipt,
             "profile_continuity_receipt": thread_receipt.get("profile_continuity") or {}, "earlier_assistant_output": earlier,
             "text": text, "ask_answer_framed": bool(text and successful_ask_answer(detail, run_id)),
+            "session_transcript_source": origin.get("session_transcript_source", ""),
             "answer_read_invocation_id": entry.invocation_id if custody_durable else "",
             "conformance": str(summary.get("outputConformance") or "").strip().lower(), "schema_asked": schema_asked,
             "sent_output_schema": sent_review_output_schema(run_request),
@@ -1467,6 +1469,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         self._raw_transcript = facts["text"]
         self._earlier_assistant_output = facts.get("earlier_assistant_output") or {}
         self._answer_read_invocation_id = str(facts.get("answer_read_invocation_id") or "")
+        self._session_transcript_source = str(facts.get("session_transcript_source") or "")
 
     def _verdict_result(self, force_extraction: bool = False) -> ReviewAttemptResult:
         if self._paired_verdict is not None:
@@ -1517,8 +1520,9 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             self._emit_capability_delta(deltas, method)
         message = {
             "content": canonical,
-            # The unmodified session output, persisted alongside the canonical form.
             "session_transcript": text,
+            **({"session_transcript_source": self._session_transcript_source}
+               if getattr(self, "_session_transcript_source", "") else {}),
             **({"earlier_assistant_output": self._earlier_assistant_output} if self._earlier_assistant_output else {}),
             "delegated_run_id": self._run_id,
             "verdict_method": method,
