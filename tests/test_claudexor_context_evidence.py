@@ -484,14 +484,16 @@ def test_a_cold_starts_failed_route_read_answers_for_the_route_it_asked_about(tm
 
 
 @pytest.mark.parametrize("window", [75_000, 85_000])
-@pytest.mark.parametrize("late,effort,walks", [("openai", "high", 2), ("openai", "none", 1), ("openrouter", "high", 1)],
-                         ids=["ladder-opened", "same-shape-openai", "same-shape-provider"])
+@pytest.mark.parametrize("late,effort,walks", [("openai", "high", 2), ("openai", "none", 1), ("openrouter", "high", 1),
+                                               ("openai-compatible", "high", 2)],
+                         ids=["ladder-opened", "same-shape-openai", "same-shape-provider", "local-copy"])
 def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_shape_changed(monkeypatch, window, late,
                                                                                             effort, walks):
     """Settings moved Main from the engine to another provider while the guard's early answer narrowed the view: the
     usual point's answer names the same window, reserves and density. The plan is that answer's, and so is its view:
     walked again where the provider changes the request's shape (direct OpenAI reasoning sends the longer custom
-    ladder, ``context_measurement._request_shapes``); otherwise the walk it has holds that view already. 15.11.2026 (Astra):
+    ladder, ``context_measurement._request_shapes``; the person's own server is sent its local copy,
+    ``context_measurement.sends_local_copy``); otherwise the walk it has holds that view already (#4620). 15.11.2026 (Astra):
     the engine's walk stayed for direct OpenAI, 496 tokens of memory where its own fit holds 16,895."""
     from ouroboros import context_fit as cf, memory_view as mv
     from tests import _memory_view_synthetic as syn
@@ -509,7 +511,8 @@ def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_sh
     monkeypatch.setattr(cf, "_view_projections", lambda *a, **kw: walked.append(kw["provider"]) or walk(*a, **kw))
 
     def stated(provider):
-        return ({"provider": provider, "model": "fixture", "options": {"account_fingerprint": "fixture-fp"}},
+        return ({"provider": provider, "model": "fixture", "options": {"account_fingerprint": "fixture-fp"},
+                 **({"base_url": "http://127.0.0.1:8080/v1"} if provider == "openai-compatible" else {})},
                 ce.CapabilityEvidence(window, "confirmed", "metadata", "fixture-route"))
 
     def question(_task, **_kw):  # the engine when the build asks; Settings moved by the usual point

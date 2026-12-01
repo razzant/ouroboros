@@ -25,7 +25,7 @@ from ouroboros.context_measurement import (
     ContextProfile as ContextProfile, MeasurementBasis as MeasurementBasis,
     MainFitMeasurement as MainFitMeasurement, MainFitDisposition as MainFitDisposition,
     measure_main_fit as measure_main_fit, reclaim_low_water_margin as reclaim_low_water_margin,
-    bounded_prompt_tokens_for_payload as bounded_prompt_tokens_for_payload,
+    bounded_prompt_tokens_for_payload as bounded_prompt_tokens_for_payload, sends_local_copy,
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
@@ -1427,7 +1427,8 @@ def build_context_fit_plan(
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
                                known_window=window_record.usable is not None,
                                walked=(limits, window_record.usable is not None, output_reserve, working_reserve, ratio,
-                                       _custom_ladder(provider, reasoning_effort), provider, base_url))  # what the copy sent there counts
+                                       _custom_ladder(provider, reasoning_effort),  # what the copy sent there counts
+                                       sends_local_copy(provider, base_url), provider == "local"))
 
     def project(state, user_content_json, **options):
         provider, base_url = str(state.route.get("provider") or ""), str(state.route.get("base_url") or "")
