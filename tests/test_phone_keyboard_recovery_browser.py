@@ -937,50 +937,72 @@ def test_a_short_docked_room_turned_upright_folds_with_its_menu_beside_plus(shel
     assert turned['off'] <= 1 and turned['top'] >= 0 and turned['bottom'] <= turned['visible'] + 0.5 and turned['reached'], turned
 
 
-# ↓ in a typing composer as reading back shows it: its box; whether it is whole (a press inset at each of its sides meets it
-# or what lies over it: nothing clips it there); whether it lies over the part of the staged files' strip their scroller
-# shows; and what a press at its centre meets (it, or what lies over it while it still answers beneath).
-DOWN = """id => {
-    const area = document.getElementById(id.replace(/input$/, 'input-area')), down = area.querySelector('.chat-scroll-bottom-btn');
+# One control that floats above a typing composer, ↓ as reading back shows it or Back to reading as a navigation shows it
+# (each on its own: the other one is not shown): its box, whether it is drawn, whole (a press inset at each of its sides
+# meets it or what lies over it: nothing clips it there), over the part of the staged files' strip their scroller shows,
+# and what a press at its centre meets; and what a press at the bar's Panic meets.
+FLOATS = """({id, control}) => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const down = area.querySelector('.chat-scroll-bottom-btn'), back = wrap.querySelector('.rw-back');
     const strip = area.querySelector('.chat-attachment-preview'), room = area.closest('.project-panel') || document.getElementById('page-chat');
-    const box = el => el.getBoundingClientRect(), d = box(down), bar = box(room.querySelector('.chat-page-header, .project-panel-bar'));
-    const x = (d.left + d.right) / 2, y = (d.top + d.bottom) / 2, height = visualViewport.height;
-    const answers = (px, py) => py >= 0 && py < height && document.elementsFromPoint(px, py).some(n => down.contains(n));
-    let s = box(strip), shown = {top: s.top, bottom: s.bottom, left: s.left, right: s.right};
+    const bar = room.querySelector('.chat-page-header, .project-panel-bar'), panic = bar.querySelector('[data-chat-command="panic"]');
+    const box = el => el.getBoundingClientRect(), height = visualViewport.height;
+    const top = (x, y) => (y >= 0 && y < height ? document.elementFromPoint(x, y) : null);
+    const answers = (el, x, y) => y >= 0 && y < height && document.elementsFromPoint(x, y).some(n => el.contains(n));
+    let s = box(strip), files = {top: s.top, bottom: s.bottom, left: s.left, right: s.right};
     for (let a = strip.parentElement; a && a !== document.documentElement; a = a.parentElement) {
         const st = getComputedStyle(a);
         if (st.overflowX === 'visible' && st.overflowY === 'visible') continue;
         const v = box(a);
-        shown = {top: Math.max(shown.top, v.top), bottom: Math.min(shown.bottom, v.bottom), left: Math.max(shown.left, v.left),
-            right: Math.min(shown.right, v.right)};
+        files = {top: Math.max(files.top, v.top), bottom: Math.min(files.bottom, v.bottom), left: Math.max(files.left, v.left),
+            right: Math.min(files.right, v.right)};
     }
-    const hit = y >= 0 && y < height ? document.elementFromPoint(x, y) : null;
-    return {kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
-        row: getComputedStyle(area.querySelector('.chat-toolbar-row')).position, dir: getComputedStyle(area).direction,
-        down: {top: d.top, bottom: d.bottom, left: d.left, right: d.right}, files: shown,
-        areaTop: box(area).top, barBottom: bar.bottom, viewport: height,
-        shown: d.width > 0 && d.height > 0 && getComputedStyle(down).visibility !== 'hidden' && getComputedStyle(down).opacity === '1',
-        whole: [[x, d.top + 2], [x, d.bottom - 2], [d.left + 2, y], [d.right - 2, y]].every(([px, py]) => answers(px, py)),
-        overFiles: Math.min(d.right, shown.right) > Math.max(d.left, shown.left) + 0.5
-            && Math.min(d.bottom, shown.bottom) > Math.max(d.top, shown.top) + 0.5,
-        reached: Boolean(hit && down.contains(hit)), hitBy: hit ? (hit.getAttribute('aria-label') || hit.className || hit.tagName) : null,
-        beneath: answers(x, y)};
+    const sight = el => {
+        const r = box(el), st = getComputedStyle(el), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, hit = top(x, y);
+        return {top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+            drawn: r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && parseFloat(st.opacity) > 0,
+            whole: [[x, r.top + 2], [x, r.bottom - 2], [r.left + 2, y], [r.right - 2, y]].every(([px, py]) => answers(el, px, py)),
+            overFiles: Math.min(r.right, files.right) > Math.max(r.left, files.left) + 0.5
+                && Math.min(r.bottom, files.bottom) > Math.max(r.top, files.top) + 0.5,
+            reached: Boolean(hit && el.contains(hit)), hitBy: hit ? (hit.getAttribute('aria-label') || hit.title || hit.className) : null};
+    };
+    const hidden = back.hidden, visible = down.classList.contains('visible');
+    back.hidden = control !== 'back';
+    down.classList.toggle('visible', control === 'down');
+    const p = box(panic), atPanic = top((p.left + p.right) / 2, (p.top + p.bottom) / 2);
+    const out = {kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        layout: document.documentElement.dataset.layout, dir: getComputedStyle(area).direction,
+        keyboard: document.body.classList.contains('keyboard-open'), barBottom: box(bar).bottom, areaTop: box(area).top,
+        place: sight(control === 'down' ? down : back), panic: Boolean(atPanic && panic.contains(atPanic))};
+    back.hidden = hidden;
+    down.classList.toggle('visible', visible);
+    return out;
 }"""
 
 
-# (width, height, visible px, a staged reply too, direction)
-@pytest.mark.parametrize('case', [(1180, 820, 295, True, 'ltr'), (1180, 820, 295, True, 'rtl'), (874, 402, 150, False, 'ltr'),
-                                  (874, 402, 150, False, 'rtl'), (874, 402, 150, True, 'ltr'), (874, 402, 150, True, 'rtl')],
-                         ids=['tablet-295-reply-ltr', 'tablet-295-reply-rtl', 'sideways-150-ltr', 'sideways-150-rtl',
-                              'sideways-150-reply-ltr', 'sideways-150-reply-rtl'])
-def test_a_finger_s_short_docked_room_keeps_its_scroll_down_above_the_staged_files(shell_ui, case):
-    """Docked under a finger a short typing room holds its staged files (and a staged reply) as the phone's does (review N2):
-    ↓, shown as reading back shows it, stands whole above the composer, clear of the files' strip, and takes its press;
-    in a room short by height, whose composer reaches the bar, it stands in the bar's band and still answers beneath what
-    covers it there, as C-3 accepted for the phone (R4)."""
-    width, height, visible, reply, direction = case
-    page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
-                                        addressed=reply)
+# (layout, width, height, visible px, a staged reply too, direction, whether ↓ and Back to reading have a clear band)
+FLOAT_CASES = [(layout, width, height, visible, reply, direction, band)
+               for layout, width, height, visible, band, replies in [
+                   ('docked', 874, 402, 150, False, (False, True)), ('stack', 667, 375, 180, False, (False, True)),
+                   ('docked', 1180, 820, 295, True, (True,)), ('stack', 390, 844, 508, True, (False, True))]
+               for reply in replies for direction in ('ltr', 'rtl')]
+
+
+@pytest.mark.parametrize('case', FLOAT_CASES, ids=[f'{c[0]}-{c[1]}x{c[3]}{"-reply" if c[4] else ""}-{c[5]}' for c in FLOAT_CASES])
+def test_what_floats_above_a_typing_composer_shows_only_where_the_band_under_the_bar_holds_it(shell_ui, case):
+    """↓ and Back to reading float above a typing composer that holds staged files (and a staged reply), in either layout
+    (review D1). Where the band between the bar's bottom and the composer cannot hold them (a sideways phone at 150 px,
+    docked; a phone held sideways at 180 px, stacked: the composer reaches the bar) they would stand in the bar's band,
+    where a press meets Panic: there they are not drawn, and Panic is the top at its own centre. Where the room has the
+    band (a tablet at 295 px, a phone at 508 px) ↓ and Back to reading stand above the composer, whole, clear of the files
+    and the bar, and take their press; once the keyboard goes down, they are shown again. Left to right and right to left."""
+    layout, width, height, visible, reply, direction, band = case
+    if layout == 'docked':
+        page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
+                                            addressed=reply)
+    else:
+        page, field, field_id = loaded_browser_room(shell_ui, False, [LONG_LINE] * 12, width=width, height=height,
+                                                    addressed=reply)
     page.evaluate("d => { document.documentElement.dir = d; }", direction)  # what i18n.js does for a right-to-left language
     area = page.locator('#' + field_id.replace('input', 'input-area'))
     if reply:
@@ -993,14 +1015,28 @@ def test_a_finger_s_short_docked_room_keeps_its_scroll_down_above_the_staged_fil
     page.wait_for_function("document.body.classList.contains('keyboard-open')")
     still(page)
     area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
-    still(page)
-    down = page.evaluate(DOWN, field_id)
-    name = f'docked-down-{width}x{visible}{"-reply" if reply else ""}-{direction}-{shell_ui["engine"]}'
-    facts(name, down)
+    still(page)  # ↓'s own fade in
+    name = f'floats-{layout}-{width}x{visible}{"-reply" if reply else ""}-{direction}-{shell_ui["engine"]}'
+    floats = {control: page.evaluate(FLOATS, {'id': field_id, 'control': control}) for control in ('down', 'back')}
+    facts(name, floats)
     docked_frame(page, name)
-    assert down['kind'] is not None and down['row'] == 'static', down
-    assert down['shown'] and down['whole'] and not down['overFiles'], down
-    assert down['reached'] or (down['kind'] == '' and down['areaTop'] <= down['barBottom'] + 0.5 and down['beneath']), down
+    for control, seen in floats.items():
+        place = seen['place']
+        assert seen['layout'] == layout and seen['keyboard'] and seen['panic'], (control, seen)
+        if band:
+            assert place['drawn'] and place['whole'] and not place['overFiles'], (control, seen)
+            assert place['top'] >= seen['barBottom'] - 0.5 and place['reached'], (control, seen)
+        else:
+            assert not place['drawn'] and not place['reached'], (control, seen)
+    if not band:  # the keyboard down: no short room, and ↓ is drawn again where reading back shows it
+        field.blur()
+        page.evaluate('h => window.__viewport(h)', height)
+        still(page)
+        area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
+        still(page)
+        rested = page.evaluate(FLOATS, {'id': field_id, 'control': 'down'})
+        facts(f'{name}-keyboard-down', rested)
+        assert not rested['keyboard'] and rested['kind'] is None and rested['place']['drawn'], rested
 
 
 # The sidebar scrolled to its end (the column, or its Projects list where that is the one scroller): its height, the
@@ -1857,7 +1893,11 @@ ANCHORED = """id => {
     back.hidden = false;
     down.classList.add('visible');
     const w = box(wrap), before = box(line), a = box(area), d = box(down), b = box(back), s = box(area.querySelector('.chat-attachment-preview'));
+    const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const shown = el => getComputedStyle(el).visibility !== 'hidden';
     const out = {scrolls: wrap.scrollHeight - wrap.clientHeight > 1, scroller: getComputedStyle(wrap).overflowY,
+        barBottom: box(room.querySelector('.chat-page-header, .project-panel-bar')).bottom,
+        downTop: d.top, backTop: b.top, downShown: shown(down), backShown: shown(back),
         backReal: !made, downClear: own(down), downUnder: under(down), downAbove: w.top - d.bottom,
         backClear: own(back), backUnder: under(back), backAbove: w.top - b.bottom,
         downEnd: s.right - d.right, backStart: b.left - s.left,
@@ -1934,9 +1974,15 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
         assert anchored['lineFoot'] <= 8.5 and anchored['lineMoved'] <= 1, ('the field line pinned', anchored)
         assert not anchored['scrolls'] or (anchored['scrolled'] and anchored['menu'] <= 1 and anchored['menuReached']), (
             '☰ beside "+"', anchored)
-        assert anchored['downUnder'] and anchored['backUnder'] and min(anchored['downAbove'], anchored['backAbove']) >= 7, (
-            '↓ and Back to reading above the composer, unclipped', anchored)
-        assert kind == '' or (anchored['downClear'] and anchored['backClear']), ('↓ and Back to reading clear', anchored)
+        # Where their place lies in the bar's band (a room short by height whose composer reaches the bar), ↓ and Back to
+        # reading are not shown, a press there meeting the bar's controls (review D1); elsewhere they stand above the
+        # composer, unclipped, with nothing over them.
+        if min(anchored['downTop'], anchored['backTop']) < anchored['barBottom'] - 0.5:
+            assert not anchored['downShown'] and not anchored['backShown'], ('↓ and Back to reading not shown', anchored)
+        else:
+            assert anchored['downUnder'] and anchored['backUnder'] and min(anchored['downAbove'], anchored['backAbove']) >= 7, (
+                '↓ and Back to reading above the composer, unclipped', anchored)
+            assert anchored['downClear'] and anchored['backClear'], ('↓ and Back to reading clear', anchored)
         # They keep their place against the composer's top, as in any room: a step above it, ↓ a step in from its end,
         # Back to reading at its start (review R4).
         assert max(abs(anchored['downAbove'] - 8), abs(anchored['backAbove'] - 8), abs(anchored['downEnd'] - 8),

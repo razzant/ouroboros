@@ -371,6 +371,36 @@ test('docked under a finger a typing room short by height says so; the keyboard 
     }
 });
 
+test('a short keyboard room says when ↓ would stand in its bar\'s band; with the band or the keyboard down it does not', () => {
+    const prior = globalThis.document;
+    globalThis.document = { documentElement: { dataset: { layout: 'docked', pointer: 'coarse' } } };
+    try {
+        const keys = new Set(['keyboard-open']);
+        const attrs = new Map();
+        const place = { downTop: 16 };  // ↓ above a composer that reaches the bar: inside the bar's 64px band
+        const bar = { getBoundingClientRect: () => ({ height: 64, bottom: 64 }) };
+        const down = { getBoundingClientRect: () => ({ top: place.downTop }) };
+        const room = { getBoundingClientRect: () => ({ height: 150 }),
+            querySelector: (selector) => (selector.includes('scroll-bottom') ? down : selector.includes('page-header') ? bar : null),
+            hasAttribute: (name) => attrs.has(name), getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+            setAttribute: (name, value) => attrs.set(name, value), removeAttribute: (name) => attrs.delete(name),
+            toggleAttribute: (name, on) => { if (on) attrs.set(name, ''); else attrs.delete(name); return on; },
+            ownerDocument: { body: { classList: { contains: (c) => keys.has(c) } }, defaultView: {} } };
+        syncShortRoom(room);
+        assert.deepEqual([attrs.get('data-short-room'), attrs.has('data-floats-in-bar')], ['', true], 'no band under the bar');
+        place.downTop = 78;  // the composer lower: ↓ stands below the bar
+        syncShortRoom(room);
+        assert.equal(attrs.has('data-floats-in-bar'), false, 'the band back');
+        place.downTop = 16;
+        syncShortRoom(room);
+        keys.clear();  // the keyboard down: no short room
+        syncShortRoom(room);
+        assert.deepEqual([attrs.has('data-short-room'), attrs.has('data-floats-in-bar')], [false, false], 'the keyboard down');
+    } finally {
+        globalThis.document = prior;
+    }
+});
+
 test('a resize of the room leaves a fold of the owner\'s reading back', () => {
     const r = rig();
     for (let i = 0; i < 3; i += 1) r.scroll(true);

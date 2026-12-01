@@ -86,17 +86,31 @@ function shortForStaged(room) {
     return area.getBoundingClientRect().height - beyondLine > below - 60 + 1;
 }
 
-// Only a room that follows a soft keyboard (the stack layout, or docked under a finger) is ever keyboard-open.
+// What floats above a short room's composer, ↓ and Back to reading on its baseline, may have no band between the bar
+// and the composer: where ↓ stands (drawn or not) lies in the bar's band, where a press meets the bar's controls.
+const floatsInBar = (room) => {
+    const down = room.querySelector?.('.chat-scroll-bottom-btn');
+    const bar = (room.closest?.('#page-chat, .project-panel') || room).querySelector?.('.chat-page-header, .project-panel-bar');
+    const top = down?.getBoundingClientRect?.().top, barBottom = bar?.getBoundingClientRect?.().bottom;
+    return Number.isFinite(top) && Number.isFinite(barBottom) && top < barBottom - 0.5;
+};
+
+// Only a room that follows a soft keyboard (the stack layout, or docked under a finger) is ever keyboard-open. The short
+// room also says when what floats above its composer has no band under the bar (style.css does not show it there, until
+// the room has the band again or the keyboard goes down). Returns whether the short mark moved.
 export const syncShortRoom = (room) => {
     if (!room?.setAttribute) return false;
     const typing = Boolean(room.ownerDocument?.body?.classList?.contains?.('keyboard-open'));
     const next = !typing ? null : shortRoom(room) ? '' : shortForStaged(room) ? 'staged' : null;
     const now = room.hasAttribute?.('data-short-room') ? room.getAttribute('data-short-room') : null;
-    if (now === next) return false;
-    if (next === 'staged') stagedHolds.set(room, holdOf(room, stagedOf(room)));
-    if (next === null) room.removeAttribute('data-short-room');
-    else room.setAttribute('data-short-room', next);
-    return true;
+    if (now !== next) {
+        if (next === 'staged') stagedHolds.set(room, holdOf(room, stagedOf(room)));
+        if (next === null) room.removeAttribute('data-short-room');
+        else room.setAttribute('data-short-room', next);
+    }
+    const inBar = next !== null && floatsInBar(room);
+    if (Boolean(room.hasAttribute?.('data-floats-in-bar')) !== inBar) room.toggleAttribute?.('data-floats-in-bar', inBar);
+    return now !== next;
 };
 
 // The composer's rounded rest height across a reply strip's open/close motion (chat_reply.js `data-motion`), so the
