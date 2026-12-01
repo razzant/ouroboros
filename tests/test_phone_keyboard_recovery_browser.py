@@ -871,6 +871,40 @@ def test_a_hardware_keyboard_tablet_s_shorter_window_is_no_keyboard(shell_ui, pr
     assert not state['keyboard'] and state['vvh'] == '420px' and round(state['room']['height']) == 420, state
 
 
+MENU_BESIDE_PLUS = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const menu = area.querySelector('.composer-menu'), plus = area.querySelector('.chat-plus-btn');
+    const m = menu.getBoundingClientRect(), p = plus.getBoundingClientRect();
+    const hit = document.elementFromPoint((m.left + m.right) / 2, (m.top + m.bottom) / 2);
+    return {layout: document.documentElement.dataset.layout, folded: 'folded' in wrap.dataset,
+        dy: wrap.style.getPropertyValue('--fold-menu-dy'), off: Math.abs((m.top + m.bottom - p.top - p.bottom) / 2),
+        top: m.top, bottom: m.bottom, visible: visualViewport.height, reached: Boolean(hit && menu.contains(hit))};
+}"""
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_short_docked_room_turned_upright_folds_with_its_menu_beside_plus(shell_ui, project_room):
+    """A short docked room under a finger folds its capsule row with no ☰ drawn (review N1). Turned upright at once, within
+    the fold's settle, the phone's short room folds again: ☰ lies beside "+" on the field's line above the keyboard and
+    takes its press, measured in the new layout, not carried over from the docked one where it had no box."""
+    page, field, field_id = docked_room(shell_ui, project_room, width=874, height=402, touch=True)
+    field.fill('A draft written sideways.')
+    field.focus()
+    page.evaluate('window.__viewport(150)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    sideways = page.evaluate(MENU_BESIDE_PLUS, field_id)
+    page.set_viewport_size({'width': 402, 'height': 874})
+    page.evaluate("() => { window.dispatchEvent(new Event('orientationchange')); window.__viewport(150); }")
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    still(page)
+    turned = page.evaluate(MENU_BESIDE_PLUS, field_id)
+    facts(f'docked-turned-menu-{"project" if project_room else "main"}-{shell_ui["engine"]}', {'sideways': sideways, 'turned': turned})
+    assert sideways['layout'] == 'docked' and sideways['folded'] and sideways['dy'] == '', sideways
+    assert turned['layout'] == 'stack' and turned['folded'], turned
+    assert turned['off'] <= 1 and turned['top'] >= 0 and turned['bottom'] <= turned['visible'] + 0.5 and turned['reached'], turned
+
+
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 @pytest.mark.parametrize('size', [(874, 402, 150), (874, 402, 292), (1180, 820, 420)],
                          ids=['sideways-150', 'sideways-292', 'tablet-420'])

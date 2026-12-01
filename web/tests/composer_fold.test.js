@@ -329,6 +329,26 @@ test('docked under a finger a short keyboard room folds the row too; reading bac
     assert.equal(r.fold.folded(), false, 'reading back folds nothing docked');
 });
 
+test('docked, the hidden ☰ holds no place; a turn to the stack folds the short room with ☰ beside "+"', () => {
+    const r = rig({ stack: false });
+    const shown = r.menu.getBoundingClientRect;
+    r.menu.getBoundingClientRect = () => ({ top: 0, height: 0 });  // docked ☰ is not drawn (style.css .mobile-nav-toggle)
+    r.env.short = true;
+    r.keys.add('keyboard-open');
+    r.doc.activeElement = r.input;
+    r.resize(r.feed);
+    assert.equal(r.fold.folded(), true, 'the short docked room folds its row');
+    assert.equal(r.props.has('--fold-menu-dy'), false, 'with no ☰ drawn there is no way down to write');
+    // The phone turned upright at once, within the fold's settle: the stack draws ☰, and its short room folds again.
+    r.env.stack = true;
+    r.menu.getBoundingClientRect = shown;
+    r.env.layout();
+    assert.equal('fold' in r.wrap.dataset, false, 'another layout lets go of the held fold at once');
+    r.resize(r.feed);
+    assert.equal(r.fold.folded(), true);
+    assert.equal(r.props.get('--fold-menu-dy'), '12px', '☰ measured afresh: down to the field\'s last line, beside "+"');
+});
+
 test('docked under a finger a typing room short by height says so; the keyboard down clears it', () => {
     const prior = globalThis.document;
     globalThis.document = { documentElement: { dataset: { layout: 'docked', pointer: 'coarse' } } };

@@ -185,8 +185,9 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
         // The line collapses from the height it has: measured and held before the fold starts.
         if (!('fold' in wrap.dataset)) {
             wrap.style.setProperty('--fold-row-h', `${Math.ceil(line.height)}px`);
+            // ☰ counts where it has a box: docked it is not drawn (style.css), and a zero box is no place to go down from.
             const menu = row.querySelector?.(':scope > .composer-menu')?.getBoundingClientRect?.();
-            aim = menu ? { between: 0, rise: 0, depth: menu.top + menu.height / 2 - line.top } : null;
+            aim = menu?.height > 0 ? { between: 0, rise: 0, depth: menu.top + menu.height / 2 - line.top } : null;
             wrap.dataset.fold = '';
             void wrap.offsetHeight;  // the held height is the transition's start
         }
@@ -280,7 +281,15 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
     const room = wrap.closest?.('#page-chat, .chat-instance-panel');
     const marked = room && typeof win?.MutationObserver === 'function' ? new win.MutationObserver(onRoom) : null;
     marked?.observe(room, { attributes: true, attributeFilter: ['data-short-room'] });
-    const unwatchLayout = onLayout(() => { run = 0; last = measure(); unfold(); });
+    // Another layout is another composer: the row comes back at once and lets go of what it held, so a fold there
+    // measures its own line and ☰ afresh.
+    const unwatchLayout = onLayout(() => {
+        run = 0;
+        unfold();
+        if (releaseTimer) { win?.clearTimeout?.(releaseTimer); releaseTimer = 0; }
+        release();
+        last = measure();
+    });
 
     return {
         folded: () => folded,
