@@ -6658,13 +6658,15 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-campaign :is(.evo-meta, .ui-status) { overflow-wrap: anywhere; }
 /* A narrow tab body (a phone, a tablet's side column: the Dashboard's narrow width, as its tables have it): the main
    action takes its own row and Pause and Run review share the next, half each, so none is left alone on a row; Pause
-   keeps its place while it waits. Wider, as the pane beside a desk window's sidebar, the three keep one row. The
-   version check starts its own line, and the dot that led to it goes with the line it would have ended. */
+   keeps its place while it waits. Wider, as the pane beside a desk window's sidebar, the three keep one row. Under
+   the history the count (the line's first part) keeps its own line and the check starts the next, whatever it says
+   (checking, saved, failed); the dot that led to it goes with the line it would have ended, while a failure keeps
+   the dot before Try again. */
 @container dashboard (max-width: 26rem) {
     .evo-campaign-actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-inline-start: 0; }
     .evo-campaign-actions > .btn-primary { grid-column: 1 / -1; }
-    .evo-story-status > .evo-meta:has(+ .evo-progress) { display: none; }
-    .evo-story-status > .evo-progress { flex-basis: 100%; }
+    .evo-story-status > .evo-meta:first-child { flex-basis: 100%; }
+    .evo-story-status > .evo-meta:first-child + [aria-hidden] { display: none; }
 }
 /* There, under a finger, each row of verbs keeps the touch minimum as its least height and grows with a long
    translation instead of cutting it: the box comes from its tokens, a line's inset as with a mouse. */

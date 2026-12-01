@@ -278,10 +278,11 @@ OWNER_SIDEBAR = 426
 def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(subscription_ui, touch):
     """On a narrow tab body (owner 27.11.2026, #4371 item 1) Start campaign… takes the whole row and Pause and Run
     review… share the next, half each, so none stands alone; Pause keeps its place while it has nothing to pause. The
-    version check starts its own line and no dot ends the line before it, while a failure keeps the dot before Try
-    again. Under a finger a verb keeps the touch minimum and grows with a long translation instead of cutting it. A wider
-    body, as the owner's docked desk pane or a tablet's in landscape, keeps the three verbs on one row and the check
-    beside the count; the rows follow the body, not the window, so a narrower column in the same window stacks them."""
+    check under the history starts its own line in every state (checking, saved, failed) and no dot ends the line
+    before it, while a failure keeps the dot before Try again. Under a finger a verb keeps the touch minimum and grows
+    with a long translation instead of cutting it. A wider body, as the owner's docked desk pane or a tablet's in
+    landscape, keeps the three verbs on one row and the check beside the count; the rows follow the body, not the
+    window, so a narrower column in the same window stacks them."""
     page = subscription_ui["new_page"](has_touch=touch)
     try:
         ui = {**subscription_ui, "page": page}
@@ -296,13 +297,24 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
             count, dot, check = facts["status"][:3]
             assert dot["shown"] and abs(check["y"] - count["y"]) <= 2, ("the check beside the count", facts)
 
-        def rows(facts):
+        def rows(facts):  # the outer edges against the card's row, whatever the gap between the halves
             start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
-            assert abs(start["x"] - facts["left"]) <= 1 and abs(start["w"] - facts["available"]) <= 1, ("Start's own row", facts)
+            left, right = facts["left"], facts["left"] + facts["available"]
+            assert abs(start["x"] - left) <= 1 and abs(start["r"] - right) <= 1, ("Start's own row", facts)
             assert pause["y"] >= start["b"] and abs(pause["y"] - review["y"]) <= 0.5, ("Pause and Run review share the next row", facts)
-            assert abs(pause["w"] - review["w"]) <= 1 and abs(pause["x"] - facts["left"]) <= 1, ("half each", facts)
-            assert abs(pause["w"] + review["w"] + 8 - facts["available"]) <= 1, ("the two halves fill the row", facts)
+            assert abs(pause["w"] - review["w"]) <= 1, ("half each", facts)
+            assert abs(pause["x"] - left) <= 1 and abs(review["r"] - right) <= 1, ("the two halves span the row", facts)
             return start, pause, review
+
+        def own_line(facts, words):
+            count, dot, check = facts["status"][:3]
+            assert "versions since" in count["text"] and dot["text"] == "·" and words in check["text"], facts
+            assert not dot["shown"] and check["y"] >= count["b"] - 0.5, ("the check starts its own line, no dot ends one", words, facts)
+
+        def shown(words):  # the history read again, as the tab does when it is shown, until its line says these words
+            page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', {detail: {tab: 'evolution'}}))")
+            page.wait_for_function("(words) => document.querySelector('.evo-story-status').textContent.includes(words)", arg=words)
+            return page.evaluate(_NARROW_FACTS)
 
         open_evolution(ui, lambda: answers["now"], width=390, height=844)
         page.wait_for_function(checking)
@@ -326,8 +338,7 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
             column = page.evaluate(_NARROW_FACTS)
             if limit:
                 rows(column)
-                count, dot, check = column["status"][:3]
-                assert not dot["shown"] and check["y"] >= count["b"] - 0.5, ("a narrow column: the check's own line", column)
+                own_line(column, "Checking")
             else:
                 one_row(column)
         page.set_viewport_size({"width": 390, "height": 844})
@@ -345,9 +356,7 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         if touch:
             assert min(verb["h"] for verb in narrow["verbs"].values()) >= 44 - 0.5, ("the touch minimum", narrow)
         assert review["h"] > 44 + 0.5, ("the translated verb wraps to a third line and its row grows with it", narrow)
-        count, dot, check = narrow["status"][:3]
-        assert "versions since" in count["text"] and dot["text"] == "·" and "Checking" in check["text"], narrow
-        assert not dot["shown"] and check["y"] >= count["b"] - 0.5, ("the check starts its own line, no dot ends one", narrow)
+        own_line(narrow, "Checking")
         assert overflow(page) == {"page": 0, "panel": 0}
         # The objective is a one-line field, and so is the model list's search inside its composite capsule (the field
         # both of its homes build): a cut example or value ends in an ellipsis; a multiline field wraps instead.
@@ -359,12 +368,13 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
             const out = [input.tagName, ...[input, search.input, area].map((n) => getComputedStyle(n).textOverflow)];
             search.label.remove(); area.remove(); return out; }""")
         assert fields == ["INPUT", "ellipsis", "ellipsis", "clip"], fields
-        # A failure keeps the dot that parts it from Try again.
+        # Saved, then failed: the check keeps its own line; a failure keeps the dot that parts it from Try again.
+        answers["now"] = history(refresh="idle")
+        own_line(shown("Saved"), "Saved")
         answers["now"] = history(refresh="failed", error="RuntimeError: git cat-file failed (rc=128)")
-        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', {detail: {tab: 'evolution'}}))")
-        page.locator(".evo-story-status [data-retry]").wait_for()
-        failed = page.evaluate(_NARROW_FACTS)["status"]
-        assert [part["shown"] for part in failed if part["text"] == "·"] == [True, True], failed
+        failed = shown("Try again")
+        own_line(failed, "Couldn’t check for new versions")
+        assert [part["shown"] for part in failed["status"] if part["text"] == "·"] == [False, True], failed
     finally:
         page.close()
 
