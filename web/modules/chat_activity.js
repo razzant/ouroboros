@@ -1268,14 +1268,15 @@ export function readCandidateRemainder(item, detail, ok = true) {
     return body;
 }
 
-// The closed line of a list read on demand: its count and, until the list is read, what reads it; once read (kept on
-// the item), the count alone, the paths behind the line's Details.
+// The closed line of a list read on demand: its count and, until the list is read, that opening the line reads it (no
+// control named: the line's own word is the install's); once read (kept on the item), the count alone, the paths behind
+// the line's Details.
 function remainderPreview(fact, fullRef, read) {
     const omitted = fact.paths_omitted;
     const count = omitted > 0 ? `${omitted} recorded file path${omitted === 1 ? '' : 's'}` : '';
     return [fact.state === 'unknown' ? 'The uncommitted remainder could not be checked.' : '',
         count && (read ? `${count}.` : `${count} ${omitted === 1 ? 'is' : 'are'} not loaded.`),
-        read ? '' : fullRef ? 'Show full reads the saved file list.' : 'The saved file list is unavailable.']
+        read ? '' : fullRef ? 'Opening this line reads the saved file list.' : 'The saved file list is unavailable.']
         .filter(Boolean).join('\n\n');
 }
 
