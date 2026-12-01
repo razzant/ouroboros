@@ -199,9 +199,9 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     # tell_task: all three are one-call tool results for the model's next turn, never the root task's terminal reason.
     "teller_room_unreadable": (
         False,
-        "tools/control_relay.py tell_task refusal when the telling work's own room cannot be read now (TELL_REJECTED, "
-        "published as completed_no_effect before any write: nothing was sent, retry shortly) returned to the LLM; the "
-        "root task remains live",
+        "tools/control_relay.py tell_task refusal when the telling work's own room cannot be read now (TELL_REJECTED "
+        "before its note is written: completed_no_effect when the call wrote nothing, arrival_handed when its arrival "
+        "was handed over earlier in the same call and stands) returned to the LLM; the root task remains live",
     ),
     "argument_invalid": (
         False,
