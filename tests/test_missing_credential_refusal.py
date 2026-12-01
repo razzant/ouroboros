@@ -265,3 +265,28 @@ def test_a_named_gigachat_connection_authenticates_as_itself_beside_the_built_in
     assert builtin._settings.credentials == "builtin-account-credentials" and not builtin._settings.user
     explicit = _GigaChatLaneMixin._new_gigachat_client({**target, "access_token": "provider-test-token"})
     assert explicit.token == "provider-test-token"
+
+
+def test_a_gigachat_client_is_constructed_with_every_auth_field_the_target_names(monkeypatch):
+    """The constructor itself receives the target's key, user, password and token, a blank one as ``""``, so the
+    library has no auth field left to fill from ``GIGACHAT_*``. A fake constructor: nothing is built or sent."""
+    import sys
+    import types
+
+    from ouroboros.llm_gigachat import _GigaChatLaneMixin
+
+    seen: list = []
+    fake = types.ModuleType("gigachat")
+
+    class _GigaChat:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+    fake.GigaChat = _GigaChat  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gigachat", fake)
+    target = {"provider": "gigachat", "connection": "corp", "scope": "GIGACHAT_API_PERS"}
+    _GigaChatLaneMixin._new_gigachat_client({**target, "api_key": "fixture-key"})
+    _GigaChatLaneMixin._new_gigachat_client({**target, "user": "fixture-user", "password": "fixture-password"})
+    fields = ("credentials", "user", "password", "access_token")
+    assert [[call[field] for field in fields] for call in seen] == [
+        ["fixture-key", "", "", ""], ["", "fixture-user", "fixture-password", ""]]

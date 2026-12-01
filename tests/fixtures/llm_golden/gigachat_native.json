@@ -169,6 +169,8 @@
               "scope": "GIGACHAT_API_PERS",
               "verify_ssl_certs": true,
               "credentials": "gigachat-fixture-key",
+              "user": "",
+              "password": "",
               "base_url": "https://api.giga.chat/v1",
               "timeout": 30.0,
               "max_retries": 0,
@@ -446,6 +448,8 @@
               "scope": "GIGACHAT_API_PERS",
               "verify_ssl_certs": true,
               "credentials": "gigachat-fixture-key",
+              "user": "",
+              "password": "",
               "base_url": "https://api.giga.chat/v1",
               "max_retries": 0,
               "access_token": ""

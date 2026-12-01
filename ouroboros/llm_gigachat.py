@@ -106,13 +106,14 @@ class _GigaChatLaneMixin:
         # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
         # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
         # an authorization key and an access token before a user and password. An init argument outranks that
-        # environment, ``""`` as well as a value (Provider Test's own form): the token is always the target's, and so is
-        # the key when the connection authenticates by user and password.
-        for source, destination in (("api_key", "credentials"), ("user", "user"), ("password", "password"),
-                                    ("base_url", "base_url")):
+        # environment, ``""`` as well as a value (Provider Test's own form): the token, the key, the user and the
+        # password are the target's own, so a connection never takes another account's field from the environment.
+        for source, destination in (("api_key", "credentials"), ("base_url", "base_url")):
             if value := str(target.get(source) or ""):
                 kwargs[destination] = value
         kwargs.setdefault("credentials", "")
+        kwargs["user"] = str(target.get("user") or "")
+        kwargs["password"] = str(target.get("password") or "")
         # One rule, the one readiness and the cache identity share: the effective token (``gigachat_effective_access_token``)
         # — an explicit field even when empty, a named connection isolated from the environment, the built-in one pinned
         # to what readiness checked — is constructed here, so the library never re-infers it from an environment this
@@ -131,9 +132,9 @@ class _GigaChatLaneMixin:
 
         Auth is the target's own connection: an authorization key (``credentials``
         + ``scope``, OAuth), an access token, or ``user``/``password`` (basic auth).
-        ``_new_gigachat_client`` passes its key and token explicitly (empty included)
-        and its user and password when it has them, so no other account's
-        ``GIGACHAT_*`` auth from the environment answers for it. The library
+        ``_new_gigachat_client`` passes its key, user, password and token explicitly
+        (empty included), so no other account's ``GIGACHAT_*`` auth from the
+        environment answers for it. The library
         exchanges a key for a short-lived access token and refreshes it
         automatically, so caching the client across calls is safe. Any other
         ``GIGACHAT_*`` setting present in the environment (e.g.
