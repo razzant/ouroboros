@@ -1745,6 +1745,17 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     transport.activities = states["answer"]
     transport.refresh()
     page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    # In Telegram's fullscreen row the status draws neither its caret nor its ⋯ (Telegram's own ⌄ ··· stand beside it,
+    # style.css); out of fullscreen its ⋯ is drawn again (review P10: what is drawn, not the rule's text).
+    for mode, drawn in (("active", False), ("expanded", True)):
+        page.evaluate("""(mode) => { document.documentElement.dataset.telegramFullscreen = mode;
+            window.dispatchEvent(new Event('ouro:host-chrome')); }""", mode)
+        settle_frames(page)
+        row = bar_signs(page)
+        assert (row["caret"], row["more"], row["glyph"]) == (drawn, drawn, True), (mode, row)
+    page.evaluate("""() => { delete document.documentElement.dataset.telegramFullscreen;
+        window.dispatchEvent(new Event('ouro:host-chrome')); }""")
+    settle_frames(page)
     # A short room (a phone on its side, its browser's bars taking their share) with its work row open: the list
     # reaches the composer, and where a control of the list lies over one of the composer's, a press there is the
     # list's; closed, the same point is the composer's again (the open sheet covers what lies under it, owner

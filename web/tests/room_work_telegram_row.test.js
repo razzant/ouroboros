@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createRoomWork } from '../modules/room_work.js';
 import { emptyWorkState, reconcileWorkState } from '../modules/work_status.js';
@@ -142,11 +141,9 @@ test('in the shared row Main\'s title shows whole or not at all; elsewhere it ke
 
 // DESIGN "A room's bar is the law of places" (owner 17.11 2A; 27.11.2026, #4369 item 3): under Room commands Search
 // this chat comes first, and the consciousness row keeps its place before Restart and the budget. The capsule draws no
-// caret in this row, not even the narrow bar's ⋯: Telegram's own ⌄ ··· stand beside it (style.css).
+// caret in this row, not even the narrow bar's ⋯: Telegram's own ⌄ ··· stand beside it (style.css; drawn in and out of
+// fullscreen in tests/test_room_work_browser.py).
 test('in Telegram\'s shared row Search this chat leads Room commands and the consciousness row follows it', () => {
-    const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
-    assert.ok(css.includes('html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar)'
-        + ' .app-page-title-row > .rw-trigger > .rw-caret { display: none; }'), 'no caret and no ⋯ in Telegram\'s row');
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work = null;
     try {
