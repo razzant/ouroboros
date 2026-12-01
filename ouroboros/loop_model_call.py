@@ -1213,17 +1213,37 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     tool_ctx = ctx.tools._ctx
     meta = getattr(tool_ctx, "task_metadata", None)
     wake = meta.get("wake_observation") if isinstance(meta, dict) else None
-    if not isinstance(wake, dict) or not wake.get("projection_text"):
+    if not isinstance(wake, dict):
         return False
     index = next((i for i, message in enumerate(ctx.messages) if message.get("role") == "user"), None)
     if index is None or any(isinstance(message, dict) and message.get("role") == "assistant"
                             for message in ctx.messages[index + 1:]):
         return False  # a response already followed the wake input: consumed history, never rewritten
-    from ouroboros.context_input_selection import wake_deliveries, wake_input_checkpoint, whole_wake_input
-    if not hasattr(tool_ctx, "_wake_input_full_message"):  # a projected start's whole input is its plan's
-        tool_ctx._wake_input_full_message = whole_wake_input(ctx.messages[index], ctx.context_fit_plan, wake)
-    full = tool_ctx._wake_input_full_message
-    forms = wake_deliveries(wake, full)  # rescue order, the bare pointer last, each smaller than the whole input
+    from ouroboros.consciousness_authority import is_own_clock_wake
+    from ouroboros.context_input_selection import (nano_wake_start_pointer, wake_deliveries, wake_input_checkpoint,
+                                                  wake_projection_inputs, whole_wake_input)
+    captured = getattr(tool_ctx, "_wake_input_delivery", None)
+    if captured is None:
+        current = ctx.messages[index]
+        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if is_own_clock_wake(meta) else None
+        if exact_start is None and not wake.get("projection_text"):
+            return False
+        full = whole_wake_input(current, ctx.context_fit_plan, wake, exact_start=exact_start)
+        # At the last Nano rescue the observation's own source may not have verified. Those forms may not
+        # return just because their text is in metadata; the exact-input source remains independent of them.
+        bound = wake if exact_start is None or wake_projection_inputs({"id": ctx.task_id, "metadata": meta}) else {}
+        forms = wake_deliveries(bound, full, exact_start=exact_start)
+        captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)
+    full, forms, exact_start = captured
+    if exact_start is not None:
+        from ouroboros.loop_round_limits import start_unread
+
+        # Before an answer, this work's attempts carry the opening. Unknown custody needs no paid repeat
+        # or sent baseline, and transport recovery keeps the fact even after it clears the pending row.
+        usage = ctx.accumulated_usage
+        if (usage.get("_pending_transport_outcome") or (usage.get("transport_recovery") or {}).get("old_outcome") == "unknown"
+                or not start_unread(tool_ctx, usage)):
+            return False  # even a permitted new generation keeps the already attempted Nano opening
     if not forms:
         return False  # no bound form saves space
     from ouroboros.send_clock import main_clock_policy, render_clock_note
@@ -1258,8 +1278,9 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     invalidate_task_cache_splits(ctx.task_id)
     _loop().seal_task_transcript(ctx.messages)
     tool_ctx.messages = ctx.messages
-    _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, wake_input_checkpoint(
-        wake, delivery["content"] if projected else None, round_idx=ctx.round_idx, after_overflow=overflowed))
+    if not projected or delivery["content"] != exact_start:  # an exact-input pointer is not the observation's source
+        _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, wake_input_checkpoint(
+            wake, delivery["content"] if projected else None, round_idx=ctx.round_idx, after_overflow=overflowed))
     return True
 
 
