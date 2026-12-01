@@ -11,6 +11,7 @@ import pytest
 from ouroboros import dialogue_recall, dialogue_store as ds
 from ouroboros.memory import Memory
 from ouroboros.tools.control_runtime import _chat_history
+from tests._bindings import save_bindings
 
 
 def _ctx(root):
@@ -461,9 +462,9 @@ def test_learning_the_rooms_of_hits_never_reads_a_room(tmp_path, monkeypatch):
     founding = {"ts": "2026-01-02T00:00:00+00:00", "direction": "in", "chat_id": 1, "client_message_id": "",
                 "text": "founding sentence"}
     ref = build_owner_message_ref(chat_id=1, client_message_id="", ts="", text=founding["text"])
-    (tmp_path / "state" / "project_task_bindings.json").write_text(json.dumps({"bindings": {"legacy": {
+    save_bindings(tmp_path, {"bindings": {"legacy": {
         "project_id": project["id"], "project_chat_id": project["chat_id"], "source_ref": ref,
-        "source_text": founding["text"]}}}), encoding="utf-8")
+        "source_text": founding["text"]}}})
     ds.append(tmp_path, "chat", founding)
     for n in range(96):
         _say(tmp_path, f"2026-01-03T00:{n // 60:02d}:{n % 60:02d}Z", f"main filler {n}")

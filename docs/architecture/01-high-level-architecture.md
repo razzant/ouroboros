@@ -118,7 +118,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── update_material.json ← checked range for writer
 │   │   ├── projects.json ← durable tombstones
 │   │   ├── projects.json.committed ← witness/copy; freshness: `projects.json.lock` (§6)
-│   │   ├── project_task_bindings.json
+│   │   ├── project_task_bindings.json ← an older body's bindings (rows: current.sqlite); imported at boot
 │   │   ├── ui_preferences.json ← layout prefs, seen-revision ACKs
 │   │   ├── i18n/<tag>.json ← beside `<tag>.pending.json`
 │   │   ├── cancel_intents.json

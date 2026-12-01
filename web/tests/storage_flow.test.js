@@ -467,6 +467,18 @@ test('Storage flow lists what stays only when opened, page by page', async (t) =
     assert.equal(trayButton(mount, 'data-free-more-excluded'), null);
 });
 
+test('A command of the whole card is the normal capsule; an action inside one row keeps the small one', async (t) => {
+    const { mount } = await openReady(t, [poolEntry('a')], { groups: [freeGroup('review_evidence', 43e9)] });
+    const names = (node) => node.className.split(/\s+/);
+    for (const command of ['[data-storage-action="measure"]', '[data-storage-action="stop"]', '[data-storage-door]']) {
+        const button = mount.querySelector(command);
+        assert.ok(names(button).includes('btn') && !names(button).includes('btn-sm'), `${command} stands for its whole card`);
+    }
+    const rowAction = trayButton(mount, 'data-free-saved');
+    assert.ok(rowAction.closest('.storage-decision-row'), 'Choose groups… acts on its one row');
+    assert.ok(names(rowAction).includes('btn-sm'), 'a row keeps its small capsule');
+});
+
 test('Storage flow reaches the saved groups on purpose: nothing checked, the shared confirm, one POST of whole groups', async (t) => {
     const groups = [freeGroup('work_folders', 6.8e9), freeGroup('review_evidence', 43e9), freeGroup('result_pins', 2e5)];
     const { mount, routes, calls, document } = await openReady(t, [poolEntry('a')], { groups });

@@ -196,6 +196,16 @@ def promote_source_payload(raw: bytes, *, source_id: str, extension: str, catego
             payload = [json.loads(line) for line in raw.splitlines() if line.strip()] if json_lines else json.loads(raw)
         except (ValueError, UnicodeError):
             payload = None
+        if source_id.startswith("host-copies-") and isinstance(payload, dict):
+            from ouroboros.context_source_view import HOST_COPIES_SOURCE_KIND
+
+            if (payload.get("kind") == HOST_COPIES_SOURCE_KIND and payload.get("schema_version") == 1
+                    and source_id == f"host-copies-{payload.get('selection_fingerprint')}"
+                    and isinstance(rows := payload.get("rows"), list)):
+                # The same capsule carrier as a full checkpoint, but only the rows actually removed.
+                if _rewrite_child_ref_tree(rows, parent_root, child_root, task_id, state, carrier="message") != rows:
+                    raise ValueError("host copies closure requires receipt rebinding")
+                return raw
         meta = payload.get("artifact_meta") if isinstance(payload, dict) else None
         plan_wave = plan_wave_source and isinstance(meta, dict) and meta.get("kind") == "plan_review_wave"
         plan_history = source_id.startswith('plan-review-late-') and isinstance(payload, dict) and payload.get('kind') == 'plan_review_historical_supplement' and payload.get('task_id') == task_id

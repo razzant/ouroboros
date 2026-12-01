@@ -40,7 +40,7 @@ def _fill_executor_blocked_caps(ctx: Any, cap_info: Dict[str, Any], dispatch: An
     model round (typed refusal, no custody handle). Callers gate on an empty
     startup wake — a non-empty wake means a fence/receipt episode owns the
     facts instead. A refused start records ``blocked`` with the refusal in the
-    delta and keeps the route that refused, so the finished card still says
+    delta and keeps the route its start was refused on, so the finished card still says
     ``{harness} · blocked`` and the completion seam never reads its zero runs as
     an unused substrate (that disclosure is for ``harness`` only)."""
     if dispatch is not None and dispatch.blocked:

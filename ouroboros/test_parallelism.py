@@ -2,9 +2,11 @@
 
 This bounds initial fan-out, not later allocation: the process owner separately
 watches its tree for overload. Independent runs are admitted within
-``admission_room_bytes`` above the host reserve (``host_memory.physical_memory``),
-while a child carrying ``OURO_TEST_WORKER_BUDGET`` keeps ``room_bytes`` for the
-slots its parent already admitted; a failed probe admits one worker.
+``admission_room_bytes`` above the host reserve (``host_memory.physical_memory``:
+on macOS bounded by ``file_bounded_upper_bytes`` under kernel ``warn`` pressure
+``level >= 2``, ``available_bytes`` at ``normal`` ``level == 1``), while a child
+carrying ``OURO_TEST_WORKER_BUDGET`` keeps ``room_bytes`` for the slots its parent
+already admitted; a failed probe admits one worker.
 
 Honest workers (owner 10.10, 2026-11-05): a run admits the CPU default (or the
 documented request) within measured memory, minus what the OTHER live test runs

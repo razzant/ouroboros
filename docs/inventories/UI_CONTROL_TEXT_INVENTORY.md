@@ -76,7 +76,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Check again | `btn btn-default btn-sm` | modules/storage_free.js | 7 |
 | Check again | `btn btn-primary` | modules/harness_login_cards.js | 1 |
 | Check and publish | `btn` | modules/skill_dialogs.js | 1 |
-| Check for files to remove | `btn btn-primary btn-sm` | modules/storage.js | 1 |
+| Check for files to remove | `btn btn-primary` | modules/storage.js | 1 |
 | Check operation | `btn btn-default` | modules/model_program.js | 1 |
 | Check status | `btn btn-ghost btn-sm` | modules/remote_sessions.js | 1 |
 | Check status | `btn btn-primary` | modules/onboarding_wizard.js | 1 |
@@ -188,7 +188,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Load older | `btn btn-default btn-sm` | modules/place_history.js | 1 |
 | Make it a skill | `btn btn-default btn-sm chat-card-action` | modules/chat_cards.js | 1 |
 | Make runnable | `skills-menu-item skills-make-runnable` | modules/skill_card_renderer.js | 1 |
-| Measure sizes | `btn btn-default btn-sm` | modules/storage.js | 1 |
+| Measure sizes | `btn btn-default` | modules/storage.js | 1 |
 | Models, agents and reviewers | `(no class)` | modules/onboarding_summary.js | 1 |
 | More | `(no class)` | modules/settings_controls.js | 1 |
 | ▸ More | `(no class)` | modules/place_sheet.js | 1 |
@@ -335,7 +335,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Start | `btn btn-primary btn-sm` | modules/widget_card.js | 1 |
 | Start local runtime | `btn btn-ghost` | modules/onboarding_wizard.js | 1 |
 | Stop | `btn btn-default` | modules/settings_local_model.js | 1 |
-| Stop | `btn btn-default btn-sm` | modules/storage.js | 1 |
+| Stop | `btn btn-default` | modules/storage.js | 1 |
 | Stop | `btn btn-default btn-sm` | modules/storage_free.js | 2 |
 | Stop | `btn btn-ghost` | modules/onboarding_wizard.js | 1 |
 | Test | `btn btn-default` | modules/mcp_settings.js | 1 |

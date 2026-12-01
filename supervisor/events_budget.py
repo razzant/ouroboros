@@ -1164,11 +1164,12 @@ def observe_held_budget_selection(q: Any, task_id: str) -> Dict[str, Any]:
 
 def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *, selected_by: str,
                            observation: Dict[str, Any], current: Optional[Dict[str, Any]] = None,
-                           locked_tree: Optional[tuple[pathlib.Path, str]] = None) -> Dict[str, Any]:
+                           locked_tree: Optional[tuple[pathlib.Path, str]] = None, locks: Any = None) -> Dict[str, Any]:
     """Record an explicit selection on a held or globally paused row (queue lock held).
 
     Release requires current saved-continuation or never-dispatched evidence. A model-issued
     selection also needs its root's live owner Resume grant (fence lift grants eligibility only).
+    ``locks``: the door's exit stack, which keeps what a release relies on locked until the door ends.
     """
     task_id = str(task.get("id") or "")
     result_root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
@@ -1205,18 +1206,24 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
     # A Continue never releases over its predecessor's unsettled writers, whichever hold (its own, or a later
     # Restart's) is being released. An explicit Resume over writers that all observably run returns it to its own
     # writer hold once every check below passed (owner, 1 Nov); its reconciliation, a wait it is already in and a fact
-    # no wait settles (an unknown outcome, unreadable custody) keep the refusal.
+    # no wait settles (an unknown outcome, unreadable custody) keep the refusal, except the unknown starts its own
+    # addressed Resume names (``predecessor_starts``) or, once it has worked, already chose (``chosen_starts``).
     writers = list(observation["blockers"] or ()) if continuation.get("predecessor_task_id") else []
     carried = writers and not selected_by and observation.get("predecessor_starts")
-    if carried:  # its own choice over its predecessor's proven read-only starts; no fence is closed here
+    chosen = writers and not selected_by and observation.get("chosen_starts")  # money is its grant's fresh check
+    if carried or chosen:  # its choice, named now or kept, over proven read-only starts; no fence is closed here
         from supervisor.budget_resume_unstarted import accept_predecessor_starts
 
-        if refusal := accept_predecessor_starts(task, observation, writers, result_root, fence_id=""):
+        if refusal := accept_predecessor_starts(task, observation, writers, result_root, fence_id="", locks=locks):
             return refusal
         writers = []
     elif writers:
         from supervisor.continuation_admission import only_running_writers, writers_unsettled_refusal
 
+        if (not selected_by and hold.get("door") == "app_stop" and not observation["safe"]
+                and observation.get("refusal_basis") in {"saved_work_unverified", "resume_evidence_unavailable"}):
+            # The saved step itself did not verify. Report that before mentioning earlier work.
+            return unsafe_replay_response(observation)
         if selected_by == "reconciliation" or writer_wait(task) or not only_running_writers(writers):
             return writers_unsettled_refusal(writers)
     from ouroboros.delegate_resume import names_start
@@ -1370,7 +1377,7 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
         q.DRIVE_ROOT / "logs" / "events.jsonl",
         {"ts": utc_now_iso(), "type": "budget_hold_selected", "task_id": task_id,
          "root_task_id": root_task_id, "selected_by": selection["selected_by"],
-         "hold_reason": str(hold.get("reason") or "")},
+         "hold_reason": str(hold.get("reason") or ""), **({"chosen_starts": sorted(chosen)} if chosen else {})},
     )
     return {"ok": True, "task_id": task_id, "root_task_id": root_task_id,
             "selection": "budget_hold_released", "same_generation": True}

@@ -360,13 +360,7 @@ def _refresh(stop: Callable[[], bool], root: Any) -> str:
     started = time.time()
     revision = claudexor_accounts.account_read_revision()
     # dispatch() already unlinked REQUEST_FILE: read fresh rather than joining a poll begun before a limit request.
-    reader = claudexor_passive._quota_payload
-    if reader is claudexor_passive._DEFAULT_QUOTA_PAYLOAD:
-        payload = reader(join=False)
-    else:
-        import inspect
-
-        payload = reader(join=False) if "join" in inspect.signature(reader).parameters else reader()
+    payload = claudexor_passive._quota_payload(join=False)
     if stop():
         return "stopped"
     now, reads = time.time(), _mapping(payload.get("reads"))
