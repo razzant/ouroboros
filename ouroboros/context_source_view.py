@@ -22,11 +22,12 @@ from ouroboros.tool_result_record import read_tool_result_record
 log = logging.getLogger(__name__)
 # The one record of superseded host state retired at a departure; a later record supersedes it.
 HOST_STATE_RETIRED_NAME = "ouroboros_host_state_retired"
+HOST_COPIES_SOURCE_KIND = "context_reclaim_host_copies"
 
 EmergencyRung = Literal["host_copies", "bodies", "unseen_bodies", "chosen_bodies"]
 _EMERGENCY_LABELS = {  # the record's honest heading: no summary, exact rows retained by checkpoint
     "host_copies": ("Emergency host record during context-size recovery: obsolete host rows "
-                    "replaced by typed state and exact addresses; nothing summarized; exact rows retained by checkpoint"),
+                    "replaced by typed state and exact addresses; nothing summarized; source holds only removed rows and positions"),
     "bodies": ("Emergency host record during context-size recovery: tool bodies previously exposed to a "
                "usable Main turn replaced by typed facts and exact addresses; exposure proves no understanding; "
                "nothing summarized; exact rows retained by checkpoint"),
@@ -53,7 +54,7 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
     from ouroboros.mark_anchors import superseded_change_rows
     from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
-    from ouroboros.review_history_view import obsolete_review_index_positions
+    from ouroboros.review_resident_rows import obsolete_review_index_positions
     from ouroboros.send_clock import CLOCK_ROW_NAME
     from ouroboros.skill_context_snapshot import obsolete_snapshot_positions
 
@@ -102,26 +103,46 @@ def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, dri
     reads them again (a disclosed residual, C2 S6). Their exact rows are retained first; one host record names what left and
     where it is. Nothing before the departure moves, and a round that only appends keeps its
     cached prefix: this never starts a rewrite, it only rides one. Without a recorded send nothing
-    proves the provider's cached prefix is gone, so nothing leaves.
+    proves the provider's cached prefix is gone, so nothing leaves. Whole-checkout review rows from
+    before parts hand over here too: their parts are written right after them
+    (``review_history_view.materialize_change_parts``), so they leave in this same request.
     """
+    from ouroboros.review_history_view import materialize_change_parts
+    from ouroboros.review_resident_rows import standing_checkout_rows
     from ouroboros.transcript_prefix import departure
-    from ouroboros.utils import estimate_tokens
 
     superseded = _obsolete_host_rows(messages)  # the cheap scan first: most rounds have nothing to retire
-    found = departure(slot, messages, tools) if superseded else None
+    old = standing_checkout_rows(messages)  # whole-checkout review rows waiting for a rewrite to hand over
+    found = departure(slot, messages, tools) if superseded or old else None
     if found is None or found[1] == "no_baseline":
         return messages, None
     start, cause = found
+    original = messages  # what stands when nothing leaves: never parts beside rows that stay
+    if old and old[-1] >= start:  # their parts are written after them here, so they leave with this departure
+        messages = materialize_change_parts(slot, messages, start=start)
+        superseded = _obsolete_host_rows(messages)
     first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
     positions = sorted(i for i in superseded if i >= start and i != first_user
                        and messages[i].get(HOST_CONTEXT_KIND_KEY) != HOST_STATE_RETIRED_NAME)
     if not positions:
-        return messages, None
+        return original, None
     # One record names what left: earlier records from the departure on join its exact rows.
     positions = sorted({*positions, *(i for i, row in enumerate(messages) if i >= start and host_row_intact(row)
                                       and row.get(HOST_CONTEXT_KIND_KEY) == HOST_STATE_RETIRED_NAME)})
+    rebuilt, facts = retire_host_rows(messages, positions, start=start, cause=cause, drive_root=drive_root,
+                                      task_id=task_id)
+    return (original, None) if facts is None else (rebuilt, facts)
+
+
+def retire_host_rows(messages: list, positions: Sequence[int], *, start: int, cause: str, drive_root: Any,
+                     task_id: str, where: str = "where this request already departs from the last one"
+                     ) -> Tuple[list, Optional[Dict[str, Any]]]:
+    """Superseded host rows leave as one host record that names what left, where and why, their exact rows retained
+    first; ``(messages, None)`` when they cannot be retained (nothing leaves unretained)."""
+    from ouroboros.utils import estimate_tokens
+
     rows = [messages[i] for i in positions]
-    data = json.dumps({"departure": start, "cause": cause, "positions": positions, "rows": rows},
+    data = json.dumps({"departure": start, "cause": cause, "positions": list(positions), "rows": rows},
                       ensure_ascii=False, sort_keys=True).encode("utf-8")
     try:
         from ouroboros.artifacts import store_actor_source_bytes
@@ -137,8 +158,8 @@ def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, dri
     address = {key: ref[key] for key in ("kind", "root", "path", "size", "sha256") if key in ref}
     record = bound_host_row(HOST_STATE_RETIRED_NAME, (
         f"[Host record: {len(rows)} superseded host rows (" + ", ".join(f"{kind} {count}" for kind, count in sorted(kinds.items()))
-        + f"), ≈{tokens} tokens, left at message {start}, where this request already departs from the last one "
-        f"({cause}); nothing summarized; the latest of each stays; exact rows: {json.dumps(address, sort_keys=True)}]"))
+        + f"), ≈{tokens} tokens, left at message {start}, {where} ({cause}); nothing summarized; the latest of each "
+        f"stays; exact rows: {json.dumps(address, sort_keys=True)}]"))
     gone = set(positions)
     rebuilt = [record if i == positions[0] else row for i, row in enumerate(messages) if i == positions[0] or i not in gone]
     return rebuilt, {"departure": start, "cause": cause, "rows": len(rows), "tokens": tokens,
@@ -304,6 +325,133 @@ def chosen_read_rows(messages, spans, *, usable_input=None, density=1.0) -> set[
             for i in range(start, end + 1)}
 
 
+def _host_copies_record(row: Mapping[str, Any]) -> bool:
+    """Recognize this rung's intact capsules, including legacy full-checkpoint receipts."""
+    if row.get("role") != "user" or row.get("function_call"):
+        return False
+    _, meta = compaction._capsule_metadata(row)
+    if not meta or meta.get("authorship") != "host" or meta["retention"] != "source_view":
+        return False
+    tag, _, fingerprint = str(meta["unit_id"]).partition(":")
+    checkpoint = meta["checkpoint_ref"]
+    digest = checkpoint.get("sha256")
+    return (tag == "host-copies" and len(fingerprint) == 64 and checkpoint.get("kind") == "task_source"
+            and checkpoint.get("root") == "artifact_store" and isinstance(digest, str) and len(digest) == 64
+            and checkpoint.get("path") in {
+                f"source_handles/context_checkpoints/{prefix}{fingerprint}-{digest}.json"
+                for prefix in ("", "host-copies-")})
+
+
+def _input_positions(actual: Sequence[Mapping[str, Any]], view: Sequence[Mapping[str, Any]]) -> Optional[Dict[int, int]]:
+    """``{position in view: position in the request}`` of the request's own rows in a handed-over view; the rows the
+    hand-over wrote have none. None unless every row of the request still stands, in order."""
+    kept: Dict[int, int] = {}
+    for i, row in enumerate(view):
+        at = len(kept)
+        if at < len(actual) and (row is actual[at] or row == actual[at]):
+            kept[i] = at
+    return kept if len(kept) == len(actual) else None
+
+
+def _register_host_copies(checkpoint, request, fingerprint, before_sha, *, drive_root, task_id) -> bool:
+    """Root a receipt's source in the task's call inventory before its card is shown.
+
+    Until a later request's manifest carries the card, no durable record names the source, and a child cancelled
+    before that request settles without it. ``source_retention.RetentionWalk.inventory`` walks every call manifest
+    of the task; this reclaim record's payload names the source on a followed ``checkpoint_ref`` edge
+    (``review_source_closure.source_carrier``) and holds no rows, transcript or model usage."""
+    from ouroboros.observability import new_call_id, persist_call
+
+    try:
+        persisted = persist_call(
+            pathlib.Path(drive_root).resolve(strict=False), task_id=str(task_id or "context_compaction"),
+            call_id=new_call_id("context_reclaim_checkpoint"), call_type="context_reclaim_checkpoint",
+            payload={"checkpoint_ref": dict(checkpoint), "observed_view_revision": before_sha,
+                     "selection_fingerprint": fingerprint},
+            manifest={"route_fp": request.route_fp, "round_id": request.round_id,
+                      "selection_fingerprint": fingerprint, "selected_unit_ids": []},
+            keep_raw=True)
+    except Exception:
+        log.warning("Host-copies source not registered for promotion", exc_info=True)
+        return False
+    return isinstance(persisted, Mapping) and bool(persisted.get("manifest_ref"))
+
+
+def _emergency_host_copies(messages, request, *, before_sha, cause, label, measure,
+                           drive_root, task_id, replacing_host_kinds, hand_over=None):
+    """A receipt for removed rows, never a checkpoint for replaying the surrounding dialogue.
+
+    Its source names every removed position, prior receipts included. The one fresh card is written after the newest
+    authored note, so it stands after it (``context_renewal.renewal_seed`` keeps address records after that note): at
+    the earliest removed position there, prior receipt included, else directly after the note when every removed row
+    precedes it. Where the card stands changes no source position; the request still changes from the earliest removed
+    row. The source is written, then registered for child
+    promotion (``_register_host_copies``), before the card is published; either failure keeps the view.
+    ``hand_over`` decides what is superseded and what the outgoing view gains; positions, rows, digest and the price
+    before are always those of ``messages``, the request itself."""
+    from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
+    from ouroboros.context_renewal import _newest_note
+
+    view = messages if hand_over is None else hand_over(list(messages))
+    kept = _input_positions(messages, view)
+    if kept is None:
+        log.warning("Review parts not handed over: the request's own rows no longer stand in their order")
+        view, kept = messages, {i: i for i in range(len(messages))}
+    obsolete = {kept[i] for i in _obsolete_host_rows(view) if i in kept}
+    obsolete.update(i for i, row in enumerate(messages)
+                    if row.get(HOST_CONTEXT_KIND_KEY) in replacing_host_kinds and host_row_intact(row))
+    first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
+    obsolete = {i for i in obsolete if i != first_user and messages[i].get("role") == "user"
+                and not messages[i].get("function_call")
+                and compaction._plain_text(messages[i].get("content")) is not None}
+    if not obsolete:
+        return messages, compaction._receipt("no_eligible", before_sha=before_sha)
+    positions = sorted(obsolete | {i for i, row in enumerate(messages) if i != first_user and _host_copies_record(row)})
+    rows = [messages[i] for i in positions]
+    unit = compaction._unit_from_slice(rows, 0, len(rows) - 1, trace_refs_by_tool_call_id={},
+                                      measurement_density=request.measurement_density)
+    if unit is None:
+        return messages, compaction._receipt("no_eligible", before_sha=before_sha)
+    fingerprint = compaction._sha256(compaction._canonical_bytes({"rung": "host_copies", "transcript": before_sha,
+                                                                  "units": [], "host_positions": positions}))
+    selection = _Selection((), fingerprint, 0)
+    data = compaction._canonical_bytes({"kind": HOST_COPIES_SOURCE_KIND, "schema_version": 1,
+        "observed_view_revision": before_sha, "selection_fingerprint": fingerprint, "cause": cause,
+        "route_fp": request.route_fp, "round_id": request.round_id, "positions": positions, "rows": rows})
+    args = dict(category="context_checkpoints", source_id=f"host-copies-{fingerprint}", data=data, extension="json")
+    checkpoint = actor_source_reference(**args)
+    unit = replace(unit, unit_id=f"host-copies:{fingerprint}")  # identity of this record, not an original tool unit
+    record, ref = compaction._capsule_message(unit,
+        f"{len(obsolete)} obsolete host rows replaced together; prior receipts, if any, are in the source.",
+        [compaction._part(unit.unit_id, unit.source_text)], checkpoint, request,
+        retention="source_view", label=label, address={"checkpoint_ref": checkpoint})
+    gone, newest = set(positions), _newest_note(messages)
+    first = min((p for p in positions if p > newest), default=None)  # None: every removed row precedes the note
+    rebuilt = []
+    for i, row in enumerate(view):
+        at = kept.get(i)
+        if at is None or at not in gone:
+            rebuilt.append(row)
+        elif at == first:
+            rebuilt.append(record)
+        if first is None and at == newest:
+            rebuilt.append(record)
+    reclaimed = measure(messages) - measure(rebuilt)
+    if reclaimed <= 0:
+        return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection)
+    try:
+        store_actor_source_bytes(pathlib.Path(drive_root), str(task_id or "context_compaction"), **args, fsync=True)
+    except Exception:
+        log.warning("Obsolete host rows kept: their exact source could not be retained", exc_info=True)
+        return messages, compaction._receipt("checkpoint_failed", before_sha=before_sha, selection=selection)
+    if not _register_host_copies(checkpoint, request, fingerprint, before_sha, drive_root=drive_root, task_id=task_id):
+        return messages, compaction._receipt("checkpoint_failed", before_sha=before_sha, selection=selection)
+    return rebuilt, compaction._receipt("applied", before_sha=before_sha,
+        after_sha=compaction.context_reclaim_transcript_sha256(rebuilt), selection=selection,
+        reclaimed_tokens=reclaimed, goal_reached=reclaimed >= request.reclaim_goal_tokens,
+        checkpoint_ref=checkpoint, capsule_refs=[ref], source_refs=(checkpoint,))
+
+
 def emergency_address_view(
     messages: list,
     request: ContextReclaimRequest,
@@ -318,10 +466,11 @@ def emergency_address_view(
     usable_input: Optional[int] = None,
     replacing_host_kinds: Sequence[str] = (),
     release_shown_chosen: bool = False,
+    hand_over: Optional[Callable[[list], list]] = None,
 ) -> Tuple[list, ContextReclaimReceipt]:
     """Model-free pass after the provider's typed refusal of this very request.
 
-    Obsolete host rows share one exact original-checkpoint pointer; review indexes
+    Obsolete host rows share an exact removed-rows source; review indexes
     have no invented selectable unit IDs. ``bodies`` takes confirmed exposed complete
     tool units oldest first, stopping at the measured goal; a chosen read a usable turn showed is an ordinary
     shown body only when a provider's refusal started the round (``release_shown_chosen``: an estimate never
@@ -331,7 +480,11 @@ def emergency_address_view(
     body units remain restorable; no view claims understanding. ``measure_candidate``
     measures the complete final request, including the seal and fresh host facts.
     ``replacing_host_kinds`` names snapshots the caller's final envelope supplies
-    afresh; their last old occurrence is superseded too, while intact.
+    afresh; their last old occurrence is superseded too, while intact. ``hand_over`` (the
+    ``host_copies`` rung of every driver, text and voice) writes the parts that supersede
+    whole-checkout review rows (``review_history_view.materialize_change_parts``) before the
+    obsolete rows are named; the rows and positions retained and the price before are the exact
+    input's, never that union's.
     """
     label = _EMERGENCY_LABELS[rung]
     if cause == "output_exhaustion":
@@ -341,6 +494,11 @@ def emergency_address_view(
     before_sha = compaction.context_reclaim_transcript_sha256(messages)
     if str(request.transcript_sha256 or "") != before_sha:
         return messages, compaction._receipt("binding_mismatch", before_sha=before_sha)
+    measure = measure_candidate or (lambda rows: compaction._context_tokens_for_messages(rows, density))
+    if rung == "host_copies":
+        return _emergency_host_copies(messages, request, before_sha=before_sha, cause=cause, label=label, measure=measure,
+                                     drive_root=drive_root, task_id=task_id, replacing_host_kinds=replacing_host_kinds,
+                                     hand_over=hand_over)
     units = compaction.context_units(messages, scope="dialogue", trace_refs_by_tool_call_id=trace_refs,
                           measurement_density=density)
     protected = compaction.owner_protected_unit_ids(messages, units)
@@ -348,53 +506,23 @@ def emergency_address_view(
     tool_units = [u for u in units if compaction.unit_kind(messages, u) == "tool" and u.generation == 0]
     exposed = _exposed_units(messages, tool_units, observation or {})
     protected |= set() if rung == "chosen_bodies" else (fitting - exposed if release_shown_chosen else fitting)
-    obsolete = _obsolete_host_rows(messages) if rung == "host_copies" else set()
-    if rung == "host_copies" and replacing_host_kinds:
-        from ouroboros.context_budget import host_row_intact
-        obsolete.update(i for i, row in enumerate(messages)
-                        if row.get(HOST_CONTEXT_KIND_KEY) in replacing_host_kinds and host_row_intact(row))
-    first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
-    obsolete = {i for i in obsolete if i != first_user and not messages[i].get("function_call")
-                and compaction._plain_text(messages[i].get("content")) is not None}
     raw = [u for u in tool_units if u.unit_id not in protected]
     oversized = chosen_read_units(messages, raw) - fitting  # chosen bodies that alone exceed usable input
     if rung == "bodies":
         eligible = [u for u in raw if u.unit_id in exposed]
-    elif rung != "host_copies":
-        eligible = [u for u in raw if u.unit_id not in exposed and (u.unit_id in fitting) == (rung == "chosen_bodies")]
     else:
-        eligible = []
-    if not eligible and not obsolete:
+        eligible = [u for u in raw if u.unit_id not in exposed and (u.unit_id in fitting) == (rung == "chosen_bodies")]
+    if not eligible:
         return messages, compaction._receipt("no_eligible", before_sha=before_sha)
     fingerprint = compaction._sha256(compaction._canonical_bytes({"rung": rung, "transcript": before_sha,
-                                           "units": [u.unit_id for u in eligible], "host_positions": sorted(obsolete)}))
+                                           "units": [u.unit_id for u in eligible], "host_positions": []}))
     # One exact source write for the entire pass. This empty selection checkpoints the
     # original before materialization; only the receipt below names units actually removed.
     selection = _Selection((), fingerprint, 0)
     checkpoint_ref = compaction._persist_reclaim_checkpoint(messages, request, selection, drive_root=drive_root, task_id=task_id)
     if checkpoint_ref is None:
         return messages, compaction._receipt("checkpoint_failed", before_sha=before_sha, selection=selection)
-    measure = measure_candidate or (lambda rows: compaction._context_tokens_for_messages(rows, density))
     before_tokens = measure(messages)
-    if obsolete:
-        source = [messages[i] for i in sorted(obsolete)]
-        unit = compaction._unit_from_slice(source, 0, len(source) - 1, trace_refs_by_tool_call_id={},
-                                           measurement_density=density)
-        # This is the host record's identity, not a selectable unit of the original.
-        unit = replace(unit, unit_id=f"host-copies:{fingerprint}")
-        record, ref = compaction._capsule_message(unit,
-            f"{len(obsolete)} obsolete host rows replaced together; latest full snapshots retained.",
-            [compaction._part(unit.unit_id, unit.source_text)], checkpoint_ref, request,
-            retention="source_view", label=label, address={"checkpoint_ref": dict(checkpoint_ref)})
-        first = min(obsolete)
-        rebuilt = [record if i == first else row for i, row in enumerate(messages) if i == first or i not in obsolete]
-        reclaimed = before_tokens - measure(rebuilt)
-        return (rebuilt, compaction._receipt("applied", before_sha=before_sha,
-            after_sha=compaction.context_reclaim_transcript_sha256(rebuilt), selection=selection,
-            reclaimed_tokens=reclaimed, goal_reached=reclaimed >= request.reclaim_goal_tokens,
-            checkpoint_ref=checkpoint_ref, capsule_refs=[ref], source_refs=(checkpoint_ref,))
-        ) if reclaimed > 0 else (messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha,
-                                                             selection=selection, checkpoint_ref=checkpoint_ref))
     # Rebuild each cumulative prefix with the real checkpoint address. A complete unit
     # may overshoot the goal; later units remain raw once the final request has reclaimed it.
     groups: List[List[_AtomicUnit]] = []

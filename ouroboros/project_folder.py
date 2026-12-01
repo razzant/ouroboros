@@ -80,7 +80,8 @@ def _work(drive_root: Any, project_id: str) -> dict:
     roots and are not counted. ``observed`` false: the queue or the bindings could not be read, so
     nothing is counted."""
     from ouroboros.project_placement import keeps_own_resource, pending_placement
-    from ouroboros.projects_registry import _load_bindings, task_presentation_name
+    from ouroboros.projects_registry import task_presentation_name
+    from ouroboros.store_bindings import projection
     from ouroboros.queue_observation import load_queue_document
 
     kept, moved = 0, []
@@ -89,7 +90,7 @@ def _work(drive_root: Any, project_id: str) -> dict:
         document = load_queue_document(drive_root)
         if document.get("_snapshot_missing") or document.get("_snapshot_invalid"):
             return unknown  # no publication to read is not "no work"
-        bindings = _load_bindings(drive_root, strict=True)["bindings"]
+        bindings = projection(drive_root)
         for lane in ("running", "pending"):
             for item in document.get(lane) or []:
                 task = item.get("task") if isinstance(item, dict) else None
@@ -187,7 +188,7 @@ def view_outcome(drive_root: Any, project_id: Any, *, repo_dir: Any) -> dict:
 
 
 def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: str, actor: str, repo_dir: Any,
-                  path: str = "", note: str = "") -> dict:
+                  path: str = "", note: str = "", lock_wait_sec: float = 4.0) -> dict:
     """Record No folder (``clear``) or attach the existing durable folder ``path`` (``choose``).
 
     Answers ``{status: "changed", receipt, view}`` (``view`` None and ``view_error`` when the look after
@@ -197,7 +198,7 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
     ``changed`` (the row moved while this wrote). Nothing is written on a refusal. The folder is
     validated as an attach is: it exists, is no temporary host copy, and keeps Ouroboros's own
     repository and data apart; a folder the filesystem will not let it examine is invalid too.
-    ``actor`` is ``owner`` or ``ouroboros:<task id>``."""
+    ``actor`` is ``owner`` or ``ouroboros:<task id>``; ``lock_wait_sec`` bounds the wait for the registry writer."""
     from ouroboros.project_admission import ProjectAdmissionError, project_admission_basis
     from ouroboros.project_sources import TemporaryCopyRefused, validate_attach_path
     from ouroboros.projects_registry import update_project
@@ -231,7 +232,8 @@ def change_folder(drive_root: Any, project_id: Any, *, action: str, expected: st
     else:
         updates = {"no_folder": {"at": now, "by": actor}}
     try:
-        saved = update_project(drive_root, row["id"], admission_basis=project_admission_basis(row["id"], row), **updates)
+        saved = update_project(drive_root, row["id"], admission_basis=project_admission_basis(row["id"], row),
+                               lock_wait_sec=lock_wait_sec, **updates)
     except ProjectAdmissionError as exc:
         return _refused("changed", str(exc), folder_view(drive_root, row["id"], repo_dir=repo_dir))
     except TemporaryCopyRefused as exc:  # the writer's own durable-folder check has the last word

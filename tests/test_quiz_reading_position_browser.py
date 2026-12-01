@@ -394,8 +394,33 @@ def test_confirmation_keeps_the_signature_line_read_under_the_header(quiz_lab, b
     _receipt(card)
 
 
+# What a settled card leaves between its last drawn part and its time line (the held box, when one still stands, is no
+# part), beside what always lies there: the card's own bottom edge (padding, border, margin) and the time line's margin.
+# No empty chin is a gap of those alone.
+CHIN = """card => {
+    const time = card.closest('.chat-bubble').querySelector('.msg-time'), edge = getComputedStyle(card);
+    const parts = [...card.children].filter(n => n.getClientRects().length && !n.classList.contains('chat-settle-slot'));
+    return {slot: !!card.querySelector('.chat-settle-slot'), margin: parseFloat(getComputedStyle(time).marginTop)
+            + parseFloat(edge.paddingBottom) + parseFloat(edge.borderBottomWidth) + parseFloat(edge.marginBottom),
+        gap: time.getBoundingClientRect().top - parts[parts.length - 1].getBoundingClientRect().bottom};
+}"""
+# Until the card's held box is gone, each frame: the top of `observed`, the box's height and its running transitions.
+CLOSING = """([quiz, observed]) => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), card = feed.querySelector(`[data-quiz-id="${quiz}"]`);
+    const steps = [], node = feed.querySelector(observed);
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        steps.push({top: node.getBoundingClientRect().top, slot: slot && slot.getBoundingClientRect().height,
+            moving: slot ? slot.getAnimations().filter(a => a.playState === 'running').map(a => a.transitionProperty) : [],
+            end: feed.scrollHeight - feed.clientHeight - feed.scrollTop});
+        if ((slot || steps.length < 3) && steps.length < 240) requestAnimationFrame(look); else done(steps);
+    };
+    look();
+})"""
+
+
 @pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
-def test_short_answer_at_the_tail_never_clamps_the_reading_on_release(quiz_lab, browser_engine, tmp_path):
+def test_a_short_answer_at_the_tail_closes_its_box_smoothly_after_release(quiz_lab, browser_engine, tmp_path):
     page, source, frame, card = quiz_lab('short-tail', '2026-09-01T12:30:00Z', '', 'Which layout ships?')
     # Keep the composer geometry constant across the confirmation. Headless
     # focus does not bring up a real keyboard; the pane keeps its actual field.
@@ -403,14 +428,24 @@ def test_short_answer_at_the_tail_never_clamps_the_reading_on_release(quiz_lab, 
     _settle_composer(page, folded=False)
     _place(card, 'end')
     source.update(quiz_state='answered', answered_index=1, comment='')
-    trace = page.evaluate(GESTURE, ['reading-37', 'short-tail', -8, 3, frame, 0,
-                                   '[data-client-message-id="reading-37"] .message'])
-    (_evidence_dir(tmp_path) / f'short-tail-{browser_engine}.json').write_text(json.dumps(trace, indent=1), encoding='utf-8')
+    passage = '[data-client-message-id="reading-37"] .message'
+    trace = page.evaluate(GESTURE, ['reading-37', 'short-tail', -8, 3, frame, 0, passage])
+    closing = page.evaluate(CLOSING, ['short-tail', passage])
+    rested = card.evaluate(CHIN)
+    (_evidence_dir(tmp_path) / f'short-tail-{browser_engine}.json').write_text(
+        json.dumps({'touch': trace, 'closing': closing, 'rested': rested}, indent=1), encoding='utf-8')
     last_held = [step for step in trace if step['phase'] == 'held'][-1]
     assert last_held['passageVisible'] and last_held.get('chosen') == WINNER, trace
     assert trace[0]['st'] - last_held['st'] >= 12, trace
     assert all(step['band'] == trace[0]['band'] for step in trace), trace
-    assert max(abs(step['passage'] - last_held['passage']) for step in trace if step['phase'] == 'after-release') <= 2, trace
+    # The release moves nothing at once: the first frame after it still shows the passage where the finger left it.
+    assert abs(next(step for step in trace if step['phase'] == 'after-release')['passage'] - last_held['passage']) <= 2, trace
+    # At rest the box closes on the sheet curve, frame by frame. The feed's end comes down to meet the shorter card, so
+    # the passage above it only moves down, never back, and the card keeps no empty chin.
+    tops = [step['passage'] for step in trace if step['phase'] == 'after-release'] + [step['top'] for step in closing]
+    assert all(b >= a - 0.5 for a, b in zip(tops, tops[1:])), tops
+    assert len({round(top) for top in tops if last_held['passage'] + 1 < top < tops[-1] - 1}) >= 2, tops
+    assert not rested['slot'] and abs(rested['gap'] - rested['margin']) <= 1 and closing[-1]['end'] <= 2, (rested, closing)
     _screenshot(page, tmp_path, f'short-tail-{browser_engine}')
 
 
@@ -432,10 +467,14 @@ def test_dark_answer_keeps_the_next_option_where_it_was_during_the_touch(quiz_la
     # The record names itself at once, `Your choice` drawn as the chosen card's tab, which moved nothing above.
     expect(card.locator('.chat-quiz-option.chosen')).to_have_accessible_name(f'{WINNER} Your choice')
     expect(card.locator('.chat-quiz-option-chosen-cue')).to_be_visible()
-    opened = page.evaluate(OPEN_SLOT, ['dark-choice', 'below', '[data-client-message-id="reading-7"]'])
-    (_evidence_dir(tmp_path) / 'dark-choice.json').write_text(json.dumps({'touch': trace, 'opened': opened}, indent=1),
-                                                              encoding='utf-8')
-    assert not opened['held'] and max(abs(top - opened['tops'][0]) for top in opened['tops']) <= 2, opened
+    # At rest the answer field's box, shown below the options, closes to the record: what follows the card rises into
+    # it, the options read above it stay, and no empty chin is left.
+    closing = page.evaluate(CLOSING, ['dark-choice', selector])
+    rested = card.evaluate(CHIN)
+    (_evidence_dir(tmp_path) / 'dark-choice.json').write_text(
+        json.dumps({'touch': trace, 'closing': closing, 'rested': rested}, indent=1), encoding='utf-8')
+    assert max(abs(step['top'] - held[0]['passage']) for step in closing) <= 2, closing
+    assert not rested['slot'] and abs(rested['gap'] - rested['margin']) <= 1, rested
     card.evaluate("card => card.closest('.chat-bubble').scrollIntoView({block: 'center'})")
     expect(card.locator('.chat-quiz-option-chosen-cue')).to_be_visible()
     expect(card.locator('.chat-quiz-option.chosen')).to_have_accessible_name(f'{WINNER} Your choice')
@@ -577,6 +616,14 @@ LAST_LINE_SEEN = """card => new Promise(done => {
     look();
 })"""
 LAST_LINE_NOW = LAST_LINE_SEEN.replace('++frames > 60', 'true')
+# Long enough for the rest a gesture arms (two quiet frames) and a whole closing motion after it (--motion-close).
+QUIET = """() => new Promise(done => {
+    const close = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-close')) || 280;
+    const start = performance.now();
+    let frames = 0;
+    const tick = () => (++frames >= 12 && performance.now() - start >= 2 * close) ? done() : requestAnimationFrame(tick);
+    requestAnimationFrame(tick);
+})"""
 
 
 @pytest.mark.parametrize('quiz_lab', [0], indirect=True)
@@ -623,34 +670,71 @@ def test_a_long_receipt_on_a_feed_too_short_to_scroll_reads_to_its_end_by_keyboa
     (_evidence_dir(tmp_path) / f'short-receipt-{browser_engine}.json').write_text(
         json.dumps({'before': before, 'keyboard': keyed, 'wheel': wheeled}, indent=1), encoding='utf-8')
     assert reached, wheeled
+    # Read to its very end, the record is still longer than its box: a key pressed there (a rest follows it) and the
+    # closing motion's length after that rest leave the box holding it, its last line in view.
+    slot.evaluate('s => { s.scrollTop = s.scrollHeight; s.focus(); }')
+    page.keyboard.press('ArrowDown')
+    page.evaluate(QUIET)
+    rested = card.evaluate(SEEN)
+    (_evidence_dir(tmp_path) / f'short-receipt-{browser_engine}.json').write_text(
+        json.dumps({'before': before, 'keyboard': keyed, 'wheel': wheeled, 'rested': rested}, indent=1), encoding='utf-8')
+    assert rested['slot'] and card.evaluate(LAST_LINE_NOW), rested
     # Reading the record moves nothing around it: the question stands, the feed never scrolls.
-    assert {round(step['question']) for step in (before, keyed, wheeled)} == {round(before['question'])}, (before, keyed, wheeled)
-    assert {step['scroll'] for step in (before, keyed, wheeled)} == {before['scroll']}
+    steps = (before, keyed, wheeled, rested)
+    assert {round(step['question']) for step in steps} == {round(before['question'])}, steps
+    assert {step['scroll'] for step in steps} == {before['scroll']}
+
+
+# Sends `frame` on the page's socket and, from that same task on (the settlement's own write first), takes each frame's
+# top of the card's time line, its held box and that box's running transitions, until four frames after the box is gone.
+SETTLING = """([frame, quiz]) => new Promise(done => {
+    const card = document.querySelector(`#chat-messages [data-quiz-id="${quiz}"]`);
+    const time = card.closest('.chat-bubble').querySelector('.msg-time'), steps = [];
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        steps.push({state: card.dataset.state, time: time.getBoundingClientRect().top, slot: slot && slot.getBoundingClientRect().height,
+            moving: slot ? slot.getAnimations().filter(a => a.playState === 'running').map(a => a.transitionProperty) : []});
+    };
+    const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+    socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
+    look();
+    let gone = 0;
+    const next = () => { look(); gone += steps.at(-1).slot === null ? 1 : 0; if (gone < 4 && steps.length < 240) requestAnimationFrame(next); else done(steps); };
+    requestAnimationFrame(next);
+})"""
 
 
 @pytest.mark.parametrize('quiz_lab', [0], indirect=True)
-@pytest.mark.parametrize('browser_engine', ['webkit'])
-def test_a_no_comment_receipt_on_a_feed_too_short_to_scroll_keeps_the_field_box_and_moves_nothing(
-    quiz_lab, browser_engine, tmp_path,
-):
+@pytest.mark.parametrize('browser_engine,motion', [('webkit', 'smooth'), ('chromium', 'smooth'), ('webkit', 'reduce')])
+def test_a_no_comment_receipt_closes_the_field_box_at_rest_and_keeps_no_empty_chin(quiz_lab, browser_engine, motion, tmp_path):
     page, source, frame, card = quiz_lab('short-plain', '2026-09-01T12:30:00Z', '', 'Which layout ships?')
+    if motion == 'reduce':
+        page.emulate_media(reduced_motion='reduce')
     feed = page.locator(MAIN)
-    tail = f'{MAIN} .project-question .msg-time'
-    start = page.locator(tail).evaluate('n => n.getBoundingClientRect().top')
+    assert not feed.evaluate('f => f.scrollHeight > f.clientHeight + 1'), 'the feed is too short to scroll'
+    start = card.evaluate('n => n.closest(".chat-bubble").querySelector(".msg-time").getBoundingClientRect().top')
     field = card.locator('.chat-quiz-comment-box').evaluate('n => n.getBoundingClientRect().height')
+    gap = card.evaluate('n => parseFloat(getComputedStyle(n).rowGap)')
     source.update(quiz_state='answered', answered_index=1, comment='')
-    _emit_ws_frame(page, frame)
-    card.locator('.chat-quiz-option.chosen').wait_for()
-    page.wait_for_timeout(1500)  # several rests: on a feed that cannot scroll the box has nowhere to open unseen
-    held = {'field': field, 'slot': card.locator('.chat-settle-slot').evaluate('n => n.getBoundingClientRect().height'),
-            'text': card.locator('.chat-settle-slot').evaluate('n => n.innerText.trim()'),
-            'tail_moved': page.locator(tail).evaluate('n => n.getBoundingClientRect().top') - start,
-            'scrolls': feed.evaluate('f => f.scrollHeight > f.clientHeight + 1')}
-    (_evidence_dir(tmp_path) / 'short-plain.json').write_text(json.dumps(held, indent=1), encoding='utf-8')
-    _screenshot(page, tmp_path, 'short-plain-after')
-    # The field's box stays, empty, and nothing after it moves: the measured price of never moving a line read.
-    assert not held['scrolls'] and held['text'] == '' and abs(held['tail_moved']) <= 1, held
-    assert abs(held['slot'] - held['field']) <= 1, held
+    steps = page.evaluate(SETTLING, [frame, 'short-plain'])
+    rested = card.evaluate(CHIN)
+    (_evidence_dir(tmp_path) / f'short-plain-{browser_engine}-{motion}.json').write_text(
+        json.dumps({'start': start, 'field': field, 'gap': gap, 'steps': steps, 'rested': rested}, indent=1), encoding='utf-8')
+    _screenshot(page, tmp_path, f'short-plain-{browser_engine}-{motion}')
+    # Confirmed, the record takes the field's box at once: the settlement moves nothing.
+    confirmed = next(step for step in steps if step['state'] == 'answered')
+    assert abs(confirmed['time'] - start) <= 1 and abs(confirmed['slot'] - field) <= 1, steps[:3]
+    # At rest the box closes to the record (here none): what follows rises by the box and the gap it held, never back,
+    # and no empty chin stays.
+    times = [step['time'] for step in steps]
+    assert all(b <= a + 0.5 for a, b in zip(times, times[1:])), times
+    assert abs((start - times[-1]) - (field + gap)) <= 1 and not rested['slot'] and abs(rested['gap'] - rested['margin']) <= 1, \
+        (start, field, gap, steps[-1], rested)
+    between = {round(top) for top in times if times[-1] + 1 < top < start - 1}
+    if motion == 'smooth':  # on the sheet curve, frame by frame
+        assert len(between) >= 3 and any('height' in step['moving'] for step in steps), steps
+    else:  # reduced motion: at once, with no transition
+        assert not between and not any(step['moving'] for step in steps), steps
 
 
 # One short, newest question: keep its own line in view from the trusted tap onwards.
@@ -669,6 +753,18 @@ TAIL_SAMPLE = """card => {
         slot: box && {top: box.top, bottom: box.bottom, height: box.height,
             gap: parseFloat(getComputedStyle(card).rowGap)},
         focus: document.activeElement?.className || ''};
+}"""
+# Arms one TAIL_SAMPLE taken when the card's state turns answered: in the settlement's own task, before any rest.
+CONFIRMED_SAMPLE = """quiz => {
+    const card = document.querySelector(`#chat-messages [data-quiz-id="${quiz}"]`);
+    window.__quizConfirmed = new Promise(done => {
+        const seen = new MutationObserver(() => {
+            if (card.dataset.state !== 'answered') return;
+            seen.disconnect();
+            done((""" + TAIL_SAMPLE + """)(card));
+        });
+        seen.observe(card, {attributes: true, attributeFilter: ['data-state']});
+    });
 }"""
 
 
@@ -717,11 +813,13 @@ def test_tapping_the_latest_quiz_preserves_the_reading_line_through_confirmation
     save()
     assert evidence['beforeConfirmation']['gap'] <= 2 and evidence['beforeConfirmation']['phase'] == 'sending', evidence
     source.update(quiz_state='answered', answered_index=1, comment='')
+    page.evaluate(CONFIRMED_SAMPLE, 'tap-tail')  # the settlement's own write, sampled as it lands (before any rest)
     pending[0].fulfill(json={**frame, 'ok': True})
     expect(card.locator('.chat-quiz-option.chosen')).to_contain_text(WINNER)
-    evidence['confirmed'] = card.evaluate(TAIL_SAMPLE)
-    page.evaluate(_FRAMES)
+    evidence['confirmed'] = page.evaluate('window.__quizConfirmed')
+    evidence['closing'] = page.evaluate(CLOSING, ['tap-tail', line])
     evidence['rested'] = card.evaluate(TAIL_SAMPLE)
+    evidence['restedChin'] = card.evaluate(CHIN)
     _screenshot(page, tmp_path, f'{name}-rested')
     save()
 
@@ -755,9 +853,19 @@ def test_tapping_the_latest_quiz_preserves_the_reading_line_through_confirmation
     evidence['arrival'] = card.evaluate(TAIL_SAMPLE)
     save()
     assert evidence['arrival']['gap'] <= 2 and len(pending) == 1
-    for step in ('waiting', 'beforeConfirmation', 'confirmed', 'rested', 'reconnected'):
+    for step in ('waiting', 'beforeConfirmation', 'confirmed'):
         got = evidence[step]
         assert got['visible'] and abs(got['top'] - evidence['before']['top']) <= 2, (step, got, evidence['before'])
+    # At rest the answer field's box closes. The newest message keeps the feed's end, so the card's head comes down by
+    # the box and the gap it held, frame by frame and never back; no empty chin stays, and a reconnect moves nothing.
+    confirmed, rested, chin = evidence['confirmed'], evidence['rested'], evidence['restedChin']
+    tops = [step['top'] for step in evidence['closing']]
+    assert all(b >= a - 0.5 for a, b in zip(tops, tops[1:])), tops
+    closed = confirmed['slot']['height'] + confirmed['slot']['gap']
+    assert rested.get('slot') is None and rested['gap'] <= 2 and abs(rested['top'] - evidence['before']['top'] - closed) <= 2, \
+        (confirmed, rested)
+    assert not chin['slot'] and abs(chin['gap'] - chin['margin']) <= 1, chin
+    assert rested['visible'] and abs(evidence['reconnected']['top'] - rested['top']) <= 2, (rested, evidence['reconnected'])
     assert evidence['reconnected']['chosenVisible']
 
 
@@ -946,7 +1054,22 @@ _ROUTING_SAMPLE = """row => {
     const style = getComputedStyle(time), tr = time.getBoundingClientRect(), lr = line.getBoundingClientRect();
     return {band, time: tr.top, timeBottom: tr.bottom, margin: style.marginTop, lineHeight: style.lineHeight,
         line: lr.top, lineBottom: lr.bottom, words: line.textContent,
-        slot: !!row.querySelector('.chat-settle-slot'), scroll: feed.scrollTop};
+        slot: !!row.querySelector('.chat-settle-slot'), scroll: feed.scrollTop,
+        receipt: row.querySelector('.msg-routing-annotation')?.getBoundingClientRect().bottom ?? null};
+}"""
+# Sends `frame` on the page's socket and samples the row in the settlement's own task, as soon as a held box or the
+# receipt stands in it (a receipt without a box samples `slot: false`), into `window.__routed` for a bounded wait.
+_ROUTED = """([frame, id]) => {
+    const row = document.querySelector(`[data-client-message-id="${id}"]`);
+    window.__routed = null;
+    const seen = new MutationObserver(() => {
+        if (!row.querySelector('.chat-settle-slot, .msg-routing-annotation')) return;
+        seen.disconnect();
+        window.__routed = (""" + _ROUTING_SAMPLE + """)(row);
+    });
+    seen.observe(row, {childList: true, subtree: true});
+    const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+    socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
 }"""
 
 
@@ -972,20 +1095,173 @@ def test_routing_receipt_keeps_its_message_time_while_the_visible_picker_settles
     _place(picker, 'end')
     samples = {'before': row.evaluate(_ROUTING_SAMPLE)}
     _screenshot(page, tmp_path, f'routing-time-{browser_engine}-before')
-    _emit_ws_frame(page, {**frame, 'status': 'delivered', 'action': 'steer_task', 'target': 't1',
-                          'target_label': 'Fix the pane'})
-    expect(row.locator('.chat-settle-slot .msg-routing-annotation')).to_contain_text('Fix the pane')
+    page.evaluate(_ROUTED, [{**frame, 'status': 'delivered', 'action': 'steer_task', 'target': 't1',
+                             'target_label': 'Fix the pane'}, 'routing-time'])
+    page.wait_for_function('() => window.__routed')
+    samples['confirmed'] = page.evaluate('() => window.__routed')
+    expect(row.locator('.msg-routing-annotation')).to_contain_text('Fix the pane')
+    # At rest the picker's box closes to the receipt: the newest row keeps the feed's end and its time line, so its own
+    # line comes down by the box's empty rest and no empty chin stays above the time.
+    expect(row.locator('.chat-settle-slot')).to_have_count(0)
     page.evaluate(_FRAMES)
-    samples['confirmed'] = row.evaluate(_ROUTING_SAMPLE)
-    _screenshot(page, tmp_path, f'routing-time-{browser_engine}-confirmed')
-    # Leave the whole receipt below the read band in one deliberate move; only then can its holder open.
+    samples['rested'] = row.evaluate(_ROUTING_SAMPLE)
+    _screenshot(page, tmp_path, f'routing-time-{browser_engine}-rested')
+    # Leave the whole receipt below the read band in one deliberate move: it stays open, as it is.
     assert row.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
     expect(row.locator('.chat-settle-slot')).to_have_count(0)
     samples['released'] = row.evaluate(_ROUTING_SAMPLE)
     expect(row.locator('.msg-routing-annotation')).to_contain_text('Fix the pane')
     (_evidence_dir(tmp_path) / f'routing-time-{browser_engine}.json').write_text(json.dumps(samples, indent=2))
-    before, after = samples['before'], samples['confirmed']
+    before, after, rested = samples['before'], samples['confirmed'], samples['rested']
     assert before['band']['top'] <= min(before['line'], before['time'])
     assert max(before['lineBottom'], before['timeBottom']) <= before['band']['bottom']
-    assert abs(after['time'] - before['time']) <= 2 and abs(after['line'] - before['line']) <= 2, samples
+    assert after['slot'] and abs(after['time'] - before['time']) <= 2 and abs(after['line'] - before['line']) <= 2, samples
+    assert not rested['slot'] and abs(rested['time'] - before['time']) <= 2 and rested['line'] > before['line'] + 8, samples
+    assert abs(rested['time'] - rested['receipt'] - float(rested['margin'].removesuffix('px'))) <= 1, samples
     assert len({(step['margin'], step['lineHeight']) for step in samples.values()}) == 1, samples
+
+
+LATE_ANSWER = '\n'.join(f'{n:02d}. A later line of the full answer, read after the choice.' for n in range(1, 41))
+# Sends the settlement `frame` on the page's socket and answers, in the settlement's own task, the held box's block
+# (null once the card shows answered with no box held), so the box's later closing is not mistaken for it.
+SETTLE_HOLDING = """([frame, quiz]) => new Promise(done => {
+    const card = document.querySelector(`#chat-messages [data-quiz-id="${quiz}"]`);
+    const seen = new MutationObserver(() => {
+        const slot = card.querySelector('.chat-settle-slot');
+        if (!slot && card.dataset.state !== 'answered') return;
+        seen.disconnect();
+        done(slot ? slot.style.getPropertyValue('--settle-slot-block') : null);
+    });
+    seen.observe(card, {childList: true, subtree: true, attributes: true, attributeFilter: ['data-state']});
+    const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+    socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
+})"""
+# In the first frame the card's held box is seen closing (a running height transition): with `by`, the reader scrolls
+# on that far (a wheel), and the full answer `late` arrives on the page's socket. Answers the box's height then.
+LATE_IN_CLOSE = """([quiz, late, by]) => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), card = feed.querySelector(`[data-quiz-id="${quiz}"]`);
+    let frames = 0;
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        if (slot?.getAnimations().some(a => a.transitionProperty === 'height' && a.playState === 'running')) {
+            if (by) {
+                feed.dispatchEvent(new WheelEvent('wheel', {deltaY: by, bubbles: true}));
+                feed.scrollTop += by;
+            }
+            const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+            socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(late)}));
+            done(slot.getBoundingClientRect().height);
+        } else if (++frames < 240) requestAnimationFrame(look); else done(null);
+    };
+    look();
+})"""
+# Each frame until the box has grown back to `block` and rested (or is gone) for four frames: the feed's distance from
+# its end. With `away`, the reader turns back up (a wheel, 240px) in the first frame the box is seen growing back.
+REGROWING = """([quiz, block, away]) => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), card = feed.querySelector(`[data-quiz-id="${quiz}"]`);
+    const steps = [];
+    let turned = !away, still = 0;
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        const back = !!slot && slot.style.getPropertyValue('--settle-slot-block') === block;
+        const running = !!slot?.getAnimations().some(a => a.playState === 'running');
+        steps.push({height: slot ? slot.getBoundingClientRect().height : null, back, running,
+            end: feed.scrollHeight - feed.clientHeight - feed.scrollTop});
+        if (!turned && back && running) {
+            turned = true;
+            feed.dispatchEvent(new WheelEvent('wheel', {deltaY: -240, bubbles: true}));
+            feed.scrollTop -= 240;
+        }
+        still = (back || !slot) && !running ? still + 1 : 0;
+        if (still < 4 && steps.length < 360) requestAnimationFrame(look); else done(steps);
+    };
+    look();
+})"""
+# The newest message's place: the feed's distance from its end, the composer's top and the given row's box.
+NEXT_ROW = """id => {
+    const feed = document.querySelector('#chat-messages'), room = feed.closest('#page-chat');
+    const row = feed.querySelector(`[data-client-message-id="${id}"]`)?.getBoundingClientRect();
+    return {end: feed.scrollHeight - feed.clientHeight - feed.scrollTop, scroll: feed.scrollTop,
+        composer: room.querySelector('#chat-input-area').getBoundingClientRect().top,
+        row: row ? {top: row.top, bottom: row.bottom} : null};
+}"""
+
+
+@pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
+@pytest.mark.parametrize('reader', ['follows', 'turns-back'])
+def test_a_full_answer_outgrowing_the_closing_box_keeps_the_newest_message_followed(quiz_lab, browser_engine, reader, tmp_path):
+    page, source, frame, card = quiz_lab('late-tail', '2026-09-01T12:30:00Z', '', 'Which layout ships?')
+    _settle_composer(page, folded=False)
+    _place(card, 'end')
+    source.update(quiz_state='answered', answered_index=1)  # no words in the census: only the live frames carry them
+    held = page.evaluate(SETTLE_HOLDING, [frame, 'late-tail'])
+    assert held, 'the answer field gave its box to the record'
+    # While the empty box closes, the full answer arrives: longer than the box, it takes the held box back.
+    caught = page.evaluate(LATE_IN_CLOSE, ['late-tail', {**frame, 'comment': LATE_ANSWER}, 0])
+    steps = page.evaluate(REGROWING, ['late-tail', held, reader == 'turns-back'])
+    before = page.evaluate(NEXT_ROW, 'late-tail-next')
+    question = card.locator('.chat-quiz-question').evaluate('n => n.getBoundingClientRect().top')
+    _emit_ws_frame(page, {'type': 'chat', 'role': 'user', 'chat_id': 1, 'content': 'The next note in Main.',
+                          'ts': '2026-09-01T12:31:00Z', 'client_message_id': 'late-tail-next',
+                          'sender_session_id': 'other-tab'})
+    page.get_by_text('The next note in Main.', exact=True).wait_for()
+    page.evaluate(_FRAMES)
+    after = page.evaluate(NEXT_ROW, 'late-tail-next')
+    moved = card.locator('.chat-quiz-question').evaluate('n => n.getBoundingClientRect().top') - question
+    _screenshot(page, tmp_path, f'late-tail-{reader}-{browser_engine}')
+    (_evidence_dir(tmp_path) / f'late-tail-{reader}-{browser_engine}.json').write_text(json.dumps(
+        {'held': held, 'caught': caught, 'steps': steps, 'before': before, 'after': after, 'moved': moved}, indent=1),
+        encoding='utf-8')
+    assert caught is not None and any(step['back'] and step['running'] for step in steps), (caught, steps[:8])
+    if reader == 'follows':
+        # The reader never left the newest message: the box grew back at the feed's end, the end followed it, and the
+        # next message lands in view above the composer.
+        assert steps[-1]['end'] <= 2 and before['end'] <= 2, (steps[-6:], before)
+        assert after['end'] <= 2 and after['row']['bottom'] <= after['composer'] + 1, after
+    else:
+        # The reader turned back up while it grew: the follow is his to end, so the next message changes nothing read.
+        assert before['end'] > 48 and after['end'] > 48 and abs(moved) <= 2, (before, after, moved)
+
+
+# Each frame until the card's held box is gone (and eight frames more): the top of the first bubble after the card that
+# stands in the read band, the box's height and whether it is moving.
+READ_PAST = """quiz => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), card = feed.querySelector(`[data-quiz-id="${quiz}"]`);
+    const band = (""" + BAND + """)(feed), steps = [];
+    const row = [...feed.querySelectorAll('.chat-bubble')].find(b => !b.contains(card) && b.getBoundingClientRect().top >= band.top);
+    let gone = 0;
+    const look = () => {
+        const slot = card.querySelector('.chat-settle-slot');
+        steps.push({top: row.getBoundingClientRect().top, height: slot ? slot.getBoundingClientRect().height : null,
+            running: !!slot?.getAnimations().some(a => a.playState === 'running')});
+        gone += slot ? 0 : 1;
+        if (gone < 8 && steps.length < 360) requestAnimationFrame(look); else done(steps);
+    };
+    look();
+})"""
+
+
+@pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
+def test_a_box_whose_answer_grows_while_it_closes_opens_unseen_once_read_past(quiz_lab, browser_engine, tmp_path):
+    page, source, frame, card = quiz_lab('late-above', '2026-09-01T11:20:30Z', '', 'Which layout ships?')
+    _settle_composer(page, folded=False)
+    _place(card, 360)  # the card shows in the read band, the rows after it below
+    source.update(quiz_state='answered', answered_index=1)  # no words in the census: only the live frames carry them
+    held = page.evaluate(SETTLE_HOLDING, [frame, 'late-above'])
+    assert held, 'the answer field gave its box to the record'
+    # While the empty box closes, the reader reads on until the card has left the band above, and the full answer
+    # arrives: longer than the box, the record no longer fits what the box closed to.
+    by = card.evaluate("""card => { const feed = card.closest('#chat-messages'), band = (""" + BAND + """)(feed);
+        return Math.ceil(card.closest('.chat-bubble').getBoundingClientRect().bottom - band.top + 40); }""")
+    caught = page.evaluate(LATE_IN_CLOSE, ['late-above', {**frame, 'comment': LATE_ANSWER}, by])
+    steps = page.evaluate(READ_PAST, 'late-above')
+    _screenshot(page, tmp_path, f'late-above-{browser_engine}')
+    (_evidence_dir(tmp_path) / f'late-above-{browser_engine}.json').write_text(
+        json.dumps({'held': held, 'by': by, 'caught': caught, 'steps': steps}, indent=1), encoding='utf-8')
+    assert caught is not None, steps[:4]
+    # From the frame the closing has ended above the band, what the reader reads stays where it is: the box never grows
+    # back up there, and it opens there unseen.
+    start = next(i for i, step in enumerate(steps) if step['height'] is None or (step['height'] <= 1 and not step['running']))
+    after = steps[start:]
+    assert all(abs(step['top'] - after[0]['top']) <= 2 for step in after), (start, after)
+    assert all(step['height'] is None or step['height'] <= 1 for step in after) and after[-1]['height'] is None, after

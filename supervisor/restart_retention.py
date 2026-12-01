@@ -62,10 +62,12 @@ def exact_pause_row(task: Any) -> bool:
 def conserve_unreadable_pending(task: dict) -> bool:
     """Live and restored saved work survives a failed result observation under its own hold."""
     from ouroboros.project_admission import hold_unreadable_result
+    from ouroboros.work_stop import hold_fact
 
-    # Saved pauses already have their locator/hold; Project work needs
-    # its verification hold installed by the unreadable-result rule.
-    return bool(exact_pause_row(task) or hold_unreadable_result(task) or task.get("_owner_wait_resume"))
+    # An app-stopped working checkpoint already has a hold. An unreadable result
+    # keeps it there for a later verified Resume, never a failed terminalization.
+    return bool(exact_pause_row(task) or hold_unreadable_result(task) or task.get("_owner_wait_resume")
+                or (isinstance(task.get("_working_recovery"), dict) and (hold_fact(task) or {}).get("door") == "app_stop"))
 
 
 def saved_sleep_hold_reason(result_root: Any, *, owner_restart: bool = False) -> str:

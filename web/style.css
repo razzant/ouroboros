@@ -239,7 +239,6 @@ html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(.chat-pa
     --nav-row-h: 44px;       /* a place: Main Chat */
     --nav-item-h: 32px;      /* a Project row */
     --nav-control-h: 28px;   /* a row's ⋯ and the header's + */
-    --nav-kebab-w: var(--nav-control-h);  /* the column a Project row's ⋯ takes (none on touch: a long press opens it) */
     --sidebar-top: var(--space-4);  /* the head's and the rail's first line: a band, a safe area or a host row adds to it */
     --sidebar-h: var(--vvh);
     --nav-rail-row: var(--touch-target-min);  /* a place in the rail: 36px for a mouse, the touch minimum for a finger */
@@ -704,15 +703,15 @@ html[data-layout="stack"] .resize-handle { display: none; }
 
 /* Main's place is this Ouroboros's own card in its voice colour (owner 12.11, the fifth round; DESIGN principle 3:
    each voice colours its own objects): its picture with its dot, its name with a quiet "Main Chat" (the place it opens), Main's
-   count and its room's mark in the Project rows' mark column, and under them what Main is doing now across the
-   card's width; nothing under them while it rests, so the card is one line tall then. As the chosen place it takes
-   the crimson tone; anywhere else it rests in the voice's calm note tint, so one place reads chosen (owner 27.11.2026). */
+   count and its room's mark on the Project rows' end line, with their insets, and under them what Main is doing now.
+   On a narrow card the work takes the place label's line. As the chosen place it takes the crimson tone; anywhere
+   else it rests in the voice's calm note tint, so one place reads chosen (owner 27.11.2026). */
 .nav-ouro {
     flex: 0 0 auto;
     min-height: 56px;
     gap: var(--space-3);
     padding-block: var(--space-2);
-    padding-inline: var(--space-2) calc(var(--nav-kebab-w) + var(--space-1) + 1px);
+    padding-inline: var(--space-2) var(--space-3);
     border-radius: var(--radius-object);
     --nav-ouro-fill: var(--voice-ouroboros-note);  /* the card's fill, named once: the picture's dot is ringed in it */
     background: var(--nav-ouro-fill);
@@ -769,31 +768,60 @@ html[data-layout="stack"] .resize-handle { display: none; }
     font-weight: 600;
     line-height: 20px;
 }
-/* The room's name stays readable. A narrow card puts it below Ouroboros's name, leaving the count and mark at the end. */
+/* The room's name keeps a row label's one line wherever it stands (C1, owner 28.11): its words never take a line of
+   their own under the name, so the card is as tall at rest as while Main works whatever the count or the language
+   (99+, a long translation); only a line too short for them ends them with an ellipsis, its name for readers whole. A
+   narrow card puts it below Ouroboros's name, leaving the count and mark at the end. */
 .nav-ouro-line1 > .nav-row-label {
     flex: 1 1 auto;
-    white-space: normal;
-    overflow: visible;
     color: var(--text-meta);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-/* The name, Main Chat, count and mark need 200px of text room, after the avatar and menu inset.
-   The phone's 293px drawer has that room; 282px and 270px columns need the second line. */
+/* The name, Main Chat, count and mark need 200px of text room, after the avatar and the card's insets. A narrower card
+   puts Main Chat on a second line, which what Main is doing takes over while there is something (DESIGN §10
+   "Navigation"): the card stays two lines whatever Main does, its second line where it was, and Main Chat stays in its
+   name for readers, out of the flow as `.nav-row-words`. The card's text holds that fact for the line it lays out. */
+.nav-ouro-text:has(> .nav-ouro-work:not([hidden])) {
+    --nav-ouro-place: absolute;
+    --nav-ouro-place-size: 1px;
+    --nav-ouro-place-clip: inset(50%);
+}
 @container ourocard (max-width: 200px) {
-    .nav-ouro-line1 { flex-wrap: wrap; row-gap: 0; }
+    .nav-ouro-line1 { flex-wrap: wrap; row-gap: 1px; }  /* the text's own gap above what Main is doing */
     /* A wide system face or 99+ leaves less room for the name, never a new line for the mark. */
     .nav-ouro-name { flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .nav-ouro-line1 > .nav-row-label { order: 4; flex-basis: 100%; }
+    .nav-ouro-line1 > .nav-row-label {
+        order: 4;
+        flex-basis: 100%;
+        position: var(--nav-ouro-place, static);
+        width: var(--nav-ouro-place-size, auto);
+        height: var(--nav-ouro-place-size, auto);
+        clip-path: var(--nav-ouro-place-clip, none);
+    }
 }
-/* the count stands just before the mark, a step before it, and the mark keeps the rows' own column */
+/* A count asks more of that first line: 99+, the widest, leaves Main Chat no room beside the name below 220px of text,
+   so a card with a count puts it under the name from there, as a narrower card does; one without keeps it beside. */
+@container ourocard (max-width: 220px) {
+    .nav-ouro-line1:has(> .unread-badge) { flex-wrap: wrap; row-gap: 1px; }
+    .nav-ouro-name:has(~ .unread-badge) { flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .nav-ouro-line1 > .nav-row-label:has(~ .unread-badge) {
+        order: 4;
+        flex-basis: 100%;
+        position: var(--nav-ouro-place, static);
+        width: var(--nav-ouro-place-size, auto);
+        height: var(--nav-ouro-place-size, auto);
+        clip-path: var(--nav-ouro-place-clip, none);
+    }
+}
+/* the count stands just before the mark, a step before it, and the mark ends on the rows' end line */
 .nav-ouro-line1 > .unread-badge { order: 2; margin-inline-end: var(--space-1); }
 .nav-ouro-line1 > .nav-mark-slot {
     order: 3;
     flex: 0 0 18px;
     display: inline-flex;
     align-items: center;
-    justify-content: center;  /* a one-dot shape sits where a Project row's does, mid-column */
+    justify-content: flex-end;  /* every shape ends where a Project row's time and mark end */
 }
 .nav-ouro-work {
     overflow: hidden;
@@ -2175,14 +2203,14 @@ html[data-layout="stack"] .chat-find {
     inset-inline: var(--pill-padding-x);
     bottom: var(--space-1);
     height: 2px;
-    border-radius: 1px;
+    border-radius: var(--pill-radius);
     background: var(--status-neutral-bg);
     overflow: hidden;
 }
 
 .chat-budget-bar-fill {
     height: 100%;
-    border-radius: 1px;
+    border-radius: var(--pill-radius);
     background: var(--text-meta);
     transition: width 0.4s ease;
     width: var(--budget-fill, 0);
@@ -2366,16 +2394,25 @@ html[data-layout="stack"] .chat-find {
    in the room (100% is the room's width wherever the inset is used, never the window's). The feed still spans the room,
    scrolling in the margins with its scrollbar at the room's edge inside the inset: WebKit and Chromium draw it at the
    feed's inline end (measured, in both directions), where its rows give back the lane chat.js measures
-   (--chat-feed-lane, none where scrollbars overlay the page). On a phone every room keeps the stack's smaller inset, so
-   its bar keeps every control at the touch minimum, and a lane wider than it (a classic 15-17 px bar) widens it to the
-   lane and a little air; a wider Project's adds the lane, so its focus corners keep their gutter beside the scrollbar
-   (§3 Focus). */
+   (--chat-feed-lane, none where scrollbars overlay the page). On a phone a room keeps the stack's smaller inset, so its
+   bar keeps every control at the touch minimum: Main's 12 px, a Project's 14 px (its focus corners stand 11 px out from
+   the rows and keep 3 px from the screen's edge), and Main's 12 px on a screen under 360 px, where the touch minimum wins
+   over the corners' clearance; a lane wider than that (a classic 15-17 px bar) widens it to the lane and a little air.
+   A wider Project's adds the lane, so its corners keep their gutter beside the scrollbar (§3 Focus). */
 :is(#page-chat, .project-panel, .chat-instance-panel) {
     --room-gutter: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
         calc((100% - var(--room-reading-width)) / 2));
 }
-html[data-layout="stack"] :is(#page-chat, .project-panel, .chat-instance-panel) {
+html[data-layout="stack"] #page-chat {
     --room-inset: var(--space-3);
+}
+html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
+    --room-inset: calc(var(--space-3) + 2px);
+}
+@media (max-width: 359.98px) {
+    html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
+        --room-inset: var(--space-3);
+    }
 }
 :is(.project-panel, .chat-instance-panel) {
     --room-inset: calc(var(--space-4) + var(--chat-feed-lane, 0px));
@@ -2692,7 +2729,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .skill-review-summary-main {
     color: var(--status-warn-fg);
-    font-weight: 650;
+    font-weight: 600;
 }
 
 .skill-review-summary-side {
@@ -2714,7 +2751,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .skill-review-toggle-label {
     flex-shrink: 0;
     color: var(--system-sender);
-    font-weight: 650;
+    font-weight: 600;
 }
 
 .skill-review-full {
@@ -5189,6 +5226,49 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     font-size: var(--type-meta);
     font-weight: 500;
 }
+/* An engine named where it matters (computers.js): the monitor for This Mac, the one server glyph for an engine on a
+   server, then its name, at the text's own size and ink. */
+/* An engine that is not built yet (Settings › Claudexor engines, Soon): read in full in the secondary ink, never faded,
+   no chevron, hover or press (DESIGN principle 5). */
+.settings-head[data-engine-soon] .settings-head-soon { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); }
+.computer-mark { display: inline-flex; align-items: center; gap: 3px; min-width: 0; white-space: nowrap; }
+.computer-mark-glyph { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
+.computer-mark-name { overflow: hidden; text-overflow: ellipsis; }
+/* After the model capsule's value, as its tier stands (`gpt-6.2-astra · build-box`), in the value's ink: folded to
+   glyphs the row still says where, and a value cap ellipsizes its name like a value. Open, the strip takes its room. */
+.chat-capsule-computer { display: inline-flex; align-items: center; gap: 3px; min-width: 0; margin-inline: calc(-1 * var(--space-2)) var(--space-3); color: var(--text-meta); }
+.chat-capsule-computer[hidden], .chat-capsule[data-open="true"] .chat-capsule-computer { display: none; }
+.chat-capsule-computer .computer-mark-glyph { color: inherit; }
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-computer .computer-mark-name { max-width: var(--capsule-value-cap); }
+.chat-capsule-sep { margin-inline-end: var(--space-1); color: var(--text-disabled); }
+
+/* A helper session on another computer (remote_sessions.js): the card's line while something is not confirmed — the
+   unconfirmed ring and its word, never colour alone — and its Details. */
+.remote-session-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0;
+    color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.remote-session-chip { display: inline-flex; align-items: center; gap: var(--space-1); }
+.remote-session-words { min-width: 0; overflow-wrap: anywhere; }
+.remote-session-line > .btn { margin-inline-start: auto; }
+.remote-session-facts .ui-segment-group { margin-block: 2px var(--space-1); }
+.remote-session-note { display: block; color: var(--text-meta); }
+.remote-session-files { margin: 0; padding: 0; list-style: none; }
+/* Each delegated row's own computer, once one of the card's sessions runs on another computer. */
+.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); }
+/* Under the room's bar, in flow (Main's note reserves its height; a Project's status bar is in the column): the
+   product's floating surface, the computer's glyph, the line, Check at its end. */
+.remote-outage { display: flex; flex-direction: column; gap: var(--space-1); }
+.chat-page-note > .remote-outage { display: flex; }
+.chat-panel-statusbar > .remote-outage {
+    flex: 1 1 100%;
+    padding: 6px 12px;
+    border-radius: var(--radius-inner);
+    background: var(--surface-float);
+    box-shadow: var(--elev-rest);
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+}
+.remote-outage-line { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-size: var(--type-meta); line-height: var(--line-meta); }
+.remote-outage-line > .btn { flex: 0 0 auto; margin-inline-start: auto; }
 
 /* Mount points (empty and hidden until a control fills them): the dictation mic between the field and Send, and
    contributed chips after the room's capsules on their one line. The host capsules keep priority: the chips slot
@@ -6764,7 +6844,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-meter-action[data-costs-consciousness] > svg { transform: rotate(-90deg); }  /* the set's chevron points down */
 .costs-meter-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--space-4); }
 .costs-meter-figure { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); min-width: 0; font-variant-numeric: tabular-nums; }
-.costs-meter-figure > b { color: var(--text-primary); font-size: var(--type-page); line-height: var(--line-title); font-weight: 650; }
+.costs-meter-figure > b { color: var(--text-primary); font-size: var(--type-page); line-height: var(--line-title); font-weight: 600; }
 .costs-meter-figure > span { color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .costs-meter-left { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; font-variant-numeric: tabular-nums; }
 .costs-meter-note { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); text-wrap: pretty; }
@@ -6874,7 +6954,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-rooms-status:empty, .costs-rooms-note:empty, .costs-rooms-days:empty { display: none; }
 .costs-rooms-total { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); font-variant-numeric: tabular-nums; }
 .costs-rooms-total[hidden] { display: none; }
-.costs-rooms-total > b { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 650; }
+.costs-rooms-total > b { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; }
 .costs-rooms-days { display: grid; margin: 0; padding: 0; list-style: none; }
 /* One scale: every row shares the columns (the amount's own width never narrows its bar), so equal sums draw equal bars. */
 .costs-room-day { display: grid; grid-template-columns: minmax(6.5rem, 9rem) minmax(0, 1fr) minmax(9rem, 32%); align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; padding: var(--space-2) 0; border-bottom: 1px solid rgba(var(--neutral-rgb), 0.04); }
@@ -6960,7 +7040,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     color: var(--text-primary);
     font-size: var(--type-section);
     line-height: var(--line-title);
-    font-weight: 650;
+    font-weight: 600;
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
@@ -6990,10 +7070,11 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 :is(.storage-bar-seg, .storage-key)[data-group="temporary"] { background: var(--status-warn-fg); }
 :is(.storage-bar-seg, .storage-key)[data-group="other"] { background: var(--text-secondary); }
 
-/* The deleted projects' fold: a head row (name · size · growth) over its places. */
+/* The deleted projects' fold: a head row (its name, then its one fact at the end) over its places. */
 .storage-group { padding: var(--space-3) 0; border-top: 1px solid var(--divider); }
 .storage-group:first-child { border-top: 0; }
-.storage-group-head,
+.storage-group-head { display: flex; align-items: baseline; gap: var(--space-2); }
+.storage-group-head > .storage-group-label { flex: 1 1 auto; }
 .storage-place {
     display: grid;
     grid-template-columns: 8px minmax(0, 1fr) auto minmax(56px, auto);
@@ -7002,14 +7083,14 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     align-items: baseline;
 }
 .storage-group-head > .storage-key { grid-column: 1; grid-row: 1; align-self: center; }
-.storage-group-label { grid-column: 2; min-width: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 650; overflow-wrap: anywhere; }
+.storage-group-label { grid-column: 2; min-width: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; overflow-wrap: anywhere; }
 .storage-place-size { grid-column: 3; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); text-align: end; white-space: nowrap; }
 .storage-place-delta { grid-column: 4; text-align: end; white-space: nowrap; }
 .storage-place-why,
 .storage-place-split,
 .storage-place-remover { grid-column: 2 / -1; }
 .storage-place-why { overflow-wrap: anywhere; }  /* the server's reason can name an unbroken absolute path */
-.storage-group-places { display: grid; margin: var(--space-2) 0 0 calc(8px + var(--space-2)); padding: 0; list-style: none; }
+.storage-group-places { display: grid; margin: var(--space-2) 0 0; padding: 0; list-style: none; }
 .storage-place.is-member { grid-template-columns: minmax(0, 1fr) auto minmax(56px, auto); padding-block: var(--space-2); border-top: 1px solid var(--divider); }
 .storage-group-places > .storage-place:first-child { border-top: 0; }
 /* A group folds under its head and one line; the caret is drawn because the row's own layout drops the native marker. */
@@ -7032,7 +7113,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-group-fold[open] > summary::after { transform: rotate(45deg); }
 .storage-group-fold > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
-.storage-group-said { display: block; margin: 2px 0 0 calc(8px + var(--space-2)); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.storage-group-said { display: block; margin: 2px 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .storage-group-open { margin-top: var(--space-2); }
 .storage-group-open > .storage-group-places { margin-top: 0; }
 .storage-place-label { grid-column: 1; min-width: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 500; overflow-wrap: anywhere; }
@@ -7046,9 +7127,10 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .storage-parts-rest { justify-content: flex-start; }
 
 /* The fold of deleted projects' folders under the five groups. Everything else it uses is Storage's own.
-   No key dot and a lighter name: it is not one of the bar's five shares. */
+   No key dot and a lighter name: it is not one of the bar's five shares. Not a folder and not a tray, it starts at the
+   card's own edge as Folders and This disk: do, a step under the trays. */
 .storage-deleted-label { font-weight: 500; }
-.storage-deleted-open { margin-left: calc(8px + var(--space-2)); }
+.storage-folders + .storage-deleted { margin-top: var(--space-3); }
 .storage-deleted-open .storage-group-places { margin: 0; }
 .storage-deleted-open > .storage-meta:first-child { margin-top: 0; }
 .storage-deleted-never { margin-top: var(--space-3); }
@@ -7123,7 +7205,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .storage-free-paths :is(.storage-largest-name.storage-free-path, .storage-largest-size) { font-size: var(--type-meta); line-height: var(--line-meta); }
 .storage-largest-item > .storage-free-why { grid-column: 1 / -1; }  /* a proposed file's role and loss, under its path */
 .storage-free-paths .storage-largest-size { color: var(--text-meta); }
-.storage-free-sub { margin: var(--space-3) 0 0; color: var(--text-primary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 650; }
+.storage-free-sub { margin: var(--space-3) 0 0; color: var(--text-primary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
 .storage-free-picks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin-top: var(--space-2); }
 .storage-free-picks > .storage-meta { margin: 0 auto 0 0; }
 
@@ -7142,8 +7224,6 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 @media (max-width: 640px) {
     .storage-actions { flex-direction: column; align-items: stretch; }
     .storage-actions > .btn { width: 100%; }
-    .storage-group-head { grid-template-columns: 8px minmax(0, 1fr) auto; }
-    .storage-group-head > .storage-place-delta { grid-column: 2 / -1; text-align: start; }
     .storage-place.is-member { grid-template-columns: minmax(0, 1fr) auto; }
     .storage-place.is-member > .storage-place-delta { grid-column: 1 / -1; text-align: start; }
     .storage-free-groups.is-single > .storage-free-group { grid-template-columns: minmax(0, 1fr) auto; }
@@ -7154,23 +7234,28 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .storage-legend { display:flex; flex-wrap:wrap; gap:2px var(--space-4); margin:var(--space-2) 0 0; padding:0; list-style:none; color:var(--text-meta); font-size:var(--type-meta); line-height:var(--line-meta); }
 .storage-legend > li { display:inline-flex; align-items:center; gap:6px; }
 .storage-legend b { color:var(--text-primary); font-weight:600; font-variant-numeric:tabular-nums; }
-.storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:var(--space-5); margin-top:var(--space-2); }
-.storage-folders > ul { padding:0; margin:0; list-style:none; }
-.storage-folder { border-top:1px solid var(--divider); }
-.storage-folder-fold > summary { position:relative; display:grid; grid-template-columns:8px minmax(0,1fr) auto 64px; align-items:center; column-gap:var(--space-2); min-height:32px; padding:4px 18px 4px 0; list-style:none; cursor:pointer; }
-.storage-folder-fold .storage-place-label { grid-column:2; }
-.storage-folder-fold > summary::-webkit-details-marker { display:none; }
-.storage-folder-fold > summary::after { content:''; position:absolute; inset:50% 4px auto auto; width:5px; height:5px; margin-top:-4px; border-right:1.5px solid var(--text-meta); border-bottom:1.5px solid var(--text-meta); transform:rotate(-45deg); }
-.storage-folder-fold[open] > summary::after { transform:rotate(45deg); }
-.storage-folder-fold > summary:focus-visible { outline:2px solid var(--focus-accent-border); outline-offset:2px; border-radius:var(--radius-inner); }
-.storage-folder-open { display:grid; gap:2px; padding:0 0 var(--space-2) calc(8px + var(--space-2)); }
+/* A folder is a tray (Budget limits' row) holding the shared disclosure (ui.css): its caret, the key, the name, the size
+   and the change on one line, the change on a fixed track so every size ends on one edge; what it opens stays in its
+   tray, under the name. The summary carries the tray's inset, so the whole painted tray opens the folder and its focus
+   ring follows the tray. The disclosure brings the caret, the focus ring and, under a finger, its height (the folder's
+   own minimum is the weaker rule); the cells keep their own type. The two halves part as the folders do when stacked. */
+.storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-1) var(--space-5); margin-top:var(--space-2); }
+.storage-folders > ul { display:grid; align-content:start; gap:var(--space-1); padding:0; margin:0; list-style:none; }
+.storage-folder { border:1px solid transparent; border-radius:var(--radius-inner); background:var(--surface-tray); }
+.storage-folder-fold > summary { min-height:32px; }
+details.storage-folder-fold > summary { display:grid; grid-template-columns:var(--space-3) 8px minmax(0,1fr) auto 64px; padding:var(--space-1) var(--space-2); font-weight:400; }
+.storage-folder-fold > summary > .storage-key { grid-column:2; }
+.storage-folder-fold > summary > .storage-place-label { grid-column:3; }
+.storage-folder-fold > summary > .storage-place-size { grid-column:4; }
+.storage-folder-fold > summary > .storage-place-delta { grid-column:5; }
+.storage-folder-open { display:grid; gap:2px; padding-block-end:var(--space-2); padding-inline:calc(var(--space-3) + 8px + 3 * var(--space-2)) var(--space-2); }
 .storage-folder-open > * { grid-column:1 / -1; }
 .storage-disk { margin-top:var(--space-3); }
 .storage-cleanup .storage-tray { margin-top:var(--space-3); padding-top:0; border:0; }
 .storage-cleanup-figures { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto; align-items:center; gap:var(--space-2) var(--space-5); }
 .storage-cleanup-figure { display:grid; gap:2px; min-width:0; }
 .storage-cleanup-figure > .storage-meta { margin:0; }
-.storage-cleanup-amount { color:var(--text-primary); font-size:var(--type-page); line-height:var(--line-title); font-weight:650; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.storage-cleanup-amount { color:var(--text-primary); font-size:var(--type-page); line-height:var(--line-title); font-weight:600; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .storage-cleanup-figure.is-quiet .storage-cleanup-amount { font-size:var(--type-section); }
 .storage-cleanup-door { margin-top:var(--space-3); justify-content:flex-start; }
 .storage-cleanup.has-door { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:var(--space-4); }
@@ -7367,7 +7452,7 @@ html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-te
     color: var(--text-primary);
     font-size: var(--type-page);
     line-height: var(--line-title);
-    font-weight: 650;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
     text-wrap: balance;
@@ -9488,7 +9573,7 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 .nav-projects-list {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: var(--space-1);  /* a step of air between rows: a chosen and a hovered row never touch */
     width: 100%;
     align-items: stretch;
     flex: 0 1 auto;
@@ -9643,12 +9728,13 @@ html .nav-projects-list[data-finding] .nav-project-row[data-solo] { padding-bloc
     overflow-wrap: anywhere;
 }
 
-/* A Project row's item: the row and, over its end, its ⋯ (and its Pin beside or over the time); no stripe. A
-   deleting item keeps the grid that gives `Deleting…` its column. */
+/* A Project row's item: the row and, over its end, its Pin and ⋯; no stripe. A deleting item keeps the grid that gives
+   `Deleting…` its column. */
 .nav-project-item {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) var(--nav-kebab-w);
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
+    flex: 0 0 auto;  /* never shrunk by its scrolling list: a found row that grows moves the rows under it */
     width: 100%;
     border-radius: var(--radius-inner);
     position: relative;  /* its Pin's place; its own stack keeps that Pin under the sidebar's sticky bars */
@@ -9664,8 +9750,9 @@ html .nav-projects-list[data-finding] .nav-project-row[data-solo] { padding-bloc
 
 /* A Project row, two lines (owner 12.11, the fifth round): the Project's own title and the time of its newest
    message; under them the one line that matters (the question that waits for the owner, else what its work is doing)
-   and the row's one status mark in its own trailing column, the same x on every row and on the card above. With
-   nothing to say under it, a long title takes both lines. Every row is two lines tall, whatever its state. */
+   and the row's one status mark. Its insets are equal (R1, owner 28.11): the time and the mark end on one line, the
+   same on every row and on the card above. With nothing to say under it, a long title takes both lines. Every row
+   is two lines tall, whatever its state. */
 .nav-project-row {
     display: flex;
     flex-direction: column;
@@ -9675,27 +9762,43 @@ html .nav-projects-list[data-finding] .nav-project-row[data-solo] { padding-bloc
     height: 48px;
     min-height: 48px;
     padding-block: 6px;
-    padding-inline: var(--space-3) calc(var(--nav-kebab-w) + var(--space-1));
+    padding-inline: var(--space-3);
     border-radius: var(--radius-object);
     color: var(--text-primary);
     font-size: var(--type-body);
 }
-/* The chosen fill spans the whole row: the ⋯ lies over the row's end, in the column its padding keeps. */
+/* The chosen fill spans the whole row; its Pin and ⋯ lie over its end on the name's line (below). */
 .nav-project-item:not(.is-deleting) { display: block; }
 .nav-project-item:not(.is-deleting) > .nav-project-kebab {
     position: absolute;
-    top: 50%;
-    inset-inline-end: 2px;
-    transform: translateY(-50%);
+    top: var(--nav-row-controls-top, 2px);
+    inset-inline-end: 33px;  /* just before the Pin's 24px box, which ends 9px from the row's edge */
+    transform: translateY(var(--nav-row-controls-y, 0));
 }
 .nav-project-row.active ~ .nav-project-kebab { color: var(--tone-crimson-ink); }
 html[data-layout="stack"] .nav-project-row, html[data-layout="stack"] .nav-project-item { min-height: 52px; }
 html[data-layout="stack"] .nav-project-row { height: 52px; }
+/* While a row's controls are drawn, its name runs under them into the one edge (DESIGN "One edge"): clear under the
+   ⋯ and the Pin, which cover the line's last 48px (from the ⋯'s start to the line's end, past which the Pin's box
+   reaches), and the shared curve over the edge's length before them. */
 .nav-project-line1 {
     display: flex;
     align-items: baseline;
     gap: var(--space-2);
     min-width: 0;
+    --nav-row-cover: 48px;
+    -webkit-mask-image: var(--nav-row-fade, none);
+    mask-image: var(--nav-row-fade, none);
+    -webkit-mask-size: var(--edge-length) 100%, calc(100% - var(--nav-row-cover) - var(--edge-length) + 1px) 100%;
+    mask-size: var(--edge-length) 100%, calc(100% - var(--nav-row-cover) - var(--edge-length) + 1px) 100%;
+    -webkit-mask-position: right var(--nav-row-cover) top 0, left 0 top 0;
+    mask-position: right var(--nav-row-cover) top 0, left 0 top 0;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+}
+[dir="rtl"] .nav-project-line1 {
+    -webkit-mask-position: left var(--nav-row-cover) top 0, right 0 top 0;
+    mask-position: left var(--nav-row-cover) top 0, right 0 top 0;
 }
 /* A project's name is quieter than the open room's own text (the owner, 2026-11-14: the names stood out as if they
    mattered more than the content and the chat): the regular weight, the ink one step under primary. The chosen row
@@ -9734,16 +9837,17 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-.nav-project-says[data-kind="ask"] { color: var(--text-primary); }
+/* What waits for the owner says itself in the owner's-turn amber (R4, owner 28.11), as the composer's question pill
+   does; the chosen row keeps its fill's ink (below), which the amber would not hold on the crimson. */
+.nav-project-row:not(.active) .nav-project-says[data-kind="ask"] { color: var(--status-warn-fg); }
+/* Every shape ends on the row's end line, where the time ends (R2): dots, bars, ring and dot alike. */
 .nav-project-line2 > .nav-mark-slot {
     flex: 0 0 18px;
     display: inline-flex;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-end;
     min-height: 16px;
-    transform: translateX(-1px);
 }
-[dir="rtl"] .nav-project-line2 > .nav-mark-slot { transform: translateX(1px); }
 /* A row with nothing to say under its name keeps its lines where every row has them: the name and the time on the
    first, the mark on the second line's end (absolute, below), so a one-line name never drops the time onto the mark. */
 .nav-project-row[data-solo] { justify-content: flex-start; }
@@ -9757,11 +9861,20 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 }
 .nav-project-row[data-solo] .nav-project-line2 {
     position: absolute;
-    inset-inline-end: calc(var(--nav-kebab-w) + var(--space-1));
+    inset-inline-end: var(--space-3);
     bottom: 6px;
     width: 18px;
 }
 .nav-project-row[data-solo] .nav-project-says { display: none; }
+/* With nothing under its name and no mark (projects_nav.js `data-plain`), an unpinned row stands its name in the
+   middle of the row (R3): a short name centred, a long one on both lines where it was, the find's padding kept so a
+   find moves neither; its Pin and ⋯ on the name's middle. A pinned row keeps the line of its resting glyph. */
+.nav-project-item[data-plain]:not([data-pinned]) {
+    --nav-row-controls-top: 50%;
+    --nav-row-controls-y: -50%;
+}
+.nav-project-item[data-plain]:not([data-pinned]) > .nav-project-row { justify-content: center; padding-block: 6px 4px; }
+.nav-project-item[data-plain]:not([data-pinned]) .nav-project-line1 { align-items: baseline; }
 .nav-project-row.active :is(.nav-row-label, .nav-project-time, .nav-project-says) { color: inherit; }
 
 /* A deleting row states one trailing fact, `Deleting…`, in its wider sibling column (the item's grid below). Its
@@ -9779,10 +9892,6 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     cursor: not-allowed;
     color: var(--text-muted);
     opacity: 0.62;
-}
-
-.nav-project-item.is-deleting {
-    grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .nav-project-deleting-status {
@@ -9851,9 +9960,13 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     outline-offset: -2px;
 }
 
-/* A row's ⋯: under a mouse it appears with the row's hover or focus. On touch the row's menu opens by a long press
-   (owner 19.10, 5A; row_menu_gesture.js), so the ⋯ leaves the row's look and its column there, and stays the keyboard's
-   and assistive technology's door: it comes back with its column whenever the keyboard reaches it. */
+/* A row's controls take no column of their own (R1, owner 28.11). While they are drawn (a pointer on the row, the
+   keyboard anywhere in it, or the menu its ⋯ opened) the Pin and the ⋯ stand on the name's line where the time was,
+   the time and the mark give way (their words stay in the row's name) and the name runs under them into the one edge
+   (`.nav-project-line1`). On touch the row's menu opens by a long press (owner 19.10, 5A; row_menu_gesture.js), so the
+   ⋯ leaves the row's look there and stays the keyboard's and assistive technology's door: it is drawn again at the
+   row's end whenever the keyboard reaches it. A fine pointer that cannot hover (a pen) draws nothing by hovering and
+   holds no finger's long press: its ⋯ stands drawn at the row's end (below). */
 .nav-project-kebab,
 .nav-project-pin {
     width: var(--nav-control-h);
@@ -9874,13 +9987,21 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     height: 18px;
 }
 
+.nav-project-kebab { opacity: var(--nav-row-controls, 0); pointer-events: var(--nav-row-hit, none); }
+.nav-project-row :is(.nav-mark-slot, .nav-project-time) { visibility: var(--nav-row-end, visible); }
 @media (hover: hover) {
-    .nav-project-kebab { opacity: 0; }
-    .nav-project-item:hover .nav-project-kebab,
-    .nav-project-pin:focus-visible ~ .nav-project-kebab,
-    .nav-project-row:focus-visible ~ .nav-project-kebab,
-    .nav-project-kebab:focus-visible {
-        opacity: 1;
+    .nav-project-item:not(.is-deleting):hover,
+    .nav-project-item:not(.is-deleting):has(:focus-visible),
+    .nav-project-item:not(.is-deleting):has(> .nav-project-kebab[aria-expanded="true"]) {
+        --nav-row-controls: 1;
+        --nav-row-hit: auto;
+        --nav-row-end: hidden;
+        --nav-row-fade: linear-gradient(to right, var(--edge-curve)), linear-gradient(#000, #000);
+    }
+    [dir="rtl"] .nav-project-item:not(.is-deleting):hover,
+    [dir="rtl"] .nav-project-item:not(.is-deleting):has(:focus-visible),
+    [dir="rtl"] .nav-project-item:not(.is-deleting):has(> .nav-project-kebab[aria-expanded="true"]) {
+        --nav-row-fade: linear-gradient(to left, var(--edge-curve)), linear-gradient(#000, #000);
     }
     .nav-project-kebab:hover {
         color: var(--text-primary);
@@ -9889,6 +10010,8 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 }
 
 .nav-project-kebab:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
     color: var(--text-primary);
     background: var(--tone-quiet-hover);
 }
@@ -9901,28 +10024,27 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     outline-offset: -2px;
 }
 
-/* A row's Pin or Unpin: the ⋯'s quiet control on the name's line, in no column of its own. On an unpinned row it is
-   drawn over the time only while a pointer hovers the row or the keyboard is on it. On a pinned row the same point
-   holds the quiet pin glyph at rest beside the shifted time (never moving), and swaps to the slashed Unpin glyph only
-   while a pointer hovers the Pin button itself or keyboard focus is on it; hovering the row keeps the resting pin and
-   time while drawing ⋯. On a primary fine hovering pointer that visible pinned button is hit-testable at rest so
-   entering it directly in one move swaps to Unpin immediately (a hybrid finger still opens the row in projects_nav.js);
-   on touch a pinned row's glyph stays mark-only (never a pointer target, even after keyboard focus) so a finger opens
-   the row and a long press opens the menu with Unpin. Over the chosen row it takes the row's ink, and the row keeps
-   its hover under it (the rows' hover rule). */
+/* A row's Pin or Unpin: the ⋯'s quiet control, at the end of the name's line. Its box runs from where a pinned row's
+   time ends (32px from the row's edge) to 9px from it, its 16px glyph a pixel inside the row's end line, where a pinned
+   row's glyph rests, so drawing it moves nothing and no pixel of a pinned row's time is the Pin's; the ⋯ comes just
+   before it, a pixel clear. A drawn control takes the time's place; an undrawn one is never a target (the ⋯ above).
+   On an unpinned row it is drawn with the row's controls. On a pinned row the glyph rests there beside the shifted
+   time and swaps to the slashed Unpin only while a pointer hovers the Pin itself or keyboard focus is on it. On a primary fine hovering pointer that visible pinned button is hit-testable at rest so entering it
+   directly in one move swaps to Unpin immediately (a hybrid finger still opens the row in projects_nav.js); on touch a
+   pinned row's glyph stays mark-only (never a pointer target, even after keyboard focus) so a finger opens the row and
+   a long press opens the menu with Unpin. Over the chosen row it takes the row's ink, and the row keeps its hover under
+   it (the rows' hover rule). */
 .nav-project-pin {
-    /* Box [W-56, W-30] clear of ⋯ (inset-inline-end: 2px, width: 28px -> 30px); 2px start padding keeps the 16px glyph
-       centred at W-42, 3px clear of a pinned row's shifted time, whose last 3px (to W-53) lie over the box's start and
-       stay the row's (below). */
     position: absolute;
     z-index: 1;  /* over the row, which follows it */
-    top: 3px;
-    inset-inline-end: calc(var(--nav-kebab-w) + 2px);
-    width: calc(var(--nav-control-h) - 2px);
+    top: var(--nav-row-controls-top, 3px);
+    inset-inline-end: 9px;
+    width: 23px;
     height: 24px;
-    padding-inline-start: 2px;
-    opacity: 0;
-    pointer-events: none;
+    padding-inline-end: 1px;  /* the glyph where a 24px box ending here would centre it */
+    transform: translateY(var(--nav-row-controls-y, 0));
+    opacity: var(--nav-row-controls, 0);
+    pointer-events: var(--nav-row-hit, none);
 }
 .nav-project-pin[data-action="unpin"] > svg:first-child { display: var(--pin-rest, block); }
 .nav-project-pin[data-action="unpin"] > svg:last-child { display: var(--pin-act, none); }
@@ -9932,21 +10054,20 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     opacity: 1;
     pointer-events: none;
 }
+/* Its time ends a step before the glyph, clear of the Pin's box. */
 .nav-project-item[data-pinned]:not(.is-deleting) {
     --pin-shift: calc(16px + var(--space-1));
 }
-/* Its time stands over the Pin's box (the item's own stack): a press on its last letter opens the room, never Unpin. */
 .nav-project-item[data-pinned]:not(.is-deleting) .nav-project-time {
     margin-inline-end: var(--pin-shift);
-    position: relative;
-    z-index: 2;
 }
-/* What a drawn Pin needs of its row's time: the Pin's width past the row's end padding and the line's gap, less what a
-   pinned row's time already keeps. While the Pin is drawn (the keyboard, or a hovering pointer below) the time keeps at
-   least that, so no letter of the name lies behind the glyph or the keyboard's ring; a time already that wide changes
-   nothing, and at rest every time keeps its own width. */
+/* What the Pin needs of its row's time while it alone is drawn on touch (the keyboard on it, where its box is the 44px
+   target flush with the row's end and no edge fades the name): the box's reach past the row's end inset and the line's
+   gap, less what a pinned row's time already keeps. The time keeps at least that (below), so no letter of the name lies
+   behind the glyph or the keyboard's ring; at rest every time keeps its own width, and under a mouse the name keeps its
+   box and runs into the one edge. */
 .nav-project-item {
-    --pin-room: calc(var(--nav-control-h) - var(--space-1) - var(--space-2) - var(--pin-shift, 0px));
+    --pin-room: calc(var(--nav-control-h) - var(--space-3) - var(--space-2) - var(--pin-shift, 0px));
 }
 .nav-project-pin:focus-visible {
     --pin-rest: none;
@@ -9955,49 +10076,33 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     pointer-events: auto;
     color: var(--text-primary);
 }
-.nav-project-pin:focus-visible ~ .nav-project-row .nav-project-time { visibility: hidden; min-inline-size: var(--pin-room); }
-@media (hover: hover) {
-    .nav-project-item:not([data-pinned]):hover .nav-project-time { visibility: hidden; }
-    .nav-project-item:not([data-pinned]):not(.is-deleting):hover .nav-project-time { min-inline-size: var(--pin-room); }
-}
-/* The row's mark gives way while the row's controls are drawn: its moving dots never stand beside the ⋯ as a second
-   three-dot glyph, and a focused Pin's ring never lies on it. Its words stay in the row's name. A pinned row's time
-   and resting glyph stay under a hovering pointer. The ⋯ is drawn with a pointer's hover or the keyboard anywhere in
-   the row, on touch only while it is focused or the menu it opened is open (below; a long press opens the menu at the
-   finger and leaves the row's end as it is), where the time and pinned glyph give way to it; the Pin hides the time and
-   mark while it has the keyboard. */
+.nav-project-pin:focus-visible ~ .nav-project-row .nav-project-time { visibility: hidden; }
 .nav-project-pin:focus-visible ~ .nav-project-row .nav-mark-slot { visibility: hidden; }
-@media (hover: hover) {
-    .nav-project-item:hover .nav-mark-slot,
-    .nav-project-row:focus-visible .nav-mark-slot { visibility: hidden; }
-    .nav-project-row:has(~ .nav-project-kebab:focus-visible) {
-        --nav-row-mark: hidden;
-    }
-    .nav-project-row .nav-mark-slot { visibility: var(--nav-row-mark, visible); }
-}
 @media (pointer: coarse) {
-    /* Touch keeps the 44px centred focus target flush to the row's end; only pinned rows park their resting glyph at the text edge. */
+    /* Touch keeps the 44px centred focus target flush to the row's end; only pinned rows park their resting glyph on the
+       row's end line. The ⋯ the keyboard reaches stands at the row's end, where the time, the mark and the Pin give way. */
     .nav-project-pin {
         inset-inline-end: 0;
         width: var(--nav-control-h);
-        padding-inline-start: 0;
+        padding-inline-end: 0;
     }
+    .nav-project-pin:focus-visible ~ .nav-project-row .nav-project-time { min-inline-size: var(--pin-room); }
     .nav-project-item[data-pinned] > .nav-project-pin {
         justify-content: flex-end;
-        padding-inline-end: calc(var(--space-1) + 1px);
+        padding-inline-end: calc(var(--space-3) + 1px);
+    }
+    .nav-project-item:not(.is-deleting) > .nav-project-kebab {
+        top: 50%;
+        inset-inline-end: 2px;
+        transform: translateY(-50%);
     }
     /* The row and its Pin ask of the ⋯ after them (:has() stays in its own compound) so its end gives way to ⋯. */
     .nav-project-row:has(~ .nav-project-kebab:is([data-focused], [aria-expanded="true"])) {
         --nav-row-end: hidden;
     }
-    .nav-project-row :is(.nav-mark-slot, .nav-project-time) { visibility: var(--nav-row-end, visible); }
     .nav-project-pin:has(~ .nav-project-kebab:is([data-focused], [aria-expanded="true"])) { visibility: hidden; }
 }
 @media (hover: hover) {
-    .nav-project-item:hover > .nav-project-pin {
-        opacity: 1;
-        pointer-events: auto;
-    }
     .nav-project-pin:hover {
         --pin-rest: none;
         --pin-act: block;
@@ -10011,13 +10116,31 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
         pointer-events: auto;
     }
 }
+/* A fine pointer that cannot hover (a pen): no hover draws a row's controls and it holds no finger's long press, so
+   every gesture keeps its visible control (DESIGN "Shell"): the ⋯ stands drawn and pressable at the row's end, mid-row,
+   in a column this pointer alone keeps. The name, the time, the mark and a pinned row's glyph keep their places before
+   it, so nothing lies over them; a mouse and a finger keep the row as it is (R1). */
+@media (hover: none) and (pointer: fine) {
+    /* The column is the ⋯'s own width: the row's end line, its solo mark and its Pin move in by it. */
+    .nav-project-item:not(.is-deleting) > .nav-project-row { padding-inline-end: calc(var(--space-3) + var(--nav-control-h)); }
+    .nav-project-item:not(.is-deleting) > .nav-project-row[data-solo] .nav-project-line2 {
+        inset-inline-end: calc(var(--space-3) + var(--nav-control-h));
+    }
+    .nav-project-item:not(.is-deleting) > .nav-project-pin { inset-inline-end: calc(9px + var(--nav-control-h)); }
+    .nav-project-item:not(.is-deleting) > .nav-project-kebab {
+        top: 50%;
+        inset-inline-end: 2px;
+        transform: translateY(-50%);
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
 .nav-project-pin:has(+ .nav-project-row.active) { color: var(--tone-crimson-ink); }
 
 /* Touch: a long press opens the row's menu, so the ⋯ takes no room and no finger, and the row's words are not a
    selection or a callout under the held finger. The ⋯ stays in the tab order: focused (the keyboard, or assistive
-   technology moving focus), it is drawn again with its column, and it stays drawn while the menu it opened is open. */
+   technology moving focus), it is drawn again, and it stays drawn while the menu it opened is open. */
 @media (pointer: coarse) {
-    #primary-sidebar { --nav-kebab-w: 0px; }
     .nav-project-item .nav-project-kebab:not(:focus, [aria-expanded="true"]) {
         width: 0;
         height: 0;
@@ -10027,6 +10150,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
         opacity: 0;
         pointer-events: none;
     }
+    .nav-project-item .nav-project-kebab:is(:focus, [aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
     .nav-project-item {
         -webkit-touch-callout: none;
         -webkit-user-select: none;
@@ -10053,6 +10177,21 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 .project-row-menu-word {
     color: var(--text-primary);
     font-weight: 500;
+}
+/* Under it, what the row's time stands for (T3, owner 28.11): when the newest message came or, in a room with none, it
+   was made, in the meta ink on the words' line; the menu's first line when the row says nothing. Not an item either. */
+.project-row-menu-when {
+    max-width: 280px;
+    margin-bottom: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+.project-row-menu-status + .project-row-menu-when {
+    margin-top: calc(-1 * var(--space-2));
+    padding-top: 0;
+    padding-inline-start: calc(var(--space-3) + 18px + var(--space-2));
 }
 
 /* New Project dialog */
@@ -12107,12 +12246,16 @@ html[data-layout="stack"] .project-panel {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
 /* Settling, what goes (the answer field, a waiting line, a routing picker) leaves its box to what replaces it
-   (chat_decision.holdSlot): a longer record scrolls in it, and the box opens where nothing read moves. */
+   (chat_decision.holdSlot): a longer record scrolls in it, and the box opens where nothing read moves. Shown, a box the
+   record fits closes to it on the sheet curve first, at once under reduced motion (chat_decision.closeSlot). The
+   transition names physical properties: engines run a block-size change as `height` and end it by that name. */
 .chat-settle-slot {
     display: flex; flex-direction: column; gap: inherit;
     block-size: var(--settle-slot-block); margin-block: var(--settle-slot-start) var(--settle-slot-end);
     overflow: clip auto; border-radius: var(--radius-inner);
 }
+.chat-settle-slot[data-motion] { transition: height var(--motion-close) var(--ease-sheet), margin-bottom var(--motion-close) var(--ease-sheet); }
+@media (prefers-reduced-motion: reduce) { .chat-settle-slot[data-motion] { transition: none; } }
 .chat-quiz-submission-note, .chat-quiz-storage-note { flex-basis: 100%; white-space: pre-wrap; }
 .chat-quiz-feedback > :is(.chat-quiz-submission-note, .chat-quiz-storage-note):empty { display: none; }
 .chat-quiz-storage-note { color: var(--status-warn-fg); }

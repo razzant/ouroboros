@@ -964,7 +964,8 @@ class _Pool:
             "subagent_id": row_id,
             "recommended_use": recommended_use or (
                 REVIEW_SEAT_RECOMMENDATION if minted_from == MINTED_FROM_FACTORY else LANE_ROW_RECOMMENDATION),
-            "route": route_spec_dict(route, api_kind=SHARED_ROUTE_KIND_API, pin_key="credential_profile_id"),
+            "route": route_spec_dict(route, api_kind=SHARED_ROUTE_KIND_API, pin_key="credential_profile_id",
+                                    placement=False),
         }
         if seat.effort:
             payload["effort"] = seat.effort

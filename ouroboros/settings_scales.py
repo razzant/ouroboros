@@ -390,17 +390,26 @@ def optional_bound_value(key: str, raw: Any) -> Optional[int]:
         return fallback
 
 
+# Defaults that an existing settings document keeps when it omits the key: optional numeric bounds stay on their
+# finite legacy values, and existing installs without an explicit context-mode choice stay on Max (while brand-new
+# installs without settings.json start on Low, owner 30.11.2026 2B + 1A).
+EXISTING_DOCUMENT_DEFAULTS: dict[str, Any] = {
+    **OPTIONAL_BOUND_LEGACY,
+    "OUROBOROS_CONTEXT_MODE": "max",
+}
+
+
 def defaults_for_settings_document(document_present: bool) -> dict:
     """The defaults a reader merges under the settings document: the shipped values, with each
-    optional bound's finite legacy value while a document exists (``OPTIONAL_BOUND_LEGACY``).
-    A writer that creates a document keeps each bound in force: a whole document carries its
-    merged value, an owner's partial write saves it where its absence would turn finite
-    (``gateway.owner_authorship``), and the context-mode compatibility pass only rewrites an
-    existing document. Every view carries the owner cap's format marker, so the first save of
-    a fresh install keeps a cap it sets."""
-    defaults = {**SETTINGS_DEFAULTS, **{marker: 1 for _key, _saved, marker in _UNCHOSEN_SAVED}}
+    existing-document legacy default while a document exists (``EXISTING_DOCUMENT_DEFAULTS``).
+    A writer that creates a document keeps each bound and fresh-install choice in force: a whole
+    document carries its merged value, an owner's partial write saves it where its absence would
+    move the value in force (``gateway.owner_authorship``), and the context-mode compatibility
+    pass only rewrites an existing document. Every view carries the format markers, so the first
+    save of a fresh install keeps a cap or GPU layer number it sets."""
+    defaults = {**SETTINGS_DEFAULTS, **{marker: 1 for _key, _saved, marker in (*_UNCHOSEN_SAVED, *_UNCHOSEN_LAUNCH)}}
     if document_present:
-        defaults.update(OPTIONAL_BOUND_LEGACY)
+        defaults.update(EXISTING_DOCUMENT_DEFAULTS)
     return defaults
 
 
@@ -434,19 +443,39 @@ MODEL_CAP_FORMAT_KEY = "_model_cap_format"  # disk format, never an environment 
 # An optional number whose earlier shipped value every document carries: (key, that value, the marker that ends it).
 _UNCHOSEN_SAVED = ((OWNER_CAP_KEY, OWNER_CAP_LEGACY, OWNER_CAP_FORMAT_KEY), (MODEL_CAP_KEY, MODEL_CAP_LEGACY, MODEL_CAP_FORMAT_KEY),
                    (SUBAGENT_CAP_KEY, SUBAGENT_CAP_LEGACY, SUBAGENT_CAP_FORMAT_KEY))
+# The built-in model's GPU layers have the same history: a value they shipped with (``LOCAL_GPU_LEGACY``) saved
+# without the marker that makes it the owner's reads once as today's Auto (-1) inside the document (owner,
+# 29.11.2026), so the document still outranks an environment that mirrors the old value. A saved window stays: only
+# a document without one opens at the 80,000 default (owner, 29.11.2026).
+LOCAL_GPU_KEY = "LOCAL_MODEL_N_GPU_LAYERS"
+LOCAL_GPU_LEGACY = (0,)  # every shipped default before Auto: the processor
+LOCAL_GPU_FORMAT_KEY = "_local_gpu_layers_format"  # disk format, never an environment setting or owner knob
+_UNCHOSEN_LAUNCH = ((LOCAL_GPU_KEY, LOCAL_GPU_LEGACY, LOCAL_GPU_FORMAT_KEY),)
 
 
 def unchosen_saved_document(raw: Any) -> Any:
     """The read seam's migration of a document from before an optional number (no format marker): the value the
     shipped default saved for it (the owner cap's 10, the model limit's 3, the per-root subagent number's 6) reads as
-    blank. A read stays a read; every
-    view carries the markers (``defaults_for_settings_document``), so the next whole-document save ends the migration,
-    and a partial save writes the blank the migration read."""
+    blank, and a GPU layer number of ``_UNCHOSEN_LAUNCH`` as today's default, whatever its spelling. A read stays a
+    read; every view carries the markers (``defaults_for_settings_document``), so the next whole-document save ends
+    the migration, and a partial save writes the blank the migration read."""
     if not isinstance(raw, Mapping):
         return raw
     blank = {key: "" for key, saved, marker in _UNCHOSEN_SAVED
              if raw.get(marker) != 1 and raw.get(key) in (saved, str(saved))}
-    return {**raw, **blank} if blank else raw
+    today = {key: SETTINGS_DEFAULTS[key] for key, legacy, marker in _UNCHOSEN_LAUNCH
+             if raw.get(marker) != 1 and saved_number(raw.get(key)) in legacy}
+    return {**raw, **blank, **today} if blank or today else raw
+
+
+def saved_number(value: Any) -> Optional[int]:
+    """A whole number as a settings document may spell it (``0``, ``"00"``, ``" 0 "``, ``0.0``), else ``None``."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    try:
+        return int(value.strip() if isinstance(value, str) else value) if type(value) in (int, str) else None
+    except ValueError:
+        return None
 
 
 def model_cap_value(raw: Any) -> Optional[int]:

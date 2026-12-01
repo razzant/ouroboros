@@ -37,24 +37,38 @@ ALLOWED: Dict[Site, str] = {
     ("supervisor/continuation_admission.py in admit_continuation", "store.write"):
         "the successor's receipt (write_task_result) is written under the second hold with the row revalidated still "
         "queued, so a replay under Q never meets a row without it and a Stop's record is never written over",
-    ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.read"):
-        "the API admission's receipt merges over the record as the window left it (an assignment's running, a Stop's "
-        "terminal): the read of that record and the readback of the exact receipt, under the second hold",
     ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.write"):
         "the API admission's receipt itself, under the same hold (the launch and the Stop write under Q: one state)",
-    ("supervisor/queue.py in enqueue_task", "open"):
-        "the admission's pending-placement read (projects_registry._load_bindings) inside enqueue_task's own hold: "
-        "one transaction with the placement it decides; a residual named in the journal, not a barrier",
-    ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "open"):
-        "the same pending-placement read, under the API admission's transaction (its hold covers the enqueue)",
-    ("supervisor/continuation_admission.py in admit_continuation", "open"):
-        "the same pending-placement read, under the Continue's admission transaction",
+    ("supervisor/queue.py in enqueue_task", "store.read"):
+        "the admission's pending-placement read of the bindings (store_bindings.projection) inside enqueue_task's own "
+        "hold, served from the one read taken before Q (queue.bindings_before_q): memory under Q, no store transaction",
+    ("ouroboros/gateway/tasks.py in _enqueue_api_task_durably", "store.read"):
+        "the API admission's receipt merges over the record as the window left it (an assignment's running, a Stop's "
+        "terminal): the read of that record and the readback of the exact receipt, and the same pending-placement "
+        "read of the bindings, under the second hold",
+    ("supervisor/continuation_admission.py in admit_continuation", "store.read"):
+        "the same pending-placement read of the bindings, under the Continue's admission transaction",
     ("supervisor/continuation_admission.py in _replay", "store.read"):
         "the recorded admission of the same nonce is read and decided under Q (the successor's row and its record are "
         "one state for the replay); its barrier runs outside Q; a residual named in the journal",
     ("supervisor/task_admission.py in reserve_task_admission", "store.read"):
         "the reservation reads the task's stored record under its own hold (task_admission.py: not this item's file; "
         "the hunk that moves the read before the hold is in the journal)",
+    # Known debt: placement holds Q across the whole conversion (``project_placement.move_task_to_project``: the
+    # binding and the queue row's lease are one decision); moving its durable work out of Q is invariant 24's own debt.
+    ("ouroboros/project_placement.py in move_task_to_project", "store.read"):
+        "the work's own binding read (store_bindings.task_row) that decides whether this move adopts its room",
+    ("ouroboros/project_placement.py in move_task_to_project", "store.write"):
+        "the bind itself: one short row transaction under the registry writer lock (the whole-file rewrite is gone)",
+    ("ouroboros/project_placement.py in move_task_to_project", "open"):
+        "the room's registration and activity stamp: the settings read for its cognition and the registry's lock "
+        "and atomic write (create_project, touch_project)",
+    ("ouroboros/project_placement.py in move_task_to_project", "os.mkdir"):
+        "the registry's state folder and writer gate, on a root's first Project",
+    ("ouroboros/project_placement.py in move_task_to_project", "os.remove"):
+        "the registry's atomic write cleaning its temporary file",
+    ("ouroboros/project_placement.py in move_task_to_project", "os.rename"):
+        "the registry's atomic write publishing the new registry",
     # Known debt: Phase B of a drive's settlement (task_custody.settle_child_drive) runs under Q, the ownership
     # interlock that keeps any occupant from being admitted before the move; one hold reached 95 s (sprint S8), and
     # its steps' seconds now ride the settlement pass's report (``under_q_sec``) until the work leaves Q.
@@ -76,7 +90,10 @@ _EVENTS = frozenset({"open", "os.rename", "os.remove", "os.mkdir", "sqlite3.conn
 _STORE_SEAMS = (("ouroboros.task_results", "read_document", "store.read"),
                 ("ouroboros.task_results", "list_documents", "store.read"),
                 ("ouroboros.task_store", "documents_by_ids", "store.read"),
-                ("ouroboros.task_results", "patch_document", "store.write"))
+                ("ouroboros.task_results", "patch_document", "store.write"),
+                ("ouroboros.store_bindings", "projection", "store.read"),
+                ("ouroboros.store_bindings", "task_row", "store.read"),
+                ("ouroboros.store_bindings", "bind", "store.write"))
 _CODE_SUFFIXES = (".py", ".pyc", ".pyi", ".so", ".dylib", ".pth", ".zip")
 _INTERPRETER = tuple(pathlib.Path(p).resolve() for p in {sys.prefix, sys.base_prefix, sys.exec_prefix})
 _STATE = {"armed": False, "seen": set(), "samples": {}, "hook": False}
@@ -254,6 +271,20 @@ def _drive_api_task(tmp_path, monkeypatch) -> None:
     assert not admitted.get("_admission_blocked") and not admitted.get("_admission_uncertain"), admitted
 
 
+def _drive_conversion(tmp_path, monkeypatch) -> None:
+    """The owner's move of a queued work into a Project: placement binds under Q (``move_task_to_project``)."""
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from supervisor import workers
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    workers.PENDING.append({"id": "warm", "type": "task", "chat_id": 1, "text": "audit", "metadata": {}})
+    outcome = move_task_to_project(data, "warm", "audit-room", origin={"absent": "mid_task_no_origin"},
+                                   basis=placement_basis(data, "warm", "audit-room"), running=workers.RUNNING,
+                                   pending=workers.PENDING, initiated_by="owner")
+    assert outcome["status"] == "delivered", outcome
+
+
 def _drive_tick() -> None:
     assert queue_publication.publish_queue_changes() in (True, None)
 
@@ -298,6 +329,8 @@ def test_no_io_under_q_beyond_the_named_inventory(lane, tmp_path, monkeypatch, a
         _drive_restart_pending_admission(tmp_path / "restart", scoped)
     with monkeypatch.context() as scoped:
         _drive_exact_pause_and_wake(tmp_path / "sleep", scoped)
+    with monkeypatch.context() as scoped:
+        _drive_conversion(tmp_path / "conversion", scoped)
     drift = _unnamed_or_gone(set(audited))
     for key in drift.get("unnamed", []):
         sample, stack = _STATE["samples"].get(key, ("", ""))

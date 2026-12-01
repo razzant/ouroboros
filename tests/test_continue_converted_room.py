@@ -20,6 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import store
+
 from tests._budget_pause_exact_helpers import _install_queue
 
 
@@ -150,6 +152,8 @@ def test_continue_of_a_converted_task_admits_its_new_root_in_the_converted_room(
     assert (bound["project_id"], bound["project_chat_id"]) == (pid, chat)
     assert bound["source_ref"] == predecessor_binding["source_ref"] == worker_task["origin_message_ref"]
     assert bound["source_text"] == TEXT
+    with store.open_store(host.root, write=False) as txn:  # the one opening, kept once for both bindings
+        assert txn.conn.execute("SELECT count(*) FROM binding_texts").fetchone()[0] == 1
     assert _room_of(host, successor, row) == {"live": chat, "late": chat, "child": chat, "tree": chat,
                                               "delivery": chat}
     # Only the room moved: folder, owner words/ref, money and identity are the predecessor's.
@@ -301,22 +305,32 @@ def test_a_failed_first_snapshot_retries_the_same_nonce_into_the_same_room(host,
 @pytest.mark.parametrize("damage,error,claimed", [
     ("bindings_unreadable", "project_routing_fence_lookup_failed", False),
     ("binding_malformed", "project_routing_fence_lookup_failed", False),
+    ("store_busy", "project_routing_fence_lookup_failed", True),  # after the claim: the same nonce retries
     ("project_missing", "project_routing_fence_changed", True),
 ])
-def test_unreadable_missing_or_closed_room_refuses_without_falling_back_to_main(host, damage, error, claimed):
+def test_unreadable_missing_or_closed_room_refuses_without_falling_back_to_main(host, damage, error, claimed, monkeypatch):
+    """An authority that cannot be read now is unavailable (503: the same nonce retries; a busy store's own reason is
+    never the refusal code); a room that changed is a conflict (409)."""
     from ouroboros import projects_registry as registry
+    from ouroboros.store import StoreBusy
     from ouroboros.task_results import load_task_result
+    from supervisor import continuation_admission
+    from tests._bindings import break_bindings, load_bindings, save_bindings
 
     worker_task = _start(host)
     project = _convert(host)
     _interrupt(host, worker_task)
-    bindings = registry._bindings_path(host.root)
-    if damage == "bindings_unreadable":
-        bindings.write_text("{torn", encoding="utf-8")
+    if damage == "store_busy":
+        def busy(*_args, **_kwargs):
+            raise StoreBusy("database is locked", reason="contention")
+
+        monkeypatch.setattr(continuation_admission, "_prepare_project_room", busy)
+    elif damage == "bindings_unreadable":
+        break_bindings(host.root)
     elif damage == "binding_malformed":
-        data = json.loads(bindings.read_text(encoding="utf-8"))
+        data = load_bindings(host.root)
         data["bindings"]["pred-1"]["project_chat_id"] = "not-a-room"
-        bindings.write_text(json.dumps(data), encoding="utf-8")
+        save_bindings(host.root, data)
     elif damage == "project_missing":
         path = registry._registry_path(host.root)
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -327,7 +341,8 @@ def test_unreadable_missing_or_closed_room_refuses_without_falling_back_to_main(
 
     refused = _continue(host)
 
-    assert refused.status_code == 409 and refused.json()["reason_code"] == error, refused.text
+    assert refused.status_code == (503 if error.endswith("lookup_failed") else 409), refused.text
+    assert refused.json()["reason_code"] == error, refused.text
     assert host.workers.PENDING == [] and not host.queue.ADMISSION_RESERVATIONS
     claim = load_task_result(host.root, "pred-1").get("continued_by")
     assert bool(claim) is claimed

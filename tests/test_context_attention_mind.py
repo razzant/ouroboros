@@ -454,6 +454,45 @@ def test_size_facts_name_a_compact_review_row_as_review_decisions():
     assert label.startswith("review decisions") and "other delivered rows" not in label
 
 
+
+def test_size_facts_name_the_change_disputes_parts_and_split_its_decisions_from_their_typed_meta():
+    """Fable D6 / D8 on the merged tree: the facts clause counts the plan row, a whole-checkout change row from before
+    parts (in the compact display) and the change dispute's parts as one producer kind, review decisions, and splits
+    the decisions of the standing parts from their typed meta, never their text: records, current, earlier, open, and
+    the older rows that carry no counts. A plain row that only starts with the review heading stays another row."""
+    from ouroboros import review_history_view as view
+    from ouroboros.context_view_facts import _producer_kind, largest_parts
+    from tests.test_review_index_row import commit_history, incident_history
+
+    history = commit_history()
+    parts = view._change_rows(view.split_review_history(history)["mandatory"], "facts-task")
+    compact = view._index_message(view.split_review_history(commit_history("other"))["mandatory"], "commit", "/copy")
+    plan, operative = incident_history()
+    plan_row = view._index_message(view.split_review_history(plan, operative_subject=operative)["mandatory"], "plan")
+    spoof = {"role": "user", "content": "[Current review decisions]\\n" + "spoof " * 50}
+    messages = [{"role": "system", "content": "Core."}, {"role": "user", "content": "The assignment."}, plan_row,
+                compact, *parts, spoof]
+    assert compact[view.REVIEW_CONTEXT_INDEX_KEY]["display"] == 1
+    assert [_producer_kind(messages, i, 1) for i in range(2, len(messages))] == [
+        *["review decisions"] * (2 + len(parts)), "other delivered rows"]
+    standing = [row[view.REVIEW_CONTEXT_INDEX_KEY]["standing"] for row in parts]
+    assert standing == [{"current": 0, "historical": 4, "open": 0, "groups": 0},
+                        {"current": 0, "historical": 4, "open": 0, "groups": 0},
+                        {"current": 3, "historical": 1, "open": 0, "groups": 0},
+                        {"current": 0, "historical": 0, "open": 0, "groups": 0}]
+    ctx = SimpleNamespace(messages=messages, accumulated_usage={}, tool_schemas=[], context_fit_plan=None, active_effort="")
+    label = next(label for label, _tokens in largest_parts(ctx, measured=False) if label.startswith("review decisions"))
+    assert label.startswith(f"review decisions ×{2 + len(parts)}")
+    assert "records 3; current 3, earlier 9; 1 earlier whole-checkout row uncounted" in label
+    from unittest.mock import patch
+
+    from ouroboros import review_resident_rows as resident
+    covered = view._index_message(view.split_review_history(history)["mandatory"], "commit", "/repo")
+    with patch.object(resident, "_resident_view", side_effect=AssertionError("decoded")):  # Astra RA2: meta only
+        assert resident.decisions_split([*messages[:3], covered, *parts]) == (
+            "records 3; current 3, earlier 9; 1 earlier whole-checkout row uncounted")
+
+
 def test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once(tmp_path):
     """×N counts what it says, transcript rows: two batches of one call and two results are six rows of tool calls
     and results (Astra rev1 C3, 27.11: the line said ×2). The largest single part is named once: after the kinds

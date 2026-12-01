@@ -4,7 +4,7 @@
 // identity (marks, names, route grammar) is harness_presentation's, and no route, billing or account choice is made here.
 
 import { META_PART_SEPARATOR, compactModel, coordinatorFacts, displayApiModelTarget, formatCoordinatorProvenance, harnessPresentation,
-    joinMetaParts, routeHarness, routeIdentity, selectedModel, selectedRoute, taskAttempt } from './harness_presentation.js';
+    joinMetaParts, routeEngine, routeHarness, routeIdentity, selectedModel, selectedRoute, taskAttempt } from './harness_presentation.js';
 import { fmt } from './i18n.js';
 import { UNSTARTED_REASONS } from './task_reason_words.js';
 
@@ -106,8 +106,9 @@ export function executorChip(evt, known = null) {
     const history = report && { lastUpdate: report, ...((seen ?? attempt) !== null && { lastUpdateAttempt: seen ?? attempt }) };
     const receipt = (made) => ({ ...made, ended, ...(history && { ...history, title: `${made.title}. ${report}` }) });
     if (UNSTARTED_REASONS.has(String(evt?.reason_code || ''))) {
-        // The typed $0 terminal of a helper the host could not start (#363): its route was refused,
-        // or its delegate tools were hidden or uncheckable; the route names the pin, the code says it never ran.
+        // The typed $0 terminal of a helper the host could not start (#363): its route was refused, its
+        // working folder or input files were not prepared, or its delegate tools were hidden or uncheckable;
+        // the route names the pin, the code says why.
         // Checked before the evidence branches — an empty custody read would
         // otherwise print "no run yet" over a child never dispatched at all.
         // Evidence-grade so a later dispatch-shaped frame cannot downgrade it.
@@ -265,8 +266,9 @@ export function requestedFact(selected, chip, lineModel, execution) {
     const differs = qualified.test(choice) && qualified.test(bare(model)) && named !== identity(choice)
         || Boolean(solve?.used_model) && identity(solve.used_model) !== identity(choice);
     const sameName = bare(compactModel(lineModel)) === bare(asked);
-    if (sameExecutor && (!asked || (!switchedLane && !differs && sameName))) return '';
-    return joinMetaParts([harness && harnessPresentation(harness).label, differs && sameName ? target : asked]);
+    const place = api ? routeEngine(selected.model) : '';
+    if (!place && sameExecutor && (!asked || (!switchedLane && !differs && sameName))) return '';
+    return joinMetaParts([harness && harnessPresentation(harness).label, (place || (differs && sameName)) ? target : asked]);
 }
 
 /** A parent-addressed admission refusal (`subagent_admission_notice`) is a row of its parent naming its own refused

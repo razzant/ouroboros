@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import json
+import re
 from dataclasses import replace
 
 from ouroboros.contracts.live_conversation import Audio, ContextUpdate, Interrupt, LiveEvent, Respond, ToolOutputs, Video
@@ -139,6 +140,7 @@ class OpenAISession(JsonSession):
         self.context_lock = asyncio.Lock()
         self.response_requested = self.want_response = self.speech_active = False
         self.cancel_now = ""  # an answer the server opened while the owner was speaking
+        self.answer_failed = False  # a failed answer ends this connection: nothing more is written on it
         self.waiting_tools = set()
         self.input_transcripts, self.output_transcripts = set(), set()
         self.item_responses = {}  # output item -> the response it belongs to
@@ -210,6 +212,8 @@ class OpenAISession(JsonSession):
             events, self.pending = self.pending, []
             return events
         events = self.convert(await self.read())
+        if self.answer_failed:
+            return events  # its receipt and safe reason reach the host before anything could be written
         if self.cancel_now:
             rid, self.cancel_now = self.cancel_now, ""
             self.pending_cancel = rid
@@ -281,7 +285,7 @@ class OpenAISession(JsonSession):
     async def advance_context(self):
         """Only this provider owns the ordering of item ACKs and responses."""
         async with self.context_lock:
-            if (not self.ready or self.active_response or self.response_requested or self.outstanding
+            if (not self.ready or self.answer_failed or self.active_response or self.response_requested or self.outstanding
                     or self.tool_update is not None or self.language_update is not None):
                 return
             if self.language_request is not None:
@@ -440,19 +444,32 @@ class OpenAISession(JsonSession):
             status = response.get("status", "incomplete")
             if status == "cancelled" and (rid in self.cancelled or (response.get("status_details") or {}).get("reason") == "turn_detected"):
                 status = "interrupted"
-            if response.get("status") == "cancelled":
-                self.cancelled.add(rid)
-                # A cancelled answer's item may never get a final transcript. Its words stay
-                # in self.text for final_captions(); it no longer holds the connection busy.
+            partial = []
+            if response.get("status") in ("cancelled", "incomplete"):
+                if response.get("status") == "cancelled":
+                    self.cancelled.add(rid)
+                # Its item may never get a final transcript, and it no longer holds the connection busy. A cancelled
+                # answer's words stay in self.text for final_captions(); an incomplete one's partial caption is final now.
                 for owned in [key for key, owner in self.item_responses.items() if owner == rid]:
                     self.output_transcripts.discard(owned)
                     del self.item_responses[owned]
+                    if response.get("status") == "incomplete" and self.text.get(owned):
+                        partial.append(LiveEvent("caption", {"speaker": "ouroboros", "item_id": owned,  # as final_captions
+                            "text": self.text.pop(owned), "final": True, "replace": True, "incomplete": True}))
             self.capture_response_context(rid)
-            events = [LiveEvent("response_done", {"usage": _usage(response), "raw_usage": response.get("usage") or {},
+            events = [*partial, LiveEvent("response_done", {"usage": _usage(response), "raw_usage": response.get("usage") or {},
                 "response_id": rid, "status": status, "continues": False})]
-            # A failed response still reports usage before the host stops it.
-            if response.get("status") not in {"completed", "cancelled"}:
-                events.append(LiveEvent("closed", {"reason": response.get("status"), "resumable": False}))
+            # Usage is settled first. ``incomplete`` (an output limit or a filter) keeps its partial caption and the
+            # session for the next turn; ``failed`` (or no status) ends with the engine's own code, never its text,
+            # which may echo credentials. Neither closed the socket, so neither says the provider ended it.
+            if response.get("status") not in {"completed", "cancelled", "incomplete"}:
+                self.answer_failed = True
+                details = response.get("status_details") or {}
+                code = next((str(value) for value in ((details.get("error") or {}).get("code"),
+                             (details.get("error") or {}).get("type"), details.get("reason"))
+                             if value and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(value))), "no code")
+                events.append(LiveEvent("closed", {"reason": response.get("status"), "resumable": False,
+                    "detail": f"OpenAI {'failed' if response.get('status') == 'failed' else 'ended'} its answer ({code})"}))
             for output in response.get("output", []) if response.get("status") == "completed" else ():
                 if output.get("type") == "function_call":
                     self.waiting_tools.add(output["call_id"])
@@ -463,6 +480,8 @@ class OpenAISession(JsonSession):
         return []
 
     async def send(self, command):
+        if self.answer_failed:
+            return  # a failed answer ended this connection: no microphone, frame or command is written on it
         if isinstance(command, Audio):
             if command.rate != 24000 or len(command.pcm) % 2:
                 raise RealtimeSetupError("audio_format", "OpenAI expects PCM16 mono at 24000 Hz")
@@ -470,6 +489,8 @@ class OpenAISession(JsonSession):
         elif isinstance(command, Video):
             # Frames are observations. They do not trigger a response by themselves.
             async with self.context_lock:
+                if self.answer_failed:
+                    return  # its answer failed while this frame waited for the lock: nothing more on this connection
                 await self.create_host_item({"type": "message", "role": "user",
                     "content": [{"type": "input_image", "image_url": "data:" + command.mime + ";base64,"
                                 + base64.b64encode(command.data).decode()}]}, source=command.source)

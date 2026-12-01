@@ -46,6 +46,8 @@ _NO_DIRECTORY_LOCK = _NO_LINK | {errno.ENOLCK, errno.EBADF, errno.EACCES, errno.
 _EXCHANGE_PARTNER = ".projects.registry-writer"
 _EXCHANGE_MARKER = ".project-registry-writer"
 _HELD = contextvars.ContextVar("project_registry_writer", default=None)
+# Additive schema: unstamped rows are version 0; reconstructed rows may lack
+# optional provenance fields, whose defaults must remain compatible.
 SCHEMA_VERSION = 2
 
 
@@ -190,6 +192,12 @@ def _registry_evidence(root) -> list:
         except FileNotFoundError:
             confirm_absent(lock)
     found.extend(f"projects/{name}" for name in _marked_or_named_shelves(root))
+    from ouroboros import store, store_bindings
+    try:  # a binding row or a genuine legacy file imported; a store that cannot answer is no proof of first use
+        if store_bindings.evidence(root):
+            found.append("state/current.sqlite task_bindings")
+    except store.StoreError:
+        found.append("state/current.sqlite (cannot answer now)")
     return found
 
 

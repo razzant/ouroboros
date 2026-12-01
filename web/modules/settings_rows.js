@@ -399,12 +399,12 @@ export const ROWS = [
         aliases: ['GGUF Filename (for HF repos)', 'GGUF Filename'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_CONTEXT_LENGTH', keys: ['LOCAL_MODEL_CONTEXT_LENGTH'], page: 'models/local', fold: false,
-        name: 'Context length', meta: 'Tokens the model is started with. 0 starts it with 65536.', more: '',
+        name: 'Context length', meta: 'Tokens the model is started with. 0 starts it with 80000.', more: '',
         control: { kind: 'number', min: 0 },
         aliases: ['Context Length'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_N_GPU_LAYERS', keys: ['LOCAL_MODEL_N_GPU_LAYERS'], page: 'models/local', fold: true,
-        name: 'Layers on the GPU', meta: '-1 puts every layer there.', more: '',
+        name: 'Layers on the GPU', meta: '-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor.', more: '',
         control: { kind: 'number', min: -1 },
         aliases: ['GPU Layers (-1 = all)', 'GPU Layers'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
@@ -494,6 +494,20 @@ export const HAND_WRITTEN = [
     { id: 'accounts:key:zai', keys: ['ZAI_API_KEY', 'ZAI_PLAN'], page: 'accounts/key/zai', name: 'Z.ai key', aliases: ['Z.ai (GLM)', 'GLM', 'More providers'] },
     { id: 'accounts:key:gigachat', keys: ['GIGACHAT_CREDENTIALS', 'GIGACHAT_SCOPE', 'GIGACHAT_USER', 'GIGACHAT_PASSWORD', 'GIGACHAT_BASE_URL', 'GIGACHAT_VERIFY_SSL_CERTS'],
         page: 'accounts/key/gigachat', name: 'GigaChat key', aliases: ['GigaChat', 'More providers'] },
+    // Claudexor engines (settings_computers.js): each saved server engine is a head opening its page
+    // (settings_engine_connections.js); a page's Accepts new sessions, Save and Remove write one entry of
+    // OUROBOROS_ENGINE_CONNECTIONS, and Connect binds the owner's trust to the checked store (OUROBOROS_ENGINE_TRUST).
+    { id: 'OUROBOROS_ENGINE_CONNECTIONS', keys: ['OUROBOROS_ENGINE_CONNECTIONS'], page: 'engines', name: 'Claudexor engines',
+        meta: 'Where Claude Code, Codex, Cursor and subscription models run. Models paid by key use no engine.',
+        aliases: ['Add engine', 'Computers', 'Remote engine', 'SSH', 'VPS', 'Server', 'Claudexor'], writer: 'generic' },
+    { id: 'OUROBOROS_ENGINE_TRUST', keys: ['OUROBOROS_ENGINE_TRUST'], page: 'engines', name: 'Trusted engines',
+        meta: 'The engine each trust was given to, as its check proved it', aliases: [], writer: 'generic' },
+    // Where new sessions start (remote_placement): the engines' default and each agent's own Engine field.
+    { id: 'OUROBOROS_NEW_SESSIONS_COMPUTER', keys: ['OUROBOROS_NEW_SESSIONS_COMPUTER'], page: 'engines', name: 'Default engine for agents',
+        meta: 'Who decides where it runs: a request in chat first, then the agent, then Settings.',
+        aliases: ['Engine', 'Computer', 'Run on server'], writer: 'generic' },
+    { id: 'OUROBOROS_SUBAGENT_COMPUTERS', keys: ['OUROBOROS_SUBAGENT_COMPUTERS'], page: 'agents', name: 'Engine',
+        meta: 'Who decides where it runs: a request in chat first, then the agent, then Settings.', aliases: ['Computer'], writer: 'generic' },
     // Extensions › MCP servers: the list of tool servers, a head each; a head's switch and a server's Save write one entry.
     { id: 'MCP_SERVERS', keys: ['MCP_SERVERS'], page: 'tools', name: 'MCP servers', aliases: ['MCP Servers', 'Add server', 'Tool servers'], writer: 'generic' },
     // Settings › Models: a line per role, each opening its own page. The routes of Main, Light and the Safety
@@ -532,6 +546,8 @@ export const HOME_ROWS = [
     { id: 'home:permissions', group: 'Limits', name: 'Permissions and checks', to: 'permissions', glyph: 'shield', aliases: ['Behavior', 'Access', 'Safety', 'Review'], reads: ['settings'] },
     { id: 'home:costs', group: 'Limits', name: 'Costs', to: 'dashboard:costs', glyph: 'wallet', aliases: ['Budget', 'Spending'] },
     { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'], reads: ['settings'] },
+    // Claudexor engines (settings_computers.js): where Claude Code, Codex, Cursor and subscription models run.
+    { id: 'home:engines', group: 'Connections', name: 'Claudexor engines', to: 'engines', glyph: 'server', aliases: ['Engines', 'Remote engines'], reads: ['settings'] },
     // Extensions holds skills and MCP servers (extensions.js): Settings keeps one door to it, found by the names its
     // pages and the Skills and Tools rows had.
     { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'page:skills', glyph: 'skills',

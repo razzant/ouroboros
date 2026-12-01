@@ -293,6 +293,23 @@ def test_restore_receipt_rules_out_first_use(tmp_path):
     assert not primary.exists() and receipt.read_bytes() == b"previously restored"
 
 
+def test_a_binding_row_rules_out_first_use_and_an_empty_bindings_table_does_not(tmp_path):
+    """The task bindings live in the current store: a row is Project history beside a missing registry (the registry
+    stays unavailable to writers), a readable empty table is not, and a store that cannot answer is no proof of first
+    use either."""
+    from ouroboros import project_registry_recovery as recovery, store_bindings
+    from tests._bindings import break_bindings, save_bindings
+
+    store_bindings.prepare(tmp_path)
+    assert recovery._registry_evidence(tmp_path) == [] and recovery.could_be_first_registry(tmp_path)
+    save_bindings(tmp_path, {"bindings": {"t1": {"task_id": "t1", "project_id": "alpha", "project_chat_id": 101}}})
+    assert recovery._registry_evidence(tmp_path) == ["state/current.sqlite task_bindings"]
+    assert not recovery.could_be_first_registry(tmp_path)
+    save_bindings(tmp_path, {"bindings": {}})
+    break_bindings(tmp_path)
+    assert recovery._registry_evidence(tmp_path) == ["state/current.sqlite task_bindings"], "a failed import's file"
+
+
 @pytest.mark.parametrize("witness", ["invalid", "unreadable"])
 def test_an_unconfirmed_initialization_witness_neither_restores_nor_admits(tmp_path, witness):
     """A valid registry certificate proves the revision, not which profile owns it: while the initialization

@@ -1,8 +1,11 @@
 """Physical admission of new project processes: the machine is the limit (pool-capacity D, owner Q1 = D).
 
 ``worker_pool_lifecycle.admissible_starts`` answers with this rule: a new project process starts while one more of
-ours fits, ``available - R >= T * (B + 1)``, and the macOS kernel reports no critical pressure (warn refuses
-nothing). ``available`` is ``host_memory.physical_memory`` (within this process's own cgroup limits), ``R`` the host
+ours fits, ``admission_bytes - R >= T * (B + 1)``, and the macOS kernel reports no critical pressure (warn tightens
+``admission_bytes`` without holding the floor). ``admission_bytes`` comes from ``host_memory.physical_memory`` (macOS's
+non-anonymous ``file_bounded_upper_bytes`` under kernel ``warn`` pressure ``level >= 2`` when ``vm_stat`` reports
+``File-backed pages``, else ``available_bytes`` as at ``normal`` ``level == 1`` or unreadable ``None``; Linux's
+``MemAvailable`` within this process's own cgroup limits; Windows's ``psutil``), ``R`` is the host
 reserve (``config.HOST_MEMORY_RESERVE_FRACTION`` of the total), ``T`` the typical size of one of our workers (the mean
 of the live workers' own heartbeat reports, both lanes; else this generation's last ``worker_ready`` size; else
 unknown) and ``B`` the processes of both lanes still starting. With no project process acting or starting one start is
@@ -24,12 +27,13 @@ ordinary pass admits a process on its reading; the table's last member, or a slo
 (its count), stays dead for the crash detector. The machine is read at most once a pass, outside Q and the lifecycle serializer, only when chosen work
 needs a new process (``dispatch_choice.run_pass``), and never kept (only its macOS VM sample, the next rates' base).
 Workers report RSS, never probe host memory. Pressure stops or cools nobody;
-it refuses a new process. Dated admission facts are published with the pool's counts (``facts``) and said in words
-by the owner's /status (``status_words``); the queue census hashes only whether starts are admitted and why. On macOS
-they also carry ``vm_measurement`` (``host_memory.DarwinVM.measurement``, rated against this process's previous
-reading) for operators: nothing here reads it, the mind's runtime facts leave it out, and issue #3397's rule is
-decided on its numbers.
-Disclosed residuals: growth after a start is not predicted; neighbours on the host share memory without a common
+it refuses a new process. Dated admission facts (including both ``available_bytes`` and ``admission_available_bytes``)
+are published with the pool's counts (``facts``) and said in words by the owner's /status (``status_words``); the queue
+census hashes only whether starts are admitted and why. On macOS they also carry ``vm_measurement``
+(``host_memory.DarwinVM.measurement``, rated against this process's previous reading) for operators, omitted from the
+mind's runtime facts.
+Disclosed residuals: growth after a start is not predicted; active file pages inside macOS ``File-backed pages`` remain
+part of the upper bound; neighbours on the host share memory without a common
 ledger; Windows Job and commit limits are not read; running out of memory is not prevented, only starting a process
 into a measured shortage; a slot held through critical pressure may be replaced beside a process growth
 started meanwhile, a surplus quiescence retires.
@@ -48,7 +52,7 @@ from ouroboros.utils import utc_now_iso
 @dataclass(frozen=True)
 class Reading:
     """One pass's reading of the machine: ``memory`` is None when unknown and ``unmeasured`` then says why;
-    ``measurement`` is macOS's measurement-only figures (None elsewhere), computed with the reading."""
+    ``measurement`` is macOS's diagnostic VM figures (None elsewhere), computed with the reading."""
 
     memory: Optional[MemorySnapshot]
     unmeasured: str
@@ -179,19 +183,20 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
     elif not typical:
         starts, why = floor, "worker_size_unknown"
     else:
-        fits = memory.room_bytes // typical - starting
+        fits = memory.admission_room_bytes // typical - starting
         starts, why = max(floor, fits), "memory_room" if fits > 0 else "memory_full"
     starts = starts if room is None else min(starts, room)
     _FACTS.clear()
     _FACTS.update({
         "read_at": reading.at, "status": "unknown" if memory is None else "measured",
         "total_bytes": memory and memory.total_bytes, "available_bytes": memory and memory.available_bytes,
+        "admission_available_bytes": memory and memory.admission_bytes,
         "reserve_bytes": memory and memory.reserve_bytes,
         "pressure": memory and {True: "critical", False: "not_critical"}.get(memory.pressure, "unknown"),
         "typical_worker_bytes": typical, "typical_basis": basis, "starting_processes": starting,
         "starts_admitted": starts, "reason": why})
     if reading.measurement is not None:
-        _FACTS["vm_measurement"] = reading.measurement  # published beside the verdict, read by none of it
+        _FACTS["vm_measurement"] = reading.measurement  # diagnostic VM rates/compressor counts for operators
     return starts
 
 
@@ -213,9 +218,16 @@ def status_words() -> str:
         return (f"memory_admission: no new project process starts: the kernel reports critical memory pressure (read "
                 f"{memory['read_at']}); queued work that needs one waits and starts by itself once a reading is not "
                 "critical; Stop ends a queued task")
+    detail = ""
+    if (isinstance(memory.get("admission_available_bytes"), int)
+            and isinstance(memory.get("available_bytes"), int)
+            and isinstance(memory.get("reserve_bytes"), int)):
+        detail = (f"; admission_available={memory['admission_available_bytes'] / 2 ** 30:.1f} GiB, "
+                  f"available={memory['available_bytes'] / 2 ** 30:.1f} GiB, "
+                  f"reserve={memory['reserve_bytes'] / 2 ** 30:.1f} GiB")
     return (f"memory_admission: {memory.get('starts_admitted')} new project process(es) admitted "
             f"({memory.get('reason')}), kernel pressure {memory.get('pressure') or 'not read'} "
-            f"(read {memory['read_at']})")
+            f"(read {memory['read_at']}{detail})")
 
 
 def _number(value: Any) -> float:

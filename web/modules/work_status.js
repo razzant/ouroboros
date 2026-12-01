@@ -16,6 +16,7 @@ import { fmt, tr, tx } from './i18n.js';
 import { isTerminalTaskDetail, taskPresentation, taskTerminalPhase } from './log_events.js';
 import { startingStatus } from './host_starting_status.js';
 import { activeModelWaits } from './model_wait.js';
+import { clockTime } from './utils.js';
 import {
     activityWaitPhase, CENSUS_MARKS, chipWord, desiredLiveCardPhase, observeChildMember, observeChildPhase, setLiveCardPhase,
 } from './task_phase_chip.js';
@@ -314,14 +315,11 @@ export function behindWords(work = {}) {
 }
 
 /** A moment in the viewer's clock (epoch seconds or an ISO instant): its time today, its date as well on another day,
- *  so an old one never reads as today's; '' when there is none. */
+ *  so an old one never reads as today's; '' when there is none. It is the chat's one compact clock (utils.js
+ *  clockTime: the 24-hour day, the interface language), so a Pause's time reads as the row and the menu beside it do. */
 export function clock(at) {
     const ms = Number.isFinite(Number(at)) ? Number(at) * 1000 : Date.parse(String(at ?? ''));
-    const date = new Date(ms);
-    if (!ms || !Number.isFinite(date.getTime())) return '';
-    return new Date().toDateString() === date.toDateString()
-        ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        : date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return ms && Number.isFinite(ms) ? clockTime(ms) : '';
 }
 
 /** A held work's latest refused Resume (`last_resume`, work_stop.last_resume on the server) as its line's last clause,

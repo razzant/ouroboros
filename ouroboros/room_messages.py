@@ -7,10 +7,11 @@ closure, a pause, a receipt), a task card's line, a child's words (also recovere
 original event time (``ts``) of such a row the room shows (``room_membership``): an append dates the rooms it is
 shown in, an archive import its segment's, the appearance job the rooms it derives for a row later, a binding (or
 the origin a ref-less one gains) only its admitted delta, and the maintenance job dates the history once per
-``GENERATION`` and, whenever the bindings file is not the one the store last covered, every room bound since its last
-pass or naming an origin newer than its time (``BINDINGS_KEY``: a save that dated its room moves that witness only
-from exactly its own start). ``THROUGH_KEY`` covers appends; old-body writes leave the job owed. Only a new generation
-replaces incorrect old maxima. The public revision hashes Project times; technical activity, unread revisions,
+``GENERATION`` and, whenever the bindings' revision (``store_bindings``: ``[epoch, seq]``) is not the one the store
+last covered, every room of a binding written since (``BINDINGS_KEY``: a bind that dated its room moves that witness
+only from exactly its own start). A witness of another epoch or a later sequence (a replaced or restored store, or
+the identity an earlier body kept) takes the generation's full correction. ``THROUGH_KEY`` covers appends; old-body
+writes leave the job owed. Only a full correction replaces incorrect old maxima. The public revision hashes Project times; technical activity, unread revisions,
 raw rows and read cursors stay what they were. Retained binding origins share history's canonical reader.
 """
 from __future__ import annotations
@@ -28,7 +29,7 @@ log = logging.getLogger(__name__)
 JOB = "room_messages"
 GENERATION = 2  # recovered child lineage: replace maxima an older rule incorrectly raised
 GENERATION_KEY, REVISION_KEY = "room_messages_generation", "room_messages_revision"  # the store's meta
-BINDINGS_KEY = "room_messages_bindings"  # meta: identity of the bindings file every binding in it dated its room under
+BINDINGS_KEY = "room_messages_bindings"  # meta: the bindings revision [epoch, seq] every binding through it dated its room by
 THROUGH_KEY = "room_messages_through"  # chat coordinate below which this rule dated every row
 DDL = "CREATE TABLE IF NOT EXISTS room_messages (chat_id INTEGER PRIMARY KEY, at TEXT NOT NULL)"
 _HOST_ROWS = frozenset({"relay_entry", "routing_options", "task_summary"})  # beside the conversation, not in it
@@ -151,14 +152,20 @@ def read(root: Any) -> Tuple[Optional[Dict[int, str]], Optional[str]]:
         return {int(row["chat_id"]): str(row["at"]) for row in conn.execute("SELECT chat_id, at FROM room_messages")}, revision
 
 
+def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:
+    """A Project's list time and what it is: ``(its newest message's time, "message")``, or ``(its creation,
+    "created")`` while it has none. One pair, so a first message stamped in its room's creation second still moves it."""
+    at = times.get(int(project.get("chat_id") or 0))
+    return (str(at), "message") if at else (str(project.get("created_at") or ""), "created")
+
+
 def project_revision(root: Any, projects: Iterable[Any]) -> Optional[str]:
-    """The public refresh token: only the list's Project times, never Main/place-only writes.
-    The store's own revision still invalidates publication after maintenance corrects a time."""
+    """The public refresh token: only the list's Project times and what each is (``dated``), never Main/place-only
+    writes. The store's own revision still invalidates publication after maintenance corrects a time."""
     times, _revision = read(root)
     if times is None:
         return None
-    values = sorted((int(project["chat_id"]), times.get(int(project["chat_id"])) or str(project.get("created_at") or ""))
-                    for project in projects)
+    values = sorted((int(project["chat_id"]), *dated(project, times)) for project in projects)
     return f"{GENERATION}." + hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
@@ -219,19 +226,22 @@ def reread(root: Any, chat: int, *, replace: bool = False) -> bool:
     return True
 
 
-def bindings_identity(root: Any) -> Optional[list]:
-    """The bindings file's identity (``utils.file_identity``), ``None`` while there is none."""
-    from ouroboros import utils
-    from ouroboros.projects_registry import _bindings_path
+def bindings_witness(root: Any) -> list:
+    """The bindings' revision ``[epoch, seq]`` (``store_bindings.revision``); the store's typed error when unreadable."""
+    from ouroboros.store_bindings import revision
 
-    try:
-        return list(utils.file_identity(_bindings_path(root).stat()))
-    except FileNotFoundError:
-        return None
+    return list(revision(root))
+
+
+def _covered(witness: Any, current: list) -> bool:
+    """Whether a witness is an earlier point of the same bindings: none yet, or the same epoch at a sequence not past
+    the current one (a later sequence or another epoch is a replaced or restored store: the full correction)."""
+    return witness == ["", 0] or isinstance(witness, list) and len(witness) == 2 and witness[0] == current[0] \
+        and type(witness[1]) is int and witness[1] <= current[1]
 
 
 def bound(root: Any, binding: dict, start: Optional[list], end: Optional[list]) -> None:
-    """A binding or its enrichment (the bindings file going from identity ``start`` to ``end``) makes its task tree's
+    """A binding or its enrichment (the bindings going from revision ``start`` to ``end``) makes its task tree's
     rows and the owner message it names its Project's: date the room now, without waiting for a lock, and move the
     witness on from exactly ``start``. A store that cannot answer at once leaves the witness behind: the server's next
     look finds the job owed. A root with no store yet has nothing stored to date. Never raises."""
@@ -251,29 +261,9 @@ def bound(root: Any, binding: dict, start: Optional[list], end: Optional[list]) 
         log.debug("Room %s waits for the room_messages job", chat, exc_info=True)
 
 
-def _owed(root: Any, through: str, times: Dict[int, str]) -> Tuple[set, str]:
-    """The Project rooms bindings owe a reread and the newest binding time (``project_task_bindings``): bound after
-    ``through``, or naming an origin newer than the room's time in ``times`` (``source_ref.ts``, the owner row's own
-    time: an enrichment adds it to the room and keeps the binding's time)."""
-    from ouroboros.projects_registry import project_task_bindings
-
-    rooms, newest_at = set(), through
-    for binding in project_task_bindings(root).values():
-        chat, at = int(binding.get("project_chat_id") or 0), str(binding.get("bound_at") or "")
-        ref = binding.get("source_ref")
-        if chat <= 0:
-            continue
-        if at > through:
-            rooms.add(chat)
-            newest_at = max(newest_at, at)
-        elif isinstance(ref, dict) and str(ref.get("ts") or "") > times.get(chat, ""):
-            rooms.add(chat)
-    return rooms, newest_at
-
-
 def due(root: Any, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
-    """History this generation has not dated (once the archive is in), or a bindings file the store has not covered
-    (one stat and one meta read: no bindings are read here)."""
+    """History this generation has not dated (once the archive is in), or bindings the store has not covered (one
+    bindings revision and one meta read: no binding is read here)."""
     from ouroboros import dialogue_store as ds
 
     if row.get("state") == "failed":
@@ -288,7 +278,7 @@ def due(root: Any, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> b
         except ds.StoreError:
             pass
         through = ds.meta(root, THROUGH_KEY)
-        return (ds.meta(root, GENERATION_KEY) != GENERATION or ds.meta(root, BINDINGS_KEY) != bindings_identity(root)
+        return (ds.meta(root, GENERATION_KEY) != GENERATION or ds.meta(root, BINDINGS_KEY) != bindings_witness(root)
                 or type(through) is not int or through < ds.stream_end(root, "chat"))
     except Exception:
         log.debug("Room message facts unreadable; the next look asks again", exc_info=True)
@@ -296,15 +286,18 @@ def due(root: Any, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> b
 
 
 def run(root: Any, should_stop: Any) -> Dict[str, Any]:
-    """Date every Project once per generation, checkpointing chat id and the pass's original input bounds.
-    Resuming covers no newer debt behind that cursor; later passes date owed bindings and append gaps."""
+    """Date every Project once per generation, or when the bindings witness is not an earlier point of the current
+    bindings (``_covered``), checkpointing chat id and the pass's original input bounds. Resuming covers no newer
+    debt behind that cursor; later passes date the rooms of bindings written since the witness and append gaps."""
     from ouroboros import dialogue_store as ds, maintenance_jobs
     from ouroboros.projects_registry import reserved_project_chat_ids
+    from ouroboros.store_bindings import rooms_since
 
-    row, items, witness = maintenance_jobs.job(root, JOB) or {}, 0, bindings_identity(root)
+    row, items = maintenance_jobs.job(root, JOB) or {}, 0
     end = ds.stream_end(root, "chat")
-    rooms, through = _owed(root, str(row.get("bound_through") or ""), read(root)[0] or {})
-    dating = ds.meta(root, GENERATION_KEY) != GENERATION
+    held = ds.meta(root, BINDINGS_KEY)
+    rooms, witness = rooms_since(root, held[1] if isinstance(held, list) and len(held) == 2 else None)
+    dating = ds.meta(root, GENERATION_KEY) != GENERATION or not _covered(held, witness)
     cursor, history = 0, None
     if dating:
         history = row.get("history") if row.get("generation") == GENERATION else None
@@ -313,7 +306,7 @@ def run(root: Any, should_stop: Any) -> Dict[str, Any]:
         else:
             # A resumed prefix covers only the pass's original inputs. New bindings or old-body
             # appends behind its cursor remain owed after this generation becomes readable.
-            history = {"end": end, "bindings": witness, "bound_through": through}
+            history = {"end": end, "bindings": witness}
         maintenance_jobs.record(root, JOB, state="pending", cursor=cursor, generation=GENERATION, history=history)
         rooms = {chat for chat in reserved_project_chat_ids(root, strict=True) if chat > cursor}
     for chat in sorted(rooms):
@@ -331,7 +324,7 @@ def run(root: Any, should_stop: Any) -> Dict[str, Any]:
         if stop:
             return {"state": "pending", "items": items}
     if dating:
-        end, witness, through = history["end"], history["bindings"], history["bound_through"]
+        end, witness = history["end"], history["bindings"]
     elif not _catch_up(root, end, should_stop):
         return {"state": "pending", "items": items}
     with ds.transaction(root, write=True) as conn:
@@ -339,7 +332,7 @@ def run(root: Any, should_stop: Any) -> Dict[str, Any]:
             ds._set_meta(conn, GENERATION_KEY, GENERATION)
             ds._set_meta(conn, THROUGH_KEY, end)
         ds._set_meta(conn, BINDINGS_KEY, witness)
-    maintenance_jobs.record(root, JOB, state="done", cursor=0, bound_through=through, history=None)
+    maintenance_jobs.record(root, JOB, state="done", cursor=0, history=None)
     return {"state": "done", "items": items}
 
 

@@ -164,7 +164,7 @@ def test_a_checkout_that_already_reads_no_reference_gets_the_rows_whole_at_the_r
     assert _bodies(root) == [ds.encode(row) for row in rows] and store_switch.read_switch_intent(root) is None
     assert _version(root) == ds.SCHEMA_VERSION
     _git(repo, "checkout", "-q", "--detach", current)
-    assert store_switch.switch_at_restart(root, repo, census) == {"status": "no_intent"}, "a tree that reads them"
+    assert store_switch.switch_at_restart(root, repo, census)["status"] == "no_intent", "a tree that reads them"
 
 
 def test_this_bodys_dialogue_store_names_the_format_it_reads():

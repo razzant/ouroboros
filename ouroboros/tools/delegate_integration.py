@@ -19,13 +19,12 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
+from ouroboros.delegate_accepted import APART, apart_note, known_end, recorded_end, saved_start, wait_words
 from ouroboros.delegate_custody import RunCustody as _RunCustody
-# ONE refusal author for the whole delegate surface: the neutral leaf
-# `delegate_shared` (phase B's facade split), never a local twin that could drift.
 from ouroboros.delegate_registration_policy import (
     INVESTIGATION_AUTHORITY, INVESTIGATION_NOTE, NO_CHANGES_NOTE, evidence_only, no_write_authority,
     record_persistent as _record_persistent)
-from ouroboros.delegate_shared import _fail
+from ouroboros.delegate_shared import _fail  # ONE refusal author for the delegate surface, never a local twin
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
@@ -61,9 +60,11 @@ def _mutation_authority(ctx: ToolContext, authority: "DelegatedRunShape") -> tup
     ``external_workspace_root`` (an ordinary root's selected external workspace or Project room, where it
     already holds write+shell authority). A run without write authority — read-only, or an evidence-only
     investigation (#1609) — gets ``no_write_authority``: the active root as provenance only.
-    Disagreement anywhere is a typed refusal, never a best-effort guess.
+    Disagreement anywhere is a typed refusal, never a best-effort guess. A folderless task's root is its scratch,
+    named and not made here: the start makes it once it stages its inputs, where a folder it cannot make refuses typed.
     """
-    root = str(active_repo_dir_for(ctx))
+    from ouroboros.tool_access import _TOP_LEVEL_PRINCIPAL_PROFILES, active_tool_profile, folderless_scratch_dir, project_room_lens_dir
+    root = str(folderless_scratch_dir(ctx, create=False) or active_repo_dir_for(ctx))
     if authority.access not in SESSION_ACCESS_PROFILES or authority.investigation:
         return no_write_authority(root, investigation=authority.investigation), None
     constraint = getattr(ctx, "task_constraint", None)
@@ -116,8 +117,6 @@ def _mutation_authority(ctx: ToolContext, authority: "DelegatedRunShape") -> tup
                 "capture_mode": _CAPTURE_DELEGATED_SNAPSHOT}, None
     # An ordinary room uses the same selected-target authority without becoming
     # a pooled workspace task or requiring Git merely for native file operations.
-    from ouroboros.tool_access import _TOP_LEVEL_PRINCIPAL_PROFILES, active_tool_profile, project_room_lens_dir
-
     room = (project_room_lens_dir(ctx)
             if active_tool_profile(ctx) in _TOP_LEVEL_PRINCIPAL_PROFILES else None)
     if not workspace_active and room is None:
@@ -204,12 +203,12 @@ def _validated_invocation(drive: Any, retry_token: str, task_id: str,
                            "retry_of names another task's invocation. A delegated start "
                            "may only be retried by the task that requested it.",
                            retry_of=retry_token)
-    if record["state"] == "started":
-        named = record.get("named_notes")
-        return None, _fail("delegate_start", "invocation_already_started",
-                           "That invocation already bound a run — do not re-post it. "
-                           "Wait on the existing run instead.",
-                           retry_of=retry_token, run_id=record["run_id"],
+    if record["state"] == "started":  # what is saved of it, its binding told apart where not shown to be this start's
+        named, saved = record.get("named_notes"), saved_start(drive, retry_token, run := record["run_id"])
+        said = apart_note({**saved, "run_id": run}) or " ".join(filter(None, (known_end(None, saved), wait_words(run))))
+        return None, _fail("delegate_start", "invocation_already_started", "That invocation is already bound in "
+                           "custody under run_id (a run, or a command the engine accepted), so nothing is posted "
+                           f"again. {said}", retry_of=retry_token, run_id=record["run_id"], **saved,
                            **({"named_notes": named} if isinstance(named, dict) and named else {}))
     if record["state"] == "failed_definite":
         return None, _fail("delegate_start", "invocation_definitely_refused",
@@ -268,33 +267,29 @@ def _accepted_retry(drive: Any, retry_token: str, record: Dict[str, Any], lineag
             "The engine answered for this start, but no run could be bound to it now, so nothing was re-sent: "
             "its outcome stays unknown and the invocation pending. This is no evidence that it started nothing.",
             retry_of=retry_token, pending_invocation_id=retry_token, lookup=read)
-    return _accepted_result(held, read, retry_token, record.get("request"), (
-        "The engine had already accepted this invocation's start; its run is now in custody and nothing was "
-        "re-sent. Poll with delegate_wait; the run's own claims are evidence to check, not a verified result."),
-        record.get("input_files"), lineage, record.get("named_notes"))
+    return _accepted_result(held, read, retry_token, record.get("request"), record.get("input_files"), lineage,
+                            record.get("named_notes"))
 
 
 def accepted_refused_start(drive: Any, gateway: Any, invocation_id: str, error: BaseException,
                            request: Any, selected: Any = None, lineage: Any = None, named: Any = None,
                            *, read_out: Optional[Dict[str, Any]] = None) -> Optional[ToolResult]:
-    """Read and bind a run accepted behind an error POST once on this gateway, else ``None``."""
+    """The run accepted behind an error POST, read and bound, or the one a reader bound first (also behind a lost reply)."""
     from ouroboros.delegate_accepted import accepted_after_refusal
 
-    held, read = accepted_after_refusal(drive, gateway, invocation_id, error)
+    held, read = accepted_after_refusal(drive, gateway, invocation_id, error, bound=True)
     if read_out is not None and isinstance(read, dict):
         read_out.update(read)
-    return None if held is None else _accepted_result(held, read, invocation_id, request, (
-        "The engine answered this start with an error, yet it had accepted the start: its run is now in custody "
-        "and nothing was sent again. Poll with delegate_wait; the run's own claims are evidence to check."),
-        selected, lineage, named)
+    return None if held is None else _accepted_result(held, read, invocation_id, request, selected, lineage, named)
 
 
-def _accepted_result(held: Any, read: Dict[str, Any], invocation_id: str, request: Any, note: str,
+def _accepted_result(held: Any, read: Dict[str, Any], invocation_id: str, request: Any,
                      selected: Any = None, lineage: Any = None, named: Any = None) -> ToolResult:
-    """The started result of the run custody bound for ``invocation_id`` from the engine's own read: ``selected``
+    """The started result of the work custody bound for ``invocation_id`` from the engine's own read: ``selected``
     is the invocation's recorded copies (a binding made by this read carries no request row), ``lineage`` what
     the caller may state of automatic lineage copies (``_start_lineage``; None says nothing), and ``named``
-    what the invocation recorded for its knowledge notes; none is looked up again."""
+    what the invocation recorded for its knowledge notes; none is looked up again. Its note says what the read,
+    custody or the error ``start_refusal`` names established (an accepted start; its known end), never a run."""
     from ouroboros.delegate_shared import delegate_result
 
     from ouroboros.helper_receipt import NO_RECORD, PREPARED, build, render, start_facts
@@ -311,12 +306,21 @@ def _accepted_result(held: Any, read: Dict[str, Any], invocation_id: str, reques
     if isinstance(rows, list):  # this invocation's recorded copies
         facts.update(inputs=rows, inputs_when="prepared before the first send", inputs_outside=sum(
             1 for row in rows if isinstance(row, dict) and row.get("carrier") == "outside_scope_path"))
-    note = f"{note}\n{render(build(facts))}"
+    apart = apart_note(read)  # its answer's command is not shown to be custody's binding: both apart, in its own words
+    error, kept = ("an error", "") if apart else ("an error, yet it had accepted it", "it is now in custody and ")
+    ended = {**({} if apart else recorded_end(held, read)), **{k: read[k] for k in APART if k in read}}  # beside run_id
+    note = " ".join((
+        f"The engine answered this start with {error}; {kept}nothing was sent again." if read.get("start_refusal")
+        else "This start's reply was lost, but custody had already bound what the engine accepted for it on the same "
+        "store; nothing was sent again." if read.get("start_reply") == "lost"
+        else f"The engine had already accepted this invocation's start; {kept}nothing was sent again.",
+        apart or f"{known_end(read, ended)} {wait_words(held.run_id)} What it reports is evidence to check.".lstrip()))
     return delegate_result({
         "status": "started", "run_id": held.run_id, "invocation_id": invocation_id, "idempotent_recovery": True,
         "recovered_without_start": True, "custody_durable": True, "route": held.route_id, "model": held.model,
         "effort": held.effort or "", "access": held.access, "mode": held.mode, "isolation": held.isolation or "envelope",
-        "root": held.execution_root or str(scope.get("root") or ""), "lookup": read, "note": note,
+        "root": held.execution_root or str(scope.get("root") or ""), "note": f"{note}\n{render(build(facts))}", **ended,
+        "lookup": {key: value for key, value in read.items() if key not in APART},
         **({"named_notes": facts["knowledge_notes"]} if "knowledge_notes" in facts else {}),
     })
 
@@ -518,12 +522,11 @@ def _provision_snapshot(ctx: ToolContext, drive: pathlib.Path, target_root: str,
     """
     from dataclasses import replace
 
+    from ouroboros import work_domain  # a work root by its spelling: the container resolves it
     from ouroboros.subagent_worktrees import provision_execution_snapshot, remove_execution_snapshot
 
     task_id = str(getattr(ctx, "task_id", "") or "")
     try:
-        from ouroboros import work_domain  # a work root by its spelling: the container resolves it
-
         folder = work_domain.settle(start or target_root).relative_to(work_domain.settle(target_root))
         handle = provision_execution_snapshot(target_root=target_root, task_id=task_id, snapshot_id=invocation_id)
     except Exception as exc:
@@ -532,9 +535,7 @@ def _provision_snapshot(ctx: ToolContext, drive: pathlib.Path, target_root: str,
             "A private execution snapshot of the write root could not be provisioned "
             f"({type(exc).__name__}: {exc}). The run was NOT started: a mutating "
             "delegated run executes only in its own snapshot, never in the shared tree.",
-            target_root=target_root, definitely_unrun=True)
-    from ouroboros import work_domain
-
+            target_root=target_root, definitely_unrun=True, workspace_unprepared=True)
     inside = pathlib.Path(handle.path) / folder
     if folder.parts and not ((work_domain.kind(inside) == "dir") if work_domain.is_work(inside) else inside.is_dir()):
         # Unclaimed; custody GC retries a failed release once the owning task is proven over.
@@ -547,10 +548,11 @@ def _provision_snapshot(ctx: ToolContext, drive: pathlib.Path, target_root: str,
             f"The starting folder {folder.as_posix()} is not part of the worktree snapshot (an ignored or "
             "empty folder), so the investigation has no copy to start in. The run was NOT started: start "
             "from the worktree root, or lower this call with access='readonly' to read the folder in place.",
-            target_root=target_root, definitely_unrun=True)
+            target_root=target_root, definitely_unrun=True, workspace_unprepared=True)
     _record_baseline_manifest(drive, task_id, invocation_id, handle,
                               **({"start_folder": folder.as_posix()} if folder.parts else {}))
-    return (replace(handle, path=str(pathlib.Path(handle.path) / folder)) if folder.parts else handle), None
+    return (replace(handle, path=str(pathlib.Path(handle.path) / folder), copy_root=handle.path)
+            if folder.parts else handle), None
 
 
 _NESTED_REPOSITORIES_SHOWN = 20
@@ -622,6 +624,7 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
         ARTIFACT_STATUS_READY_NO_CHANGES,
         ARTIFACT_STATUS_READY_WITH_CHANGES,
     )
+    from ouroboros.remote_returns import returned_outputs
     from ouroboros.subagent_worktrees import UNSAVED_REASONS
 
     status = str(manifest.get("status") or "")
@@ -663,7 +666,7 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
             "Read manifest_read, its file artifacts, and patch_read when present."
         ),
         **({"unsaved_paths": unsaved} if unsaved else {}),
-    }
+    } | returned_outputs(cap_dir, read_prefix, getattr(entry, "invocation_id", ""))  # its kept ignored outputs
     if manifest.get("result_commit"):
         block["result_commit"] = str(manifest["result_commit"])
     if status not in {ARTIFACT_STATUS_READY_WITH_CHANGES, ARTIFACT_STATUS_READY_NO_CHANGES}:
@@ -917,12 +920,9 @@ def capture_terminal_patch_for_drive(drive: Any, entry: _RunCustody, *, gateway=
 
     if entry is None or entry.review_owned:
         return None  # the review owner compares against its frozen subject, never a product baseline
-    from ouroboros.delegate_directory import in_place_block, is_in_place_run
-    if is_in_place_run(entry):
-        from ouroboros.headless import refresh_in_place_native_capture
-        note = refresh_in_place_native_capture(drive, entry)
-        block = in_place_block(entry)  # no run patch, disposition or fictitious apply
-        return {**block, "native_capture": note} if note else block
+    from ouroboros.delegate_directory import worked_in_place_block
+    if (kept := worked_in_place_block(drive, entry, gateway)) is not None:  # its edits stay where it made them
+        return kept
 
     def finish(block, transport=None, *, record=False):
         if publish and record:
@@ -1001,6 +1001,9 @@ def capture_terminal_patch_for_drive(drive: Any, entry: _RunCustody, *, gateway=
             return {**_capture_block(entry, cap_dir, manifest), "status": "failed", "retry": retry,
                     "note": f"A saved ready capture exists, but {gap}, so it is neither published nor captured "
                             "over. Its files, the private copy and the pins are kept; nothing was applied."}
+    from ouroboros.remote_workspace import staged_result_unreturned
+    if (unreturned := staged_result_unreturned(entry, cap_dir)) is not None:  # the host's staged copy comes home first
+        return unreturned
     from ouroboros.subagent_worktrees import find_execution_snapshot
     snapshot = find_execution_snapshot(entry.snapshot_id) or {}
     from ouroboros import work_domain  # a work copy's presence through the confined descent
@@ -1511,7 +1514,7 @@ def _provision_payload_snapshot(
             f"provisioned ({type(exc).__name__}: {exc}). The run was NOT started: "
             "a mutating delegated run executes only in its own snapshot, never "
             "in the live payload.",
-            target_root=record["target_root"], definitely_unrun=True)
+            target_root=record["target_root"], definitely_unrun=True, workspace_unprepared=True)
     record["resource_ref"]["payload_hash"] = handle.payload_hash
     _record_baseline_manifest(drive, task_id, invocation_id, handle,
                               payload_hash=handle.payload_hash,

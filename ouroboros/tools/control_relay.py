@@ -12,8 +12,8 @@ def _teller_room(ctx) -> int:
     from ouroboros.tool_access import canonical_data_root
 
     meta = getattr(ctx, "task_metadata", None) or {}
-    room = project_chat_for_task_tree(canonical_data_root(ctx), str(getattr(ctx, "task_id", "") or ""),
-                                      meta.get("parent_task_id", ""), meta.get("root_task_id", ""))
+    room = project_chat_for_task_tree(canonical_data_root(ctx), str(getattr(ctx, "task_id", "") or ""),  # read now
+                                      meta.get("parent_task_id", ""), meta.get("root_task_id", ""), strict=True)
     own = getattr(ctx, "current_chat_id", None)
     return int(room or (1 if own is None else own))
 
@@ -32,6 +32,7 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
     from ouroboros.dialogue_provenance import presence_caller_binding, presence_sender_origin
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control_routing import _routing_issuer, _emit_and_wait_for_routing, _attach_client_surface
+    from ouroboros.store import StoreError
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
     from ouroboros.utils import utc_now_iso
 
@@ -65,10 +66,15 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
     # The receipt names ONE quoted message by its own room and id (the first that has an id, else the first's room);
     # every other quoted message gets its own pair's receipt (``steering._steer_receipt``).
     primary = next((q["source"] for q in quotes if q["source"]["client_message_id"]), quotes[0]["source"] if quotes else {})
+    try:  # a teller whose room cannot be read now sends nothing rather than return a note to a guessed room
+        room = int(primary["chat_id"]) if primary else _teller_room(ctx)
+    except (StoreError, ValueError) as exc:
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE", meta={"reason_code": "teller_room_unreadable"},
+            text=f"TELL_REJECTED: {target}: this work's room cannot be read now ({type(exc).__name__}); nothing was sent. Retry shortly."))
     event = {"type": "steer_task", "routing_token": relay_id, "relay_id": relay_id,
              "target_task_id": target, "message": note, "quotes": quotes,
              "summary": summary.strip() if isinstance(summary, str) else "",
-             "chat_id": int(primary["chat_id"] if primary else _teller_room(ctx)),
+             "chat_id": room,
              "client_message_id": primary.get("client_message_id") or f"{AGENT_RECEIPT_ID_PREFIX}{relay_id}",
              "issuer": {**_routing_issuer(ctx), "task_id": str(getattr(ctx, "task_id", "") or "")},
              "ts": utc_now_iso()}

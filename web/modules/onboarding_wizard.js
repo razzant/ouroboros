@@ -31,6 +31,7 @@ import { createConnectionsEditor } from './settings_connections.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from './settings_provider_cards.js';
 import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './settings_policy.js';
+import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
 (() => {
         // The served wizard document needs its own menu-key binding.
@@ -57,8 +58,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         const LOCAL_FIELDS = [
             ['local-source', 'localSource', 'Model Source', 'unsloth/Qwen3.5-9B-GGUF or /absolute/path/model.gguf', 'Use either a HuggingFace repo ID or a local absolute GGUF path.', 'field field-full'],
             ['local-filename', 'localFilename', 'GGUF Filename', 'Qwen3.5-9B-Q4_K_M.gguf', 'Required only for HuggingFace repo IDs. Leave empty when the source is a direct filesystem path.', 'field field-full'],
-            ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1024'],
-            ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '', 'field', 'number', '', '1'],
+            ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1'],
+            ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '-1: every layer on the GPU when the runtime finds one. 0: the processor only.', 'field', 'number', '', '1'],
             ['local-chat-format', 'localChatFormat', 'Chat Format', 'Leave empty for auto-detect', '', 'field field-full'],
         ];
         const MODEL_DEFAULTS = bootstrap.modelDefaults || {};
@@ -94,6 +95,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         recoveryPrepared: false,
         recoveryMain: '',
         presetFailure: null,
+        assignmentsMoved: false,  // Start was refused: saved agents or engines changed after setup read them
         // The id of the last save whose outcome is unknown (503 `settings_save_timeout`, a lost or
         // unreadable answer): "Check status" reads back exactly that attempt instead of a blind retry
         // (a second write over an unknown first). Any new explicit save replaces it; one refused before
@@ -136,7 +138,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         keyWords: (key) => keyChoices.words(key),
         reads: () => ({ api: hasApiAccess(), subscription: hasModelSubscription(), local: hasLocalModel(), profile: activeProviderProfile(),
             connected: modelSources, sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: catalogDraft(),
-            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown) }, mainBinding: mainBinding() }) });
+            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats }, mainBinding: mainBinding() }) });
     const supportsScopes = () => SETUP_CONTRACT.scopedModelCatalogs === true;
     const discovery = createOnboardingCatalog({ draftSettings, providerFields: PROVIDER_FIELDS, supportsScopes,
         onSources(data) {
@@ -343,7 +345,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (recover) {
             recover.hidden = !shouldOfferPresetSkip();
             recover.disabled = state.saving || state.preparingRecovery;
-            recover.textContent = state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Use Main for reviewers';
+            recover.textContent = state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Skip agent defaults';
         }
         const back = document.getElementById('back-btn');
         if (back) back.disabled = state.saving || state.preparingRecovery || STEP_ORDER.indexOf(state.currentStep) === 0;
@@ -366,7 +368,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (!presetId) {
             state.localSource = '';
             state.localFilename = '';
-            state.localContextLength = 65536;
+            state.localContextLength = 80000;
             state.localGpuLayers = -1;
             state.localChatFormat = '';
             state.localRoutingMode = 'cloud';
@@ -449,10 +451,10 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         // Only Main is required; the remaining active slots are optional or
         // already carry a default. Don't force the owner to fill every slot.
         if (!trim(state.mainModel)) return 'Confirm the Main model before starting Ouroboros.';
-        const { source } = parseModelSource(state.mainModel);
-        const supported = source.startsWith('subscription:')
+        const { source } = parseModelSource(state.mainModel);  // a remote engine's Main is configured access there (server_runtime.has_remote_provider)
+        const supported = source.startsWith('remote:') || (source.startsWith('subscription:')
             ? modelSources.some((entry) => entry.id === source.slice(13) && state.agentsConnected.includes(entry.credentialHarness))
-            : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source);
+            : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source));
         if (!supported && !(hasLocalModel() && state.localRoutingMode === 'all')) {
             // The unsupported source is named by the one visual answer every summary row draws (sourcePresentation
             // over the FULL sources read, held records included) — never its raw id's spelling.
@@ -527,7 +529,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             statusEl.textContent = state.localStatusText || 'Status: Offline';
             statusEl.dataset.tone = state.localStatusTone || 'muted';
         }
-        if (stopButton) stopButton.disabled = !state.localRuntimeReady;
+        if (stopButton) stopButton.disabled = !state.localRuntimeRunning;  // loading or ready: Stop ends either
         if (testButton) testButton.disabled = !state.localRuntimeReady;
         if (resultEl) {
             resultEl.hidden = !state.localTestResult;
@@ -549,14 +551,17 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             const isReady = data.status === 'ready';
             let text = 'Status: ' + ((data.status || 'offline').charAt(0).toUpperCase() + (data.status || 'offline').slice(1));
             if (data.status === 'ready' && data.context_length) text += ` (ctx: ${data.context_length})`;
+            const gpu = data.gpu || {};  // why an Auto start runs on the processor
+            if (gpu.note && ['ready', 'loading', 'error'].includes(data.status)) text += ` · on the processor: ${gpu.note}`;
             if (data.status === 'downloading' && data.download_progress) text += ` ${Math.round(data.download_progress * 100)}%`;
             if (data.error) text += ` - ${data.error}`;
             state.localRuntimeReady = isReady;
+            state.localRuntimeRunning = isReady || data.status === 'loading';
             state.localStatusText = text;
             state.localStatusTone = isReady ? 'ok' : (data.status === 'error' ? 'error' : 'muted');
             renderLocalStatus();
         } catch (error) {
-            state.localRuntimeReady = false;
+            state.localRuntimeReady = state.localRuntimeRunning = false;
             state.localStatusText = `Status: Error - ${error.message}`;
             state.localStatusTone = 'error';
             renderLocalStatus();
@@ -568,8 +573,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
             source: trim(state.localSource),
             filename: trim(state.localFilename),
             port: 8766,
-            n_gpu_layers: parseInt(state.localGpuLayers, 10),
-            n_ctx: parseInt(state.localContextLength, 10) || 65536,
+            n_gpu_layers: Number.isNaN(parseInt(state.localGpuLayers, 10)) ? -1 : parseInt(state.localGpuLayers, 10),
+            n_ctx: parseInt(state.localContextLength, 10) || 80000,
             chat_format: trim(state.localChatFormat),
         };
     }
@@ -827,7 +832,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
     function reviewersNote() {
         const count = reviewPoolRows(catalogDraft()).length;
         if (count) return `Reviewers: ${count} — the rows marked Reviewer under Models → Available subagents. ${reviewerTickCaption(state.runtimeMode)}`;
-        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable. Mark rows as Reviewer under Models → Available subagents, or use Main on the summary.';
+        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable.' + (shouldOfferPresetSkip() ? ' Press Skip agent defaults on the summary.' : '');  // the list may be empty or still unread: no row is asked for
         return (catalogDraft()?.items || []).length ? 'No row is marked Reviewer, so the main model reviews alone. Mark rows under Models → Available subagents for a second opinion.'
             : 'Reviewers will be prepared from your connected access.';
     }
@@ -974,7 +979,8 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
                             ${state.currentStep === 'accounts' ? `<button class="btn btn-default" id="quick-start-btn" type="button" ${hasModelSubscription() ? '' : 'hidden'}>Review &amp; start</button>` : ''}
                             ${state.currentStep === 'summary' ? `
-                                <button class="btn btn-default" id="skip-presets-btn" type="button" ${shouldOfferPresetSkip() ? '' : 'hidden'} ${state.saving || state.preparingRecovery ? 'disabled' : ''}>Use Main for reviewers</button>
+                                <button class="btn btn-default" id="skip-presets-btn" type="button" ${shouldOfferPresetSkip() ? '' : 'hidden'} ${state.saving || state.preparingRecovery ? 'disabled' : ''}>Skip agent defaults</button>
+                                ${assignmentsMoved() ? `<button class="btn btn-default" id="reload-agents-btn" type="button" ${state.saving ? 'disabled' : ''}>Reload saved agents</button>` : ''}
                             ` : ''}
                             <button class="btn ${saveUnknown ? 'btn-default' : 'btn-primary'}" id="next-btn" type="button" ${nextButtonShouldBeDisabled() ? 'disabled' : ''}>${escapeHtml(nextLabel)}</button>
                             ${saveUnknown ? `
@@ -1334,13 +1340,14 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         // persist, then supervisor start. ONE reader for every answer — typed
         // refusal, success envelope, a body that will not parse (unknown, never
         // `{}`), none at all — node-tested in onboarding_agents_step.js.
-        const answer = await postCompletion(ONBOARDING_COMPLETE_ENDPOINT, payload);
-        if (answer.failure) {
-            const error = new Error(answer.failure.message);
-            Object.assign(error, answer.failure);
-            throw error;
-        }
-        return answer.receipt;
+        // A Main on a server engine: what goes there is confirmed in the shared dialog (recipient_disclosure.js reads
+        // the refusal's own code and preview), and the same Start goes again with the answer; Cancel sends nothing.
+        return withRecipients(async (confirmation) => {
+            const answer = await postCompletion(ONBOARDING_COMPLETE_ENDPOINT,
+                confirmation ? { ...payload, [CONFIRMATION_FIELD]: confirmation } : payload);
+            if (answer.failure) throw Object.assign(new Error(answer.failure.message), answer.failure);
+            return answer.receipt;
+        });
     }
 
     // The summary step's Language control stages its choice (a write before completion would create settings.json ahead of the
@@ -1372,7 +1379,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
         state.error = ready ? '' : agentsStep?.previewError || 'Reviewer assignments could not be prepared. Retry before saving.';
         if (ready) state.recoveryMain = mainBinding();
-        else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Use Main retry
+        else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
             void agentsStep?.setSkipPresets(false);
         }
@@ -1391,7 +1398,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
                 ? 'Available subagents are still updating from your latest setup choices. Try Finish again in a moment.'
                 : `Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? `: ${agentsStep.previewError}` : '.'}`)
             : '';
-        state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Use Main for reviewers to prepare the assignments before saving.' : '')
+        state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
             || providersError || modelsError || budgetError
             || subagentsError || previewError;
         if (state.error) return syncCurrentStepActionState();
@@ -1406,13 +1413,22 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         const attempt = completionAttemptId();
         const sent = completionPayload();
         const draft = JSON.stringify(sent);
-        const payload = { ...sent, attempt_id: attempt };
+        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt };  // not in `sent`: a re-read is no owner edit
         try {
             await saveWizardPayload(payload);
             starterSkills.destroy();
         } catch (error) {
             await showCompletionFailure(error, { attempt, draft }, earlier);
         }
+    }
+
+    const assignmentsMoved = () => state.assignmentsMoved || agentsStep?.previewFailure?.code === 'settings_changed_elsewhere';
+    async function reloadSavedAgents() {  // the one press that drops the agent draft; Start then waits for the fresh read
+        const ready = await agentsStep?.reloadSavedAgents();
+        if (disposed) return;
+        Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
+            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewError || '' });
+        render();
     }
 
     // The wizard STAYS OPEN with the real reason. A typed preset refusal wrote nothing, so the offered escape is
@@ -1423,6 +1439,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         if (notice.saved) await applyStagedLanguage();   // the settings landed (a later step failed): the staged language goes with them
         state.saving = false;
         state.presetFailure = notice.canSkip ? { code: notice.code } : null;
+        if (notice.code === 'settings_changed_elsewhere') state.assignmentsMoved = true;
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
@@ -1456,6 +1473,7 @@ import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './
         });
         document.getElementById('skip-presets-btn')?.addEventListener('click', prepareMainReviewers);
         document.getElementById('check-save-btn')?.addEventListener('click', checkSaveStatus);
+        document.getElementById('reload-agents-btn')?.addEventListener('click', reloadSavedAgents);
         document.getElementById('quick-start-btn')?.addEventListener('click', reviewAndStart);
         document.getElementById('onboarding-access-retry')?.addEventListener('click', async () => {
             await Promise.allSettled([agentsStep?.refreshStatus(), discovery.sources({ force: true }), discovery.full(),

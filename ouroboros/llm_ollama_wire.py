@@ -60,7 +60,8 @@ class OllamaUnsupportedRequest(OllamaIntegrityError, ProviderNotDispatched):
     code, kind = "ollama_unsupported_request", "bad_request"
 
 
-def _content_rows(role, content, image_urls):
+def _content_rows(role, content, image_urls, notice_part=False):
+    """``notice_part``: the host put a local notice as this content's own leading part (its insertion fact)."""
     if content is None or isinstance(content, str):
         return [{"role": role, "content": content or ""}]
     if not isinstance(content, list):
@@ -82,19 +83,26 @@ def _content_rows(role, content, image_urls):
     # Ollama's own compatible reader splits mixed content into same-role messages:
     # one image array next to concatenated text cannot say which caption belongs where.
     if any("images" in part for part in parts):
+        if notice_part and len(parts) > 1 and "images" in parts[1] and not parts[1]["content"]:
+            # The host's local notice before the person's first image (``llm_messages._opened_by_notice``) rides
+            # that image's row, so it adds no row of its own and the other parts keep their rows and order.
+            return [{**parts[1], "content": parts[0]["content"]}, *parts[2:]]
         return parts
     separator = "" if role == "tool" else "\n"
     return [{"role": role, "content": separator.join(part["content"] for part in parts)}]
 
 
-def native_messages(messages, image_urls=None):
+def native_messages(messages, image_urls=None, *, notice=None):
+    """``notice``: the local projection's insertion fact (``llm_messages.project_local_system_prefix``), the one
+    witness of a notice the host put in; a message quoting one is the person's text."""
     from ouroboros.llm_messages import project_wire_messages
 
     result, names = [], {}
     if image_urls is None:
         image_urls = []
-    for message in project_wire_messages(messages):
-        parts = _content_rows(message["role"], message.get("content"), image_urls)
+    own = notice.get("message") if isinstance(notice, dict) and notice.get("part") == "own" else None
+    for index, message in enumerate(project_wire_messages(messages)):
+        parts = _content_rows(message["role"], message.get("content"), image_urls, notice_part=index == own)
         row = parts[-1]
         if message.get("reasoning"):
             row["thinking"] = message["reasoning"]
@@ -142,14 +150,19 @@ def image_context(payload, urls):
 def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                 *, stream, response_format, window, image_urls=None):
     from ouroboros.llm_attempt import bound_reply_allowance
+    from ouroboros.llm_messages import project_local_system_prefix
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
+    messages, moved, notice = project_local_system_prefix(messages)  # a local server: its cache resumes at message boundaries
+    target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
+    if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
+        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
         if tool_choice != "auto":
             raise OllamaUnsupportedRequest("Ollama native chat does not support forced tool_choice")
         logical["tools"] = sanitize_function_tools(tools, description_normalizer=lambda value: str(value or ""))
     logical = bound_reply_allowance(target, logical)
-    payload = {"model": logical["model"], "messages": native_messages(messages, image_urls), "stream": bool(stream),
+    payload = {"model": logical["model"], "messages": native_messages(messages, image_urls, notice=notice), "stream": bool(stream),
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}
     if window:
         payload["options"]["num_ctx"] = window

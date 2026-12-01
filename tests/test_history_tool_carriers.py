@@ -106,15 +106,15 @@ def test_child_cannot_address_parent_tool_evidence_to_its_own_room(tmp_path, mon
 
     current = create_project(tmp_path, "child-room", name="Child room")
     foreign = create_project(tmp_path, "parent-room", name="Parent room")
-    bind_task_to_project(tmp_path, "child", current["id"], origin={"absent": "system"})
-    if route.startswith("bound_"):
-        bind_task_to_project(tmp_path, "parent", (foreign if route == "bound_foreign" else current)["id"],
-                             origin={"absent": "system"})
     result = {"_schema_version": 1, "task_id": "parent", "status": "completed"}
     if route != "unknown":
         result["chat_id"] = (foreign if route in {"stored_foreign", "bound_same"} else current)["chat_id"]
     _write(tmp_path / "task_results/parent.json", [result])
-    ensure_current_store(tmp_path)
+    ensure_current_store(tmp_path)  # the store a bind writes into is the one the boot imported
+    bind_task_to_project(tmp_path, "child", current["id"], origin={"absent": "system"})
+    if route.startswith("bound_"):
+        bind_task_to_project(tmp_path, "parent", (foreign if route == "bound_foreign" else current)["id"],
+                             origin={"absent": "system"})
     _write(tmp_path / "logs/progress.jsonl", [{"task_id": "child", "parent_task_id": "parent",
         "root_task_id": "parent", "delegation_role": "subagent", "subagent_event": "completed",
         "content": "Child complete", "chat_id": current["chat_id"], "ts": TS}])
