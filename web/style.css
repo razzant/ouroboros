@@ -7946,10 +7946,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     line-height: var(--line-title);
     overflow-wrap: anywhere;
 }
-/* A name that opens its sheet ends in a ›, which takes no room on the name's lines: out of the flow, it stands just
-   after the last letter, in the room the name keeps at its end (its gap and half an em, about a ›'s width), so a
-   wrapped name never leaves it alone on a line. */
-button.skills-card-name { cursor: pointer; padding-inline-end: calc(var(--space-1) + 0.5em); }
+button.skills-card-name { cursor: pointer; }
 .skills-card-name:focus-visible,
 .skills-read-more:focus-visible,
 .skills-mark:focus-visible,
@@ -7960,7 +7957,11 @@ button.skills-card-name { cursor: pointer; padding-inline-end: calc(var(--space-
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
-.skills-card-name-more { position: absolute; margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
+/* A name that opens its sheet ends in a › a gap after its last character, the two one run that does not break
+   (skill_presentation.skillDoorNameHtml): a wrapped name never leaves the › alone on a line, and a name that fits
+   on one line keeps it. */
+.skills-card-name-end { white-space: nowrap; }
+.skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
     align-items: center;

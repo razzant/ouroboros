@@ -382,30 +382,42 @@ def test_under_a_finger_a_wrapped_name_keeps_the_switch_and_menu_on_its_first_li
             skills.close(browser)
 
 
-# A wrapped name's last line and its "›", in the reading direction set on the page, read at every length from the
-# card's name to one that takes another line: every way the last line can fill, whatever the engine's font (a name
-# whose last line fills was where the › fell alone onto a line of its own).
-NAME_LINES = """dir => {
+# A door name and its "›" as the installed card draws them, read as rendered line boxes: each rectangle of the name's
+# words and of the ›, grouped by the line it stands on (a name of mixed scripts gives one line several rectangles).
+# `natural` is the one line the name and its › ask for, read unwrapped; with `fit` the name's column is set to just
+# that and three quarters of a pixel (an engine rounds a width down to its layout unit), the tightest a name that fits
+# can be given and still be judged with the half pixel the judgement leaves for rounding.
+DOOR_LINES = """([skill, dir, fit]) => {
     document.documentElement.dir = dir;
-    const name = document.querySelector('.skills-card[data-skill="a_skill_whose_name_is_long_enough_to_wrap"] .skills-card-name');
-    const words = name.querySelector('[data-i18n-authored]'), text = words.textContent;
-    const read = () => {
-        const range = document.createRange();
-        range.selectNodeContents(words);
-        const lines = [...range.getClientRects()], box = name.getBoundingClientRect(), last = lines.at(-1);
-        const more = name.querySelector('.skills-card-name-more').getBoundingClientRect(), middle = more.top + more.height / 2;
-        return {length: words.textContent.length, lines: lines.length, line: middle > last.top && middle < last.bottom,
-            ...(dir === 'rtl' ? {start: box.right - last.right, gap: last.left - more.right}
-                : {start: last.left - box.left, gap: more.left - last.right})};
-    };
-    const seen = [read()];
-    while (seen.at(-1).lines === seen[0].lines && seen.length <= text.length) {
-        words.textContent += 'x';
-        seen.push(read());
+    const button = document.querySelector(`.skills-card[data-skill="${skill}"] button.skills-card-name`), column = button.parentElement;
+    const sign = button.querySelector('.skills-card-name-more');
+    const rects = (node) => { const range = document.createRange(); range.selectNodeContents(node);
+        return [...range.getClientRects()].filter(r => r.width > 0).map(r => ({left: r.left, right: r.right, top: r.top, bottom: r.bottom})); };
+    const words = () => [...button.querySelectorAll('[data-i18n-authored]')].flatMap(rects);
+    const width = (list) => list.reduce((sum, r) => sum + r.right - r.left, 0);
+    button.style.whiteSpace = 'nowrap';
+    const room = parseFloat(getComputedStyle(sign).marginInlineStart) + width(rects(sign)), natural = width(words()) + room;
+    button.style.whiteSpace = '';
+    column.style.maxWidth = fit ? `${natural + 0.75}px` : '';
+    const lines = [];
+    for (const r of [...words(), {...rects(sign).at(-1), sign: true}].sort((a, b) => a.top - b.top)) {
+        const middle = (r.top + r.bottom) / 2, line = lines.find(l => middle > l.top && middle < l.bottom);
+        if (line) { line.items.push(r); line.bottom = Math.max(line.bottom, r.bottom); } else lines.push({top: r.top, bottom: r.bottom, items: [r]});
     }
-    words.textContent = text;
-    return seen;
+    const box = button.getBoundingClientRect(), rtl = dir === 'rtl', last = lines[lines.length - 1];
+    const beside = last.items.filter(r => !r.sign), at = last.items.find(r => r.sign);
+    const facts = {lines: lines.length, natural, room, column: column.getBoundingClientRect().width, signOnLastLine: Boolean(at),
+        wordsBeside: beside.length,
+        gap: at && beside.length ? (rtl ? Math.min(...beside.map(r => r.left)) - at.right : at.left - Math.max(...beside.map(r => r.right))) : null,
+        start: Math.max(...lines.map(l => rtl ? box.right - Math.max(...l.items.map(r => r.right)) : Math.min(...l.items.map(r => r.left)) - box.left))};
+    column.style.maxWidth = '';
+    return facts;
 }"""
+# Names of every length from one letter to past a phone column's three lines (every way a last line can fill, and a
+# name that just fits), and names of words and of right-to-left and mixed scripts.
+LETTERS = "a_skill_whose_name_is_long_enough_to_wrap" * 3
+PHRASES = ("Weekly notes", "Daily research bookmarks", "Project research checklist", "שלום עולם", "مهارة عربية طويلة",
+           "Release גרסה 2")
 
 
 @pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
@@ -414,16 +426,25 @@ def test_a_wrapped_name_starts_on_its_reading_side_with_its_arrow_after_it(skill
     skills = None
     try:
         page = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True).new_page()
-        skills = open_skills(page, extensions=[_row("a_skill_whose_name_is_long_enough_to_wrap", LONG), _row("notes", "Keeps short notes.")])
+        titles = [LETTERS[:length] for length in range(1, len(LETTERS) + 1)] + list(PHRASES)
+        skills = open_skills(page, extensions=[_row(f"door-{index}", "Keeps notes.", title=title) for index, title in enumerate(titles)])
         page.goto(URL, wait_until="domcontentloaded")
-        page.locator('.skills-card[data-skill="notes"]').wait_for()
+        page.locator(f'.skills-card[data-skill="door-{len(titles) - 1}"]').wait_for()
         for direction in ("ltr", "rtl"):
-            walk = page.evaluate(NAME_LINES, direction)
-            assert walk[0]["lines"] > 1 and walk[-1]["lines"] > walk[0]["lines"], ("the walk fills a whole line", direction, walk)
-            # Each line of a wrapped name starts at the name's reading start; the › follows its last word on that
-            # word's line, a gap apart.
-            apart = [facts for facts in walk if not (abs(facts["start"]) <= 1 and facts["line"] and facts["gap"] >= 2)]
-            assert not apart, (direction, apart)
+            seen, tight = 0, 0
+            for index, title in enumerate(titles):
+                for fit in (False, True) if title in PHRASES else (False,):
+                    facts = page.evaluate(DOOR_LINES, [f"door-{index}", direction, fit])
+                    seen = max(seen, facts["lines"])
+                    # A name that fits on its column keeps one line; the walk and the fitted names meet names with less
+                    # room to spare than a › and its gap take.
+                    if facts["natural"] + 0.5 <= facts["column"]:
+                        assert facts["lines"] == 1, ("a name that fits keeps one line", direction, title, fit, facts)
+                        tight += facts["column"] - facts["natural"] < facts["room"]
+                    # Each line starts at the name's reading start; the › stands on the last one, a gap after the words.
+                    assert facts["signOnLastLine"] and facts["wordsBeside"] and facts["gap"] >= 2 and facts["start"] <= 1, \
+                        ("the › follows the last word on its line", direction, title, fit, facts)
+            assert seen >= 3 and tight, ("the walk meets three lines and names that just fit", direction, seen, tight)
     finally:
         if skills:
             skills.close(browser)
