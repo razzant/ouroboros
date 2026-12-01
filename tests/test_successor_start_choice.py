@@ -11,6 +11,8 @@ It is recorded for that successor and its current stop only; retries of the old 
 Continue inherits no decision: only that Continue's own addressed Resume, through the verified chain, names the start
 again. The first proof of the old run's activity holds each successor that named it again under its launch lock (an
 answered one while its tree still runs), never waits for that lock, and leaves the proof owed when it cannot read them.
+Once that successor has worked, a Quit's saved work returns on its own addressed Resume past exactly the start it
+chose, proven again from custody, with nothing offered, recorded or sent again (owner, 30 Nov); anything else stays.
 """
 from __future__ import annotations
 
@@ -726,3 +728,419 @@ def test_the_census_reads_only_the_carried_invocation_ids(tmp_path, monkeypatch)
     carried["inv-b"]["task_id"] = "wrong-task"
     assert carried_start_writers(tmp_path, carried, unbound=False) == [
         {"kind": "custody_unreadable", "task_id": "wrong-task", "invocation_id": "inv-b"}]
+
+
+SAVED = "Read before the app stopped: the fictional skills index lists loom-7."  # the saved attempt's observation
+
+
+def _queued_row(workers, task_id):
+    return next(item for item in workers.PENDING if item["id"] == task_id)
+
+
+def _chosen(root, monkeypatch, *, sent=True):
+    """The incident after its first repair: the owner's addressed Resume chose the old read-only start for this
+    Continue (24 Nov) and released it. ``sent``: the real assignment pass then handed it to a worker; otherwise its
+    grant is only queued. Only the worker process is doubled: its slot, which never had one, is gone before a stop."""
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from tests.test_budget_pause_holds import _idle_worker
+
+    queue, workers, successor = _held_continue(root, monkeypatch)
+    choice, = _resume("owner", selected=successor)["acceptable_unknown"]
+    assert _resume("owner", [choice], selected=successor)["ok"]
+    if sent:
+        launched = []
+        _idle_worker(workers, launched)
+        workers.assign_tasks()
+        assert [task["id"] for task in launched] == [successor], "admitted and handed to a worker"
+        write_task_result(root, successor, STATUS_RUNNING, task_attempt=1)
+        monkeypatch.setattr(workers, "WORKERS", {})
+    return queue, workers, successor, choice
+
+
+def _chosen_then_stopped(root, monkeypatch, *, worked=True):
+    """That Continue when the application stopped (a Quit: the real teardown, snapshot and boot of ``_stop_and_boot``),
+    so the next boot holds it under ``saved_work_hold``. ``worked``: its attempt had saved its working state; otherwise
+    its grant was only queued."""
+    from types import SimpleNamespace
+
+    from ouroboros import working_checkpoint
+    from ouroboros.work_stop import hold_fact
+    from tests.test_context_fit_v664 import _plan
+    from tests.test_restart_saved_work import _stop_and_boot
+    from tests.test_working_checkpoint import _registry
+
+    queue, workers, successor, choice = _chosen(root, monkeypatch, sent=worked)
+    if worked:
+        call = {"id": "read-index", "type": "function", "function": {"name": "repo_read", "arguments": "{}"}}
+        batch = [{"role": "assistant", "content": "", "tool_calls": [call]},
+                 {"role": "tool", "tool_call_id": "read-index", "content": SAVED}]
+        limit = SimpleNamespace(tools=_registry(root, monkeypatch, successor, 1), llm_trace={"tool_calls": []},
+                                messages=_plan().messages_for("max") + batch, accumulated_usage={"cost": 0.0},
+                                round_idx=2, tool_schemas=[], owner_msg_seen=set(), budget_tail="tool")
+        assert working_checkpoint.save_round(limit, "post_batch"), "its attempt saved that batch before the stop"
+    assert _stop_and_boot(queue, workers) == 1
+    row = _queued_row(workers, successor)
+    hold = hold_fact(row)
+    assert (hold["reason"], hold["door"], "_working_recovery" in row) == ("saved_work_hold", "app_stop", worked), row
+    dc._CUSTODY.clear()
+    return workers, successor, choice
+
+
+@pytest.mark.parametrize("door", ["owner", "mind"])
+def test_a_worked_continue_returns_from_its_saved_place_past_only_its_chosen_start(tmp_path, monkeypatch, door):
+    """The owner chose the old read-only start for this Continue (24 Nov); it worked, and an application stop held its
+    saved work. Its own addressed Resume (the owner's, or one ``resume_task`` naming it) proves that exact start still
+    unbound and read-only from custody and returns the same task to its next attempt from the saved place: nothing is
+    offered, recorded or sent again, and the old request's outcome and spend stay unknown (owner, 30 Nov). Its release
+    still holds the starter's decision lock when it publishes and frees it when the Resume ends. That attempt's first
+    step runs the real loop through the checkpoint reader, only its provider a local script: it reads the observation
+    saved before the stop and never creates the old request again. A list row and the host's own re-check of waiting
+    Continues release nothing; a later episode keeps its own contract
+    (``test_the_next_continue_names_the_carried_start_afresh_and_its_late_activity_holds_it``)."""
+    from ouroboros import loop, working_checkpoint as wc
+    from ouroboros.delegate_resume import LOOKUP_ONLY, StartHeld, _admit_start
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+    from ouroboros.work_stop import hold_fact
+    from supervisor import queue
+    from supervisor.continuation_admission import recheck_held_continuations
+    from tests.test_budget_pause_holds import _idle_worker
+    from tests.test_loop_transport_wait import _loop_kwargs
+    from tests.test_resume_attempt_history import _events
+    from tests.test_working_checkpoint import _registry
+
+    workers, successor, _choice = _chosen_then_stopped(tmp_path, monkeypatch)
+    saved = _queued_row(workers, successor)["_working_recovery"]["source_ref"]
+    history = [row["type"] for row in dc.custody_rows(tmp_path) if row.get("invocation_id") == LOST]
+    listed = _list_row(tmp_path, successor)
+    assert listed.get("ok") is False and listed["error"] == "predecessor_writers_unsettled", listed
+    assert not listed.get("acceptable_unknown") and recheck_held_continuations() == []
+    assert hold_fact(_queued_row(workers, successor))["reason"] == "saved_work_hold"
+
+    publish, at_publication = queue.publish_queue_snapshot, []
+
+    def published(reason=""):  # the release's own publication: is its starter's decision lock still held?
+        if reason == "budget_hold_selected":
+            try:
+                with dc.actor_decision_lock(tmp_path, PRED, wait=False):
+                    at_publication.append("free")
+            except dc.ActorDecisionLockUnavailable:
+                at_publication.append("held")
+        return publish(reason=reason)
+
+    with monkeypatch.context() as probe:
+        probe.setattr(queue, "publish_queue_snapshot", published)
+        ok = _resume(door, selected=successor)
+    assert ok["ok"] and not ok.get("acceptable_unknown") and not ok.get("accepted_start_risks"), ok
+    assert at_publication == ["held"], "the start it read again stays locked through the release's publication"
+    with dc.actor_decision_lock(tmp_path, PRED, wait=False):
+        pass  # free again once that Resume has ended
+    assert hold_fact(_queued_row(workers, successor)) is None
+    assert [row["type"] for row in dc.custody_rows(tmp_path) if row.get("invocation_id") == LOST] == history, \
+        "no choice is recorded and the old request is not sent again"
+    assert set(_decisions(tmp_path)) == {successor} and dc.invocation_record(tmp_path, LOST)["state"] == "pending"
+    with pytest.raises(StartHeld) as held:
+        with _admit_start(tmp_path, PRED, LOST):
+            pytest.fail("the old request is never sent again")
+    assert held.value.args[0] == LOOKUP_ONLY
+    assert _events(tmp_path, "budget_hold_selected")[-1].get("chosen_starts") == [LOST]
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    workers.assign_tasks()
+    assert [(task["id"], task["_attempt"]) for task in sent] == [(successor, 2)], "it starts once, its next attempt"
+    assert sent[0]["_working_recovery"]["source_ref"] == saved, "from its saved place, not from the beginning"
+
+    write_task_result(tmp_path, successor, STATUS_RUNNING, task_attempt=2)  # its worker's own start of that attempt
+    registry = _registry(tmp_path, monkeypatch, successor, 2)
+    registry._ctx.working_recovery = sent[0]["_working_recovery"]  # what that worker was handed
+    created, seen = sum(row["type"] == dc.START_REQUESTED for row in dc.custody_rows(tmp_path)), []
+
+    def dispatch(call, disposition, *, candidate_predicate=None, **kwargs):
+        seen.extend(call.messages)  # the deterministic local provider: one final answer, no tool call
+        return {"role": "assistant", "content": "Continued from the saved place", "tool_calls": []}, 0.0
+
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *a, **k: pytest.fail("no provider call"))
+    monkeypatch.setattr("ouroboros.gateways.claudexor.ClaudexorGateway.start_run",
+                        lambda *a, **k: pytest.fail("the old request is never created again"))
+    monkeypatch.setattr(registry, "execute_result", lambda *a, **k: pytest.fail("no tool runs"), raising=False)
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+    result, _usage, _trace = loop.run_llm_loop(**{**_loop_kwargs(tmp_path, registry, []), "task_id": successor})
+    contents = [str(row.get("content") or "") for row in seen]
+    assert result == "Continued from the saved place" and SAVED in contents, contents
+    assert registry._ctx.working_recovery is None and not wc.checkpoint_path(tmp_path, successor, 1).exists()
+    assert [row["type"] for row in dc.custody_rows(tmp_path) if row.get("invocation_id") == LOST] == history
+    assert sum(row["type"] == dc.START_REQUESTED for row in dc.custody_rows(tmp_path)) == created
+
+
+@pytest.mark.parametrize("case", ["unchosen_start", "running_leaf", "changed_claim", "evidence_unreadable", "panic",
+                                  "owner_restart", "sleep", "money", "late_activity", "queued_grant"])
+def test_any_other_or_changed_obstacle_keeps_the_saved_continues_earlier_answer(tmp_path, monkeypatch, case):
+    """Only exactly that is restored. Its predecessor's start it never chose, another writer beside its own, a changed
+    carried claim, read-only evidence that cannot be read, another stop's hold of the same saved work (Panic's, the
+    owner's Restart's, a sleep's), the grant's money refusal, or activity binding the old request between the
+    observation and the release keep the earlier answer: nothing is offered, recorded or released. What was unreadable
+    or unpaid for a moment is read afresh by the next press; the money's own latch over its tree then binds that
+    press's selection, as any held row's, and releases nothing else. A grant only queued when the application stopped
+    has no working state: its new hold asks for its own choice again, as any newer hold does
+    (``test_the_owner_paused_successor_binds_its_choice_to_that_pause_and_a_new_pause_asks_again``). The owner's later
+    Pause has its own test below."""
+    from ouroboros import delegate_pending, owner_pause
+    from ouroboros.task_results import STATUS_SCHEDULED, load_task_result, write_task_result
+    from ouroboros.work_stop import hold_fact
+    from supervisor import budget_resume, events_budget, queue
+    from tests._owner_pause_ended_helpers import _pending
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("the request's stored body cannot be read")
+
+    workers, successor, first = _chosen_then_stopped(tmp_path, monkeypatch, worked=case != "queued_grant")
+    row = _queued_row(workers, successor)
+    if case == "unchosen_start":
+        _pending(tmp_path, PRED, "inv-other", tree=PRED)
+    elif case == "running_leaf":
+        assert dc.record_started(tmp_path, dc.RunCustody(run_id="run-leaf", task_id=PRED, root_task_id=PRED,
+                                                         route_id="codex", model="m", ledger_root=str(tmp_path)))
+    elif case == "changed_claim":
+        claim = load_task_result(tmp_path, successor)["accepted_predecessor_starts"][LOST]
+        write_task_result(tmp_path, successor, STATUS_SCHEDULED,
+                          accepted_predecessor_starts={LOST: {**claim, "root_task_id": "other-root"}})
+    elif case in {"panic", "owner_restart"}:  # the hold that door's own boot writes for the same saved work
+        row["_budget_pause_hold"] = {**row["_budget_pause_hold"], "door": case}
+    elif case == "sleep":
+        row["_budget_pause_hold"] = {**row["_budget_pause_hold"], "reason": "saved_sleep_recovery", "door": ""}
+    elif case == "money":  # the cap that refuses below has latched its tree, as a reached cap does
+        with queue._queue_lock:
+            latch = events_budget._set_root_budget_pause_locked(successor, {})
+    elif case == "late_activity":
+        observe = events_budget.observe_held_budget_selection
+
+        def observed_then_bound(q, task_id):
+            observation = observe(q, task_id)
+            assert observation.get("chosen_starts") == {LOST: PRED}, observation
+            assert _bind_late(tmp_path).durable, "the old request is bound and seen running before the release"
+            return observation
+
+        monkeypatch.setattr(events_budget, "observe_held_budget_selection", observed_then_bound)
+    held, decisions = dict(hold_fact(row)), _decisions(tmp_path)
+    with monkeypatch.context() as gap:
+        if case == "evidence_unreadable":
+            gap.setattr(delegate_pending, "request_body", unreadable)
+        elif case == "money":
+            gap.setattr(budget_resume, "_root_money_refusal", lambda *_a, **_k: {
+                "ok": False, "error": "root_hard_cap_exhausted", "action": "increase_budget_then_resume"})
+        refused = _resume("owner", selected=successor)
+    assert not refused.get("ok") and refused["error"] == {
+        "money": "root_hard_cap_exhausted", "late_activity": "selection_authority_changed",
+    }.get(case, "predecessor_writers_unsettled"), refused
+    assert _decisions(tmp_path) == decisions, "nothing is recorded"
+    assert hold_fact(_queued_row(workers, successor)) == held, "it stays held"
+    if case == "queued_grant":
+        again, = refused["acceptable_unknown"]
+        assert again != first and again.startswith(f"delegate_start:{PRED}/{PRED}/{LOST}/{quote(successor, safe='')}/")
+        return
+    assert not refused.get("acceptable_unknown"), refused
+    fence = owner_pause.read_fence(tmp_path, successor)
+    assert bool(owner_pause.fence_closed(fence)) == (case == "late_activity"), fence
+    if case == "late_activity":
+        start = fence["active_delegated_start"]
+        assert (start["holder_task_id"], start["invocation_id"], start["run_id"]) == (successor, LOST, "run-late")
+    if case in {"evidence_unreadable", "money"}:
+        assert _resume("owner", selected=successor)["ok"], "the next press checks everything again"
+    if case == "money":  # bound to that latch, as any held row's selection; the latch still holds the rest of its tree
+        assert (events_budget.budget_fence_selected(_queued_row(workers, successor), latch)
+                and queue.BUDGET_ROOT_FENCES[successor] == latch), queue.BUDGET_ROOT_FENCES
+
+
+def test_the_app_stop_exception_never_chooses_for_or_lifts_a_later_owner_pause(tmp_path, monkeypatch):
+    """The owner's later Pause of the same saved work is no application stop's hold: the exception classifies nothing
+    for it (no ``chosen_starts``), records no choice, and nothing lifts that Pause by itself. What the owner's own
+    Resume of a paused Continue that has worked should do is a separate open question; its answer is not pinned here."""
+    from ouroboros import owner_pause
+    from supervisor import events_budget
+    from supervisor.continuation_admission import recheck_held_continuations
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests.test_resume_attempt_history import _events
+
+    _workers, successor, _choice = _chosen_then_stopped(tmp_path, monkeypatch)
+    assert request_owner_pause(successor, request_id="pause-after-stop", by={
+        "actor": "owner", "text": "", "at": "2026-11-30T15:00:00+00:00"})["ok"]
+    decisions, risks = _decisions(tmp_path), len(_rows(tmp_path, dc.START_RISK_ACCEPTED))
+    assert recheck_held_continuations() == []
+    assert owner_pause.fence_closed(owner_pause.read_fence(tmp_path, successor)), "nothing lifted it by itself"
+    observe, observed = events_budget.observe_held_budget_selection, []
+    monkeypatch.setattr(events_budget, "observe_held_budget_selection",
+                        lambda q, task_id: observed.append(observe(q, task_id)) or observed[-1])
+    _resume("owner", selected=successor)  # its answer belongs to that open question, not to this exception
+    assert observed and not any("chosen_starts" in observation for observation in observed), observed
+    assert _decisions(tmp_path) == decisions and len(_rows(tmp_path, dc.START_RISK_ACCEPTED)) == risks
+    assert not any("chosen_starts" in event for event in _events(tmp_path, "budget_hold_selected"))
+
+
+def test_the_release_reads_its_chosen_start_again_and_an_uncollected_result_waits_like_any_writer(tmp_path, monkeypatch):
+    """The observation's proof is read again by its exact id where the release commits (``starts_standing``; a release
+    that succeeds holds it through its publication, as the worked Continue's test above shows). Nothing is waited for:
+    a busy decision lock refuses that press alone. A result the old request left and nobody collected yet is an
+    ordinary earlier writer; collected, the next press is an ordinary Resume."""
+    from ouroboros.delegate_resume import starts_standing
+    from ouroboros.work_stop import hold_fact
+    from supervisor import queue
+    from supervisor.continuation_admission import CONTINUE_PURPOSE, conflicting_writers
+
+    workers, successor, _choice = _chosen_then_stopped(tmp_path, monkeypatch)
+    held = dict(hold_fact(_queued_row(workers, successor)))
+    rows = conflicting_writers(queue, PRED, drive_root=tmp_path, purpose=CONTINUE_PURPOSE)
+    with dc.actor_decision_lock(tmp_path, PRED):
+        with starts_standing(tmp_path, rows, successor) as standing:
+            assert standing is False
+        busy = _resume("owner", selected=successor)
+    assert busy["error"] == "selection_authority_changed" and hold_fact(_queued_row(workers, successor)) == held, busy
+
+    assert _bind_late(tmp_path, "succeeded").durable
+    with starts_standing(tmp_path, rows, successor) as standing:
+        assert standing is False
+    waiting = _resume("owner", selected=successor)
+    assert waiting["error"] == "predecessor_writers_unsettled" and not waiting.get("acceptable_unknown"), waiting
+    assert [(row["run_id"], row["state"], row["stop_outcome"]) for row in waiting["blockers"]] == [
+        ("run-late", "terminal", "awaiting_collection")]
+    assert hold_fact(_queued_row(workers, successor)) == held, "it stays held"
+    assert dc.emit(tmp_path, dc.SETTLED, {"run_id": "run-late", "task_id": PRED, "route": "codex", "model": "m",
+                                          "state": "succeeded"})
+    dc._CUSTODY.clear()
+    assert _resume("owner", selected=successor)["ok"]
+    assert len(_rows(tmp_path, dc.START_RISK_ACCEPTED)) == 1
+
+
+def test_a_worked_continue_whose_restart_wait_was_unreadable_is_offered_its_start_afresh(tmp_path, monkeypatch):
+    """A planned restart hands a question wait over (``_owner_wait_resume``) and its boot cannot read it for a moment.
+    No working checkpoint came with it. Once the wait is readable, the owner is offered a fresh choice, as before
+    the app-stop exception. The offer records nothing."""
+    from ouroboros import owner_wait
+    from ouroboros.work_stop import continuation_refusal
+    from supervisor.restart_retention import prepare_restart_returns
+    from tests.test_restart_saved_work import _ack
+    from tests.test_working_checkpoint import _registry
+
+    queue, workers, successor, first = _chosen(tmp_path, monkeypatch)
+    ctx = _registry(tmp_path, monkeypatch, successor, 1)._ctx
+    ctx._owner_wait_requested = "quiz-1"
+    wait = owner_wait.checkpoint_owner_wait(ctx, [{"role": "user", "content": "asked the owner"}], {"tool_calls": []},
+                                            {"cost": 0.0}, 2, [], set())
+    owner_wait.set_owner_wait(tmp_path, successor, {**wait, "state": "waiting"})
+    waiting = owner_wait.prepare_owner_wait_handoffs(tmp_path, workers.RUNNING, "tx-wait")
+    assert waiting == {successor}
+    prepare_restart_returns(tmp_path, workers.RUNNING, [], transaction_id="tx-wait", owner_wait_ids=waiting)
+    assert workers.kill_workers(terminal_status="cancelled", result_reason="Planned restart", preserve_pending=True,
+                                preserve_running_task_ids=waiting, reconcile_delegate_custody=False,
+                                archive_service_logs=False, retain_saved_work=True)
+    _ack(tmp_path, "tx-wait")
+    workers.PENDING[:] = []
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("the wait's source cannot be read")
+
+    with monkeypatch.context() as gap:
+        gap.setattr(owner_wait, "restore_owner_wait_allowed", unreadable)
+        assert queue.restore_pending_from_snapshot() == 1
+    dc._CUSTODY.clear()
+    row, decisions = _queued_row(workers, successor), _decisions(tmp_path)
+    assert row["_owner_wait_resume"]["wait_id"] == wait["wait_id"] and "_working_recovery" not in row
+    assert continuation_refusal(row)["reason"] == "restore_refused:owner_wait_source_unavailable"
+    refused = _resume("owner", selected=successor)
+    assert refused["error"] == "predecessor_writers_unsettled", refused
+    again, = refused["acceptable_unknown"]
+    assert again != first and again.startswith(f"delegate_start:{PRED}/{PRED}/{LOST}/{quote(successor, safe='')}/")
+    assert _decisions(tmp_path) == decisions and len(_rows(tmp_path, dc.START_RISK_ACCEPTED)) == 1
+
+
+@pytest.mark.parametrize("case", ["quit", "read_gap", "source_read_gap", "damaged_source", "owner_restart"])
+def test_a_continue_resumed_and_stopped_again_before_its_worker_keeps_its_saved_place(tmp_path, monkeypatch, case):
+    """Resumed, it still waits for a worker when the application stops again, and the next boot reads a stale snapshot.
+    The dispatch mark its row carries is the earlier attempt's: the proven saved step is that application stop's saved
+    work once more (``_retain_snapshot_pending``), and its own Resume returns past the same start. A boot that could
+    not verify the launch record or source bytes keeps that stop beside the refusal. A press still refuses until
+    both verify. A damaged source cannot dispatch; the owner's Restart keeps its own technical refusal."""
+    import functools
+
+    from ouroboros import artifacts, delegate_recovery, task_results
+    from ouroboros.work_stop import continuation_refusal, hold_fact
+    from supervisor import queue, restart_retention, task_admission
+    from supervisor.task_admission import revalidate_project_holds
+    from tests.test_budget_pause_holds import _idle_worker
+    from tests.test_restart_saved_work import _stop_and_boot
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("not readable right now")
+
+    workers, successor, _choice = _chosen_then_stopped(tmp_path, monkeypatch)
+    assert _resume("owner", selected=successor)["ok"]
+    with queue._queue_lock:
+        revalidate_project_holds()  # the tick proves the accepted row's scope; no worker is free yet
+    row = _queued_row(workers, successor)
+    saved, decisions = row["_working_recovery"]["source_ref"], _decisions(tmp_path)
+    assert row["admitted_dispatch"] == "possible" and not row.get("_project_admission_restore_hold"), row
+    if case == "damaged_source":
+        (artifacts.task_artifact_dir_path(tmp_path, successor) / saved["path"]).write_bytes(b"broken")
+    elif case == "owner_restart":
+        delegate_recovery.prepare_owner_restart(tmp_path, legacy=True)
+    restore = functools.partial(queue.restore_pending_from_snapshot, max_age_sec=-1)
+    observed_reads = []
+
+    def restore_with_gap():
+        read, step = task_results.load_task_result, restart_retention.saved_step_refusal
+        with monkeypatch.context() as gap:
+            def read_result(drive, task_id, *args, **kwargs):
+                if task_id == successor and kwargs.get("strict"):
+                    observed_reads.append(task_id)
+                    return unreadable()
+                return read(drive, task_id, *args, **kwargs)
+
+            def read_at_boot(task, root):
+                if case == "read_gap":  # the same missing result at the saved-step and final restore reads
+                    gap.setattr(task_admission, "load_task_result", read_result)
+                    gap.setattr(task_results, "load_task_result", read_result)
+                else:
+                    gap.setattr(artifacts, "read_actor_source_bytes", unreadable)
+                return step(task, root)
+
+            if case in {"read_gap", "source_read_gap"}:
+                gap.setattr(restart_retention, "saved_step_refusal", read_at_boot)
+            return restore()
+
+    monkeypatch.setattr(queue, "restore_pending_from_snapshot", restore_with_gap)
+    assert _stop_and_boot(queue, workers) == 1
+    dc._CUSTODY.clear()
+    row = _queued_row(workers, successor)
+    assert not row.get("_terminalization_retry")
+    if case == "read_gap":
+        assert len(observed_reads) >= 2 and not row.get("project_id")
+    stop, refusal = hold_fact(row) or {}, continuation_refusal(row)
+    assert (stop.get("reason"), stop.get("door"), refusal.get("reason"), refusal.get("refusal_basis")) == {
+        "quit": ("saved_work_hold", "app_stop", None, None),
+        "read_gap": ("saved_work_hold", "app_stop", "dispatch_outcome_unknown", "resume_evidence_unavailable"),
+        "source_read_gap": ("saved_work_hold", "app_stop", "dispatch_outcome_unknown", "saved_work_unverified"),
+        "damaged_source": ("saved_work_hold", "app_stop", "dispatch_outcome_unknown", "saved_work_unverified"),
+        "owner_restart": (None, None, "dispatch_outcome_unknown", "dispatch_unconfirmed")}[case], row
+    if case in {"read_gap", "source_read_gap"}:  # an unreadable source still refuses and changes nothing
+        with monkeypatch.context() as gap:
+            gap.setattr(artifacts, "read_actor_source_bytes", unreadable)
+            still = _resume("owner", selected=successor)
+        row = _queued_row(workers, successor)
+        assert (still["error"], still["refusal_basis"]) == ("dispatch_outcome_unknown", "saved_work_unverified"), still
+        assert not still.get("acceptable_unknown"), still
+        assert (hold_fact(row), continuation_refusal(row)) == (stop, refusal), row
+    answer = _resume("owner", selected=successor)
+    assert not answer.get("acceptable_unknown") and _decisions(tmp_path) == decisions, answer
+    assert len(_rows(tmp_path, dc.START_RISK_ACCEPTED)) == 1, "nothing is chosen a second time"
+    if case == "damaged_source":
+        assert (answer["error"], answer["refusal_basis"]) == ("dispatch_outcome_unknown", "saved_work_unverified"), answer
+        return
+    if case == "owner_restart":
+        assert answer["error"] == "predecessor_writers_unsettled", answer
+        return
+    assert answer["ok"], answer
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    workers.assign_tasks()
+    assert [(task["id"], task["_attempt"], task["_working_recovery"]["source_ref"]) for task in sent] == [
+        (successor, 2, saved)], "once, its next attempt, from the same saved place"
