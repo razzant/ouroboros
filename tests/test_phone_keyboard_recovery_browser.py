@@ -1409,7 +1409,8 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     area.locator('.attach-remove').nth(1).evaluate(REVEAL)  # as a finger scrolls the strip to that file
     settle(page)
     second = area.locator('.attach-remove').nth(1).bounding_box()
-    page.mouse.click(second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
+    # A finger's tap at the × centre: only touch meets a keyboard room (a fine pointer never opens one).
+    page.touchscreen.tap(second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
     remaining = area.locator('.attach-remove').count()
     facts(name, {'staged': staged, 'fit': fit, 'remaining': remaining})
     assert staged['keyboard'] and staged['short'] is short and len(staged['removes']) == 4, staged
