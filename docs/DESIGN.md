@@ -1720,8 +1720,9 @@ pausable at its own target. Known refusals hide controls.
 An author-stop Continue offer reads saved facts; its press checks money and explains a refusal
 (owner 04.11, explicit unfinished work under unchanged limits). A waiting Continue names its wait and starts
 when earlier work settles. Running work offers no Resume there. If only recorded unknown starts remain,
-Resume asks the server to check; only its fresh offer asks for the owner's choice. A paused or saved
-Continue resumes into its wait if all earlier work is running or queued (owner 1.11,
+its individual Resume asks the server to check. A fresh choice lists the requests. A Continue returning to its
+working checkpoint after a plain app stop keeps its earlier choice for the same requests. A
+paused or saved Continue resumes into its wait if all earlier work is running or queued (owner 1.11,
 «Один Resume возвращает в существующее ожидание»); other unknowns refuse. A newer Pause,
 Stop, Panic or the owner's Restart replaces the wait. A
 refused Resume stays as dated history beside the stop it answered about, never
