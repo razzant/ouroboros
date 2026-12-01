@@ -73,11 +73,13 @@ SLOT_MOTION = """slot => {
         curve: run ? {progress: run.effect.getComputedTiming().progress, duration: timing.duration, easing: timing.easing,
             from: parseFloat(keys[0].height), to: parseFloat(keys[keys.length - 1].height)} : null};
 }"""
-# The stylesheet's motion for a closing box.
+# The stylesheet's motion for a closing box, its time in milliseconds however the token spells it (`280ms`, `0.28s`).
 CLOSE_MOTION = """() => {
-    const root = getComputedStyle(document.documentElement);
-    return {duration: parseFloat(root.getPropertyValue('--motion-close')), easing: root.getPropertyValue('--ease-sheet')};
+    const root = getComputedStyle(document.documentElement), time = root.getPropertyValue('--motion-close').trim();
+    return {duration: parseFloat(time) * (/ms$/.test(time) ? 1 : 1000), easing: root.getPropertyValue('--ease-sheet')};
 }"""
+# The close motion the design book publishes (docs/DESIGN.md "Motion": `--motion-close`, 280 ms going out).
+CLOSE_MS = 280
 
 GESTURE = """([id, quiz, delta, steps, frame, inertia = 0, observed = null]) => new Promise(done => {
     const feed = document.querySelector('#chat-messages');
@@ -447,8 +449,8 @@ def _closes_on_its_curve(steps, motion, above):
     assert first, ('the box closes by its height transition, after a frame that holds it', steps)
     held, curve = steps[first - 1], steps[first]['curve']
     assert held['slot'] is not None and abs(curve['from'] - held['slot']) <= 1, ('it starts at the held box', held, curve)
-    assert curve['duration'] == motion['duration'] and ''.join(curve['easing'].split()) == ''.join(motion['easing'].split()), \
-        ('on the close motion', curve, motion)
+    assert curve['duration'] == motion['duration'] == CLOSE_MS and ''.join(curve['easing'].split()) == ''.join(motion['easing'].split()), \
+        ('on the close motion, the published 280 ms', curve, motion)
     for index, step in enumerate(steps[first - 1:], start=first - 1):
         if step['slot'] is None:
             break
