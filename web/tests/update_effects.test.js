@@ -55,3 +55,18 @@ test('every Update and Replace leads with what the restart does to tasks, whatev
     assert.match(known, /Currently active engine work: 2 model call\(s\), 3 other job\(s\)\./);
     assert.doesNotMatch(known, /Currently active: /);
 });
+
+test('a version change says what it does to connected computers before its press, and a failed read never blocks', async () => {
+    const { REMOTE_IMPACT_HEADING, remoteImpactText } = await import('../modules/update_effects.js');
+    const asked = [];
+    const api = (answer) => ({ updateRemoteImpact: async (target) => { asked.push(target); if (answer instanceof Error) throw answer; return answer; } });
+    assert.equal(REMOTE_IMPACT_HEADING, 'Connected computers after this change');
+    assert.equal(await remoteImpactText(api({ supported: false, lines: ['build-box: running sessions stop at the restart', ''] }), 'abc123'),
+        '\n\nConnected computers after this change\nbuild-box: running sessions stop at the restart');
+    assert.deepEqual(asked, ['abc123'], 'the exact target is asked about');
+    assert.equal(await remoteImpactText(api({ supported: true, lines: ['ignored'] })), '', 'a target that keeps them adds nothing');
+    assert.equal(await remoteImpactText(api({ supported: false, lines: [] })), '', 'nothing to say adds nothing');
+    assert.equal(await remoteImpactText(api(new Error('HTTP 500'))), '\n\nEffect on connected computers could not be read.');
+    const source = (await import('node:fs')).readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
+    assert.equal(source.match(/remoteImpactText\(apiClient/g).length, 3, 'Restore, Update and Replace each ask before confirming');
+});

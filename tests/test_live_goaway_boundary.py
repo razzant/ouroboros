@@ -90,8 +90,11 @@ def test_native_wire_attend_during_goaway(host_world, monkeypatch, record_proper
             old.tool('first-look', 'attend', {'see': 'asked', 'look': True, 'revisit_after_s': None})
             await live.wait(lambda: 'first-look' in old.outputs)
             await live.quiet()
-            # A controlled near-window receipt, keeping the actual native prefix and serving baselines.
-            held = host._renewal_window.total_equivalent - host._renewal_window.reserve - room
+            # A controlled near-window receipt, keeping the actual native prefix and serving baselines: ``room`` below
+            # the serving connection's own line (the frame the call plans against).
+            from ouroboros.live_context_view import serving_frame
+            window, reserve = serving_frame(host)
+            held = window - reserve - room
             for view in (host, host._connection_view):
                 view._held_input, view._growth = held, 0
                 view._history_at_receipt = view._history_estimate()

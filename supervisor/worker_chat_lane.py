@@ -766,11 +766,12 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     apply_consciousness_authority(task)
     from ouroboros.settings_integrity import record_subagents_admission
     record_subagents_admission(task, root)
-    from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY, capture_lead  # the admitted primary and tier
+    from ouroboros.remote_recipients import STARTED_KEY
+    from ouroboros.route_choice import LEAD_KEY, PROCESSING_KEY, capture_lead
     carried = set(task.get("metadata") if isinstance(task.get("metadata"), dict) else ())
     capture_lead(task, root)
     stamped = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    admitted = {key: stamped[key] for key in (LEAD_KEY, PROCESSING_KEY)
+    admitted = {key: stamped[key] for key in (LEAD_KEY, PROCESSING_KEY, STARTED_KEY)
                 if key not in carried and isinstance(stamped.get(key), dict)}
     if broadcast is not None and admitted:
         # An owner turn carries both from its admission (``_stamp_admitted_choice``). Where that stamped nothing,
@@ -985,12 +986,14 @@ class CarrierTurn:
         if (not task.get("project_id") and not wake_cause(metadata) and not task.get("_presence_turn")
                 and not (task.get("admission_author") or {}).get("late_report_ref")):
             from ouroboros.project_naming import spawn_turn_namer
+            from ouroboros.route_choice import task_lead
 
             naming = _late_input_naming(drive_root, task)  # a late input's head: what it answers, never its frame
             if naming is None or naming[1]:  # an authored title needs no namer; Light's failure keeps a standing name
                 self._namer = lambda: spawn_turn_namer(  # noqa: E731
                     drive_root, self.task_id, naming[1] if naming else str(task.get("text") or ""),
                     broadcast=lambda msg: out_q.put(dict(msg)), fallback_candidates=(task.get("suggested_name") or "",),
+                    turn_lead=task_lead(task.get("metadata")),  # at first work: the carrier's first step may stamp it
                 )
 
     def observe(self, kind: str, data: Dict[str, Any]) -> None:
@@ -1183,6 +1186,21 @@ def conversation_turn_live() -> bool:
         return live_turn_count() > 0
 
 
+def _remote_after_panic(root) -> None:
+    """Send best-effort model-operation cancels after the receipt, off the boot path. No local forward cleanup."""
+    import threading
+
+    def run() -> None:
+        try:
+            from ouroboros.remote_stops import cancel_open_model_operations
+
+            cancel_open_model_operations(root)
+        except Exception:
+            log.warning("Remote model cancels after Panic did not complete", exc_info=True)
+
+    threading.Thread(target=run, name="remote-after-panic", daemon=True).start()
+
+
 def auto_resume_after_restart() -> None:
     """Consume boot doors only after their work stops and controls are durable."""
     try:
@@ -1214,7 +1232,20 @@ def auto_resume_after_restart() -> None:
             from supervisor.state import update_state
 
             update_state(_panic_controls, confirm=PANIC_CONTROL_KEYS)
+            from ouroboros.delegate_recovery import remote_engines_named
+
+            remote = remote_engines_named(root)  # no connection and no recorded remote work: nothing remote waited on
+            if remote:
+                try:  # a launcher's Panic never ran the server's remote step: the owed stops are durable first
+                    from ouroboros.remote_stops import record_owed_stops
+
+                    record_owed_stops(root)
+                except Exception:
+                    log.error("Panic's owed remote stops are not durable; its input is kept.", exc_info=True)
+                    return
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
+            if remote:
+                _remote_after_panic(root)
             remove_received_panic(root, identity)
             return
         if restart:

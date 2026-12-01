@@ -19,7 +19,7 @@ import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.
 import { createSkillSources, unconfirmedHubRows } from './skill_sources_view.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
 import { readSignInStatus, SIGN_IN_STATUS_EVENT } from './skill_sign_in.js';
-import { getContributions } from './contributions.js';
+import { getContributions, isPlaceChange } from './contributions.js';
 import { getHostModules } from './host_modules.js';
 import {
     connectSkillTools, openCompareDialog, openOfficialExplanation, openPublishDestinationDialog, openSkipReviewDialog, openUpdateDialog,
@@ -1526,6 +1526,7 @@ export function initSkills(ctx = {}) {
     const offLifecycle = contributions.onLifecycle(invalidateInstalled);
     const stopSync = typeof ctx.ws?.on === 'function' ? [
         ctx.ws.on('extension_lifecycle', (event) => {
+            if (isPlaceChange(event)) return;
             if (event?.action === 'connect_mcp') readConnectedServers();
             invalidateInstalled();
         }),

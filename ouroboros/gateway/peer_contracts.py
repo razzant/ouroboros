@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 try:
-    from typing import Literal, Required, TypedDict
+    from typing import Literal, NotRequired, Required, TypedDict
 except ImportError:  # pragma: no cover - Python 3.10 compatibility.
-    from typing_extensions import Literal, Required, TypedDict
+    from typing_extensions import Literal, NotRequired, Required, TypedDict
 
 LETTER_ID_CHARS = r"[A-Za-z0-9_.-]{1,64}"  # one path segment of the letter routes (server_auth admits by it)
 # ``.`` and ``..`` are no id: an HTTP client removes them from a path, so their status could never be read back.
@@ -128,6 +128,146 @@ class LetterRefusal(TypedDict):
     refusal_code: str
 
 
+PeerRemoteCodeCheck = Literal["pending", "confirmed", "unreported"]
+PeerSshPendingStep = Literal["", "introduce", "confirm"]
+
+
+class PeerChannelStatus(TypedDict, total=False):
+    state: str
+    since: str
+    reason: str
+    subreason: str
+    error_code: str
+    detail: str
+    next_retry_at: Optional[str]
+    remote_code_check: PeerRemoteCodeCheck  # latest peer observation on a live opener, not the local code check
+    last_check: str  # "failed" when the latest health check did not succeed; absent otherwise
+    last_check_detail: str  # beside last_check: the specific error the unreadable check returned
+
+
+class PeerLinkView(TypedDict, total=False):
+    link_id: str
+    place_id: str
+    peer_label: str
+    peer_url: str
+    peer_install_id: str
+    own_install_id: str
+    code: str
+    code_check: str
+    created_at: str
+    revoked_at: str
+    remote_may_start: Optional[bool]
+    remote_unknown_at: str
+    peer: Optional[Dict[str, bool]]
+    state: str
+    transport: str
+    channel_role: str
+    channel_session: str
+    ssh_alias: str
+    ssh_auto: bool  # only the opener created by connect-ssh projects true
+    ssh_pending_step: PeerSshPendingStep
+    channel: PeerChannelStatus
+
+
+class PeerLinkIntroView(TypedDict):
+    """Lightweight local pairing read: not a place/channel card."""
+    link_id: str
+    place_id: str
+    code_check: Literal["confirmed", "pending"]
+    peer_label: str
+    peer_install_id: str
+    code: str
+    revoked_at: str
+    ssh_auto: bool
+    ssh_alias: str
+    transport: str
+    # Additive open-ABI field: this server always sends the stored reverse permission, so the
+    # sheet's same-terms resume can compare both may-start directions; an older server's
+    # absence stays a readable unknown (the sheet asks for the owner's own choice).
+    remote_may_start: NotRequired[Optional[bool]]
+    own_install_id: NotRequired[str]
+    ssh_pending_step: NotRequired[PeerSshPendingStep]
+
+
+class PeerLinkIntroResponse(TypedDict):
+    link: Optional[PeerLinkIntroView]
+
+
+class PeerConnectSshRequest(TypedDict, total=False):
+    ssh_alias: Required[str]
+    may_start: Required[bool]
+    remote_may_start: bool
+    attempt_id: str  # optional owner-side receipt address: connect-<32 lowercase hex>
+    label: str
+    own_label: str
+    note: str
+
+
+class PeerConnectSshResponse(TypedDict):
+    link: PeerLinkView
+    ssh_alias: str
+    remote_code: str  # six ASCII digits or an empty string if the initial read did not succeed
+    code_check: PeerRemoteCodeCheck
+    remote_withdrawal: str  # "revoked" | "missing" when the initial code read finds the peer already withdrawn
+    remote_read_refusal: NotRequired["PeerLinkRefusal"]  # the initial read failed after the local link was recorded
+
+
+class PeerRemoteCodeRequest(TypedDict):
+    """Exactly an empty object; the link record supplies the SSH target."""
+
+
+class PeerRemoteCodeResponse(TypedDict):
+    link_id: str
+    remote_code: str  # six ASCII digits, even if that host has already confirmed
+    ssh_alias: str
+    code_check: PeerRemoteCodeCheck
+
+
+class PeerLinkConfirmRequest(TypedDict, total=False):
+    confirm_remote: bool
+
+
+class PeerLinkRevokeRequest(TypedDict, total=False):
+    revoke_remote: bool
+
+
+class PeerLinkRevokeResponse(PeerLinkView, total=False):
+    remote_revoked: bool  # when revoke_remote was requested
+    remote_refusal_code: str  # when remote_revoked is false; the local revoke succeeded
+
+
+class PeerChannelAnnounceRequest(TypedDict):
+    session: str  # 12 hex digits; the opener may advance it
+
+
+class PeerChannelCheckRequest(TypedDict):
+    check: str  # 12 hex digits; observe that active session without changing it or waking delivery
+
+
+class PeerChannelCheckResponse(TypedDict):
+    ok: Literal[True]
+    link_id: str
+    session: str
+    code_check: Literal["pending", "confirmed"]  # the responding installation's state
+    return_check: NotRequired[Literal["verified", "unavailable", "mismatch", "unreadable", "unreported"]]
+
+
+class PeerChannelAnnouncement(PeerChannelCheckResponse):
+    changed: bool
+
+
+class PeerLinkRefusal(LetterRefusal, total=False):
+    detail: str
+    ssh_detail: str
+    link_id: str  # existing pending link on link_already_pending
+
+
+class PeerReconnectResponse(TypedDict):
+    ok: bool
+    check: Literal["completed", "pending"]
+    link: Optional[PeerLinkView]
+
+
 class LetterRefused(ValueError):
     """A typed refusal of one letter request: ``code`` (a ``REFUSAL_STATUS`` key) and its HTTP status."""
 
@@ -211,6 +351,12 @@ def parse_letter(body: Any) -> dict:
     return letter
 
 
-def refusal_body(code: str, message: str = "") -> dict:
-    """The one refusal shape: ``error`` and ``refusal_code`` both name the code, ``detail`` says it in words."""
-    return {"error": code, "refusal_code": code, **({"detail": message} if message and message != code else {})}
+def refusal_body(code: str, message: str = "", *, raw_detail: str = "") -> dict:
+    """The one refusal shape: ``error`` and ``refusal_code`` both name the code, ``detail`` says it in plain words,
+    and optional ``ssh_detail`` holds raw SSH stderr for a collapsed Details disclosure."""
+    raw = str(raw_detail or "").strip()
+    return {
+        "error": code, "refusal_code": code,
+        **({"detail": message} if message and message != code else {}),
+        **({"ssh_detail": raw} if raw and raw != message and raw != code else {}),
+    }

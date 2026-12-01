@@ -38,7 +38,7 @@ import pathlib
 import shutil
 import subprocess
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import body_switch
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -602,6 +602,20 @@ def bound_candidate_file(data_dir: Any, rel_path: str) -> Optional[bytes]:
         env=host_git_env(), text=False,
     )
     return stdout if returncode == 0 else None
+
+
+def candidate_file_state(data_dir: Any, rel_path: str) -> Tuple[str, Optional[bytes]]:
+    """``rel_path`` in a bound adoption's candidate, told apart for a reader that must not guess: ``("none", None)``
+    without a bound adoption, ``("untouched", None)`` when the candidate does not change it (the candidate derives
+    from HEAD, so HEAD's file is the answer), ``("changed", bytes)``, and ``("unknown", None)`` when the candidate
+    removed it or reading it failed (a Git timeout included): no answer may be assumed then."""
+    handoff = read(data_dir)
+    if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
+        return "none", None
+    if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
+        return "untouched", None
+    raw = bound_candidate_file(data_dir, rel_path)
+    return ("changed", raw) if raw is not None else ("unknown", None)
 
 
 def holds_checkout(data_dir: Any, repo_dir: Any) -> bool:

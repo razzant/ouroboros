@@ -5230,6 +5230,49 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     font-size: var(--type-meta);
     font-weight: 500;
 }
+/* An engine named where it matters (computers.js): the monitor for This Mac, the one server glyph for an engine on a
+   server, then its name, at the text's own size and ink. */
+/* An engine that is not built yet (Settings › Claudexor engines, Soon): read in full in the secondary ink, never faded,
+   no chevron, hover or press (DESIGN principle 5). */
+.settings-head[data-engine-soon] .settings-head-soon { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); }
+.computer-mark { display: inline-flex; align-items: center; gap: 3px; min-width: 0; white-space: nowrap; }
+.computer-mark-glyph { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
+.computer-mark-name { overflow: hidden; text-overflow: ellipsis; }
+/* After the model capsule's value, as its tier stands (`gpt-6.2-astra · build-box`), in the value's ink: folded to
+   glyphs the row still says where, and a value cap ellipsizes its name like a value. Open, the strip takes its room. */
+.chat-capsule-computer { display: inline-flex; align-items: center; gap: 3px; min-width: 0; margin-inline: calc(-1 * var(--space-2)) var(--space-3); color: var(--text-meta); }
+.chat-capsule-computer[hidden], .chat-capsule[data-open="true"] .chat-capsule-computer { display: none; }
+.chat-capsule-computer .computer-mark-glyph { color: inherit; }
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-computer .computer-mark-name { max-width: var(--capsule-value-cap); }
+.chat-capsule-sep { margin-inline-end: var(--space-1); color: var(--text-disabled); }
+
+/* A helper session on another computer (remote_sessions.js): the card's line while something is not confirmed — the
+   unconfirmed ring and its word, never colour alone — and its Details. */
+.remote-session-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0;
+    color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.remote-session-chip { display: inline-flex; align-items: center; gap: var(--space-1); }
+.remote-session-words { min-width: 0; overflow-wrap: anywhere; }
+.remote-session-line > .btn { margin-inline-start: auto; }
+.remote-session-facts .ui-segment-group { margin-block: 2px var(--space-1); }
+.remote-session-note { display: block; color: var(--text-meta); }
+.remote-session-files { margin: 0; padding: 0; list-style: none; }
+/* Each delegated row's own computer, once one of the card's sessions runs on another computer. */
+.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); }
+/* Under the room's bar, in flow (Main's note reserves its height; a Project's status bar is in the column): the
+   product's floating surface, the computer's glyph, the line, Check at its end. */
+.remote-outage { display: flex; flex-direction: column; gap: var(--space-1); }
+.chat-page-note > .remote-outage { display: flex; }
+.chat-panel-statusbar > .remote-outage {
+    flex: 1 1 100%;
+    padding: 6px 12px;
+    border-radius: var(--radius-inner);
+    background: var(--surface-float);
+    box-shadow: var(--elev-rest);
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+}
+.remote-outage-line { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-size: var(--type-meta); line-height: var(--line-meta); }
+.remote-outage-line > .btn { flex: 0 0 auto; margin-inline-start: auto; }
 
 /* Mount points (empty and hidden until a control fills them): the dictation mic between the field and Send, and
    contributed chips after the room's capsules on their one line. The host capsules keep priority: the chips slot

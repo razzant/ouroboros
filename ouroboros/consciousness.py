@@ -593,6 +593,13 @@ class BackgroundConsciousness:
                 self._set_state(OWN_WAKE_STATE_KEY, self._own_wake)
                 self._last_wake_task_id, self._last_wake_outcome, self._last_error = str(task["id"]), "running", ""
                 stopped_before_binding = self._stopped  # a Stop that found no wake to address yet
+            try:
+                from ouroboros.remote_recipients import STARTED_KEY, started_recipient
+                from ouroboros.route_choice import following_route
+                if stamped := started_recipient(*following_route("consciousness"), scope="consciousness", task_id=str(task["id"])):
+                    task.setdefault("metadata", {})[STARTED_KEY] = stamped
+            except Exception:
+                log.warning("Remote start stamp unreadable for consciousness wake %s", task.get("id"), exc_info=True)
             task["_wake_prepare"] = dict(preparation)
             from supervisor.panic_choice import worker_view
             if chosen_view := worker_view():
@@ -774,9 +781,9 @@ class BackgroundConsciousness:
                 due = min(due, max(named, last + self.floor))
             self._set_next_wake(due, appointment=True)
             at = time.strftime('%H:%M', time.localtime(self._next_wake_at))
-        if after_panic:  # the replies my linked Ouroboroses are still owed go now, as at a start (never after an Off)
-            from ouroboros.peer_replies import resume_returned
-            resume_returned(self._drive_root)
+        if after_panic:  # resume owed replies and SSH holders only on a return from Panic
+            from ouroboros.peer_ssh_manager import resume_peers_after_consciousness_return
+            resume_peers_after_consciousness_return(self._drive_root)
         try:  # where it may speak now: one read that never holds the start (the words 15.11, 5A)
             from ouroboros.places import load_places
             places = load_places(self._drive_root)

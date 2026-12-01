@@ -44,6 +44,7 @@ from ouroboros.request_wire_contract import (
     CACHE_HINT_FIELDS,
     HINT_WITHDRAWAL_REASON,
     NESTED_REASONING_FIELD,
+    NESTED_TEMPLATE_FIELD,
     OPTIONAL_REQUEST_FIELDS,
     OPTIONAL_SAMPLING_FIELDS,
     PendingWireAction,
@@ -55,6 +56,7 @@ from ouroboros.request_wire_contract import (
     payload_effort,
     physical_candidate_sha256,
     read_wire_action_records,
+    template_effort,
     wire_action_identity,
 )
 from ouroboros.request_wire_receipts import (
@@ -92,6 +94,9 @@ _CAPABILITY_REJECTION_MARKERS = (
     "no endpoints found",
 )
 _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
+# A Go or serde decoder's refusal of one field it does not know (``json: unknown field "x"``, ``unknown field `x```):
+# it names that field, and serde then lists every field it expects, so the wording implicates the named field alone.
+_UNKNOWN_FIELD = re.compile(r"\bunknown field\W+([a-z_][a-z0-9_]*)")
 # A capability refusal whose object is the model's thinking refuses the standard effort field
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
@@ -266,11 +271,13 @@ def _candidate_spec_for_action(
         effort = apply_effort_action(effort, action)
     elif action.get("kind") == "drop_field":
         fields = set(action.get("fields") or ())
-        # A withdrawal composes after an earlier dropped carrier, whose payload states no effort.
+        # Dropping the carrier leaves what the rest states: a local server's template switch still says none, else the
+        # provider's default. After an earlier dropped carrier a withdrawal composes, and so does the switch's own drop;
+        # other carrier-less drops stay non-durable (``plan_nonlearning_optional_retry``).
         if fields & {
             "reasoning_effort", "reasoning", "thinking", "output_config", NESTED_REASONING_FIELD,
-        } or (not effort and action.get("reason_code") == HINT_WITHDRAWAL_REASON):
-            effort = "provider_default"
+        } or (not effort and (action.get("reason_code") == HINT_WITHDRAWAL_REASON or NESTED_TEMPLATE_FIELD in fields)):
+            effort = ("" if NESTED_TEMPLATE_FIELD in fields else template_effort(payload)) or "provider_default"
     return WireCandidateSpec(
         dialect,
         effort,
@@ -779,10 +786,10 @@ def _context_overflow_evidence(error: Any) -> bool:
 def _field_is_present(payload: Mapping[str, Any], field: str) -> bool:
     if field in CACHE_HINT_FIELDS:
         return bool(cache_hint_holders(payload, field))
-    if field != NESTED_REASONING_FIELD:
+    if field not in (NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD):
         return field in payload
     extra = payload.get("extra_body")
-    return isinstance(extra, Mapping) and isinstance(extra.get("reasoning"), Mapping)
+    return isinstance(extra, Mapping) and isinstance(extra.get(field.removeprefix("extra_body.")), Mapping)
 
 
 def _error_tokens(message: str) -> frozenset[str]:
@@ -857,11 +864,12 @@ def _classify_action(
         return PendingWireAction(profile, _field_drop(hint))
     thinking_refused = (profile.reasoning_carrier == "reasoning_effort" and not evidence.param
                         and bool(_THINKING_REFUSAL.search(low)))
-    if not low or not (evidence.value_constraint or thinking_refused or any(marker in low for marker in (
-        *_VALUE_REJECTION_MARKERS,
-        *_CAPABILITY_REJECTION_MARKERS,
-        *_MANDATORY_MARKERS,
-    ))):
+    unknown = _UNKNOWN_FIELD.search(low)
+    refused = evidence.param or (unknown.group(1) if unknown else "")  # the refused field, when the refusal names one
+    unknown_field = bool(unknown) and refused == unknown.group(1)  # counts only where it names that same field
+    markers = (*_VALUE_REJECTION_MARKERS, *_CAPABILITY_REJECTION_MARKERS, *_MANDATORY_MARKERS)
+    if not low or not (evidence.value_constraint or thinking_refused or unknown_field
+                       or any(marker in low for marker in markers)):
         return None
     current_effort = payload_effort(payload)
     if _parameter_filter_refusal(evidence):
@@ -891,11 +899,12 @@ def _classify_action(
         aliases.update({"reasoning", "effort"})
     aliases.discard("")
     named_paths = set(re.findall(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*", low))
-    effort_implicated = evidence.param in aliases if evidence.param else bool(aliases & named_paths)
+    effort_implicated = refused in aliases if refused else bool(aliases & named_paths)
     if effort_implicated and evidence.rejected_value is not None and evidence.rejected_value != current_effort:
         return None
     named_effort_value = _names_exact_effort_value(low, current_effort)
-    value_implicated = _value_implicated(evidence, low)
+    # serde's "expected one of" after an unknown field lists the fields it knows, not values of the refused one.
+    value_implicated = not unknown_field and _value_implicated(evidence, low)
     if (
         profile.provider == "anthropic"
         and profile.reasoning_carrier == "anthropic.disabled"
@@ -951,14 +960,14 @@ def _classify_action(
         return None
     if effort_implicated and value_implicated:
         return None
-    if effort_implicated and current_effort in error_tokens:
+    if effort_implicated and current_effort in error_tokens and "extra_forbidden" not in low:  # pydantic echoes inputs
         return None
     named = []
     compact = low.replace(".", "_")
-    for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD):
+    for field in (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD):
         # Responses names its carrier's tier, not the object: a refused ``reasoning.effort`` drops ``reasoning``.
         aliases = {field, field.replace(".", "_"), field.split(".")[-1], *(("reasoning.effort",) if field == "reasoning" else ())}
-        implicated = (evidence.param in aliases if evidence.param else
+        implicated = (refused in aliases if refused else
                       field in error_tokens if field in {"stream", "stream_options"}
                       else any(alias in low or alias in compact for alias in aliases)
                       or (field == "reasoning_effort" and thinking_refused))
@@ -1117,6 +1126,12 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             source_payload=registered.source_payload,
             target=registered.target,
         )
+        if template_effort(registered.candidate.physical_payload()) and (
+                pending.action.get("kind") == "set_value"
+                or {"reasoning_effort", NESTED_TEMPLATE_FIELD} & set(pending.action.get("fields") or ())):
+            from ouroboros.llm_attempt import grant_host_repair_send
+
+            grant_host_repair_send()  # none's local form is the host's: its repair costs a one-send caller no send
         return candidate.physical_payload()
     except (TypeError, ValueError):
         # CustomToolProjectionError (a ValueError) is included by DESIGN here,

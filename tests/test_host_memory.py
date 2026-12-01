@@ -128,17 +128,16 @@ def test_macos_reads_reclaimable_pages_and_only_the_kernels_critical_level(monke
 
 @pytest.mark.parametrize("text, total, available, figures", [
     (VM_STAT_16K, 128 * GIB, 16384 * (1620420 + 2454324 + 412516),
-     (16384 * (1620420 + 412516 + 1968917), 16384 * 1968917, 16384 * 523644, 16384 * 1135366)),
+     (16384 * (1620420 + 1968917), 16384 * 1968917, 16384 * 523644, 16384 * 1135366)),
     (VM_STAT_4K, 8 * GIB, 4096 * (13000 + 610000 + 9000),
-     (4096 * (13000 + 9000 + 150000), 4096 * 150000, 4096 * 420000, 4096 * 1100000)),
+     (4096 * (13000 + 150000), 4096 * 150000, 4096 * 420000, 4096 * 1100000)),
 ], ids=["apple-silicon-16k-capture", "4k-pages"])
 def test_macos_keeps_measurement_figures_from_the_same_two_reads(monkeypatch, request, text, total, available,
                                                                  figures):
-    """Issue #3397 is decided on numbers: the vm_stat and level reads the reading already makes also give, for
-    measurement only, the file-bounded upper estimate beside today's available (free + speculative + the smaller
-    of inactive and file-backed pages), file-backed pages, the compressor's occupancy and the level in words.
-    Nothing more is run. A line this host does not print, or an unreadable level, is unknown, never 0, and
-    today's reading stays what it was."""
+    """The vm_stat and level reads give available_bytes (free + inactive + speculative for overload supervision)
+    and admission_available_bytes (free + min(inactive + speculative, file_backed) for spawn admission), plus
+    file-backed pages, the compressor's occupancy and the level in words. Nothing more is run. When File-backed
+    pages is absent, file_bounded_upper_bytes is None and admission_bytes falls back cleanly to available_bytes."""
     answers = {"hw.memsize": f"{total}\n", "kern.memorystatus_vm_pressure_level": "2\n", "/usr/bin/vm_stat": text}
     calls = []
     host_memory._darwin_total.cache_clear()
@@ -153,7 +152,10 @@ def test_macos_keeps_measurement_figures_from_the_same_two_reads(monkeypatch, re
     monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(host_memory, "_native_output", native)
     memory = host_memory.physical_memory()
-    assert memory == MemorySnapshot(total, available, False), "today's reading: free + inactive + speculative"
+    assert memory == MemorySnapshot(total, available, False, admission_available_bytes=figures[0])
+    assert (memory.available_bytes, memory.admission_bytes) == (available, figures[0])
+    assert memory.room_bytes == max(0, available - memory.reserve_bytes)
+    assert memory.admission_room_bytes == max(0, figures[0] - memory.reserve_bytes)
     assert calls == ["hw.memsize", "/usr/bin/vm_stat", "kern.memorystatus_vm_pressure_level"], "no extra probe"
     assert memory.vm.measurement() == {
         "pressure_level": "warn", "file_bounded_upper_bytes": figures[0], "file_backed_bytes": figures[1],
@@ -164,10 +166,74 @@ def test_macos_keeps_measurement_figures_from_the_same_two_reads(monkeypatch, re
     answers["kern.memorystatus_vm_pressure_level"] = None
     older = host_memory.physical_memory()
     assert older == MemorySnapshot(total, available, None)
+    assert older.admission_available_bytes is None and older.admission_bytes == available
     unknown = older.vm.measurement(memory.vm)
     assert (unknown["pressure_level"], unknown["rates_bytes_per_sec"]["swapins"]) == ("unknown", None)
     assert [unknown[key] for key in ("file_bounded_upper_bytes", "file_backed_bytes", "compressor_occupied_bytes",
                                      "compressor_stored_bytes")] == [None] * 4
+
+
+def test_darwin_f_tight_never_double_counts_speculative_and_separates_admission_from_overload(monkeypatch, request):
+    """XNU's printed Pages free already subtracts Pages speculative, while File-backed pages includes speculative
+    alongside active and inactive file pages. F_tight = free + min(inactive + speculative, file_backed) avoids
+    double-counting speculative when file_active=10, file_inactive=0, speculative=40, anon_inactive=50; narrows the
+    2026-11-30T14:05:48Z 128 GiB compressed snapshot from 30.88 GB available to 19.42 GB admission; leaves Linux and
+    Windows on available_bytes; and leaves OverloadWatch reading available_bytes so a 2-worker 8 GiB Mac tree runs."""
+    from ouroboros import config, process_overload
+
+    # 1. Algebra: file_active=10, file_inactive=0, speculative=40 => file_backed=50; anon_inactive=50 => inactive=50.
+    vm_spec = host_memory.DarwinVM(
+        4096, {"Pages free": 5, "Pages speculative": 40, "Pages inactive": 50, "File-backed pages": 50}, 1, 1.0)
+    assert vm_spec.file_bounded_upper_bytes() == (5 + 50) * 4096
+    assert vm_spec.measurement()["file_bounded_upper_bytes"] == (5 + 50) * 4096
+    vm_abundant = host_memory.DarwinVM(
+        4096, {"Pages free": 5, "Pages speculative": 40, "Pages inactive": 50, "File-backed pages": 120}, 1, 1.0)
+    assert vm_abundant.file_bounded_upper_bytes() == (5 + 90) * 4096
+    for missing in ("Pages free", "Pages speculative", "Pages inactive", "File-backed pages"):
+        partial = dict(vm_spec.pages)
+        partial.pop(missing)
+        assert host_memory.DarwinVM(4096, partial, 1, 1.0).file_bounded_upper_bytes() is None
+
+    # 2. Exact 2026-11-30T14:05:48Z 128 GiB Mac snapshot (68.5 GB compressor, warn level 2).
+    vm_1405 = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                               42110.\n"
+        "Pages inactive:                         1842524.\n"
+        "Pages speculative:                            0.\n"
+        "File-backed pages:                      1143395.\n"
+        "Pages occupied by compressor:           4180938.\n"
+    )
+    host_memory._darwin_total.cache_clear()
+    request.addfinalizer(host_memory._darwin_total.cache_clear)
+    answers = {
+        "hw.memsize": f"{128 * GIB}\n",
+        "kern.memorystatus_vm_pressure_level": "2\n",
+        "/usr/bin/vm_stat": vm_1405,
+    }
+    monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(host_memory, "_native_output", lambda argv: answers[argv[-1]])
+    pressured = host_memory.physical_memory()
+    assert pressured is not None
+    assert (pressured.total_bytes, pressured.available_bytes, pressured.admission_bytes) == (
+        137_438_953_472, 30_877_843_456, 19_423_313_920)
+    assert pressured.pressure is False  # warn is not critical
+    assert pressured.room_bytes == 17_133_948_109
+    assert pressured.admission_room_bytes == 5_679_418_573
+
+    # 3. Clamping & non-Darwin identity.
+    assert MemorySnapshot(100, 40, admission_available_bytes=80).admission_bytes == 40
+    assert MemorySnapshot(100, 40, admission_available_bytes=-5).admission_bytes == 0
+    assert MemorySnapshot(100, 40).admission_bytes == 40
+
+    # 4. OverloadWatch continues reading available_bytes, sparing a 2-worker 8 GiB Mac tree under warn.
+    monkeypatch.setattr(config, "TEST_WORKER_PEAK_RSS_BYTES", GIB)
+    watch = process_overload.OverloadWatch(object(), slots=2)
+    eight_gb_warn = MemorySnapshot(8 * GIB, int(2.6 * GIB), False, admission_available_bytes=int(0.4 * GIB))
+    assert eight_gb_warn.admission_room_bytes == 0 and eight_gb_warn.available_bytes > eight_gb_warn.reserve_bytes
+    assert process_overload.stop_reason(int(3.2 * GIB), eight_gb_warn, floor=watch.floor_bytes) == ""
+    eight_gb_short = MemorySnapshot(8 * GIB, int(0.5 * GIB), False, admission_available_bytes=int(0.4 * GIB))
+    assert "machine under its reserve" in process_overload.stop_reason(
+        int(3.2 * GIB), eight_gb_short, floor=watch.floor_bytes)
 
 
 def test_rates_are_per_second_between_two_readings_and_a_counter_that_went_back_has_none():
@@ -196,8 +262,9 @@ def test_windows_reads_psutil_and_without_it_memory_is_unknown(monkeypatch):
     monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
         virtual_memory=lambda: SimpleNamespace(total=65536, available=24576)))
-    assert host_memory.physical_memory() == MemorySnapshot(65536, 24576)
-    assert host_memory.physical_memory().vm is None, "macOS's measurement means nothing here: absent"
+    snap = host_memory.physical_memory()
+    assert snap == MemorySnapshot(65536, 24576)
+    assert snap.vm is None and snap.admission_available_bytes is None and snap.admission_bytes == 24576
     monkeypatch.setitem(sys.modules, "psutil", None)  # the import fails
     assert host_memory.physical_memory() is None
 
@@ -211,8 +278,9 @@ def test_linux_reads_the_host_until_a_cgroup_on_its_path_sets_a_limit(linux):
                  V2_MOUNT.format(root="/", point="/sys/fs/cgroup"),
                  **{f"sys/fs/cgroup/{path}/memory.max": "max\n" for path in (
                      "user.slice", "user.slice/user-1000.slice", "user.slice/user-1000.slice/session-2.scope")})
-    assert host_memory.physical_memory() == HOST
-    assert host_memory.physical_memory().vm is None, "macOS's measurement means nothing here: absent"
+    snap = host_memory.physical_memory()
+    assert snap == HOST and snap.vm is None and snap.admission_available_bytes is None
+    assert snap.admission_bytes == snap.available_bytes
     edit(**{"proc/self/cgroup": None})
     assert host_memory.physical_memory() == HOST
     edit(**{"proc/self/cgroup": "0::/user.slice/user-1000.slice/session-2.scope\n"},

@@ -191,6 +191,8 @@ async def _effect(host, fresh, cached, silent):
             # This round's capability changes since the call was told: into history and, with its results, the connection.
             await joined(asyncio.to_thread(append_change_row, host))
             host._context_changed()
+            if schemas != base:  # the revision a fit must have seen to hold this choice (restore_serving_catalog)
+                host._catalog_revision = host._history_version
             changes = [copy.deepcopy(row) for i, row in enumerate(host.messages)
                        if row is not unit and (i >= len(before) or sha256(canonical_json(row)) != before[i])]
             for call in fresh:
@@ -209,12 +211,14 @@ async def _effect(host, fresh, cached, silent):
 async def restore_serving_catalog(host, rejected, delivered, revision):
     """A proposed catalogue the next connection refused: the serving call keeps the tools it was delivered.
 
-    Only a still-current proposal rolls back (same history revision, ``host.schemas`` still the refused list and not
-    already the delivered one); the mind is told which change did not apply. Returns that row, or None."""
+    Only a still-current proposal rolls back: ``host.schemas`` still the refused list, not already the delivered one,
+    and no catalogue choice newer than the refused fit's revision; an unrelated row since does not keep a refused
+    proposal loaded. The mind is told which change did not apply. Returns that row, or None."""
     from ouroboros.context_budget import bound_host_row
 
     async with host._tools_lock:
-        if revision != host._history_version or rejected != host.schemas or host.schemas == list(delivered):
+        if (getattr(host, '_catalog_revision', 0) > revision or rejected != host.schemas
+                or host.schemas == list(delivered)):
             return None
         not_loaded = {s["function"]["name"] for s in rejected} - {s["function"]["name"] for s in delivered}
         host.schemas[:] = copy.deepcopy(list(delivered))  # the registry's resident list keeps its identity
