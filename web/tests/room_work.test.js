@@ -1096,6 +1096,54 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
     } finally { delete document.documentElement.dataset.layout; work?.destroy(); restoreDom(prior); }
 });
 
+// The ⋯ takes its caret's own slot (room_work.css; its rendered slot is pinned in tests/test_room_work_browser.py), so
+// the switch either way moves nothing and measures no word: a paint that changes nothing measures nothing, a new word
+// is measured once (the lane's 390 px phone, tests/test_floating_shell_browser.py status fitting).
+test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint that changes nothing, measures no word', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
+        let measured = 0;  // each fit reads the word's scrollWidth (fitWord's cut)
+        Object.defineProperty(badge, 'scrollWidth', { get: () => { measured += 1; return 0; } });
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const caret = trigger.children.find((el) => el.classList.contains('rw-caret'));
+        const paint = (state) => {
+            const view = roomStatusView(state);
+            badge.textContent = view.text;
+            Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber });
+            work.update();
+            return measured;
+        };
+        const working = workState([], room('working'));
+        const fitted = paint(working);
+        assert.ok(fitted > 0, 'a new word is measured');
+        assert.equal(paint(working), fitted, 'a paint that changes nothing measures nothing');
+        // The bar folds its Restart into the list (page_header.js placement, which then updates the room): ⋯.
+        const restart = document.createElement('button');
+        restart.dataset.chatCommand = 'restart';
+        header.querySelector('.rw-extras').appendChild(restart);
+        work.update();
+        assert.equal(caret.dataset.more, '1');
+        assert.equal(measured, fitted, 'the switch to ⋯ measures nothing');
+        assert.equal(paint(working), fitted, 'nor does an unchanged paint after it');
+        restart.remove();
+        work.update();
+        assert.equal(Object.hasOwn(caret.dataset, 'more'), false);
+        assert.equal(measured, fitted, 'nor the switch back to the caret');
+        assert.ok(paint(workState([], room('idle'))) > fitted, 'a new word is measured again');
+    } finally { work?.destroy(); restoreDom(prior); }
+});
+
 // A closed list folds away the way it unfolded, and its host keeps the open sheet's layer over the composer
 // (room_work.css) until the list is gone: at once where nothing moves, when its fade ends where it fades, and still
 // while it is open again (review P7; the drawn layer is measured in tests/test_room_work_browser.py, a short room).

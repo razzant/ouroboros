@@ -1570,6 +1570,9 @@ _BAR_SIGNS = """(root) => {
         mark: shown(mark) ? `${mark.dataset.shape} ${mark.dataset.hue}` : '',
         more: shown(caret) && caret.dataset.more === '1' && Boolean(caret.querySelector('svg[data-glyph="fluent"]')),
         caret: shown(caret),
+        // The room the caret, or the ⋯ in its place, takes in the control's row: its margin box.
+        slot: shown(caret) ? ((style) => caret.getBoundingClientRect().width + parseFloat(style.marginLeft)
+            + parseFloat(style.marginRight))(getComputedStyle(caret)) : 0,
         // The list's commands whether or not it is open: each one its own display says is there.
         commands: [...(shade?.querySelectorAll('.rw-extras > *') || [])].filter((el) => getComputedStyle(el).display !== 'none')
             .map((el) => el.dataset.roomCommand || el.dataset.chatCommand || el.textContent.trim().split(/\\s/)[0]) };
@@ -1720,6 +1723,9 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     asks = bar_signs(page)
     assert (asks["layout"], asks["more"], asks["glyph"], asks["mark"]) == ("stack", True, True, ""), asks
     assert asks["glyphColor"] == asks["owner"] and asks["glyphWidth"] > 0, asks
+    # The ⋯ takes its caret's slot (room_work.css): the switch moves nothing, so the word keeps the room the caret left
+    # it (on a 390 px phone ten more pixels cost "Main" its "Thinking": tests/test_floating_shell_browser.py fitting).
+    assert wide["slot"] > 0 and abs(asks["slot"] - wide["slot"]) < 0.5, (wide, asks)
     assert asks["commands"] == ["search", "restart", "Budget"], asks
     capture(page, "room-question-glyph-narrow")
     control.click()

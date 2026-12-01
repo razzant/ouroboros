@@ -132,8 +132,10 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .rw-trigger :is(.status-mark, .rw-question) { min-width: calc(3 * var(--mark-dot) + 2 * var(--mark-gap)); }
 .rw-question { flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--mark-owner); }
 .rw-caret, .rw-chev { flex: none; display: inline-flex; width: 10px; height: 10px; align-items: center; justify-content: center; }
-/* Where its bar folded its own controls into the list, the status ends in the shell's ⋯ (page_icons.js) instead. */
-.rw-caret[data-more] { width: 20px; height: 20px; }
+/* Where its bar folded its own controls into the list, the status ends in the shell's ⋯ (page_icons.js) instead, in the
+   caret's own 10px slot: the glyph's 20px box lends its blank sides (its dots span 12.5px) to the gap and the inset
+   beside it, so the switch moves nothing and the word keeps the room the caret left it (room_work.js paintTrigger). */
+.rw-caret[data-more] { width: 20px; height: 20px; margin-inline: -5px; }
 .rw-caret:not([data-more])::before, .rw-chev::before {
     content: '';
     width: 5px;

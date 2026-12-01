@@ -957,10 +957,10 @@ export function createRoomWork({
         caret.hidden = !listed;
         // Where the bar has folded its own controls into this list (page_header.js: a narrow Main's Restart and budget;
         // Telegram's row, its consciousness chip) its status ends in the shell's ⋯; a bar that folds nothing, as a
-        // Project's, keeps its caret.
+        // Project's, keeps its caret. The ⋯ takes the caret's own slot (room_work.css), so the switch moves nothing and
+        // re-measures no word.
         const folded = listed && [...extras.children].some((node) => node !== searchRow);
-        const remade = (caret.dataset.more === '1') !== folded;
-        if (remade) {
+        if ((caret.dataset.more === '1') !== folded) {
             if (folded) caret.dataset.more = '1'; else delete caret.dataset.more;
             caret.innerHTML = folded ? SHELL_ICONS.more : '';
         }
@@ -979,7 +979,7 @@ export function createRoomWork({
         const asks = narrow && view.shape === 'dot' && view.hue === 'owner'
             && (tone === 'wait' || ASKS.includes(statusBadge.dataset.amber));
         question.hidden = !asks;
-        const reshaped = paintStatusMark(mark, asks ? { shape: 'none' } : view) || remade;
+        const reshaped = paintStatusMark(mark, asks ? { shape: 'none' } : view);
         // The owner's move said in words too, where the word does not already say it.
         const said = amberNote(statusBadge.dataset.amber || '');
         if (waitNote.textContent !== said) waitNote.textContent = said;
