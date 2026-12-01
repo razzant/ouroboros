@@ -133,13 +133,15 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     assert all(piece["shown"] for piece in two_steps_under_a_tint(composer).values()), composer
     assert composer["pieces"]["tint"]["height"] == pytest.approx(composer["bar"] - 24, abs=1), ('from the capsule row down', composer)
     # With the keyboard up the room keeps both edges (owner 27.11, the keyboard's variant A): the top one still ends with
-    # the bar, and the composer's stays drawn over the feed that passes under it.
-    page.evaluate("document.body.classList.add('keyboard-open')")
-    keyboard = header.evaluate(edge)
-    composer_typing = area.evaluate(edge)
-    page.evaluate("document.body.classList.remove('keyboard-open')")
-    assert keyboard["pieces"]["tint"]["height"] <= keyboard["bar"], keyboard
-    assert all(piece["shown"] for piece in two_steps_under_a_tint(composer_typing).values()), composer_typing
+    # the bar, and the composer's stays drawn over the feed that passes under it. Only a phone has a keyboard room (a desk
+    # window never takes one, keyboard_viewport.js), so the desk keeps its resting edges alone.
+    if width == 390:
+        page.evaluate("document.body.classList.add('keyboard-open')")
+        keyboard = header.evaluate(edge)
+        composer_typing = area.evaluate(edge)
+        page.evaluate("document.body.classList.remove('keyboard-open')")
+        assert keyboard["pieces"]["tint"]["height"] <= keyboard["bar"], keyboard
+        assert all(piece["shown"] for piece in two_steps_under_a_tint(composer_typing).values()), composer_typing
     backing = header.locator('.app-page-title-row').evaluate("""el => {
         const s = getComputedStyle(el), channels = s.backgroundColor.match(/[0-9.]+/g).map(Number);
         return {alpha: channels[3] ?? 1, blur: s.backdropFilter, shadow: s.boxShadow};
