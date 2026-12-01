@@ -531,6 +531,26 @@ def test_an_import_conflict_keeps_the_table_row_and_names_both_values(root):
     assert [event["kept"]["project_id"] for event in events if event["type"] == "binding_import_conflict"] == ["room-a"]
 
 
+def test_an_older_bodys_file_beside_an_empty_table_or_a_pending_import_is_kept_and_the_export_proceeds(tmp_path):
+    """R2-1: with no binding in the table, or an import still pending, the legacy file on disk is all the older body
+    needs: kept as it is, no fence; a missing expected return (A6) still refuses."""
+    with store.open_store(tmp_path, write=True) as txn:  # a store whose bindings import never ran
+        txn.set_meta("probe", 1)
+    raw = _legacy(tmp_path, {"t1": _row("t1")})
+    assert _meta(tmp_path, sb.IMPORT) is None
+    assert sb.export_for_older_body(tmp_path)["status"] == "legacy_file_kept"
+    assert sb.legacy_path(tmp_path).read_bytes() == raw and _meta(tmp_path, sb.EXPORT) is None
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.set_meta(sb.IMPORT, {"state": "owed", "reason": "import_pending"})
+    assert sb.export_for_older_body(tmp_path)["status"] == "legacy_file_kept"
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.set_meta(sb.IMPORT, {"state": "owed", "reason": "expected_export_missing", "notice": "put it back"})
+    with pytest.raises(StoreMigrating, match="put it back"):
+        sb.export_for_older_body(tmp_path)
+    assert sb.legacy_path(tmp_path).read_bytes() == raw
+    sb.forget(tmp_path)
+
+
 def test_the_export_writes_every_copy_inline_in_insertion_order_and_fences_binds(root):
     _bind(root, _row("b", ref=_ref(client="cb"), text="words of b"))
     _bind(root, _row("a", origin_absent="system"))

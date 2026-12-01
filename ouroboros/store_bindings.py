@@ -792,10 +792,13 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
         with store.open_store(root, write=True, service=True) as txn:
             state = _state(txn)
             receipt = state["import"] if isinstance(state["import"], dict) else {}
-            if receipt.get("state") == "owed":
+            pending = receipt.get("state") == "owed" and receipt.get("reason") == "import_pending"
+            if receipt.get("state") == "owed" and not pending:  # an older body's return is missing (A6): refuse
                 raise store.StoreMigrating(receipt.get("notice") or "task bindings unavailable: their import is owed")
             if source.exists():
-                if receipt.get("state") == "failed":
+                if receipt.get("state") == "failed" or pending or not (
+                        _present(txn) and txn.conn.execute(f"SELECT 1 FROM {TABLE} LIMIT 1").fetchone()):
+                    # no bind committed since, or none at all: the file on disk is all the older body needs
                     return {"status": "legacy_file_kept", "at": utc_now_iso(), "door": str(door), "path": str(LEGACY_REL)}
                 fence = state["export"] if isinstance(state["export"], dict) else {}
                 if not fence.get("sha256") or hashlib.sha256(source.read_bytes()).hexdigest() != fence["sha256"]:
