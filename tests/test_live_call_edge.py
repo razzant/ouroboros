@@ -412,3 +412,42 @@ def test_a_renewal_asked_while_a_refused_fit_is_settled_is_not_left_without_a_ca
         assert call.preparing is None and not call.renewing
         assert call.failed_preparation_snapshot == measured
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('owed', [True, False], ids=['tool-output-pending', 'quiet-moment'])
+@pytest.mark.parametrize('engine', ['openai', 'gemini'])
+def test_the_beyond_window_fact_never_rides_with_what_the_engine_is_about_to_answer(host_world, monkeypatch, engine, owed):
+    """Paid run EM1 (E1): the receipt that first crossed the window also requested set_call_languages; the fact went out
+    with that call's result and the engine's answer to the result spoke it to the person. While a requested call, its
+    result or an owed answer is pending the fact waits; the batch that settles them tells it, silently, after that answer
+    was spoken. In a quiet moment it goes at once, and silently. Either way it is told once."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, engine) as run:
+            wire = run.wire
+            monkeypatch.setattr(run.host, 'renewal_due', lambda: False)  # this test is about the fact, not a refit
+            log, send = [], wire.send
+
+            async def recording(raw):
+                log.append((json.loads(raw), len(wire.spoken)))
+                await send(raw)
+            monkeypatch.setattr(wire, 'send', recording)
+            wire.prompt = run.host.model.facts.conversation_window_tokens + 5000  # the next receipt is past the window
+            fact = "past this engine's declared window"
+            if owed:
+                wire.tool('edge-lang', 'set_call_languages', {'languages': ['ru-RU']})
+            else:
+                run.provider.script.append(('say', 'A short answer past the window.'))
+                await run.owner_says('A short question.')
+            await run.wait(lambda: any(fact in json.dumps(event) for event, _ in log), 60)
+            await run.quiet()
+            await asyncio.sleep(.2)
+            [(at, spoken_then)] = [(n, s) for n, (event, s) in enumerate(log) if fact in json.dumps(event)]
+            if owed:
+                [output_at] = [n for n, (event, _) in enumerate(log) if 'toolResponse' in event
+                               or event.get('item', {}).get('type') == 'function_call_output']
+                assert at > output_at and spoken_then > log[output_at][1], 'the answer to the result was spoken first'
+            assert len(wire.spoken) == spoken_then, 'the fact asked for no answer of its own'
+            assert not any(event.get('type') == 'response.create' for event, _ in log[at:]), log[at:]
+            assert sum(fact in str(row.get('content')) for row in run.host.messages) == 1
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())

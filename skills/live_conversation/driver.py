@@ -576,10 +576,12 @@ class _Call:
         self.delivery_due.set()
 
     async def tell_beyond_window(self):
-        """Once per serving conversation past its engine's declared window: one host fact, written silently in the tail
-        with what is owed next (no paid response of its own); recording it re-arms no fit."""
+        """Once per serving conversation past its engine's declared window, after a whole native batch: one host fact,
+        written silently while nothing is owed an answer (a requested call, its result or an owed answer would be spoken
+        with it: it waits for the batch that settles them); recording it re-arms no fit."""
+        busy = self.issued or self.deferred_tool_outputs or self.answer_due or self.room_due
         take = getattr(self.host, 'beyond_window_fact', None)
-        text = take() if take is not None and self.told_beyond != self.conversation else None
+        text = take() if take is not None and self.told_beyond != self.conversation and not busy else None
         if text is None:
             return
         await self.tell(text)
@@ -1188,7 +1190,6 @@ class _Call:
                     if self.receipts.get(response) != receipt:
                         self.host.response_done(response, **receipt)
                         self.receipts[response] = receipt
-                        await self.tell_beyond_window()
                     self.active_responses.discard(response)
                     self.response_open = bool(self.active_responses) or bool(data.get("continues"))
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
@@ -1216,6 +1217,7 @@ class _Call:
             await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal
+            await self.tell_beyond_window()  # after the batch: a call it requested counts as owed
 
     def engine_renewal(self, resuming, within):
         self.expiry_announced = True
@@ -1238,9 +1240,6 @@ class _Call:
             self.active_responses.clear()
             self.response_open = False
         self.hub.send_state(cp.STATE_RECONNECTING, 'provider_renewal')
-
-    def answer_delivered(self):
-        return self.delivered(self.answer_due)
 
     def delivered(self, due):
         """What asks for this answer reached the provider: its adapter holds those rows, or the pointer asking for their
