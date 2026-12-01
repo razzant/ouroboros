@@ -6668,6 +6668,16 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     .evo-story-status > .evo-meta:first-child { flex-basis: 100%; }
     .evo-story-status > .evo-meta:first-child + [aria-hidden] { display: none; }
 }
+/* Wider, the line under the history fits on its own terms, not the verbs': while the check ends it (checking, saved)
+   the count, its dot and the check keep one line, the count and the dot at their width and the check's words wrapping
+   in their own place when the line runs short, so the check never starts the next line and leaves the dot at the end
+   of this one; the check's mark keeps to its first line. A line that goes on to Try again wraps as before. */
+@container dashboard (width > 26rem) {
+    .evo-story-status:not(:has(> [data-retry])) { flex-wrap: nowrap; align-items: flex-start; }
+    .evo-story-status > :is(.evo-meta:first-child, [aria-hidden]) { flex-shrink: 0; }
+    .evo-story-status > .evo-progress > .status-mark { align-self: flex-start;
+        margin-top: calc((var(--type-meta) * var(--line-meta) - var(--mark-fact)) / 2); }
+}
 /* There, under a finger, each row of verbs keeps the touch minimum as its least height and grows with a long
    translation instead of cutting it: the box comes from its tokens, a line's inset as with a mouse. */
 @media (pointer: coarse) {

@@ -266,7 +266,8 @@ _NARROW_FACTS = """() => {
         const n = document.getElementById(id); return [id, {...box(n), cut: n.scrollHeight > n.clientHeight + 1}]; }));
     const status = [...document.querySelector('.evo-story-status').children].map((n) => ({
         cls: n.className, text: n.textContent.trim(), shown: getComputedStyle(n).display !== 'none', ...box(n)}));
-    return {verbs, status, coarse: matchMedia('(pointer: coarse)').matches, body: box(document.getElementById('page-evolution')).w,
+    const mark = document.querySelector('.evo-story-status .evo-progress > .status-mark');
+    return {verbs, status, mark: mark && box(mark), coarse: matchMedia('(pointer: coarse)').matches, body: box(document.getElementById('page-evolution')).w,
         available: card.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight), left: box(card).x + parseFloat(s.paddingLeft)};
 }"""
 # The sidebar width the owner keeps (his /api/ui/preferences, the stand's snapshot of 26.11.2026): beside it and the
@@ -282,7 +283,8 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
     before it, while a failure keeps the dot before Try again. Under a finger a verb keeps the touch minimum and grows
     with a long translation instead of cutting it. A wider body, as the owner's docked desk pane or a tablet's in
     landscape, keeps the three verbs on one row and the check beside the count; the rows follow the body, not the
-    window, so a narrower column in the same window stacks them."""
+    window, so a narrower column in the same window stacks them. Between the two, where the verbs keep one row but the
+    line under the history may not fit, no dot is left at the end of the count's line either."""
     page = subscription_ui["new_page"](has_touch=touch)
     try:
         ui = {**subscription_ui, "page": page}
@@ -291,11 +293,22 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         page.route("**/api/ui/preferences", lambda route: route.fulfill(json={"sidebar_width": OWNER_SIDEBAR})
                    if route.request.method == "GET" else route.fallback())
 
-        def one_row(facts):
+        def verbs_in_a_row(facts):
             start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
             assert abs(start["y"] - pause["y"]) <= 0.5 and abs(pause["y"] - review["y"]) <= 0.5, ("one row", facts)
+
+        def one_row(facts):
+            verbs_in_a_row(facts)
             count, dot, check = facts["status"][:3]
             assert dot["shown"] and abs(check["y"] - count["y"]) <= 2, ("the check beside the count", facts)
+
+        def no_dot_ends_the_count(facts, width):  # the check beside the count's dot, or on its own line without it
+            count, dot, check = facts["status"][:3]
+            below = check["y"] >= count["b"] - 0.5
+            assert dot["shown"] != below, ("no dot ends the count's line", width, facts)
+            if not below and check["h"] > count["h"] + 0.5 and facts["mark"]:  # its words wrap beside the count
+                mark = facts["mark"]
+                assert abs(mark["y"] + mark["h"] / 2 - (count["y"] + count["h"] / 2)) <= 1, ("the mark on the first line", width, facts)
 
         def rows(facts):  # the outer edges against the card's row, whatever the gap between the halves
             start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
@@ -331,6 +344,26 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
             assert abs(wide["body"] - body) <= 2, ("the docked tab body", width, wide["body"])
             one_row(wide)
             setup_browser.capture(page, f"evolution-wide-{width}-{'touch' if touch else 'mouse'}")
+        # Between the phone's stack and the tablet's row (a 1162×820 window on the owner's stand: a 456 px body) the
+        # verbs keep one row while the line under the history may not fit: at every such width its dot never ends the
+        # count's line, and the line never runs past its card.
+        between = []
+        for width in range(1150, 1180, 2):
+            page.set_viewport_size({"width": width, "height": 820})
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            facts = page.evaluate(_NARROW_FACTS)
+            start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
+            if abs(start["y"] - pause["y"]) > 0.5:
+                assert not between, ("the verbs stack again above a width that kept them in one row", width, facts)
+                continue
+            between.append(width)
+            verbs_in_a_row(facts)
+            no_dot_ends_the_count(facts, width)
+            assert page.locator(".evo-story-status").evaluate("e => e.scrollWidth <= e.clientWidth + 1"), ("inside", width)
+        assert between, "the verbs keep one row before the tablet's width"
+        page.set_viewport_size({"width": between[0], "height": 820})
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        setup_browser.capture(page, f"evolution-between-{between[0]}-{'touch' if touch else 'mouse'}")
         # The same window, the column narrowed and widened again (the panel's limit): the rows follow the column.
         for limit in (390, None):
             page.locator("#page-evolution").evaluate("(node, limit) => node.style.maxWidth = limit ? limit + 'px' : ''", limit)
