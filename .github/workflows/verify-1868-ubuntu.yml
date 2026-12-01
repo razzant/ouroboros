@@ -1,0 +1,275 @@
+# Copy to .github/workflows/verify-1868-ubuntu.yml on the QA branch only.
+name: 'Verify #1868 (one-off Ubuntu)'
+'on':
+  push:
+    branches: [qa/1868-module-boundaries-6302a5dc]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_SHA: b94c2dda3c3b401feb995785ca8e3c41ca340ef9
+      PRODUCT_SHA: 6302a5dc7df4022fd470a40847dd714b49199ff9
+      PRODUCT_TREE: a040718dc94ac992bde1194fdc2253a6225824a0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the carrier and check out exactly the product
+        run: |
+          set -u
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/qa/1868-module-boundaries-6302a5dc ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PRODUCT_SHA" ]]
+          workflow="${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}"
+          workflow="${workflow%"@$GITHUB_REF"}"
+          [[ "$workflow" == .github/workflows/*.yml ]]
+          [[ "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD --)" == $'A\t'"$workflow" ]]
+          middle=70d9d883fd960461459bdfeb2fbe738205983f55
+          [[ "$(git rev-list --parents -n 1 "$PRODUCT_SHA")" == "$PRODUCT_SHA $middle" ]]
+          [[ "$(git rev-list --parents -n 1 "$middle")" == "$middle $BASE_SHA" ]]
+          [[ "$(git rev-parse "$PRODUCT_SHA^{tree}")" == "$PRODUCT_TREE" ]]
+          git checkout --detach "$PRODUCT_SHA"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]]
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/setup-python-env
+        id: python
+      - name: Focused selection (not the full test floor)
+        id: target
+        continue-on-error: true
+        timeout-minutes: 35
+        run: |
+          dir="$RUNNER_TEMP/verify-1868/target"
+          mkdir -p "$dir"
+          git rev-parse HEAD > "$dir/commit"
+          [[ $(<"$dir/commit") == "$PRODUCT_SHA" ]]
+          set -- \
+            tests/test_service_finalization_failure.py \
+            tests/test_review_source_fidelity.py \
+            tests/test_review_evidence_extraction.py \
+            tests/test_loop_owner_facades.py \
+            tests/test_module_handle_extraction.py \
+            tests/test_delivery_candidate.py \
+            tests/test_delivery_forced_finalization.py \
+            tests/test_delivery_control_lineage.py \
+            tests/test_forced_completion_request.py \
+            tests/test_completion_hold_observation.py \
+            tests/test_acceptance_source_ack_truth.py \
+            tests/test_acceptance_preparation_loop.py \
+            tests/test_process_signal_observability.py \
+            tests/test_owner_words_identity.py \
+            tests/test_continue_quiz_origin.py \
+            tests/test_collect_review_evidence.py \
+            tests/test_contracts.py \
+            tests/test_gateway_parity.py \
+            tests/test_packaging_sync.py \
+            tests/test_process_custody.py \
+            tests/test_hermetic_data_root.py \
+            tests/test_preflight_process_containment.py::test_process_container_does_not_propagate_launcher_authority \
+            tests/test_preflight_process_containment.py::test_windows_containment_uses_the_shared_job_seam_and_closes_the_spawn_race \
+            tests/test_smoke.py \
+            tests/test_safety_policy.py \
+            tests/test_generated_inventories.py \
+            'tests/test_services_tool_v2.py::test_byte_named_declared_output_keeps_a_readable_version[named]' \
+            'tests/test_services_tool_v2.py::test_byte_named_declared_output_keeps_a_readable_version[teardown]'
+          printf '%s\n' "$@" > "$dir/selectors"
+          # The kept-service restart/panic pair starts a real HTTP service, outside this scope.
+          rc=0
+          python -m pytest -o addopts= -n 0 --timeout=300 --ci-evidence-dir="$dir" \
+            -m 'not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet' \
+            --deselect=tests/test_process_custody.py::test_forked_kept_service_lifetime_across_worker_exit \
+            "$@" >/dev/null 2>&1 || rc=$?
+          printf '%s\n' "$rc" > "$dir/exit"
+          exit "$rc"
+      - name: Size ratchet against the pinned base
+        id: size
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.BASE_SHA }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: |
+          dir="$RUNNER_TEMP/verify-1868/size"
+          mkdir -p "$dir"
+          git rev-parse HEAD > "$dir/commit"
+          [[ $(<"$dir/commit") == "$PRODUCT_SHA" ]]
+          set -- tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py tests/test_smoke.py
+          printf '%s\n' "$@" > "$dir/selectors"
+          [[ "$(git rev-parse --verify "${OURO_SIZE_RATCHET_BASE_REF}^{commit}")" == "$BASE_SHA" ]]
+          # This QA push measures one pinned product range, not a release range.
+          # Use the local, explicit-base book checks only in this pytest process;
+          # keep block mode, the real branch, and the carrier/run/attempt stamps.
+          rc=0
+          env -u GITHUB_EVENT_NAME python -m pytest -o addopts= -n 0 --timeout=300 -m size_ratchet \
+            --ci-evidence-dir="$dir" "$@" >/dev/null 2>&1 || rc=$?
+          printf '%s\n' "$rc" > "$dir/exit"
+          exit "$rc"
+      - name: Project the CI results to test names and outcomes only
+        id: report
+        if: ${{ always() }}
+        env:
+          TARGET_STEP: ${{ steps.target.outcome }}
+          SIZE_STEP: ${{ steps.size.outcome }}
+        run: |
+          python3 -I -S - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          env = os.environ
+          root = Path(env['RUNNER_TEMP']) / 'verify-1868'
+          product, carrier = env['PRODUCT_SHA'], env['GITHUB_SHA']
+
+          def read(path):
+              return path.read_text(encoding='utf-8').strip() if path.is_file() else ''
+
+          def in_scope(node, selector):
+              if not isinstance(node, str) or '::' not in node.split('[', 1)[0]:
+                  return False
+              return node == selector or ('[' not in selector and
+                     (node.startswith(selector + '::') or node.split('[', 1)[0] == selector))
+
+          def project(name):
+              directory = root / name
+              selectors = read(directory / 'selectors').splitlines()
+              stamp, exit_text = read(directory / 'commit'), read(directory / 'exit')
+              rc = int(exit_text) if len(exit_text) <= 3 and exit_text.isascii() and exit_text.isdigit() else None
+              step = env[name.upper() + '_STEP'] or 'not_run'
+              output = dict(commit=product if stamp == product else None, exit_code=rc, step_outcome=step,
+                            evidence='missing', selectors=selectors, tests=[])
+              try:
+                  raw = json.loads((directory / 'results.json').read_text(encoding='utf-8'))
+                  github = dict(sha=carrier, run_id=env['GITHUB_RUN_ID'], run_attempt=env['GITHUB_RUN_ATTEMPT'])
+                  if type(raw['format']) is not int or raw['format'] != 1 or raw['github'] != github or stamp != product:
+                      output['evidence'] = 'identity_mismatch'
+                      return output
+                  nodes, reports = raw['selected_nodeids'], raw['reports']
+                  collections = raw['collection_failures'], raw['collection_skips']
+                  if not all(isinstance(rows, list) for rows in (nodes, reports, *collections)):
+                      raise ValueError('invalid evidence lists')
+
+                  # Filter the selection before using it to authorize public node IDs.
+                  excluded = 'tests/test_process_custody.py::test_forked_kept_service_lifetime_across_worker_exit'
+                  phases, ambiguous = {}, set()
+                  rejected_nodes = 0
+                  for node in nodes:
+                      if (not any(in_scope(node, sel) for sel in selectors) or
+                              name == 'target' and in_scope(node, excluded)):
+                          rejected_nodes += 1
+                      elif node in phases:
+                          rejected_nodes += 1
+                          ambiguous.add(node)
+                      else:
+                          phases[node] = {}
+
+                  subtests = {node: Counter() for node in phases}
+                  failed = set()
+                  rejected_reports = 0
+                  for report in reports:
+                      node = report.get('nodeid') if isinstance(report, dict) else None
+                      if not isinstance(node, str) or node not in phases:
+                          rejected_reports += 1
+                          continue
+                      phase, state = report.get('phase'), report.get('outcome')
+                      is_subtest, xfail = report.get('is_subtest'), report.get('wasxfail')
+                      if (phase not in ('setup', 'call', 'teardown', 'crash') or
+                              state not in ('passed', 'failed', 'skipped') or type(is_subtest) is not bool or
+                              (xfail is not None and not isinstance(xfail, str)) or
+                              (state == 'skipped' and 'wasxfail' not in report)):
+                          ambiguous.add(node)
+                          rejected_reports += 1
+                          continue
+                      if state == 'failed' or phase == 'crash':
+                          failed.add(node)
+                          outcome = 'failed'
+                      else:
+                          outcome = state if xfail is None else 'xfailed' if state == 'skipped' else 'xpassed'
+                      if is_subtest:
+                          subtests[node][outcome] += 1  # Never copy the subtest context or marker reason.
+                      elif phase in phases[node]:
+                          ambiguous.add(node)
+                          rejected_reports += 1
+                      else:
+                          phases[node][phase] = outcome
+
+                  output.update(rejected_nodes=rejected_nodes, rejected_reports=rejected_reports)
+                  matched = {sel for node in phases for sel in selectors if in_scope(node, sel)}
+                  collected = raw['tests_collected']
+                  valid = (bool(phases) and matched == set(selectors) and type(collected) is int and
+                           collected == len(nodes) and not rejected_nodes and not rejected_reports)
+                  if name == 'size':
+                      valid &= len(phases) == 8
+                  for node, phase in phases.items():
+                      setup = phase.get('setup')
+                      settled = (node not in ambiguous and setup is not None and 'teardown' in phase and
+                                 ('call' in phase) == (setup in ('passed', 'xpassed')))
+                      valid &= settled
+                      if node in failed:
+                          outcome = 'failed'
+                      elif not settled:
+                          outcome = 'unsettled'
+                      else:
+                          states = set(phase.values()).union(subtests[node])
+                          outcome = next((state for state in ('xpassed', 'xfailed', 'skipped') if state in states), 'passed')
+                      row = dict(nodeid=node, outcome=outcome)
+                      if subtests[node]:
+                          row['subtests'] = dict(subtests[node])
+                      output['tests'].append(row)
+                  counts = Counter(row['outcome'] for row in output['tests'])
+                  output['counts'] = dict(counts)
+                  session_rc = raw['session_exit_code']
+                  output['session_exit_code'] = session_rc if type(session_rc) is int and 0 <= session_rc <= 255 else None
+                  complete = (valid and rc is not None and rc == output['session_exit_code'] and not any(collections))
+                  output['evidence'] = 'complete' if complete else 'incomplete'
+                  return output
+              except FileNotFoundError:
+                  return output
+              except (OSError, ValueError, KeyError, TypeError):
+                  output['evidence'] = 'unreadable'
+                  return output
+
+          passes = {name: project(name) for name in ('target', 'size')}
+          qualified = all(p['step_outcome'] == 'success' and p['exit_code'] == 0 and
+                          p['evidence'] == 'complete' and all(t['outcome'] == 'passed' for t in p['tests'])
+                          for p in passes.values())
+          root.mkdir(parents=True, exist_ok=True)
+          report = dict(scope='focused selection; not the full test floor', base_sha=env['BASE_SHA'],
+                        workflow_commit=carrier, product_commit=product, product_tree=env['PRODUCT_TREE'],
+                        run_id=env['GITHUB_RUN_ID'], run_attempt=env['GITHUB_RUN_ATTEMPT'],
+                        qualified=qualified, passes=passes)
+          (root / '1868-results.json').write_text(json.dumps(report, separators=(',', ':')) + '\n', encoding='utf-8')
+          with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              print(f"### #1868 · Ubuntu focused selection\n\nProduct `{product}`, workflow `{carrier}`.", file=summary)
+              for name, p in passes.items():
+                  print(f"- {name}: step `{p['step_outcome']}`, pytest exit `{p['exit_code']}`, evidence `{p['evidence']}`, {p.get('counts', {})}.", file=summary)
+          with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              print('qualified=' + str(qualified).lower(), file=out)
+          PY
+      - name: Upload the compact JSON only
+        id: upload
+        if: ${{ always() && steps.report.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-1868-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verify-1868/1868-results.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Require both exits and complete evidence
+        if: ${{ always() }}
+        env:
+          QUALIFIED: ${{ steps.report.outputs.qualified }}
+          UPLOADED: ${{ steps.upload.outcome }}
+        run: '[[ "$QUALIFIED" == true && "$UPLOADED" == success ]]'
