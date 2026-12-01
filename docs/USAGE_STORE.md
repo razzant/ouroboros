@@ -210,8 +210,20 @@ released unsent, settled with a recorded sum that is not partial, or is a
 subscription call settled without a sum (a seat and time, no API money); an
 open attempt or a paid one without a sum leaves the wave out. The median of a row's
 recent measured waves on its current model is shown with its count and range, no
-history reads `cost unknown`, and one process keeps the table for half an hour
-so `## Review` never waits on the ledger.
+history reads `cost unknown`. The grouped selection (at most 5,000 newest seats of
+the category) is reduced to one answer per `(row, model)`, without wave IDs. Active
+readers publish the answers to `state/review_price_table.<category>.json`, a hint the
+installation can reuse for half an hour from computation. The ledger owns the money.
+`GET /api/review-pool` never writes the hint. A reader with an unpublished sample
+adopts a fresh shared file if one exists; otherwise it rechecks the sample's age
+after the file read. Only an active reader can publish a still-fresh sample, with
+its original timestamp. Ordinary in-process hits need neither disk nor SQL.
+Without a fresh table, a build tries the ledger once per category, with the short
+display wait for its lock. On refusal it shows `cost unknown`; the next build can
+try again. A successful empty selection is reusable. Whole-file replacement does
+not serialize publishers: simultaneous cold processes may each scan, and an older
+still-fresh sample can replace a newer one. `published_at` can move backward; its
+half-hour validity is always counted from the original computation.
 
 For known spend across the installation, read `settled`, `confirmed` and
 `estimated` from `summaries WHERE scope='global' AND key=''`; inspect
