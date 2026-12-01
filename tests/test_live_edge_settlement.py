@@ -400,11 +400,13 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
     """Gemini cannot change a live session's declarations, so enable_tools asks a fresh connection. Its open fails at
     transport (EDGEREV1 Opus F-A, Neon F9, Carbon F5a, Astra 6): the incumbent serves, nothing is asked while the network
     stays dead and no answer completes, the mind is told once in the room's record, and after its next completed answer
-    the host asks again and the new connection carries the tool."""
+    the host asks again and the new connection carries the tool. The engine stays silent after the delivered result:
+    any completed answer earns the retry, so a spoken reply there raced the first check (a reply written after the
+    latch is the next answer)."""
     async def exercise():
         async with stack(host_world, monkeypatch, "gemini") as run:
             first = run.wire
-            original, attempts = run.host.prepare_session, []
+            original, attempts, answer = run.host.prepare_session, [], first.answer
 
             async def fail_once(options):
                 attempts.append(1)
@@ -412,10 +414,16 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
                     raise OSError("synthetic failed candidate open")
                 return await original(options)
             monkeypatch.setattr(run.host, "prepare_session", fail_once)
+
+            def silent():  # the engine ends its turn after the delivered result without speaking
+                first.answer = answer
+                first.put({'serverContent': {'turnComplete': True}, 'usageMetadata': first.usage()})
+            first.answer = silent
             first.tool("ask-reader", "enable_tools", {"tools": "read_file"})
             needle = "fresh connection that would carry"
-            await run.wait(lambda: any(needle in str(e) for e in first.sent), 25)
+            await run.wait(lambda: any(needle in str(e) for e in first.sent) and first.answer is answer, 25)
             await run.quiet()
+            await asyncio.sleep(.3)  # quiet, the retry owed after an answer pending: the peers worker revisits the latch
             assert len(attempts) == 1, "no answer completed: the dead route is not asked again"
             run.provider.script.append(("say", "Another Gemini answer on the incumbent."))
             await run.owner_says("What did you learn from the last answer?")
