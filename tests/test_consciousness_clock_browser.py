@@ -174,6 +174,9 @@ def test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words(subscr
                     start, end = (time["r"], outcome["x"]) if not rtl else (outcome["r"], time["x"])
                     assert start <= end + 0.5, ("the time at the start, the result at the end", row)
                     assert (time["x"] <= box["x"] + 0.5) if not rtl else (time["r"] >= box["r"] - 0.5), ("the time leads", row)
+                    # A short result too ends where the row ends, never beside the time with the line's room behind it.
+                    trail = abs(outcome["r"] - box["r"]) if not rtl else abs(outcome["x"] - box["x"])
+                    assert trail <= 0.5, ("the result at the row's far end", row)
                 else:
                     assert abs(time["y"] - text["y"]) <= 4 and abs(text["y"] - outcome["y"]) <= 4, ("one line a wake", row)
                     assert text["w"] < facts["list"]["w"] - 40, ("the words between the time and the result", row)
