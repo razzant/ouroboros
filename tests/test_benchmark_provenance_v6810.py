@@ -217,7 +217,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     ),
     "finalize_control_pending": (
         False,
-        "loop_transport.wait_transport_repeat llm_not_dispatched event; the never-sent repeat was withdrawn, while the later task terminal carries owner_requested_finalization or its actual rail reason",
+        "Historical llm_not_dispatched event: the retired transport repeat was withdrawn before dispatch; the later task terminal carries owner_requested_finalization or its actual rail reason",
     ),
     "host_cancelled": (
         False,
@@ -542,7 +542,7 @@ def _runtime_reason_code_literals() -> dict[str, str]:
 
 # Historical reason codes keep their recorded decision, truncating or not, after their producing rail is retired:
 # old records still carry them.
-_RETIRED_REASON_CODES = {"children_unabsorbed", "delegated_custody_unreconciled"}
+_RETIRED_REASON_CODES = {"children_unabsorbed", "delegated_custody_unreconciled", "finalize_control_pending"}
 
 
 def test_every_runtime_reason_code_has_a_recorded_truncation_decision():

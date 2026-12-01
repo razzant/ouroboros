@@ -11,7 +11,7 @@ request, a preamble or Stop) is resolved purely, and a provider length cut after
 whole request is disclosed beside it, not refused; a reply asking for any other tool
 is a preamble and falls back to the retained or host text. A second call answers
 only owner directives that arrived during the first. A configured API child's
-standing timeout repeat (#1886) buys no forced call at all.
+standing timeout repeat (#1886) and a saved round still awaiting a usable answer buy no forced call.
 
 Every rail records through ``_record_forced_finalization``; a rail runs no result
 review (its outcome says what ended the task). A task's direct children and their
@@ -45,6 +45,7 @@ from ouroboros.tools.join_ledger import _child_disposition_state, _load_direct_c
 from ouroboros.tools.join_ledger import _child_result_sha256
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.service_stop import finalization_evidence
+from ouroboros.transport_custody import legacy_resume_send, legacy_transport_round, round_provider_outcome_unknown
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable, PhysicalAttemptPreconditionFailed
 from ouroboros.utils import json_dumps_utf8
 
@@ -1120,10 +1121,11 @@ def _forced_fallback_result(
         from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
 
         return _handle_direct_turn_hard_stop(ctx)
-    plan_suffix = (
-        _loop()._plan_gate_disclosure(tool_ctx, llm_trace, forced_reason=reason_code)
-        if tool_ctx is not None else ""
-    )
+    plan_suffix = (_loop()._plan_gate_disclosure(tool_ctx, llm_trace, forced_reason=reason_code)
+                   if tool_ctx is not None else "")
+    if not provider_notice and reason_code == "deadline_local" and legacy_transport_round(ctx.accumulated_usage) is not None:
+        from ouroboros.loop_transport import provider_recovery_hint  # the deadline notice keeps the old outcome
+        provider_notice = provider_recovery_hint(ctx.accumulated_usage)
     suffix = plan_suffix + _loop()._forced_orphan_note(ctx)
     # Every rail that DISCLOSES types the fact: a host-notice fallback used to state
     # the open review in prose while nothing typed carried it.
@@ -1313,19 +1315,10 @@ def _send_admitted_forced_candidate(
     ctx: _RoundLimitContext, initial_messages: Any, admitted_request: Any, reason_code: str,
     admission: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Send the admitted wrap-up; one that drifted from its pricing is sent once more, unpredicated.
-
-    The identity predicate refuses BEFORE a byte leaves and the refused
-    reservation is released, so nothing was paid and nothing is sent twice. Ending
-    the task there cost the owner the whole final answer three times in one night
-    (a wire key the send had grown and the priced copy had not), while the money
-    that predicate guards is guarded again by the ledger fence, which prices the
-    send it actually sees. So the drift is recorded as a typed fact — the refused
-    attempt's row and sealed candidate carry the actual identity — and the answer
-    is asked for once more the ordinary way. A closed dispatch window is a
-    deadline, not drift, and keeps its own rail. A fresh candidate whose OWN price
-    no longer fits (its clock line re-sampled) is not drift either: it is refused
-    unsent and never resent unpredicated (``ForcedCandidateUnaffordable``)."""
+    """If a wrap-up drifted from its pricing, send it once more unpredicated: the predicate refused the first
+    reservation unpaid, before dispatch. Ending there once cost the owner three final answers in one night.
+    The retained refusal names the candidate and the ledger prices the real send. An expired window or a fresh
+    candidate whose own price no longer fits is not drift and cannot be retried here."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 
     try:
@@ -1404,6 +1397,12 @@ def _forced_final_answer(
         )
     if TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:  # owed or spent: no summary is bought for it
         return _timeout_repeat_final(ctx, llm_trace, fallback_text, reason_code, provider_terminal)
+    if (legacy_resume_send(ctx.accumulated_usage, ctx.round_idx) is not None
+            or legacy_transport_round(ctx.accumulated_usage) is not None):
+        ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
+        return _loop()._forced_fallback_result(
+            ctx, llm_trace, fallback_text, reason_code, source="legacy_resume_no_recap",
+            provider_terminal=provider_terminal, host_words=fallback_host_words)
     from ouroboros.loop_output_exhaustion import no_recap, finish
     if no_recap(ctx.accumulated_usage):
         return finish(ctx, reason=reason_code)
@@ -1477,7 +1476,7 @@ def _forced_final_answer(
         ctx.accumulated_usage["reason_code"] = reason_code
         late = _loop()._drain_forced_owner_directives(ctx, llm_trace)
         failure_kind = str(ctx.accumulated_usage.get("_last_llm_error_kind") or "")
-        unknown = failure_kind == "provider_outcome_unknown"
+        unknown = round_provider_outcome_unknown(ctx.accumulated_usage)
         # Stop now outranks a late directive; a carried row is no directive: the forced final stands, no fallback.
         if (stop_now := presence_stop_now(tools_ctx) or bool(
                 llm_trace.get("_forced_direct_stop_now") or getattr(ctx, "_forced_direct_stop_now", False))) or not late or (

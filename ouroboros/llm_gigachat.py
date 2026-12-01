@@ -26,6 +26,7 @@ from ouroboros.llm_attempt import (
     attach_processing_receipt,
     bound_reply_allowance,
 )
+from ouroboros.transport_custody import single_physical_send_active
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +54,26 @@ def _bound_library_request(request: Any) -> None:
         httpx.Timeout(**request.extensions["timeout"])).as_dict()
 
 
+def _reject_single_send_401(response: Any) -> None:
+    """Surface the first chat refusal before the SDK can refresh and resend."""
+    if not (_ACCOUNTED_SEND.get() and single_physical_send_active() and response.status_code == 401):
+        return
+    request = response.request
+    # Password auth also uses this client, but its POST /token has no body.
+    # OAuth uses a separate client; the model POST has buffered JSON.
+    if request.method != "POST" or not request.content:
+        return
+    import httpx
+
+    message = "GigaChat chat POST rejected with HTTP 401"
+    try:
+        response.read()
+    except httpx.RequestError as exc:
+        # Status is observed even if no response body could be read.
+        message += f"; response body unavailable ({type(exc).__name__})"
+    raise httpx.HTTPStatusError(message, request=request, response=response)
+
+
 def _bind_library_requests(client: Any) -> Any:
     """Hook the private HTTP clients the library builds lazily, ``_client`` and ``_auth_client``.
 
@@ -65,8 +86,13 @@ def _bind_library_requests(client: Any) -> Any:
         http = getattr(client, name, None)
         hooks = getattr(http, "event_hooks", None)
         if isinstance(hooks, dict):
+            updated = dict(hooks)
             if _bound_library_request not in hooks.get("request", ()):
-                http.event_hooks = {**hooks, "request": [*hooks.get("request", ()), _bound_library_request]}
+                updated["request"] = [*hooks.get("request", ()), _bound_library_request]
+            if name == "_client" and _reject_single_send_401 not in hooks.get("response", ()):
+                updated["response"] = [*hooks.get("response", ()), _reject_single_send_401]
+            if updated != hooks:
+                http.event_hooks = updated
             bound += 1
     if bound < 2 and type(client).__module__.split(".")[0] == "gigachat":
         log.warning("GigaChat library client %s exposes %d of 2 HTTP clients: caller deadlines do not narrow "
@@ -133,9 +159,9 @@ class _GigaChatLaneMixin:
         except transport retries: ``max_retries=0`` is passed explicitly (an
         init argument outranks ``GIGACHAT_MAX_RETRIES``), because one
         ``client.chat`` is one accounted physical attempt and a retry belongs
-        to the host's own ladder, re-prepared and re-measured. The library's
-        re-send after a 401 (token reset, then the same call) has no switch;
-        it repeats the sealed bytes of the same attempt.
+        to the host's own ladder, re-prepared and re-measured. The SDK's 401
+        refresh still repeats the sealed bytes on ordinary calls; a strict
+        single send surfaces the first refusal instead.
         A caller-supplied per-request ``timeout`` becomes part of the cache key
         (the library takes it at construction), so the safety-supervisor timeout
         SSOT bounds this lane too (v6.54.3); each request of a send is further
@@ -317,8 +343,8 @@ class _GigaChatLaneMixin:
 
         # This lane bypasses the wire finalizer, so its Main clock line joins here,
         # before measurement and sealing. The library's transport retries are off
-        # (``_get_gigachat_client``); its one re-send after a 401 repeats these
-        # sealed bytes inside the same attempt and claims no fresher clock.
+        # (``_get_gigachat_client``); an ordinary 401 refresh repeats these
+        # sealed bytes without a fresher clock. A strict send never re-posts.
         candidate = bound_reply_allowance(target, _physical_candidate(stamp_clock_note(payload)))
         request = _attempt_request(target, candidate, source="llm.gigachat")
 
