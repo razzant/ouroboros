@@ -1,5 +1,5 @@
-name: W4 review readback — focused qualification
-run-name: W4 review readback ${{ github.sha }}
+name: W4 review readback — two diagnostic cases
+run-name: W4 diagnostics ${{ github.sha }}
 'on':
   push:
     branches: ['qa/review-readback-w4-e2877bf2']
@@ -11,23 +11,21 @@ defaults:
     shell: bash
 
 jobs:
-  qualify:
+  diagnose:
     if: github.repository == 'razzant/ouroboros'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 22
     env:
-      QA_REF: 'refs/heads/qa/review-readback-w4-e2877bf2'
-      BASE_SHA: 'e2877bf2fc44431d5f1c4da314a3a486347cf6a5'
-      A_SHA: 'e083a97b837955fa43ff101f04b1ee2f0ccb6eed'
-      A_TREE: '6ebcec59548dbdcc6a164d3f4dd751b6d952e939'
-      B_SHA: '13e7d68c4fd7d8f7c12ccac06538c6a57297d06a'
-      B_TREE: '6b29651c60a2ebf44dc8d9833bb80735cf476f4c'
-      RED_NODE: 'tests/test_commit_historical_collection.py::test_an_older_checkpoint_cold_collection_knows_its_owed_earlier_answer'
-      RED_MARKER: 'OLD_CHECKPOINT_COLD_COLLECTION_EARLIER_REPORT_NOT_SHOWN'
-      CONTROL_DELTA: |-
-        M	ouroboros/review_operation.py
-      SIZE_NODES: '["tests/test_smoke.py::test_no_oversized_modules","tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree","tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base","tests/test_smoke.py::test_no_extremely_oversized_functions","tests/test_repo_health_smoke.py::test_checked_in_manifest_generator_check_is_exact","tests/test_reference_book_budgets.py::test_a_change_does_not_grow_the_body_map","tests/test_reference_book_budgets.py::test_every_book_chapter_fits_one_default_read","tests/test_reference_book_budgets.py::test_a_change_does_not_grow_bible_or_the_prompts"]'
+      PARENT: '05a252137e6a4b87fec7d1ca8a0ed3a828315090'
+      B: '13e7d68c4fd7d8f7c12ccac06538c6a57297d06a'
+      BT: '6b29651c60a2ebf44dc8d9833bb80735cf476f4c'
+      BASE: 'e2877bf2fc44431d5f1c4da314a3a486347cf6a5'
+      BASET: '2dd9dfc2317be90d334b060485dc7524d147c34d'
+      OLD: 'af1145284bb84fb7c1178dda8a70c6803d979430'
+      OLDT: '244374a8c73cd27d7b691f7bde0bd005b04be22e'
       WRAPPER: .github/workflows/qualify-review-readback-w4.yml
+      EXPL: 'tests/test_review_explicit_continuation.py::test_a_chosen_stopped_seat_continues_once_in_the_same_wave_from_its_original_request'
+      HIST: 'tests/test_commit_historical_collection.py::test_an_ended_waves_attempt_reads_each_seat_from_what_was_kept_and_hides_no_neighbour'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -35,53 +33,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Bind the QA wrapper to both product trees
+      - name: Bind the diagnostic job to the previous qualification
         id: pair
         run: |
           set -euo pipefail
-          for oid in "$BASE_SHA" "$A_SHA" "$A_TREE" "$B_SHA" "$B_TREE" "$GITHUB_SHA"; do
-            [[ "$oid" =~ ^[0-9a-f]{40}$ ]]
-          done
-          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "$QA_REF" ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/qa/review-readback-w4-e2877bf2 ]]
           [[ $(git rev-parse HEAD) == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/$WRAPPER@$GITHUB_REF" ]]
-          [[ $(git show -s --format=%P HEAD) == "$B_SHA $A_SHA" ]]
-          [[ $(git show -s --format=%P "$A_SHA") == "$BASE_SHA" ]]
-          [[ $(git show -s --format=%P "$B_SHA") == "$BASE_SHA" ]]
-          [[ $(git merge-base --all "$A_SHA" "$B_SHA") == "$BASE_SHA" ]]
-          [[ $(git rev-parse "$A_SHA^{tree}") == "$A_TREE" ]]
-          [[ $(git rev-parse "$B_SHA^{tree}") == "$B_TREE" ]]
-          [[ $(git diff --no-renames --name-status "$B_SHA" HEAD) == $'A\t'"$WRAPPER" ]]
-          [[ $(git rev-parse "HEAD:$WRAPPER") == $(git hash-object --no-filters "$WRAPPER") ]]
-          [[ $(git diff --no-renames --name-status "$A_SHA" "$B_SHA") == "$CONTROL_DELTA" ]]
-          tests_tree=$(git rev-parse "$B_SHA:tests")
-          [[ $(git rev-parse "$A_SHA:tests") == "$tests_tree" ]]
-          expected=$(cat <<'PATHS'
-          docs/architecture/06-4-self-change-and-review.md
-          ouroboros/review_execution.py
-          ouroboros/review_operation.py
-          ouroboros/review_seat_outcome.py
-          ouroboros/review_session_custody.py
-          ouroboros/review_status_projection.py
-          ouroboros/review_substrate.py
-          ouroboros/tools/preflight_review.py
-          tests/_git_review_pipeline_shared.py
-          tests/test_commit_historical_collection.py
-          tests/test_review_continue_separate_drive.py
-          tests/test_review_explicit_continuation.py
-          tests/test_review_session_delivery.py
-          PATHS
-          )
-          actual=$(git diff --no-renames --name-only "$BASE_SHA" "$B_SHA")
-          diff -u <(printf '%s\n' "$expected" | LC_ALL=C sort) <(printf '%s\n' "$actual" | LC_ALL=C sort)
-          git diff --check "$BASE_SHA" "$B_SHA"
-          mkdir "$RUNNER_TEMP/w4-public"
-          printf 'event=%s ref=%s run=%s attempt=%s\nwrapper=%s tree=%s blob=%s path=%s\nbase=%s A=%s A_tree=%s B=%s B_tree=%s tests_tree=%s\n' \
-            "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
-            "$GITHUB_SHA" "$(git rev-parse HEAD^{tree})" "$(git rev-parse "HEAD:$WRAPPER")" "$WRAPPER" \
-            "$BASE_SHA" "$A_SHA" "$A_TREE" "$B_SHA" "$B_TREE" "$tests_tree" \
-            | tee "$RUNNER_TEMP/w4-public/pair.txt"
-          git checkout --detach "$B_SHA"
+          [[ $(git show -s --format=%P HEAD) == "$PARENT" && $(git rev-parse "$PARENT^1") == "$B" ]]
+          [[ $(git diff --name-status "$PARENT" HEAD) == $'M\t'"$WRAPPER" ]]
+          [[ $(git rev-parse "$B^{tree}") == "$BT" && $(git rev-parse "$B^1") == "$BASE" ]]
+          [[ $(git rev-parse "$BASE^{tree}") == "$BASET" && $(git rev-parse "$OLD^{tree}") == "$OLDT" ]]
+          git merge-base --is-ancestor "$OLD" "$BASE"
+          mkdir "$RUNNER_TEMP/w4-diagnostic-public"
+          printf 'run=%s attempt=%s wrapper=%s blob=%s parent=%s\nB=%s BT=%s base=%s base_tree=%s old=%s old_tree=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$(git rev-parse "HEAD:$WRAPPER")" "$PARENT" \
+            "$B" "$BT" "$BASE" "$BASET" "$OLD" "$OLDT" > "$RUNNER_TEMP/w4-diagnostic-public/pair.txt"
+          git checkout --detach "$B"
 
       - uses: ./.github/actions/setup-python-env
         with:
@@ -89,177 +57,103 @@ jobs:
           interpreter: shipped
           install-project: 'false'
 
-      - name: Expected call failure on A, then focused checks on B
+      - name: Collect bounded traceback frames from the same ordinary fixtures
         run: |
           set -euo pipefail
-          py="$VIRTUAL_ENV/bin/python"
-          private=$(mktemp -d "$RUNNER_TEMP/w4-private.XXXXXX")
-          public="$RUNNER_TEMP/w4-public"
+          p="$VIRTUAL_ENV/bin/python"
+          d=$(mktemp -d "$RUNNER_TEMP/w4-diagnostic.XXXXXX")
+          public="$RUNNER_TEMP/w4-diagnostic-public"
           normal='not integration and not credential_required and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet'
-          clean_at() {
-            [[ $(git rev-parse HEAD) == "$1" && $(git rev-parse HEAD^{tree}) == "$2" ]] &&
-              git diff --quiet HEAD -- && git diff --cached --quiet HEAD --
-          }
-          cat > "$private/check.py" <<'PY'
-          from collections import Counter
+          cat > "$d/report.py" <<'PY'
           import json
-          import os
           from pathlib import Path
+          import re
           import sys
-          import xml.etree.ElementTree as ET
 
-          lane, directory, public, code, *specs = sys.argv[1:]
-          directory, public, code = Path(directory), Path(public), int(code)
-          red_node, marker = os.environ['RED_NODE'], os.environ['RED_MARKER']
-          red = lane == 'red-a'
-          proof = {'lane': lane, 'safe_test_exit': code, 'qualified': False}
-
-          class ProofGap(Exception):
-              pass
-
-          def need(condition, name):
-              if not condition:
-                  raise ProofGap(name)
-
-          def matches(spec, node):
-              return node == spec or node.startswith((spec + '::', spec + '['))
-
+          d, public, lane, sha, tree, node, rc = sys.argv[1:]
+          d, public, rc = Path(d), Path(public), int(rc)
+          result = {'nodeid': node, 'expected_commit': sha, 'expected_tree': tree,
+                    'safe_test_exit': rc, 'bound': False, 'reason': 'missing_evidence'}
+          f = re.compile(r'((?:ouroboros|supervisor|tests)/[a-zA-Z0-9_./-]+\.py)(?:[\"\x27],? line |:)([0-9]+)')
+          e = re.compile(r'^(?:E\s+)?((?:[a-zA-Z0-9_.]*)(?:Error|Exception|Refused|Unavailable|Warning|Failure|Busy))(?::\s*([^\n]*))?$')
+          key = re.compile(r"['\"]([A-Za-z_][A-Za-z0-9_-]{0,59})['\"]\Z")
+          pending = []
+          exceptions = []
           try:
-              f = json.loads((directory / 'pytest/results.json').read_text())
-              selected = f['selected_nodeids']
-              rows = f['reports']
-              proof.update(pytest_exit=f['session_exit_code'], selected_nodeids=selected,
-                           reports=[{k: r[k] for k in ('nodeid', 'phase', 'outcome', 'error_type', 'is_subtest')}
-                                    for r in rows])
-              receipts = list(directory.glob('safe/run-*/result.json'))
-              need(len(receipts) == 1, 'safe_test_receipt_missing_or_ambiguous')
-              safe = json.loads(receipts[0].read_text())
-              need(safe['execution'] == 'executed' and safe['returncode'] == code
-                   and all(safe[k] == '' for k in ('launch_error', 'stopped', 'containment_error', 'evidence_error')),
-                   'safe_test_launch_containment_or_evidence_failed')
-              need(not safe.get('source_gap') and not safe.get('evidence_fallback'), 'safe_test_source_gap')
-              src = json.loads((receipts[0].parent / 'source/source.json').read_text())
-              sha, tree = (os.environ[k] for k in (('A_SHA', 'A_TREE') if red else ('B_SHA', 'B_TREE')))
-              need(src['head'] == sha and src['base']['tree'] == src['index']['tree'] == tree
-                   and src['source_snapshot'] == 'complete' and not src['gaps'] and not src['untracked'],
-                   'safe_test_source_identity_mismatch')
-              proof.update(tested_commit=sha, tested_tree=tree)
-              need(code == f['session_exit_code'] == (1 if red else 0), 'unexpected_exit')
-              need(not f['collection_failures'] and not f['collection_skips'] and not f.get('worker_crash'),
-                   'collection_or_worker_failed')
-              need(0 < len(selected) == len(set(selected)) == f['tests_collected'], 'selection_incomplete')
-              need(all(any(matches(s, n) for s in specs) for n in selected)
-                   and all(any(matches(s, n) for n in selected) for s in specs), 'selection_mismatch')
-              if red or lane == 'neighbor-4521':
-                  need(selected == specs, 'exact_single_node_required')
-              if lane == 'focused-b':
-                  need(red_node in selected, 'same_regression_missing_on_b')
-              if lane == 'size-b':
-                  need(set(selected) == set(json.loads(os.environ['SIZE_NODES'])),
-                       'expected_size_lane_or_pairwise_book_nodes_missing')
-              expected = Counter((n, phase, 'failed', 'AssertionError') if red and phase == 'call'
-                                 else (n, phase, 'passed', '')
-                                 for n in selected for phase in ('setup', 'call', 'teardown'))
-              got = Counter()
-              for r in rows:
-                  need(r['nodeid'] in selected and 'wasxfail' not in r, 'unexpected_or_xfail_report')
-                  if r['is_subtest']:
-                      need(not red and r['phase'] == 'call' and r['outcome'] == 'passed', 'unexpected_subtest')
-                  else:
-                      got[r['nodeid'], r['phase'], r['outcome'], r['error_type']] += 1
-              need(got == expected, 'phase_mismatch')
-              if red:
-                  cases = ET.parse(directory / 'red.xml').findall('.//testcase')
-                  need(len(cases) == 1 and cases[0].get('name') == red_node.rsplit('::', 1)[-1]
-                       and not cases[0].findall('error') and not cases[0].findall('skipped'), 'wrong_junit_case')
-                  failures = cases[0].findall('failure')
-                  need(len(failures) == 1 and failures[0].get('message', '').splitlines()[:1]
-                       == ['AssertionError: ' + marker], 'wrong_assertion_marker')
-                  proof['expected_call_failure'] = marker
-              proof['qualified'] = True
-          except ProofGap as exc:
-              proof['reason'] = str(exc)
-          except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as exc:
-              proof['reason'] = 'evidence_unreadable:' + type(exc).__name__
-          (public / (lane + '.json')).write_text(json.dumps(proof, ensure_ascii=True) + '\n')
-          print(f"{lane}: safe_test_exit={code}, pytest_exit={proof.get('pytest_exit', 'not recorded')}, "
-                f"qualified={proof['qualified']}, {proof.get('reason', 'evidence matched')}")
-          sys.exit(0 if proof['qualified'] else 2)
+              # The fixtures and environment are synthetic. Keep only public source
+              # frames, exception classes, and simple KeyError field names; never the raw stream.
+              with (d / 'runner.log').open(errors='replace') as stream:
+                  for line in stream:
+                      hit = f.search(line)
+                      if hit:
+                          pending[:] = (pending + [f'{hit[1]}:{hit[2]}'])[-12:]
+                      found = e.fullmatch(line.strip())
+                      if found and len(exceptions) < 30:
+                          item = {'type': found[1], 'frames': pending[-12:]}
+                          if found[1] == 'KeyError' and (match := key.fullmatch(found[2] or '')):
+                              item['key'] = match[1]
+                          exceptions.append(item)
+                          pending = []
+              result['exceptions'] = exceptions
+              [r] = list(d.glob('safe/run-*/result.json'))
+              safe = json.loads(r.read_text())
+              src = json.loads((r.parent / 'source/source.json').read_text())
+              report = json.loads((d / 'pytest/results.json').read_text())
+              if not (safe['execution'] == 'executed' and safe['returncode'] == rc
+                      and all(not safe.get(k) for k in ('launch_error','stopped','containment_error',
+                          'evidence_error','source_gap','evidence_fallback'))
+                      and src['head'] == sha and src['base']['tree'] == src['index']['tree'] == tree
+                      and src['source_snapshot'] == 'complete' and not src['gaps'] and not src['untracked']
+                      and report['session_exit_code'] == rc and report['selected_nodeids'] == [node]
+                      and not report['collection_failures'] and not report['collection_skips']
+                      and not report.get('worker_crash')):
+                  raise ValueError('source_or_case_mismatch')
+              rows = [{k: x[k] for k in ('phase','outcome','error_type')} for x in report['reports']
+                      if x['nodeid'] == node and not x['is_subtest']]
+              if sorted(x['phase'] for x in rows) != ['call','setup','teardown']:
+                  raise ValueError('case_phases_incomplete')
+              if rc == 0 and any(x['outcome'] != 'passed' for x in rows):
+                  raise ValueError('source_or_case_mismatch')
+              result.update(bound=True, reason='', phases=rows)
+          except (KeyError, ValueError, OSError, TypeError) as exc:
+              result['reason'] = str(exc) if str(exc) in {'source_or_case_mismatch','case_phases_incomplete'} else type(exc).__name__
+          (public / f'{lane}.json').write_text(json.dumps(result, indent=2) + '\n')
+          print(f'{lane}: exit={rc} bound={result["bound"]} frame_groups={len(exceptions)}')
+          sys.exit(0 if result['bound'] else 2)
           PY
-
           probe() {
-            local lane=$1 sha=$2 tree=$3 seconds=$4 rc=0 check_rc=0 d
-            shift 4
-            d="$private/$lane"
-            local -a command=(/usr/bin/env) extra=(-m "$normal")
-            case "$lane" in
-              red-a) extra+=(--junitxml="$d/red.xml") ;;
-              size-b)
-                command+=(-u GITHUB_EVENT_NAME "OURO_SIZE_RATCHET_BASE_REF=$BASE_SHA" OURO_BOOK_GROWTH_MODE=block)
-                extra=(-m size_ratchet) ;;
-            esac
-            clean_at "$sha" "$tree" || { echo "$lane: checkout not exact"; return 2; }
-            mkdir -p "$d" || return 2
-            "$py" -I -S scripts/safe_test.py --timeout "$seconds" --evidence-dir "$d/safe" -- \
-              "${command[@]}" "$py" -m pytest -o addopts= -q --tb=short \
-              --ci-evidence-dir="$d/pytest" "${extra[@]}" "$@" >"$d/runner.log" 2>&1 || rc=$?
-            printf '%s safe_test_exit=%s\n' "$lane" "$rc"
-            clean_at "$sha" "$tree" || { echo "$lane: checkout changed during the test"; return 2; }
-            "$py" -I -S "$private/check.py" "$lane" "$d" "$public" "$rc" "$@" || check_rc=$?
-            if (( check_rc )); then
-              if (( rc )); then return "$rc"; fi
-              return "$check_rc"
-            fi
+            local lane=$1 sha=$2 tree=$3 node=$4 code=0 files="$d/$1"
+            mkdir "$files"
+            git checkout --detach "$sha" || return 2
+            [[ $(git rev-parse HEAD) == "$sha" && $(git rev-parse HEAD^{tree}) == "$tree" ]] || return 2
+            git diff --quiet HEAD -- || return 2
+            "$p" -I -S scripts/safe_test.py --timeout 180 --evidence-dir "$files/safe" -- \
+              /usr/bin/env "$p" -m pytest -o addopts= -q --tb=long \
+              -W always::pytest.PytestUnhandledThreadExceptionWarning \
+              --ci-evidence-dir="$files/pytest" -m "$normal" "$node" > "$files/runner.log" 2>&1 || code=$?
+            git diff --quiet HEAD -- || return 2
+            "$p" -I -S "$d/report.py" "$files" "$public" "$lane" "$sha" "$tree" "$node" "$code" || return 2
+            return "$code"
           }
+          explicit=0 history=0 baseline=not_run old=not_run
+          probe b-explicit "$B" "$BT" "$EXPL" || explicit=$?
+          probe b-history "$B" "$BT" "$HIST" || history=$?
+          if (( explicit == 1 )); then
+            baseline=0
+            probe base-explicit "$BASE" "$BASET" "$EXPL" || baseline=$?
+            if (( baseline == 1 )); then
+              old=0
+              probe old-explicit "$OLD" "$OLDT" "$EXPL" || old=$?
+            fi
+          fi
+          printf 'b_explicit=%s b_history=%s base_explicit=%s old_explicit=%s\n' \
+            "$explicit" "$history" "$baseline" "$old" | tee "$public/status.txt"
+          (( explicit == 0 && history == 0 ))
 
-          clean_at "$B_SHA" "$B_TREE"
-          git checkout --detach "$A_SHA"
-          control_status=0
-          probe red-a "$A_SHA" "$A_TREE" 180 "$RED_NODE" || control_status=$?
-          git checkout --detach "$B_SHA"
-          clean_at "$B_SHA" "$B_TREE"
-          changed_py=$(git diff --no-renames --name-only "$BASE_SHA" "$B_SHA" -- '*.py')
-          mapfile -t py_paths <<<"$changed_py"
-          [[ ${#py_paths[@]} == 12 ]]
-          status=0
-          "$VIRTUAL_ENV/bin/ruff" check --select F -- "${py_paths[@]}" || status=$?
-          printf 'ruff_exit=%s\n' "$status" | tee "$public/ruff.txt"
-
-          focused=(
-            tests/test_commit_historical_collection.py
-            tests/test_review_continue_separate_drive.py
-            tests/test_review_explicit_continuation.py
-            tests/test_review_session_delivery.py
-            tests/test_review_operation_collection.py::test_cold_paired_output_uses_only_the_saved_question_without_a_model
-            tests/test_review_operation_collection.py::test_a_whole_final_settles_cold_collection_while_its_earlier_answer_cannot_be_read_now
-            tests/test_review_operation_collection.py::test_an_earlier_answer_that_cannot_be_read_now_defers_cold_collection_until_it_can
-            tests/test_review_operation_collection.py::test_proven_existing_run_is_read_attach_only_and_parsed_locally
-            tests/test_review_operation_collection.py::test_a_stopped_run_with_unreadable_output_keeps_that_named_gap_through_its_cold_receipt_and_recollection
-            tests/test_review_status_predecessors.py::test_a_predecessor_row_takes_its_place_by_time_not_in_front_of_the_local_ones
-            tests/test_commit_gate.py::test_review_status_registered
-            tests/test_release_metadata_diagnostics.py::test_schema_and_alias_offer_the_same_diagnostic_contract
-            tests/test_delegate_late_output_publication.py::test_a_committed_late_output_is_published_or_durably_owed
-            tests/test_delegate_retry_consumers.py::test_a_confirmed_retry_takes_an_owed_earlier_answer_from_the_run_engine_once
-          )
-          # Independent B lanes still produce evidence if another B lane is red.
-          for lane in focused-b size-b neighbor-4521; do
-            rc=0
-            case "$lane" in
-              focused-b) probe "$lane" "$B_SHA" "$B_TREE" 600 "${focused[@]}" || rc=$? ;;
-              size-b) probe "$lane" "$B_SHA" "$B_TREE" 600 tests/test_smoke.py \
-                tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py || rc=$? ;;
-              neighbor-4521) probe "$lane" "$B_SHA" "$B_TREE" 180 \
-                tests/test_delegated_run_discovery.py::test_a_retry_reader_stages_into_its_own_store_and_the_starter_receipt_names_it || rc=$? ;;
-            esac
-            if (( status == 0 && rc != 0 )); then status=$rc; fi
-          done
-          if (( control_status != 0 )); then exit "$control_status"; fi
-          exit "$status"
-
-      - name: Retain only the bounded qualification evidence
+      - name: Save only the source-bound diagnostic projection
         if: ${{ !cancelled() && steps.pair.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: w4-qualification-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/w4-public/*
+          name: w4-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/w4-diagnostic-public/*
           if-no-files-found: error
