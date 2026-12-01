@@ -5410,7 +5410,10 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     max-width: 100%;
 }
 
+/* In a narrow room the file's mark keeps its size and the name gives way, ending in an ellipsis. */
+.attach-badge > svg { flex: none; }
 .attach-name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

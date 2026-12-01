@@ -6,7 +6,7 @@ Three paths the first file does not walk, each through the real candidate server
 * a phone's composer by touch: "+" → Attach file opens the file chooser, a finger removes a staged
   file, an IME's Enter never sends, a failed upload is retried and cleaned up, thumbnails are released;
   and, in the real shell over routed reads (``card_room``), a staged file's × keeps its whole target when the
-  strip scrolls, in Main and a Project, both themes;
+  strip scrolls, in Main and a Project, both themes, and a narrow strip keeps a document's mark whole;
 * a Project room with a mixed message (photos, a playable video, audio, a document), live and in
   replay (reload, a new tab, a server restart), then at phone width;
 * the bundled Telegram adapter's real poller, real ``TelegramClient`` download logic and real
@@ -346,6 +346,35 @@ def test_a_scrolled_strip_cuts_no_whole_capsules_remove_target(engine, chat_id, 
             assert any(case["atEdge"] for (_, at), case in cases.items() if at == edge), (edge, cases)
         for key, case in cases.items():
             assert case["whole"] and case["inside"] and all(case["hits"]) and case["box"] >= floor, (key, case)
+
+
+# A staged document in a narrow docked room: the strip 260 and then 200 CSS px wide, the file's mark keeps its size, the
+# name gives way with an ellipsis and the capsule stays inside the strip.
+_NARROW_STRIP = """width => {
+    const strip = document.getElementById('chat-attachment-preview');
+    strip.style.width = `${width}px`;
+    const badge = strip.querySelector('.attach-badge'), mark = badge.querySelector(':scope > svg');
+    const name = badge.querySelector('.attach-name'), b = badge.getBoundingClientRect(), s = strip.getBoundingClientRect();
+    const m = mark.getBoundingClientRect();
+    return {mark: [Math.round(m.width * 10) / 10, Math.round(m.height * 10) / 10], cut: name.scrollWidth > name.clientWidth,
+        inside: b.left >= s.left - 0.5 && b.right <= s.right + 0.5};
+}"""
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_narrow_strip_keeps_the_files_mark_and_cuts_its_name(engine):
+    """In a narrow docked room a staged document keeps its 14px mark and its long name ends in an ellipsis."""
+    from tests.test_task_card_b_browser import card_room, _settle, _skip_without_smoke
+
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750) as room:
+        page = room["page"]
+        page.locator("#chat-file-input").set_input_files(_four_staged()[2:3])
+        page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 1")
+        _settle(page)
+        for width in (260, 200):
+            facts = page.evaluate(_NARROW_STRIP, width)
+            assert facts == {"mark": [14, 14], "cut": True, "inside": True}, (width, facts)
 
 
 # ---------------------------------------------------------------------------------------------
