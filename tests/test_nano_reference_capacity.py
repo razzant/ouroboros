@@ -607,7 +607,7 @@ def test_a_refusal_for_anything_but_its_size_measures_nothing():
 
 
 BAND = {"W": 62_126, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 17_874,
-        "index_form": "whole",
+        "index_form": "whole", "reply_ceiling": 20_000,  # a quarter of the window, the local send's own ceiling
         "round": {"rescue_count": 71_371, "counts": [72_121, 62_126], "passes": ["task_input_by_source"], "sent": 1}}
 
 
@@ -704,6 +704,12 @@ def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(mo
     # r14 (Opus r13, N2): a route's reply ceiling below the room the window leaves is no failure
     ({**BAND, "W": 55_000, "max_tokens": 20_000, "round": {**BAND["round"], "counts": [72_121, 55_000]}}, 0),
     ({**BAND, "max_tokens": 80_000 - BAND["W"] + 1}, 1),  # past the window
+    # r15 (Astra r14): the room the view leaves, all of it up to the route's ceiling; 8 193 passed on 1774c1fb
+    ({**BAND, "max_tokens": 8_193}, 1),
+    ({**BAND, "max_tokens": 17_000}, 1),
+    ({**BAND, "reply_ceiling": 10_000, "max_tokens": 10_000}, 0),  # a lower ceiling the route sets
+    ({**BAND, "reply_ceiling": 10_000}, 1),  # past it
+    ({**BAND, "reply_ceiling": None}, 1),  # no ceiling read: the room cannot be pinned
 ])
 def test_the_band_profile_sees_the_work_move_at_the_send(monkeypatch, tmp_path, capsys, band, problems):
     """(е) r12: the mark BAND_MARGIN over its M(W) is admitted whole by the plan's exact count and refused by its send
@@ -743,6 +749,7 @@ def test_a_moved_works_index_is_whole_only_where_its_full_text_was_sent(tmp_path
 
     row = decomposed(rows)
     assert row["work_moved"] and row["index_form"] == "whole" and row["memory_parts_missing"] == []
+    assert row["reply_ceiling"] == prepared["reply_ceiling"] == 20_000  # r15: the ceiling its reply rule was asked
     summary = reference.abracadabra("Nano summary 00", 2).replace("\n", " ")
     [holder] = [row for row in rows[:2] if summary in row["content"]]
     holder["content"] = holder["content"].replace(summary, "z" * len(summary))  # its address stays

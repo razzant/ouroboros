@@ -444,7 +444,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
     start counts its uncut request on the instance (``cold_start_witness``). ``installed``: an earlier start's results
     on this profile, whose installation, memory and evidence a second start reuses."""
     from ouroboros import config, context, context_fit, context_health, context_measurement, local_model, memory_view
-    from ouroboros import send_clock
+    from ouroboros import context_budget, send_clock
     from ouroboros.agent import Env
     from ouroboros.client_surface import normalize_client_surface
     from ouroboros.context_fit import MinimumViewUnfit
@@ -542,6 +542,13 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         finally:
             witness.extend(range(before, len(counted)))
 
+    ceilings, allowance = {}, context_budget.reply_allowance_tokens
+
+    def reply_ceiling(**terms):  # r15 (Astra r14): the ceiling the send's own reply rule was asked, by its exact input
+        if terms.get("exact"):
+            ceilings[int(terms["input_tokens"])] = int(terms["caller_max_tokens"])
+        return allowance(**terms)
+
     llm = LLMClient(api_key="unused")
     stub = SimpleNamespace(base_url=f"http://127.0.0.1:{PORT}/v1",  # r15: the SDK names its server, as a live one
                            chat=SimpleNamespace(completions=SimpleNamespace(create=answer)))
@@ -558,6 +565,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
           patch.object(context_fit, "resolve_context_fit_route", lambda *_a, **_kw: (route, evidence)),
           patch.object(memory_view, "_marks_text", remember_marks),
           patch.object(context_measurement, "_count_cold_start", cold_witness),
+          patch.object(context_budget, "reply_allowance_tokens", reply_ceiling),
           # A fixed process-health observation: another installation's server on this machine changes no count.
           patch.object(context_health, "_stray_server_note", lambda *_args: ""),
           # The synthetic server's port as an installation configures it: the round's dispatch reads the setting.
@@ -609,7 +617,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
             raise ValueError("the local lane did not count the sent candidate exactly")
         results.update(observed=observed)
         results["prepared"][model] = {"messages": candidate["messages"], "tools": candidate.get("tools") or [],
-                                      "input_tokens": size, "max_tokens": candidate.get("max_tokens")}
+                                      "input_tokens": size, "max_tokens": candidate.get("max_tokens"),
+                                      "reply_ceiling": ceilings.get(size)}
     return results
 
 
@@ -740,6 +749,7 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
         source = work_source(rows, start, text)  # moved only to a source that reads back the whole input (r12)
         return {"W": w, "work": 0, "work_moved": source is not None, **({"work_source": source} if source else {}),
                 "memory_parts_missing": missing, "reply_room": WINDOW - w, "max_tokens": prepared["max_tokens"],
+                "reply_ceiling": prepared.get("reply_ceiling"),  # r15: what the send's own reply rule was asked
                 "index_form": index_form, "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
     wb = rows
     for name in MEMORY_PARTS:
@@ -892,7 +902,9 @@ def band_problems(row, lines, model):
     sent). r13 (Opus r12, A1): it goes in the view the start walks for that pointer, as a start's own pointer does: the
     room the work left goes back to memory, the knowledge index whole on the wire (r14), and the reply follows that
     view: above the floor (about 17 800 here, r12 held it at 8 192) and within the window, whatever ceiling the route
-    puts on it (Opus r13, N2). A refusal for anything but its size stops the lane (``fit_problems``, exit 2)."""
+    puts on it (Opus r13, N2). r15 (Astra r14): all the room the view leaves up to that ceiling, the one the send's
+    own reply rule was asked (``reply_ceiling``), never a reply just over the floor beside room for more. A refusal for
+    anything but its size stops the lane (``fit_problems``, exit 2)."""
     if lines is None:
         return [f"band/{model}: no fitting probe to price the frame: {'; '.join(fit_problems(row))}"]
     fit_problems(row)
@@ -901,14 +913,15 @@ def band_problems(row, lines, model):
     if (row.get("work_moved") and not row.get("memory_parts_missing") and rescue is not None and rescue <= usable
             and len(counts) > 1 and counts[0] > usable and passes[:1] == ["task_input_by_source"]
             and not reply_problems(row) and row.get("index_form") == "whole"
-            and REPLY_FLOOR < row["max_tokens"] <= WINDOW - row["W"]):
+            and REPLY_FLOOR < row["max_tokens"] == min(row.get("reply_ceiling") or 0, WINDOW - row["W"])):
         return []
     return [f"band/{model}: memory {row.get('memory_expected')} over this frame's M(W) {row.get('M_measured')}: the "
             f"plan's exact count of its minimum view ({rescue}) should admit it within {usable} and its send, refused "
             f"with the round's lines, move the work to its source in the view walked for it (r12, r13); counts "
             f"{counts}, passes {passes}, refused {row.get('refused')}, work moved {row.get('work_moved')}, memory parts "
             f"missing {row.get('memory_parts_missing')}, index {row.get('index_form')}, max_tokens "
-            f"{row.get('max_tokens')} (above {REPLY_FLOOR}, within the {WINDOW - (row.get('W') or 0)} the window leaves)"
+            f"{row.get('max_tokens')} (above {REPLY_FLOOR}: the {WINDOW - (row.get('W') or 0)} the window leaves, up to "
+            f"the route's ceiling {row.get('reply_ceiling')})"
             f"{''.join('; ' + e for e in reply_problems(row)) if row.get('W') else ''} (if the band moved, re-place "
             f"BAND_MARGIN)"]
 
