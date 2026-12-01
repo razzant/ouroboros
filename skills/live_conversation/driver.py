@@ -65,6 +65,8 @@ async def run(host: LiveHost, *, state_dir=None):
 
 ROOM_POINTER = ("[Host fact; not owner words] New room context is in the fitted history. "
                 "You may answer, act or stay silent.")
+TOOL_POINTER = ("[Host fact; not owner words] The requested tool batch returned; its results are in the fitted "
+                "history. You may continue from them, act or stay silent; completed effects stay done.")
 
 
 class _Owed:
@@ -422,21 +424,11 @@ class _Call:
         self.attention.revisit_at = None
         self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
 
-    @staticmethod
-    def tool_answer_pointer():
-        return {"role": "user", "content":
-            "[Host fact; not owner words] The requested tool batch returned; its results are in the fitted history. "
-            "You may continue from them, act or stay silent; completed effects stay done."}
-
-    @staticmethod
-    def room_answer_pointer():
-        return {"role": "user", "content": ROOM_POINTER}
-
     async def context_update(self, rows, *, request=False):
         # Mailbox and peer rows are already canonical on the host. Check the
         # resulting fit before adding them to this connection; a refit includes
         # them in its selected input instead. A room request stays owed past its write.
-        pointer = self.room_answer_pointer()
+        pointer = {"role": "user", "content": ROOM_POINTER}
         self.pending_offers.append(pointer)  # owns the answer before a write can yield or be cancelled
         if request:
             self.owe_room_answer(rows, pointer)
@@ -484,10 +476,18 @@ class _Call:
                 self.preparing_revision = getattr(self.host, "_history_version", 0)
                 self.preparing_snapshot = self.snapshot()
                 self.preparing_options = session_options(self.host, '')
-                self.preparing = asyncio.create_task(prepare(self.preparing_options))
+                self.preparing = asyncio.create_task(self.prepare_after_answer(prepare))
         if within is not None:
             deadline = time.monotonic() + float(within)
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
+
+    async def prepare_after_answer(self, prepare):
+        """An engine whose live updates cannot carry the model's own words (Gemini) seals a candidate's fit only once the
+        answer in flight is history: sealed before it, that answer would reach the candidate as the person's words (E3)."""
+        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
+                self.response_open or self.pending_spoken or self.spoken_rows or self.unheard() or self.rows.qsize()):
+            await asyncio.sleep(.01)  # its answer is spoken and written; the staleness check stays the net after the seal
+        return await prepare(self.preparing_options)
 
     async def take_languages(self, languages):
         """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
@@ -621,7 +621,7 @@ class _Call:
         if self.request_renewal() is False:
             self.host.state.pop('refit', None)
             self.tool_refit.clear()
-            self.delivery_due.set()
+        self.delivery_due.set()  # until the next candidate is ready the incumbent serves what is owed (typed words)
         return True
 
     def handoff_proven(self):
@@ -1287,7 +1287,7 @@ class _Call:
         """One pointer, whichever batches owe it. With call ids it carries their answer onto this session: only a
         response begun after the adapter holds that pointer settles it. A look answered "already visible" holds no
         row: its frame was transport state of an earlier socket, so the pointer asks for it again."""
-        pointer = self.tool_answer_pointer()
+        pointer = {"role": "user", "content": TOOL_POINTER}
         offered = next((row for row in self.pending_offers if row.get("content") == pointer["content"]), None)
         if offered is None:
             self.pending_offers.append(offered := pointer)
@@ -1310,7 +1310,7 @@ class _Call:
         if pointer is None and not pending:
             pointer = next((row for row in self.pending_offers if row.get("content") == ROOM_POINTER), None)
             if pointer is None:
-                self.pending_offers.append(pointer := self.room_answer_pointer())
+                self.pending_offers.append(pointer := {"role": "user", "content": ROOM_POINTER})
         pointers = [*pending, *([pointer] if pointer is not None else [])]
         self.room_due = _Owed(self.session or self.last_session, rows=rows, pointers=pointers, room=True)
 
