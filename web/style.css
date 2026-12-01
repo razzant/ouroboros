@@ -9386,6 +9386,12 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-text-row {
     padding-block: var(--space-1);
 }
+/* While typing the staged files give way before those 60px of feed: their strip (112px at rest) keeps to what the room
+   leaves after the bar, the unfolded composer and the 60px (the 164px shortRoom counts) and its own gap, never less
+   than one row of files (a finger's 44px target in its capsule), and scrolls the rest. */
+body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-attachment-preview.visible {
+    max-height: clamp(60px, calc(var(--vvh) - var(--chat-top-reserve, 56px) - 164px - var(--composer-wrap-gap)), 112px);
+}
 /* A short room's staged files lie in one row that scrolls sideways, each file whole with its ×; the strip's edge fades
    where more files wait, as a sideways strip's does, with no scrollbar of its own. */
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview.visible {
