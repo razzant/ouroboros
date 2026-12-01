@@ -5449,42 +5449,34 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     gap: 6px;
 }
 
+/* A staged file: its name in a capsule, the file's mark or thumbnail at the start and its × in its own round button
+   at the end (ui.css .ui-icon-button), the capsule's end concentric with it. */
 .attach-badge {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 8px 4px 6px;
+    gap: var(--space-2);
+    padding-block: var(--space-1);
+    padding-inline: var(--space-2) var(--space-1);
     background: var(--surface-float);
     border: 1px solid transparent;  /* no rim; forced colours paint it */
     box-shadow: var(--elev-rest);  /* its edge on a light room, as the composer chips beside it have */
     backdrop-filter: var(--glass);
     -webkit-backdrop-filter: var(--glass);
-    border-radius: var(--radius-inner);
-    font-size: var(--type-meta);
+    border-radius: var(--pill-radius);
+    font-size: var(--type-body);
     color: var(--text-primary);
+    min-width: 0;
     max-width: 100%;
 }
 
+/* In a narrow room the file's mark keeps its size and the name gives way, ending in an ellipsis. */
+.attach-badge > svg { flex: none; }
 .attach-name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: min(220px, 56vw);
-}
-
-.attach-remove {
-    flex-shrink: 0;
-    border: none;
-    background: none;
-    color: var(--text-secondary);
-    cursor: pointer;
-    font-size: var(--type-section);
-    line-height: 1;
-    padding: 0 2px;
-}
-
-.attach-remove:hover {
-    color: var(--text-primary);
 }
 
 #chat-input,
@@ -11241,13 +11233,14 @@ html[data-layout="stack"] .project-panel {
 }
 
 /* Touch: actions are always visible (no hover), and big enough for a finger. The photo's ••• is a locked .btn, so it
-   takes the minimum through its height token (the lock, ui.css); the attachment's × is a plain button. */
+   takes the minimum through its height token (the lock, ui.css). A staged file's × is the touch minimum itself (ui.css
+   .ui-icon-button, its plate in the middle) and the capsule wraps it end to end, so the whole target lies inside the
+   capsule and the strip, which scrolls, cuts none of it. Two rows of those capsules fill 104px of the strip, so its cap
+   is 136px: with more files the next row's top shows under the strip's lower fade, and four files never look like two. */
 @media (pointer: coarse) {
     .chat-photo-actions summary { --control-h: var(--touch-target-min); min-width: var(--touch-target-min); }
-    .attach-remove {
-        min-width: var(--touch-target-min);
-        min-height: var(--touch-target-min);
-    }
+    .attach-badge { padding-block: 0; padding-inline-end: 0; }
+    .chat-attachment-preview { max-height: 136px; }
 }
 
 @container chatcol (max-width: 620px) {

@@ -379,13 +379,15 @@ test('ui.css lists every shared part once, and the list and the sheet agree both
         ['ui-y']);
 });
 
-test('a hidden or closed shared dialog stays hidden where ui.css is the only sheet (an author frame)', () => {
+test('a hidden or closed shared dialog, and a hidden round button, stay hidden where ui.css is the only sheet (an author frame)', () => {
     // The product's style.css hides [hidden] everywhere; an author frame gets ui.css alone, and a part that sets its own
-    // display would otherwise show a hidden veil over the page, or a closed native dialog.
+    // display would otherwise show a hidden veil over the page, a closed native dialog, or a hidden round button.
     for (const part of ['.ui-modal-backdrop', '.ui-modal', '.ui-modal-head', '.ui-modal-body', '.ui-modal-actions']) {
         assert.equal(displayOf(sharedCss, part), 'flex', `${part} is shown while it is open`);
         assert.equal(displayOf(sharedCss, `${part}[hidden]`), 'none', `${part}[hidden] is not shown`);
     }
+    assert.equal(displayOf(sharedCss, '.ui-icon-button'), 'inline-grid', 'the round button is shown while it is not hidden');
+    assert.equal(displayOf(sharedCss, '.ui-icon-button[hidden]'), 'none', 'a hidden round button is not shown');
     assert.equal(displayOf(sharedCss, 'dialog.ui-modal:not([open])'), 'none', 'a closed native dialog is not shown');
     // The reader itself: the last display of exactly that selector, never a longer or a wrapped one.
     const sheet = '.x { display: flex; }\n.x[hidden], dialog.x:not([open]) { display: none; }\n.y .x { display: grid; }\n.x { color: red; }';
