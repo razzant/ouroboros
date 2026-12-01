@@ -490,23 +490,35 @@ class RoomResolver:
     display resolver takes its process's last map and keeps none of the answers it gives from it. A strict caller's
     one registry read (``reserved``, rows by id) answers Project membership, not a parse per task."""
 
-    __slots__ = ("root", "bindings", "answers", "misses", "_projects", "strict", "current", "reserved")
+    __slots__ = ("root", "_bindings", "_answers", "misses", "_projects", "strict", "current", "reserved")
 
     def __init__(self, drive_root: Any, *, strict: bool = False, reserved: Optional[dict] = None,
                  current: bool = False) -> None:
         self.root, self.strict, self.reserved = drive_root, strict, reserved if strict else None
         self.current = strict or current
-        self.bindings, shared = _map(drive_root, self.current), not strict  # one revision read
-        key = str(pathlib.Path(drive_root))
-        cached = _ROOM_ANSWERS.get(key) if shared else None
-        if cached is None or cached[0] is not self.bindings:
-            cached = (self.bindings, {})
-            if shared:
-                _ROOM_ANSWERS[key] = cached
-        self.answers: Dict[str, int] = cached[1]
+        self._bindings = self._answers = None  # read at the first question: a resolver asked nothing reads nothing
         self.misses: set = set()
         self._projects: Optional[frozenset] = (
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
+
+    @property
+    def bindings(self) -> Dict[str, Any]:
+        """The map this resolver answers by: one revision read at its first question (``_map``)."""
+        if self._bindings is None:
+            self._bindings = _map(self.root, self.current)
+            key, shared = str(pathlib.Path(self.root)), not self.strict
+            cached = _ROOM_ANSWERS.get(key) if shared else None
+            if cached is None or cached[0] is not self._bindings:
+                cached = (self._bindings, {})
+                if shared:
+                    _ROOM_ANSWERS[key] = cached
+            self._answers = cached[1]
+        return self._bindings
+
+    @property
+    def answers(self) -> Dict[str, int]:
+        self.bindings  # the map first: the answers are keyed by it
+        return self._answers
 
     def _facts(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Cached or read facts; ``{}`` for a known miss; ``None`` when unavailable now."""
