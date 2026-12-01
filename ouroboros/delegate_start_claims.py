@@ -19,7 +19,8 @@ PENDING_START_RETRY = ("Use delegate_start(retry_of=pending_invocation_id, promp
 
 
 def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str) -> Tuple[str, str, Dict[str, Any]]:
-    """A refused replay reports the pending invocation; it cannot disprove the first POST."""
+    """A refused replay reports the pending invocation; it cannot disprove the first POST, so it keeps no word that
+    nothing was sent (``definitely_unrun``, ``workspace_unprepared``)."""
     if not refusal:
         refusal = {"reason": "start_request_row_unwritable", "detail":
                    "The durable start-request row could not be written. Fix the drive/event log before retrying.",
@@ -29,13 +30,14 @@ def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str) -> Tuple[st
     detail = str(facts.pop("detail", "") or "Actor start claim unavailable.")
     if replay_token:
         facts.pop("definitely_unrun", None)
+        facts.pop("workspace_unprepared", None)
         facts.update(pending_invocation_id=replay_token, retry_hint=PENDING_START_RETRY)
     return reason, detail, facts
 
 
 def claimed_start_request(
     drive: pathlib.Path, *, actor_ctx: Any = None, initial_bootstrap: bool = False,
-    serving_store_id: Any = "", gateway: Any = None, registration_resolution=None,
+    serving_store_id: Any = "", gateway: Any = None, registration_resolution=None, first_start: bool = False,
     **request_row: Any,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Record an independent invocation without limiting other runs or captures.
@@ -52,7 +54,8 @@ def claimed_start_request(
     engine does not see is refused before its row (``execution_domain``).
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
-    that disposition lock and outside the actor's decision lock.
+    that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start
+    (never a replay), so that registration's refusal is its definite nonstart (``_first_start_fate``).
     """
     from ouroboros.delegate_registration_policy import registration_held
     from ouroboros.execution_domain import is_work_ref, request_paths_refusal
@@ -77,7 +80,8 @@ def claimed_start_request(
                 from ouroboros.delegate_continuation import snapshot_handover
                 if refusal := locks.enter_context(snapshot_handover(drive, request_row)):
                     return False, refusal
-            if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution)):
+            if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution,
+                                                                first_start)):
                 return False, refusal
             return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id)
     except BillingAuthorityUnavailable as exc:

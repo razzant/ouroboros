@@ -749,6 +749,8 @@ TASK_CAUSE_PHRASES = {
     "deep_self_review_error": "The deep self-review stopped on an error",
     # A helper the host could not start (agent_dispatch.executor_blocked_outcome): it never ran and spent nothing.
     "subagent_executor_unavailable": "This subagent could not start because its route was unavailable; it spent nothing",
+    "subagent_workspace_unprepared": "No start sent: working folder not prepared; nothing was spent",
+    "subagent_inputs_unprepared": "No start sent: input files not prepared; nothing was spent",
     "delegate_tools_invisible": "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     "delegate_visibility_unverified": "This subagent could not start because its tools could not be checked; it spent nothing",
     # #869: the provider-death rail's terminal words; the amount of retained text is
