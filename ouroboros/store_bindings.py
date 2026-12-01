@@ -525,23 +525,39 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
     return {**counts, "conflicts": len(conflicts)}
 
 
+def _verified(path: pathlib.Path, sha: str) -> bool:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == sha
+    except FileNotFoundError:
+        return False
+
+
 def _archive(root: pathlib.Path, source: pathlib.Path, sha: str) -> str:
-    """Move the imported file byte-identical to ``archive/`` (idempotent by its content name)."""
+    """Move the imported file byte-identical to ``archive/`` (idempotent by its content name). Across volumes the
+    copy is staged beside the destination, synced and verified before it is published atomically; the source goes
+    only once the destination holds its exact bytes (a torn earlier copy is replaced, never trusted)."""
     from ouroboros.store import fsync_directory
 
     target = _archive_path(root, sha)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        source.unlink()
-    else:
+    if not _verified(target, sha):
         try:
             os.replace(source, target)
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise
-            shutil.copy2(source, target)
-            source.unlink()
+            staged = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                shutil.copyfile(source, staged)
+                with open(staged, "r+b") as handle:
+                    os.fsync(handle.fileno())
+                if not _verified(staged, sha):
+                    raise OSError("the staged archive copy does not hold the imported file's bytes")
+                os.replace(staged, target)
+            finally:
+                staged.unlink(missing_ok=True)
         fsync_directory(target.parent)
+    source.unlink(missing_ok=True)
     fsync_directory(source.parent)
     return target.name
 
@@ -636,11 +652,15 @@ def _import(root: pathlib.Path, source: pathlib.Path, state: Dict[str, Any], pri
             _record(root, outcome, clear_export=False)
             log.error("Task bindings import failed; the file stays and bindings read as unavailable", exc_info=True)
             return outcome
-        if own:
-            source.unlink()
-            store.fsync_directory(source.parent)
-        else:
-            outcome["archived"] = _archive(root, source, sha)
+        try:  # the receipt is committed: a move that fails leaves the file for the next boot to finish
+            if own:
+                source.unlink()
+                store.fsync_directory(source.parent)
+            else:
+                outcome["archived"] = _archive(root, source, sha)
+        except OSError:
+            log.warning("The imported bindings file was not moved; the next boot finishes the move", exc_info=True)
+            outcome["move_pending"] = True
     lock = source.with_name(source.name + ".lock")
     try:
         lock.unlink()

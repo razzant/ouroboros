@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import pathlib
 
 import pytest
 
@@ -279,6 +280,40 @@ def test_the_boot_import_merges_archives_and_removes_the_older_lock(tmp_path):
     _legacy(tmp_path, {"t1": _row("t1", ref=_ref(), text="first words")})  # the same rows again: nothing moves
     seq = _meta(tmp_path, sb.SEQ)
     assert sb.import_legacy(tmp_path)["inserted"] == 0 and _meta(tmp_path, sb.SEQ) == seq
+
+
+def test_a_cross_volume_archive_is_staged_and_verified_before_the_source_goes(tmp_path, monkeypatch):
+    """An archive on another volume (EXDEV): a copy torn by a full disk never stands at the digest name and never
+    lets the exact source go; the next boot's retry finishes the move; a torn file left at the name is replaced."""
+    import os
+    import shutil
+
+    raw = _legacy(tmp_path, {"t1": _row("t1")})
+    sha = hashlib.sha256(raw).hexdigest()
+    target = sb._archive_path(tmp_path, sha)
+    real_replace = os.replace
+
+    def across(source, destination):
+        if pathlib.Path(source) == sb.legacy_path(tmp_path):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_replace(source, destination)
+
+    def torn(source, destination):
+        pathlib.Path(destination).write_bytes(pathlib.Path(source).read_bytes()[:9])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", across)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(shutil, "copyfile", torn)
+        sb.prepare(tmp_path)  # the first write imports: the merge commits, the move fails
+    receipt = _meta(tmp_path, sb.IMPORT)
+    assert receipt["state"] == "done" and sb.legacy_path(tmp_path).read_bytes() == raw, "the exact source stays"
+    assert not target.exists() and not list(target.parent.glob(".*.tmp")), "no torn copy at the name or staged"
+    assert list(sb.projection(tmp_path)) == ["t1"], "the committed import reads"
+    target.write_bytes(raw[:9])  # a torn file another attempt left at the digest name
+    assert sb.import_legacy(tmp_path)["archived"] == target.name
+    assert target.read_bytes() == raw and not sb.legacy_path(tmp_path).exists()
+    sb.forget(tmp_path)
 
 
 def test_a_malformed_legacy_file_fails_typed_stays_and_never_reads_as_no_bindings(tmp_path):
