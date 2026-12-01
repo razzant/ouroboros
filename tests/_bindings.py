@@ -21,12 +21,7 @@ def save_bindings(root: Any, data: Dict[str, Any]) -> None:
         seq = state["seq"]
         for task_id, value in (data.get("bindings") or {}).items():
             seq += 1
-            facts, text, digest = sb._split(value)
-            if text is not None:
-                txn.conn.execute(f"INSERT OR IGNORE INTO {sb.TEXTS} (digest, text) VALUES (?, ?)", (digest, sb._stored(text)))
-            txn.conn.execute(f"INSERT INTO {sb.TABLE} (task_id, first_seq, seq, {', '.join(sb._COLUMNS)}, facts) "
-                             f"VALUES ({', '.join('?' * (4 + len(sb._COLUMNS)))})",
-                             (str(task_id), seq, seq, *sb._columns(value, digest), facts))
+            sb._put(txn, str(task_id), value, seq, False)
         txn.set_meta(sb.SEQ, seq + 1)  # a new revision even for an emptied map
     sb.forget(root)
 

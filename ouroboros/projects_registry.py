@@ -299,9 +299,8 @@ def all_task_project_bindings(drive_root: Any, *, strict: bool = False) -> Dict[
         for tid, row in store_bindings.projection(drive_root, last_known=not strict).items():
             if not isinstance(row, dict):
                 continue
-            pid, cid = row.get("project_id"), row.get("project_chat_id")
-            if (isinstance(pid, str) and pid and sanitize_project_id(pid) == pid
-                    and type(cid) is int and cid > 0):
+            pid, cid = row.get("project_id"), store_bindings.room_address(row.get("project_chat_id"))
+            if isinstance(pid, str) and pid and sanitize_project_id(pid) == pid and cid:
                 out[str(tid)] = {"project_id": pid, "chat_id": cid, "project_name": str(names.get(pid) or pid)}
     except Exception:
         if strict:
@@ -371,12 +370,13 @@ def _last_known(drive_root: Any) -> Dict[str, Any]:
         return {}
 
 
-def _binding_chat(row: Any) -> int:
-    """The Project chat a binding row names; 0 when it names none or an unreadable one."""
-    try:
-        return int(row.get("project_chat_id") or 0) if isinstance(row, dict) else 0
-    except (TypeError, ValueError):
-        return 0
+def _binding_chat(row: Any, strict: bool = False) -> int:
+    """The Project chat a binding row names (``store_bindings.room_address``); 0 when it names none. ``strict``: a
+    held row naming no room address is unavailable (``ValueError``), never unbound."""
+    chat = store_bindings.room_address(row.get("project_chat_id")) if isinstance(row, dict) else 0
+    if strict and row is not None and not chat:
+        raise ValueError("Project binding is unavailable")
+    return chat
 
 
 def _slim(drive_root: Any, task_id: str, strict: bool) -> Any:
@@ -391,7 +391,7 @@ def _slim(drive_root: Any, task_id: str, strict: bool) -> Any:
 
 
 def project_chat_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> int:
-    return _binding_chat(_slim(drive_root, str(task_id or "").strip(), strict))
+    return _binding_chat(_slim(drive_root, str(task_id or "").strip(), strict), strict)
 
 
 def project_id_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> str:
@@ -548,14 +548,14 @@ class RoomResolver:
         return (self._facts(tid) if tid else None) or {}
 
     def _bound(self, task_id: str) -> int:
-        row = project_binding_for_task(self.root, task_id, strict=self.strict, bindings_snapshot=self.bindings)
+        row = project_binding_for_task(self.root, task_id, strict=self.current, bindings_snapshot=self.bindings)
         if self.strict and row:
             project = (get_reserved_project(self.root, row["project_id"], strict=True) if self.reserved is None
                        else self.reserved.get(row["project_id"]))
             if not project or type(project.get("chat_id")) is not int:
                 raise ValueError("project_source_unknown")
             return project["chat_id"]
-        return _binding_chat(row)
+        return _binding_chat(row, self.current)
 
     def __call__(self, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "") -> int:
         tid = str(task_id or "").strip()

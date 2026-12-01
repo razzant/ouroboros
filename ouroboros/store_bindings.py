@@ -2,9 +2,9 @@
 
 A binding names the Project room a task's work lives in; ``projects_registry`` keeps the facade, the registry
 lock that orders a bind with a deletion, and the room rule. One row per task: ``facts`` is the row exactly as
-written without ``source_text`` (a non-dict legacy value too), beside typed projections of it (a valid exact
-``project_id``, a positive ``project_chat_id``, ``bound_at``, the origin's chat/client id/time and the
-``text_digest`` of a retained copy). ``seq`` moves with every insert and with the one one-way enrichment
+written without ``source_text`` (a non-dict legacy value too), beside the two projections a reader selects by:
+``project_chat_id`` (the room index; only a positive signed-64-bit integer, else NULL with the value kept in
+``facts``) and the ``text_digest`` of a retained copy. ``seq`` moves with every insert and with the one one-way enrichment
 (a ref-less row gains its origin); ``first_seq``, the insertion ordinal, never moves: it orders every whole
 map and the schema-1 export, so a warm and a cold process answer the same map bytes. A retained copy of the
 owner's opening words (a cross-room origin) is stored once per exact byte sequence in ``binding_texts``,
@@ -41,7 +41,6 @@ import threading
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from ouroboros.project_facts import sanitize_project_id
 from ouroboros.utils import append_jsonl, machine_json, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -54,20 +53,13 @@ ARCHIVE_PREFIX = "project_task_bindings_"
 EPOCH, SEQ, IMPORT, EXPORT = "bindings_epoch", "bindings_seq", "bindings_import", "bindings_export"
 _STATEMENTS = (
     f"CREATE TABLE IF NOT EXISTS {TABLE} (task_id TEXT PRIMARY KEY, first_seq INTEGER NOT NULL, seq INTEGER NOT NULL,"
-    " project_id TEXT, project_chat_id INTEGER, bound_at TEXT, origin_chat_id INTEGER, origin_client TEXT,"
-    " origin_ts TEXT, text_digest TEXT, facts TEXT NOT NULL)",
+    " project_chat_id INTEGER, text_digest TEXT, facts TEXT NOT NULL)",
     f"CREATE INDEX IF NOT EXISTS task_bindings_seq ON {TABLE}(seq)",
     f"CREATE INDEX IF NOT EXISTS task_bindings_room ON {TABLE}(project_chat_id, seq)",
-    f"CREATE INDEX IF NOT EXISTS task_bindings_project ON {TABLE}(project_id)",
-    # The three shapes a quoted source is looked up by (``chat_references._origin_bindings``): its time, else its
-    # client id, else (a checksum-only legacy ref) its room.
-    f"CREATE INDEX IF NOT EXISTS task_bindings_origin_ts ON {TABLE}(origin_ts) WHERE origin_ts IS NOT NULL",
-    f"CREATE INDEX IF NOT EXISTS task_bindings_origin_client ON {TABLE}(origin_client) WHERE origin_client IS NOT NULL",
-    f"CREATE INDEX IF NOT EXISTS task_bindings_origin_chat ON {TABLE}(origin_chat_id) WHERE origin_chat_id IS NOT NULL",
     f"CREATE TABLE IF NOT EXISTS {TEXTS} (digest TEXT PRIMARY KEY, text NOT NULL)",
 )
 SCHEMA = "".join(statement + ";\n" for statement in _STATEMENTS)
-_COLUMNS = ("project_id", "project_chat_id", "bound_at", "origin_chat_id", "origin_client", "origin_ts", "text_digest")
+_COLUMNS = ("project_chat_id", "text_digest")
 _SLIM = ("task_id", "first_seq", "seq", "facts")
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _HELD: Dict[str, Tuple[str, int, Dict[str, Any]]] = {}  # root -> (epoch, seq, the slim map at that revision)
@@ -102,18 +94,33 @@ def _split(value: Any) -> Tuple[str, Optional[str], Optional[str]]:
     return machine_json(value), None, None
 
 
+def room_address(value: Any) -> int:
+    """A room address as a binding names it: an exact positive integer SQLite holds losslessly, else 0 (never
+    coerced: a JSON ``true`` is no chat 1, a value beyond signed 64 bits no room)."""
+    return value if type(value) is int and 0 < value < 2 ** 63 else 0
+
+
 def _columns(value: Any, digest: Optional[str]) -> Tuple[Any, ...]:
-    row = value if isinstance(value, dict) else {}
-    pid, chat = row.get("project_id"), row.get("project_chat_id")
-    ref = row.get("source_ref") if isinstance(row.get("source_ref"), dict) else {}
+    """The projections: the room only when it is a room address (any other legacy value stays in ``facts`` alone,
+    never failing the write), and the copy's digest."""
+    return (room_address(value.get("project_chat_id") if isinstance(value, dict) else None) or None, digest)
 
-    def text(item: Any) -> Optional[str]:
-        return item if isinstance(item, str) and item else None
 
-    return (pid if isinstance(pid, str) and pid and sanitize_project_id(pid) == pid else None,
-            chat if type(chat) is int and chat > 0 else None, text(row.get("bound_at")),
-            ref.get("chat_id") if type(ref.get("chat_id")) is int else None,
-            text(ref.get("client_message_id")), text(ref.get("ts")), digest)
+def _put(txn: Any, tid: str, value: Any, seq: int, found: bool) -> int:
+    """Write one row at ``seq``: its copy once by digest, then in place (the insertion ordinal stays) or new.
+    Returns the number of copies inserted (0 or 1)."""
+    facts, text, digest = _split(value)
+    added = 0
+    if text is not None:
+        added = txn.conn.execute(f"INSERT OR IGNORE INTO {TEXTS} (digest, text) VALUES (?, ?)",
+                                 (digest, _stored(text))).rowcount
+    if found:
+        txn.conn.execute(f"UPDATE {TABLE} SET seq=?, {', '.join(f'{name}=?' for name in _COLUMNS)}, facts=? "
+                         "WHERE task_id=?", (seq, *_columns(value, digest), facts, tid))
+    else:
+        txn.conn.execute(f"INSERT INTO {TABLE} (task_id, first_seq, seq, {', '.join(_COLUMNS)}, facts) "
+                         f"VALUES ({', '.join('?' * (4 + len(_COLUMNS)))})", (tid, seq, seq, *_columns(value, digest), facts))
+    return added
 
 
 def _joined(facts: Any, text: str) -> Dict[str, Any]:
@@ -216,16 +223,20 @@ class _Rows:
         return out
 
 
-def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
-    """``(held, value)``: whether the store holds a binding for the task and its value as written (its copy joined;
-    a held value can be a malformed legacy ``None``). Typed store errors propagate; a copy that is missing or
-    damaged leaves the row without it (named in the log: the export names it too)."""
+def _read(root: Any, where: str, params: Tuple[Any, ...] = ()) -> "_Rows":
+    """One read of the rows ``where`` selects, their copies joined: typed errors when the bindings cannot be read now."""
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
         _require_readable(_state(txn))
-        rows = _Rows(txn, "WHERE b.task_id=?", (str(task_id),), texts=True)
-    for tid, row, intact in rows.full():
+        return _Rows(txn, where, params, texts=True)
+
+
+def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
+    """``(held, value)``: whether the store holds a binding for the task and its value as written (its copy joined;
+    a held value can be a malformed legacy ``None``). Typed store errors propagate; a copy that is missing or
+    damaged leaves the row without it (named in the log: the export names it too)."""
+    for tid, row, intact in _read(root, "WHERE b.task_id=?", (str(task_id),)).full():
         if not intact:
             log.warning("The retained opening of task %s's binding is missing or damaged", tid)
         return True, row
@@ -235,27 +246,19 @@ def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
 def room_rows(root: Any, chat_id: int) -> List[Dict[str, Any]]:
     """Every row of one Project room with its copy joined, in insertion order (the room index; texts of this
     room only). A row whose copy is missing or damaged comes without it."""
-    from ouroboros import store
-
-    with store.open_store(root, write=False) as txn:
-        _require_readable(_state(txn))
-        rows = _Rows(txn, "WHERE b.project_chat_id=?", (int(chat_id),), texts=True)
-    return [row for _tid, row, _intact in rows.full() if isinstance(row, dict)]
+    return [row for _tid, row, _intact in _read(root, "WHERE b.project_chat_id=?", (int(chat_id),)).full()
+            if isinstance(row, dict)]
 
 
 def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
     """``rows`` (slim projection rows, or full ones) with each retained copy joined by the row's own task id."""
-    from ouroboros import store
-
     rows = list(rows)
     wanted = sorted({str(row["task_id"]) for row in rows if isinstance(row, dict)
                      and "source_text" not in row and isinstance(row.get("task_id"), str)})
     if not wanted:
         return rows
-    with store.open_store(root, write=False) as txn:
-        _require_readable(_state(txn))
-        found = _Rows(txn, "WHERE b.task_id IN (SELECT value FROM json_each(?)) AND b.text_digest IS NOT NULL",
-                      (json.dumps(wanted),), texts=True)
+    found = _read(root, "WHERE b.task_id IN (SELECT value FROM json_each(?)) AND b.text_digest IS NOT NULL",
+                  (json.dumps(wanted),))
     copies = {tid: row["source_text"] for tid, row, intact in found.full() if intact and isinstance(row, dict)}
     return [_joined(row, copies[row["task_id"]]) if isinstance(row, dict) and "source_text" not in row
             and row.get("task_id") in copies else row for row in rows]
@@ -392,16 +395,7 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
             outcome = "enriched"
         epoch = state["epoch"] or uuid.uuid4().hex
         seq = state["seq"] + 1
-        facts, text, digest = _split(row)
-        if text is not None:
-            txn.conn.execute(f"INSERT OR IGNORE INTO {TEXTS} (digest, text) VALUES (?, ?)", (digest, _stored(text)))
-        columns = _columns(row, digest)
-        if found:  # in place: the insertion ordinal stays
-            txn.conn.execute(f"UPDATE {TABLE} SET seq=?, {', '.join(f'{name}=?' for name in _COLUMNS)}, facts=? "
-                             "WHERE task_id=?", (seq, *columns, facts, tid))
-        else:
-            txn.conn.execute(f"INSERT INTO {TABLE} (task_id, first_seq, seq, {', '.join(_COLUMNS)}, facts) "
-                             f"VALUES ({', '.join('?' * (4 + len(_COLUMNS)))})", (tid, seq, seq, *columns, facts))
+        _put(txn, tid, row, seq, bool(found))
         if not state["epoch"]:
             txn.set_meta(EPOCH, epoch)
         txn.set_meta(SEQ, seq)
@@ -445,10 +439,11 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
     a row naming another Project keeps the table's and writes ``binding_import_conflict`` with both values."""
     seq, counts, conflicts = state["seq"], {"rows": len(bindings), "inserted": 0, "enriched": 0, "texts": 0}, []
     epoch = state["epoch"] or uuid.uuid4().hex
+    table = {tid: row for tid, row, _intact in _Rows(txn, texts=True).full()}  # one read of the table
     for tid, value in bindings.items():
         tid = str(tid)
-        found = _Rows(txn, "WHERE b.task_id=?", (tid,), texts=True).full()
-        existing = found[0][1] if found else None
+        found = tid in table
+        existing = table.get(tid)
         if found and existing == value:
             continue
         if found:
@@ -467,17 +462,8 @@ def _merge(txn: Any, root: pathlib.Path, bindings: Dict[str, Any], sha: str, sta
         else:
             counts["inserted"] += 1
         seq += 1
-        facts, text, digest = _split(value)
-        if text is not None:
-            counts["texts"] += txn.conn.execute(f"INSERT OR IGNORE INTO {TEXTS} (digest, text) VALUES (?, ?)",
-                                                (digest, _stored(text))).rowcount
-        columns = _columns(value, digest)
-        if found:
-            txn.conn.execute(f"UPDATE {TABLE} SET seq=?, {', '.join(f'{name}=?' for name in _COLUMNS)}, facts=? "
-                             "WHERE task_id=?", (seq, *columns, facts, tid))
-        else:
-            txn.conn.execute(f"INSERT INTO {TABLE} (task_id, first_seq, seq, {', '.join(_COLUMNS)}, facts) "
-                             f"VALUES ({', '.join('?' * (4 + len(_COLUMNS)))})", (tid, seq, seq, *columns, facts))
+        counts["texts"] += _put(txn, tid, value, seq, found)
+        table[tid] = value
     if seq != state["seq"]:
         if not state["epoch"]:
             txn.set_meta(EPOCH, epoch)

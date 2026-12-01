@@ -8,8 +8,9 @@ import json
 
 import pytest
 
-from ouroboros import store, store_bindings as sb
+from ouroboros import projects_registry as registry, store, store_bindings as sb
 from ouroboros.store import StoreMigrating, StoreRetired
+from tests._bindings import load_bindings
 
 
 def _row(task_id, project="room-a", chat=101, *, text=None, ref=None, **extra):
@@ -105,6 +106,49 @@ def test_copies_are_kept_once_per_exact_byte_sequence(root):
                                 (sb.text_digest(posix),)).fetchone()[0]
     assert kind == "blob" and sb.task_row(root, "t-bytes")[1]["source_text"] == posix
     assert sb.text_digest(posix) == hashlib.sha256(posix.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def test_the_rows_hold_only_the_projections_a_reader_selects_by(root):
+    """The task key, the insertion ordinal, the change sequence, the room (its index) and the copy's digest beside
+    the facts: no column or index that no reader selects by."""
+    with store.open_store(root, write=False) as txn:
+        columns = [record[1] for record in txn.conn.execute("PRAGMA table_info(task_bindings)")]
+        indexes = sorted(record[1] for record in txn.conn.execute("PRAGMA index_list(task_bindings)")
+                         if not record[1].startswith("sqlite_autoindex"))
+    assert columns == ["task_id", "first_seq", "seq", "project_chat_id", "text_digest", "facts"]
+    assert indexes == ["task_bindings_room", "task_bindings_seq"]
+
+
+def test_a_value_sqlite_cannot_hold_stays_in_the_facts_and_never_fails_the_import(tmp_path):
+    huge = 2 ** 80
+    _legacy(tmp_path, {"t1": _row("t1"), "t2": _row("t2", chat=huge, ref=_ref(chat=huge), text="words")})
+    sb.prepare(tmp_path)  # the first write imports the file
+    try:
+        assert _meta(tmp_path, sb.IMPORT)["state"] == "done"
+        kept = load_bindings(tmp_path)["bindings"]["t2"]
+        assert kept["project_chat_id"] == huge and kept["source_ref"]["chat_id"] == huge, "the value as written"
+        with store.open_store(tmp_path, write=False) as txn:
+            assert txn.conn.execute("SELECT project_chat_id FROM task_bindings WHERE task_id='t2'").fetchone()[0] is None
+        assert registry.project_chat_for_task(tmp_path, "t1", strict=True) == 101, "the healthy neighbour reads"
+        with pytest.raises(ValueError):
+            registry.project_chat_for_task(tmp_path, "t2", strict=True)  # no room address: unavailable, not unbound
+        assert registry.project_chat_for_task(tmp_path, "t2") == 0
+    finally:
+        sb.forget(tmp_path)
+
+
+def test_a_room_address_is_an_exact_positive_integer_never_a_coerced_one(root):
+    assert (sb.room_address(True), sb.room_address(2 ** 63), sb.room_address(0), sb.room_address("7")) == (0, 0, 0, 0)
+    assert sb.room_address(2 ** 63 - 1) == 2 ** 63 - 1
+    for tid, chat in (("t-true", True), ("t-text", "101"), ("t-zero", 0), ("t-big", 2 ** 63)):
+        _bind(root, _row(tid, chat=chat))
+        with pytest.raises(ValueError):
+            registry.project_chat_for_task(root, tid, strict=True)
+        with pytest.raises(ValueError):
+            registry.RoomResolver(root, current=True)(tid)  # an effect's room rule: unavailable, never chat 1
+        assert registry.project_chat_for_task(root, tid) == 0, "a display places nothing"
+    _bind(root, _row("t-ok", chat=7))
+    assert registry.project_chat_for_task(root, "t-ok", strict=True) == 7 == registry.RoomResolver(root, current=True)("t-ok")
 
 
 def test_the_map_is_one_object_per_revision_and_a_cold_read_after_enrichment_keeps_the_order(root):
