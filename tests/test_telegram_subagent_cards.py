@@ -91,7 +91,7 @@ def test_a_cards_placed_row_is_a_progress_note_here(tmp_path, monkeypatch, mirro
            "system_type": "acceptance_late_settlement", "card_row": "reviews", "task_id": "root-1"}
     asyncio.run(handle(row))
     child = {**row, "delegation_role": "subagent", "root_task_id": "root-done"}
-    asyncio.run(handle(child))  # its root's outcome is unreadable: the row waits
+    asyncio.run(handle(child))  # its root has no stored outcome yet: the row waits
     assert [sent[1] for sent in _Rec.sent] == ([row["text"]] if mirror == "on" else [])
     # Once the root has finished, a child's late row goes as it always did, toggle or not.
     from tests._store_shared import seed_result

@@ -91,13 +91,38 @@ def test_an_event_that_carries_nothing_to_send_is_never_saved_counted_or_refused
                                                         "secret_request": {"plugin_name": "x", "fields": []}})])
 def test_the_filter_before_saving_says_what_each_handler_decides(tmp_path, topic, event):
     """The pre-save filter (``copies.carries``) against each shipped handler's own decision run on the same event
-    with a target chat: a disagreement would drop what would be sent, or save what never is."""
+    with a target chat: a disagreement would drop what would be sent, or save what never is. A run that fails before
+    its request is undecided (``None``), never filtered: here only the document whose task file this data root does
+    not hold, which is saved and keeps its material (the next test)."""
     async def scenario():
         bridge = _Bridge(tmp_path / "state", _closed_base())
         name = topic.split(".", 1)[1]
         decided = await bridge.outbox._decide(bridge.outbox._bodies[name], {**event, "transport": {}})
-        assert decided is bridge.module("telegram_copies").carries(name, event)
+        carries = bridge.module("telegram_copies").carries(name, event)
+        assert decided is (None if event.get("file_ref") == _REF else carries)
         assert bridge.files() == []
+    _run(scenario)
+
+
+def test_an_undecided_document_keeps_its_message_and_its_files_reference(tmp_path):
+    """Undecided is not filtered: a document whose task file is missing, published behind a waiting message, is saved
+    (the reference is its only material), its run fails without a request, and its message and the file's reference
+    stay as a kept copy, never sent and never dropped."""
+    async def scenario():
+        bridge = _Bridge(tmp_path / "state", _closed_base())
+        await bridge.publish("chat.outbound", {"text": _MEANWHILE, "transport": {}})  # Telegram unreachable: it waits
+        await bridge.publish("chat.document", {"filename": "notes.txt", "file_ref": _REF, "transport": {}})
+        head, document = bridge.records()
+        assert (head["state"], document["state"], document["copy"]) == ("retry_wait", "pending", "reference")
+        assert "delivery_accepted" not in document  # content says nothing of a choice; only an outbound does
+        async with _Origin() as origin:
+            bridge.serve(origin.base)
+            await bridge.drain()
+        assert [form["text"] for form in origin.sent()] == [_MEANWHILE] and origin.sent("sendDocument") == []
+        [kept] = bridge.records()
+        assert (kept["topic"], kept["state"], kept["copy"], kept["held"]) == ("document", "failed", "reference", True)
+        assert (bridge.state / "outbox" / f"{kept['id']}.event.json").exists()
+        await bridge.stop()
     _run(scenario)
 
 

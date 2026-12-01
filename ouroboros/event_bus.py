@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import inspect
 import logging
 import threading
+import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -161,12 +164,16 @@ class EventBus:
             subscribers = [sub for sub in self._subscriptions.values() if sub.topic == topic]
         payload = dict(data or {})
         payload.setdefault("topic", topic)
+        held = getattr(_HELD, "futures", None)
         for sub in subscribers:
+            holds = held is not None and getattr(sub.handler, "holds_before_sending", False)
             try:
-                result = sub.handler(payload)
+                result = sub.handler(payload, hold=True) if holds else sub.handler(payload)
                 if inspect.isawaitable(result):
                     if self._loop is not None and self._loop.is_running():
-                        asyncio.run_coroutine_threadsafe(result, self._loop)
+                        scheduled = asyncio.run_coroutine_threadsafe(result, self._loop)
+                        if holds:
+                            held.append(scheduled)
                     else:
                         log.debug("Dropping async event handler without running event loop for %s", topic)
             except Exception as exc:
@@ -211,6 +218,38 @@ def _shutdown_extension_loop(
             log.debug("extension loop close failed", exc_info=True)
 
 
+_HELD = threading.local()
+
+
+@contextlib.contextmanager
+def held_deliveries(restarting: bool = True) -> Iterator[List[concurrent.futures.Future]]:
+    """Inside the block, what this thread publishes goes with ``hold=True`` to each subscriber whose handler declares
+    ``holds_before_sending``: this process is about to restart, so the subscriber saves the event where its next load
+    finds it, sends nothing of it now, and its collected run returns True once it is saved, anything else when it is
+    not. Every other subscriber is called as always; without a restart ahead so is this one, and nothing is collected."""
+    if not restarting:
+        yield []
+        return
+    previous = getattr(_HELD, "futures", None)
+    _HELD.futures = []
+    try:
+        yield _HELD.futures
+    finally:
+        _HELD.futures = previous
+
+
+def held_before_sending(futures: List[concurrent.futures.Future], timeout: float,
+                        stop: Callable[[], bool] = lambda: False) -> bool:
+    """True when every collected run returned True within ``timeout``. A run that refused or failed does not end the
+    wait for another's save; none collected, ``stop()`` and the bound do. Cancels none."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    pending = set(futures)
+    while pending and not stop() and (left := deadline - time.monotonic()) > 0:
+        pending = concurrent.futures.wait(pending, timeout=min(0.05, left)).not_done
+    return bool(futures) and not pending and all(
+        not item.cancelled() and item.exception() is None and item.result() is True for item in futures)
+
+
 _GLOBAL_BUS: Optional[EventBus] = None
 
 
@@ -246,4 +285,6 @@ __all__ = [
     "get_global_event_bus",
     "init_global_event_bus",
     "publish_event",
+    "held_before_sending",
+    "held_deliveries",
 ]

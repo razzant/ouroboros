@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
 
 import pytest
 
+from tests._store_shared import delete_result, seed_result, unreadable_result
 from tests.test_telegram_proxy import _Api, _TOKEN, _load
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -282,6 +285,366 @@ def test_flood_control_waits_exactly_its_retry_after(tmp_path):
         assert origin.next_id == 501 and bridge.records() == []
         await bridge.stop()
     _run(scenario)
+
+
+def _child_incident(text="The child failed."):
+    """A child's typed incident: the web shows it inside the child's card, Telegram may mirror it."""
+    return {"text": text, "transport": {}, "delegation_role": "subagent", "root_task_id": "root-one",
+            "system_type": "terminal_incident"}
+
+
+@pytest.mark.parametrize("root, due", [
+    ({"status": "completed"}, True),
+    ({"status": "failed", "root_phase_checkpoint": {"post_task_synthesis": "completed"}}, True),
+    ({"status": "completed", "root_phase_checkpoint": {"post_task_synthesis": "running"}}, False),
+    ({"status": "failed", "root_phase_checkpoint": {"post_task_synthesis": "pending_once"}}, False),
+    ({"status": "cancelled", "root_phase_checkpoint": {"post_task_synthesis": "running"}}, True),
+], ids=["finished", "synthesis_settled", "synthesis_running", "synthesis_owed", "cancelled"])
+def test_a_child_incident_goes_out_once_its_root_is_confirmed_finished(tmp_path, root, due):
+    """A child's incident reaches the phone when its root is confirmed finished: its stored status is final and its
+    post-task synthesis is not open, unless it was cancelled, the criterion the window's history uses. Before that
+    the row stays on its card and the bridge takes nothing for delivery."""
+    async def scenario():
+        async with _Origin() as origin:
+            bridge = _Bridge(tmp_path / "state", origin.base)
+            seed_result(bridge.state, "root-one", root)
+            await bridge.publish("chat.outbound", _child_incident())
+            assert bridge.records() == [] and bridge.files() == []
+            await bridge.publish("chat.outbound", {"text": "The root's own note.", "transport": {}})
+            await bridge.drain()
+        assert [form["text"] for form in origin.sent()] == ["The child failed."] * due + ["The root's own note."]
+        await bridge.stop()
+    _run(scenario)
+
+
+@pytest.mark.parametrize("queue", ["free", "busy"])
+def test_an_unreadable_root_leaves_a_fresh_child_incident_on_its_card(tmp_path, monkeypatch, queue):
+    """A child's incident whose root's status cannot be read is not decided by that read, whether it runs at once or
+    is decided while another operation holds the queue (``busy``): the row stays on the card in the app, the phone
+    gets no early alarm, and the bridge never took the incident into its journal."""
+    async def scenario():
+        async with _Origin() as origin:
+            bridge = _Bridge(tmp_path / "state", origin.base)
+            seed_result(bridge.state, "root-one", {"status": "completed"})
+            unreadable_result(monkeypatch, "root-one")
+            async with bridge.outbox._fifo() if queue == "busy" else contextlib.nullcontext():
+                await bridge.publish("chat.outbound", _child_incident())
+            await bridge.drain()
+        assert origin.sent() == [], "no early alarm on the phone"
+        assert bridge.records() == [] and bridge.files() == [], "the incident was never taken for delivery"
+        await bridge.stop()
+    _run(scenario)
+
+
+@pytest.mark.parametrize("later", ["unreadable", "gone"])
+def test_an_accepted_child_incident_survives_an_undecided_root_at_its_retry(tmp_path, monkeypatch, later):
+    """An incident the outbox already accepted still goes out when, at its retry, its root's status cannot be read or
+    its stored outcome is gone: the acceptance rests on a completion confirmed earlier, so a later undecided read must
+    not cancel what Telegram already owed the owner."""
+    async def scenario():
+        async with _Origin(["429:2"]) as origin:
+            bridge = _Bridge(tmp_path / "state", origin.base)
+            seed_result(bridge.state, "root-one", {"status": "completed"})
+            await bridge.publish("chat.outbound", _child_incident())
+            [record] = bridge.records()
+            assert record["state"] == "retry_wait", "accepted, then Telegram's flood control"
+            if later == "gone":
+                assert delete_result(bridge.state, "root-one")
+            else:
+                unreadable_result(monkeypatch, "root-one")
+            await bridge.drain()
+        assert [form["text"] for form in origin.sent()] == ["The child failed."] * 2
+        assert bridge.records() == [], "delivered: nothing is kept"
+        await bridge.stop()
+    _run(scenario)
+
+
+@pytest.mark.parametrize("initial", ["settings_error", "busy", "legacy_empty", "legacy_429", "missing_token"])
+def test_only_a_decided_child_incident_survives_an_unknown_root_after_reload(tmp_path, monkeypatch, initial):
+    """A readable event file alone does not show that its first decision reached the root check.
+
+    The incident is the host's own shape (a System row, no card placement), content whose only copy is the saved
+    event. Accepted after its root read finished (behind a busy queue, at a flood-controlled first request, or while
+    the token was missing), it goes out after the reload although that root's outcome is now gone. A run whose
+    decision failed before the root check says so in its record, and held now it leaves nothing: no Delivery issue, no
+    kept copy. A record an older bridge saved (no ``delivery_accepted``, with or without a request part) proves no
+    such decision: it is not sent while the root is unknown and ends as accepted content not sent, its copy kept."""
+    async def scenario():
+        base = "http://127.0.0.1:1"
+        state = tmp_path / "state"
+        sent = []
+
+        def fake_bot(bridge, *, flood=False):
+            async def request(_client, method, *, data, **_kwargs):
+                assert method == "sendMessage" and str(data["chat_id"]) == "42"
+                sent.append(data["text"])
+                if flood:
+                    raise bridge.telegram_api.TelegramRequestRejected("Flood control", status_code=429, retry_after=2)
+                return {"ok": True, "result": {"message_id": len(sent)}}
+
+            monkeypatch.setattr(bridge.telegram_api.TelegramClient, "request", request)
+
+        bridge = _Bridge(state, base, token="" if initial == "missing_token" else _TOKEN)
+        seed_result(state, "root-one", {"status": "completed"})
+        fake_bot(bridge, flood=initial == "legacy_429")
+        event = {**_child_incident(), "role": "system"}
+        if initial in ("legacy_429", "missing_token"):
+            await bridge.publish("chat.outbound", event)
+        else:
+            async with bridge.outbox._fifo():
+                if initial == "settings_error":
+                    (state / "settings.json").write_text("{", encoding="utf-8")
+                await bridge.publish("chat.outbound", event)
+        [record] = bridge.records()
+        assert (bool(record["parts"]), record["copy"]) == (initial == "legacy_429", "only")
+        assert record["delivery_accepted"] is (initial != "settings_error")
+        if initial.startswith("legacy_"):
+            path = state / "outbox" / f"{record['id']}.json"
+            legacy = json.loads(path.read_text(encoding="utf-8"))
+            legacy.pop("delivery_accepted")
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+
+        assert delete_result(state, "root-one")
+        bridge = _Bridge(state, base)
+        fake_bot(bridge)
+        await bridge.publish("chat.outbound", {"text": "The root's own note."})
+        try:
+            await bridge.drain()
+            count = {"busy": 1, "legacy_429": 1, "missing_token": 1}.get(initial, 0)
+            assert sent == ["The child failed."] * count + ["The root's own note."]
+            assert bridge.waiting() == []
+            ended = [(r["state"], r.get("held"), r["copy"]) for r in bridge.records()]
+            if initial.startswith("legacy_"):  # the older bridge's acceptance stands as content: not sent, copy kept
+                assert ended == [("superseded", True, "only")]
+            else:  # delivered, or a run that never chose to send: nothing listed, nothing kept
+                assert ended == [] and _not_delivered(bridge) == "No recent delivery issues."
+                assert bridge.files() == []
+        finally:
+            await bridge.stop()
+    _run(scenario)
+
+
+def _rollback_notice(command):
+    """A synthetic rollback notice as the host publishes it, its line already joined, on a Telegram binding."""
+    notice = {"code": "managed_update_rolled_back", "phrase": "The last update was rolled back.",
+              "line": "The last update was rolled back. Put them back.", "step": "restore_kept_changes",
+              "instruction": command, "details": f"recovering with `{command}`"}
+    return {"text": "The last update was rolled back.", "markdown": False, "role": "system",
+            "system_type": "managed_update_notice", "transport": {"kind": "telegram", "conversation_id": "42"},
+            "notice": notice}
+
+
+def _on_disk(state):
+    """Each record saved under ``state`` with its event, as the next load reads them."""
+    root = state / "outbox"
+    return [(json.loads(path.read_text(encoding="utf-8")),
+             json.loads((root / f"{path.stem}.event.json").read_text(encoding="utf-8")))
+            for path in sorted(root.glob("*.json")) if not path.name.endswith(".event.json")]
+
+
+@pytest.mark.parametrize("settings, full", [({}, True), ({"TELEGRAM_MIRROR_MODE": "telegram_only"}, False),
+                                            ({"TELEGRAM_CHAT_ID": ""}, False), (None, False)],
+                         ids=["paired_all", "quiet", "unpaired", "unreadable"])
+def test_a_held_rollback_notice_is_saved_as_this_chat_may_get_it(tmp_path, settings, full):
+    """#4070: a rollback notice the host hands over with ``hold`` is saved for the next load, outside this load's
+    queue, before any request, and its run says so (True). What is saved is what this chat may get: for the paired
+    full mirror its line and command as its text (what a 7.11 bridge sends) and no conversation binding, so a run
+    that finds the mirror quiet or unpaired sends nothing; a quiet or unpaired chat, or settings that cannot be read,
+    save the phrase alone on its binding, without the command or the details (Git's note names it). The published
+    event never changes."""
+    command = "git stash apply " + "a" * 40
+    event = _rollback_notice(command)
+    published = json.loads(json.dumps(event))
+
+    async def scenario():
+        bridge = _Bridge(tmp_path / "state", _closed_base(), **(settings or {}))
+        if settings is None:
+            (bridge.state / "settings.json").write_text("{", encoding="utf-8")
+        assert await bridge.api.subscriptions["chat.outbound"](event, hold=True) is True
+        assert bridge.records() == [] and bridge.outbox._next() == (None, None), "this load's sender has nothing to take"
+        [(record, saved)] = _on_disk(bridge.state)
+        assert (record["state"], record["parts"]) == ("pending", []), "saved, no request made"
+        notice = published["notice"]
+        phrase = {**{k: v for k, v in notice.items() if k != "details"}, "step": "", "instruction": "",
+                  "line": notice["phrase"]}
+        expected = ((notice, {}, f"{notice['line']}\n\n{command}") if full
+                    else (phrase, published["transport"], published["text"]))
+        assert (saved["notice"], saved["transport"], saved["text"]) == expected
+        assert event == published, "the published event is never changed"
+        await bridge.stop()
+    _run(scenario)
+
+
+@contextlib.contextmanager
+def _live_bridge(state, script=()):
+    """A bridge on the real bus and its extension loop: its supervised sender running, its Bot API origin there too."""
+    from ouroboros.event_bus import EventBus
+
+    bus = EventBus()
+    loop = bus.start_loop()
+    try:
+        origin = _Origin(script)
+        asyncio.run_coroutine_threadsafe(origin.__aenter__(), loop).result(10)
+        bridge = _Bridge(state, origin.base)
+        bus.subscribe("telegram", "chat.outbound", bridge.api.subscriptions["chat.outbound"])
+        asyncio.run_coroutine_threadsafe(bridge.api.tasks["outbox"](), loop)
+
+        def settled(text):  # it went out and its operation ended (its files go before the queue's lock is free)
+            lock = bridge.outbox._lock
+            return text in [form["text"] for form in origin.sent()] and not bridge.outbox._ops and not (
+                lock and lock.locked())
+
+        def publish(text):  # an ordinary message through the bus, until delivered: by the sender when it had to wait
+            bus.publish("chat.outbound", {"text": text, "transport": {}})
+            deadline = time.monotonic() + 10
+            while not settled(text):
+                assert time.monotonic() < deadline, f"not delivered: {text}"
+                bridge.now += 1
+                loop.call_soon_threadsafe(bridge.outbox.wake)
+                time.sleep(0.01)
+        yield bus, bridge, origin, publish
+        asyncio.run_coroutine_threadsafe(origin.__aexit__(), loop).result(10)
+    finally:
+        bus.stop_loop()  # the restart's teardown cancels whatever still runs
+
+
+@pytest.mark.parametrize("then", ["all", "telegram_only", "unpaired"])
+def test_a_live_sender_leaves_a_held_rollback_notice_to_the_next_load(tmp_path, then):
+    """#4070 over the real bus, its extension loop and the running supervised sender: what is mirrored before the
+    rollback notice goes out at once, what comes after it and must wait (Telegram's 429) is sent by that sender in its
+    turn, and the held notice never is from this process. The host waits only for the run that declares
+    ``holds_before_sending`` (a subscriber that never returns is not waited for), True once its record, still
+    ``pending`` without a part, and its event are on disk. After the loop's teardown the next load sends it once, line
+    and command, while the mirror is still full; one the owner made quiet or unpaired meanwhile gets nothing, though
+    the published notice rode a Telegram binding."""
+    from ouroboros.event_bus import held_before_sending, held_deliveries
+
+    command = "git stash apply " + "b" * 40
+    said = f"The last update was rolled back. Put them back.\n\n{command}"
+    state = tmp_path / "state"
+    with _live_bridge(state, ["ok", "429:3"]) as (bus, _bridge, origin, publish):
+        async def foreign(_event):
+            await asyncio.Event().wait()
+        bus.subscribe("other", "chat.outbound", foreign)
+        publish("Before.")
+        with held_deliveries() as held:
+            bus.publish("chat.outbound", _rollback_notice(command))
+        assert len(held) == 1 and held_before_sending(held, 5.0)
+        publish("After.")
+        assert [form["text"] for form in origin.sent()] == ["Before.", "After.", "After."], "refused once, then the sender"
+        [(record, event)] = _on_disk(state)
+        assert (record["state"], record["parts"], event["text"]) == ("pending", [], said)
+
+    async def next_load():
+        changed = {"telegram_only": {"TELEGRAM_MIRROR_MODE": "telegram_only"}, "unpaired": {"TELEGRAM_CHAT_ID": ""}}
+        async with _Origin() as origin:
+            for _load_again in range(2):  # a further load finds nothing left to send
+                bridge = _Bridge(state, origin.base, **changed.get(then, {}))
+                await bridge.drain()
+                await bridge.stop()
+        return [form["text"] for form in origin.sent()]
+    assert asyncio.run(asyncio.wait_for(next_load(), timeout=60)) == [said] * (then == "all")
+
+
+def test_a_rollback_notice_is_held_only_for_a_restart_and_not_forever(tmp_path, monkeypatch):
+    """#4070: without a restart ahead (``held_deliveries(False)``) the notice goes out at once like any row and nothing
+    is waited for; one held for a restart that never came joins this load's own queue after ``HOLD_SEC``, once."""
+    from ouroboros.event_bus import held_before_sending, held_deliveries
+
+    ordinary, held_one = "git stash apply " + "d" * 40, "git stash apply " + "e" * 40
+    state = tmp_path / "state"
+    with _live_bridge(state) as (bus, bridge, origin, publish):
+        with held_deliveries(False) as held:
+            bus.publish("chat.outbound", _rollback_notice(ordinary))
+        assert held == []
+        publish("Between.")
+        assert [form["text"].split("\n\n")[-1] for form in origin.sent()] == [ordinary, "Between."]
+        monkeypatch.setattr(bridge.module("telegram_outbox"), "HOLD_SEC", 0.3)
+        with held_deliveries() as held:
+            bus.publish("chat.outbound", _rollback_notice(held_one))
+        assert held_before_sending(held, 5.0) and len(_on_disk(state)) == 1
+        deadline = time.monotonic() + 10
+        while len(origin.sent()) < 3:
+            assert time.monotonic() < deadline, "the held notice never joined the queue"
+            time.sleep(0.01)
+        publish("Afterwards.")
+        assert [form["text"].split("\n\n")[-1] for form in origin.sent()] == [ordinary, "Between.", held_one, "Afterwards."]
+        assert _on_disk(state) == []
+
+
+@pytest.mark.parametrize("fault", ["refused", "slow", "panic", "none"])
+def test_a_rollback_notice_not_held_is_never_called_held_nor_holds_the_restart(tmp_path, monkeypatch, fault):
+    """``held_before_sending`` is True only for a save: a refusal (the disk) is False once it ends, no bytes kept; a
+    save slower than the bound is False at the bound; Panic ends the wait at once; with no run that declares
+    ``holds_before_sending`` (only one that never returns) nothing is collected and nothing waited for."""
+    from ouroboros.event_bus import EventBus, held_before_sending, held_deliveries
+
+    state, bus, saving = tmp_path / "state", EventBus(), threading.Event()
+    bus.start_loop()
+    try:
+        async def foreign(_event):
+            await asyncio.Event().wait()
+        bus.subscribe("other", "chat.outbound", foreign)
+        if fault != "none":
+            bridge = _Bridge(state, _closed_base())
+            bus.subscribe("telegram", "chat.outbound", bridge.api.subscriptions["chat.outbound"])
+            outbox, write = bridge.module("telegram_outbox"), bridge.module("telegram_outbox")._write_private
+
+            def refused(*_args):
+                raise OSError("disk refused")
+
+            def slow(*args):  # still saving when the bound comes: it ends only after the check
+                saving.wait(10)
+                write(*args)
+            monkeypatch.setattr(outbox, "_write_private", {"refused": refused, "slow": slow}.get(fault, write))
+        started = time.monotonic()
+        with held_deliveries() as held:
+            bus.publish("chat.outbound", _rollback_notice("git stash apply " + "c" * 40))
+        result = held_before_sending(held, 0.4 if fault == "slow" else 3.0, stop=lambda: fault == "panic")
+        elapsed = time.monotonic() - started
+        assert result is False and len(held) == int(fault != "none")
+        assert elapsed >= 0.4 if fault == "slow" else elapsed < 3.0, "only a save still going waits, to the bound"
+        if fault == "refused":
+            assert not list((state / "outbox").glob("*.event.json"))
+    finally:
+        saving.set()
+        bus.stop_loop()
+
+
+@pytest.mark.parametrize("foreign", ["refuses", "fails"])
+def test_another_subscribers_refusal_never_ends_the_wait_for_the_bridges_save(tmp_path, monkeypatch, foreign):
+    """A foreign subscriber that opts in (``holds_before_sending``) and refuses or fails at once says nothing about the
+    bridge's own save, still going: the one bounded wait covers both, so the notice is on disk when it returns, and it
+    does not claim that every subscriber saved it."""
+    from ouroboros.event_bus import EventBus, held_before_sending, held_deliveries
+
+    state, bus, refused = tmp_path / "state", EventBus(), threading.Event()
+    bus.start_loop()
+    try:
+        async def other(_event, hold=False):
+            assert hold is True
+            refused.set()
+            if foreign == "fails":
+                raise RuntimeError("no room")
+            return False
+        other.holds_before_sending = True
+        bus.subscribe("other", "chat.outbound", other)
+        bridge = _Bridge(state, _closed_base())
+        bus.subscribe("telegram", "chat.outbound", bridge.api.subscriptions["chat.outbound"])
+        outbox, write = bridge.module("telegram_outbox"), bridge.module("telegram_outbox")._write_private
+
+        def after_the_refusal(*args):  # the bridge's first write comes well after the other's answer
+            refused.wait(10)
+            time.sleep(0.2)
+            write(*args)
+        monkeypatch.setattr(outbox, "_write_private", after_the_refusal)
+        with held_deliveries() as held:
+            bus.publish("chat.outbound", _rollback_notice("git stash apply " + "f" * 40))
+        assert len(held) == 2 and held_before_sending(held, 10.0) is False
+        [(record, _event)] = _on_disk(state)
+        assert (record["state"], record["parts"]) == ("pending", [])
+    finally:
+        bus.stop_loop()
 
 
 def test_a_long_reply_resumes_at_its_first_unsent_part(tmp_path):

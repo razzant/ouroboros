@@ -2,33 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import importlib.util
 import json
-import sys
-import types
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
 from tests._cases import chosen_rows
-
-
-_PACKAGE = "telegram_format_parity_test"
-
-
-def _load_skill():
-    root = Path(__file__).resolve().parents[1] / "skills" / "telegram"
-    for name in [key for key in sys.modules if key == _PACKAGE or key.startswith(f"{_PACKAGE}.")]:
-        sys.modules.pop(name, None)
-    package = types.ModuleType(_PACKAGE)
-    package.__path__ = [str(root)]
-    sys.modules[_PACKAGE] = package
-    spec = importlib.util.spec_from_file_location(f"{_PACKAGE}.plugin", root / "plugin.py")
-    plugin = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = plugin
-    assert spec.loader is not None
-    spec.loader.exec_module(plugin)
-    return plugin, sys.modules[f"{_PACKAGE}.lib.telegram_api"]
+from tests._telegram_phone import load_skill as _load_skill
 
 
 def _assert_balanced(value: str) -> None:
