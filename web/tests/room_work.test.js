@@ -7,10 +7,15 @@ import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { createHostStart } from '../modules/host_starting_status.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
 
 // The instance's work state for one room, from the works a test states (the server's shapes).
+// The current complete, supervisor-ready read over an open socket: the only one that proves a room has no work.
+const PROVEN = { latest: () => ({ supervisor_ready: true, works: [], works_complete: true }) };
+
 function workState(works = [], activeRoom = null, chatId = 1) {
     return reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(chatId, works, activeRoom) }, chatId);
 }
@@ -708,7 +713,7 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
         badge.textContent = 'Online';
         let works = [];
         work = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
-            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
             works: () => workState(works), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
         const caret = trigger.children.find((el) => el.classList.contains('rw-caret'));
@@ -746,7 +751,7 @@ test('an open list says the socket is down, and that the server answers once the
         const { bar, titleRow, page, badge, messages } = projectRoom(mount);
         let connected = false, answers = false;
         work = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
-            ws: { isConnected: () => connected, serverAnswersWhileDown: () => answers },
+            ws: { isConnected: () => connected, serverAnswersWhileDown: () => answers }, stateSnapshots: PROVEN,
             reading: { cancel() {}, scroll() {} }, works: () => workState(), liveCardRecords: new Map(),
             pendingSubmissions: new Map() });
         const note = bar.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0]
@@ -760,6 +765,52 @@ test('an open list says the socket is down, and that the server answers once the
         work.update();
         assert.equal(note.textContent, 'Nothing running or queued.', 'an open socket ends it, whatever was observed');
     } finally { work?.destroy(); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": only the room's current complete, supervisor-ready read over an open socket proves it has
+// no work; a read without its work, an explicitly incomplete one and a failed poll (none held, the host still ready)
+// leave the list unconfirmed, and Room commands keeps Search in every case (review P1).
+test('a room says Nothing running or queued only on a complete current read; otherwise its list may be incomplete', () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const made = [];
+    const partial = 'Not all current work could be confirmed; this list may be incomplete.';
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const mainRoom = () => {
+            const page = node('div', 'page', mount);
+            const header = node('div', 'chat-page-header', page);
+            node('div', 'app-page-title-row', header);
+            const badge = node('span', 'status-badge online', node('div', 'app-page-actions', header));
+            Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
+            const host = createHostStart();
+            let state = emptyWorkState(), work = null;
+            const apply = (data, time) => { state = reconcileWorkState(state, data, 1, true, time); host.read(data); work?.update(); };
+            const source = createStateSnapshotSequencer(apply, () => Date.now(), (time) => apply(null, time));
+            work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+                ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, works: () => state,
+                hostReady: host.ready, stateSnapshots: source, liveCardRecords: new Map(), pendingSubmissions: new Map() });
+            made.push(work);
+            return { source, open: () => header.querySelector('.rw-trigger').click(),
+                said: () => [header.querySelector('.rw-note').textContent,
+                    header.querySelector('.rw-extras').children.map((el) => el.dataset.roomCommand)] };
+        };
+        for (const [body, note] of [[{ supervisor_ready: true }, partial],
+            [{ supervisor_ready: true, works: [], works_complete: false }, partial],
+            [{ supervisor_ready: true, works: [], works_complete: true }, 'Nothing running or queued.']]) {
+            const room = mainRoom();
+            room.source.apply(room.source.begin(), body);
+            room.open();
+            assert.deepEqual(room.said(), [note, ['search']], JSON.stringify(body));
+        }
+        const room = mainRoom();
+        room.source.apply(room.source.begin(), { supervisor_ready: true, works: [], works_complete: true });
+        room.open();
+        assert.equal(room.said()[0], 'Nothing running or queued.');
+        assert.equal(room.source.fail(room.source.begin()), true, 'the next poll fails with the socket open');
+        assert.deepEqual(room.said(), [partial, ['search']], 'a failed poll proves nothing: none is held');
+    } finally { made.forEach((work) => work.destroy()); restoreDom(prior); }
 });
 
 test('Main with no work opens its list for that sentence, and closes it when the socket opens', () => {
@@ -858,7 +909,7 @@ test('Search this chat heads Room commands in every room: an idle Main opens for
             const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
             Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
             made.push(createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search,
-                ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+                ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
                 works: () => workState(works), liveCardRecords: new Map(), pendingSubmissions: new Map() }));
             const parts = Object.fromEntries(['rw-trigger', 'rw-caret', 'rw-commands', 'rw-extras', 'rw-note', 'rw-shade-body']
                 .map((name) => [name, [titleRow, header].map((root) => (root.classList.contains(name) ? root

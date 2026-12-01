@@ -974,12 +974,15 @@ export function createRoomWork({
         // The failed start the bar says, or the producer says under work words, so the list never says "starting" (U003).
         const cause = startFailureCause({ badge: statusBadge, ready: hostReady(), latest });
         failure.paint(cause);
+        // Only the current complete, supervisor-ready projection over an open socket proves the room has no work
+        // (work_status.js reconcileWorkState); a read without the projection, an incomplete one or a failed one (none
+        // held) leaves the list unconfirmed.
+        const proven = latest?.supervisor_ready === true && Array.isArray(latest.works) && latest.works_complete === true;
         const message = !connected() ? (serverAnswers()
             ? tr('room_work.note.server_answers', 'The server answers, but live updates cannot connect. Retrying automatically. If you use a proxy, check WebSocket forwarding and the server log.')
             : tr('room_work.note.reconnecting', 'Reconnecting — showing the last known state.'))
             : cause !== null ? '' : !hostReady() ? (startingStatus(hostBoot()).detail || tr('room_work.note.starting', 'Ouroboros is starting…'))
-                : Array.isArray(latest?.works) && latest.works_complete === false
-                    ? tr('room_work.note.partial', 'Not all current work could be confirmed; this list may be incomplete.')
+                : !proven ? tr('room_work.note.partial', 'Not all current work could be confirmed; this list may be incomplete.')
                     // A list that opened with nothing listed (a Project on its name, any room for its commands) says so
                     // in Activity's words.
                     : !rows.length ? tr('room_work.note.empty', 'Nothing running or queued.') : '';

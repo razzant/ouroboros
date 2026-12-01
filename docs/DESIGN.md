@@ -1670,7 +1670,9 @@ room's work and only that room's as one floating list under the bar's capsules, 
 room (an opaque sheet of its own from the status capsule to the bar's last control): one row per work, the owner's unconfirmed sends, and unfinished cards an
 incomplete read has not confirmed (shown unknown, without controls). A Project
 with nothing else keeps its latest represented root card. Every room's list ends with `Room commands` (§10), so its
-status opens it even when nothing is listed, and the list then says `Nothing running or queued.` above them; a
+status opens it even when nothing is listed, and the list then says `Nothing running or queued.` above them, but only
+when the room's current complete read over an open socket proves it: a read without its work, an incomplete or a
+failed one says the list may be incomplete instead; a
 Project's starts with the room's whole name, wrapped (its title in the bar keeps one line, §10). A row names its work (its
 coined name or the request's title, never `Continue: …`, else the owner's
 message) in two lines that keyboard focus or open details show whole, with the
