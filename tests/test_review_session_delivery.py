@@ -1117,11 +1117,12 @@ def _sha(text):
 
 
 def _answered_wave(root, repo, *, text=_WORDS, checkpoint="verified", reviewed=_SUBJECT, outcome="custody_lost",
-                   primary=None, earlier="", final_error=None, earlier_error=None):
+                   primary=None, earlier="", final_error=None, earlier_error=None, tool_name="review_change"):
     """One session seat whose host collection died while its delegated run succeeded: the run's custody started and
     terminal, the answer kept by the live executor's own reader (``checkpoint`` "verified"), or bound to no identity
     ("unbound"), or to another one ("foreign"), or kept by an older producer only as its bound failed-extraction
-    receipt ("none", ``outcome`` "unknown"); then the wave's settled record and the attempt row it names."""
+    receipt ("none", ``outcome`` "unknown"); then the wave's settled record and the ``tool_name`` attempt row it
+    names."""
     from dataclasses import asdict
     from types import SimpleNamespace
 
@@ -1167,6 +1168,8 @@ def _answered_wave(root, repo, *, text=_WORDS, checkpoint="verified", reviewed=_
             full_session_answer(engine, run_id, detail, checkpoint=(root, entry, binding))
         except RuntimeError:
             pass  # a read that may still heal: the live reader deferred, keeping what it read whole
+    elif checkpoint == "restart":
+        pass  # the run settled and its output was observed, but a restart left neither checkpoint nor producer receipt
     elif checkpoint == "none":
         actor = ReviewActorRecord("a", "opus", "error", error="Light extraction outcome unknown", operation_id=op,
                                   operation_state="custody_lost", failure_code="provider_outcome_unknown",
@@ -1199,7 +1202,7 @@ def _answered_wave(root, repo, *, text=_WORDS, checkpoint="verified", reviewed=_
     record = ledger.write_record(root, ledger.build_wave_record(facts, surface="change", drive_root=root))
     attempt = CommitAttemptRecord(
         ts="2026-11-18T00:00:00Z", commit_message="m", status="reviewing", task_id=_TASK, root_task_id=_TASK,
-        repo_key=make_repo_key(repo), tool_name="review_change", attempt=1, paid=True,
+        repo_key=make_repo_key(repo), tool_name=tool_name, attempt=1, paid=True,
         review_record_id=record["record_id"], review_retry_key=_RETRY, review_contract_fingerprint=_CONTRACT,
         pre_review_fingerprint=reviewed, triad_raw_results=[seat])
     update_state(root, lambda state: state.record_attempt(attempt))
@@ -1260,6 +1263,26 @@ def test_the_owning_reference_reads_a_completed_runs_answer_without_replay_and_k
     assert ledger_rows(root) == money
 
 
+def test_a_restart_before_the_answer_was_kept_reads_the_runs_own_terminal_output(tmp_path, monkeypatch):
+    """A session seat whose run succeeded and whose output this host observed, but a restart between the run's
+    settlement and its answer's keeping left neither checkpoint nor producer receipt: with the engine offline, the
+    normal reader still shows the run's own terminal output as a masked copy, and the settled failure stands."""
+    from ouroboros import review_ledger as ledger
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    record, attempt, ctx = _answered_wave(root, repo, checkpoint="restart")
+    _no_send(monkeypatch)  # the engine is offline: the host's own terminal observation is the only source
+    seat = _read(ctx, record, attempt)["rows"][0]
+    found = seat["original_run_answer"]
+    assert found["text"] == _WORDS and found["provenance"] == "redacted_copy", found
+    assert (found["run_id"], found["operation_id"], found["invocation_id"]) == (
+        "run-answer", "op-answer", "inv-answer"), found
+    after = ledger.load_record(root, record["record_id"])
+    assert (after["state"], after["verdict"]) == (record["state"], record["verdict"])  # no verdict is made of it
+    assert (seat["status"], seat["failure_code"]) == ("error", "review_custody_lost"), seat
+
+
 def test_an_older_producers_run_is_read_from_its_bound_receipt_and_terminal_output(tmp_path, monkeypatch):
     from ouroboros import review_ledger as ledger
 
@@ -1288,6 +1311,53 @@ def test_words_no_identity_or_no_attempt_binds_are_never_shown_or_retained(tmp_p
     assert "original_run_answer" not in seat
     assert not [ref for ref in seat.get("source_refs") or [] if ref["role"].endswith("run_answer")]
     assert ledger.load_record(root, record["record_id"])["revision"] == record["revision"]
+
+
+def test_a_commit_attempts_read_with_its_engine_down_keeps_the_runs_words_and_stop_beside_the_unread_seat(
+        tmp_path, monkeypatch):
+    """``review_status(read_attempt=…)`` of a commit attempt whose host collection died while its delegated run
+    succeeded, read while the engine does not answer: the seat names that cause and stays unread (no receipt is
+    guessed), beside what this host itself retained, the run's observed success and its own words as
+    ``original_answer`` (a masked copy), which stay read when the seat's receipt cannot be located now. The row's
+    host text is never an answer or a verdict; no record or ledger row is written, nothing is sent, spent or
+    published, and a repeat reads the same."""
+    from ouroboros import observability, review_ledger as ledger
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.review_state import make_repo_key
+    from tests._git_review_pipeline_shared import forbid_review_effects, read_seats, review_status_json
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    record, attempt, ctx = _answered_wave(root, repo, text=_MASKABLE, tool_name="commit_reviewed")
+    forbid_review_effects(monkeypatch)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: (_ for _ in ()).throw(
+        ConnectionRefusedError("the engine is not running")))
+    address = {"task_id": _TASK, "tool_name": "commit_reviewed", "attempt": attempt.attempt,
+               "repo_key": make_repo_key(repo), "pre_review_fingerprint": attempt.pre_review_fingerprint,
+               "review_retry_key": _RETRY, "operations": ["op-answer"]}
+    money = ledger_rows(root)
+    read = review_status_json(ctx, read_attempt=address)
+    seat = read_seats(read)["a"]
+    assert seat["read"] == "unavailable" and "ConnectionRefusedError" in seat["cause"], seat
+    assert seat["run"] == {"run_id": "run-answer", "state": "succeeded", "source": "host_record"}, seat  # no GET
+    words, shown = seat["original_answer"], _MASKABLE.replace("compute_digest(payload)", "***REDACTED***")
+    assert (words["text"], words["provenance"], words["masked"]) == (shown, "redacted_copy", ["secret_literal_assignment"])
+    assert (words["run_id"], words["copy_sha256"]) == ("run-answer", _sha(shown)), words
+    assert not {"answer", "verdict_text", "verdict", "outcome"} & set(seat), seat
+    assert (read["unknown_seats"], read["unavailable_seats"]) == (0, 1), read
+    assert review_status_json(ctx, read_attempt=address)["seats"] == read["seats"]
+    real = observability.read_call_payload
+
+    def packed(drive_root, *, task_id, call_id):  # where the seat's receipt lies cannot be learned now
+        if call_id == "op-answer_response":
+            raise EvidenceUnavailable("evidence_unavailable: the evidence index awaits its rebuild", reason="busy")
+        return real(drive_root, task_id=task_id, call_id=call_id)
+    with monkeypatch.context() as patched:
+        patched.setattr(observability, "read_call_payload", packed)
+        unlocated = read_seats(review_status_json(ctx, read_attempt=address))["a"]
+    assert unlocated["read"] == "unavailable" and unlocated["cause"].startswith("EvidenceUnavailable"), unlocated
+    assert unlocated["original_answer"] == words, unlocated  # the run's own words, kept apart, are still read
+    assert ledger.load_record(root, record["record_id"])["revision"] == record["revision"] and ledger_rows(root) == money
 
 
 class _ReadOnlyEngine:

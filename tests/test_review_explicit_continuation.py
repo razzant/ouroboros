@@ -19,6 +19,7 @@ from ouroboros import delegate_custody, review_continuation, review_ledger
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.review_ledger import ledger_root, load_record
 from ouroboros.review_state import load_state
+from tests._git_review_pipeline_shared import forbid_review_effects, read_seats, review_status_json
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import _terminal_detail, fake_route as _fake_route
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
@@ -631,6 +632,58 @@ def test_a_commit_continuation_continues_the_old_frozen_subject_and_never_commit
     if changed:
         assert "read-only" in continued and "frozen subject" in continued, continued
         assert _git(a.repo, "write-tree") == index, "the author's staged bytes are untouched"
+
+
+def test_reading_an_attempt_never_sends_its_recorded_unsent_continue_choice(stopped_wave, monkeypatch):
+    """The real gate settles a commit wave whose delegated seat stopped; the author's explicit choice to continue it is
+    recorded and its process ends before the start (``decided_unsent``). Reading that attempt by its address shows what
+    each settled seat's receipt kept beside its text (the native API episode's transcript, the stopped run's partial
+    text) and sends, records, publishes and commits nothing, leaving the choice as recorded; the same choice repeated
+    still sends that very successor, once."""
+    from ouroboros.review_ledger import record_path
+    from ouroboros.review_state import _STATE_RELPATH
+
+    a = stopped_wave
+    head = _git(a.repo, "rev-parse", "HEAD")
+    handback = _commit_json(_commit_call(a))
+    reference, offer = handback["review_reference"], handback["continuable_seats"]
+    record_id, choice = reference["review_record_id"], [{"seat_id": "second", "operation_id": offer[0]["operation_id"]}]
+    real = review_continuation._start_requested
+    monkeypatch.setattr(review_continuation, "_start_requested", lambda *a_, **k: (_ for _ in ()).throw(
+        OSError("process ended after the choice")))
+    text = _commit_call(a, review_reference=reference, continue_seats=choice)
+    unsent = json.JSONDecoder().raw_decode(text, text.index('{"status"'))[0]
+    assert unsent["status"] == "decided_unsent", text  # recorded, nothing sent
+    [decision] = _seat(a, record_id)["continuations"]
+    token = decision["invocation_id"]
+    assert delegate_custody.invocation_record(a.data, token) is None and len(a.engine.posts) == 1
+    [paid] = [row for row in load_state(a.data).attempts if row.review_record_id == record_id and row.paid]
+    address = {"task_id": a.ctx.task_id, "tool_name": "commit_reviewed", "attempt": paid.attempt,
+               "repo_key": paid.repo_key, "pre_review_fingerprint": paid.pre_review_fingerprint,
+               "review_retry_key": paid.review_retry_key,
+               "operations": sorted({row["operation_id"] for row in paid.triad_raw_results} - {""})}
+    assert choice[0]["operation_id"] in address["operations"]
+    kept = {path: path.read_bytes() for path in (record_path(ledger_root(a.ctx), record_id), a.data / _STATE_RELPATH)}
+
+    with monkeypatch.context() as patched:
+        forbid_review_effects(patched)
+        read = review_status_json(a.ctx, read_attempt=address)
+        again = review_status_json(a.ctx, read_attempt=address)
+    assert read["read_attempt"] == address and read["attempt"]["review_record_id"] == record_id, read
+    assert again["seats"] == read["seats"] and "review_reference" not in read
+    seats = read_seats(read)
+    assert seats["second"]["operation_id"] == choice[0]["operation_id"], read  # never the chosen successor
+    first, second = seats["first"], seats["second"]
+    assert first["read_from"] == "attempt_row" and "change_clean" in first["saved_words"]["native_transcript"], first
+    assert second["saved_words"]["partial"] and second["saved_words"]["session_transcript"], second
+    assert len(a.engine.posts) == 1 and _git(a.repo, "rev-parse", "HEAD") == head
+    assert {path: path.read_bytes() for path in kept} == kept, "no report, attempt or choice was rewritten"
+    assert _seat(a, record_id)["continuations"] == [decision]
+    assert delegate_custody.invocation_record(a.data, token) is None
+
+    monkeypatch.setattr(review_continuation, "_start_requested", real)
+    _commit_call(a, review_reference=reference, continue_seats=choice)  # the same call repeated sends that choice
+    assert [key for _body, key in a.engine.posts[1:]] == [token] and _git(a.repo, "rev-parse", "HEAD") == head
 
 
 def test_two_identical_concurrent_choices_record_one_body_clock_and_token(stopped_wave, monkeypatch):

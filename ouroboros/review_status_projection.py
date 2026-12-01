@@ -39,12 +39,18 @@ def build_review_projection(
     rows before any filter, so every filter reads the drive's own view. The
     retired advisory lane's rows are only named where they are kept
     (``advisory_run_archive``), never read as freshness, guidance or debt.
+    This drive's own state that cannot be read is named (``attempts_unreadable``),
+    never read as no attempts; the predecessors' rows still join.
     """
-    from ouroboros.review_state import load_state, make_repo_key
+    from ouroboros.review_state import _STATE_RELPATH, AdvisoryReviewState, _load_state_unlocked, make_repo_key
 
     drive_root_path = pathlib.Path(drive_root)
     repo_dir_path = pathlib.Path(repo_dir) if repo_dir else None
-    state = load_state(drive_root_path)
+    try:  # ``review_state.load_state``'s empty fallback, keeping why
+        state, unreadable = _load_state_unlocked(drive_root_path), ""
+    except Exception as exc:
+        state = AdvisoryReviewState()
+        unreadable = f"{drive_root_path / _STATE_RELPATH} unreadable ({type(exc).__name__}: {exc})"
     state.attempts, canonical_unreadable = with_canonical_change_attempts(
         state.attempts, canonical_root, drive_root_path, reader_task_id)
     if predecessor_rows or predecessor_ids:
@@ -106,6 +112,7 @@ def build_review_projection(
         **state.stale_marker_provenance(reader_task_id, marker=marker),
         "preflight": look,
         "advisory_overrides": advisory_overrides,
+        "attempts_unreadable": unreadable,
         "canonical_attempts_unreadable": canonical_unreadable,
         "predecessor_attempts_gap": str(predecessor_gap or ""),
         "predecessor_row_unproven": unproven,
@@ -281,6 +288,10 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
                 ("repo_key", "task_id", "tool_name", "attempt", "pre_review_fingerprint", "review_record_id")}}
             payload["next_step"] = ("Read the returned findings. You may revise and request another permitted review, stop, or collect the whole outcome at $0 with "
                 "commit_reviewed, this review_reference and no author_disposition; the review_reference that call returns, with an explicit author_disposition/rationale, commits the current bytes of the paths it reviewed (or the paths you name) without a new panel. Independent checks still apply.")
+    if projection.get("attempts_unreadable"):  # this same read failed: retry it before any new panel
+        payload["attempts_unreadable"] = projection["attempts_unreadable"]
+        payload["next_step"] = ("This drive's commit attempts could not be read now: call review_status again before "
+                                f"a new commit_reviewed buys a panel. Then: {payload['next_step']}")
     if projection.get("canonical_attempts_unreadable"):
         payload["canonical_attempts_unreadable"] = projection["canonical_attempts_unreadable"]
     if projection.get("predecessor_attempts_gap"):
@@ -482,6 +493,8 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
                    "operation, no wave record and no retry evidence — it does not confirm that a review panel was "
                    "dispatched or sent, and the attempt's preparation and its outcome may still be unknown."
                    f"  |  {current}")
+    if projection.get("attempts_unreadable"):
+        current = f"{current}  |  This drive's attempts are not listed: {projection['attempts_unreadable']}"
     if projection.get("canonical_attempts_unreadable"):
         current = (f"{current}  |  This task's canonically held review_change attempts are not listed: "
                    f"{projection['canonical_attempts_unreadable']}")
