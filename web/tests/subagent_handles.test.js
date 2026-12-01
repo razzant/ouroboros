@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { rosterHandles, sameEngineAs, subagentHandle } from '../modules/route_editor_primitives.js';
+// The twin verdict is the editor's save rule, over where each row would run, as Python's validator judges it.
+import { sameAgentEngineAs } from '../modules/agent_computer_field.js';
+import { rosterHandles, subagentHandle } from '../modules/route_editor_primitives.js';
 
 const PARITY = JSON.parse(readFileSync(
     new URL('./fixtures/subagent_handle_parity.json', import.meta.url), 'utf8')).rosters;
@@ -18,7 +20,7 @@ for (const roster of PARITY) {
             const row = roster.items[index];
             assert.equal(subagentHandle(row, inherited), want.handle);
             assert.equal(labels.get(row.subagent_id), want.roster);
-            assert.equal(sameEngineAs(roster.items, index, inherited), want.same_engine_as ?? -1);
+            assert.equal(sameAgentEngineAs(roster.items, index, inherited), want.same_engine_as ?? -1);
         });
     });
 }

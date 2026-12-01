@@ -123,8 +123,26 @@ def test_blob_byte_cap_bounds_loose_reads_and_refuses_oversize_pack_before_decod
     assert obs.read_blob_ref(root, no_size, max_bytes=len(raw), raw_bytes=True) == raw
 
 
+def test_unpacker_readme_is_in_wheel_package_data():
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    readme = repo / "ouroboros" / "unpack_evidence.README.md"
+    assert readme.is_file()
+    with (repo / "pyproject.toml").open("rb") as config_file:
+        package_data = tomllib.load(config_file)["tool"]["setuptools"]["package-data"]
+    patterns = package_data["ouroboros"]
+    assert any(readme in readme.parent.glob(pattern) for pattern in patterns), (
+        "a non-editable wheel must include ouroboros/unpack_evidence.README.md"
+    )
+
+
 @pytest.mark.parametrize("kind", ["task", "archive"])
-def test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose(root, monkeypatch, kind):
+@pytest.mark.parametrize("blocked_name", ["unpack_evidence.py", "README.md"])
+def test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose(root, monkeypatch, kind, blocked_name):
     if kind == "task":
         refs, handle = _task(root, "manual", blobs=1)
         loose = {pathlib.Path(refs[0]["path"]), _handle_path(root, "manual", handle)}
@@ -133,26 +151,51 @@ def test_unpacker_is_published_before_unlink_and_write_failure_keeps_loose(root,
         source.parent.mkdir(parents=True)
         source.write_text('{"attempt_id":"example"}\n', encoding="utf-8")
         loose = {source}
-    original_write, original_unlink = packs.write_bytes_atomic, os.unlink
+    loose_bytes = {path: path.read_bytes() for path in loose}
+    directory = packs.packs_dir(root)
+    package = pathlib.Path(packs.__file__).parent
+    published_bytes = {
+        directory / "unpack_evidence.py": (package / "unpack_evidence.py").read_bytes(),
+        directory / "README.md": (package / "unpack_evidence.README.md").read_bytes(),
+    }
+    original_write, original_unlink, original_path_unlink = packs.write_bytes_atomic, os.unlink, pathlib.Path.unlink
+    failure_injected = False
 
-    def fail_readme(path, *args, **kwargs):
-        if pathlib.Path(path).name == packs.README_NAME:
+    def fail_publication(path, *args, **kwargs):
+        nonlocal failure_injected
+        if pathlib.Path(path) == directory / blocked_name:
+            failure_injected = True
             raise PermissionError("read-only unpacker destination")
         return original_write(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(packs, "write_bytes_atomic", fail_readme)
+        patch.setattr(packs, "write_bytes_atomic", fail_publication)
         report = packer.run_pass(root)
-    assert report["faults"] >= 1 and all(path.exists() for path in loose)
+    assert failure_injected and report["faults"] >= 1
+    assert {path: path.read_bytes() for path in loose} == loose_bytes
+
+    checked = set()
+
+    def check_publication(path):
+        path = pathlib.Path(os.fsdecode(path))
+        if path in loose:
+            for published_path, expected in published_bytes.items():
+                assert published_path.read_bytes() == expected, f"wrong bytes published to {published_path.name}"
+            checked.add(path)
 
     def unlink(path, *args, **kwargs):
-        if pathlib.Path(path) in loose:
-            assert (packs.packs_dir(root) / packs.UNPACKER_NAME).read_text() == packs._UNPACKER
-            assert (packs.packs_dir(root) / packs.README_NAME).read_text() == packs._README
+        check_publication(path)
         return original_unlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "unlink", unlink)
-    assert packer.run_pass(root)["faults"] == 0
+    def path_unlink(path, *args, **kwargs):
+        check_publication(path)
+        return original_path_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", unlink)
+        patch.setattr(pathlib.Path, "unlink", path_unlink)
+        assert packer.run_pass(root)["faults"] == 0
+    assert checked == loose
     assert not any(path.exists() for path in loose)
 
 

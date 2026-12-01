@@ -188,6 +188,7 @@ HOST_ROW_CLASSES = {
     "project_started": ("main_lifecycle", 1),
     "promotion_notice": ("runtime_state", 5),  # refusals (deployment-held body, stale claim, moved branch), failure, success
     "reminder": ("signed_words", 1),
+    "remote_downgrade": ("runtime_state", 1),  # before the next body: remote choices it does not read, and what was asked to stop
     "restart_notice": ("runtime_state", 8),  # includes the saved-for-Restart input acknowledgement
     "rollback_notice": ("runtime_state", 1),
     "retired_settings_notice": ("runtime_state", 2),

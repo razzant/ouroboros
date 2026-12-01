@@ -759,6 +759,13 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     # onboarding-wizard validateModelsStep.
     if not models.get("OUROBOROS_MODEL") and not pending_subscription:
         return {}, "Confirm the Main model before starting Ouroboros."
+    from ouroboros.remote_placement import save_route_error  # where a route may name another computer, as in Settings
+
+    judged = dict(models)
+    if data.get("OUROBOROS_SUBAGENTS"):
+        judged["OUROBOROS_SUBAGENTS"] = data["OUROBOROS_SUBAGENTS"]
+    if route_error := save_route_error(judged, current_settings):
+        return {}, route_error
 
     parsed_budget: dict[str, float] = {}
     for field in _BUDGET_FIELDS:

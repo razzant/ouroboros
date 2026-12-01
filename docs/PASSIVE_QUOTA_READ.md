@@ -4,8 +4,14 @@
 `api_claudexor_status` calls the full Accounts builder. It takes precedence over
 `include=models`; other status selectors keep their existing behavior.
 
-`gateway/claudexor_passive.py` discovers the owned loopback descriptor and issues
-exactly two concurrent reads, with bearer/protocol headers kept server-side:
+`gateway/claudexor_passive.py` coalesces concurrent same-process callers per
+`(owned_config_dir, model, request_kind, account_read_revision)` onto one
+in-flight `Future` (`await_quota_payload` registers that keyed `Future` on the
+event loop before dispatching worker I/O so simultaneous HTTP requests share the
+first flight; shielded against client disconnect, never cached past completion,
+independent copy per caller; `_quota_payload(join=False)` starts a fresh read),
+discovers that home's loopback descriptor and issues exactly two concurrent
+reads, with bearer/protocol headers kept server-side:
 
 - `GET /v2/credential-profiles` for the account roster.
 - `GET /v2/quota?view=resources_freshness&requestKind=text` for one quota/resource
@@ -109,10 +115,13 @@ errors change and otherwise once a minute (the dated sample `engine_facts` reads
 
 `inspect_subagent(subagent_id, request_kind='text'|'image')` resolves the CURRENT
 TASK settings snapshot, not today's edited Settings. It returns configured
-route/model/account/access/enablement separately from independently dated cached
-observations. Disabled configuration is not unknown live health; positive quota
+route/model/account/access/enablement, what an ordinary start gets (`start`,
+`remote_placement.row_runs_on`) and independently dated cached observations
+apart. Disabled configuration is not unknown live health; positive quota
 availability is not permission, authentication, capability or execution success.
-Direct API routes without a managed engine have unknown provider availability.
+Direct API routes without a managed engine, and a start on another computer (its
+last passive observation only; this Mac's quota never answers for it), have
+unknown availability.
 The tool works without any quota skill and never selects or starts an actor.
 Resolution uses the offered catalog's reachable Main fallback, retaining disabled
 saved rows; model-named effort is reported by the same owner as dispatch.
@@ -149,7 +158,8 @@ unproven or mixed-scope replacement clears it. No new request is made.
 
 ## Subscription census
 
-`subscription_census.py` reads this passive path (`_quota_payload`: the roster and one quota epoch, no handshake
+`subscription_census.py` reads this passive path (`_quota_payload(join=False)` so a pass triggered by a refresh request
+never consumes a read begun before that request: the roster and one quota epoch, no handshake
 or refresh) from its own maintenance duty: every 600 s while a task runs or a direct actor works (a pending-only queue
 reads nothing), or at the next tick after a refresh request, never sooner than 15 s after its previous pass. Any
 process leaves one when the engine refuses or settles a run, a review thread turn, a reviewer seat (a plan fan-out
@@ -244,7 +254,7 @@ field is not a daemon-down observation. Engines without `resources_freshness`
 GET, older engines up to two; the negotiated view is deliberately not cached.
 
 `test_claudexor_quota_passive.py` drives the real handler and synthetic gateway,
-including exact selectors, no lifecycle work, concurrent facets, catalog barrier,
+including exact selectors, single-flight coalescing, no lifecycle work, concurrent facets, catalog barrier,
 malformed/legacy/freshness cases, safe diagnostics and the shared roster decision.
 `test_subagent_inspection.py` covers configured snapshots, strict subjects and the public registry;
 route/review tests preserve dispatch and account-pin behavior.

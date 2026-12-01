@@ -172,6 +172,7 @@ def test_admission_carries_circle_model_from_the_same_snapshot(tmp_path, monkeyp
 def test_migrated_main_is_a_place_override_until_cleared(tmp_path, monkeypatch):
     from ouroboros import places
     from ouroboros.place_projection import place_view
+    from tests._shared import saved_settings
     skill = _install_behavior(tmp_path)
     manifest = skill / "SKILL.md"
     manifest.write_text(manifest.read_text(encoding="utf-8").replace("    model_slot: light\n", ""), encoding="utf-8")
@@ -180,7 +181,7 @@ def test_migrated_main_is_a_place_override_until_cleared(tmp_path, monkeypatch):
     assert admitted.place.model == "main"
     circle = places.create_circle(tmp_path, name="Team", model="circle/model", author="owner")
     places.edit_place(tmp_path, admitted.place.place_id, "set_circle", author="owner", circle_id=circle["circle_id"])
-    monkeypatch.setattr("ouroboros.model_slots._main_model", lambda: "main/model")
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL="main/model", USE_LOCAL_MAIN=False)  # Main a place alias reads
     inherited = _admit(tmp_path, binding)
     assert place_view(tmp_path, inherited.place, brief=True)["model_route"] == {
         "value": "main/model", "layer": "place", "local": False}
