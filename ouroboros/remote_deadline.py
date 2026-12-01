@@ -1163,9 +1163,10 @@ def start_refusal(invocation_id: str, exc: Any, *, root: Any = None, store: str 
     ``False``: the start stays as unknown as a lost answer, its key never sent again, its accepted work read on its
     store (``delegate_accepted.accepted_after_refusal``). Only a ``409 run_deadline_expired`` naming a job of this very
     store (``accepted_job``: ``ours``) says it was accepted, and only that job's own terminal state says its deadline
-    ended it (its record then ends as it did, ``deadline_before_run``). A job not of another store is kept on the
-    record as a fact for its store's next read (``remote_stops.locate_started``), never as a binding. Any other answer
-    says it is not confirmed, with no stage. ``False`` and no words for any other code."""
+    ended it (its record then ends as it did, ``deadline_before_run``). Any other says it is not confirmed, with no
+    stage. A job not of another store is kept with the state its answer gave and the store that confirms it, for later
+    reads and words (``remote_stops.kept_answer``): no binding, and apart from the record's one end, which a terminal
+    read of the run custody binds rewrites (``_end_as``). ``False`` and no words for any other code."""
     code = str(getattr(exc, "code", "") or "")
     if code not in START_UNACCEPTED and code not in START_UNPROVEN:
         return False
@@ -1178,19 +1179,17 @@ def start_refusal(invocation_id: str, exc: Any, *, root: Any = None, store: str 
     ended = confirmed and state in TERMINAL_STATES  # its job's own terminal state, never the code alone
     words = _START_REFUSALS[code] if definite or ended else _start_accepted if confirmed else _start_unconfirmed
     exc.args = (f"{words(name)} ({code})",)
-    if definite:
-        end: Dict[str, Any] = {"ended": code}
-    elif ended:
-        end = {"ended": state, "end_cause": "deadline_before_run", "accepted_job": job}
-    else:
+    named = {"accepted_job": job, "accepted_state": state, "accepted_store": store if confirmed else ""}
+    if not definite and not ended:
         if job and relation != "foreign":  # still live or unconfirmed: kept for its store's next read, ends nothing
             try:
                 _update(invocation_id, root, lambda record: False if record.get("accepted_job") not in (
-                    None, "", job) else record.update(accepted_job=job))
+                    None, "", job) else record.update(named))
             except RecordUnwritten:
                 log.warning("Remote start %s: the job its refusal named could not be kept", invocation_id,
                             exc_info=True)
         return False
+    end = {"ended": code} if definite else {"ended": state, "end_cause": "deadline_before_run", **named}
     def close(record: dict) -> Any:  # only this POST's own live record (its engine and store, mark ``at``), no bound work
         return (not definite or bool(record.get("invocation_id") == invocation_id and at and record.get("requested_at") == at
             and (record.get("posted") or 0) > 0 and bound_to(record, engine_ref) and record.get("state") != "terminal"

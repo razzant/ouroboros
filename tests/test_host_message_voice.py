@@ -203,7 +203,7 @@ HOST_ROW_CLASSES = {
     "skill_repair": ("owner_act_receipt", 1),  # the owner's Repair; marketplace auto-repair is retired
     "startup_notice": ("runtime_state", 3),  # the boot notice, the storage switch, a fault boot's no-turn row
     "steer_not_delivered": ("not_started", 1),
-    "storage_switch_notice": ("runtime_state", 1),
+    "storage_switch_notice": ("runtime_state", 2),  # a refused switch's outcome; an expected bindings return missing
     "storage_free_notice": ("runtime_state", 1),  # the mind's Free receipt is a Main System row
     "subagent_admission_notice": ("card_row", 1),
     "subagent_started": ("card_row", 1),

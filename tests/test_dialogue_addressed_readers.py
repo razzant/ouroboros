@@ -11,6 +11,7 @@ from ouroboros.project_dialogue import (
     append_chat_annotation, build_owner_message_ref, latest_chat_annotations, resolve_owner_message_source,
     resolve_legacy_continuation_narrative,
 )
+from tests._bindings import save_bindings
 from tests._dialogue import healthy_main_fixture, seed  # noqa: F401 -- the "healthy_main" fixture
 
 
@@ -646,7 +647,6 @@ def test_memory_readers_do_equal_work_with_one_or_thirty_foreign_rooms(tmp_path,
 
 
 def test_legacy_origin_timestamp_does_not_scan_the_source_rooms_history(tmp_path, monkeypatch):
-    import json
     from ouroboros import chat_chain
     from ouroboros.projects_registry import create_project
 
@@ -656,9 +656,8 @@ def test_legacy_origin_timestamp_does_not_scan_the_source_rooms_history(tmp_path
         project = create_project(root, "selected", origin="reconcile")
         row = owner(client_id="", ts="2026-10-01T00:00:00+00:00")
         ref = build_owner_message_ref(chat_id=1, client_message_id="", ts=row["ts"], text=row["text"])
-        (root / "state/project_task_bindings.json").write_text(json.dumps({"bindings": {
-            "selected": {"project_id": project["id"], "project_chat_id": project["chat_id"], "source_ref": ref}
-        }}), encoding="utf-8")
+        save_bindings(root, {"bindings": {
+            "selected": {"project_id": project["id"], "project_chat_id": project["chat_id"], "source_ref": ref}}})
         ds.append(root, "chat", row)
         for room in range(rooms):
             for number in range(3):
@@ -844,9 +843,9 @@ def test_a_pre_identity_project_opening_resolves_to_its_one_original_and_refuses
     project = create_project(tmp_path, "selected", origin="reconcile")
     original = owner(client_id="", ts="2026-01-02T00:00:00+00:00")
     ref = build_owner_message_ref(chat_id=1, client_message_id="", ts="", text=original["text"])
-    (tmp_path / "state/project_task_bindings.json").write_text(json.dumps({"bindings": {"legacy": {
+    save_bindings(tmp_path, {"bindings": {"legacy": {
         "project_id": project["id"], "project_chat_id": project["chat_id"], "source_ref": ref,
-        "source_text": original["text"]}}}), encoding="utf-8")
+        "source_text": original["text"]}}})
     ds.append(tmp_path, "chat", original)
     ds.append(tmp_path, "chat", owner("other", text="Other words"))
     key = _source_ref_identity(ref)
@@ -886,7 +885,7 @@ def test_older_project_bindings_resolve_in_one_read_however_many_a_room_holds(tm
                                          "source_text": row["text"], "source_ref": build_owner_message_ref(
                                              chat_id=1, client_message_id=row["client_message_id"], ts=row["ts"],
                                              text=row["text"])}
-        (root / "state/project_task_bindings.json").write_text(json.dumps({"bindings": bindings}), encoding="utf-8")
+        save_bindings(root, {"bindings": bindings})
         # Each filled root starts the measured read from the same premise: its chat confirmed imported, read here
         # and not under the meter, so neither count pays the process's first coverage read for the other.
         assert ds.range_coverage(root, "chat")["imported"]
@@ -957,7 +956,7 @@ def test_pre_identity_openings_of_one_room_share_one_walk_of_it(tmp_path, monkey
                                                    chat_id=1, client_message_id="", ts="", text=row["text"])}
         for room in range(3):
             ds.append(root, "chat", owner(f"foreign-{room}", chat_id=room + 10))
-        (root / "state/project_task_bindings.json").write_text(json.dumps({"bindings": bindings}), encoding="utf-8")
+        save_bindings(root, {"bindings": bindings})
         read = {"origins": lambda: [row["text"] for row in project_origin_rows(root, project["chat_id"])],
                 "refs": lambda: [ref["text_sha256"] for ref in source_refs_for_project(root, project["chat_id"])]}[reader]
         with metered(monkeypatch) as measured:

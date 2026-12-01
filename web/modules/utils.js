@@ -229,6 +229,13 @@ export function savedTerminalRowNote(row) {
     return ended && minuteOf(ended) === minuteOf(row.ts) ? '' : terminalTimeNote(fact, row.ts).full;
 }
 
+/** The text's user-perceived characters (grapheme clusters), or its code points where the engine has no segmenter. */
+export function graphemes(text) {
+    const Segmenter = globalThis.Intl?.Segmenter;
+    if (typeof Segmenter === 'function') return Array.from(new Segmenter(undefined, { granularity: 'grapheme' }).segment(text), (part) => part.segment);
+    return Array.from(text);
+}
+
 /** Bound untrusted text with a visible marker before it reaches DOM surfaces. */
 export function boundedText(value, maxLen = 1200) {
     const text = String(value ?? '');

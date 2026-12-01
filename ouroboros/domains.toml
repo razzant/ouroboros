@@ -929,6 +929,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/store_journal.py" = "D17"
 "ouroboros/store_hot_facts.py" = "D17"
 "ouroboros/store_task_cards.py" = "D17"
+"ouroboros/store_bindings.py" = "D17"  # task-to-Project bindings: rows, import, export
 "ouroboros/store_timing.py" = "D17"
 "ouroboros/install_identity.py" = "D17"
 "ouroboros/store_import.py" = "D17"

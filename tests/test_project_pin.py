@@ -12,6 +12,7 @@ from ouroboros.gateway.client_contracts import ProjectUpdateRequest
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros import projects_registry as registry
+from tests._bindings import load_bindings
 
 WEB_MODULES = pathlib.Path(__file__).resolve().parents[1] / "web" / "modules"
 
@@ -412,7 +413,7 @@ def test_a_missing_registry_proves_no_project_absent_unless_the_root_never_had_o
     path.write_text(intact, encoding="utf-8")
     for name in ("projects.json", "projects.json.committed", "projects.json.lock"):  # lost with its witness
         (root / "state" / name).unlink(missing_ok=True)
-    assert (root / "state/project_task_bindings.json").is_file(), "the bindings outlive the registry"
+    assert load_bindings(root)["bindings"]["task-alpha"]["project_id"] == "alpha", "the bindings outlive the registry"
     with patch.object(project_admission, "_registry_snapshot", wraps=project_admission._registry_snapshot) as read:
         lost = client.get("/api/projects?all=1")
     read.assert_called_once()

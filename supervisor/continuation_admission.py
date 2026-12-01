@@ -896,7 +896,7 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
     try:
         # A recorded claim keeps the room it froze, even if the work was converted since.
         room = {} if claim else continuation_room(q.DRIVE_ROOT, predecessor, result)
-    except (OSError, ValueError):
+    except (OSError, ValueError, StoreError):  # bindings the store cannot read now name no room either
         return {"ok": False, "error": "project_routing_fence_lookup_failed"}
     binding = dict(claim.get("binding") or {}) if claim else {
         "verb": VERB, "binding_version": BINDING_VERSION, "predecessor_task_id": predecessor,
@@ -945,8 +945,10 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
             project_basis = _prepare_project_room(q, predecessor, task)
         except (OSError, ValueError, RuntimeError) as exc:
             # The claim stays: the same nonce retries once the authority is readable.
-            return {"ok": False, "error": getattr(exc, "reason", "project_routing_fence_lookup_failed"),
-                    "successor_task_id": successor}
+            from ouroboros.projects_registry import ProjectAdmissionError  # only its reason is a refusal code
+
+            return {"ok": False, "error": exc.reason if isinstance(exc, ProjectAdmissionError)
+                    else "project_routing_fence_lookup_failed", "successor_task_id": successor}
     token = binding["admission_token"]
     reservation = q.reserve_task_admission(successor, token)
     if reservation.get("status") == "existing_same_token":
