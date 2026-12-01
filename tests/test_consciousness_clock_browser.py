@@ -128,7 +128,8 @@ _WAKE_ROWS = """() => {
 def test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words(subscription_ui, width, direction):
     """In a narrow list (a phone; owner 27.11.2026, #4371 item 9) each of the Shade's own wakes says its time and its
     result on the first line, at its two ends in the writing direction, and its words take the list's whole width under
-    them, so the next wake shows; a long result wraps at its end inside the row. A wide list keeps one line a wake."""
+    them, so the next wake shows; a long result wraps at its end inside the row. A wide list keeps one line a wake. The
+    rows follow the list's width, not the window's: in a desk window a narrower list stacks them, a wider one not."""
     ui = subscription_ui
     page = ui["new_page"](viewport={"width": width, "height": 844}, has_touch=width < 980)
     try:
@@ -158,21 +159,30 @@ def test_a_narrow_wake_list_puts_the_time_and_result_over_the_whole_words(subscr
         # A long result, as a translation may make it.
         page.evaluate("() => { document.querySelector('.cx-shade .cx-wake-outcome').textContent = "
                       "'Erledigt, ohne Nachricht an jemanden und ohne weitere Schritte'; }")
-        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-        facts = page.evaluate(_WAKE_ROWS)
-        rtl = facts["dir"] == "rtl"
-        assert facts["dir"] == direction, facts
-        for row in facts["rows"]:
-            time, text, outcome, box = row["time"], row["text"], row["outcome"], row["row"]
-            assert row["overflow"] <= 0 and outcome["r"] <= box["r"] + 0.5 and outcome["x"] >= box["x"] - 0.5, (row, facts)
-            if width < 980:
-                assert abs(time["y"] - outcome["y"]) <= 4 and text["y"] >= max(time["b"], outcome["b"]) - 1, ("over the words", row)
-                assert text["w"] >= facts["list"]["w"] - 2, ("the words take the whole width", row, facts["list"])
-                start, end = (time["r"], outcome["x"]) if not rtl else (outcome["r"], time["x"])
-                assert start <= end + 0.5, ("the time at the start, the result at the end", row)
-                assert (time["x"] <= box["x"] + 0.5) if not rtl else (time["r"] >= box["r"] - 0.5), ("the time leads", row)
-            else:
-                assert abs(time["y"] - text["y"]) <= 4 and abs(text["y"] - outcome["y"]) <= 4, ("one line a wake", row)
-                assert text["w"] < facts["list"]["w"] - 40, ("the words between the time and the result", row)
+
+        def laid_out(narrow):
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            facts = page.evaluate(_WAKE_ROWS)
+            rtl = facts["dir"] == "rtl"
+            assert facts["dir"] == direction, facts
+            for row in facts["rows"]:
+                time, text, outcome, box = row["time"], row["text"], row["outcome"], row["row"]
+                assert row["overflow"] <= 0 and outcome["r"] <= box["r"] + 0.5 and outcome["x"] >= box["x"] - 0.5, (row, facts)
+                if narrow:
+                    assert abs(time["y"] - outcome["y"]) <= 4 and text["y"] >= max(time["b"], outcome["b"]) - 1, ("over the words", row)
+                    assert text["w"] >= facts["list"]["w"] - 2, ("the words take the whole width", row, facts["list"])
+                    start, end = (time["r"], outcome["x"]) if not rtl else (outcome["r"], time["x"])
+                    assert start <= end + 0.5, ("the time at the start, the result at the end", row)
+                    assert (time["x"] <= box["x"] + 0.5) if not rtl else (time["r"] >= box["r"] - 0.5), ("the time leads", row)
+                else:
+                    assert abs(time["y"] - text["y"]) <= 4 and abs(text["y"] - outcome["y"]) <= 4, ("one line a wake", row)
+                    assert text["w"] < facts["list"]["w"] - 40, ("the words between the time and the result", row)
+
+        laid_out(narrow=width < 980)
+        if width >= 980:
+            # The same window, the list narrowed and widened again: the rows follow the list.
+            for size, narrow in (("320px", True), ("", False)):
+                page.evaluate("(size) => { document.querySelector('.cx-shade [data-wakes=own]').style.inlineSize = size; }", size)
+                laid_out(narrow)
     finally:
         page.close()
