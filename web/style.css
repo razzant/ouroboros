@@ -9358,12 +9358,13 @@ html[data-layout="stack"] body.keyboard-open #page-chat.active {
 }
 
 /* Docked under a finger the room is the content column (Main's, or a Project's in its place): the shell's one row is
-   the visible height (#app), so the column and a Project placed over it follow the keyboard, while the sidebar keeps
-   the window's height beside them, not moved; its lower part lies under the keyboard. */
+   the visible height (#app), so the column and a Project placed over it follow the keyboard. While a keyboard is open
+   outside the sidebar, the sidebar keeps the window's height beside them, not moved, its lower part under the keyboard;
+   without one, or with the keyboard its own (Find a project), it takes the visible height too, its foot and list in reach. */
 html[data-layout="docked"][data-pointer="coarse"] #app {
     grid-template-rows: minmax(0, 1fr);
 }
-html[data-layout="docked"][data-pointer="coarse"] #primary-sidebar {
+html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open #primary-sidebar:not(:focus-within) {
     --vvh: 100dvh;
 }
 

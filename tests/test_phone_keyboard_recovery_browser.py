@@ -790,9 +790,13 @@ def test_a_finger_s_docked_room_takes_the_visible_height_and_the_sidebar_stays_b
     # The newest message's foot rests above the composer, clear of the bar.
     foot = typing['foot']
     assert foot and foot['bottom'] <= typing['composer']['top'] + 1 and foot['top'] >= typing['bar']['bottom'] - 1, typing
-    # The sidebar beside it is the same box, on its own side of the room (either writing direction), and every control
-    # a finger reached at rest whose resting middle lies in the visible part it still reaches there.
-    assert typing['sidebar'] == rest_state['sidebar'], (rest_state['sidebar'], typing['sidebar'])
+    # Under the keyboard the sidebar beside it is the same box; a shorter view without one (292 px) it follows, its top in
+    # place. Either way it stands on its own side of the room (either writing direction), and every control a finger
+    # reached at rest whose resting middle lies in the visible part it still reaches there.
+    if typing['keyboard']:
+        assert typing['sidebar'] == rest_state['sidebar'], (rest_state['sidebar'], typing['sidebar'])
+    else:
+        assert round(typing['sidebar']['height']) == visible and typing['sidebar']['top'] == rest_state['sidebar']['top'], typing
     side, column = typing['sidebar'], typing['room']
     assert column['left'] >= side['right'] - 1 or column['right'] <= side['left'] + 1, ('beside, not over', typing)
     expected = {i for i, y, hit in rest_state['controls'] if hit and y < visible}
@@ -971,6 +975,51 @@ def test_a_finger_s_short_docked_room_keeps_its_scroll_down_above_the_staged_fil
     assert down['kind'] is not None and down['row'] == 'static', down
     assert down['shown'] and down['whole'] and not down['overFiles'], down
     assert down['reached'] or (down['kind'] == '' and down['areaTop'] <= down['barBottom'] + 0.5 and down['beneath']), down
+
+
+# The sidebar scrolled to its end (the column, or its Projects list where that is the one scroller): its height, the
+# keyboard, its foot's places and its last Project row, each with whether a press at its middle in sight reaches it.
+SIDEBAR_END = """visible => {
+    const sidebar = document.getElementById('primary-sidebar'), list = sidebar.querySelector('.nav-projects-list');
+    for (const el of [sidebar, list]) if (el) el.scrollTop = el.scrollHeight;
+    const reached = el => { const r = el.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        const hit = y >= 0 && y < visible ? document.elementFromPoint(x, y) : null;
+        return {top: r.top, bottom: r.bottom, reached: Boolean(hit && el.contains(hit))}; };
+    const rows = [...sidebar.querySelectorAll('.nav-project-row')].filter(el => el.getClientRects().length);
+    return {height: sidebar.getBoundingClientRect().height, keyboard: document.body.classList.contains('keyboard-open'),
+        foot: [...sidebar.querySelectorAll('.nav-rail-system button')].filter(el => el.getClientRects().length).map(reached),
+        last: rows.length ? reached(rows.at(-1)) : null, rows: rows.length};
+}"""
+
+
+def test_a_finger_s_docked_sidebar_follows_a_shorter_view_without_a_keyboard(shell_ui):
+    """A visual viewport 110 px short of a sideways phone's 402 is no keyboard (keyboard_viewport.js keyboardShort): the
+    room follows it, and so does the sidebar (review N3): scrolled to its end, its foot's places are in sight and take
+    their press. Only a keyboard open outside the sidebar keeps it the window's height."""
+    page, field, field_id = docked_room(shell_ui, False, width=874, height=402, touch=True)
+    page.evaluate('window.__viewport(292)')
+    still(page)
+    end = page.evaluate(SIDEBAR_END, 292)
+    facts(f'docked-sidebar-292-{shell_ui["engine"]}', end)
+    assert not end['keyboard'] and round(end['height']) == 292, end
+    assert end['foot'] and all(place['reached'] and place['bottom'] <= 292.5 for place in end['foot']), end
+
+
+@pytest.mark.parametrize('size', [(874, 402, 150), (1180, 820, 420)], ids=['sideways-150', 'tablet-420'])
+def test_find_a_project_under_a_docked_finger_s_keyboard_brings_its_last_row_above_it(shell_ui, size):
+    """Find a project focused under a finger's keyboard (review N3): the keyboard is open inside the sidebar, so the sidebar
+    takes the visible height with the room, and scrolled to its end its last Project row is above the keyboard and takes
+    its press."""
+    width, height, visible = size
+    page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True)
+    page.locator('#primary-sidebar .nav-find-input').focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    end = page.evaluate(SIDEBAR_END, visible)
+    facts(f'docked-find-a-project-{width}x{visible}-{shell_ui["engine"]}', end)
+    assert end['keyboard'] and round(end['height']) == visible and end['last'], end
+    assert end['last']['reached'] and end['last']['bottom'] <= visible + 0.5, end
 
 
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
