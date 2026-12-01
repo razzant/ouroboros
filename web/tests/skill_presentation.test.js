@@ -5,10 +5,18 @@ import test from 'node:test';
 
 import {
     catalogNeedsText, catalogWhoHtml, chipHtml, declaredPermissionWords, factsText, officialMarkHtml, officialPromise, permissionWords, popularityText, relativeAge,
-    routeExternalLink, sourceAboutText, statusHtml, trayHtml, trustSentence, trustValueText, versionText,
+    routeExternalLink, skillDoorNameHtml, sourceAboutText, statusHtml, trayHtml, trustSentence, trustValueText, versionText,
 } from '../modules/skill_presentation.js';
 
 const NOW = Date.parse('2026-10-17T15:00:00Z');
+
+test('a door name joins its › to its last character, a whole grapheme, in one run that does not break', () => {
+    // é written as e and a combining acute: the run takes both, so the › never stands apart from the letter it follows.
+    assert.equal(skillDoorNameHtml({ name: 'Cafe\u0301' }), '<span data-i18n-authored>Caf</span><span class="skills-card-name-end">'
+        + '<span data-i18n-authored>e\u0301</span><span class="skills-card-name-more" aria-hidden="true">›</span></span>');
+    assert.equal(skillDoorNameHtml({ name: 'x', title: '<b>' }), '<span data-i18n-authored>&lt;b</span><span class="skills-card-name-end">'
+        + '<span data-i18n-authored>&gt;</span><span class="skills-card-name-more" aria-hidden="true">›</span></span>', 'the title, escaped');
+});
 
 test('ages read as people say them', () => {
     assert.equal(relativeAge(NOW - 30_000, NOW), 'just now');

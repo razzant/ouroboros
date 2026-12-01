@@ -22,14 +22,15 @@ import pathlib
 def root_present_fields(root, task_id, task, stored, *, settled=False):
     """Enrich the roster using the task document it has already read."""
     from ouroboros.project_admission import project_hold_fact
-    from ouroboros.projects_registry import get_project, project_binding_for_task
-
+    from ouroboros.projects_registry import get_project
     from ouroboros.store import StoreError
+    from ouroboros.store_bindings import projection
 
     fields = {}
     if root is not None:
         try:
-            binding = project_binding_for_task(root, task_id) or {}
+            binding = projection(root).get(task_id)  # the slim map: one read per roster (store_bindings.one_read)
+            binding = binding if isinstance(binding, dict) else {}
             if binding:
                 fields.update(project_id=binding["project_id"], chat_id=binding.get("project_chat_id"))
             project = get_project(root, fields.get("project_id") or task.get("project_id") or "") or {}

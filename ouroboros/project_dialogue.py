@@ -244,20 +244,19 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     its one original is readable and visible: the read's older partial addresses
     resolve together (``owner_message_entries``, room-and-checksum ones included),
     an exact address one by one (``resolve_owner_message_source``); a recorded
-    visibility with an exact address reads no chat."""
+    visibility with an exact address reads no chat. The room's rows come with their copies by the room index
+    (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises."""
     from ouroboros.chat_chain import source_row_id
-    from ouroboros.projects_registry import project_task_bindings
     from ouroboros.room_membership import binding_origin_allowed
     from ouroboros.store import StoreError
+    from ouroboros.store_bindings import room_address, room_rows, with_texts
 
     bound = []
-    for row in project_task_bindings(drive_root).values() if bindings is None else bindings:
-        try:
-            same_chat = int(row.get("project_chat_id") or 0) == int(project_chat_id or 0)
-        except (TypeError, ValueError):
-            same_chat = False
-        ref = row.get("source_ref")
-        text = row.get("source_text")
+    for row in room_rows(drive_root, project_chat_id) if bindings is None else with_texts(drive_root, bindings):
+        same_chat = room_address(row.get("project_chat_id")) == int(project_chat_id or 0)  # an exact room, never coerced
+        ref, text = row.get("source_ref"), row.get("source_text")
+        if same_chat and row.get("source_text_unreadable") and gaps is not None:  # store_bindings.COPY_UNREADABLE
+            gaps.add(f"The retained opening of Project work {row.get('task_id')} could not be read (its stored copy is missing or damaged).")
         if not (same_chat and isinstance(ref, dict) and _source_ref_identity(ref) is not None
                 and ref.get("chat_id") is not None
                 and isinstance(text, str) and text and ref.get("text_sha256") == _text_sha256(text)):
@@ -750,6 +749,8 @@ TASK_CAUSE_PHRASES = {
     "deep_self_review_error": "The deep self-review stopped on an error",
     # A helper the host could not start (agent_dispatch.executor_blocked_outcome): it never ran and spent nothing.
     "subagent_executor_unavailable": "This subagent could not start because its route was unavailable; it spent nothing",
+    "subagent_workspace_unprepared": "No start sent: working folder not prepared; nothing was spent",
+    "subagent_inputs_unprepared": "No start sent: input files not prepared; nothing was spent",
     "delegate_tools_invisible": "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     "delegate_visibility_unverified": "This subagent could not start because its tools could not be checked; it spent nothing",
     # #869: the provider-death rail's terminal words; the amount of retained text is

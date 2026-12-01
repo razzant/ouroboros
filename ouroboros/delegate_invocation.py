@@ -2,8 +2,9 @@
 
 The custody facade re-exports these readers; the chain oracle stays independent
 of the store reducer so imports and live publication can be compared directly.
-Projections keep FIRST request (including definite refusals), LAST STARTED and first
-request per operation/slot, ordered by outbox ordinal; import preserves completeness.
+Projections keep FIRST request (including definite refusals), LAST STARTED, the command state the
+read that first bound it validated (``bound_facts``) and first request per operation/slot, ordered by
+outbox ordinal; import preserves completeness.
 Legacy reads require the indexed original request and one provable start, otherwise
 legacy_gap, without chain replay. delegate_custody_current.rebuild repairs quiescent roots.
 Review reconciliation, producer validation, commit collection and session retries share
@@ -63,6 +64,8 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
         record["resume_decisions"] = decisions
     elif kind == STARTED:
         record.update(state="started", run_id=str(event.get("run_id") or ""), started_ordinal=ordinal)
+        if event.get("accepted_start_state") and not record.get("accepted_start_state"):  # the first binding read's
+            record["accepted_start_state"] = str(event["accepted_start_state"])
     elif kind in (START_UNSENT, START_FAILED) and event.get("definite") is True and record["state"] != "started":
         if not (kind == START_FAILED and event.get("pre_admission_rejected") is True
                 and (record["state"] != "pending" or not record.get("request") or record.get("resume_decisions"))):
@@ -120,6 +123,12 @@ def decision_facts(record):
 
 def handoff_facts(record):
     return {"handoff": record["handoff"]} if record.get("handoff") in (HANDOFF_UNSENT, HANDOFF_ENTERED) else {}
+
+
+def bound_facts(record):
+    """The command state the read that first bound this invocation validated (its lookup's ``state``, on the STARTED
+    row it wrote): that store's answer when it bound, neither custody's terminal record nor a settlement."""
+    return {"accepted_start_state": record["accepted_start_state"]} if record.get("accepted_start_state") else {}
 
 
 def reduce_event(txn, event: dict, ordinal: int) -> Optional[dict]:
@@ -182,7 +191,7 @@ def _answer(root, record: Optional[dict], request_facts) -> Optional[dict]:
     if not record.get("request"):
         return None  # A complete modern fold without REQUESTED has no invocation.
     return {**request_facts(root, record["request"]), **decision_facts(record), **handoff_facts(record),
-            "state": record["state"], "run_id": record["run_id"]}
+            "state": record["state"], "run_id": record["run_id"], **bound_facts(record)}
 
 
 def read(root, invocation_id: str, request_facts) -> Optional[dict]:
@@ -241,7 +250,7 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
 
         return invocation(drive_root, target, _request_facts)
     found: Optional[Dict[str, Any]] = None
-    state, run_id, handoff = "pending", "", ""
+    state, run_id, handoff, bound = "pending", "", "", {}
     for row in _unique_rows(rows):
         if str(row.get("invocation_id") or "") != target:
             continue
@@ -254,14 +263,14 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
         elif kind == START_RISK_ACCEPTED and found is not None and state == "pending":
             found.setdefault("resume_decisions", {})[row["resuming_task_id"]] = row["decision"]
         elif kind == STARTED:
-            state, run_id = "started", str(row.get("run_id") or "")
+            state, run_id, bound = "started", str(row.get("run_id") or ""), bound or bound_facts(row)
         elif kind in (START_UNSENT, START_FAILED) and row.get("definite") is True and state != "started":
             if not (kind == START_FAILED and row.get("pre_admission_rejected") is True
                     and (state != "pending" or found is None or found.get("resume_decisions"))):
                 state = "failed_definite"
     if found is None:
         return None
-    return {**found, **({"handoff": handoff} if handoff else {}), "state": state, "run_id": run_id}
+    return {**found, **({"handoff": handoff} if handoff else {}), "state": state, "run_id": run_id, **bound}
 
 
 def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:

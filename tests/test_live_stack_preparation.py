@@ -95,17 +95,36 @@ def test_accepted_microphone_bytes_cross_a_prepared_handoff_exactly(host_world, 
     """Host, driver, gateway and native adapter over a loopback wire; the page and the provider are Python doubles.
     Both engines take 24 kHz PCM, so every accepted sample must be on one provider socket, in order: the old one,
     or its successor once that declared Ready."""
+    run = handed_over_microphone(host_world, monkeypatch, engine)
+    assert run.result[1]['execution_status'] == 'ok', run.result
+
+
+@pytest.mark.parametrize('engine', ['openai'])
+def test_a_microphone_chunk_lost_mid_stream_fails_the_handoff_comparison(host_world, monkeypatch, engine):
+    """The loss direction of the comparison above: one mixed chunk written to no socket keeps the streams unequal."""
+    with pytest.raises(AssertionError, match='accepted bytes reached a provider socket'):
+        handed_over_microphone(host_world, monkeypatch, engine, drop_one=True, settle_s=20)
+
+
+def handed_over_microphone(host_world, monkeypatch, engine, *, drop_one=False, settle_s=120):
     from ouroboros.call_peers import LiveCallHub
     from ouroboros.live_connections import PreparedConnection
     from tests import _live_stack
-    accepted = bytearray()
-    receive, adopt = LiveCallHub.receive_audio, PreparedConnection._adopt
+    accepted, dropped = bytearray(), []
+    receive, adopt, mix = LiveCallHub.receive_audio, PreparedConnection._adopt, LiveCallHub._mix
 
     def accepting(hub, peer_id, frame):
         taken = receive(hub, peer_id, frame)
         if taken:
             accepted.extend(frame.pcm)
         return taken
+
+    def mixing(hub):
+        out = mix(hub)
+        if drop_one and out is not None and not dropped and len(accepted) > 9600 * 2:
+            dropped.append(out)  # a product-side loss: one taken chunk written to no socket
+            return None
+        return out
 
     def buffered(hub):
         with hub._condition:
@@ -120,11 +139,14 @@ def test_accepted_microphone_bytes_cross_a_prepared_handoff_exactly(host_world, 
         return await adopt(lease)
 
     monkeypatch.setattr(LiveCallHub, 'receive_audio', accepting)
+    monkeypatch.setattr(LiveCallHub, '_mix', mixing)
     monkeypatch.setattr(PreparedConnection, '_adopt', adopt_behind_a_backlog)
     monkeypatch.setattr(_live_stack, 'Page', ExactPage)
+    held = {}
 
     async def scenario():
         async with stack(host_world, monkeypatch, engine) as run:
+            held['run'] = run
             first = run.wire
             await run.wait(lambda: len(first.audio) >= 9600)
             await request(run)
@@ -132,15 +154,18 @@ def test_accepted_microphone_bytes_cross_a_prepared_handoff_exactly(host_world, 
             second = run.wire
             await run.wait(lambda: len(second.audio) >= 9600)
             run.page.recording = False
-            await run.wait(lambda: bytes(second.audio[-960:]) == bytes(accepted[-960:]))
+            delivered = lambda: bytes(first.audio) + bytes(second.audio)
+            # A frame the gateway retained under backpressure, or one still queued from the page, is accepted after any
+            # tail the test could name: compare the whole stream, which a lost chunk keeps unequal forever.
+            try:
+                await run.wait(lambda: delivered() == bytes(accepted), timeout=settle_s)
+            except AssertionError:
+                raise AssertionError(f'{len(delivered())} of {len(accepted)} accepted bytes reached a provider socket') from None
             assert first is not second and len(run.provider.connections) == 2
-            delivered = bytes(first.audio) + bytes(second.audio)
-            assert delivered == bytes(accepted), (
-                f'{len(delivered)} of {len(accepted)} accepted bytes reached a provider socket')
             assert run.host.hub.input_audio_evidence()['dropped_samples'] == 0
             assert not any('may not have been heard' in str(row) for row in run.host.messages)
-        assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
+    return held['run']
 
 
 def test_owner_says_stays_on_the_serving_socket_when_a_successor_is_accepted(tmp_path):
@@ -182,7 +207,9 @@ def test_owner_says_stays_on_the_serving_socket_when_a_successor_is_accepted(tmp
 
 
 @pytest.mark.parametrize('engine,thinking', chosen_rows(ROUTES, 0, 1, 3))
-def test_failed_preparation_falls_back_to_one_sequential_fit(host_world, monkeypatch, engine, thinking):
+def test_a_failed_preparation_leaves_the_incumbent_serving_and_opens_nothing_more(host_world, monkeypatch, engine, thinking):
+    """The candidate's own setup is closed by its engine while the incumbent serves: the candidate is settled, the
+    incumbent answers on, and nothing else opens until something changes (no sequential fallback on a live socket)."""
     async def scenario():
         original = NativeWire.send
         async def fail_second(wire, raw):
@@ -192,12 +219,19 @@ def test_failed_preparation_falls_back_to_one_sequential_fit(host_world, monkeyp
             return await original(wire, raw)
         monkeypatch.setattr(NativeWire, 'send', fail_second)
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
+            first = run.wire
             await request(run)
-            await run.wait(lambda: len(run.provider.connections) == 3 and run.host.connection_number == 3)
+            await run.wait(lambda: len(run.provider.connections) == 2 and run.call.preparing is None
+                           and not run.call.renewing)
             await run.quiet()
             run.provider.script.append(('say', 'Conversation after failed preparation.'))
-            await run.owner_says('Owner still here after setup restart.')
+            before = len(first.audio)  # the incumbent's wire (run.wire names the failed candidate's)
+            first.input_start('owner-after-failed-preparation')
+            await run.wait(lambda: len(first.audio) >= before + 960)
+            first.input_end('owner-after-failed-preparation', 'Owner still here after setup restart.')
+            await run.wait(lambda: 'Conversation after failed preparation.' in first.spoken)
             await run.quiet()
+            assert len(run.provider.connections) == 2 and run.host.connection_number == 1 and run.call.session is not None
             assert sum(s == 'Synthetic greeting heard.' for w in run.provider.connections for s in w.spoken) == 1
         assert run.result[1]['execution_status'] == 'ok', run.result
         assert all(w.closed for w in run.provider.connections)
@@ -283,7 +317,7 @@ def test_catchup_does_not_offer_its_own_speech_but_pending_mail_is_answered(host
 
 
 @pytest.mark.parametrize('engine,thinking', chosen_rows(ROUTES, 0, 1, 3))
-def test_prepared_socket_lost_before_catchup_falls_back_without_losing_words(host_world, monkeypatch, engine, thinking):
+def test_prepared_socket_lost_before_catchup_leaves_the_incumbent_with_the_words(host_world, monkeypatch, engine, thinking):
     async def scenario():
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
             old = run.wire
@@ -294,10 +328,14 @@ def test_prepared_socket_lost_before_catchup_falls_back_without_losing_words(hos
             await run.wire.websocket.close(code=1012, reason='synthetic prepared transport loss')
             run.provider.script.append(('say', 'Answer before the prepared socket failed.'))
             old.input_end('held-owner', 'Exact words arriving after the prepared fit.')
-            await run.wait(lambda: run.host.connection_number == 3)
+            await run.wait(lambda: 'Answer before the prepared socket failed.' in old.spoken)
             await run.quiet()
-            assert any('Exact words arriving after the prepared fit.' in str(v) for v in run.wire.sent)
-            assert sum('Exact words arriving after the prepared fit.' in str(r) for r in run.transcript()) == 1
+            assert run.host.connection_number == 1 and len(run.provider.connections) == 2, 'the live incumbent kept serving'
+            # The caption's row reaches the dialogue store on its own writer, after the answer: wait for it to exist,
+            # then require exactly one (neither lost nor doubled).
+            words = lambda: sum('Exact words arriving after the prepared fit.' in str(r) for r in run.transcript())
+            await run.wait(lambda: words() >= 1)
+            assert words() == 1
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 

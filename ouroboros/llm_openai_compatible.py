@@ -116,6 +116,45 @@ def _tailnet_host(base_url: str) -> bool:
     return host.endswith(".ts.net")
 
 
+def local_endpoint(model: str, use_local: bool = False) -> str:
+    """The address of the person's own model a call on ``(model, use_local)`` reaches, else ``""``.
+
+    The built-in model's one server, which every local call queues on (``model_concurrency.built_in_route``), or the
+    server ``local_server_route`` takes for the person's own (llama.cpp, vLLM, SGLang, or Ollama, which is discovered
+    only at such an address), spelled as the wire evidence names an endpoint. Calls with one address share that
+    model; a route that does not resolve has none."""
+    from ouroboros.request_wire_contract import normalize_endpoint
+
+    if use_local:
+        from ouroboros.model_concurrency import built_in_route
+
+        return normalize_endpoint(built_in_route()["base_url"])
+    try:
+        from ouroboros.llm_routing import resolve_target
+
+        target = resolve_target(model)
+    except Exception:
+        return ""
+    return normalize_endpoint(target.get("base_url")) if local_server_route(target) else ""
+
+
+def service_call_effort(model: str, use_local: bool = False) -> str:
+    """The reasoning a host service call asks (project naming, UI translation, semantic dedup, verdict extraction):
+    ``none`` on the person's own model (``local_endpoint``), whose reasoning holds the slot their work waits on
+    (council 28.11: a local 9B spent a name's whole 256 tokens reasoning and held the slot 6.2 s), ``low`` elsewhere.
+    Safety and the memory draft keep ``low`` until their own comparison of verdicts and kept facts."""
+    return "none" if local_endpoint(model, use_local) else "low"
+
+
+SERVICE_EFFORT = "service"  # a service call's effort: ``service_call_effort`` of the route its attempt finally takes
+
+
+def resolve_service_effort(effort: Any, model: str, use_local: bool) -> Any:
+    """``service_call_effort`` for ``SERVICE_EFFORT``, on the route an attempt is finally sent on (``LLMClient.chat``:
+    after a Light override or a model change); any other effort, an explicit one, passes unchanged."""
+    return service_call_effort(model, use_local) if effort == SERVICE_EFFORT else effort
+
+
 def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """This route's send copy of a declared leading system message, for its builder and its fit alike.
 
@@ -280,6 +319,10 @@ class _OpenAICompatibleLaneMixin:
                 # exact route's own rejection, requested and sent kept apart.
                 # DeepSeek, MiniMax and Z.ai keep their sourced projections below.
                 kwargs["reasoning_effort"] = requested_effort
+                if local_server_route(target):
+                    from ouroboros.llm_local import carry_template_effort
+
+                    carry_template_effort(kwargs, requested_effort)
             elif provider == "minimax":
                 # Exact Flash only; omitting none would serve max. Reuse the
                 # requested/applied disclosure, including clearing a stale note.

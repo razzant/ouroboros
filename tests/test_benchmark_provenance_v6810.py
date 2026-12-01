@@ -168,6 +168,10 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     # mirrors that tuple — changing the provenance of an already-reported result to
     # describe a code that cannot appear in it.
     "subagent_executor_unavailable": (False, "agent.py executor_blocked_outcome; a subagent terminal, never a trial's"),
+    # The same unrun subagent terminal when the host could not prepare the child's working folder, or its input files
+    # (nothing sent).
+    "subagent_workspace_unprepared": (False, "agent_dispatch.py executor_blocked_outcome; a subagent terminal, never a trial's"),
+    "subagent_inputs_unprepared": (False, "agent_dispatch.py executor_blocked_outcome; a subagent terminal, never a trial's"),
     # Q1A preflight (2026-08-10 amendments): an explicit harness pin whose child toolset
     # hides the delegate verbs ends the CHILD unrun before any LLM spend — the same
     # subagent-terminal class as subagent_executor_unavailable, never a trial's code.

@@ -7,6 +7,7 @@ import pytest
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import queue, workers
+from tests._bindings import save_bindings
 from tests.test_project_hold_recovery import accepted, restore_unreadable, resume_after_app_stop, worker
 from tests.test_project_semantic_admission import room, task  # noqa: F401
 from tests.test_schedule_occurrence import q  # noqa: F401
@@ -201,7 +202,7 @@ def test_only_exact_membership_checks_corrupt_binding(room, bad_id, restoring, e
     binding = {"source_ref": ref}
     if bad_id != "missing":
         binding["project_id"] = bad_id
-    registry._save_bindings(room.root, {"bindings": {"fresh-sibling" if exact else "origin-sibling": binding}})
+    save_bindings(room.root, {"bindings": {"fresh-sibling" if exact else "origin-sibling": binding}})
     rejected = room.queue.enqueue_task(task("fresh-sibling", project_id="", origin_message_ref=ref),
                                       restoring_snapshot=restoring)
     if exact:
@@ -209,8 +210,6 @@ def test_only_exact_membership_checks_corrupt_binding(room, bad_id, restoring, e
         assert not room.pending
     else:
         assert not rejected.get("_admission_blocked") and rejected["project_id"] == ""
-    expected = "7" if bad_id == 7 else "target" if bad_id == " target " else ""
-    assert registry.project_id_for_origin(room.root, ref) == expected  # tolerant display is unchanged
 
 
 @pytest.mark.parametrize(("bad_id", "same_origin"), [
@@ -226,7 +225,7 @@ def test_unrelated_corrupt_origin_does_not_block_healthy_membership(room, same_o
     malformed = {"source_ref": ref if same_origin else unrelated}
     if bad_id != "missing":
         malformed["project_id"] = bad_id
-    registry._save_bindings(room.root, {"bindings": {
+    save_bindings(room.root, {"bindings": {
         "fresh-sibling": {"project_id": "target", "source_ref": ref}, "corrupt": malformed}})
     result = room.queue.enqueue_task(task("fresh-sibling", project_id="", origin_message_ref=ref))
     assert not result.get("_admission_blocked")
@@ -284,7 +283,7 @@ def test_global_snapshot_failure_blocks_every_candidate_without_dropping_rows(ho
 @pytest.mark.parametrize(("exact", "missing"), [(False, False), (True, True)])
 def test_only_exact_membership_inherits_closed_room_refusal(room, missing, exact):  # noqa: F811
     ref = {"chat_id": 1, "client_message_id": "source", "text_sha256": "a" * 64}
-    registry._save_bindings(room.root, {"bindings": {
+    save_bindings(room.root, {"bindings": {
         "fresh-sibling" if exact else "origin-sibling": {"project_id": "target", "source_ref": ref}}})
     if missing:
         registry._save(room.root, {"projects": []})

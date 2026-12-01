@@ -784,6 +784,10 @@ test('the tab shown again and the socket reopened are each read once, for the li
         emit('extension_lifecycle', { action: 'enable', skill: 'example' });
         await quiet();
         assert.equal(listings(), arrived + 3, 'hints of one burst share a read');
+
+        emit('extension_lifecycle', { skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
+        await quiet();
+        assert.equal(listings(), arrived + 3, 'a place notice reads no listing');
     } finally {
         env.document.hidden = false;
         controls.destroy();

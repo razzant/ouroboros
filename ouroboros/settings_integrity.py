@@ -326,6 +326,7 @@ def runtime_environ() -> dict[str, str]:
 
 def _actor_project(scope: tuple[Path, Mapping], *, scheduled_room: bool = False) -> str:
     """Current room from lineage or admitted facts, never a working directory."""
+    from ouroboros.contracts.chat_id_policy import is_project_chat_id
     from ouroboros.project_admission import reserved_project_for_chat
     from ouroboros.projects_registry import RoomResolver, get_reserved_project
 
@@ -338,7 +339,9 @@ def _actor_project(scope: tuple[Path, Mapping], *, scheduled_room: bool = False)
     project = get_reserved_project(root, actor.get("project_id"), strict=True)
     if project:
         return project["id"]
-    return reserved_project_for_chat(root, actor["chat_id"]).get("id", "") if actor.get("chat_id") else ""
+    # A chat outside the Project range names no Project room (``is_project_chat_id``): no registry read, and with it no
+    # read of the bindings that prove a missing registry's history, in a turn's unstarted preparation.
+    return reserved_project_for_chat(root, actor["chat_id"]).get("id", "") if is_project_chat_id(actor.get("chat_id")) else ""
 
 
 def _with_cognition(snapshot: TaskSettingsSnapshot, cognition: Mapping) -> TaskSettingsSnapshot:

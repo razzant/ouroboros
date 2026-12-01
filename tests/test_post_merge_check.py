@@ -1769,18 +1769,78 @@ def test_route_collects_unselected_owed_ids_without_retiring_a_reported_skip(tmp
 
 
 @pytest.mark.parametrize("ran", ["one of two", "both"])
-def test_a_recheck_never_passes_a_public_id_that_names_several_tests(tmp_path, ran):
+@pytest.mark.parametrize("breach", [False, True])
+def test_a_recheck_never_passes_or_xfails_a_public_id_that_names_several_tests(tmp_path, monkeypatch, ran, breach):
     """`--ci-listed` keeps every test whose public id it lists, so two raw parameters that redact to one id both run. Their
     phases and selected entries pool under that id: one whole instance (the session stopped before the other) would pass
-    it. The recheck leaves such an id unknown, and a unique id beside it still passes."""
+    it — and two instances that each failed as their xfail marker expects (an executed #3695 breach) would xfail it. The
+    recheck leaves such an id unknown either way, and a unique id beside it still answers for itself."""
     masked, unique = "tests/t.py::test_name[redacted]", "tests/t.py::test_other"
+    whole = (lambda nodeid: _whole(nodeid, _xfail(nodeid))) if breach else _whole
 
     def run(args, directory):
-        rows = [*_whole(masked), *([] if ran == "one of two" else _whole(masked)), *_whole(unique)]
-        _results(directory, rows, selected=[masked, masked, unique], exit_code=2 if ran == "one of two" else 0)
+        rows = [*whole(masked), *([] if ran == "one of two" else whole(masked)), *whole(unique)]
+        return _identified(directory, rows, selected=[masked, masked, unique], exit_code=2 if ran == "one of two" else 0)
 
-    found = pmc.recheck_ids([masked, unique], tmp_path, read_source=dict.fromkeys(["tests/t.py"], "").get, run=run)
-    assert found == {masked: "unknown", unique: "passed"}
+    monkeypatch.setattr(pmc, "_git", lambda *_: HEAD)
+    found = pmc.recheck_ids([masked, unique], tmp_path, head=HEAD, system="linux", run_id="77", attempt="1",
+                            read_source=lambda _: "", run=run, retire_xfail=True)
+    assert found == {masked: "unknown", unique: "xfailed" if breach else "passed"}
+
+
+@pytest.mark.parametrize("source", ["stale export", "journal only", "wrapper disagrees", "boolean exit",
+                                    "other sha", "other OS", "other run", "other attempt", "other checkout",
+                                    "missing identity", "terminal export"])
+def test_only_a_fresh_terminal_recheck_can_retire_an_exact_xfail(tmp_path, monkeypatch, source):
+    group, passed, renamed = (f"tests/t.py::test_{name}" for name in ("param", "other", "renamed"))
+    breach = group + "[1]"
+    rows = _whole(breach, _xfail(breach)) + _whole(passed)
+    path, checkouts = tmp_path / "results.json", []
+
+    def checkout(*args):
+        assert args == ("rev-parse", "--verify", "HEAD")
+        checkouts.append(args)
+        return "e" * 40 if source == "other checkout" else HEAD
+
+    def export(directory):
+        _identified(directory, rows, selected=[breach, passed], **{
+            "other sha": {"sha": "e" * 40}, "other OS": {"platform": "Windows"},
+            "other run": {"run_id": "78"}, "other attempt": {"attempt": "2"},
+        }.get(source, {}))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["listed"] = {"unmatched": [renamed]}
+        if source == "missing identity":
+            del data["github"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    monkeypatch.setattr(pmc, "_git", checkout)
+    if source == "stale export":
+        export(tmp_path)
+
+    def run(args, directory):
+        if source == "journal only":
+            (directory / "events.jsonl").write_text(
+                "".join(json.dumps({**row, "event": "report"}) + "\n" for row in rows) + "{", encoding="utf-8")
+        elif source != "stale export":
+            export(directory)
+        return {"wrapper disagrees": 2, "boolean exit": False}.get(source, 0)
+
+    assert pmc.recheck_ids([breach, group, passed, renamed], tmp_path, head=HEAD, system="linux", run_id="77",
+                           attempt="1", read_source=lambda _: "", run=run, retire_xfail=True) == {
+        breach: "xfailed" if source == "terminal export" else "unknown", group: "unknown",
+        passed: "unknown" if source == "journal only" else "passed",
+        renamed: "unknown" if source == "journal only" else "absent"}
+    assert len(checkouts) == int(source in ("terminal export", "other checkout"))
+
+
+def test_a_recheck_keeps_an_id_with_two_parent_calls_even_when_setup_selection_and_teardown_are_unique(tmp_path, monkeypatch):
+    repeated, unique, passed = (f"tests/t.py::test_{name}" for name in ("repeat", "breach", "passed"))
+    rows = [*_whole(repeated, _xfail(repeated)), _row(repeated), *_whole(unique, _xfail(unique)), *_whole(passed)]
+    monkeypatch.setattr(pmc, "_git", lambda *_: HEAD)
+    assert pmc.recheck_ids([repeated, unique, passed], tmp_path, head=HEAD, system="linux", run_id="77", attempt="1",
+                           read_source=lambda _: "", retire_xfail=True,
+                           run=lambda _, directory: _identified(directory, rows, selected=[repeated, unique, passed])) == {
+        repeated: "unknown", unique: "xfailed", passed: "passed"}
 
 
 def test_the_head_picks_the_module_a_recheck_starts_from_so_a_slow_red_front_holds_back_no_fixed_tail(tmp_path):
@@ -1894,14 +1954,23 @@ def test_the_runner_final_inventory_failure_is_not_a_green_selected_run(tmp_path
 
 
 def _identified(directory, reports, *, sha=HEAD, run_id="77", platform="Linux", collection=(), selected=None,
-                collected=None):
+                collected=None, exit_code=None, attempt="1", session=None, skips=None):
     """A selected pass's export as tests/ci_evidence.py writes it: its reports with the run and system it names. The pass in
     one process (the serial one) names its selection; an xdist controller (the parallel one) names none and exports
     `collected`, the count of every test its workers collected, those it never saw report included."""
-    _results(directory, reports, collection=collection, selected=selected, collected=collected)
+    status = _results(directory, reports, collection=collection, selected=selected, collected=collected,
+                      exit_code=exit_code, skips=skips)
     data = json.loads((Path(directory) / "results.json").read_text(encoding="utf-8"))
-    data.update(github={"sha": sha, "run_id": run_id, "run_attempt": "1"}, environment={"platform": platform})
+    data.update(github={"sha": sha, "run_id": run_id, "run_attempt": attempt}, environment={"platform": platform})
+    if session is not None:
+        data["session"] = session
     (Path(directory) / "results.json").write_text(json.dumps(data), encoding="utf-8")
+    return status
+
+
+def _bound_inventory(label, ids, code, **changes):
+    return {"session": label, "collection_reports": 1, "expected": ids, "executed": ids,
+            "exitcode": code, **({} if ids else {"collectors": []}), **changes}
 
 
 def test_only_tests_this_run_passed_whole_at_its_head_on_its_system_spare_a_recheck(tmp_path):
@@ -1909,28 +1978,31 @@ def test_only_tests_this_run_passed_whole_at_its_head_on_its_system_spare_a_rech
            "tests/t.py::test_breach", "tests/t.py::test_not_selected", "tests/t.py::test_torn", "tests/u.py",
            "tests/u.py::test_whole", "tests/b.py::test_b", "tests/t.py::test_param",
            "tests/test_post_merge_check.py::test_of_a_module_these_passes_did_not_run", "tests/gone.py::test_x"]
-    _selection(tmp_path)
+    _selection(tmp_path, parallel="failure")
     # The parallel pass is xdist: its controller names no selection and counts every test its workers collected, each
     # reported as the producer writes it (a red and a skip with their setup and teardown). The serial pass runs in one
     # process and names its selection, a test it left without its teardown included.
     parallel = [*_whole(ids[0]), *_whole(ids[1], _row(ids[1], "failed")), _row(ids[2], "skipped", "setup"),
                 _row(ids[2], phase="teardown"), *_whole(ids[4], _xfail(ids[4])), *_whole(ids[8]),
                 *_whole("tests/t.py::test_param[1]")]
-    _identified(tmp_path / "parallel", parallel, collection=["tests/b.py"])
+    _identified(tmp_path / "parallel", parallel, collection=["tests/b.py"], exit_code=1)
     _identified(tmp_path / "serial", [*_whole(ids[3]), *_whole(ids[9]), _row(ids[6], phase="setup"), _row(ids[6])],
                 selected=[ids[3], ids[9], ids[6]])
     # Kept without a recheck: an id whose own report was no whole pass (a failure, even one its retry passed, a skip,
-    # an xfail, a test without its teardown, a test of a module that did not collect in another pass) and a test of a
-    # module these passes ran nothing of, while its file exists. Left for the recheck: a test, module or function id
-    # without a report in a module they ran, and a test whose file is gone.
-    kept = dict.fromkeys([ids[1], ids[2], ids[4], ids[6], ids[9], ids[11]], "kept")
-    assert pmc.same_run_verdicts(tmp_path, ids, head=HEAD, system="linux", run_id="77") == {
-        ids[0]: "passed", ids[3]: "passed", ids[8]: "passed", **kept}
+    # a test without its teardown, a test of a module that did not collect in another pass) and a test of a
+    # module these passes ran nothing of, while its file exists. An executed xfail (#3695) can retire its red separately
+    # from a pass, but not here: the other pass does not account for every test it collected.
+    # Left for the recheck: a test, module or function id without a report in a module they ran, and a test whose
+    # file is gone.
+    kept = dict.fromkeys([ids[1], ids[2], ids[6], ids[9], ids[11]], "kept")
+    assert pmc.same_run_verdicts(tmp_path, ids, head=HEAD, system="linux", run_id="77", attempt="1") == {
+        ids[0]: "passed", ids[3]: "passed", ids[8]: "passed", ids[4]: "kept", **kept}
+    assert pmc.same_run_verdicts(tmp_path, ids, head=HEAD, system="linux", run_id="77", attempt="2") == {ids[11]: "kept"}
     # The same controller counting a test it never saw report (a worker lost before its setup) can no longer say that a whole
     # pass of its was one test's: what it reported stays owed, and the serial pass still passes its own.
-    _identified(tmp_path / "parallel", parallel, collection=["tests/b.py"], collected=7)
-    assert pmc.same_run_verdicts(tmp_path, ids, head=HEAD, system="linux", run_id="77") == {
-        ids[3]: "passed", ids[0]: "kept", ids[8]: "kept", **kept}
+    _identified(tmp_path / "parallel", parallel, collection=["tests/b.py"], collected=7, exit_code=1)
+    assert pmc.same_run_verdicts(tmp_path, ids, head=HEAD, system="linux", run_id="77", attempt="1") == {
+        ids[3]: "passed", ids[0]: "kept", ids[8]: "kept", ids[4]: "kept", **kept}
     for other in ({"sha": "e" * 40}, {"run_id": "78"}, {"platform": "Windows"}):
         _identified(tmp_path / "parallel", _whole(ids[0]), **other)
         _identified(tmp_path / "serial", _whole(ids[3]), **other)
@@ -1941,6 +2013,135 @@ def test_only_tests_this_run_passed_whole_at_its_head_on_its_system_spare_a_rech
         (tmp_path / label / "events.jsonl").write_text(json.dumps(
             {"event": "report", "nodeid": ids[0], "phase": "call", "outcome": "passed"}) + "\n", encoding="utf-8")
     assert pmc.same_run_verdicts(tmp_path, ids, head=HEAD, system="linux", run_id="77") == {ids[11]: "kept"}
+
+
+def test_same_run_xfail_checks_terminal_inventory_and_keeps_cross_lane_conflicts(tmp_path):
+    ok, repeat, conflict, present, red = (f"tests/t.py::test_{name}" for name in ("ok", "repeat", "conflict", "pass", "red"))
+    rows = [*_whole(ok, _xfail(ok)), *_whole(repeat, _xfail(repeat)), *_whole(repeat), *_whole(conflict, _xfail(conflict))]
+    _identified(tmp_path / "serial", _whole(conflict) + _whole(present), selected=[conflict, present], session="serial")
+
+    def settle(code, *, outcome="failure", inventory=None, run_id="77", attempt="1"):
+        tail = [red] if code == 1 else []
+        raw = [ok, repeat + "[one]", repeat + "[two]", conflict, *tail]
+        _selection(tmp_path, parallel=outcome, inventory={
+            "parallel": _bound_inventory("parallel", raw, code, **(inventory or {})),
+            "serial": _bound_inventory("serial", [conflict, present], 0),
+        })
+        _identified(tmp_path / "parallel", rows + (_whole(red, _row(red, "failed")) if code == 1 else []),
+                    collected=len(raw), exit_code=code, session="parallel")
+        return pmc.same_run_verdicts(tmp_path, [ok, repeat, conflict, present], head=HEAD,
+                                     system="linux", run_id=run_id, attempt=attempt)
+
+    kept = {ok: "kept", repeat: "kept", conflict: "kept", present: "passed"}
+    assert settle(1) == {**kept, ok: "xfailed"}  # an unrelated red must not suppress the named XFAIL
+    assert settle(1, run_id="") == kept and settle(1, attempt="") == kept
+    assert settle(1, inventory={"problem": "runner exit 2 disagrees with pytest exit 1"}) == kept
+    assert settle(1, inventory={"exitcode": 0}) == kept
+    assert settle(0) == kept  # a red wrapper outcome alone cannot authenticate a green pytest export
+    assert settle(0, outcome="success", inventory={"exitcode": False}) == kept
+    assert settle(0, outcome="success") == {**kept, ok: "xfailed"}
+
+
+@pytest.mark.parametrize("other_pass", ["red", "empty", "duplicate", "both xfail", "unexecuted duplicate",
+                                       "missing", "interrupted journal", "old head", "old attempt", "wrong session"])
+def test_same_run_xfail_requires_one_public_id_across_both_passes(tmp_path, other_pass):
+    shared, honest, red = (f"tests/t.py::test_{name}" for name in ("case[redacted]", "honest", "red"))
+    # Serial has its complete public selection. Parallel is xdist: only counts and reports are public.
+    serial_raw = ["tests/t.py::test_case[fixture-a]", honest]
+    _identified(tmp_path / "serial", [*_whole(shared, _xfail(shared)), *_whole(honest, _xfail(honest))],
+                selected=[shared, honest], session="serial")
+    parallel = tmp_path / "parallel"
+    inventory = {"serial": _bound_inventory("serial", serial_raw, 0)}
+    outcome = "skipped"
+    if other_pass == "interrupted journal":
+        parallel.mkdir()
+        (parallel / "events.jsonl").write_text(json.dumps({"event": "start", "nodeid": red}) + "\n", encoding="utf-8")
+    elif other_pass == "both xfail":
+        outcome = "success"
+        inventory["parallel"] = _bound_inventory("parallel", ["tests/t.py::test_case[fixture-b]"], 0)
+        _identified(parallel, _whole(shared, _xfail(shared)), session="parallel")
+    elif other_pass != "missing":
+        empty = other_pass == "empty"
+        code, outcome = (5, "success") if empty else (1, "failure")
+        rows, raw = ([], []) if empty else (_whole(red, _row(red, "failed")), [red])
+        if other_pass in ("duplicate", "unexecuted duplicate"):
+            raw.append("tests/t.py::test_case[fixture-b]")
+        problem = {}
+        if other_pass == "duplicate":
+            rows += _whole(shared)
+        elif other_pass == "unexecuted duplicate":
+            problem = {"problem": "expected and executed test ids differ (missing or duplicate execution)", "executed": [red]}
+        inventory["parallel"] = _bound_inventory("parallel", raw, code, **problem)
+        _identified(parallel, rows, collected=len(raw), exit_code=code,
+                    sha="e" * 40 if other_pass == "old head" else HEAD, attempt="2" if other_pass == "old attempt" else "1",
+                    session="previous-session" if other_pass == "wrong session" else "parallel")
+    _selection(tmp_path, parallel=outcome, inventory=inventory)
+    assert pmc.same_run_verdicts(tmp_path, [shared, honest, red], head=HEAD, system="linux", run_id="77", attempt="1") == {
+        shared: "xfailed" if other_pass in ("red", "empty") else "kept",
+        honest: "xfailed" if other_pass in ("red", "empty", "duplicate", "both xfail") else "kept",
+        **({red: "kept"} if other_pass in ("red", "duplicate", "unexecuted duplicate") else {}),
+    }
+
+
+@pytest.mark.parametrize("scope", ["tests/t.py", "tests/t.py::TestK"])
+@pytest.mark.parametrize("source,opposite", [("parallel", "serial"), ("serial", "parallel")])
+def test_same_run_xfail_keeps_only_ids_under_an_opposite_skipped_collector(tmp_path, scope, source, opposite):
+    blocked = "tests/t.py::TestK::test_breach"
+    passed = "tests/t.py::TestK::test_pass"
+    honest = "tests/t_sibling.py::test_breach"
+    sibling = "tests/u.py::test_other"
+    ids = [blocked, passed, honest]
+    _selection(tmp_path, inventory={source: _bound_inventory(source, ids, 0),
+                                    opposite: _bound_inventory(opposite, [sibling], 0, collectors=["skipped"])})
+    _identified(tmp_path / source, [*_whole(blocked, _xfail(blocked)), *_whole(passed), *_whole(honest, _xfail(honest))],
+                selected=ids if source == "serial" else None, session=source)
+    _identified(tmp_path / opposite, _whole(sibling), selected=[sibling] if opposite == "serial" else None,
+                session=opposite, skips=[scope])
+    assert pmc.same_run_verdicts(tmp_path, [*ids, sibling], head=HEAD, system="linux", run_id="77", attempt="1") == {
+        blocked: "kept", passed: "passed", honest: "xfailed", sibling: "passed",
+    }
+
+
+@pytest.mark.parametrize("ambient", [None, "1"])
+@pytest.mark.parametrize("recheck_attempt", ["1", "2"])
+def test_route_uses_its_attempt_not_the_environment_for_selected_xfails(tmp_path, monkeypatch, ambient, recheck_attempt):
+    from types import SimpleNamespace
+
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    old, current = (f"tests/t.py::test_{name}" for name in ("old", "current"))
+    _selection(tmp_path, inventory={"parallel": _bound_inventory("parallel", [], 5),
+                                    "serial": _bound_inventory("serial", [current], 0)})
+    _identified(tmp_path / "parallel", [], exit_code=5, attempt="2", session="parallel")
+    _identified(tmp_path / "serial", _whole(current, _xfail(current)), selected=[current], attempt="2", session="serial")
+    github = FakeGitHub(label=True, issues=[tracking_issue(5, {"os": "linux", "kind": "unattributed", "ids": [old, current]})])
+    monkeypatch.setattr(github, "get", lambda path: {"object": {"sha": HEAD}} if path.startswith("git/ref/heads/") else {})
+    monkeypatch.setattr(github, "handoff_json", lambda *_: None, raising=False)
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: github)
+    monkeypatch.setattr(pmc, "prior_window", lambda *_, **__: SimpleNamespace(awaiting={}, unread=False, gaps=[]))
+    monkeypatch.setattr(pmc, "working_source", lambda _: "")
+    monkeypatch.setattr(pmc, "_git", lambda *_: HEAD)  # the route's actual checkout agrees with --head
+
+    def run_recheck(_, directory):
+        return _identified(directory, _whole(old, _xfail(old)), selected=[old], attempt=recheck_attempt)
+
+    recheck = pmc.recheck_ids
+    monkeypatch.setattr(pmc, "recheck_ids", lambda ids, directory, **kw: recheck(
+        ids, directory, run=run_recheck, read_source=pmc.working_source, **kw))
+    for key in ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_REPOSITORY", "GH_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    if ambient is not None:
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", ambient)
+    assert pmc.main(["route", "--evidence-dir", str(tmp_path), "--head", HEAD, "--run-url", "run/77", "--attempt", "2"]) == 0
+    record = json.loads((tmp_path / "routing.json").read_text(encoding="utf-8"))
+    assert record["same_run"] == {current: "xfailed"}
+    if recheck_attempt == "2":
+        assert record["rechecked"] == {old: "xfailed"}
+        assert record["closed"] == [5] and not record["narrowed"]
+    else:
+        assert record["rechecked"] == {old: "unknown"}
+        assert record["narrowed"] == [{"issue": 5, "ids": [current]}] and not record["closed"]
 
 
 @pytest.mark.parametrize("shape,ran", [("serial", "one of two"), ("serial", "both"), ("xdist", "one of two"),
@@ -1964,9 +2165,9 @@ def test_a_public_id_that_several_tests_share_is_never_passed_by_the_same_run_re
         rows, counted = [*_whole(shared), *_whole(red, _row(red, "failed")), *_whole(unique)], [shared, red, unique]
     _selection(tmp_path)
     if shape == "serial":  # one process: the export names its selection
-        _identified(tmp_path / "serial", rows, platform="Windows", selected=counted)
+        assert _identified(tmp_path / "serial", rows, platform="Windows", selected=counted) == 1
     else:  # xdist: the controller names none and counts what its workers collected
-        _identified(tmp_path / "parallel", rows, platform="Windows", collected=len(counted))
+        assert _identified(tmp_path / "parallel", rows, platform="Windows", collected=len(counted)) == 1
     passed = {("xdist", "one of two"): set(), ("xdist", "one test per id"): {shared, unique}}.get((shape, ran), {unique})
     ids = [shared, red, unique]
     expected = {node: "passed" if node in passed else "kept" for node in ids}
@@ -2030,7 +2231,7 @@ def test_a_rerun_inherits_the_failed_attempt_and_only_the_branch_tip_retires_iss
     monkeypatch.setenv("GITHUB_RUN_ID", "7")
     rows = _whole(first) + [_row(second, "skipped", "setup"), _row(second, phase="teardown")]
     _selection(tmp_path, reports={"parallel": rows})
-    _identified(tmp_path / "parallel", rows, run_id="7", platform="Windows")
+    _identified(tmp_path / "parallel", rows, run_id="7", platform="Windows", attempt="2")
     assert pmc.main(["route", "--attempt", "2", "--os", "windows", "--evidence-dir", str(tmp_path),
                      "--run-url", "run/7/attempts/2", "--head", HEAD]) == 0
     record = json.loads((tmp_path / "routing.json").read_text())
@@ -2050,12 +2251,13 @@ def test_the_summary_names_narrowed_issues_and_a_recheck_that_did_not_finish(tmp
                "narrowed": [{"issue": 2464, "ids": ["tests/t.py::a", "tests/t.py::b"]}], "complete": True}
     (tmp_path / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
     text, red = pmc.render_summary(tmp_path, system="windows")
-    assert not red and "updated: none; narrowed: #2464 (2 passing again); closed as green: none." in text
-    assert "did not finish" not in text and "got no result" not in text
+    assert not red and "updated: none; narrowed: #2464 (2 removed from tracking); closed tracking issues: none." in text
+    assert "did not finish" not in text and "lack a conclusive recheck" not in text
     (tmp_path / "routing.json").write_text(json.dumps({**routing, "rechecked": {"a": "passed", "b": "unknown"}}),
                                            encoding="utf-8")
-    assert "- 1 tracked test(s) got no result in the recheck (it starts none after 225 s" in pmc.render_summary(
-        tmp_path, system="windows")[0]
+    text, _ = pmc.render_summary(tmp_path, system="windows")
+    assert "- 1 tracked test(s) still lack a conclusive recheck: no proof of an exact XFAIL" in text
+    assert "the recheck starts none after 225 s; deselected tests never report" in text
     (tmp_path / "routing.json").write_text(json.dumps({**routing, "narrowed": [], "complete": False}), encoding="utf-8")
     text, _ = pmc.render_summary(tmp_path, system="windows")
     assert "the recheck of the open issues did not finish" in text and "narrowed: #" not in text
@@ -2659,7 +2861,7 @@ def test_the_summary_is_red_only_for_failures_left_after_their_retry(tmp_path):
     text, red = pmc.render_summary(tmp_path)
     assert red and ("| `tests/t.py::test_a` | failed in call (retry: failed) | culprit | `cccccccccccc` | `bbbbbbbbbbbb` "
                     "| PR #2067, issue #100 |") in text
-    assert "closed as green: #5" in text and "**Warning:** comment on #9: HTTP 403" in text
+    assert "closed tracking issues: #5" in text and "**Warning:** comment on #9: HTTP 403" in text
     web = "https://github.com/o/r"
     text, _ = pmc.render_summary(tmp_path, [("1" * 40, "Merge pull request #2146 from x")], web)
     for link in (f"[`cccccccccccc`]({web}/commit/{'c' * 40})", f"PR [#2067]({web}/pull/2067)",
