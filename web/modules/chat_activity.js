@@ -159,7 +159,8 @@ export function buildTimelineItemHtml(item, record) {
         ? item.outputPreview.slice(0, 200) : '';
     const loadingFull = expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull && !item.fullReadError);
     // The line unfolds in place under the card's Details and chevron; a full text not read yet keeps its own command,
-    // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds.
+    // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds. Both words are the install's, read
+    // through the seam (the overlay skips the card), and Details is the card's own code.
     const readOwed = !expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull);
     // A late-review row offers its exact applied review record (`cardRowSummary`).
     const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
@@ -183,7 +184,8 @@ export function buildTimelineItemHtml(item, record) {
                 ${displayBody ? `aria-controls="${escapeHtmlAttr(bodyId)}"` : ''}
             >
                 <span class="chat-live-line-head">${headContent}</span>
-                <span class="chat-live-line-expand-label">${readOwed ? 'Show full' : `Details${LIVE_CHEVRON}`}</span>
+                <span class="chat-live-line-expand-label">${readOwed ? escapeHtml(tr('chat.live.show_full', 'Show full'))
+                    : `${escapeHtml(tr('chat.live.details', 'Details'))}${LIVE_CHEVRON}`}</span>
             </div>
         `
         : `<div class="chat-live-line-head">${headContent}</div>`;

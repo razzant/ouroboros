@@ -788,6 +788,34 @@ def test_a_line_closed_while_its_report_is_read_says_details_once_read(engine):
         assert not room["held"], "opened from what was read, with no second read"
 
 
+# A translated install, its memory held in the page (no read of the gateway): the card's word and its line's are the
+# install's, as the overlay never walks the card.
+FRENCH = """async () => { const i18n = await import('/static/modules/i18n.js'); i18n.setMissTransport(() => Promise.resolve(null));
+    i18n.applyPayload({language: 'fr', english: false, entries: {'code:chat.live.details': {text: 'Détails'},
+        'code:chat.live.show_full': {text: 'Tout afficher'}}}); }"""
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_translated_install_says_its_own_details_on_the_card_and_its_lines(engine):
+    """With a translation installed, the card's Details and a line's Details read the same translated word, the line's
+    with the card's chevron after it (review W3)."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
+        page = room["page"]
+        page.evaluate(FRENCH)
+        room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+        _settle(page)
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        _settle(page)
+        line = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking")
+        words = [card.locator(":scope > .chat-live-summary-button [data-live-toggle]").inner_text(),
+                 line.locator(".chat-live-line-expand-label").inner_text()]
+        assert words == ["Détails", "Détails"], words
+        assert line.locator(".chat-live-line-expand-label > .chat-live-chevron").count() == 1
+
+
 # A Swarm root's stored detail in the host's receipt facts. Details reads it, the way the line reaches a card.
 SWARM = {"status": "failed", "metadata": {"subagents_mode": "swarm"}, "swarm_efficiency": {"subagent_count": 2}}
 SWARM_SHORT = "Swarm · 2 subagents requested"

@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { createChatInstance } from '../modules/chat.js';
 import { LIVE_CHEVRON, buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { liveCardCountBits } from '../modules/task_phase_chip.js';
+import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport } from '../modules/i18n.js';
 import { installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const ROOT = 'root-p6';
@@ -113,4 +114,29 @@ test('a line unfolds under the card\'s Details and chevron; only a full text not
         const html = f.card(ROOT).innerHTML, word = html.indexOf('data-live-toggle>Details</span>');
         assert.ok(word > 0 && html.slice(word).replace(/^data-live-toggle>Details<\/span>\s*/, '').startsWith(LIVE_CHEVRON));
     } finally { f.close(); }
+});
+
+// The card sits where the language overlay never walks, so both words are read through the seam when the line is drawn:
+// a translated install shows its own word on the card and on its lines alike (the card's code), escaped as text, and an
+// English one keeps Details and Show full (review W3).
+test('the card and its lines say Details and Show full in the install\'s language, escaped as text', () => {
+    const prior = currentPayload();
+    setMissTransport(() => Promise.resolve(null));
+    const local = { lineKey: 'tools', headline: '2 tool calls', body: '', fullBody: 'read_file · web_search', count: 1, phase: 'result' };
+    const owed = { lineKey: 'report', headline: 'Report', body: 'The capped report', truncated: true, fullRef: 'child-1', count: 1, phase: 'result' };
+    const read = (words) => {
+        applyPayload(words);  // before the fixture's document, as at boot
+        const f = fixture();
+        try {
+            const at = (item) => lineLabel(buildTimelineItemHtml(item, { groupId: ROOT, expandedLineKeys: new Set() }));
+            f.emit({ role: 'assistant', task_id: ROOT, content: 'Reading the third project', narration: true });
+            return [at(local), at(owed), f.card(ROOT).querySelector('[data-live-toggle]').textContent];
+        } finally { f.close(); }
+    };
+    try {
+        assert.deepEqual(read({ language: '', english: true, entries: {} }), [`Details${LIVE_CHEVRON}`, 'Show full', 'Details']);
+        assert.deepEqual(read({ language: 'fr', english: false, entries: {
+            [CODE_PREFIX + 'chat.live.details']: { text: 'Détails & co' }, [CODE_PREFIX + 'chat.live.show_full']: { text: 'Tout <lire>' },
+        } }), [`Détails &amp; co${LIVE_CHEVRON}`, 'Tout &lt;lire&gt;', 'Détails & co'], 'the same translated word on the card and its line');
+    } finally { applyPayload(prior); }
 });

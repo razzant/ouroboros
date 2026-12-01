@@ -327,11 +327,11 @@ export function liveCardProjectionChanged(before, record) {
 
 // The expanded state belongs to the card's one disclosure, the "Details" button; the summary band
 // above it is reading content and states nothing (a Main portal hides the button: work_portal.js).
-// Its word stays; `aria-expanded` and the turned chevron say open or closed.
+// Its word stays, the install's (its lines' Details code); `aria-expanded` and the turned chevron say open or closed.
 export function syncLiveCardToggle(record) {
     if (!record?.toggleEl) return;
     const expanded = record.root.dataset.expanded === '1';
-    const text = 'Details';
+    const text = tr('chat.live.details', 'Details');
     const ariaExpanded = expanded ? 'true' : 'false';
     if (record.toggleEl.textContent !== text) record.toggleEl.textContent = text;
     if (record.disclosureEl && record.disclosureEl.getAttribute('aria-expanded') !== ariaExpanded) {
