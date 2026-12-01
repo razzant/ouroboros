@@ -145,9 +145,17 @@ class PreparedConnection:
         from ouroboros.realtime_credentials import capture_session_credentials
         messages = self.host.messages
         return (messages[:len(self.source)] != self.source or self.host.schemas != self.source_schemas
-                or any(row.get('tool_calls') or row.get('role') == 'tool' for row in messages[len(self.source):])
+                or any(self._refit_row(row) for row in messages[len(self.source):])
                 or self.catch_up() is False or self.ahead
                 and capture_session_credentials(self.host.turn, self.provider).scope != self.credentials.scope)
+
+    def _refit_row(self, row):
+        """A row a new connection can hold only in its fitted setup: a completed call/result unit (as live items its
+        call would be issued again; xAI also empties such an item's arguments), and the model's own answer on an engine
+        whose live updates cannot carry the model's role (``context_updates_carry_model_role`` False: Gemini would
+        read it as the person's words and answer the question again)."""
+        return bool(row.get('tool_calls') or row.get('role') == 'tool' or row.get('role') == 'assistant'
+                    and not getattr(self.session, 'context_updates_carry_model_role', True))
 
     def catch_up(self):
         """The current append-only tail's measured verdict: True fits (or nothing to catch up), False refused, None
@@ -244,10 +252,8 @@ class PreparedConnection:
             if host.messages[:len(self.source)] != self.source or host.schemas != self.source_schemas:
                 raise RealtimeSetupError('prepared_stale', 'canonical prefix or tools changed while preparing')
             tail = copy.deepcopy(host.messages[len(self.source):])
-            if any(row.get('tool_calls') or row.get('role') == 'tool' for row in tail):
-                # A completed call/result unit reaches a new connection only in its fitted setup: as live
-                # items its call would be issued again (xAI also empties such an item's arguments).
-                raise RealtimeSetupError('prepared_stale', 'a tool batch completed while preparing')
+            if any(self._refit_row(row) for row in tail):
+                raise RealtimeSetupError('prepared_stale', 'a tool batch or an answer only a fit can carry arrived')
             evidence, manifest = view._prepared_view
             if tail:
                 measured = self._catchup[1] if self.catch_up() is not None else await self._measure_tail(tail)

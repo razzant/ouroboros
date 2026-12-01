@@ -423,7 +423,9 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
             await run.quiet()
             held = [s["function"]["name"] for s in run.call.serving_catalog()]
             told = sum(needle in str(row.get("content")) for row in run.host.messages)
-            assert len(attempts) == 2 and "read_file" in held and told == 1, (len(attempts), held, told)
+            # Asked again only after the answer; a candidate sealed before that answer was written is refitted once more
+            # on Gemini (E3: its live update cannot carry the model's own words), hence two or three attempts.
+            assert len(attempts) in (2, 3) and "read_file" in held and told == 1, (len(attempts), held, told)
     asyncio.run(exercise())
 
 

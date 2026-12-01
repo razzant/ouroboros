@@ -33,7 +33,7 @@ def test_successor_opens_while_owner_speaks_and_catches_up_before_answer(host_wo
             return await original(wire, raw)
         monkeypatch.setattr(NativeWire, 'send', gate)
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
-            old = run.wire
+            old, old_session = run.wire, run.call.session
             old.input_start('overlap-owner')
             await run.wait(lambda: run.call.input_open)
             await request(run)
@@ -49,12 +49,15 @@ def test_successor_opens_while_owner_speaks_and_catches_up_before_answer(host_wo
             old.input_end('overlap-owner', 'Owner words during successor setup.')
             await run.wait(lambda: any('Owner words during successor setup.' in str(r) for r in run.host.messages))
             release.set()
-            await run.wait(lambda: run.host.connection_number == 2 and run.call.connected.is_set())
+            # The answer on the serving connection came after the successor's seal: an engine whose live updates cannot
+            # carry the model's own words refits once more so that answer is in its setup (E3), else it is caught up.
+            switched = 2 if getattr(old_session, 'context_updates_carry_model_role', True) else 3
+            await run.wait(lambda: run.host.connection_number == switched and run.call.connected.is_set())
             await run.wait(lambda: bool(run.wire.spoken))
             await run.quiet()
             new = run.wire
             await run.wait(lambda: old.closed)
-            assert len(run.provider.connections) == 2
+            assert len(run.provider.connections) == switched
             evidence = run.host._prepared_view[0]
             fit = evidence['fit']['measurement']
             assert evidence['work_room']['remaining_tokens'] == (fit['capacity_total_tokens']
@@ -300,7 +303,9 @@ def test_catchup_does_not_offer_its_own_speech_but_pending_mail_is_answered(host
                 await run.wait(lambda: any('New typed room request during preparation.' in str(r) for r in run.host.messages))
                 run.provider.script.append(('say', 'Answer to the new room request.'))
             release.set()
-            await run.wait(lambda: run.host.connection_number == 2)
+            # On an engine whose live updates cannot carry the model's own words the answer written after the seal
+            # makes the successor stale and a fresh fit carries it (E3): the call switches to the third connection.
+            await run.wait(lambda: run.host.connection_number >= 2 and run.call.connected.is_set())
             # The call switches to the new connection before it writes the catch-up frame, and the provider reads
             # that frame on another loop: wait for it before judging speech, so a slow loop is no false red, a missing
             # frame still fails, and a turn the frame wrongly offered has started before the checks below.
@@ -369,3 +374,52 @@ def test_native_resume_after_a_prepared_handoff_still_waits_for_close(host_world
             assert run.wire.sent[0]['setup']['sessionResumption'] == {'handle': 'resume-after-preparation'}
             assert not run.host.timing['connections'][-1]['prepared_ahead']
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('engine,row', [('gemini', 'answer'), ('gemini', 'owner'), ('gemini', 'host-fact'),
+                                        ('openai', 'answer'), ('grok', 'answer')])
+def test_an_answer_written_after_the_seal_reaches_the_successor_as_the_models_words(host_world, monkeypatch, engine, row):
+    """Paid run EM3 (E3): a spoken answer becomes a row only after it was heard, so a successor prepared at that answer's
+    receipt sealed its fit without it and the answer reached it only as a catch-up. Gemini's live update is one
+    user-role text, so the engine read its own answer as the person's words and answered the question again. On an
+    engine whose updates cannot carry the model's role the candidate is stale and a fresh fit holds the answer in its
+    archive; owner and host-fact rows still take the one catch-up, and engines with native assistant items catch the
+    answer up as before."""
+    import threading
+    import time
+    marker = 'E3-ANSWER-AFTER-THE-SEAL'
+
+    async def exercise():
+        async with stack(host_world, monkeypatch, engine) as run:
+            quiet, allow = run.call.quiet, threading.Event()
+            monkeypatch.setattr(run.call, 'quiet', lambda: allow.is_set() and quiet())
+            try:
+                await request(run)
+                await run.wait(lambda: run.call.preparing is not None and run.call.preparing.done(), 45)
+
+                async def written():
+                    if row == 'host-fact':
+                        await run.host.record_fact(marker)
+                    else:  # the driver's own writer of a finished caption
+                        await run.call.rows.put(dict(speaker='ouroboros' if row == 'answer' else 'owner', text=marker,
+                                                     item_id='e3-item', heard=True, played_ms=1000, completed=True))
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(written(), run.call.writer.get_loop()))
+                await run.wait(lambda: any(marker in str(r.get('content')) for r in run.host.messages), 45)
+            finally:
+                released = time.monotonic()
+                allow.set()
+            refits = engine == 'gemini' and row == 'answer'
+            await run.wait(lambda: run.host.connection_number == (3 if refits else 2) and run.call.connected.is_set(), 85)
+            await run.quiet()
+            print('E3_SWITCH', engine, row, 'seconds', round(time.monotonic() - released, 2), flush=True)
+            serving = run.provider.connections[-1]
+            writes = [json.dumps(event, ensure_ascii=False) for event in serving.sent]
+            updates = [w for w in writes if marker in w and 'clientContent' in w]  # Gemini's live update lane
+            assert len(run.provider.connections) == (3 if refits else 2), len(run.provider.connections)
+            if engine == 'gemini' and row == 'answer':  # in the fresh setup's archive, never quoted in a user-role update
+                assert any(marker in w for w in writes if '"setup"' in w) and not updates, writes
+            elif engine == 'gemini':
+                assert len(updates) == 1, 'one catch-up, no extra fit'
+            else:
+                assert sum(marker in w for w in writes) == 1, 'the answer caught up natively once'
+    asyncio.run(exercise())

@@ -222,6 +222,8 @@ def layout(selected, options):
 
 class GeminiSession(JsonSession):
     silent_context_updates = True
+    # A live update is one user-role text part: the model's own answer can reach a new connection only in its setup.
+    context_updates_carry_model_role = False
     # The engine's documented input (131,072 provider tokens for both selections, read 2026-10-21): the most one prompt
     # can be, so a receipt up to it is held input and a larger one is an aggregate of passes.
     engine_input_tokens = 131_072
