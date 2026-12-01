@@ -117,6 +117,7 @@ jobs:
       # tests run here instead of skipping, as in ci.yml's test jobs.
       OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: "1"
       OUROBOROS_PREFLIGHT_REQUIRE_NODE: "1"
+      OUROBOROS_REQUIRE_REAL_SSHD: ${{ matrix.leg == 'linux' && '1' || '' }}
       # As in ci.yml's full-test-runs: Windows runners report two physical cores for four vCPUs,
       # and the workload waits on storage, not the CPU.
       OUROBOROS_PREFLIGHT_TEST_WORKERS: ${{ matrix.os == 'windows-latest' && '4' || '' }}
@@ -124,6 +125,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0  # the base and every commit a bisection probes
+      - name: Prepare OpenSSH for the disposable local test daemon
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          if [[ ! -x /usr/sbin/sshd ]] && ! command -v sshd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
       # Test temp on the runner's work disk (D:, beside the checkout), as in ci.yml's Windows legs.
       - name: Put Windows test temp on the work disk
         if: ${{ runner.os == 'Windows' }}

@@ -206,10 +206,19 @@ jobs:
       # Same contract for the gate's node lane: this job provisions node 22, so
       # the real-spawn node-lane tests must run here rather than skip.
       OUROBOROS_PREFLIGHT_REQUIRE_NODE: "1"
+      OUROBOROS_REQUIRE_REAL_SSHD: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Prepare OpenSSH for the disposable local test daemon
+        shell: bash
+        run: |
+          if [[ ! -x /usr/sbin/sshd ]] && ! command -v sshd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
       # setup-python's SQLite keeps the stores in PERSIST, as an install updated in place runs them (an in-app
       # update keeps its bundled interpreter); full-test-runs covers the shipped interpreter's WAL.
       - uses: ./.github/actions/setup-python-env
@@ -390,6 +399,7 @@ jobs:
       OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: "1"
       # ...and node 22 below, so the gate's real-spawn node-lane tests must run.
       OUROBOROS_PREFLIGHT_REQUIRE_NODE: "1"
+      OUROBOROS_REQUIRE_REAL_SSHD: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
       # Windows runners report two physical cores for four vCPUs, and the workload waits
       # on storage, not the CPU: four workers, as the Linux runners already get.
       OUROBOROS_PREFLIGHT_TEST_WORKERS: ${{ matrix.os == 'windows-latest' && '4' || '' }}
@@ -397,6 +407,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Prepare OpenSSH for the disposable local test daemon
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          if [[ ! -x /usr/sbin/sshd ]] && ! command -v sshd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
       # Test temp on the runner's work disk (D:, beside the checkout), not the OS disk
       # under the user profile, where every store write went through the slower volume.
       - name: Put Windows test temp on the work disk
