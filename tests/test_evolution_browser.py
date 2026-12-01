@@ -257,17 +257,23 @@ def test_campaign_keeps_readable_text_when_status_and_actions_grow(subscription_
     assert not any(path == "/api/command" for path, _body in subscription_ui["posts"])
 
 
-# The campaign's three verbs and the story's status line as laid out: each verb's box and whether its words are cut,
-# the card's inner width, the tab body's width, and the status line's parts (the separators' own display kept).
+# The campaign's three verbs and the story's status line as laid out: each verb's box, the width its own words ask
+# (their run, its inline padding and border) and whether they are cut, the gap between the verbs, the card's inner
+# width, the tab body's width, and the status line's parts (the separators' own display kept).
 _NARROW_FACTS = """() => {
     const card = document.querySelector('.evo-campaign'), s = getComputedStyle(card);
     const box = (n) => { const r = n.getBoundingClientRect(); return {x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width, h: r.height}; };
+    const own = (n) => { const words = document.createRange(), t = getComputedStyle(n); words.selectNodeContents(n);
+        return words.getBoundingClientRect().width + parseFloat(t.paddingLeft) + parseFloat(t.paddingRight)
+            + parseFloat(t.borderLeftWidth) + parseFloat(t.borderRightWidth); };
     const verbs = Object.fromEntries(['evo-start', 'evo-stop', 'evo-review'].map((id) => {
-        const n = document.getElementById(id); return [id, {...box(n), cut: n.scrollHeight > n.clientHeight + 1}]; }));
+        const n = document.getElementById(id);
+        return [id, {...box(n), own: own(n), cut: n.scrollHeight > n.clientHeight + 1}]; }));
     const status = [...document.querySelector('.evo-story-status').children].map((n) => ({
         cls: n.className, text: n.textContent.trim(), shown: getComputedStyle(n).display !== 'none', ...box(n)}));
     const mark = document.querySelector('.evo-story-status .evo-progress > .status-mark');
     return {verbs, status, mark: mark && box(mark), coarse: matchMedia('(pointer: coarse)').matches, body: box(document.getElementById('page-evolution')).w,
+        gap: parseFloat(getComputedStyle(document.querySelector('.evo-campaign-actions')).columnGap),
         available: card.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight), left: box(card).x + parseFloat(s.paddingLeft)};
 }"""
 # The sidebar width the owner keeps (his /api/ui/preferences, the stand's snapshot of 26.11.2026): beside it and the
@@ -282,9 +288,10 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
     check under the history starts its own line in every state (checking, saved, failed) and no dot ends the line
     before it, while a failure keeps the dot before Try again. Under a finger a verb keeps the touch minimum and grows
     with a long translation instead of cutting it. A wider body, as the owner's docked desk pane or a tablet's in
-    landscape, keeps the three verbs on one row and the check beside the count; the rows follow the body, not the
-    window, so a narrower column in the same window stacks them. Between the two, where the verbs keep one row but the
-    line under the history may not fit, no dot is left at the end of the count's line either."""
+    landscape, keeps the verbs at their own widths on one row, Run review… wrapping to the next only where a wider
+    font leaves the three no room (Linux's fonts at 1180×820), and the check beside the count; the rows follow the
+    body, not the window, so a narrower column in the same window stacks them. Between the two, where the verbs keep
+    one row but the line under the history may not fit, no dot is left at the end of the count's line either."""
     page = subscription_ui["new_page"](has_touch=touch)
     try:
         ui = {**subscription_ui, "page": page}
@@ -293,9 +300,14 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         page.route("**/api/ui/preferences", lambda route: route.fulfill(json={"sidebar_width": OWNER_SIDEBAR})
                    if route.request.method == "GET" else route.fallback())
 
-        def verbs_in_a_row(facts):
+        def verbs_in_a_row(facts):  # the wide row on any font: the narrow grid puts Start alone across its row
             start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
-            assert abs(start["y"] - pause["y"]) <= 0.5 and abs(pause["y"] - review["y"]) <= 0.5, ("one row", facts)
+            assert abs(start["y"] - pause["y"]) <= 0.5, ("Pause on Start's row", facts)
+            assert abs(start["w"] - start["own"]) <= 1, ("Start at its own width, not across the row", facts)
+            # All three keep that row wherever their own widths and the two gaps fit the card's inner width (read in
+            # whole pixels); a wider font wraps Run review… to the next row, as the wrapping row always has.
+            if start["own"] + pause["own"] + review["own"] + 2 * facts["gap"] <= facts["available"] - 1:
+                assert abs(pause["y"] - review["y"]) <= 0.5, ("all three on one row where they fit", facts)
 
         def one_row(facts):
             verbs_in_a_row(facts)
