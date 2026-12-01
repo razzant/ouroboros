@@ -1,0 +1,40 @@
+name: Work previews – Linux manifest
+on:
+  push:
+    branches: ['qual/complete-work-previews-1be0d067']
+permissions:
+  contents: read
+jobs:
+  manifest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the product, not the qualification recipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          git checkout --detach "${GITHUB_SHA}^"
+          test "$(git rev-parse 'HEAD^{tree}')" = 1be0d0677e95d61f4bfb4956fe08b5a087d0914f
+          test "$(git rev-parse 'HEAD^')" = be3b1cbc5a5dbbd04e735269aba2650cbc42dcbd
+          git show -s --format='product=%H tree=%T parent=%P'
+      - uses: ./.github/actions/setup-python-env
+        with:
+          profile: test
+          install-project: 'false'
+      - name: Check the generated size inventory on this exact tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          py="$PWD/.venv/bin/python"
+          "$py" -I -S scripts/safe_test.py --timeout 1100 -- env OURO_SIZE_RATCHET_BASE_REF=be3b1cbc5a5dbbd04e735269aba2650cbc42dcbd "$py" -m pytest -v -o addopts= -p no:cacheprovider -m size_ratchet --junitxml="$RUNNER_TEMP/4054-manifest.xml" tests/test_repo_health_smoke.py::test_checked_in_manifest_generator_check_is_exact
+          "$py" - "$RUNNER_TEMP/4054-manifest.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          cases = list(ET.parse(sys.argv[1]).iter('testcase'))
+          assert len(cases) == 1 and cases[0].get('name') == 'test_checked_in_manifest_generator_check_is_exact'
+          assert not any(cases[0].find(tag) is not None for tag in ('skipped', 'failure', 'error'))
+          print('4054_LINUX_MANIFEST_PASS')
+          PY
