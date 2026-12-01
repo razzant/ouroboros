@@ -102,12 +102,12 @@ def startup_notice(root: Any) -> None:
         owner_chat = int(load_state().get("owner_chat_id") or 0)
         if owner_chat and store.store_ready(root):
             report_outcomes(pathlib.Path(root), owner_chat)
-            if notice := store_bindings.owed_notice(root):  # an expected bindings return is missing: once, its ways out
+            if notice := store_bindings.owed_notice(root):  # bindings unreadable (a missing return, a failed import): once
                 from ouroboros.host_notice import fields
                 from supervisor.message_bus import send_with_budget
 
                 send_with_budget(owner_chat, notice, role="system", system_type="storage_switch_notice",
-                                 require_write=True, progress_meta=fields("bindings_export_missing"))
+                                 require_write=True, progress_meta=fields("task_bindings_unavailable"))
                 store_bindings.notice_told(root)
     except Exception:
         log.warning("Storage switch notice remains owed", exc_info=True)

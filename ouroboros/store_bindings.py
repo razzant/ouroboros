@@ -746,13 +746,18 @@ def _missing_notice(expected: Dict[str, Any]) -> str:
 
 
 def owed_notice(root: Any) -> str:
-    """The missing-return notice the owner has not heard yet (``store_switch.startup_notice`` sends it), else ""."""
+    """What the owner has not heard yet about task bindings that cannot be read (``store_switch.startup_notice``
+    sends it once): a missing expected return, a failed import, or an import still pending after its boot; else ""."""
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
         receipt = txn.meta(IMPORT) if _present(txn) else None
-    owed = isinstance(receipt, dict) and receipt.get("state") == "owed" and not receipt.get("told")
-    return str(receipt.get("notice") or "") if owed else ""
+    if not isinstance(receipt, dict) or receipt.get("state") not in ("owed", "failed") or receipt.get("told"):
+        return ""
+    return str(receipt.get("notice") or (
+        f"The task bindings file {LEGACY_REL} could not be imported ({receipt.get('error') or 'its import did not finish'}), "
+        "so which Project each task belongs to cannot be read: Project rooms read as unavailable and binds wait. The next "
+        "start retries it; fix or move that file, or go back to the previous version (Restore keeps the file)."))
 
 
 def notice_told(root: Any) -> None:
@@ -760,7 +765,7 @@ def notice_told(root: Any) -> None:
 
     with store.open_store(root, write=True) as txn:
         receipt = txn.meta(IMPORT)
-        if isinstance(receipt, dict) and receipt.get("state") == "owed":
+        if isinstance(receipt, dict) and receipt.get("state") in ("owed", "failed"):
             txn.set_meta(IMPORT, {**receipt, "told": True})
 
 

@@ -551,6 +551,22 @@ def test_an_older_bodys_file_beside_an_empty_table_or_a_pending_import_is_kept_a
     sb.forget(tmp_path)
 
 
+def test_a_failed_import_is_told_to_the_owner_once_with_its_way_out(tmp_path):
+    """R2-5: a failed (or still pending) import is told, once, with what it affects and the ways out."""
+    _legacy(tmp_path, {})
+    sb.legacy_path(tmp_path).write_text("{torn", encoding="utf-8")
+    sb.prepare(tmp_path)
+    notice = sb.owed_notice(tmp_path)
+    assert "could not be imported" in notice and "Project rooms read as unavailable" in notice and "Restore" in notice
+    sb.notice_told(tmp_path)
+    assert sb.owed_notice(tmp_path) == "", "told once"
+    sb.forget(tmp_path)
+    other = tmp_path / "steady"
+    sb.prepare(other)
+    assert sb.owed_notice(other) == "", "a settled import tells nothing"
+    sb.forget(other)
+
+
 def test_the_export_writes_every_copy_inline_in_insertion_order_and_fences_binds(root):
     _bind(root, _row("b", ref=_ref(client="cb"), text="words of b"))
     _bind(root, _row("a", origin_absent="system"))
