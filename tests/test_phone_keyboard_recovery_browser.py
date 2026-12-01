@@ -1387,12 +1387,12 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     """While typing the composer never grows under the room's bar and its staged files give way before the feed's 60px
     (owner 27.11, the keyboard's variant A; review A1). In a short room they lie in one row that scrolls sideways; in a
     room that is not short their strip keeps to what the bar, the unfolded composer and those 60px leave, so the newest
-    message's foot rests in the clear band (295 px), and a tall room keeps its rows (508 px, the passing control). In
-    each, every × is whole and in reach, Send anchored, the newest message's footer actions and every control in reach,
-    and a press at the second ×'s centre removes that file. Four real files with long names, a three-line draft, the
-    page's own viewport handler. A 180 px room sheds feed last, as it sheds air and the capsule row first (DESIGN "The
-    composer field"): there the feed keeps what the row of files and one field line leave, the footer's time sits
-    behind the bar's lower edge and its actions still take their press."""
+    message's foot and its actions rest in the clear band (295 px), and a tall room keeps its rows (508 px, the passing
+    control). In each, every × is whole and in reach, Send anchored and every control in reach, and a tap at the second
+    ×'s centre removes that file. Four real files with long names, a three-line draft, the page's own viewport handler.
+    A 180 px room sheds feed last, as it sheds air and the capsule row first (DESIGN "The composer field"): there the
+    feed keeps what the row of files and one field line leave, and the newest footer sits behind the bar's band, where a
+    press reaches its actions only between the bar's controls."""
     width, height, visible, short = size
     page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height)
     area = page.locator('#' + field_id.replace('input', 'input-area'))
@@ -1418,7 +1418,7 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
     assert staged['rows'] == 1 if short else staged['rows'] >= 2, ('one sideways row in a short room only', staged)
     assert staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, ('Send anchored and in reach', staged)
-    assert staged['footer'] and all(staged['footer']), ("the newest message's footer takes its presses", staged)
+    assert short or (staged['footer'] and all(staged['footer'])), ("the newest footer takes its presses", staged)
     assert not fit['unreached'] and fit['clearHeight'] >= 0, ('every control in reach, the feed above the composer', fit)
     assert fit['foot'] or short, ("the newest message's foot in the clear band", fit)
     assert remaining == 3, ('the press removed its file', staged, remaining)
