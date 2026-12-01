@@ -165,9 +165,10 @@ def _host_terminal(cause):
                          "route_kind": "agent_session", "target_id": f"agy=model-{index}",
                          "availability": "check_at_dispatch"} for index in range(6)]
         return executor_blocked_outcome(
-            SubagentExecutorResolution(requested="harness", executor="blocked", reason="registration_busy", reset_at=""),
+            SubagentExecutorResolution(requested="harness", executor="blocked", reason="credential_pool_exhausted",
+                                       reset_at=""),
             availability={"route_kind": "agent_session", "alternatives": alternatives,
-                          "detail": "The workspace fence is busy: project retirement lock is unavailable."})
+                          "detail": "Every account of this route is spent."})
     from ouroboros.agent_dispatch import _unstarted_terminal
 
     text, usage, _trace = _unstarted_terminal("⚠️ The context window of this model is too small to start this work.",

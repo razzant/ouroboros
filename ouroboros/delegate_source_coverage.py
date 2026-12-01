@@ -300,6 +300,7 @@ def record_started_custody(
     continuation_of: str = "", capture_id: str = "", snapshot_task_id: str = "", max_seconds_basis: str = "",
     row_effort: Optional[str] = None, row_processing: Optional[str] = None, plan_facts: Optional[dict] = None,
     daemon_store_id: str = "", engine_ref: Optional[dict] = None, observed_state: str = "",
+    held_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, bool]:
     """Write the one STARTED custody row, including the source binding: ``(run id custody holds, durable)``.
 
@@ -316,7 +317,8 @@ def record_started_custody(
     beside the cap itself, so a later expiry can be told apart from the nanny's
     own deadline or lifetime. ``daemon_store_id`` is the store the start's own receipt named
     (``delegate_custody.admitted_store_id``); "" leaves the run unbound.
-    ``engine_ref`` independently keeps the managed endpoint chosen before POST.
+    ``engine_ref`` independently keeps the managed endpoint chosen before POST. ``held_out`` receives what the
+    binding decision read of a binding it adopted (``delegate_accepted.bind_started``), for the start's own answer.
     """
 
     from ouroboros import delegate_custody as custody_module
@@ -366,7 +368,7 @@ def record_started_custody(
         engine_ref=dict(engine_ref or {}),
     )
     entry, recorded = custody_module.bind_started(
-        drive, entry, observed_state=observed_state,
+        drive, entry, observed_state=observed_state, held_out=held_out,
         shape={
             "effort": route.effort, "access": access, "mode": authority.mode,
             **({"row_effort": str(row_effort)} if row_effort is not None else {}),
