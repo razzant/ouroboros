@@ -38,8 +38,8 @@ from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope
 from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
 from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_handed_off
-from ouroboros.transport_custody import (ProcessingNotStarted, ProviderNotDispatched, is_processing_refusal,
-                                         single_physical_send_active)
+from ouroboros.transport_custody import (LegacyResumeSend, ProcessingNotStarted, ProviderNotDispatched,
+                                         is_processing_refusal, single_physical_send_active, single_send_claim)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
@@ -772,7 +772,8 @@ class _ModelInvocation:
                     response = detail.get("response") or {}
                     if response.get("state") != "ready":
                         raise self.error(detail.get("problem"), detail,
-                                         unknown=(detail.get("dispatch") or {}).get("state") != "not_started")
+                                         unknown=((detail.get("dispatch") or {}).get("state") != "not_started"
+                                                  or _legacy_auth_reply_conflicts(detail)))
                     self.response_ref = response["ref"]
                     raw = self.gateway.get_model_result(self.operation_id, expected_ref=self.response_ref,
                                                         timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC), raw_bytes=True)
@@ -780,6 +781,8 @@ class _ModelInvocation:
                     self.observe_operation(phase="response_received")
                     result = json.loads(raw.decode("utf-8"))
                     if (detail.get("dispatch") or {}).get("state") == "not_started":
+                        if _legacy_auth_reply_conflicts(detail, result):
+                            raise self.error(result.get("problem"), detail, unknown=True)
                         error = self.error(result.get("problem"), detail)
                         error.route = copy.deepcopy(result.get("route") or error.route)
                         raise error
@@ -1101,6 +1104,31 @@ def _processing_failure(result: dict) -> bool:
     return (result.get("problem") or {}).get("code") == "processing_unavailable"
 
 
+def _no_model_work_in_result(result: dict) -> bool:
+    """A typed no-start receipt may omit usage and costs, but cannot contradict them or an answer."""
+    usage, cost = result.get("usage"), result.get("cost")
+    return (result.get("message") is None and not result.get("modelMismatch")
+            and (usage is None or (isinstance(usage, dict) and all(
+                count is None or (type(count) is int and count == 0) for count in usage.values())))
+            and (cost is None or (isinstance(cost, dict) and all(
+                cost.get(key) is None or provider_cost_value(cost[key]) == 0
+                for key in ("cashUsd", "estimatedUsd", "valuationUsd")))))
+
+
+def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:
+    claim = single_send_claim()
+    if not isinstance(claim, LegacyResumeSend) or not claim.auth_reissue:
+        return False
+    problem, stated = (result or {}).get("problem") or {}, detail.get("problem") or {}
+    if "auth_changed" not in (problem.get("code"), stated.get("code")):
+        return False
+    started = ((p.get("context") or {}).get("generationStarted") for p in (problem, stated))
+    return (detail.get("state") != "failed" or stated.get("code") not in (None, "auth_changed")
+            or any(flag is not None and flag is not False for flag in started)
+            or (result is not None and (result.get("outcome") != "failed" or problem.get("code") != "auth_changed"
+                                        or result.get("nativeContinuation") is not None or not _no_model_work_in_result(result))))
+
+
 def _proved_processing_refusal(result: dict) -> bool:
     """Trust the engine's typed proof only if its structured result agrees.
 
@@ -1108,18 +1136,13 @@ def _proved_processing_refusal(result: dict) -> bool:
     An acceptance, output or charge contradicts the claimed pre-generation refusal.
     """
     context = (result.get("problem") or {}).get("context") or {}
-    usage, cost = result.get("usage"), result.get("cost") or {}
     processing = result.get("processing") or {}
     return (result.get("outcome") == "failed" and context.get("generationStarted") is False
             and context.get("processingFallback") == "standard"
             and context.get("processingRefusal") in {"capacity", "unsupported"}
-            and result.get("message") is None and not result.get("modelMismatch")
+            and _no_model_work_in_result(result)
             and (result.get("appliedOptions") or {}).get("serviceTier") is None
-            and processing.get("observed") in {None, "unknown"} and not processing.get("observedNative")
-            and (usage is None or (isinstance(usage, dict) and all(
-                count is None or (type(count) is int and count == 0) for count in usage.values())))
-            and all(cost.get(key) is None or provider_cost_value(cost[key]) == 0
-                    for key in ("cashUsd", "estimatedUsd", "valuationUsd")))
+            and processing.get("observed") in {None, "unknown"} and not processing.get("observedNative"))
 
 
 def _processing_repair(target: dict, payload: dict, parameters: dict, invocation: _ModelInvocation,
@@ -1149,7 +1172,15 @@ def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation:
     recorded once that attempt is prepared. A repaired cause refused again, an unknown outcome and every other code
     return None: the caller's refusal path."""
     capture = getattr(error, "physical_attempt_capture", None)
-    if "native" not in repaired and (updated := _reset_native(payload, error, invocation)) is not None:
+    claim = single_send_claim()
+    if claim is not None and not (
+        isinstance(claim, LegacyResumeSend) and claim.auth_reissue and error.code == "auth_changed"
+        and error.operation_id and error.operation_id == invocation.operation_id == invocation.detail.get("id")
+        and invocation.detail.get("state") == "failed" and (invocation.detail.get("dispatch") or {}).get("state") == "not_started"
+        and claim.owns_attempt(invocation.task_id, invocation.invocation_id, capture)
+    ):
+        return None
+    if claim is None and "native" not in repaired and (updated := _reset_native(payload, error, invocation)) is not None:
         cause, repair = "native", (updated, parameters)
     elif "auth" not in repaired and error.code == "auth_changed" and getattr(capture, "state", None) == "released":
         cause, repair = "auth", (payload, parameters)
@@ -1197,17 +1228,18 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             error.presence_all_operations_not_started = all_operations_not_started
             if invocation.response_ref:
                 invocation.acknowledge()
-            if single_physical_send_active():
-                raise
-            updated = capability.refused(invocation, error)
-            if updated is not None:
-                retry_preparation, payload = None, updated
-                continue
-            if capability.ends_chain(error):
-                raise
+            strict = single_physical_send_active()
+            if not strict:
+                updated = capability.refused(invocation, error)
+                if updated is not None:
+                    retry_preparation, payload = None, updated
+                    continue
+                if capability.ends_chain(error):
+                    raise
             repair = _unstarted_repair(target, payload, parameters, invocation, error, repaired)
             if repair is None:
-                rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
+                if not strict:
+                    rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
                 raise
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:
@@ -1361,15 +1393,18 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
             error.presence_all_operations_not_started = all_operations_not_started
             if invocation.response_ref:
                 await invocation.offload(invocation.acknowledge)
-            updated = await invocation.offload(capability.refused, invocation, error)
-            if updated is not None:
-                retry_preparation, payload = None, updated
-                continue
-            if capability.ends_chain(error):
-                raise
+            strict = single_physical_send_active()
+            if not strict:
+                updated = await invocation.offload(capability.refused, invocation, error)
+                if updated is not None:
+                    retry_preparation, payload = None, updated
+                    continue
+                if capability.ends_chain(error):
+                    raise
             repair = _unstarted_repair(target, payload, parameters, invocation, error, repaired)
             if repair is None:
-                rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
+                if not strict:
+                    rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
                 raise
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:

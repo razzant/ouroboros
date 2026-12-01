@@ -360,3 +360,53 @@ def test_vlm_tools_are_not_web_resource_gated():
     assert "browser_action" in _WEB_TOOLS
     assert "vlm_query" not in _WEB_TOOLS
     assert "analyze_screenshot" not in _WEB_TOOLS
+
+
+def test_legacy_round_projects_existing_captions_without_buying_one_for_main_or_wrapup(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from ouroboros import loop_forced_finalization, task_pacing, transcript_prefix, vision_routing as vr
+    from ouroboros.loop_llm_call import _prepare_main_messages
+    from ouroboros.transport_custody import arm_legacy_resume
+
+    monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", "caption")
+    rows = _image_message()
+    memo_image = {"type": "image_url", "image_url": {"url": "https://fixture.invalid/already.png"}}
+    missing = {"type": "image_url", "image_url": {"url": "https://fixture.invalid/fresh.png"},
+               "_source_path": "fixture/fresh.png"}
+    rows[0]["content"].extend([memo_image, missing])
+    original = deepcopy(rows)
+    key = f"{vr._image_digest(memo_image)}|fixture-vision|v1"
+    usage = {"execution_id": "old", "_transport_deaths": {"round_id": "old:round:4"},
+             "_vision_caption_memo": {key: "caption from memo"}}
+    arm_legacy_resume(usage, "caption-fixture", 4, {"authority": "explicit_resume", "grant_id": "g"})
+    monkeypatch.setattr(vr, "prepare_caption_image", lambda block, *_: (
+        "fixture-vision", vr._image_url_from_block(block), vr._image_digest(block), "", ""))
+    paid = []
+
+    def caption(_prompt, images, **_options):
+        paid.append(images[0]["url"])
+        return "fresh caption", {"cost": 0.01}
+
+    llm = SimpleNamespace(vision_query=caption)
+    args = dict(model="fixture-main", llm=llm, accumulated_usage=usage, drive_root=tmp_path,
+                task_id="caption-fixture", event_queue=None, use_local=False)
+    projected = _prepare_main_messages(rows, **args, round_idx=4)
+    monkeypatch.setattr(task_pacing, "wrapup_model_options", lambda _ctx: dict(model_role="main", model_account_override=None))
+    monkeypatch.setattr(transcript_prefix, "retire_main_reasoning", lambda *_: False)
+    monkeypatch.setattr(transcript_prefix, "append_reasoning_retirement_fact", lambda *_: None)
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", lambda *_: None)
+    monkeypatch.setattr(task_pacing, "prospective_wrapup_attempt_request", lambda **_: object())
+    ctx = SimpleNamespace(**args, active_model="fixture-main", active_use_local=False, active_effort="medium",
+                          tool_schemas=[], deadline_ts=None, round_idx=4)
+    _, prebuilt = task_pacing.prepared_wrapup_candidate(ctx, rows, allow_server_web_search=False)
+    for view in (projected, prebuilt):
+        block, cached, marker = view[0]["content"][1:]
+        assert block["text"] == "[image caption: old caption]"
+        assert cached["text"] == "[image caption: caption from memo]"
+        assert "no new caption" in marker["text"] and marker["_source_path"] == "fixture/fresh.png"
+    assert paid == [] and rows == original and usage["_vision_caption_memo"] == {key: "caption from memo"}
+    normal = _prepare_main_messages(rows, **args, round_idx=5)
+    assert normal[0]["content"][-1]["text"] == "[image caption: fresh caption]"
+    assert paid == ["https://fixture.invalid/fresh.png"] and rows == original
