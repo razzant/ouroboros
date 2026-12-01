@@ -16,9 +16,9 @@ const nowMs = () => (typeof performance !== 'undefined' && typeof performance.no
 // Phone viewport and soft-keyboard contract:
 // - Room height (--vvh) is always visualViewport.height in stack layout (100dvh when docked, untouched while
 //   pinch-zoomed), with document scroll (window.scrollY) kept at 0 while the room is fixed.
-// - keyboard-open is cosmetic only (composer air, short-room fold, look-B chrome), derived from coarse focus + shrink,
-//   held across in-session geometry resets and quick refocus while the viewport stays keyboard-short, and cleared on
-//   session end or keyboard-sized viewport growth.
+// - keyboard-open is cosmetic only (composer air, short-room fold, the feed's end at the measured composer), derived
+//   from coarse focus + shrink, held across in-session geometry resets and quick refocus while the viewport stays
+//   keyboard-short, and cleared on session end or keyboard-sized viewport growth.
 export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     const vvhStyle = document.createElement('style');
     vvhStyle.id = 'runtime-vvh';
@@ -115,10 +115,11 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         }
     }
 
-    // A keyboard that closes while the room keeps its height (a pinch) leaves the feed's box as it was, and WebKit's
-    // native scroll anchoring answers the bar's reserve coming back to the feed's top with a move of its own after the
-    // reading owner's correction (chat_reading_position.js), which then takes it for the reader's scroll. For the two
-    // frames that relayout takes the shown feed's place is the app's alone; an inline value it had comes back after.
+    // A keyboard that closes while the room keeps its height (a pinch) leaves the feed's box as it was while the
+    // composer's typing air and the feed's end let go, and WebKit's native scroll anchoring can answer that with a move
+    // of its own after the reading owner's correction (chat_reading_position.js), which then takes it for the reader's
+    // scroll. For the two frames that relayout takes the shown feed's place is the app's alone; an inline value it had
+    // comes back after.
     let releaseFeedAnchor = null;
     function closeKeyboardInPlace() {
         releaseFeedAnchor?.();
