@@ -314,7 +314,7 @@ export function createRoomWork({
         if (work) return named(work, 'work');
         const own = clean(item.record?.titleEl?.textContent);
         if (own) return named(own, 'card');
-        const coined = clean(names.get(item.episode) || names.get(item.id));
+        const coined = clean(names.get(item.episode)?.name || names.get(item.id)?.name);
         if (coined) return named(coined, 'task_named');
         const read = clean(detailNames.get(item.id));
         if (read) return named(read, 'task_detail');

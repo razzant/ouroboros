@@ -1406,13 +1406,17 @@ function metaLineHtml(parts) {
         ? withTrailingSeparator(part) : part}</span>`).join('');
 }
 
+/** The author's closing sentence as the card says it, on its line and in Details: the longer shown line where it has one. */
+export const closingWords = ({ wakeSummary, wakeLine }) => (wakeSummary && wakeLine?.startsWith(wakeSummary) ? wakeLine : wakeSummary);
+
 // The card's facts beyond its compact line: labelled rows of its own details block (a nested child
 // carries its own), opened by the card's one disclosure. A row exists only for a known fact; the
 // markup equals its serialization, so an unchanged list is never rebuilt under a reader's selection.
 function paintLiveFacts(record, rows) {
     const el = ownLiveDetail(record, 'liveFacts');
     if (!el) return false;
-    if (record.wakeSummary && (record.initiator === 'consciousness' || record.scheduleName || record.causeHeld) && !record.episodeHeadingWords?.includes(record.wakeSummary)) rows.unshift([tr('task.fact.wake_summary', 'In its words'), `<span data-i18n-authored>${escapeHtml(record.wakeSummary)}</span>`]);
+    const words = closingWords(record);
+    if (words && (record.initiator === 'consciousness' || record.scheduleName || record.causeHeld) && !record.episodeHeadingWords?.includes(words)) rows.unshift([tr('task.fact.wake_summary', 'In its words'), `<span data-i18n-authored>${escapeHtml(words)}</span>`]);
     const html = rows.filter(([, value]) => value).map(([label, value, translated]) =>
         `<div class="chat-live-fact"${translated ? ' data-i18n-fmt=""' : ''}><dt>${escapeHtml(label)}</dt><dd>${value}</dd></div>`).join('');
     if (el.innerHTML === html && el.hidden === !html) return false;

@@ -7,11 +7,11 @@
 
 import { syncResultFilesItem } from './result_files.js';
 import { syncReviewGateItem } from './review_gate_card.js';
-import { cardMetaKeys, isReplayEvidenceRow, noteToolHostMetrics, positiveTaskTerminalFact, renderLiveCardMeta, toolEvidenceIncomplete, toolEvidenceView } from './chat_activity.js';
+import { cardMetaKeys, closingWords, isReplayEvidenceRow, noteToolHostMetrics, positiveTaskTerminalFact, renderLiveCardMeta, toolEvidenceIncomplete, toolEvidenceView } from './chat_activity.js';
 import { referencesTaskOnly } from './chat_row_placement.js';
 import { childCauseFacts, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
-import { isoMicros } from './utils.js';
+import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { measure } from './layout_batch.js';
 import { fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
@@ -223,8 +223,8 @@ export function noteHandoverAttempt(record, detail, write, stored = false) {
 export function closingLine(record, title = record?.titleEl?.textContent || record?.suggestedName || '') {
     if (!record?.finished) return '';
     if (record.causeHeld) return record.collapsedActivity || '';
-    const own = !record.isSubagent && record.wakeSummary || '';
-    return own !== title ? own : '';
+    const line = !record.isSubagent && closingWords(record) || '';
+    return line && plainCauseText(line, 0) !== plainCauseText(title, 0) ? line : '';  // unless the title says it
 }
 
 /** @param {{write?: Function, stored?: boolean}=} options `stored`: the detail is the task's stored record (the hydrator's read)
@@ -247,17 +247,23 @@ export function ownsClosingSentence(detail) {
         : !type && !detail.system_type && !Object.hasOwn(detail, 'task_terminal_status') && isTerminalTaskDetail(detail));
 }
 
+// An ending may have left the older cut or the words closingLine actually showed.
+const ownsOutgoingLine = (record) => record.collapsedActivity === record.wakeSummary
+    || record.collapsedActivity === closingWords(record);
+
 export function syncClosingSentence(record, detail) {
     const attempt = attemptOf(detail);
     if (record?.cardAttempt != null && attempt !== record.cardAttempt) return false;
     const reset = ownsClosingSentence(detail)
         || (Number.isSafeInteger(attempt) && attempt !== record?.summaryAttempt);
-    const sentence = detail && 'wake_summary' in detail ? detail.wake_summary : reset ? '' : record?.wakeSummary;
-    const words = record && record.wakeSummary !== sentence;
+    const said = detail && 'wake_summary' in detail;
+    const sentence = said ? detail.wake_summary : reset ? '' : record?.wakeSummary;
+    const line = said ? String(detail.wake_line || '') : reset ? '' : record?.wakeLine || '';
+    const words = record && (record.wakeSummary !== sentence || (record.wakeLine || '') !== line);
     if (record && Number.isSafeInteger(attempt)) record.summaryAttempt = attempt;
     if (words) {
-        if (record.collapsedActivity === record.wakeSummary) record.collapsedActivity = '';
-        record.wakeSummary = sentence;
+        if (ownsOutgoingLine(record)) record.collapsedActivity = '';
+        Object.assign(record, { wakeSummary: sentence, wakeLine: line });
     }
     return Boolean(words);
 }
@@ -270,7 +276,7 @@ export function historicalTerminalFacts(row) {
     const current = row.current_outcome;
     return { ...frozen, phase: (attemptOf(frozen) === attemptOf(current) && current?.outcome_phase) || frozen.phase,
         ...((attemptOf(row) === attemptOf(frozen)) && Object.fromEntries(
-            ['wake_summary', 'suggested_name', 'schedule_name', 'place_origin']
+            ['wake_summary', 'wake_line', 'suggested_name', 'title', 'schedule_name', 'place_origin']
                 .filter(key => row[key] != null).map(key => [key, row[key]]))) };
 }
 
@@ -296,13 +302,13 @@ export function selectCardAttempt(record, attempt) {
             record.finalizingHold = false;
         }
     }
-    if (record.causeHeld || record.collapsedActivity === record.wakeSummary) record.collapsedActivity = '';
+    if (record.causeHeld || ownsOutgoingLine(record)) record.collapsedActivity = '';
     // Keep observed invocations, not the previous attempt's scalar estimates, as the running count.
     if (record.toolFold) record.toolFold.host = null;
     const journal = record.toolFold && toolEvidenceView(record.toolFold);
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? (journal?.calls || null), toolErrors: journal?.calls ? journal.errors : null,
-        quietEffective: false, causeHeld: false, wakeSummary: '', collapsedActivityLead: '' });
+        quietEffective: false, causeHeld: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
 }
 
 export function applyCardEnding(record, stamp) {
@@ -480,7 +486,7 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         const revision = attemptOf(frozen) === attemptOf(row.current_outcome) && row.current_outcome?.revision;
         if (revision) frozen.revision = revision;
         if (known && known.ts === frozen.ts && known.task_attempt === frozen.task_attempt) {
-            for (const key of ['wake_summary', 'suggested_name', 'schedule_name', 'place_origin']) frozen[key] ??= known[key];
+            for (const key of ['wake_summary', 'wake_line', 'suggested_name', 'title', 'schedule_name', 'place_origin']) frozen[key] ??= known[key];
             if (known.revision && (!revision || isoMicros(revision) < isoMicros(known.revision))) {
                 frozen.phase = known.phase;
                 frozen.revision = known.revision;
@@ -563,7 +569,7 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
                     && typeof frozen.quiet_effective === 'boolean') ending.detail.quiet_effective ??= frozen.quiet_effective;
             continue;
         }
-        for (const key of ['wake_summary', 'suggested_name', 'schedule_name', 'place_origin', 'quiet_effective']) {
+        for (const key of ['wake_summary', 'wake_line', 'suggested_name', 'title', 'schedule_name', 'place_origin', 'quiet_effective']) {
             if (frozen[key] != null && ending.detail[key] == null) ending.detail[key] = frozen[key];
         }
     }

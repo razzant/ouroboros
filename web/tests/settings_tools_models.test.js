@@ -124,7 +124,7 @@ test('the MCP servers list: the client switch is a plain row, each server is a h
     assert.equal(input.checked, true, 'the row shows the stored value');
     // The sizes are said as the status gives them; no sentence advises switching a server off.
     const lead = () => page.container.querySelector('[data-mcp-global]').textContent;
-    assert.match(lead(), /^2 servers configured, 3 tools discovered\. Connections map ≈420 tokens in every Low\/Max request; call schemas from task start ≈0 tokens\.$/);
+    assert.equal(lead(), '2 servers configured, 3 tools discovered. Main Low/Max estimate (tokens): map ≈420; schemas ≈0 at start, others on demand.');
     assert.doesNotMatch(readFileSync(new URL('../modules/mcp_settings.js', import.meta.url), 'utf8'), /fewer tools|shorter requests|to save tokens|adds .* to every request/i);
     input.checked = false;
     await page.change(input);
@@ -223,6 +223,26 @@ test('a server\'s page saves its one entry and keeps the switch out of the form;
     assert.deepEqual(page.server.posts.at(-1).settings.MCP_SERVERS.map((entry) => entry.id), ['slack']);
     assert.deepEqual(page.opened, ['tools']);
 });
+
+// The switch a server was saved with is the loader's reading (mcp_client.setting_flag): a Save that only moves the
+// schema pin keeps it, and no older text value turns on by JavaScript's truthiness (`Boolean('false')`).
+for (const [flag, on] of [[true, true], [undefined, false], [false, false], ['false', false], ['0', false], ['True', true], ['yes', true]]) {
+    test(`a pin-only Save keeps a server saved with enabled ${JSON.stringify(flag) ?? 'absent'} ${on ? 'on' : 'off'}`, async (t) => {
+        const { enabled: _enabled, ...files } = SERVERS[1];
+        const page = await open(t, 'tools/files', { values: { MCP_SERVERS: [SERVERS[0], flag === undefined ? files : { ...files, enabled: flag }] } });
+        const card = page.container.querySelector('[data-mcp-card]');
+        assert.equal(inside(card, '[data-entry-switch]').getAttribute('aria-checked'), String(on), 'the page shows the switch the loader applies');
+        const pin = card.querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === 'schemas_at_start');
+        pin.checked = true;
+        await pin.fire('change');
+        await page.container.querySelector('[data-editor-save]').fire('click');
+        await settle();
+        const [post] = page.server.posts;
+        assert.equal(post.settings.MCP_SERVERS[1].schemas_at_start, true);
+        assert.equal(post.settings.MCP_SERVERS[1].enabled, on, 'the saved switch as the loader reads it');
+        assert.deepEqual(post.settings.MCP_SERVERS[0], SERVERS[0], 'the other entry is untouched');
+    });
+}
 
 test('a server\'s page is drawn again only while it is the page on screen: a read that lands after it was left or covered draws nothing', async (t) => {
     let top = 'tools/files';  // the page Extensions shows on top, '' while another place is shown

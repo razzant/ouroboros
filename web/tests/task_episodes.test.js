@@ -3,8 +3,8 @@
 // predecessor's place and first name; the predecessor folds away.
 import assert from 'node:assert/strict';
 import test, { after, before } from 'node:test';
-import { admittedSuccessor, createTaskEpisodes, episodeSpan, noteEpisodeFacts, renderEpisodes } from '../modules/task_episodes.js';
-import { acceptLiveFrame, replayedTerminalRecords } from '../modules/settled_card.js';
+import { episodeHead, admittedSuccessor, createTaskEpisodes, episodeSpan, noteEpisodeFacts, renderEpisodes } from '../modules/task_episodes.js';
+import { acceptLiveFrame, closingLine, replayedTerminalRecords, selectCardAttempt, syncClosingSentence } from '../modules/settled_card.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
@@ -47,6 +47,14 @@ test('one attempt\'s facts: when it started, when and how it ended, its cause in
     assert.equal(noteEpisodeFacts({ name: 'Retained name' }, {}).name, 'Retained name');
     assert.deepEqual(noteEpisodeFacts({}, { suggested_name: 'A subject', wake_summary: 'Sent the partial status.' }),
         { name: 'A subject', summary: 'Sent the partial status.', started: '' }, 'the closing sentence is its own fact');
+    // Only a row of the work's own record names it by its `title`: a links row's is its heading, another System row's its own.
+    for (const own of [{ status: 'completed' }, { type: 'task_done' }, { system_type: 'task_summary' }, { system_type: 'task_evidence' }]) {
+        assert.equal(noteEpisodeFacts({}, { title: 'Check totals', ...own }).name, 'Check totals', JSON.stringify(own));
+    }
+    for (const other of [{ msg_type: 'links' }, { msg_type: 'card' }, { system_type: 'acceptance_late_settlement' }]) {
+        assert.equal(noteEpisodeFacts({}, { title: 'Export options', ...other }).name, undefined, JSON.stringify(other));
+        assert.equal(noteEpisodeFacts({ name: 'Check totals' }, { title: 'Export options', ...other }).name, 'Check totals');
+    }
 });
 
 test('an episode keeps its observed cancellation, explicit unknown or legacy receipt across replay', () => {
@@ -368,9 +376,9 @@ test('Details leave out only the closing sentence the heading above them says in
     const { prior } = installDom();
     try {
         const sentence = 'Checked three of five.';
-        const painted = (episodeHeadingWords) => {
+        const painted = (episodeHeadingWords, words = { wakeSummary: sentence, initiator: 'consciousness' }) => {
             const facts = { dataset: { liveFacts: '' }, innerHTML: '', hidden: true };
-            renderLiveCardMeta({ groupId: 'e', items: [], finished: true, wakeSummary: sentence, initiator: 'consciousness',
+            renderLiveCardMeta({ groupId: 'e', items: [], finished: true, ...words,
                 metaEl: { isConnected: true, innerHTML: '' }, root: { children: [facts] }, episodeHeadingWords });
             return facts.innerHTML;
         };
@@ -380,6 +388,16 @@ test('Details leave out only the closing sentence the heading above them says in
         assert.match(painted([]), /In its words/);
         assert.doesNotMatch(painted(['Audit', sentence]), /In its words/);
         assert.doesNotMatch(painted([sentence]), /In its words/, 'the heading may carry the sentence as the name');
+        // They say the line the card says, whoever asks: its longer form beside its own sentence, held cause or not.
+        const line = 'Проверил оба формата, в т. ч. таблицы.', cut = 'Проверил оба формата, в т.';
+        for (const asks of [{ causeHeld: true }, { scheduleName: 'Weekly' }, { initiator: 'consciousness' }]) {
+            const words = { wakeSummary: cut, wakeLine: line, ...asks };
+            assert.ok(painted(undefined, words).includes(`<span data-i18n-authored>${line}</span>`), JSON.stringify(asks));
+            assert.ok(painted(['Audit', cut], words).includes(`>${line}<`), 'a heading with the cut alone does not say the line');
+            assert.doesNotMatch(painted(['Audit', cut, line], words), /In its words/, 'the heading says the line');
+        }
+        assert.ok(painted(undefined, { wakeSummary: cut, wakeLine: 'Another sentence.', causeHeld: true }).includes(`>${cut}<`),
+            'a line of another sentence is not its longer form');
     } finally { restoreDom(prior); }
 });
 
@@ -460,5 +478,455 @@ test('legacy Continue copies of closing sentences do not outrank a new subject o
         episodes.sync(records.get('new'));
         assert.equal(records.get('new').titleEl.textContent, originalName === sentence ? subject : originalName);
         assert.equal(records.get('origin').episode.summary, sentence, 'the earlier closing sentence stays in history');
+    }
+});
+
+test('a name that is its closing sentence shows the longer line once, in any order; any other name stays', () => {
+    const line = 'Проверил оба формата, в т. ч. таблицы.';
+    const cut = 'Проверил оба формата, в т.';
+    const ending = { suggested_name: cut, wake_summary: cut, wake_line: line, status: 'completed' };
+    const build = () => {
+        const records = new Map();
+        const renamed = [];
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null,
+            renamed: (record) => renamed.push(record.titleEl.textContent) });
+        return { records, episodes, renamed };
+    };
+    // The name then the ending, the ending then a raw task_named, and a same-name announcement after both: one head.
+    for (const order of ['name-first', 'name-last', 'announced-again']) {
+        const { records, episodes, renamed } = build();
+        const lone = card('wake', 1000, '');
+        records.set(lone.groupId, lone);
+        if (order !== 'name-last') episodes.rename(lone, cut);
+        episodes.note(lone, ending);
+        if (order !== 'name-first') episodes.rename(lone, cut);
+        assert.equal(lone.titleEl.textContent, line, order);
+        assert.equal(lone.suggestedName, line, 'the card name its readers show (list row, portal, closing line)');
+        assert.equal(lone.episode.name, cut, 'the work keeps its recorded name for its chain');
+        assert.equal(renamed.at(-1), line, 'its headline owner hears the head');
+    }
+    // Another name, a line that belongs to another sentence, or no longer line: the name stays as written.
+    for (const [name, row] of [
+        ['Проверил оба формата', { ...ending, suggested_name: 'Проверил оба формата' }],
+        [cut, { ...ending, wake_line: 'Another sentence entirely.' }],
+        [cut, { ...ending, wake_line: undefined }],
+    ]) {
+        const { records, episodes } = build();
+        const own = card('own', 1000, '');
+        records.set(own.groupId, own);
+        episodes.rename(own, name);
+        episodes.note(own, row);
+        assert.equal(own.titleEl.textContent, name, JSON.stringify(row));
+    }
+    // A later rename to another name, or a new attempt without a sentence, gives the card its name back.
+    for (const later of [(e, r) => e.rename(r, 'Renamed by its author'), (e, r) => e.note(r, { task_attempt: 2, wake_summary: '' })]) {
+        const { records, episodes } = build();
+        const lone = card('wake', 1000, '');
+        records.set(lone.groupId, lone);
+        episodes.rename(lone, cut);
+        episodes.note(lone, { ...ending, task_attempt: 1 });
+        later(episodes, lone);
+        assert.equal(lone.titleEl.textContent, lone.episode.name);
+    }
+});
+
+test('a name a Continue adopted, or a title with the same bytes, stays the head; a cut name announced again keeps the line', () => {
+    const line = 'Ready! also checked the tables.';
+    const cut = 'Ready!';
+    const ending = { suggested_name: cut, wake_summary: cut, wake_line: line, status: 'completed' };
+    const lone = () => {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const record = card('work', 1000, '');
+        records.set(record.groupId, record);
+        return { records, episodes, record };
+    };
+    // The sentence cut the name: an ordinary announcement of the same name (no title) keeps the line in its place.
+    let { episodes, record } = lone();
+    episodes.rename(record, cut);
+    episodes.note(record, ending);
+    episodes.rename(record, cut);
+    assert.equal(record.titleEl.textContent, line);
+    // The Continue's author adopts exactly that name (task_named with its title): at once, and it stays through a
+    // later plain announcement and the ending read again.
+    episodes.rename(record, cut, cut);
+    assert.equal(record.titleEl.textContent, cut, 'adopted');
+    episodes.rename(record, 'Earlier name');
+    assert.equal(record.titleEl.textContent, cut, 'an old task_named with a different name');
+    episodes.note(record, { ...ending, suggested_name: 'Earlier name', system_type: 'task_summary' });
+    assert.equal(record.titleEl.textContent, cut, 'the earlier ending cannot retake the adopted name');
+    assert.equal(record.episode.summary, cut, 'the closing sentence stays the episode\'s own');
+    // A reload (its rows carry the record's title) and a title from the start (the live task_done carries it).
+    for (const row of [{ ...ending, title: cut }, { ...ending, type: 'task_done', title: cut }]) {
+        ({ episodes, record } = lone());
+        episodes.rename(record, cut);
+        episodes.note(record, row);
+        assert.equal(record.titleEl.textContent, cut, JSON.stringify(row));
+    }
+    // All a reload knows of an adoption is the record's own pair; a late ordinary announcement takes nothing back.
+    for (const row of [{ system_type: 'task_summary' }, { system_type: 'task_evidence' }, { is_progress: true }]) {
+        ({ episodes, record } = lone());
+        episodes.rename(record, cut);  // the replayed row's name, as chat.js renames the card before it notes the row
+        episodes.note(record, { ...ending, title: cut, ...row });
+        episodes.rename(record, 'Earlier name');
+        assert.deepEqual([record.titleEl.textContent, record.episode.name], [cut, cut], JSON.stringify(row));
+        episodes.rename(record, 'Adopted later', 'Adopted later');
+        assert.equal(record.titleEl.textContent, 'Adopted later', 'an adoption still names it');
+    }
+    // A pair of two names is no adoption: the coined one moves on beside an owner's other title.
+    ({ episodes, record } = lone());
+    episodes.rename(record, 'Coined name');
+    episodes.note(record, { suggested_name: 'Coined name', title: "Owner's title", is_progress: true });
+    episodes.rename(record, 'Coined again');
+    assert.equal(record.titleEl.textContent, 'Coined again');
+    // An owner may title a work "Continue: …" itself: the words prove nothing of the host, so the title holds.
+    ({ episodes, record } = lone());
+    episodes.rename(record, 'Continue: Old subject');
+    episodes.note(record, { suggested_name: 'Continue: Old subject', title: 'Continue: Old subject', is_progress: true });
+    episodes.rename(record, 'Continue: New subject');
+    assert.equal(record.titleEl.textContent, 'Continue: Old subject');
+    // The host's own title is an admitted successor's, by the chain's fact: the claim it announces plain names it.
+    {
+        const records = new Map();
+        const chain = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const first = card('first', 1000, ''), successor = card('successor', 5000, '');
+        for (const one of [first, successor]) records.set(one.groupId, one);
+        chain.note(first, { suggested_name: 'Weekly totals', title: 'Weekly totals', status: 'completed',
+            continued_by: { state: 'admitted', successor_task_id: 'successor' } });
+        chain.note(successor, { suggested_name: 'Continue: Weekly totals', title: 'Continue: Weekly totals', is_progress: true });
+        chain.rename(successor, 'Continue: Why the totals differ');
+        assert.equal(successor.episode.name, 'Continue: Why the totals differ');
+    }
+    // A links, card or other System row's `title` is its own words, not the work's authored name.
+    for (const extra of [{ msg_type: 'links' }, { msg_type: 'card' }, { system_type: 'acceptance_late_settlement' }, { suggested_name: undefined }]) {
+        ({ episodes, record } = lone());
+        episodes.rename(record, cut);
+        episodes.note(record, ending);
+        episodes.note(record, { suggested_name: cut, title: cut, ...extra });
+        assert.equal(record.titleEl.textContent, line, JSON.stringify(extra));
+    }
+    // A titled work's other name is never its sentence's, whatever its words (project_naming.summary_stands_as_name).
+    ({ episodes, record } = lone());
+    episodes.rename(record, cut);
+    episodes.note(record, { ...ending, title: 'Weekly report' });
+    assert.equal(record.titleEl.textContent, cut);
+    assert.equal(episodeHead({ name: cut, summary: cut, line, title: 'Weekly report' }), cut);
+    assert.equal(episodeHead({ name: cut, summary: cut, line }), line);
+    // The adopted first name is the work's: a later Continue's own subject does not replace it.
+    const records = new Map();
+    episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+    const origin = card('origin', 1000, '');
+    const next = card('next', 5000, '');
+    for (const one of [origin, next]) records.set(one.groupId, one);
+    episodes.rename(origin, cut);
+    episodes.note(origin, { ...ending, system_type: 'task_summary', continued_by: { state: 'admitted', successor_task_id: 'next' } });
+    episodes.rename(origin, cut, cut);
+    episodes.rename(next, 'Continue: Why the weekly totals differ');
+    assert.equal(next.titleEl.textContent, cut);
+});
+
+test('names are compared whole as recorded: a shared opening of 80 characters makes neither a stand-in nor a repeat', () => {
+    const opening = 'a'.repeat(79);
+    const name = `${opening} first`, summary = `${opening} second.`, line = `${summary} and on.`;
+    const records = new Map();
+    const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+    const own = card('own', 1000, ''), next = card('next', 5000, '');
+    for (const record of [own, next]) records.set(record.groupId, record);
+    episodes.rename(own, name);
+    episodes.note(own, { suggested_name: name, wake_summary: summary, wake_line: line, status: 'completed' });
+    assert.equal(own.titleEl.textContent, name, 'no head from a shared opening');
+    episodes.note(own, { system_type: 'task_summary', status: 'completed', wake_summary: summary, wake_line: line,
+        continued_by: { state: 'admitted', successor_task_id: 'next' } });
+    episodes.rename(next, 'Continue: Another subject');
+    assert.equal(next.titleEl.textContent, name, 'nor a subject in its place');
+    assert.ok(next.episodesEl.innerHTML.includes(line), 'the different line stays in the history');
+    // Markdown alone is a different recorded name too.
+    assert.equal(episodeHead({ name: 'Ready!', summary: '**Ready!**', line: '**Ready!** and on.' }), 'Ready!');
+});
+
+test('a Main portal shows its line in a name\'s place only on its mirror\'s frozen word, plain and once', () => {
+    const raw = 'Итог\n\n**Готово**, в т.', folded = 'Итог Готово, в т.';
+    const mirror = { system_type: 'project_completion_summary', task_name: folded, wake_summary: raw,
+        wake_line: 'Итог\n\n**Готово**, в т. ч. таблицы.', named_by_summary: true, status: 'completed' };
+    const build = (...rows) => {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const portal = card('p', 1000, '');
+        portal.root.dataset.portal = '1';
+        records.set(portal.groupId, portal);
+        for (const row of rows) episodes.note(portal, row);
+        return { records, episodes, portal, title: () => portal.titleEl.textContent };
+    };
+    const line = 'Итог Готово, в т. ч. таблицы.';
+    // The frozen pair, with a raw task_named and an older row of the same raw name around it.
+    const cut = build(mirror);
+    for (const step of [() => {}, () => cut.episodes.rename(cut.portal, raw), () => cut.episodes.note(cut.portal, { suggested_name: raw, is_progress: true })]) {
+        step();
+        assert.equal(cut.title(), line);
+    }
+    // The work's own record titling it (all a reload knows of an adoption: its task read, the detail shape here) ends
+    // the frozen stand-in in either order and after the mirror again, whether the title repeats the cut or not.
+    const plain = { ...mirror, task_name: 'Ready!', wake_summary: 'Ready!', wake_line: 'Ready! and on.' };
+    const detail = (name) => ({ task_id: 'p', status: 'completed', suggested_name: name, title: name, wake_summary: 'Ready!',
+        wake_line: 'Ready! and on.', continued_by: { state: 'admitted', successor_task_id: 'next' } });
+    for (const name of ['Ready!', 'A later name']) {
+        for (const rows of [[detail(name), plain], [plain, detail(name)], [plain, detail(name), plain]]) {
+            assert.equal(build(...rows).title(), name, JSON.stringify([name, rows.indexOf(plain), rows.length]));
+        }
+    }
+    // A later name of the work is its own; an adoption said live is the author's.
+    assert.equal(build(plain, { suggested_name: 'A later name', title: 'A later name', is_progress: true }).title(), 'A later name');
+    const adopted = build(plain);
+    adopted.episodes.rename(adopted.portal, 'Ready!', 'Ready!');
+    adopted.episodes.rename(adopted.portal, 'Ready!');
+    assert.equal(adopted.title(), 'Ready!');
+    // A legacy or authored mirror says nothing: its name reads plain, whatever equal or shortened words it carries.
+    for (const [row, name] of [[mirror, folded], [plain, 'Ready!'], [{ ...plain, task_name: `${'a'.repeat(79)}…`, wake_summary: `${'a'.repeat(90)}.`, wake_line: `${'a'.repeat(90)}. and on.` }, `${'a'.repeat(79)}…`]]) {
+        const legacy = build({ ...row, named_by_summary: undefined }, { suggested_name: row.wake_summary, is_progress: true });
+        legacy.episodes.rename(legacy.portal, row.task_name);
+        assert.equal(legacy.title(), name);
+    }
+    // A linked legacy chain still takes the host's admitted subject by its first record's raw equality, mark or none.
+    for (const word of [true, undefined]) {
+        const chain = build({ ...plain, named_by_summary: word, continued_by: { state: 'admitted', successor_task_id: 'next' } });
+        const next = card('next', 5000, '');
+        next.root.dataset.portal = '1';
+        chain.records.set('next', next);
+        chain.episodes.rename(next, 'Continue: Another subject');
+        assert.equal(next.titleEl.textContent, 'Another subject', String(word));
+    }
+    // The frozen word is this sentence's: another ending's sentence does not take the name's place.
+    assert.equal(build(mirror, { system_type: 'task_summary', suggested_name: folded, wake_summary: 'Done.', wake_line: 'Done. and on.', status: 'completed' }).title(), folded);
+});
+
+test('a lone Main portal takes its completion row\'s name, which only `task_name` says, and says its sentence once', () => {
+    const sentence = 'Проверка завершена.', long = `${'a'.repeat(90)}.`, presented = `${'a'.repeat(79)}…`;
+    const cutWords = 'Проверил оба формата, в т.', fuller = 'Проверил оба формата, в т. ч. таблицы.';
+    const mirror = { system_type: 'project_completion_summary', status: 'completed', outcome_final: true };
+    const marked = { ...mirror, named_by_summary: true };
+    // [the start row's name, what a live task_named said, the completion row, the head, the line beside it]
+    for (const [start, live, row, head, line] of [
+        ['Таблицы', '', { ...marked, task_name: sentence, wake_summary: sentence }, sentence, ''],
+        ['', '', { ...marked, task_name: sentence, wake_summary: sentence }, sentence, ''],
+        ['Таблицы', sentence, { ...marked, task_name: sentence, wake_summary: sentence }, sentence, ''],
+        // Its presented name is cut at 80 characters, its sentence is not: one head, live and reopened.
+        ['Таблицы', '', { ...marked, task_name: presented, wake_summary: long }, long, ''],
+        ['Таблицы', long, { ...marked, task_name: presented, wake_summary: long }, long, ''],
+        // A legacy row: its name plain; the same words are said once, others apart.
+        ['Таблицы', '', { ...mirror, task_name: sentence, wake_summary: sentence }, sentence, ''],
+        ['Таблицы', '', { ...mirror, task_name: presented, wake_summary: long }, presented, long],
+        // An authored name, with or without a start row; a row that says no name leaves the start's.
+        ['', '', { ...mirror, task_name: 'Ready!', wake_summary: 'Ready!', wake_line: 'Ready! and on.' }, 'Ready!', 'Ready! and on.'],
+        ['Draft', '', { ...mirror, task_name: 'Ready!', wake_summary: 'Ready!', wake_line: 'Ready! and on.' }, 'Ready!', 'Ready! and on.'],
+        ['Таблицы', '', { ...mirror, wake_summary: sentence }, 'Таблицы', sentence],
+        // Settled from its own record with no mirror (a quiet or moved card): the record naming it, untitled, by that
+        // sentence says the same, once; its title or another name says not.
+        ['Таблицы', '', { status: 'completed', outcome_final: true, suggested_name: cutWords, wake_summary: cutWords, wake_line: fuller }, fuller, ''],
+        ['Таблицы', '', { status: 'completed', outcome_final: true, suggested_name: cutWords, title: cutWords, wake_summary: cutWords, wake_line: fuller }, cutWords, fuller],
+        ['Таблицы', '', { status: 'completed', outcome_final: true, suggested_name: 'Таблицы', wake_summary: cutWords, wake_line: fuller }, 'Таблицы', fuller],
+    ]) {
+        const renamed = [];
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null,
+            renamed: (record) => renamed.push(record.titleEl.textContent) });
+        const portal = card('p', 1000, start);  // bindRow writes the start row's name on the card, never on its episode
+        portal.root.dataset.portal = '1';
+        records.set(portal.groupId, portal);
+        if (live) episodes.rename(portal, live);
+        syncClosingSentence(portal, row);
+        episodes.note(portal, row);
+        portal.finished = true;
+        const told = JSON.stringify([start, live, row]);
+        assert.deepEqual([portal.titleEl.textContent, portal.suggestedName, closingLine(portal)], [head, head, line], told);
+        if (portal.titleEl.textContent !== (live || start)) assert.equal(renamed.at(-1), head, 'its headline owner hears it');
+        const writes = renamed.length;
+        episodes.note(portal, row);
+        assert.equal(renamed.length, writes, `the same row writes nothing: ${told}`);
+    }
+    // An adoption said live stays the author's through the row and its reading again.
+    const records = new Map();
+    const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+    const adopted = card('p', 1000, 'Таблицы');
+    adopted.root.dataset.portal = '1';
+    records.set(adopted.groupId, adopted);
+    episodes.rename(adopted, 'Ready!', 'Ready!');
+    episodes.note(adopted, { ...marked, task_name: sentence, wake_summary: sentence });
+    assert.equal(adopted.titleEl.textContent, 'Ready!');
+    // An ordinary card is named by its rows' `suggested_name` (chat.js `rename`): a row alone rewrites no head.
+    const ordinary = card('o', 1000, 'Таблицы');
+    records.set(ordinary.groupId, ordinary);
+    episodes.note(ordinary, { status: 'completed', title: 'Check totals' });
+    assert.equal(ordinary.titleEl.textContent, 'Таблицы');
+});
+
+test('a first episode named by its closing sentence yields to a new subject, and its history says the line once', () => {
+    const line = 'Проверил оба формата, в т. ч. таблицы.';
+    const cut = 'Проверил оба формата, в т.';
+    const subject = 'Why the weekly totals differ';
+    for (const successor of [`Continue: ${subject}`, `Continue: ${cut}`, `Continue: ${line}`]) {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const origin = card('origin', 1000, '');
+        const next = card('next', 5000, '');
+        for (const record of [origin, next]) records.set(record.groupId, record);
+        episodes.rename(origin, cut);
+        episodes.note(origin, { suggested_name: cut, wake_summary: cut, wake_line: line, status: 'completed',
+            system_type: 'task_summary', continued_by: { state: 'admitted', successor_task_id: 'next' } });
+        episodes.rename(next, successor);
+        const history = next.episodesEl.innerHTML.split('data-episode="2"')[0];
+        assert.equal(next.titleEl.textContent, successor.endsWith(subject) ? subject : line,
+            'a Continue of the sentence itself is no new subject');
+        assert.match(history, new RegExp(`chat-live-episode-name">${line.replaceAll('.', '\\.')}</span>`));
+        assert.doesNotMatch(history, /chat-live-episode-summary/, 'the line is not said twice');
+        assert.equal(origin.episode.name, cut, 'the recorded name stays its own');
+    }
+});
+
+test('a new attempt clears both forms of the portal closing line and keeps a line it never owned', () => {
+    const line = 'Проверил оба формата, в т. ч. таблицы.', cut = 'Проверил оба формата, в т.';
+    const portal = (extra = {}) => ({ groupId: 'p', isSubagent: false, finished: true, cardAttempt: 1,
+        wakeSummary: cut, wakeLine: line, suggestedName: 'Export', titleEl: { textContent: 'Export' },
+        root: { dataset: { portal: '1' } }, causeHeld: false, ...extra });
+    const fromClosingLine = closingLine(portal()); // the value work_portal's dropLine writes
+    assert.equal(fromClosingLine, line);
+    const resay = (record) => syncClosingSentence(record, { task_attempt: 1, type: 'task_done',
+        status: 'completed', wake_summary: 'Пересобрал таблицу.' });
+    for (const transition of [(record) => selectCardAttempt(record, 2), resay]) {
+        for (const [before, after] of [[fromClosingLine, ''], [cut, ''], ['Reading the logs', 'Reading the logs']]) {
+            const record = portal({ collapsedActivity: before });
+            transition(record);
+            assert.equal(record.collapsedActivity, after, before);
+        }
+    }
+    const held = portal({ causeHeld: true, collapsedActivity: 'The retry needs a decision' });
+    selectCardAttempt(held, 2);
+    assert.equal(held.collapsedActivity, '', 'a held cause still clears on its own');
+});
+
+test('the subject the host admitted stays the work\'s through a later episode that closes in the same words', () => {
+    const sentence = 'Посчитал первую часть.', subject = 'Сверка экспорта.';
+    for (const portal of [false, true]) {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const [origin, middle, next] = ['origin', 'middle', 'next'].map((id, index) => card(id, 1000 * (index + 1), ''));
+        for (const record of [origin, middle, next]) {
+            if (portal) record.root.dataset.portal = '1';
+            records.set(record.groupId, record);
+        }
+        const ended = (words, successor_task_id) => ({ ...words, status: 'completed', continued_by: { state: 'admitted', successor_task_id } });
+        episodes.rename(origin, sentence);
+        episodes.note(origin, ended({ suggested_name: sentence, wake_summary: sentence, system_type: 'task_summary' }, 'middle'));
+        episodes.rename(middle, `Continue: ${subject}`);
+        assert.equal(middle.titleEl.textContent, subject);
+        for (const words of [{ wake_summary: subject }, { wake_summary: 'Сверка', wake_line: subject }]) {
+            episodes.note(middle, ended({ suggested_name: `Continue: ${subject}`, ...words, system_type: 'task_summary' }, 'next'));
+            episodes.rename(next, `Continue: ${subject}`);
+            assert.equal(next.titleEl.textContent, subject, JSON.stringify([portal, words]));
+        }
+    }
+});
+
+test('an unmarked mirror may repeat the exact sentence its own record proved without erasing the full portal head', () => {
+    const cut = 'Проверил оба формата, в т.', line = 'Проверил оба формата, в т. ч. таблицы.';
+    const own = { status: 'completed', outcome_final: true, task_attempt: 1, suggested_name: cut,
+        wake_summary: cut, wake_line: line };
+    const mirror = { system_type: 'project_completion_summary', status: 'completed', task_attempt: 1,
+        task_name: cut, wake_summary: cut };
+    const build = (...rows) => {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const portal = card('p', 1000, '');
+        portal.root.dataset.portal = '1';
+        records.set(portal.groupId, portal);
+        for (const row of rows) episodes.note(portal, row);
+        return portal;
+    };
+    for (const rows of [[own, mirror], [mirror, own]]) {
+        const portal = build(...rows);
+        assert.equal(portal.titleEl.textContent, line);
+        assert.deepEqual(portal.episode.cut, { name: cut, summary: cut });
+    }
+    assert.equal(build(mirror).episode.cut, undefined, 'no origin inferred from a legacy row alone');
+    for (const delta of [{ named_by_summary: false }, { task_name: 'Another title' },
+        { wake_summary: 'Другая сверка.' }, { task_attempt: 2 }]) {
+        const portal = build(own, { ...mirror, ...delta });
+        assert.equal(portal.episode.cut, undefined, JSON.stringify(delta));
+        assert.equal(portal.episode.line, undefined, 'the older line has no matching identity');
+    }
+    assert.equal(build({ ...own, title: cut }, mirror).titleEl.textContent, cut, 'equal words may be authored');
+});
+
+test('a stamped Continue title does not pin the episode, and its stamp does not make the chain', () => {
+    const workName = 'Таблицы ✨'.repeat(12);
+    const hostTitle = `Continue: ${Array.from(workName).slice(0, 80).join('')}`.trimEnd();
+    const detail = { status: 'completed', suggested_name: hostTitle, title: hostTitle,
+        wake_summary: 'Продолжил сверку.',
+        metadata: { continuation: { predecessor_task_id: 't-1', work_id: 't-1', work_name: workName } } };
+    const linked = { status: 'failed', system_type: 'task_summary',
+        continued_by: { state: 'admitted', successor_task_id: 't-2' } };
+    for (const portal of [false, true]) for (const linkFirst of [false, true]) {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const first = card('t-1', 1000, 'Сверка'), next = card('t-2', 5000, hostTitle);
+        for (const record of [first, next]) {
+            if (portal) record.root.dataset.portal = '1';
+            records.set(record.groupId, record);
+        }
+        if (linkFirst) episodes.note(first, linked);
+        episodes.note(next, detail);
+        assert.equal(next.episode.admission, Array.from(workName).slice(0, 80).join('').trimEnd(),
+            'the host title proves the subject it admitted the Continue under, cut to 80 code points');
+        if (!linkFirst) assert.deepEqual([first.root.hidden, next.episodesEl.hidden], [false, true]);
+        episodes.rename(next, 'Continue: Новая тема');
+        assert.equal(next.episode.name, 'Continue: Новая тема');
+        if (!linkFirst) episodes.note(first, linked);
+        assert.equal(next.titleEl.textContent, 'Сверка');
+        assert.equal(first.root.hidden, true);
+        assert.match(next.episodesEl.innerHTML, /chat-live-episode-name">Continue: Новая тема/);
+    }
+    for (const row of [{ ...detail, metadata: undefined },
+        { ...detail, title: 'Continue: Авторское название', suggested_name: 'Continue: Авторское название' }]) {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const lone = card('lone', 1000, row.title);
+        records.set(lone.groupId, lone);
+        episodes.note(lone, row);
+        episodes.rename(lone, 'Continue: Совсем новая');
+        assert.equal(lone.episode.admission, '');
+        assert.equal(lone.titleEl.textContent, row.title, 'a literal or separately authored title keeps its name');
+    }
+});
+
+test('a linked Continue gives the work its admitted subject, not the episode’s later name', () => {
+    const line = 'Проверил оба формата, в т. ч. таблицы.', cut = 'Проверил оба формата, в т.';
+    const work = 'Сверка таблиц', hostTitle = `Continue: ${work}`;
+    const echo = { status: 'completed', system_type: 'task_summary', suggested_name: hostTitle, title: hostTitle,
+        wake_summary: 'Продолжил сверку.' };
+    const typed = { status: echo.status, suggested_name: hostTitle, title: hostTitle, wake_summary: echo.wake_summary,
+        metadata: { continuation: { predecessor_task_id: 't-1', work_id: 't-1', work_name: work } } };
+    const ending = { status: 'completed', system_type: 'task_summary', suggested_name: cut,
+        wake_summary: cut, wake_line: line };
+    const link = { ...ending, continued_by: { state: 'admitted', successor_task_id: 't-2' } };
+    for (const portal of [false, true]) for (const linkFirst of [false, true]) {
+        const records = new Map();
+        const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+        const first = card('t-1', 1000, ''), next = card('t-2', 5000, '');
+        for (const record of [first, next]) {
+            if (portal) record.root.dataset.portal = '1';
+            records.set(record.groupId, record);
+        }
+        episodes.note(first, ending);
+        if (linkFirst) episodes.note(first, link);
+        episodes.note(next, typed);
+        episodes.note(next, echo);
+        episodes.rename(next, 'Continue: Новый отчёт');
+        if (!linkFirst) episodes.note(first, link);
+        const told = JSON.stringify([portal, linkFirst]);
+        assert.equal(next.episode.admission, work, `the proof survives the echo: ${told}`);
+        assert.deepEqual([next.titleEl.textContent, next.episodeName, next.suggestedName], [work, work, work],
+            `the work keeps the subject its admission proved: ${told}`);
+        assert.equal(first.root.hidden, true, told);
+        assert.match(next.episodesEl.innerHTML, /chat-live-episode-name">Continue: Новый отчёт/,
+            `the attempt keeps its own later name on its line: ${told}`);
     }
 });
