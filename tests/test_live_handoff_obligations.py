@@ -116,7 +116,8 @@ def test_mail_durable_before_switch_keeps_its_unanswered_obligation(host_world, 
             assert getattr(run.host, '_pending_mail_answer', False), 'the canonical drain must own its pending answer'
             run.provider.script.append(('say', 'The old connection answered the spoken question.'))
             old.input_end('owner-holds-switch', 'The spoken question.')
-            await run.wait(lambda: run.host.connection_number == 2)
+            # On Gemini that answer lands after the successor's seal, so a fresh fit carries it as its words (#4665, E3).
+            await run.wait(lambda: run.host.connection_number == (3 if engine == 'gemini' else 2))
             await run.quiet()
             assert cancelled.is_set(), 'probe must reach cancellation of the in-flight mailbox drain'
             await run.wait(lambda: any(text in str(row) for row in run.wire.sent))
@@ -330,7 +331,8 @@ def test_handoff_mail_offer_keeps_custody_until_its_write_succeeds(host_world, m
             await run.wait(lambda: any('New room context is in the fitted history' in str(row) for row in run.call.pending_offers))
             run.provider.script.append(('say', 'Old connection answered the spoken owner turn.'))
             old.input_end('owner-holds-mail-switch', 'Synthetic spoken turn before the handoff.')
-            await run.wait(lambda: run.host.connection_number == (3 if break_offer else 2))
+            # A broken offer write, or on Gemini the answer after the successor's seal (#4665, E3), takes one more fit.
+            await run.wait(lambda: run.host.connection_number == (3 if break_offer or engine == 'gemini' else 2))
             # Quiet can precede the offer's actual write. Observe its answer, not a scheduling allowance.
             await run.wait(lambda: bool(run.wire.spoken), 30)
             await run.quiet()

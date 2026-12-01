@@ -1650,6 +1650,53 @@ test('an in-room parent whose carrier has no terminal stays unconfirmed, never D
     } finally { instance.destroy(); restoreDom(prior); }
 });
 
+// #496: what stands alone in the conversation, whichever task sent it, and what only names a task are no rows of that
+// task's card; a card placed by one is a card the page may never close. The delivery is shown as it always is.
+test('a parent\'s deliveries and the rows that only name it place no card of it; its own row later nests its child (A5, #496)', async () => {
+    const at = (n, extra) => ({ chat_id: 2, role: 'assistant', is_progress: false, text: `SHOWN_${n}`, task_id: 'par-x', ts: `2026-10-14T12:10:${n}Z`,
+        history_id: `chat:${n}`, history_position: { source: 'chat', offset: n }, ...extra });
+    const delivery = (n, kind, extra = {}) => at(n, { system_type: kind, msg_type: kind, ...extra });
+    const image = `/api/tasks/par-x/artifacts/chat-media-${'a'.repeat(64)}.png`;
+    const standing = [
+        delivery(21, 'photo', { mime: 'image/png', caption: 'SHOWN_21', download_url: image }),
+        at(22, { system_type: 'photo' }),  // its bytes and caption are gone: still a photo row, with no msg_type
+        delivery(23, 'video', { mime: 'video/mp4', caption: 'SHOWN_23', download_url: image.replace('.png', '.mp4') }),
+        delivery(24, 'document', { filename: 'SHOWN_24.txt', mime: 'text/plain', download_url: '/api/tasks/par-x/artifacts/a.txt' }),
+        delivery(25, 'links', { title: 'SHOWN_25', actions: [{ label: 'Open', url: 'https://example.org/' }] }),
+        delivery(26, 'quiz', { quiz: { quiz_id: 'q-26', state: 'answered', question: 'SHOWN_26?', options: [] } }),
+        delivery(27, 'card', { card: { card_id: 'c-27', kind: 'components', title: 'SHOWN_27', revision: 1 } }),
+        at(28, { role: 'system', system_type: 'quiz_answer', text: '', quiz: { quiz_id: 'q-26', state: 'answered' } }),
+        at(29, { role: 'system', system_type: 'quiz_closed', text: '', quiz: { quiz_id: 'q-26', state: 'withdrawn' } }),
+        at(30, { role: 'system', system_type: 'steer_not_delivered' }),
+    ];
+    for (const row of standing) {
+        const { instance, prior, messages, topCards } = a5Instance([[CHILD_ROW, row]]);
+        try {
+            await instance.refreshHistory({ revision: 1 });
+            assert.deepEqual(topCards(), ['kid-x'], `${row.system_type} ${row.history_id}: the child stands on its own`);
+            assert.equal(walkCard(messages(), 'par-x'), null, `${row.system_type} ${row.history_id}: no card of the parent`);
+        } finally { instance.destroy(); restoreDom(prior); }
+    }
+    // The photo stays a message of the conversation, before and after the parent's own row nests the child.
+    const parentRow = { chat_id: 2, role: 'system', is_progress: true, system_type: 'host_progress', task_id: 'par-x',
+        content: 'Parent planning', text: 'Parent planning', narration: false, ts: '2026-10-14T12:00:00Z',
+        history_id: 'progress:100', history_position: { source: 'progress', offset: 100 } };
+    const { instance, prior, messages, topCards } = a5Instance([[CHILD_ROW, standing[0]], [CHILD_ROW, standing[0], parentRow]]);
+    const walk = (node) => [node, ...(node.children || []).flatMap(walk)];
+    const photos = () => messages().children.filter((node) => node.classList.contains('chat-bubble')
+        && walk(node).some((part) => part.dataset?.historyId === 'chat:21'));
+    try {
+        await instance.refreshHistory({ revision: 1 });
+        const child = walkCard(messages(), 'kid-x');
+        assert.equal(photos().length, 1);
+        await instance.refreshHistory({ revision: 2 });
+        assert.deepEqual(topCards(), ['par-x']);
+        assert.equal(walkCard(messages(), 'kid-x'), child, 'the child keeps its node');
+        assert.equal(child.parentNode?.dataset?.subagentsFor, 'par-x');
+        assert.equal(photos().length, 1, 'and the photo stands alone still');
+    } finally { instance.destroy(); restoreDom(prior); }
+});
+
 test('a parent whose evidence arrives later re-nests its child, keeping the node (A5)', async () => {
     const parentRow = { chat_id: 2, role: 'system', is_progress: true, system_type: 'host_progress', task_id: 'par-x',
         content: 'Parent planning', text: 'Parent planning', narration: false, ts: '2026-10-14T12:00:00Z',

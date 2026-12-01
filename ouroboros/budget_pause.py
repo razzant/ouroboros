@@ -1416,6 +1416,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
     from ouroboros.owner_wait import rebind_restored_route, restore_continuation_state
     from ouroboros.consciousness_allowance import RESUMED_ALLOWANCE_KEY
     from ouroboros.task_pacing import restore_cost_ceiling
+    from ouroboros.transport_custody import arm_legacy_resume
     from ouroboros.working_checkpoint import HOLD_UNWRITABLE, save_resumed
 
     ctx = tools._ctx
@@ -1423,6 +1424,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
     row = state.get("_pause_row") or {}
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
     grant = dict(row.get("grant") or {})
+    arm_legacy_resume(usage, str(ctx.task_id), int(state["round_idx"]), grant)
     # The start's own authority, never the saved number alone (#1128).
     renewed = grant.get(RESUMED_ALLOWANCE_KEY)
     ctx._cost_ceiling = restore_cost_ceiling(ctx, state.get("cost_ceiling"), producer_resume=renewed)
@@ -1465,9 +1467,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
         try:
             save_resumed(tools, state, messages, trace, usage, seen)
             hold_reason = HOLD_GRANT_CONSUMPTION_UNWRITABLE
-            # Compare-and-set on the exact pause, state and grant this worker was
-            # handed: a grant revoked or superseded between the dispatch and this
-            # write refuses here instead of consuming a grant that is no longer live.
+            # Consume the exact live grant; revocation or supersession refuses this CAS.
             set_budget_pause(root, ctx.task_id, consumed,
                              expected_pause_id=str(row.get("pause_id") or ""),
                              expected_state=STATE_RESUME_GRANTED,

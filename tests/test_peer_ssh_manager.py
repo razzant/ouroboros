@@ -465,11 +465,11 @@ def test_connect_ssh_they_differ_revokes_both_and_tolerates_remote_unreachable(t
     mac_root, srv_root = two_node_stand["mac_root"], two_node_stand["srv_root"]
     mac = two_node_stand["mac_client"]
 
-    # Case 1: remote reachable -> both sides revoked.
+    # Case 1: remote reachable -> both sides revoked, sent as the code-check sheet's conditional removal.
     c1_resp = mac.post("/api/peer-links/connect-ssh", json={"ssh_alias": "box-dev", "may_start": False, "label": "Velm"})
     assert c1_resp.status_code == 200, c1_resp.text
     lid1 = c1_resp.json()["link"]["link_id"]
-    rev1 = mac.post(f"/api/peer-links/{lid1}/revoke", json={"revoke_remote": True})
+    rev1 = mac.post(f"/api/peer-links/{lid1}/revoke", json={"revoke_remote": True, "expect_pending": True})
     assert rev1.status_code == 200 and rev1.json()["revoked_at"]
     assert rev1.json().get("remote_revoked") is True
     assert peer_links.read_registry(srv_root)["links"][lid1]["revoked_at"]

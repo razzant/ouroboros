@@ -605,6 +605,9 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
 # Host refusals and relay answers stand in their source chat regardless of the task's room;
 # relay answers are also work speech (WORK_SPEECH_ELSEWHERE_TYPES), never terminal facts.
 ORIGIN_ADDRESSED_NOTICE_TYPES = frozenset({"task_not_started", "task_start_unconfirmed", "steer_not_delivered", "relay_reply"})
+# Rows whose task is their subject, never their speaker: those, and a Stop's receipt (``terminal_delivery``), whose room
+# stays the room rule's. Each is a row of the conversation, never of that task's card nor its evidence (CLIENT_CONTRACT §5).
+SUBJECT_ROW_TYPES = ORIGIN_ADDRESSED_NOTICE_TYPES | frozenset({"cancel_receipt"})
 
 # A root's deliberate notice to Main (send_user_message destination="main"); never a task's final answer.
 MAIN_NOTICE_TYPE = "main_notice"

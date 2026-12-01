@@ -8,7 +8,7 @@ import { wakeFactWord } from '../modules/consciousness_words.js';
 import { mountPlaceHistory, capturedWindowNote, historySpeaker, historyFactWords, placeHistoryState, placeRoomsHtml, shownTime } from '../modules/place_history.js';
 import { openPlaceSheet } from '../modules/place_sheet.js';
 import { mountConnectorPlaces } from '../modules/connector_places.js';
-import { previewEntryKey, PREVIEW_KEY } from '../modules/chat_preview.js';
+import { previewEntryKey, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { memoryStorage, PREVIEW_SCOPE } from './chat_dom_fixture.js';
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
@@ -597,7 +597,7 @@ test('a current refused read takes the saved conversation text; a failed one, or
     globalThis.localStorage = storage;
     t.after(() => { globalThis.localStorage = prior; });
     const room = previewEntryKey(PREVIEW_SCOPE, [1, '']);
-    const seed = () => { values.set(PREVIEW_KEY, '{"v":3}'); values.set(room, '{"read":1,"rows":[]}'); };
+    const seed = () => { values.set(PREVIEW_KEY, PREVIEW_RECORD); values.set(room, '{"read":1,"rows":[]}'); };
     const failing = (status) => async () => { throw Object.assign(new Error('Authentication required.'), { status }); };
     seed();
     let reader = mount(f, { readHistory: failing(500) }); await tick();

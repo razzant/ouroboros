@@ -271,3 +271,119 @@ def test_no_connection_is_named_beside_an_operator_variable_override_or_unsaved_
     assert _account().startswith("api:openrouter#")
     assert "dispatch_account" not in resolve_target(_ROUTER, {"OPENROUTER_API_KEY": "mapping-key"})
     assert "dispatch_account" not in LLMClient(api_key="one-off")._resolve_remote_target(_ROUTER)
+
+
+def test_without_a_revision_the_naming_identity_carries_the_document_it_read(monkeypatch):
+    """Two empty accounts prove no connection: where no revision names one (an operator variable could stand in), the
+    identity a naming call captures carries the generation of the document it read, equal at the send until a save,
+    which then refuses before dispatch. No saved document keeps it empty on both sides; the accounted account stays
+    empty and no credential reaches the identity."""
+    from ouroboros import route_choice
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import expect_connection, resolve_target, target_connection_identity
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "operator-key")
+    assert target_connection_identity(resolve_target(_ROUTER))[3] == ""  # an operator's environment, as before
+    save_owner(_document("old"))
+    route_choice.route_settings_view()  # the loader's first read may persist a compat migration: one more stamp
+    with route_choice.live_route_scope():
+        captured = resolve_target(_ROUTER)
+    identity = target_connection_identity(captured)
+    assert "dispatch_account" not in captured and identity[3].startswith("document:")
+    assert not any(secret in identity[3] for secret in ("operator-key", "router-old"))
+    with expect_connection(_ROUTER, identity):
+        assert target_connection_identity(LLMClient()._resolve_remote_target(_ROUTER)) == identity
+    save_owner({**_document("old"), "OUROBOROS_TOOL_TIMEOUT_SEC": 601})
+    with expect_connection(_ROUTER, identity), pytest.raises(ConnectionUnavailable) as refused:
+        LLMClient()._resolve_remote_target(_ROUTER)
+    assert refused.value.reason == "changed"
+
+
+_READ_KEYS = ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "OPENAI_API_KEY")
+
+
+def _entry_light(monkeypatch):
+    """The entry view of an operator-run process: a local Light and a credential, nothing saved."""
+    for key, value in (("OUROBOROS_MODEL", "openai::env-main"), ("OUROBOROS_MODEL_LIGHT", "env-local-light"),
+                       ("USE_LOCAL_LIGHT", "true"), ("OPENAI_API_KEY", "env-key")):
+        monkeypatch.setenv(key, value)
+
+
+def test_the_one_reading_serves_each_view_as_the_per_key_reads_do(monkeypatch):
+    """``live_reader`` reads the view once; it answers what ``runtime_setting`` answers per key, for a saved document,
+    for none (the entry view) and for one that cannot be read (the entry view, credentials unavailable)."""
+    from ouroboros import route_choice
+
+    _entry_light(monkeypatch)
+
+    def asked():
+        reader = route_choice.live_reader()
+        return {key: reader(key) for key in _READ_KEYS}, route_choice.following_route("light", read=reader)
+
+    assert not config.SETTINGS_PATH.exists()
+    answers, pair = asked()
+    assert answers == {key: config.runtime_setting(key, "") for key in _READ_KEYS} and answers["OPENAI_API_KEY"] == "env-key"
+    assert pair == ("env-local-light", True) == route_choice.following_route("light")
+    config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+    answers, pair = asked()
+    assert answers == {key: config.runtime_setting(key, "") for key in _READ_KEYS} and answers["OPENAI_API_KEY"] == ""
+    assert pair == ("env-local-light", True) == route_choice.following_route("light")  # a model name is no credential
+    config.SETTINGS_PATH.unlink()
+    save_owner(_document("old"))
+    answers, pair = asked()
+    assert answers == {key: config.runtime_setting(key, "") for key in _READ_KEYS} and answers["OPENAI_API_KEY"] == "key-old"
+    assert pair == ("openai::old-light", True) == route_choice.following_route("light")  # the operator's own box stands in
+
+
+def test_an_entry_task_snapshot_still_answers_before_the_process_environment(monkeypatch):
+    from ouroboros import route_choice
+
+    _entry_light(monkeypatch)
+    task = subagent_runtime.apply_task_start_settings()
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "later-light")
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "")
+    with config.task_settings_scope(task):
+        assert route_choice.following_route("light", read=route_choice.live_reader()) == ("env-local-light", True)
+        assert route_choice.following_route("light") == ("env-local-light", True)  # the per-key read agrees
+    assert route_choice.following_route("light", read=route_choice.live_reader()) == ("later-light", False)
+
+
+@pytest.mark.parametrize("state", ["no document", "an unreadable document", "a saved document"])
+def test_a_reading_names_one_configuration_whatever_a_save_does_after_it(monkeypatch, state):
+    """Every field of one reader comes from the moment it was taken: a document that appears, is repaired or is
+    replaced afterwards, and an environment its save rewrites, change no later field of it."""
+    from ouroboros import route_choice
+
+    _entry_light(monkeypatch)
+    if state == "an unreadable document":
+        config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+    elif state == "a saved document":
+        save_owner(_document("old"))
+    reader = route_choice.live_reader()
+    before = {key: reader(key) for key in _READ_KEYS}
+    pair = route_choice.following_route("light", read=reader)
+    if config.SETTINGS_PATH.exists():
+        config.SETTINGS_PATH.unlink()
+    save_owner(_document("new"))
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "later-light")
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "")
+    assert {key: reader(key) for key in _READ_KEYS} == before
+    assert route_choice.following_route("light", read=reader) == pair
+    assert pair == (("openai::old-light", True) if state == "a saved document" else ("env-local-light", True))
+    assert route_choice.following_route("light", read=route_choice.live_reader()) == ("openai::new-light", False)
+def test_an_unreadable_view_pins_inside_the_scope_like_any_other(monkeypatch):
+    """The scope holds an unreadable view (None) as its one reading: a repair landing mid-scope never swaps the
+    configuration under the slot, and the scope's reader keeps answering the entry view it captured."""
+    from ouroboros import route_choice
+
+    _entry_light(monkeypatch)
+    config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+    with route_choice.live_route_scope() as read:
+        assert route_choice.route_settings_view() is None  # the unreadable view is held, not re-read
+        before = read("OUROBOROS_MODEL_LIGHT")
+        config.SETTINGS_PATH.unlink()
+        save_owner(_document("new"))  # a repair landing mid-scope
+        assert route_choice.route_settings_view() is None  # still the pinned unreadable view
+        assert read("OUROBOROS_MODEL_LIGHT") == before  # one reading, never the repaired document
+    assert route_choice.route_settings_view() is not None  # outside the scope the repaired document answers

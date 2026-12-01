@@ -40,7 +40,7 @@ from ouroboros.request_wire_recovery import prepare_wire_payload_for_send
 from ouroboros.transport_custody import (  # noqa: F401 -- consumers import these two scopes through this module
     ProcessingNotStarted, ProviderNotDispatched, is_loopback_base_url,
     is_processing_refusal, physical_attempt_tracker, single_physical_send,
-    single_physical_send_active, single_send_claim, track_physical_attempts)
+    single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
@@ -857,9 +857,6 @@ def _deadline_checked_send(send: Any, before_dispatch: Any):
         except PhysicalDispatchInterrupted as exc:
             exc.candidate_manifest_ref = manifest
             raise
-        claim = single_send_claim()
-        if claim is not None:
-            claim(reservation)  # after admission; durable before mark_dispatched/send
         return manifest
 
     def dispatch():

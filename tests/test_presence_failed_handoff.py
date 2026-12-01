@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import agent_task_pipeline as pipeline
-from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.presence_runner import PresenceTurnError, PresenceTurnGate, presence_result_from_stored, run_presence_turn
 from ouroboros.task_results import load_task_result
 from ouroboros.tools.control_routing import _finish_swarm_handoff
@@ -73,7 +73,7 @@ _UNKNOWN_FENCE = pytest.mark.parametrize("usage", [
     # A round still holding a transport-death record, whatever the later sticky kind.
     {"execution_status": "infra_failed", "reason_code": "provider_unavailable", "terminal_origin": "model_final",
      "_best_effort_extracted": True, "_last_llm_error_kind": "server_error",
-     TRANSPORT_DEATHS_KEY: {"round_id": "round-1", "count": 1, "backoff_sec": 2.0}},
+     RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "round-1"}},
 ], ids=["host_fallback", "salvaged_draft", "death_record"])
 
 

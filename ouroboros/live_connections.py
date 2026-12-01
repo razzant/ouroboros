@@ -145,9 +145,18 @@ class PreparedConnection:
         from ouroboros.realtime_credentials import capture_session_credentials
         messages = self.host.messages
         return (messages[:len(self.source)] != self.source or self.host.schemas != self.source_schemas
-                or any(row.get('tool_calls') or row.get('role') == 'tool' for row in messages[len(self.source):])
+                or any(self._refit_row(row) for row in messages[len(self.source):])
                 or self.catch_up() is False or self.ahead
                 and capture_session_credentials(self.host.turn, self.provider).scope != self.credentials.scope)
+
+    def _refit_row(self, row):
+        """A row a new connection can hold only in its fitted setup: a completed call/result unit (as live items its
+        call would be issued again; xAI also empties such an item's arguments), and the model's own answer on an engine
+        whose live updates cannot make it the model's own (``context_updates_carry_model_role`` False: Gemini said
+        it again), once per renewal (``close``)."""
+        return bool(row.get('tool_calls') or row.get('role') == 'tool' or row.get('role') == 'assistant'
+                    and not getattr(getattr(self, 'session', None), 'context_updates_carry_model_role', True)
+                    and self.host.state.get('answer_refit_spent') != getattr(self.host, '_renewal_number', 0))
 
     def catch_up(self):
         """The current append-only tail's measured verdict: True fits (or nothing to catch up), False refused, None
@@ -171,6 +180,16 @@ class PreparedConnection:
         return None if main_context_fit_refusal(request) is not None else (request, evidence)
 
     async def close(self):
+        # A healthy candidate dropped unadopted because an answer came after its seal spends its renewal's one such refit
+        # (keyed to the renewal's number, so a renewal that ends without adoption leaves the next one its own): the next
+        # ready candidate is adopted with today's catch-up. Without the bound an owner who answers sooner than a fit plus
+        # an open never lets a call switch (Opus P2: 8 exchanges, 9 sockets): it limits spent fits and open sockets.
+        tail = self.host.messages[len(self.source):] if self.ahead and hasattr(self, 'source') else ()
+        unadopted = getattr(self.host, '_connection_view', None) is not getattr(self, 'view', None)
+        healthy = (reader := getattr(self, 'reader', None)) is not None and not reader.task.done()  # a failed one is no refit
+        if unadopted and healthy and any(map(self._refit_row, tail)) and not any(
+                r.get('tool_calls') or r.get('role') == 'tool' for r in tail):
+            self.host.state['answer_refit_spent'] = getattr(self.host, '_renewal_number', 0)
         if not self.task.done():
             self.task.cancel()
         await joined(asyncio.gather(self.task, return_exceptions=True))
@@ -244,10 +263,8 @@ class PreparedConnection:
             if host.messages[:len(self.source)] != self.source or host.schemas != self.source_schemas:
                 raise RealtimeSetupError('prepared_stale', 'canonical prefix or tools changed while preparing')
             tail = copy.deepcopy(host.messages[len(self.source):])
-            if any(row.get('tool_calls') or row.get('role') == 'tool' for row in tail):
-                # A completed call/result unit reaches a new connection only in its fitted setup: as live
-                # items its call would be issued again (xAI also empties such an item's arguments).
-                raise RealtimeSetupError('prepared_stale', 'a tool batch completed while preparing')
+            if any(self._refit_row(row) for row in tail):
+                raise RealtimeSetupError('prepared_stale', 'a tool batch or an answer only a fit can carry arrived')
             evidence, manifest = view._prepared_view
             if tail:
                 measured = self._catchup[1] if self.catch_up() is not None else await self._measure_tail(tail)

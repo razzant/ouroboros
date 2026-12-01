@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from ouroboros import store, store_bindings
+from ouroboros import store, store_bindings, utils
 
 MAX_BYTES = 8 * 1024 * 1024
 HEAP_BYTES = 134217728
@@ -283,7 +283,11 @@ def _communicate(proc, scratch, seconds, *, source_seconds=None):
     while True:
         if operation_end is None:
             try:
-                operation_end = float(Path(scratch, "deadline").read_text(encoding="ascii"))
+                # The reader's side of replace_atomic's race (the child publishes the marker
+                # by rename): one shared retry bound, no second home for this mechanism,
+                # and the parent's startup cutoff caps the owner's denial-path sleeps.
+                operation_end = float(utils.read_text_across_replace(
+                    Path(scratch, "deadline"), encoding="ascii", deadline=startup_end))
             except (FileNotFoundError, ValueError):
                 pass  # The child has not published its start (a partial write is not a fact).
         if operation_end is None:
