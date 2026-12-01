@@ -7,8 +7,10 @@ HTTP contract, the count child, the SPA's lifecycle wiring and the rendered gaug
 from __future__ import annotations
 
 import json
+from io import BytesIO
 
 import pytest
+from PIL import Image, ImageChops
 
 from tests.test_emoji_free_browser import _browser, _open, _server
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
@@ -92,12 +94,32 @@ _FOCUS_RING = """(place) => {
             around: [tray.top - ring.top, ring.right - tray.right, ring.bottom - tray.bottom, tray.left - ring.left],
             clear: [before ? ring.top - box(before).bottom : null, after ? box(after).top - ring.bottom : null]};
 }"""
-# The disclosure's indicator as drawn: whatever its glyph (#3372's), it is there and points another way when open.
+# The disclosure's indicator as drawn: whatever its glyph (#3372's), it is there, and the way it points is the rotation
+# and scale of its transforms only (rotate, scale, transform): a move, by translate or in the matrix, turns nothing.
 _CARET = """(place) => {
     const caret = getComputedStyle(document.querySelector(`[data-storage-place="${place}"] > details > summary`), '::before');
+    const part = (value, make) => (value && value !== 'none' ? make(value.split(' ').filter(Boolean)) : '');
+    const turn = new DOMMatrix([
+        part(caret.rotate, (v) => v.length === 1 ? `rotate(${v[0]})`
+            : v.length === 2 ? `rotate${v[0].toUpperCase()}(${v[1]})` : `rotate3d(${v.slice(0, 3)},${v[3]})`),
+        part(caret.scale, (v) => `scale3d(${v[0]},${v[1] ?? v[0]},${v[2] ?? 1})`),
+        caret.transform === 'none' ? '' : caret.transform,
+    ].join(' ').trim() || 'none');
     return {content: caret.content, display: caret.display, visibility: caret.visibility, opacity: parseFloat(caret.opacity),
             size: [parseFloat(caret.width) || 0, parseFloat(caret.height) || 0],
-            turn: [caret.transform, caret.rotate, caret.scale, caret.translate].join(' | ')};
+            turn: [turn.a, turn.b, turn.c, turn.d].map((value) => Math.round(value * 1000) / 1000)};
+}"""
+# The caret's own crop: its track, from half the summary's start padding to the key, over the summary's content height.
+_CARET_CLIP = """(place) => {
+    const summary = document.querySelector(`[data-storage-place="${place}"] > details > summary`);
+    summary.scrollIntoView({block: 'nearest'});
+    const look = getComputedStyle(summary), px = (name) => parseFloat(look[name]) || 0, rtl = look.direction === 'rtl';
+    const row = summary.getBoundingClientRect(), key = summary.querySelector('.storage-key').getBoundingClientRect();
+    const left = rtl ? key.right : row.left + px('borderLeftWidth') + px('paddingLeft') / 2;
+    const right = rtl ? row.right - px('borderRightWidth') - px('paddingRight') / 2 : key.left;
+    const top = row.top + px('borderTopWidth') + px('paddingTop');
+    const bottom = row.bottom - px('borderBottomWidth') - px('paddingBottom');
+    return {x: left, y: top, width: right - left, height: bottom - top};
 }"""
 _CARET_MOTION = "(selector) => getComputedStyle(document.querySelector(selector), '::before').transitionDuration"
 # Finite motions only: the status marks loop.
@@ -141,6 +163,19 @@ def _check_deleted_fold(fold, problems, where):
         problems.append(f"{where}: Folders of deleted projects stands {fold['gap']:.1f}px under the trays, less than a step: {fold}")
     if abs(fold["start"]) > 1:
         problems.append(f"{where}: its name starts {fold['start']:.1f}px off the card's edge: {fold}")
+
+
+def _caret_paint(page, place):
+    """How many pixels the caret paints in its crop: the crop as drawn against the same crop with only the caret hidden
+    (review D7). Whatever glyph #3372 draws, a drawn caret makes a difference; an empty or hidden box makes none."""
+    clip = page.evaluate(_CARET_CLIP, place)
+    shown = page.screenshot(clip=clip, animations="disabled")
+    hiding = page.add_style_tag(
+        content=f'[data-storage-place="{place}"] > details > summary::before {{ visibility: hidden !important; }}')
+    hidden = page.screenshot(clip=clip, animations="disabled")
+    hiding.evaluate("node => node.remove()")
+    difference = ImageChops.difference(*(Image.open(BytesIO(png)).convert("RGB") for png in (shown, hidden)))
+    return sum(1 for pixel in difference.getdata() if any(pixel))
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -233,21 +268,22 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
             page.mouse.click(x, edges["y"])
             if state.evaluate("node => node.open") is not opened:
                 problems.append(f"a press 4 px inside app_state's tray at x={x:.0f} left it {'closed' if opened else 'open'}")
-        # The keyboard opens and closes a folder from its name, as a pointer does; the caret is drawn in both states and
-        # points another way when open (D4), and the focus ring keeps an even margin round the tray inside its gaps (D1).
+        # The keyboard opens and closes a folder from its name, as a pointer does; in both states the caret is drawn and
+        # paints its crop, and open it points another way, a move aside (D4, D7); the focus ring keeps an even margin
+        # round the tray inside its gaps (D1).
         program = page.locator('[data-storage-place="program"] > .storage-folder-fold')
         program.locator(":scope > summary").focus()
-        carets = {"closed": page.evaluate(_CARET, "program")}
+        carets = {"closed": {**page.evaluate(_CARET, "program"), "paint": _caret_paint(page, "program")}}
         page.keyboard.press("Enter")
         expect(program).to_have_attribute("open", "")
         page.evaluate(_SETTLE)
-        carets["open"] = page.evaluate(_CARET, "program")
+        carets["open"] = {**page.evaluate(_CARET, "program"), "paint": _caret_paint(page, "program")}
         page.keyboard.press("Space")
         expect(program).not_to_have_attribute("open", "")
         page.evaluate(_SETTLE)
         for state_name, caret in carets.items():
             if (caret["content"] in ("none", "normal") or caret["display"] == "none" or caret["visibility"] != "visible"
-                    or caret["opacity"] <= 0 or min(caret["size"]) <= 0):
+                    or caret["opacity"] <= 0 or min(caret["size"]) <= 0 or not caret["paint"]):
                 problems.append(f"no visible caret on a {state_name} folder: {caret}")
         if carets["open"]["turn"] == carets["closed"]["turn"]:
             problems.append(f"the caret points the same way open and closed: {carets}")
