@@ -48,8 +48,9 @@ def _capture(env, handle, task_id="finished"):
     return manifest
 
 
-def _prune(env):
-    return sw.prune_orphans(data_dir=env[0], worktree_root=env[2], retention_days=0, live=lambda _task: False)
+def _prune(env, *, reasons=None):
+    return sw.prune_orphans(data_dir=env[0], worktree_root=env[2], retention_days=0, live=lambda _task: False,
+                            reasons=reasons)
 
 
 def _git(path, *args):
@@ -614,18 +615,45 @@ def test_a_name_excluded_file_arriving_after_the_verdict_keeps_the_candidate(can
 # ---- a saved file's bytes, not its Git form --------------------------------------------------
 
 
-def test_a_file_whose_bytes_differ_from_its_clean_form_stays(copies):
+def _observe_clean_form_prune(copies, handle, sample, monkeypatch):
+    from ouroboros import copy_capture_proof as proof
+
+    read_verdict = proof.plain_copy_verdict
+    reasons, report = {}, {}
+    capture_ready = verdict = None
+
+    def observe(row, data_dir=None):
+        nonlocal verdict
+        result = read_verdict(row, data_dir)
+        if row.get("path") == handle.path:
+            verdict = {key: result.get(key) for key in ("remove", "keep_branch", "reason")}
+        return result
+
+    try:
+        capture = _capture(copies, handle)
+        capture_ready = capture["status"] == "ready_with_changes"
+        assert capture["status"] == "ready_with_changes"
+        with monkeypatch.context() as scoped:
+            scoped.setattr(proof, "plain_copy_verdict", observe)
+            report = _prune(copies, reasons=reasons)
+        return report
+    finally:
+        print("G47_G48_DIAG " + json.dumps({"issue": 4412, "sample": sample, "capture_ready": capture_ready,
+                                           "proof": verdict, "hold": reasons.get(str(Path(handle.path))),
+                                           "removed": report.get("removed"), "kept": report.get("kept")}), flush=True)
+
+
+def test_a_file_whose_bytes_differ_from_its_clean_form_stays(copies, monkeypatch):
     (copies[1] / ".gitattributes").write_text("*.txt text eol=lf\n", encoding="utf-8")  # the copy's baseline carries it
     handle = _copy(copies)
     path = Path(handle.path)
     (path / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
-    assert _capture(copies, handle)["status"] == "ready_with_changes"
-    assert _prune(copies)["removed"] == 0 and (path / "crlf.txt").read_bytes() == b"one\r\ntwo\r\n"
+    report = _observe_clean_form_prune(copies, handle, "crlf.txt", monkeypatch)
+    assert report["removed"] == 0 and (path / "crlf.txt").read_bytes() == b"one\r\ntwo\r\n"
 
 
-def test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes(copies):
+def test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes(copies, monkeypatch):
     (copies[1] / ".gitattributes").write_text("*.txt text eol=lf\n", encoding="utf-8")
     handle = _copy(copies)
     (Path(handle.path) / "lf.txt").write_bytes(b"one\ntwo\n")
-    assert _capture(copies, handle)["status"] == "ready_with_changes"
-    assert _prune(copies)["removed"] == 1
+    assert _observe_clean_form_prune(copies, handle, "lf.txt", monkeypatch)["removed"] == 1

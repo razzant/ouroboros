@@ -7,6 +7,7 @@ supervisor state is touched, so the module runs in the serial lane.
 from __future__ import annotations
 
 import contextlib
+import json
 import pathlib
 import subprocess
 import threading
@@ -810,7 +811,50 @@ def test_project_change_during_copy_is_revalidated_at_admission(env, monkeypatch
     assert "projchild" not in env.pending_ids() and queue.ADMISSION_RESERVATIONS == {}
 
 
-def test_closed_generation_callback_never_admits_or_touches_its_successor(env):
+def _generation_registry_snapshot(env, monkeypatch):
+    names = {}
+    read = trees._read_record
+    directory = env.data / "state" / "private_copies"
+
+    def observe(file, **kwargs):
+        row = read(file, **kwargs)
+        if file.parent == directory and row is not None and row.get("task_id") in ("old2", "new2"):
+            names[id(row)] = file.name
+        return row
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(trees, "_read_record", observe)
+        return trees.list_worktrees(), names
+
+
+def _print_generation_snapshot(copies, entries, names, task_rows, old_token, new_token):
+    markers = {}
+    for task, row in zip(("old2", "new2"), task_rows):
+        marker = row.get("workspace_preparation")
+        token = marker.get("generation") if isinstance(marker, dict) else None
+        markers[task] = "old" if token == old_token else "new" if token == new_token else "unknown"
+    records = []
+    for entry in entries:
+        task = entry.get("task_id")
+        if task not in ("old2", "new2"):
+            continue
+        path = pathlib.Path(entry["path"])
+        relative = identity = None
+        with contextlib.suppress(ValueError, OSError):
+            rel = path.relative_to(copies)
+            # New copies are nested one level below the fixture root; older ones are direct.
+            below = rel.parts[1:] if rel.parts[:1] == ("copies.noindex",) else rel.parts
+            if len(below) == 1 and below[0] != "..":
+                relative = rel.as_posix()
+                seen = path.lstat()
+                if seen.st_ino:
+                    identity = [seen.st_dev, seen.st_ino]
+        records.append({"task": task, "record": names.get(id(entry)), "copy": relative, "identity": identity})
+    print("G47_G48_DIAG " + json.dumps({"issue": 3868, "readable_records": len(entries),
+                                       "task_markers": markers, "records": records}), flush=True)
+
+
+def test_closed_generation_callback_never_admits_or_touches_its_successor(env, monkeypatch):
     old = env.gen
     successor = None
     try:
@@ -825,14 +869,19 @@ def test_closed_generation_callback_never_admits_or_touches_its_successor(env):
             assert env.dispatch_returns(env.request("new2", root="r-new"))
             env.wait_phase("new2", "copying")
         assert old.wait_idle(_WAIT_SEC) and successor.wait_idle(_WAIT_SEC)
-        stale = env.row("old2")
+        entries, names = _generation_registry_snapshot(env, monkeypatch)
+        stale, fresh = {}, {}
+        try:
+            stale = env.row("old2")
+            fresh = env.row("new2")
+        finally:
+            _print_generation_snapshot(env.copies, entries, names, (stale, fresh), old.token, successor.token)
         assert stale["status"] == "failed" and stale["reason_code"] == "preparation_interrupted_by_generation_exit"
         assert stale["workspace_preparation"]["generation"] == old.token
         assert not pathlib.Path(stale["workspace_preparation"]["resource"]["path"]).exists()
-        fresh = env.row("new2")
         assert fresh["status"] == STATUS_SCHEDULED and fresh["workspace_preparation"]["generation"] == successor.token
         assert pathlib.Path(fresh["workspace_root"]).is_dir()
-        assert [entry["task_id"] for entry in trees.list_worktrees()] == ["new2"]
+        assert [entry["task_id"] for entry in entries] == ["new2"]
         assert env.pending_ids() == ["new2"]
     finally:
         if successor is not None:
