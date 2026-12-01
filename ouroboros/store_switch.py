@@ -902,12 +902,38 @@ def when_ready(root: Any, *steps: Callable[[], Any]) -> None:
     threading.Thread(target=lambda: [_step(step) for step in steps], daemon=True, name="store-ready-steps").start()
 
 
+def restart_preflight(root: Any, repo_dir: Any) -> str:
+    """At a restart REQUEST, while this body still serves and before any teardown (S10a): a checkout already moved
+    outside the doors to a tree without the bindings reader gets the verified export (and its fence) now. A failure
+    refuses the restart, the export having lifted its own fence: this body keeps serving, Restore stays reachable,
+    and the returned refusal tells the owner why. "" lets the restart go on (the exit branch reuses the export)."""
+    try:
+        head = "" if read_switch_intent(root) or not repo_dir else rev_parse(repo_dir, "HEAD")  # a door's intent: the seam
+    except Exception:
+        return ""  # unknown here: the restart exit's own branch decides and records it
+    if not head or not lacks_bindings_reader(repo_dir, head):
+        return ""
+    try:
+        log.info("Task bindings for the checked-out older tree %s: %s", head[:12],
+                 store_bindings.export_for_older_body(root, door="checkout").get("status"))
+    except Exception as exc:
+        log.critical("Task bindings not exported for the checked-out older tree %s; the restart is refused", head[:12],
+                     exc_info=True)
+        supervisor_row(root, "bindings_export_failed", {"head": head, "error": f"{type(exc).__name__}: {exc}"})
+        return (f"Restart refused: the task bindings could not be written for the checked-out older version {head[:12]} "
+                f"({type(exc).__name__}: {exc}); this version keeps running; use Restore on the Updates page.")
+    return ""
+
+
 def _export_for_checkout(root: pathlib.Path, repo_dir: Any, head: str) -> Dict[str, Any]:
     """A checkout moved outside the doors to a tree without the bindings reader: this still-running body writes the
-    file before the older one starts. A failure cannot hold that start (the exit is already under way): it is
-    recorded loudly, the bindings stay whole in this store, and the next return merges what the older body wrote."""
+    file before the older one starts (unless the restart request's preflight already did, ``restart_preflight``). A
+    failure here, the last line of defence, cannot hold that start (the exit is under way): it is recorded loudly,
+    the bindings stay whole in this store, and the next return merges what the older body wrote."""
     if not lacks_bindings_reader(repo_dir, head):
         return {"status": "no_intent"}
+    if done := store_bindings.completed_export(root):
+        return {"status": "no_intent", "bindings": done}
     wait_ready(root)
     try:
         return {"status": "no_intent", "bindings": store_bindings.export_for_older_body(root, door="checkout")}

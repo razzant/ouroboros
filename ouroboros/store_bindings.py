@@ -791,6 +791,19 @@ def export_for_older_body(root: Any, *, door: str = "") -> Dict[str, Any]:
     return dict(fence)
 
 
+def completed_export(root: Any) -> Optional[Dict[str, Any]]:
+    """This store's completed export whose file still holds its exact bytes (a restart's preflight wrote it), else
+    None: the restart exit then reuses it rather than writing it again."""
+    from ouroboros import store
+
+    if store.probe(root)[0] == "absent":
+        return None
+    with store.open_store(root, write=False) as txn:
+        fence = txn.meta(EXPORT) if _present(txn) else None
+    sha = fence.get("sha256") if isinstance(fence, dict) and fence.get("status") == "completed" else ""
+    return dict(fence) if sha and _verified(legacy_path(root), sha) else None
+
+
 def _unwind(root: pathlib.Path, source: pathlib.Path, written: Optional[bytes]) -> None:
     """A failed export: its fence goes (binds open again) and only the bytes this attempt wrote are removed."""
     from ouroboros import store

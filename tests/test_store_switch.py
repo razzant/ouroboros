@@ -999,6 +999,64 @@ def test_a_missing_return_after_the_store_retired_stays_unavailable(switch_root,
     assert "retired store" in store_bindings.owed_notice(switch_root)
 
 
+def test_a_restart_request_keeps_this_body_serving_when_a_moved_checkouts_bindings_cannot_be_written(
+        target_repo, tmp_path, monkeypatch):
+    """S10a at the restart REQUEST, before any teardown: HEAD already names a tree without the bindings reader (moved
+    by hand). A failed export refuses the restart with the owner's reason and Restore named, its fence lifted (this
+    body binds on); a verified export lets the restart go on and the restart exit, in either consumer mode, reuses
+    it instead of writing it again."""
+    from ouroboros import projects_registry, store_bindings, utils
+
+    repo, _old, new = target_repo
+    root, real = _bound_root(tmp_path), utils.write_bytes_atomic
+    git(repo, "checkout", "-q", "--detach", new)
+
+    def full(path, data, **kwargs):
+        if pathlib.Path(path).name == "project_task_bindings.json":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(path, data, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(utils, "write_bytes_atomic", full)
+        refusal = store_switch.restart_preflight(root, repo)
+    assert refusal.startswith("Restart refused") and "Restore" in refusal and store_bindings.completed_export(root) is None
+    assert projects_registry.bind_task_to_project(root, "t2", "alpha", origin={"absent": "system"})["task_id"] == "t2"
+    assert store_switch.restart_preflight(root, repo) == ""
+    done = store_bindings.completed_export(root)
+    assert done and list(json.loads(store_bindings.legacy_path(root).read_text(encoding="utf-8"))["bindings"]) == ["t1", "t2"]
+
+    def again(*_args, **_kwargs):
+        raise AssertionError("the restart exit wrote the bindings again")
+
+    monkeypatch.setattr(store_bindings, "export_for_older_body", again)
+    census = {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": {"state": "completed"}}
+    outcome = store_switch.switch_at_restart(root, repo, census)
+    assert outcome["status"] == "no_intent" and outcome["bindings"]["sha256"] == done["sha256"], outcome
+    store_bindings.abandon_export(root)
+
+
+def test_the_restart_request_refuses_before_teardown_when_its_preflight_refuses(monkeypatch):
+    from ouroboros import deployment_policy, server_restart
+    from supervisor import update_merge
+
+    monkeypatch.setattr(update_merge, "acquire_update_lock", lambda restart=False: object())
+    monkeypatch.setattr(update_merge, "release_update_lock", lambda _handle: None)
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("absent", {}))
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "managed")
+    asked = []
+
+    def preflight(_root, _repo, answer):
+        asked.append(answer)
+        return answer
+
+    for answer, ran, expected in (("Restart refused: test", (True, "ok"), (False, "Restart refused: test")),
+                                  ("", (True, "ok"), (True, "ok")), ("never asked", (False, "no"), (False, "no"))):
+        monkeypatch.setattr(server_restart, "restart_preflight", lambda root, repo, _a=answer: preflight(root, repo, _a))
+        assert tuple(server_restart._safe_restart_serialized(lambda _ran=ran, **_kw: _ran, reason="owner_restart",
+                                                             unsynced_policy="rescue_and_reset")) == expected
+    assert asked == ["Restart refused: test", ""], "a refused checkout asks no preflight"
+
+
 def test_a_checkout_moved_by_hand_gets_the_bindings_at_the_restart_exit(target_repo, tmp_path, monkeypatch):
     """No door recorded an intent and HEAD already names a tree without the bindings reader: the still-running body
     writes the file before the older one starts; a failure is recorded loudly (it cannot hold that start)."""
