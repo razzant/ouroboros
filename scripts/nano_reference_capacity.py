@@ -623,9 +623,11 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         if not round_facts["counts"] or round_facts["counts"][-1] != size:
             raise ValueError("the local lane did not count the sent candidate exactly")
         results.update(observed=observed)
+        # r16 (Astra r15): the ceiling is the round's original request's (its first count's), before a retry could ask less
         results["prepared"][model] = {"messages": candidate["messages"], "tools": candidate.get("tools") or [],
                                       "input_tokens": size, "max_tokens": candidate.get("max_tokens"),
-                                      "template_arguments": arguments, "reply_ceiling": ceilings.get(size)}
+                                      "template_arguments": arguments,
+                                      "reply_ceiling": ceilings.get(round_facts["counts"][0])}
     return results
 
 
@@ -757,7 +759,7 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
         source = work_source(rows, start, text)  # moved only to a source that reads back the whole input (r12)
         return {"W": w, "work": 0, "work_moved": source is not None, **({"work_source": source} if source else {}),
                 "memory_parts_missing": missing, "reply_room": WINDOW - w, "max_tokens": prepared["max_tokens"],
-                "reply_ceiling": prepared.get("reply_ceiling"),  # r15: what the send's own reply rule was asked
+                "reply_ceiling": prepared.get("reply_ceiling"),  # its round's original request's (r15, r16)
                 "index_form": index_form, "request_sha256": sha(json.dumps(rows, ensure_ascii=False).encode())}
     wb = rows
     for name in MEMORY_PARTS:
@@ -911,8 +913,9 @@ def band_problems(row, lines, model):
     room the work left goes back to memory, the knowledge index whole on the wire (r14), and the reply follows that
     view: above the floor (about 17 800 here, r12 held it at 8 192) and within the window, whatever ceiling the route
     puts on it (Opus r13, N2). r15 (Astra r14): all the room the view leaves up to that ceiling, the one the send's
-    own reply rule was asked (``reply_ceiling``), never a reply just over the floor beside room for more. A refusal for
-    anything but its size stops the lane (``fit_problems``, exit 2)."""
+    own reply rule was asked (``reply_ceiling``), never a reply just over the floor beside room for more; r16 (Astra
+    r15): the round's original request's ceiling, so a retry asking less is no ceiling. A refusal for anything but its
+    size stops the lane (``fit_problems``, exit 2)."""
     if lines is None:
         return [f"band/{model}: no fitting probe to price the frame: {'; '.join(fit_problems(row))}"]
     fit_problems(row)

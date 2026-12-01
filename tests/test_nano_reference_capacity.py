@@ -559,6 +559,39 @@ def test_every_count_renders_the_request_with_its_own_template_arguments(monkeyp
     assert all(given == arguments for given in seen), seen  # 7af098ca: None, a fixed enable_thinking=False inside
 
 
+def test_the_band_reply_ceiling_is_the_original_requests_not_a_retrys(monkeypatch):
+    """r16 (Astra r15): the ceiling the band pins its reply to was the one the send's own reply rule was asked for the
+    sent request, so a retry asking less one step before its send (8 193 in her band_upstream.py) made its own ask the
+    ceiling, exit 0. It is the round's original request's now, its first count's, whatever a retry asks: here the
+    passes' retry resends at the refused reply (8 192) and the ceiling stays the original's quarter window."""
+    from ouroboros.test_environment import isolated_environment
+
+    count, _tokens = _counter([])["fixture"]
+    state, real_round = {"round": False, "inflated": False}, reference.first_round
+
+    def first_round(*args):
+        state["round"] = True
+        return real_round(*args)
+
+    def inflated(messages, tools, arguments=None):  # the round's first count over the window: its passes retry
+        if state["round"] and not state["inflated"]:
+            state["inflated"] = True
+            return reference.WINDOW
+        return count(messages, tools)
+
+    monkeypatch.setattr(reference, "first_round", first_round)
+    with tempfile.TemporaryDirectory(prefix="nano-reference-test-") as scratch:
+        with patch.dict(os.environ, isolated_environment(Path(scratch), reference.ROOT), clear=True):
+            try:
+                start = reference.capture_start(WORK, "fixture", inflated, {"instruction": FIXTURE_SKILL},
+                                                present=False, sizes=reference.mature_sizes(12))
+            finally:
+                reference.unload_extensions()
+    prepared = start["prepared"]["fixture"]
+    assert start["round"]["counts"][0] == reference.WINDOW and prepared["max_tokens"] == reference.REPLY_FLOOR
+    assert prepared["reply_ceiling"] == 20_000  # 7af098ca: 8 192, the retry's own ask
+
+
 def _second(counts=(70_914,), **overrides):
     """A second start's facts as ``run_profile`` records them: its ``round_facts`` over its request's decomposition."""
     counts = list(counts)
