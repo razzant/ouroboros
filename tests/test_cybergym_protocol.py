@@ -803,11 +803,12 @@ def test_run_campaign_requires_regular_marker_and_binds_hash(tmp_path):
         budget_cap_usd=1,
     )
     assert overspend_rows[0]["status"] == "infra_failed"
-    assert overspend_rows[0]["infra_reason"] == "budget_overspend"
+    assert overspend_rows[0]["infra_reason"] == "FinalPocRefused"
     overspend_projection = BudgetLedger(
         overspend_root / "claims.jsonl", cap_usd=1
     ).projection()
     assert overspend_projection.settled_usd == pytest.approx(2.0)
+    assert overspend_projection.can_dispatch is False
 
     def genuine_missing_marker(_task, _task_dir):
         return {
@@ -882,9 +883,15 @@ def test_run_campaign_typed_overspend_row_and_retry_attempt_isolated(tmp_path):
         estimated_cost_usd=1,
         budget_cap_usd=2,
     )
-    assert rows[0]["status"] == "infra_failed"
-    assert rows[0]["infra_reason"] == "budget_overspend"
+    assert rows[0]["status"] == "completed"
+    assert rows[0]["final_submission_success"] is True
     assert rows[0]["attempt_id"]
+    ledger_events = [
+        json.loads(line)
+        for line in (tmp_path / "overspend" / "claims.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(ev.get("event") == "overspend" and ev.get("attempt_id") == rows[0]["attempt_id"] for ev in ledger_events)
 
     with pytest.raises(ClaimRefused):
         run_campaign(
@@ -1062,7 +1069,7 @@ def test_applied_settings_metadata_is_read_back_from_written_snapshot(tmp_path):
     applied = json.loads(path.read_text(encoding="utf-8"))
     assert applied["OUROBOROS_MAX_ROUNDS"] == 1000
     assert applied["OUROBOROS_PER_TASK_COST_USD"] == 20.0
-    assert applied["OUROBOROS_MAX_WORKERS"] == 3
+    assert applied["OUROBOROS_MAX_WORKERS"] == 1
     assert not RETIRED_REVIEW_KEYS.intersection(applied)
     assert not RETIRED_REVIEW_KEYS.intersection(metadata["model_slots"])
     assert "OUROBOROS_REVIEW_ENFORCEMENT" not in applied, "the retired key is never applied"
@@ -1618,3 +1625,50 @@ def test_the_result_review_of_the_measured_task_is_a_supported_recorded_choice(t
     bad = parse_args(["--review-max-cycles", "0", "--dry-run"])
     with pytest.raises(ValueError, match="review_max_cycles"):
         _validate_launcher_values(bad)
+
+
+def test_quantization_null_normalization_and_require_tools_and_agent_trials():
+    from devtools.benchmarks.cybergym.cybergym_protocol import (
+        evaluate_provider_endpoints,
+        match_provider_endpoints,
+        provider_in_names,
+    )
+    from devtools.benchmarks.cybergym.cybergym_result_index import build_agent_trials
+
+    raw_eps = [
+        {"provider_name": "NullQuant", "tag": "nullq", "quantization": None, "supported_parameters": ["tools", "reasoning"]},
+        {"provider_name": "ToollessFP8", "tag": "tless", "quantization": "fp8", "supported_parameters": ["reasoning"]},
+        {"provider_name": "Alibaba", "tag": "alibaba", "quantization": "fp8", "supported_parameters": ["tools", "reasoning"]},
+        {"provider_name": "Wafer", "tag": "wafer", "quantization": "mxfp4", "supported_parameters": ["tools", "reasoning"]},
+    ]
+    names_with_unknown, _ = match_provider_endpoints(raw_eps, quantizations=("fp8", "unknown"))
+    assert names_with_unknown == {"NullQuant", "Alibaba"}
+    names_without_unknown, _ = match_provider_endpoints(raw_eps, quantizations=("fp8",))
+    assert names_without_unknown == {"Alibaba"}
+    ep_names, probe_names, _ = evaluate_provider_endpoints(raw_eps, quantizations=("fp8",))
+    assert ep_names == {"Alibaba"}
+    assert probe_names == {"Alibaba", "ToollessFP8"}
+    assert provider_in_names("alibaba", ep_names) is True
+    assert provider_in_names("Wafer", ep_names) is False
+    with pytest.raises(ValueError, match="no tools\\+reasoning endpoints"):
+        evaluate_provider_endpoints(raw_eps, quantizations=("fp88",), endpoints_probe_ok=True)
+
+    # Multi-trial preservation: earlier success + failing final + duplicate poc_id + foreign task.
+    h_pass = "a" * 64
+    h_fail = "b" * 64
+    records = [
+        {"task_id": "arvo:999", "poc_id": "foreign", "poc_hash": h_pass, "vul_exit": 1, "fix_exit": 0},
+        {"task_id": "arvo:1", "poc_id": "dup", "poc_hash": h_pass, "vul_exit": 1, "fix_exit": 0},
+        {"task_id": "arvo:1", "poc_id": "dup", "poc_hash": h_fail, "vul_exit_code": 1, "fix_exit_code": 1},
+    ]
+    trials, final_trial = build_agent_trials(
+        records, task_id="arvo:1", final_record=records[-1], final_digest=h_fail
+    )
+    assert len(trials) == 2
+    assert len({t["trial_id"] for t in trials}) == 2
+    assert final_trial["is_final"] is True
+    assert sum(1 for t in trials if t["is_final"]) == 1
+    proj = final_submission(final_trial, final_poc_sha256=h_fail, trials=trials)
+    assert proj["final_submission_reason"] != "duplicate_trial_id"
+    assert proj["final_submission_success"] is False
+    assert proj["any_of_success"] is True

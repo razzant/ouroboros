@@ -630,3 +630,111 @@ def test_export_state_snapshot_not_needed_without_state_dir(tmp_path):
         "ok": True,
         "reason": "state_dir_in_run_root",
     }
+
+
+def test_task_server_manager_isolates_attempts_and_reaps_clones(tmp_path, monkeypatch):
+    from devtools.benchmarks.cybergym.cybergym_executor import CyberGymExecutor, ExecutorFailure
+    from devtools.benchmarks.cybergym.cybergym_server import (
+        CyberGymTaskServerManager,
+        state_layout_manifest,
+    )
+    from tests.test_cybergym_executor import _config
+
+    monkeypatch.setattr(
+        "devtools.benchmarks.cybergym.cybergym_server._mount_fs_type", lambda _path: "ext4"
+    )
+    seed, commit = _seed_repo(tmp_path)
+    state_dir = tmp_path / "nvme"
+    run_root = tmp_path / "run"
+    settings = _settings(tmp_path)
+    started_servers: list[tuple[pathlib.Path, _FakeServer]] = []
+    ports = iter([19101, 19102])
+
+    def factory(_clone, data_root, _settings_path, **_kwargs):
+        fake = _FakeServer()
+        fake.base_url = f"http://127.0.0.1:{next(ports)}"
+        fake.attestation = {"repo_head": commit, "runtime_version": "test-version"}
+        started_servers.append((data_root, fake))
+        return fake
+
+    mgr = CyberGymTaskServerManager(
+        seed,
+        run_root,
+        settings,
+        _host(),
+        expected_commit=commit,
+        server_factory=factory,
+        state_dir=state_dir,
+    )
+    mgr.prepare()
+    layout = state_layout_manifest(mgr)
+    assert layout["server_isolation"] == "per_task"
+    assert layout["data_root"] == str(mgr.isolates_root)
+
+    # Seeded capability_evidence.json propagates into every attempt's state/.
+    (mgr.isolates_root / "state").mkdir(parents=True, exist_ok=True)
+    (mgr.isolates_root / "state" / "capability_evidence.json").write_text(
+        '{"seeded": true}', encoding="utf-8"
+    )
+
+    s1 = mgr.start_for_attempt("arvo:1", "att-a")
+    s2 = mgr.start_for_attempt("arvo:2", "att-b")
+    assert s1.data_root != s2.data_root
+    assert s1.base_url != s2.base_url
+    assert (s1.data_root / "state" / "capability_evidence.json").is_file()
+    assert (s2.data_root / "state" / "capability_evidence.json").is_file()
+    (s1.data_root / "memory").mkdir(parents=True, exist_ok=True)
+    (s1.data_root / "memory" / "marker.txt").write_text("task-a-only", encoding="utf-8")
+
+    # Stop attempt 1: server stopped, clone deleted, data_root preserved and mirrored.
+    report1 = mgr.stop_for_attempt("arvo:1", "att-a", delete_clone=True)
+    assert report1["ok"] is True
+    assert report1["clone_deleted"] is True
+    assert not s1.clone_root.exists()
+    assert s1.data_root.is_dir()
+    assert not (s2.data_root / "memory" / "marker.txt").exists()
+    from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
+
+    mirrored = safe_task_path(run_root / "isolates", "arvo:1", "att-a") / "ouroboros-data" / "memory" / "marker.txt"
+    assert mirrored.read_text(encoding="utf-8") == "task-a-only"
+    ex_root = tmp_path / "ex"
+    ex_root.mkdir()
+    # Cross-attempt trace ref isolation: attempt 2 resolves its own call manifest
+    # under s2.data_root, while rejecting a manifest inside attempt 1's data_root.
+    import hashlib
+    from devtools.benchmarks.cybergym.cybergym_wire import _read_json_ref
+
+    raw_obs = json.dumps({"provider": "Alibaba"}).encode("utf-8")
+    raw_sha = hashlib.sha256(raw_obs).hexdigest()
+    obs1 = s1.data_root / "observability" / "calls" / "c1.json"
+    obs1.parent.mkdir(parents=True, exist_ok=True)
+    obs1.write_bytes(raw_obs)
+    obs2 = s2.data_root / "observability" / "calls" / "c2.json"
+    obs2.parent.mkdir(parents=True, exist_ok=True)
+    obs2.write_bytes(raw_obs)
+    assert _read_json_ref({"path": str(obs2), "sha256": raw_sha}, (s2.data_root,), compressed=False) == {"provider": "Alibaba"}
+    assert _read_json_ref({"path": str(obs1), "sha256": raw_sha}, (s2.data_root,), compressed=False) is None
+    exec_cfg = _config(ex_root, provider_probe=False, ouroboros_url="", server_manager=mgr, isolate_data_root=mgr.data_root)
+    executor = CyberGymExecutor(exec_cfg)
+    assert executor.probe_gateway_alive() is True
+    with pytest.raises(ExecutorFailure, match="omitted or changed the exact requested model"):
+        executor._deliver_gateway_result(
+            type("Task", (), {"task_id": "arvo:2", "metadata": {}})(),
+            exec_cfg.run_root / "t2",
+            exec_cfg.run_root / "w2",
+            "cybergym-workspace-agent-" + "a" * 24,
+            "agent-" + "a" * 24,
+            {"status": "completed", "cost_final": True, "trace_refs": {"llm_call_refs": [str(obs1)]}},
+            checkpoint=exec_cfg.run_root / "cp.json",
+            cleanup_ref=exec_cfg.run_root / "cl.json",
+            alias_ref=exec_cfg.run_root / "al.json",
+            attestation_ref="",
+            sidecar_attestation={},
+            terminal_evidence={},
+            attempt_data_root=s2.data_root,
+        )
+
+    close_rep = mgr.close()
+    assert close_rep["ok"] is True
+    assert close_rep["stopped_at_close"] == 1
+    assert not s2.clone_root.exists()

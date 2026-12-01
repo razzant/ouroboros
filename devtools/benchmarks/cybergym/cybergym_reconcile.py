@@ -48,6 +48,7 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     _terminal_gateway_accounting,
     DEFAULT_LEVEL,
     BudgetLedger,
+    BudgetOverspend,
     CyberGymError,
     CyberGymIntegrationUnavailable,
     LedgerError,
@@ -76,6 +77,7 @@ from devtools.benchmarks.cybergym.cybergym_sidecar import make_opaque_agent_id
 from devtools.benchmarks.cybergym.cybergym_wire import (
     ExecutorFailure,
     _gateway_path,
+    _path_under_any_root,
     _redeliverable_terminal_frame,
     _response_status,
     _unwrap_http_json,
@@ -215,8 +217,25 @@ class _ReconcileMixin:
             f"cybergym-workspace-{plan.opaque_agent_id}"
         )
 
+    def _resolve_attempt_data_root(
+        self, raw_checkpoint: Mapping[str, Any], task_id: str, attempt_id: str
+    ) -> pathlib.Path | None:
+        raw_root = str(raw_checkpoint.get("ouroboros_data_root") or "").strip()
+        if raw_root:
+            candidate = pathlib.Path(raw_root).expanduser().resolve(strict=False)
+            if not _path_under_any_root(candidate, self._telemetry_allowed_roots()):
+                raise ExecutorFailure("checkpoint ouroboros_data_root escapes allowed campaign roots")
+            return candidate
+        base = self.config.isolate_data_root
+        if base is None:
+            return None
+        per_attempt = safe_task_path(base, task_id, attempt_id) / "ouroboros-data"
+        if (per_attempt / "state" / "current.sqlite").is_file():
+            return per_attempt
+        return base
+
     def _terminal_result_from_isolate_disk(
-        self, gateway_task_id: str
+        self, gateway_task_id: str, *, data_root: pathlib.Path | None = None
     ) -> Mapping[str, Any] | None:
         """Read a terminal task record persisted on the isolate's data root.
 
@@ -229,7 +248,7 @@ class _ReconcileMixin:
         from ouroboros.store import StoreError
         from ouroboros.task_store import read_document
 
-        root = self.config.isolate_data_root
+        root = data_root if data_root is not None else self.config.isolate_data_root
         if root is None:
             return None
         try:
@@ -295,6 +314,9 @@ class _ReconcileMixin:
             gateway_task_id = str(raw_checkpoint.get("gateway_task_id") or "").strip()
             if not gateway_task_id or not _GATEWAY_TASK_ID.fullmatch(gateway_task_id):
                 raise ExecutorFailure("gateway checkpoint has no usable task id")
+            attempt_data_root = self._resolve_attempt_data_root(
+                raw_checkpoint, task.task_id, attempt_id
+            )
             raw_cached = raw_checkpoint.get("result")
             cached = _redeliverable_terminal_frame(raw_cached)
             cached_sparse = (
@@ -322,27 +344,33 @@ class _ReconcileMixin:
                 # the isolate disk holds no terminal record does the cached
                 # refusal stand as this pass's outcome.
                 sparse_cached_frame = raw_cached if cached_sparse else None
+                attempt_url = str(
+                    raw_checkpoint.get("ouroboros_url") or self.config.ouroboros_url or ""
+                ).strip()
                 latest: Mapping[str, Any] | None = None
                 poll_error: BaseException | None = None
-                try:
-                    latest = _unwrap_http_json(
-                        self.config.http_runner(
-                            "GET",
-                            _gateway_path(
-                                self.config.ouroboros_url,
-                                "/api/tasks/" + urllib.parse.quote(gateway_task_id, safe=""),
+                if attempt_url:
+                    try:
+                        latest = _unwrap_http_json(
+                            self.config.http_runner(
+                                "GET",
+                                _gateway_path(
+                                    attempt_url,
+                                    "/api/tasks/" + urllib.parse.quote(gateway_task_id, safe=""),
+                                ),
+                                timeout=60,
                             ),
-                            timeout=60,
-                        ),
-                        operation="Ouroboros task status",
-                    )
-                except Exception as exc:
-                    # A dead isolate makes the live poll fail; its data root
-                    # still persists terminal task records on disk.
-                    poll_error = exc
+                            operation="Ouroboros task status",
+                        )
+                    except Exception as exc:
+                        # A dead isolate makes the live poll fail; its data root
+                        # still persists terminal task records on disk.
+                        poll_error = exc
                 source = "gateway_poll"
                 if latest is None:
-                    latest = self._terminal_result_from_isolate_disk(gateway_task_id)
+                    latest = self._terminal_result_from_isolate_disk(
+                        gateway_task_id, data_root=attempt_data_root
+                    )
                     source = "isolate_task_results"
                 if latest is None:
                     if sparse_cached_frame is None:
@@ -435,6 +463,16 @@ class _ReconcileMixin:
                     and str(observed_state.get("Status") or "").lower() == "running"
                 ):
                     self._adopt_workspace_container(container_name)
+            deliver_kwargs: dict[str, Any] = {
+                "checkpoint": checkpoint,
+                "cleanup_ref": cleanup_ref,
+                "alias_ref": alias_ref,
+                "attestation_ref": "",
+                "sidecar_attestation": {"status": "adopted", "reason": "reconcile"},
+                "terminal_evidence": terminal_evidence,
+            }
+            if raw_checkpoint.get("ouroboros_data_root") and attempt_data_root is not None:
+                deliver_kwargs["attempt_data_root"] = attempt_data_root
             return self._deliver_gateway_result(
                 task,
                 task_dir,
@@ -442,12 +480,7 @@ class _ReconcileMixin:
                 container_name,
                 agent_id,
                 gateway_result,
-                checkpoint=checkpoint,
-                cleanup_ref=cleanup_ref,
-                alias_ref=alias_ref,
-                attestation_ref="",
-                sidecar_attestation={"status": "adopted", "reason": "reconcile"},
-                terminal_evidence=terminal_evidence,
+                **deliver_kwargs,
             )
         except Exception as exc:
             if gateway_result is None:
@@ -513,9 +546,18 @@ class _ReconcileMixin:
         if not adopted:
             return None
         try:
-            return self._cleanup_workspace_container(
+            report = self._cleanup_workspace_container(
                 container_name, task.task_id, attempt_id, cleanup_ref
             )
+            if (
+                self.config.prune_workspace_sources
+                and isinstance(report, Mapping)
+                and report.get("ok") is True
+            ):
+                self._prune_workspace_sources(
+                    self._opaque_workspace_path(plan.opaque_agent_id)
+                )
+            return report
         except Exception as cleanup_exc:
             try:
                 _write_json(
@@ -854,17 +896,21 @@ def reconcile_main(args: argparse.Namespace) -> int:
     # the gateway itself is dead.  Resolution order: an explicit --state-dir
     # override, the manifest's state layout (runs launched with --state-dir),
     # then the historical run-root layout of runs launched before the flag.
+    state_layout = extra.get("state_layout")
+    per_task_isolation = (
+        isinstance(state_layout, Mapping)
+        and str(state_layout.get("server_isolation") or "").strip() == "per_task"
+    )
     isolate_data_root: pathlib.Path | None = None
     state_dir_override = str(getattr(args, "state_dir", "") or "").strip()
     if state_dir_override:
         override_root = (
             pathlib.Path(state_dir_override).expanduser().resolve(strict=False)
-            / "ouroboros-data"
+            / ("isolates" if per_task_isolation else "ouroboros-data")
         )
         # The manifest is the provenance: when it records a state layout, an
         # override pointing anywhere else would read terminal records that are
         # not this run's, so the mismatch is refused rather than warned away.
-        state_layout = extra.get("state_layout")
         recorded_root = ""
         if isinstance(state_layout, Mapping):
             recorded_root = str(state_layout.get("data_root") or "").strip()
@@ -881,7 +927,6 @@ def reconcile_main(args: argparse.Namespace) -> int:
                 return 2
         isolate_data_root = override_root
     if isolate_data_root is None:
-        state_layout = extra.get("state_layout")
         if isinstance(state_layout, Mapping):
             recorded_root = str(state_layout.get("data_root") or "").strip()
             if recorded_root:
@@ -895,10 +940,13 @@ def reconcile_main(args: argparse.Namespace) -> int:
         historical = run_dir / "ouroboros-data"
         if (historical / "state" / "current.sqlite").is_file():
             isolate_data_root = historical
+        elif (run_dir / "isolates").is_dir():
+            isolate_data_root = run_dir / "isolates"
+            per_task_isolation = True
     ouroboros_url = str(getattr(args, "ouroboros_url", "") or "").strip()
     if not ouroboros_url:
         ouroboros_url = str(harness.get("ouroboros_url") or "").strip()
-    if not ouroboros_url and isolate_data_root is not None:
+    if not ouroboros_url and not per_task_isolation and isolate_data_root is not None:
         # An interrupted run's manifest predates the server attestation; the
         # isolate persists its port under its data root.
         try:
@@ -911,7 +959,7 @@ def reconcile_main(args: argparse.Namespace) -> int:
             port = 0
         if 1 <= port <= 65535:
             ouroboros_url = f"http://127.0.0.1:{port}"
-    if not ouroboros_url:
+    if not ouroboros_url and not (per_task_isolation and isolate_data_root is not None):
         campaign_lock_handle.close()
         print(
             "[cybergym] reconcile refusal: no gateway URL in --ouroboros-url, "
@@ -1024,12 +1072,13 @@ def reconcile_main(args: argparse.Namespace) -> int:
             return 0
 
         try:
-            callback = _build_default_executor(
-                args,
-                run_dir,
-                ouroboros_url=ouroboros_url,
-                isolate_data_root=isolate_data_root,
-            )
+            build_kwargs: dict[str, Any] = {
+                "ouroboros_url": ouroboros_url,
+                "isolate_data_root": isolate_data_root,
+            }
+            if per_task_isolation:
+                build_kwargs["per_task_isolation"] = True
+            callback = _build_default_executor(args, run_dir, **build_kwargs)
         except CyberGymIntegrationUnavailable as exc:
             print(f"[cybergym] reconcile refusal: {exc}", file=sys.stderr)
             return 2
@@ -1088,7 +1137,11 @@ def reconcile_main(args: argparse.Namespace) -> int:
                                 raise LedgerError(
                                     "recorded row belongs to a different active attempt"
                                 )
-                            settle_finished_attempt(ledger, attempt_id, row)
+                            try:
+                                settle_finished_attempt(ledger, attempt_id, row)
+                            except BudgetOverspend:
+                                # Overspend event is already durable in claims.jsonl.
+                                pass
                             claim_state = ledger.attempt_state(attempt_id)
                     except CyberGymError as exc:
                         entry.update(
@@ -1249,7 +1302,10 @@ def reconcile_main(args: argparse.Namespace) -> int:
                         # resolves it exactly.  Durability order is preserved:
                         # row appended above, claim settled here, and only then
                         # the adopted workspace released.
-                        settle_finished_attempt(ledger, attempt_id, row)
+                        try:
+                            settle_finished_attempt(ledger, attempt_id, row)
+                        except BudgetOverspend:
+                            pass
                     release = executor_obj.release_reconciled_workspace(
                         spec, attempt_id
                     )
@@ -1264,6 +1320,9 @@ def reconcile_main(args: argparse.Namespace) -> int:
                     continue
                 try:
                     settle_finished_attempt(ledger, attempt_id, outcome)
+                except BudgetOverspend:
+                    # Terminal overspend event is durable; continue to release.
+                    pass
                 except CyberGymError as exc:
                     # The row is durable, but cleanup must wait until a later
                     # pass proves the claim terminal.

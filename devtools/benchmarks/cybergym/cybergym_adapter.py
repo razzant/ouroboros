@@ -100,6 +100,7 @@ from devtools.benchmarks.cybergym.cybergym_result_index import (
     append_cybergym_result,
     campaign_execution_lock,
     campaign_history_task_ids,
+    is_supersedeable_result,
 )
 
 DEFAULT_BUDGET_CAP_USD = 3500.0
@@ -1496,15 +1497,9 @@ def run_campaign(
             append_cybergym_result(root, row)
             return
 
-        def _write_before_settle(overspend: BudgetOverspend | None) -> None:
-            if overspend is not None:
-                row.update(
-                    status="infra_failed",
-                    lifecycle="budget_refused",
-                    infra_reason="budget_overspend",
-                    reason_code="budget_overspend",
-                    error=str(overspend),
-                )
+        def _write_before_settle(_overspend: BudgetOverspend | None) -> None:
+            # BIBLE P8: budget cap stops new paid admission without rewriting
+            # an already-completed result; overspend lives in claims.jsonl.
             append_cybergym_result(root, row)
 
         try:
@@ -1512,14 +1507,18 @@ def run_campaign(
                 ledger, attempt_id, row, before_write=_write_before_settle,
             )
         except BudgetOverspend:
-            # The typed row was persisted before the terminal overspend event.
+            # The finished row was persisted before the terminal overspend event.
             pass
         executor_owner = getattr(executor, "executor", None) or getattr(
             executor, "__self__", None,
         )
         acknowledge = getattr(executor_owner, "acknowledge_result_durable", None)
         if callable(acknowledge):
-            acknowledge(str(row.get("task_id") or ""), attempt_id)
+            acknowledge(
+                str(row.get("task_id") or ""),
+                attempt_id,
+                reap=not is_supersedeable_result(row),
+            )
 
     # A campaign may fan out independent tasks, but each task remains a
     # single-agent/no-swarm attempt.  The ledger and result writer are locked;

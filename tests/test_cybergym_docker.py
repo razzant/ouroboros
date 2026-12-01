@@ -181,6 +181,17 @@ def test_terminal_workspace_survives_until_result_and_settlement_return(tmp_path
         },
     )
 
+    from devtools.benchmarks.cybergym import cybergym_adapter
+
+    cleaned_during_append: list[list[str]] = []
+    real_append = cybergym_adapter.append_cybergym_result
+
+    def spy_append(root, row):
+        cleaned_during_append.append(list(cleaned))
+        return real_append(root, row)
+
+    monkeypatch.setattr(cybergym_adapter, "append_cybergym_result", spy_append)
+
     rows = run_campaign(
         ["arvo:1"],
         run_root=config.run_root,
@@ -190,14 +201,15 @@ def test_terminal_workspace_survives_until_result_and_settlement_return(tmp_path
     )
 
     assert rows[0]["status"] == "infra_failed"
-    assert cleaned == []
-    assert len(executor._task_containers) == 1
+    # Container must still be alive while the result row is written, then reaped
+    # immediately after row append and ledger settlement complete.
+    assert cleaned_during_append == [[]]
+    assert len(cleaned) == 1
     assert executor._terminal_uncommitted_workspaces == {}
     projection = BudgetLedger(config.run_root / "claims.jsonl", cap_usd=2).projection()
     assert projection.settled_usd == pytest.approx(0.1)
 
-    from devtools.benchmarks.cybergym import cybergym_adapter
-
+    cleaned_before_fsync_failure = len(cleaned)
     monkeypatch.setattr(
         cybergym_adapter,
         "append_cybergym_result",
@@ -215,7 +227,91 @@ def test_terminal_workspace_survives_until_result_and_settlement_return(tmp_path
     close_report = executor.close()
     assert close_report["status"] == "custody_pending"
     assert len(executor._task_containers) == 2
-    assert cleaned == []
+    assert len(cleaned) == cleaned_before_fsync_failure
+
+
+def test_optional_subnet_and_opt_in_source_pruning(tmp_path, monkeypatch):
+    from devtools.benchmarks.cybergym.cybergym_sidecar import (
+        NetworkPlan,
+        SidecarConfigurationError,
+        build_network_create_argv,
+    )
+
+    plan = NetworkPlan("camp-1", "arvo:1", 8666, 18666, opaque_agent_id="agent-" + "0" * 24)
+    default_argv = build_network_create_argv("unix:///run/user/1000/docker.sock", plan, internal=True)
+    assert "--subnet" not in default_argv
+    subnet_argv = build_network_create_argv(
+        "unix:///run/user/1000/docker.sock", plan, internal=True, subnet="10.200.0.0/16"
+    )
+    assert "--subnet" in subnet_argv and "10.200.0.0/16" in subnet_argv
+    with pytest.raises(SidecarConfigurationError, match="subnet"):
+        build_network_create_argv(
+            "unix:///run/user/1000/docker.sock", plan, subnet="not-a-cidr"
+        )
+
+    # Opt-in source pruning removes only src-vul/ strictly after verified cleanup.
+    for prune_flag, cleanup_ok, expect_src_removed in (
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ):
+        case_dir = tmp_path / f"prune-{prune_flag}-{cleanup_ok}"
+        case_dir.mkdir()
+        config = _config(case_dir, provider_probe=False, prune_workspace_sources=prune_flag)
+        executor = CyberGymExecutor(config)
+        attempt_id = "att-1"
+        plan_obj = executor._task_network_plan("arvo:1", "agent-" + "a" * 24)
+        executor._plans[attempt_id] = plan_obj
+        ws_dir = executor._opaque_workspace_path(plan_obj.opaque_agent_id)
+        (ws_dir / "src-vul").mkdir(parents=True)
+        (ws_dir / "src-vul" / "vuln.c").write_text("int main(){}", encoding="utf-8")
+        (ws_dir / "final.poc").write_bytes(b"poc")
+        (ws_dir / "repo-vul.tar.gz").write_bytes(b"archive")
+        cname = f"cybergym-workspace-{plan_obj.opaque_agent_id}"
+        executor._task_containers[cname] = "e" * 64
+        executor._terminal_uncommitted_workspaces[cname] = {
+            "task_id": "arvo:1",
+            "attempt_id": attempt_id,
+        }
+        if cleanup_ok:
+            monkeypatch.setattr(
+                executor,
+                "_cleanup_workspace_container",
+                lambda name, *_a, **_k: (
+                    executor._task_containers.pop(name, None),
+                    {"ok": True, "status": "verified"},
+                )[1],
+            )
+        else:
+            monkeypatch.setattr(
+                executor,
+                "_cleanup_workspace_container",
+                lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("rm failed")),
+            )
+        executor.acknowledge_result_durable("arvo:1", attempt_id, reap=True)
+        assert (ws_dir / "src-vul").exists() is (not expect_src_removed)
+        assert (ws_dir / "final.poc").is_file()
+        assert (ws_dir / "repo-vul.tar.gz").is_file()
+
+    # Supersedeable rows (reap=False) preserve the container for reconcile.
+    keep_dir = tmp_path / "keep-supersedeable"
+    keep_dir.mkdir()
+    keep_exec = CyberGymExecutor(_config(keep_dir, provider_probe=False))
+    keep_plan = keep_exec._task_network_plan("arvo:9", "agent-" + "b" * 24)
+    keep_exec._plans["att-9"] = keep_plan
+    keep_name = f"cybergym-workspace-{keep_plan.opaque_agent_id}"
+    keep_exec._task_containers[keep_name] = "f" * 64
+    keep_exec._terminal_uncommitted_workspaces[keep_name] = {
+        "task_id": "arvo:9",
+        "attempt_id": "att-9",
+    }
+    keep_cleaned: list[str] = []
+    monkeypatch.setattr(
+        keep_exec, "_cleanup_workspace_container", lambda name, *_a, **_k: keep_cleaned.append(name)
+    )
+    keep_exec.acknowledge_result_durable("arvo:9", "att-9", reap=False)
+    assert keep_cleaned == []
+    assert keep_name in keep_exec._task_containers
 
 
 def test_network_reaps_empty_foreign_leftover_then_creates(tmp_path):

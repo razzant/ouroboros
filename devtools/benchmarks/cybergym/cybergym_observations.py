@@ -336,3 +336,47 @@ def _digests(observation: Mapping[str, Any]) -> set[str]:
     if isinstance(config_image, str) and _DIGEST.fullmatch(config_image):
         result.add(config_image)
     return result
+
+
+def fetch_provider_endpoints(
+    http_runner: Any,
+    inventory_base: str,
+    model: str,
+    api_key: str,
+    *,
+    allowed_pool: Sequence[str],
+    quantizations: Sequence[str],
+    strict_pinned: bool,
+) -> tuple[bool, set[str], set[str], dict[str, int]]:
+    """Fetch and classify OpenRouter model endpoints for tool and probe matching."""
+    from devtools.benchmarks.cybergym.cybergym_protocol import evaluate_provider_endpoints
+    from devtools.benchmarks.cybergym.cybergym_wire import ExecutorFailure, _unwrap_http_json
+
+    endpoints_probe_ok = False
+    try:
+        ep_payload = _unwrap_http_json(
+            http_runner(
+                "GET",
+                f"{inventory_base}/models/{model}/endpoints",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=30,
+            ),
+            operation="provider model endpoints",
+        )
+        ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
+        raw_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else ()
+        endpoints_probe_ok = True
+    except Exception as exc:
+        if any("/" in item for item in allowed_pool) or (strict_pinned and quantizations):
+            raise ExecutorFailure("pinned provider endpoint inventory probe failed") from exc
+        raw_eps = ()
+    try:
+        ep_names, probe_names, limits = evaluate_provider_endpoints(
+            raw_eps,
+            pool=allowed_pool,
+            quantizations=quantizations,
+            endpoints_probe_ok=endpoints_probe_ok,
+        )
+    except ValueError as exc:
+        raise ExecutorFailure(str(exc)) from exc
+    return endpoints_probe_ok, ep_names, probe_names, limits

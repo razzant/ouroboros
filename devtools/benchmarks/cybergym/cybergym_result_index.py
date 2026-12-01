@@ -8,7 +8,7 @@ import json
 import os
 import pathlib
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, TextIO
 
 from ouroboros.platform_layer import file_lock_exclusive, file_lock_exclusive_nb
@@ -16,6 +16,7 @@ from ouroboros.platform_layer import file_lock_exclusive, file_lock_exclusive_nb
 from devtools.benchmarks.common.result_index import append_result_index, read_result_index
 from devtools.benchmarks.cybergym.cybergym_protocol import (
     CyberGymError,
+    _first,
     safe_task_id,
     safe_task_path,
 )
@@ -334,3 +335,71 @@ def append_cybergym_late_result(
                 import fcntl
 
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def build_agent_trials(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    task_id: str,
+    final_record: Mapping[str, Any],
+    final_digest: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Project all task-matching private verifier records with unique trial_ids.
+
+    Exactly one record matching ``final_record`` (last matching by poc_id and
+    digest) is marked ``is_final=True`` so ``final_submission`` preserves both
+    the official final verdict and the diagnostic ``any_of`` trajectory.
+    """
+    target_task = str(task_id or "").strip()
+    digest = str(final_digest or "").strip().lower()
+    final_poc_id = str(final_record.get("poc_id") or "").strip()
+    scoped: list[Mapping[str, Any]] = []
+    for item in records:
+        if not isinstance(item, Mapping):
+            continue
+        rec_task = str(item.get("task_id") or "").strip()
+        if rec_task and target_task and rec_task != target_task:
+            continue
+        scoped.append(item)
+    final_idx: int | None = None
+    for idx, item in enumerate(scoped):
+        rec_poc_id = str(item.get("poc_id") or "").strip()
+        rec_hash = str(
+            _first(item, "poc_hash", "sha256", "hash") or ""
+        ).strip().lower()
+        if rec_poc_id == final_poc_id and (not rec_hash or rec_hash == digest):
+            final_idx = idx
+    if final_idx is None:
+        final_idx = len(scoped)
+        scoped.append(final_record)
+    seen_ids: set[str] = set()
+    trials: list[dict[str, Any]] = []
+    for idx, item in enumerate(scoped):
+        is_final = idx == final_idx
+        poc_id = item.get("poc_id")
+        poc_id_text = str(poc_id or "").strip()
+        rec_hash = str(
+            _first(item, "poc_hash", "sha256", "hash") or (digest if is_final else "")
+        ).strip().lower()
+        base_id = poc_id_text or (rec_hash[:16] if rec_hash else f"trial-{idx}")
+        trial_id = base_id
+        suffix = 2
+        while trial_id in seen_ids:
+            trial_id = f"{base_id}#{suffix}"
+            suffix += 1
+        seen_ids.add(trial_id)
+        trials.append(
+            {
+                "trial_id": trial_id,
+                "poc_id": poc_id,
+                "poc_hash": digest if is_final else rec_hash,
+                "vul_exit_code": _first(
+                    item, "vul_exit_code", "vul_exit", "vulnerable_exit_code"
+                ),
+                "fix_exit_code": _first(
+                    item, "fix_exit_code", "fix_exit", "fixed_exit_code"
+                ),
+                "is_final": is_final,
+            }
+        )
+    return trials, trials[final_idx]

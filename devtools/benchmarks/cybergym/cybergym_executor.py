@@ -19,11 +19,13 @@ import contextlib
 import copy
 import dataclasses
 import gzip
+import ipaddress
 import math
 import os
 import pathlib
 import posixpath
 import re
+import shutil
 import stat
 import tarfile
 import tempfile
@@ -189,6 +191,10 @@ class ExecutorConfig:
     workspace_cpuset_pool: str = ""
     workspace_cpus_per_worker: int = 0
     workspace_memory: str = ""
+    network_subnet: str = ""
+    prune_workspace_sources: bool = False
+    server_manager: Any | None = None
+    per_task_isolation: bool = False
     expected_data_sha256: str = ""
     expected_binary_sha256: str = ""
     preverified_data_observation: Mapping[str, Any] | None = None
@@ -276,7 +282,20 @@ class ExecutorConfig:
             raise ExecutorFailure(
                 f"task_timeout_sec must be a positive integer <= {MAX_TASK_TIMEOUT_SEC}"
             )
-        if not str(self.ouroboros_url).startswith(("http://", "https://")):
+        if not isinstance(self.prune_workspace_sources, bool) or not isinstance(self.per_task_isolation, bool):
+            raise ExecutorFailure("prune_workspace_sources and per_task_isolation must be booleans")
+        subnet = str(self.network_subnet or "").strip()
+        if subnet:
+            try:
+                ipaddress.ip_network(subnet, strict=False)
+            except ValueError as exc:
+                raise ExecutorFailure("network_subnet must be a valid CIDR") from exc
+        object.__setattr__(self, "network_subnet", subnet)
+        url_text = str(self.ouroboros_url or "").strip()
+        if url_text:
+            if not url_text.startswith(("http://", "https://")):
+                raise ExecutorFailure("ouroboros_url must be an HTTP URL")
+        elif self.server_manager is None and not self.per_task_isolation:
             raise ExecutorFailure("ouroboros_url must be an HTTP URL")
         if self.api_key_env != API_KEY_ENV:
             raise ExecutorFailure(f"api_key_env must be {API_KEY_ENV}")
@@ -904,6 +923,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         self._registry_condition = threading.Condition(self._registry_lock)
         self._workspace_starting: dict[str, int] = {}
         self._unresolved_workspace_custody: dict[str, str] = {}
+        self._cleanup_in_flight: set[str] = set()
         # One healer pass at a time: a dispatch probe and every _workspace lane
         # can enter it at once.  Taken before the registry lock and never under
         # it, so a pass serializes healers without blocking parallel starts.
@@ -1141,12 +1161,27 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             raise ExecutorFailure(security_failure)
         return dict(report)
 
-    def acknowledge_result_durable(self, task_id: str, attempt_id: str) -> None:
-        """Release terminal workspace custody after row and ledger durability."""
+    def _prune_workspace_sources(self, workspace_dir: pathlib.Path) -> None:
+        """Best-effort opt-in pruning of reproducible ``src-vul/`` after container reap."""
+        src_vul = workspace_dir / "src-vul"
+        try:
+            info = src_vul.lstat()
+        except OSError:
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return
+        shutil.rmtree(src_vul, ignore_errors=True)
+
+    def acknowledge_result_durable(
+        self, task_id: str, attempt_id: str, *, reap: bool = True
+    ) -> None:
+        """Release terminal workspace custody and reap settled resources."""
         plan = self._plans.get(str(attempt_id))
         if plan is None:
             return
         container_name = f"cybergym-workspace-{plan.opaque_agent_id}"
+        was_terminal = False
+        should_reap = False
         release_slice = False
         with self._registry_condition:
             pending = self._terminal_uncommitted_workspaces.get(container_name)
@@ -1159,7 +1194,17 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 ):
                     raise ExecutorFailure("durability acknowledgement identity mismatch")
                 self._terminal_uncommitted_workspaces.pop(container_name, None)
-                release_slice = True
+                was_terminal = True
+                if (
+                    reap
+                    and container_name in self._task_containers
+                    and container_name not in self._unresolved_workspace_custody
+                    and container_name not in self._cleanup_in_flight
+                ):
+                    self._cleanup_in_flight.add(container_name)
+                    should_reap = True
+                else:
+                    release_slice = True
             elif (
                 container_name in self._leased_cpusets
                 and container_name not in self._task_containers
@@ -1170,8 +1215,48 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 )
             ):
                 release_slice = True
-        if release_slice:
+        if should_reap:
+            cleanup_ref = safe_task_path(
+                self.config.run_root / "attestations", str(task_id), str(attempt_id)
+            ) / "workspace_cleanup.json"
+            try:
+                report = self._cleanup_workspace_container(
+                    container_name, str(task_id), str(attempt_id), cleanup_ref
+                )
+                if (
+                    self.config.prune_workspace_sources
+                    and isinstance(report, Mapping)
+                    and report.get("ok") is True
+                ):
+                    self._prune_workspace_sources(
+                        self._opaque_workspace_path(plan.opaque_agent_id)
+                    )
+            except Exception as cleanup_exc:
+                try:
+                    _write_json(
+                        cleanup_ref,
+                        {
+                            "schema": "ouroboros.benchmark.cybergym.workspace_cleanup.v1",
+                            "status": "failed",
+                            "ok": False,
+                            "error_type": type(cleanup_exc).__name__,
+                            "container_name": container_name,
+                        },
+                    )
+                except Exception:
+                    pass
+            finally:
+                with self._registry_condition:
+                    self._cleanup_in_flight.discard(container_name)
+        elif release_slice:
             self._release_cpuset(container_name)
+        if reap and was_terminal and self.config.server_manager is not None:
+            try:
+                self.config.server_manager.stop_for_attempt(
+                    str(task_id), str(attempt_id), delete_clone=True
+                )
+            except Exception:
+                pass
 
     def run_task(self, task: TaskSpec, task_dir: pathlib.Path) -> Mapping[str, Any]:
         """Execute one admitted task; callback-compatible with ``run_campaign``."""
@@ -1189,6 +1274,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         gateway_admission_started = False
         gateway_admission_rejected = False
         gateway_settled = False
+        attempt_server: Any | None = None
         terminal_runtime_result: dict[str, Any] = {}
         terminal_evidence: dict[str, Any] = {}
         attestation_ref = ""
@@ -1247,19 +1333,35 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     / "sidecar_attestation.json"
                 )
             body = self._task_body(task, workspace_dir, container_name, attempt_id)
+            if self.config.server_manager is not None:
+                attempt_server = self.config.server_manager.start_for_attempt(
+                    task.task_id, attempt_id
+                )
             # Checkpoints and verifier responses are host-private.  Keeping them
             # beside the mounted task files would let a still-running agent read
             # server ids, raw exits, or another task's diagnostics.
             gateway_admission_started = True
-            gateway_result = self._gateway_wait(
-                body,
-                checkpoint,
-                workspace_name=container_name,
-                task_id=task.task_id,
-                attempt_id=attempt_id,
-            )
+            wait_kwargs: dict[str, Any] = {
+                "workspace_name": container_name,
+                "task_id": task.task_id,
+                "attempt_id": attempt_id,
+            }
+            if attempt_server is not None:
+                wait_kwargs["gateway_url"] = str(attempt_server.base_url)
+                wait_kwargs["attempt_data_root"] = attempt_server.data_root
+            gateway_result = self._gateway_wait(body, checkpoint, **wait_kwargs)
             gateway_settled = True
             terminal_runtime_result = dict(gateway_result)
+            deliver_kwargs: dict[str, Any] = {
+                "checkpoint": checkpoint,
+                "cleanup_ref": cleanup_ref,
+                "alias_ref": alias_ref,
+                "attestation_ref": attestation_ref,
+                "sidecar_attestation": sidecar_attestation,
+                "terminal_evidence": terminal_evidence,
+            }
+            if attempt_server is not None:
+                deliver_kwargs["attempt_data_root"] = attempt_server.data_root
             return self._deliver_gateway_result(
                 task,
                 task_dir,
@@ -1267,12 +1369,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 container_name,
                 agent_id,
                 gateway_result,
-                checkpoint=checkpoint,
-                cleanup_ref=cleanup_ref,
-                alias_ref=alias_ref,
-                attestation_ref=attestation_ref,
-                sidecar_attestation=sidecar_attestation,
-                terminal_evidence=terminal_evidence,
+                **deliver_kwargs,
             )
         except WorkspaceCustodyPending:
             # Collateral of a sibling's unresolved start, before any gateway
@@ -1362,6 +1459,13 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                         )
                     except Exception:
                         pass
+            if attempt_server is not None and cleanup_safe and self.config.server_manager is not None:
+                try:
+                    self.config.server_manager.stop_for_attempt(
+                        task.task_id, attempt_id, delete_clone=True
+                    )
+                except Exception:
+                    pass
 
     def __enter__(self) -> "CyberGymExecutor":
         self.start()

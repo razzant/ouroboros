@@ -1516,3 +1516,82 @@ def test_stock_effort_strictness_campaign_mismatch_settlement_and_cpuset_reuse(t
         budget_cap_usd=5.0,
     )
     assert leased_by_task == ["0,1", "2,3", "0,1"]
+
+
+def test_probe_provider_quantization_edge_cases_keep_probe_toolless(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-live-test-key-0001")
+    model = "deepseek/deepseek-v4.1-flash-1017"
+
+    def _make_http(endpoints_response, *, served_provider="ToollessFP8", fail_endpoints=False):
+        bodies = []
+
+        def http(method, url, *, body=None, headers=None, timeout=None):
+            if method == "GET" and url.endswith("/models"):
+                return {"data": [{"id": model, "context_length": 1_000_000, "supported_parameters": ["tools", "reasoning"]}]}
+            if method == "GET" and url.endswith("/key"):
+                return {"data": {"limit_remaining": 100.0}}
+            if method == "GET" and url.endswith("/endpoints"):
+                if fail_endpoints:
+                    raise RuntimeError("transient 502")
+                return {"data": {"endpoints": endpoints_response}}
+            bodies.append(body)
+            return {
+                "id": "gen-123",
+                "model": model,
+                "provider": served_provider,
+                "choices": [{"message": {"content": "OK"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.001, "cost_estimated": False},
+            }
+
+        return http, bodies
+
+    # 1. Tool-less fp8 endpoint matched by probe (require_tools=False) while tool-capable endpoint exists;
+    #    probe body stays tool-free.
+    eps = [
+        {"provider_name": "Alibaba", "tag": "alibaba", "quantization": "fp8", "supported_parameters": ["tools", "reasoning"]},
+        {"provider_name": "ToollessFP8", "tag": "tless", "quantization": "fp8", "supported_parameters": ["reasoning"]},
+        {"provider_name": "NullQuant", "tag": "nullq", "quantization": None, "supported_parameters": ["tools", "reasoning"]},
+        {"provider_name": "Wafer", "tag": "wafer", "quantization": "mxfp4", "supported_parameters": ["tools", "reasoning"]},
+    ]
+    for sub in ("case1", "case2", "case3", "case4"):
+        (tmp_path / sub).mkdir()
+    http1, bodies1 = _make_http(eps, served_provider="ToollessFP8")
+    ex1 = CyberGymExecutor(_config(
+        tmp_path / "case1", model=model, provider_probe=True,
+        provider_quantizations=("fp8", "unknown"), provider_allow_fallbacks=True,
+        expected_data_sha256="a" * 64, expected_binary_sha256="b" * 64, http_runner=http1,
+    ))
+    ex1._probe_provider()
+    assert "tools" not in bodies1[0]
+    assert ex1.provider_observation["inventory"]["endpoint_inventory_status"] == "ok"
+
+    # 2. Real fp4 backend rejected when only fp8+unknown requested.
+    http2, _ = _make_http(eps, served_provider="Wafer")
+    ex2 = CyberGymExecutor(_config(
+        tmp_path / "case2", model=model, provider_probe=True,
+        provider_quantizations=("fp8", "unknown"), provider_allow_fallbacks=True,
+        expected_data_sha256="a" * 64, expected_binary_sha256="b" * 64, http_runner=http2,
+    ))
+    with pytest.raises(ExecutorFailure, match="requested quantization pool"):
+        ex2._probe_provider()
+
+    # 3. Transient GET /endpoints failure under allow_fallbacks=True records unavailable and does not falsely fail.
+    http3, _ = _make_http([], served_provider="Alibaba", fail_endpoints=True)
+    ex3 = CyberGymExecutor(_config(
+        tmp_path / "case3", model=model, provider_probe=True,
+        provider_quantizations=("fp8", "unknown"), provider_allow_fallbacks=True,
+        expected_data_sha256="a" * 64, expected_binary_sha256="b" * 64, http_runner=http3,
+    ))
+    ex3._probe_provider()
+    assert ex3.provider_observation["inventory"]["endpoint_inventory_status"] == "unavailable"
+
+    # 4. Non-empty /endpoints with zero matching tools+reasoning endpoints fails closed BEFORE paid POST.
+    http4, bodies4 = _make_http(eps, served_provider="Alibaba")
+    ex4 = CyberGymExecutor(_config(
+        tmp_path / "case4", model=model, provider_probe=True,
+        provider_quantizations=("fp88",), provider_allow_fallbacks=True,
+        expected_data_sha256="a" * 64, expected_binary_sha256="b" * 64, http_runner=http4,
+    ))
+    with pytest.raises(ExecutorFailure, match="no tools\\+reasoning endpoints"):
+        ex4._probe_provider()
+    assert bodies4 == []

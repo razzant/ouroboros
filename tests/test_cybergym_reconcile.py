@@ -978,3 +978,193 @@ def test_reconcile_hydrates_manifest_policy_and_refuses_conflicting_override(tmp
     monkeypatch.setattr(rec_exec, "_wait_server", lambda *_a, **_kw: None)
     rec_exec.adopt_campaign()
     assert rec_exec._verified_endpoint_provider_names == {"Google"}
+
+
+@pytest.mark.parametrize("case", ["recorded_open_reserve", "first_terminal_delivery", "late_delivery_unresolved"])
+def test_reconcile_handles_budget_overspend_across_all_three_settlement_paths(tmp_path, monkeypatch, case):
+    from devtools.benchmarks.cybergym.cybergym_adapter import (
+        BudgetLedger,
+        append_cybergym_result,
+        build_task_result_row,
+        safe_task_path,
+    )
+    from devtools.benchmarks.cybergym.cybergym_reconcile import reconcile_main
+
+    run_dir = tmp_path / f"rec-{case}"
+    run_dir.mkdir()
+    attempt_id = "att-over-1"
+    task_id = "arvo:1"
+    manifest = {
+        "schema_version": 1,
+        "requested_task_ids": [task_id],
+        "harness": {"ouroboros_url": "http://127.0.0.1:19999", "model": "deepseek/deepseek-v4-flash-0731"},
+        "extra": {
+            "budget_cap_usd": 1.0,
+            "state_layout": {"server_isolation": "per_task", "data_root": str(run_dir / "isolates")},
+        },
+    }
+    (run_dir / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    cp = safe_task_path(run_dir / "checkpoints", task_id, attempt_id) / "gateway_checkpoint.json"
+    cp.parent.mkdir(parents=True)
+    cp.write_text(json.dumps({"gateway_task_id": "cybergym-arvo-1", "status": "submitted"}), encoding="utf-8")
+
+    ledger = BudgetLedger(run_dir / "claims.jsonl", cap_usd=1.0)
+    ledger.claim(task_id, estimated_cost_usd=0.5, attempt_id=attempt_id)
+    if case == "recorded_open_reserve":
+        row = build_task_result_row(
+            task_id,
+            status="infra_failed",
+            lifecycle="gateway_terminal",
+            infra_reason="failed",
+            attempt_id=attempt_id,
+            cost_usd=2.0,
+            cost_estimated=False,
+            cost_final=True,
+        )
+        append_cybergym_result(run_dir, row)
+    elif case == "late_delivery_unresolved":
+        ledger.mark_unresolved(attempt_id, upper_bound_usd=0.5)
+        sup_row = build_task_result_row(
+            task_id,
+            status="infra_failed",
+            lifecycle="executor_failed",
+            infra_reason="GatewayTransportError",
+            attempt_id=attempt_id,
+            cost_usd=0.5,
+            cost_estimated=True,
+            cost_final=False,
+        )
+        append_cybergym_result(run_dir, sup_row)
+
+    released: list[tuple[str, str]] = []
+
+    class FakeRecExec:
+        def adopt_campaign(self):
+            return {"status": "adopted"}
+
+        def adopt_reconciled_workspace(self, _spec, _att):
+            return None
+
+        def release_reconciled_workspace(self, spec, att):
+            released.append((spec.task_id, att))
+            cleanup = safe_task_path(run_dir / "attestations", spec.task_id, att) / "workspace_cleanup.json"
+            cleanup.parent.mkdir(parents=True, exist_ok=True)
+            cleanup.write_text(json.dumps({"status": "verified", "ok": True}), encoding="utf-8")
+            return {"status": "verified", "ok": True}
+
+        def reconcile_task(self, _spec, _task_dir, _att, _cp):
+            if case == "late_delivery_unresolved":
+                return {
+                    "reconcile_disposition": "delivered",
+                    "status": "failed",
+                    "lifecycle": "final_poc_missing_after_fair_completion",
+                    "capability_outcome": "final_poc_missing_after_fair_completion",
+                    "observed_effort": "high",
+                    "cost_usd": 2.0,
+                    "cost_estimated": False,
+                    "cost_final": True,
+                    "runtime_result": {"status": "completed", "cost_usd": 2.0, "cost_final": True},
+                }
+            return {
+                "reconcile_disposition": "delivered",
+                "status": "infra_failed",
+                "lifecycle": "gateway_terminal",
+                "infra_reason": "failed",
+                "cost_usd": 2.0,
+                "cost_estimated": False,
+                "cost_final": True,
+                "runtime_result": {"status": "failed", "cost_usd": 2.0, "cost_final": True},
+            }
+
+        def finalize_adopted_campaign(self):
+            return {"status": "closed"}
+
+        def close(self):
+            return {"status": "detached"}
+
+    import devtools.benchmarks.cybergym.run_cybergym as launcher_mod
+
+    fake_cb = type("CB", (), {"executor": FakeRecExec()})()
+    monkeypatch.setattr(launcher_mod, "_build_default_executor", lambda *_a, **_k: fake_cb)
+
+    from devtools.benchmarks.cybergym.run_cybergym import parse_args
+
+    args = parse_args([
+        "--reconcile", str(run_dir),
+        "--budget-usd", "1.0",
+        "--per-task-cost-usd", "1.0",
+        "--cybergym-python", "python3",
+        "--expected-data-sha256", "a" * 64,
+        "--expected-binary-sha256", "b" * 64,
+    ])
+    rc1 = reconcile_main(args)
+    assert rc1 == 0
+    assert released == [(task_id, attempt_id)]
+    events = [
+        json.loads(line)
+        for line in (run_dir / "claims.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    overspends = [ev for ev in events if ev.get("event") == "overspend" and ev.get("attempt_id") == attempt_id]
+    assert len(overspends) == 1
+    assert ledger.attempt_state(attempt_id) == "settled"
+    # Second reconcile pass is clean and idempotent.
+    assert reconcile_main(args) == 0
+
+
+def test_reconcile_per_task_routes_checkpoint_url_and_rejects_escaped_data_root(tmp_path):
+    from devtools.benchmarks.cybergym.cybergym_executor import CyberGymExecutor, ExecutorConfig
+    from devtools.benchmarks.cybergym.cybergym_sidecar import DockerHostRef
+
+    isolates = tmp_path / "isolates"
+    attempt_data = isolates / "arvo_1" / "att-1" / "ouroboros-data"
+    attempt_data.mkdir(parents=True)
+    for sub in ("src", "data", "run", "srv"):
+        (tmp_path / sub).mkdir()
+    (tmp_path / "mask.json").write_text("{}", encoding="utf-8")
+    host = DockerHostRef("unix:///run/user/1000/docker.sock", "/run/user/1000/docker.sock", "test")
+    seen_urls: list[str] = []
+
+    def http(method, url, **_kw):
+        seen_urls.append(url)
+        return {"task_id": "cybergym-arvo-1", "status": "running"}
+
+    rec_exec = CyberGymExecutor(ExecutorConfig(
+        campaign_id="c-pertask",
+        source_root=tmp_path / "src",
+        data_root=tmp_path / "data",
+        mask_map=tmp_path / "mask.json",
+        run_root=tmp_path / "run",
+        server_root=tmp_path / "srv",
+        server_image="img",
+        server_image_digest="sha256:" + "1" * 64,
+        workspace_image="img",
+        workspace_image_digest="sha256:" + "2" * 64,
+        ouroboros_url="",
+        docker_host=host,
+        provider_probe=False,
+        isolate_data_root=isolates,
+        per_task_isolation=True,
+        http_runner=http,
+    ))
+    cp = tmp_path / "cp.json"
+    cp.write_text(json.dumps({
+        "gateway_task_id": "cybergym-arvo-1",
+        "ouroboros_url": "http://127.0.0.1:22111",
+        "ouroboros_data_root": str(attempt_data),
+    }), encoding="utf-8")
+    task = type("Task", (), {"task_id": "arvo:1", "metadata": {}})()
+    out = rec_exec.reconcile_task(task, tmp_path / "run" / "t1", "att-1", cp)
+    assert out["reconcile_disposition"] == "left_running"
+    assert seen_urls == ["http://127.0.0.1:22111/api/tasks/cybergym-arvo-1"]
+
+    # Escaped checkpoint ouroboros_data_root is refused fail-closed.
+    cp_bad = tmp_path / "cp_bad.json"
+    cp_bad.write_text(json.dumps({
+        "gateway_task_id": "cybergym-arvo-1",
+        "ouroboros_url": "http://127.0.0.1:22111",
+        "ouroboros_data_root": "/etc",
+    }), encoding="utf-8")
+    bad_out = rec_exec.reconcile_task(task, tmp_path / "run" / "t2", "att-2", cp_bad)
+    assert bad_out["reconcile_disposition"] == "undeliverable"
+    assert "escapes" in str(bad_out.get("error") or "")

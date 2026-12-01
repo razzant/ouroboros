@@ -65,13 +65,33 @@ class _CustodyMixin:
                     }
             self._gateway_attempts.pop(gateway_task_id, None)
 
+    def _write_checkpoint_frame(
+        self,
+        checkpoint: pathlib.Path,
+        payload: Mapping[str, Any],
+        *,
+        gateway_url: str = "",
+        attempt_data_root: pathlib.Path | None = None,
+    ) -> None:
+        frame = dict(payload)
+        url = str(gateway_url or "").strip()
+        if url and (attempt_data_root is not None or url != str(self.config.ouroboros_url or "").strip()):
+            frame["ouroboros_url"] = url
+        if attempt_data_root is not None:
+            frame["ouroboros_data_root"] = str(attempt_data_root)
+        _write_json(checkpoint, frame)
+
     def probe_gateway_alive(self) -> bool:
         """Liveness probe for the dispatch breaker: did the gateway answer?
 
         Any answer (even a non-2xx status) proves the transport is back; only
-        a transport-level failure keeps the campaign paused.
+        a transport-level failure keeps the campaign paused.  Under per-task
+        server isolation there is no single campaign-wide gateway to probe.
         """
-
+        if getattr(self.config, "server_manager", None) is not None and not str(
+            self.config.ouroboros_url or ""
+        ).strip():
+            return True
         try:
             self.config.http_runner(
                 "GET",
@@ -94,7 +114,10 @@ class _CustodyMixin:
         workspace_name: str = "",
         task_id: str = "",
         attempt_id: str = "",
+        gateway_url: str = "",
+        attempt_data_root: pathlib.Path | None = None,
     ) -> Mapping[str, Any]:
+        effective_url = str(gateway_url or self.config.ouroboros_url).strip()
         requested_task_id = str(body.get("task_id") or "").strip()
         owner_task_id = str(task_id)
         owner_attempt_id = str(attempt_id)
@@ -114,11 +137,23 @@ class _CustodyMixin:
             "task_id": owner_task_id,
             "attempt_id": owner_attempt_id,
         }
+        if attempt_data_root is not None:
+            self._write_checkpoint_frame(
+                checkpoint,
+                {
+                    "gateway_task_id": requested_task_id or pending_id,
+                    "status": "admission_pending",
+                    "custody_required": True,
+                    "idempotency_key": idempotency_key,
+                },
+                gateway_url=effective_url,
+                attempt_data_root=attempt_data_root,
+            )
         try:
             created = _unwrap_http_json(
                 self.config.http_runner(
                     "POST",
-                    _gateway_path(self.config.ouroboros_url, "/api/tasks"),
+                    _gateway_path(effective_url, "/api/tasks"),
                     body=body,
                     headers={"Idempotency-Key": idempotency_key},
                     timeout=60,
@@ -136,7 +171,7 @@ class _CustodyMixin:
                 # request before scheduling it.  Do not retain a phantom
                 # custody claim, but keep the redacted checkpoint for audit.
                 self._gateway_attempts.pop(pending_id, None)
-            _write_json(
+            self._write_checkpoint_frame(
                 checkpoint,
                 {
                     "gateway_task_id": requested_task_id or pending_id,
@@ -145,6 +180,8 @@ class _CustodyMixin:
                     "idempotency_key": idempotency_key,
                     "error": type(exc).__name__,
                 },
+                gateway_url=effective_url,
+                attempt_data_root=attempt_data_root,
             )
             if rejected:
                 raise GatewayAdmissionRejected(str(exc)) from exc
@@ -152,7 +189,7 @@ class _CustodyMixin:
         task_id = str(created.get("task_id") or "").strip()
         if not task_id or not _GATEWAY_TASK_ID.fullmatch(task_id):
             self._gateway_attempts[pending_id]["status"] = "admission_unknown_response"
-            _write_json(
+            self._write_checkpoint_frame(
                 checkpoint,
                 {
                     "gateway_task_id": requested_task_id or pending_id,
@@ -160,13 +197,15 @@ class _CustodyMixin:
                     "custody_required": True,
                     "idempotency_key": idempotency_key,
                 },
+                gateway_url=effective_url,
+                attempt_data_root=attempt_data_root,
             )
             raise ExecutorFailure("Ouroboros gateway returned no task id")
         if requested_task_id and task_id != requested_task_id:
             self._gateway_attempts[pending_id].update(
                 {"gateway_task_id": task_id, "status": "admission_id_mismatch"}
             )
-            _write_json(
+            self._write_checkpoint_frame(
                 checkpoint,
                 {
                     "gateway_task_id": task_id,
@@ -175,6 +214,8 @@ class _CustodyMixin:
                     "custody_required": True,
                     "idempotency_key": idempotency_key,
                 },
+                gateway_url=effective_url,
+                attempt_data_root=attempt_data_root,
             )
             raise ExecutorFailure("Ouroboros gateway changed the submitted task id")
         if pending_id != task_id:
@@ -188,7 +229,7 @@ class _CustodyMixin:
             "task_id": owner_task_id,
             "attempt_id": owner_attempt_id,
         }
-        _write_json(
+        self._write_checkpoint_frame(
             checkpoint,
             {
                 "gateway_task_id": task_id,
@@ -196,6 +237,8 @@ class _CustodyMixin:
                 "idempotency_key": idempotency_key,
                 "body": {k: v for k, v in body.items() if k != "description"},
             },
+            gateway_url=effective_url,
+            attempt_data_root=attempt_data_root,
         )
         # Two bounds, one active at a time: the queue-wait cap while the
         # gateway still reports the task as not started, then the task
@@ -217,20 +260,25 @@ class _CustodyMixin:
                 if finalization_grace_until is None and _gateway_finalizing(latest):
                     finalization_grace_until = time.monotonic() + FINALIZATION_GRACE_SEC
                     run_deadline = finalization_grace_until
-                    _write_json(checkpoint, {
-                        "gateway_task_id": task_id,
-                        "status": _response_status(latest),
-                        "result": dict(latest),
-                        "deadline_basis": "finalization_grace",
-                        "finalization_grace_sec": FINALIZATION_GRACE_SEC,
-                    })
+                    self._write_checkpoint_frame(
+                        checkpoint,
+                        {
+                            "gateway_task_id": task_id,
+                            "status": _response_status(latest),
+                            "result": dict(latest),
+                            "deadline_basis": "finalization_grace",
+                            "finalization_grace_sec": FINALIZATION_GRACE_SEC,
+                        },
+                        gateway_url=effective_url,
+                        attempt_data_root=attempt_data_root,
+                    )
                     continue
                 break
             try:
                 latest = _unwrap_http_json(
                     self.config.http_runner(
                         "GET",
-                        _gateway_path(self.config.ouroboros_url, "/api/tasks/" + urllib.parse.quote(task_id, safe="")),
+                        _gateway_path(effective_url, "/api/tasks/" + urllib.parse.quote(task_id, safe="")),
                         timeout=60,
                     ),
                     operation="Ouroboros task status",
@@ -280,7 +328,9 @@ class _CustodyMixin:
             }
             if observed_start_at is not None:
                 frame["observed_start_at"] = observed_start_at
-            _write_json(checkpoint, frame)
+            self._write_checkpoint_frame(
+                checkpoint, frame, gateway_url=effective_url, attempt_data_root=attempt_data_root,
+            )
             if status in _TERMINAL_GATEWAY_STATUSES:
                 # Root post-task accounting can publish ``completed`` before
                 # its durable cost roll-up is final; only the bounded
@@ -296,14 +346,21 @@ class _CustodyMixin:
                         self.config.sleep(max(0.5, float(self.config.poll_interval_sec)))
                         continue
                     latest = accepted
-                    _write_json(checkpoint, {"gateway_task_id": task_id, "status": status, "result": dict(latest)})
+                    self._write_checkpoint_frame(
+                        checkpoint,
+                        {"gateway_task_id": task_id, "status": status, "result": dict(latest)},
+                        gateway_url=effective_url,
+                        attempt_data_root=attempt_data_root,
+                    )
                 self._terminalize_gateway_attempt(task_id)
                 return latest
             self.config.sleep(max(0.5, float(self.config.poll_interval_sec)))
         # The task may still be running after the local wait expires.  Ask the
         # gateway to stop it and retain the original attempt until a terminal
         # custody response is observed; never return a reusable task id here.
-        return self._cancel_gateway_task(task_id, checkpoint)
+        return self._cancel_gateway_task(
+            task_id, checkpoint, gateway_url=effective_url, attempt_data_root=attempt_data_root,
+        )
 
     def _poll_gateway_custody(
         self,
@@ -313,6 +370,8 @@ class _CustodyMixin:
         cancel_response: Mapping[str, Any] | None,
         cancel_status_code: int | None = None,
         custody_seconds: float,
+        gateway_url: str = "",
+        attempt_data_root: pathlib.Path | None = None,
     ) -> Mapping[str, Any]:
         """Poll an already admitted task until a terminal custody frame.
 
@@ -323,7 +382,7 @@ class _CustodyMixin:
         ledger must receive a final/upper-bound frame, never an intermediate
         cost snapshot.
         """
-
+        effective_url = str(gateway_url or self.config.ouroboros_url).strip()
         deadline = time.monotonic() + custody_seconds
         # A frame that shows the worker finished and artifacts finalizing is a
         # paid result in flight, not a stuck cancellation: custody stays open
@@ -335,7 +394,7 @@ class _CustodyMixin:
         cancel_frame = dict(cancel_response) if isinstance(cancel_response, Mapping) else None
         latest: Mapping[str, Any] = cancel_response or {}
         status_url = _gateway_path(
-            self.config.ouroboros_url,
+            effective_url,
             "/api/tasks/" + urllib.parse.quote(task_id, safe=""),
         )
         while time.monotonic() < deadline:
@@ -364,7 +423,9 @@ class _CustodyMixin:
                     frame["cancel_status_code"] = cancel_status_code
                 if cancel_frame is not None:
                     frame["cancel_response"] = cancel_frame
-                _write_json(checkpoint, frame)
+                self._write_checkpoint_frame(
+                    checkpoint, frame, gateway_url=effective_url, attempt_data_root=attempt_data_root,
+                )
                 if status in _TERMINAL_GATEWAY_STATUSES and not (
                     status == "completed"
                     and _cost_is_pending(latest)
@@ -375,7 +436,12 @@ class _CustodyMixin:
                 if not finalization_extended and _gateway_finalizing(latest):
                     finalization_extended = True
                     deadline = max(deadline, finalization_deadline)
-                    _write_json(checkpoint, {**frame, "custody_basis": "finalization_grace"})
+                    self._write_checkpoint_frame(
+                        checkpoint,
+                        {**frame, "custody_basis": "finalization_grace"},
+                        gateway_url=effective_url,
+                        attempt_data_root=attempt_data_root,
+                    )
                 transport_deadline = None
             except (GatewayTransportError, HttpStatusError) as exc:
                 if isinstance(exc, HttpStatusError) and exc.status_code != 503:
@@ -400,7 +466,9 @@ class _CustodyMixin:
                     frame["cancel_status_code"] = cancel_status_code
                 if cancel_frame is not None:
                     frame["cancel_response"] = cancel_frame
-                _write_json(checkpoint, frame)
+                self._write_checkpoint_frame(
+                    checkpoint, frame, gateway_url=effective_url, attempt_data_root=attempt_data_root,
+                )
                 if now >= transport_deadline:
                     raise
             except ExecutorFailure:
@@ -417,12 +485,19 @@ class _CustodyMixin:
                     frame["cancel_status_code"] = cancel_status_code
                 if cancel_frame is not None:
                     frame["cancel_response"] = cancel_frame
-                _write_json(checkpoint, frame)
+                self._write_checkpoint_frame(
+                    checkpoint, frame, gateway_url=effective_url, attempt_data_root=attempt_data_root,
+                )
             self.config.sleep(max(0.5, float(self.config.poll_interval_sec)))
         raise ExecutorFailure("Ouroboros task cancellation custody did not settle")
 
     def _cancel_gateway_task(
-        self, task_id: str, checkpoint: pathlib.Path
+        self,
+        task_id: str,
+        checkpoint: pathlib.Path,
+        *,
+        gateway_url: str = "",
+        attempt_data_root: pathlib.Path | None = None,
     ) -> Mapping[str, Any]:
         """Request cancellation and retain custody until a terminal status.
 
@@ -436,8 +511,9 @@ class _CustodyMixin:
         result.  Other HTTP statuses and transport failures are not converted
         into apparent task results.
         """
+        effective_url = str(gateway_url or self.config.ouroboros_url).strip()
         cancel_url = _gateway_path(
-            self.config.ouroboros_url,
+            effective_url,
             "/api/tasks/" + urllib.parse.quote(task_id, safe="") + "/cancel",
         )
         # The post-cancel custody poll must outlast a deadline-wave settle:
@@ -460,7 +536,7 @@ class _CustodyMixin:
                     accepted_statuses=(200, 202, 204),
                 )
             except HttpStatusError as exc:
-                _write_json(
+                self._write_checkpoint_frame(
                     checkpoint,
                     {
                         "gateway_task_id": task_id,
@@ -468,6 +544,8 @@ class _CustodyMixin:
                         "cancel_error": type(exc).__name__,
                         "cancel_status_code": exc.status_code,
                     },
+                    gateway_url=effective_url,
+                    attempt_data_root=attempt_data_root,
                 )
                 if exc.status_code in (503, 404):
                     # Only a later terminal GET can turn a cancellation race into
@@ -479,6 +557,8 @@ class _CustodyMixin:
                         cancel_response=None,
                         cancel_status_code=exc.status_code,
                         custody_seconds=custody_seconds,
+                        gateway_url=effective_url,
+                        attempt_data_root=attempt_data_root,
                     )
                 raise ExecutorFailure("Ouroboros task cancellation request failed") from exc
             except GatewayTransportError as exc:
@@ -491,37 +571,45 @@ class _CustodyMixin:
                 if transport_deadline is None:
                     transport_deadline = now + GATEWAY_TRANSPORT_RETRY_BUDGET_SEC
                 if now >= transport_deadline:
-                    _write_json(
+                    self._write_checkpoint_frame(
                         checkpoint,
                         {
                             "gateway_task_id": task_id,
                             "status": "cancel_request_failed",
                             "cancel_error": type(exc).__name__,
                         },
+                        gateway_url=effective_url,
+                        attempt_data_root=attempt_data_root,
                     )
                     raise
                 self.config.sleep(max(0.5, float(self.config.poll_interval_sec)))
             except Exception as exc:
-                _write_json(
+                self._write_checkpoint_frame(
                     checkpoint,
                     {
                         "gateway_task_id": task_id,
                         "status": "cancel_request_failed",
                         "cancel_error": type(exc).__name__,
                     },
+                    gateway_url=effective_url,
+                    attempt_data_root=attempt_data_root,
                 )
                 raise ExecutorFailure("Ouroboros task cancellation request failed") from exc
-        _write_json(
+        self._write_checkpoint_frame(
             checkpoint,
             {
                 "gateway_task_id": task_id,
                 "status": _response_status(cancel_response) or "cancel_requested",
                 "cancel_response": dict(cancel_response),
             },
+            gateway_url=effective_url,
+            attempt_data_root=attempt_data_root,
         )
         return self._poll_gateway_custody(
             task_id,
             checkpoint,
             cancel_response=cancel_response,
             custody_seconds=custody_seconds,
+            gateway_url=effective_url,
+            attempt_data_root=attempt_data_root,
         )
