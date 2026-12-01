@@ -119,11 +119,11 @@ def test_a_fixed_row_type_keeps_its_producers_address_and_borrows_no_lineage(sub
 
 def _count_store_work(monkeypatch):
     """``open_store``: the lineage and task reads the rule makes (bodies, results); ``bindings``: its reads of the
-    bindings' current revision (``store_bindings.projection``, one per resolver: a map served only after it)."""
+    bindings' current revision (``store_bindings._current``, one per resolver: a map served only after it)."""
     from ouroboros import store_bindings, task_status, task_store
 
     counts = {"open_store": 0, "load_effective_task_result": 0}
-    real_open, real_load, real_map = pr.open_store, task_status.load_effective_task_result, store_bindings.projection
+    real_open, real_load, real_map = pr.open_store, task_status.load_effective_task_result, store_bindings._current
 
     def _open(*a, **k):
         counts["open_store"] += 1
@@ -140,7 +140,7 @@ def _count_store_work(monkeypatch):
     monkeypatch.setattr(task_store, "open_store", _open)
     monkeypatch.setattr(pr, "open_store", _open)
     monkeypatch.setattr(task_status, "load_effective_task_result", _load)
-    monkeypatch.setattr(store_bindings, "projection", _map)
+    monkeypatch.setattr(store_bindings, "_current", _map)
     return counts
 
 

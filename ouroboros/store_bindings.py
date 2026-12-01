@@ -16,8 +16,9 @@ the exact bytes as a BLOB. ``meta``: ``bindings_epoch`` (minted with the table),
 
 Readers raise the store's typed errors; an import recorded ``failed`` or ``owed`` is ``StoreMigrating``,
 never "no binding" (that is the recorded state, never a test of the legacy file's presence). The whole map
-is one process-held slim projection per ``(epoch, seq)``, refreshed by ``WHERE seq > ?``; it serves only
-after a successful read of the current revision (``last_known`` lets a display read show the last one).
+is one process-held slim projection per store file and ``(epoch, seq)``, refreshed by ``WHERE seq > ?``; it
+serves only after a successful read of the current revision. A display (``display``) reads without waiting and,
+when the store cannot answer now, shows the map this process last read (``last_known``, memory only).
 The legacy file ``state/project_task_bindings.json`` is imported at boot (``import_legacy``, also at the
 first write that creates the table) and archived byte-identical under ``archive/``; ``export_for_older_body``
 writes it back, with every copy inline, for a body without this reader, and ``python -m
@@ -62,7 +63,7 @@ SCHEMA = "".join(statement + ";\n" for statement in _STATEMENTS)
 _COLUMNS = ("project_chat_id", "text_digest")
 _SLIM = ("task_id", "first_seq", "seq", "facts")
 _SURROGATE = re.compile("[\ud800-\udfff]")
-_HELD: Dict[str, Tuple[str, int, Dict[str, Any]]] = {}  # root -> (epoch, seq, the slim map at that revision)
+_HELD: Dict[str, Tuple[Any, str, int, Dict[str, Any]]] = {}  # root -> (store file, epoch, seq, the slim map then)
 _HELD_LOCK = threading.Lock()
 _ONE_READ: contextvars.ContextVar = contextvars.ContextVar("bindings_one_read", default=None)
 
@@ -159,8 +160,11 @@ def _drop_meta(txn: Any, key: str) -> None:
 
 
 def _state(txn: Any) -> Dict[str, Any]:
-    return {"epoch": str(txn.meta(EPOCH) or ""), "seq": int(txn.meta(SEQ) or 0),
-            "import": txn.meta(IMPORT) or {}, "export": txn.meta(EXPORT)}
+    """The bindings' meta keys in ONE query."""
+    found = {record[0]: json.loads(record[1]) for record in txn.conn.execute(
+        "SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?)", (EPOCH, SEQ, IMPORT, EXPORT))}
+    return {"epoch": str(found.get(EPOCH) or ""), "seq": int(found.get(SEQ) or 0),
+            "import": found.get(IMPORT) or {}, "export": found.get(EXPORT)}
 
 
 def _point(epoch: str, seq: int) -> list:
@@ -291,9 +295,10 @@ def rooms_since(root: Any, seq: Optional[int]) -> Tuple[set, list]:
 
 @contextlib.contextmanager
 def one_read():
-    """One operation over many roots or rows (a roster, the roots one message may address) reads each data root's
-    bindings once: the first read inside is a current one and every later read of that root takes the same map, as
-    a resolver holds its own for its life. Nothing outlives the operation."""
+    """One operation over many roots or rows (a roster, the roots one message may address, one events pass) reads
+    each data root's bindings once: the first current read inside is remembered with its outcome (the map, or the
+    typed error a later strict read raises again without a second wait); a display's fallback is never
+    remembered, and this context's own bind forgets the root. Nothing outlives the operation."""
     token = _ONE_READ.set({})
     try:
         yield
@@ -301,44 +306,84 @@ def one_read():
         _ONE_READ.reset(token)
 
 
-def projection(root: Any, *, last_known: bool = False) -> Dict[str, Any]:
-    """The whole slim map ``{task_id: row without its copy}`` in insertion order, one object per ``(epoch, seq)``
-    shared by this process (no reader mutates it). Served only after a successful read of the current revision
-    (inside ``one_read``, that operation's own read); a failed read raises its typed error and is never
-    remembered. ``last_known`` (a display) takes the map this process last read instead, when there is one."""
+def projection(root: Any) -> Dict[str, Any]:
+    """The whole slim map ``{task_id: row without its copy}`` in insertion order, one object per store file and
+    ``(epoch, seq)`` shared by this process (no reader mutates it), served only after a successful read of the
+    current revision (inside ``one_read``, that operation's own read); a failed read raises its typed error."""
+    from ouroboros import store
+
     key = str(pathlib.Path(root))
     scope = _ONE_READ.get()
     if scope is not None and key in scope:
+        if isinstance(scope[key], store.StoreError):
+            raise scope[key]
         return scope[key]
-    rows = _current(root, key, last_known)
+    try:
+        rows = _current(root, key)
+    except store.StoreError as exc:
+        if scope is not None:
+            scope[key] = exc
+        raise
     if scope is not None:
         scope[key] = rows
     return rows
 
 
-def _current(root: Any, key: str, last_known: bool) -> Dict[str, Any]:
+def display(root: Any) -> Dict[str, Any]:
+    """The map a display shows: read now without waiting, else (the store busy or unable to answer) the map this
+    process last read (``last_known``; none when it read none). Only a current read is remembered by ``one_read``."""
     from ouroboros import store
 
-    held = _HELD.get(key)
+    key = str(pathlib.Path(root))
+    scope = _ONE_READ.get()
+    if scope is not None and key in scope:
+        return last_known(root) if isinstance(scope[key], store.StoreError) else scope[key]
     try:
-        with store.open_store(root, write=False) as txn:
-            state = _state(txn)
-            _require_readable(state)
-            if held is not None and held[:2] == (state["epoch"], state["seq"]):
-                return held[2]
-            delta = held is not None and held[0] == state["epoch"] and held[1] < state["seq"]
-            records = _Rows(txn, "WHERE b.seq > ?", (held[1],)) if delta else _Rows(txn)
+        with store.acquisition_budget(0):
+            rows = _current(root, key)
     except store.StoreError:
-        if last_known and held is not None:
-            return held[2]
-        raise
-    rows: Dict[str, Any] = dict(held[2]) if delta else {}
+        return last_known(root)
+    if scope is not None:
+        scope[key] = rows
+    return rows
+
+
+def last_known(root: Any) -> Dict[str, Any]:
+    """The map this process last read for ROOT (memory only: no store acquisition), ``{}`` when none."""
+    held = _HELD.get(str(pathlib.Path(root)))
+    return held[3] if held is not None else {}
+
+
+def _identity(root: Any) -> Any:
+    """The store file's identity: a replaced file (a restored copy) is never answered from the map of another."""
+    from ouroboros import store
+
+    try:
+        info = os.stat(store.store_path(root))
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _current(root: Any, key: str) -> Dict[str, Any]:
+    from ouroboros import store
+
+    identity, held = _identity(root), _HELD.get(key)
+    held = held if held is not None and held[0] == identity else None
+    with store.open_store(root, write=False) as txn:
+        state = _state(txn)
+        _require_readable(state)
+        if held is not None and held[1:3] == (state["epoch"], state["seq"]):
+            return held[3]
+        delta = held is not None and held[1] == state["epoch"] and held[2] < state["seq"]
+        records = _Rows(txn, "WHERE b.seq > ?", (held[2],)) if delta else _Rows(txn)
+    rows: Dict[str, Any] = dict(held[3]) if delta else {}
     for task_id, _first, _seq, facts, _digest in records.tuples():
         rows[str(task_id)] = json.loads(facts)
     with _HELD_LOCK:
         current = _HELD.get(key)
-        if current is None or current[0] != state["epoch"] or current[1] <= state["seq"]:
-            _HELD[key] = (state["epoch"], state["seq"], rows)
+        if current is None or current[:2] != (identity, state["epoch"]) or current[2] <= state["seq"]:
+            _HELD[key] = (identity, state["epoch"], state["seq"], rows)
     return rows
 
 
@@ -399,6 +444,9 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
         if not state["epoch"]:
             txn.set_meta(EPOCH, epoch)
         txn.set_meta(SEQ, seq)
+    scope = _ONE_READ.get()
+    if scope is not None:
+        scope.pop(str(pathlib.Path(root)), None)  # this operation's later reads see its own bind
     return dict(row), outcome, start, [epoch, seq]
 
 

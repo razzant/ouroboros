@@ -238,14 +238,20 @@ def test_a_scan_of_the_axis_keeps_the_instrument_honest():
 # ---- the heartbeat (E3) --------------------------------------------------------------------------------------------
 
 def test_a_heartbeat_touches_no_store_but_its_rooms_bindings_revision(live):
-    """A heartbeat reads nothing of the stores but the task bindings' current revision its room rule reads (a meta
-    read per resolver, the map served only after it: store_bindings.projection): no row, no write, no other store."""
+    """A heartbeat reads nothing of the stores but the task bindings' current revision its room rule reads: ONE meta
+    query (store_bindings._state) in a read transaction, the warm map served after it; no binding row, no write, no
+    other store."""
     rest = _rest(live, K_SMALL, LARGEST, "heartbeat")
     counts = rest["counts"]
     readers = {source: amount for source, amount in rest.get("callers", {}).items()
                if source.split(" <- ")[0] in ("begins", "statements", "connect")
                and any(not frame.startswith("ouroboros.store.") for frame in source.split(" <- ")[1:])}
     assert readers and all("ouroboros.store_bindings." in source for source in readers), readers
+    shapes = {statement for statement in rest.get("statements", {})
+              if statement.split(None, 1)[0].upper() not in ("BEGIN", "COMMIT", "ROLLBACK", "END")}
+    assert not any("task_bindings" in statement or "binding_texts" in statement for statement in shapes), shapes
+    state = {statement for statement in shapes if "'bindings_" in statement}  # the store's own phase read stays its own
+    assert len(state) == 1 and next(iter(state)).startswith("SELECT key, value FROM meta WHERE key IN"), shapes
     assert not counts.get("writes") and not counts.get("task_body_reads") and not counts.get("usage_row_reads"), counts
     assert not any(counts.get(f"statements:{name}") for name in ("dialog", "usage", "other")), counts
 

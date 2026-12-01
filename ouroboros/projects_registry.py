@@ -262,16 +262,16 @@ def _checked(row: Any) -> Any:
     return row
 
 
+def _map(drive_root: Any, strict: bool) -> Dict[str, Any]:
+    """The whole slim map: read now (``strict``: the store's typed error when it cannot answer), else a display's
+    (``store_bindings.display``: no wait; the map this process last read while the store cannot answer)."""
+    return store_bindings.projection(drive_root) if strict else store_bindings.display(drive_root)
+
+
 def project_task_bindings(drive_root: Any, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
-    """Copy of the immutable task-to-Project bindings without their retained copies (``store_bindings.projection``).
-    ``strict`` raises when the store cannot answer now and on a damaged row; any other reader is a display, which
-    takes the map this process last read while the store cannot answer (none when it holds none)."""
-    try:
-        bindings = store_bindings.projection(drive_root)
-    except StoreError:
-        if strict:
-            raise
-        bindings = _last_known(drive_root)
+    """Copy of the immutable task-to-Project bindings without their retained copies (``_map``). ``strict`` raises
+    when the store cannot answer now and on a damaged row; any other reader is a display."""
+    bindings = _map(drive_root, strict)
     for row in bindings.values() if strict else ():
         _checked(row)
     return {str(task_id): dict(row) for task_id, row in bindings.items() if isinstance(row, dict)}
@@ -296,7 +296,7 @@ def all_task_project_bindings(drive_root: Any, *, strict: bool = False) -> Dict[
     out: Dict[str, Dict[str, Any]] = {}
     try:
         names = {row["id"]: row.get("name") or row["id"] for row in _load(drive_root)["projects"]}
-        for tid, row in store_bindings.projection(drive_root, last_known=not strict).items():
+        for tid, row in _map(drive_root, strict).items():
             if not isinstance(row, dict):
                 continue
             pid, cid = row.get("project_id"), store_bindings.room_address(row.get("project_chat_id"))
@@ -351,23 +351,16 @@ def project_binding_for_task(drive_root: Any, task_id: str, *, strict: bool = Fa
         held, row = tid in bindings_snapshot, bindings_snapshot.get(tid)
     else:
         try:
-            held, row = store_bindings.task_row(drive_root, tid)
+            with nullcontext() if strict else acquisition_budget(0):  # a display never waits
+                held, row = store_bindings.task_row(drive_root, tid)
         except StoreError:
             if strict:
                 raise
             log.debug("task binding unreadable now; a display takes the last map", exc_info=True)
-            held, row = False, _last_known(drive_root).get(tid)
+            held, row = False, store_bindings.last_known(drive_root).get(tid)
     if strict and held:  # a held malformed value (a legacy null too) is unavailable, never unbound
         _checked(row)
     return dict(row) if isinstance(row, dict) else None
-
-
-def _last_known(drive_root: Any) -> Dict[str, Any]:
-    """The map a display may show while the store cannot answer: this process's last read, else none."""
-    try:
-        return store_bindings.projection(drive_root, last_known=True)
-    except Exception:
-        return {}
 
 
 def _binding_chat(row: Any, strict: bool = False) -> int:
@@ -380,13 +373,8 @@ def _binding_chat(row: Any, strict: bool = False) -> int:
 
 
 def _slim(drive_root: Any, task_id: str, strict: bool) -> Any:
-    """The task's row of the whole map read now; a display takes the last map while the store cannot answer."""
-    try:
-        rows = store_bindings.projection(drive_root)
-    except StoreError:
-        if strict:
-            raise
-        rows = _last_known(drive_root)
+    """The task's row of the whole map (``_map``)."""
+    rows = _map(drive_root, strict)
     return _checked(rows.get(task_id)) if strict and task_id in rows else rows.get(task_id)
 
 
@@ -508,13 +496,7 @@ class RoomResolver:
                  current: bool = False) -> None:
         self.root, self.strict, self.reserved = drive_root, strict, reserved if strict else None
         self.current = strict or current
-        try:
-            self.bindings, shared = store_bindings.projection(drive_root), not strict  # one revision read
-        except StoreError:
-            if self.current:
-                raise
-            log.debug("task bindings unreadable now; a display resolver takes the last map", exc_info=True)
-            self.bindings, shared = _last_known(drive_root), False
+        self.bindings, shared = _map(drive_root, self.current), not strict  # one revision read
         key = str(pathlib.Path(drive_root))
         cached = _ROOM_ANSWERS.get(key) if shared else None
         if cached is None or cached[0] is not self.bindings:
@@ -1337,7 +1319,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
 
     out: List[Dict[str, Any]] = []
     cognition = main_cognition()
-    bound = {str(row.get("project_id") or "") for row in _last_known(drive_root).values()  # display: the last map
+    bound = {str(row.get("project_id") or "") for row in store_bindings.display(drive_root).values()  # a display
              if isinstance(row, dict)}
     addressed = chat_id is not None or project_id is not None
     if chat_id is not None:

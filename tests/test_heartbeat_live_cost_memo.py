@@ -55,24 +55,37 @@ class _Reads:
         monkeypatch.setattr(pathlib.Path, "resolve", counted_resolve)
 
     def beat(self, handler, evt, ctx):
-        """One heartbeat under the store meter; returns the meter it filled, less the reads of the bindings' current
-        revision the room rule makes (``store_bindings.projection``: one per resolver, a map served only after it)."""
+        """One heartbeat under the store meter; returns the meter it filled, less the one store read a beat may make:
+        its room rule's bindings revision, ONE meta query (``store_bindings._state``) under the beat's ``one_read``,
+        and never a binding row (``store_bindings._Rows``) once the map is warm."""
         from ouroboros import store_bindings, store_timing
 
         before = (len(self.breakdowns), len(self.snapshots))
-        revisions, real = [], store_bindings.projection
+        try:
+            store_bindings.projection(ctx.DRIVE_ROOT)  # the process map is warm, as on every beat after the first
+        except Exception:
+            pass
+        states, rows = [], []
+        real_state, real_rows = store_bindings._state, store_bindings._Rows.__init__
+
+        def counted_rows(self_, *a, **k):
+            rows.append(a)
+            real_rows(self_, *a, **k)
+
         self.armed = True
         try:
-            store_bindings.projection = lambda *a, **k: revisions.append(a) or real(*a, **k)
+            store_bindings._state = lambda txn: states.append(1) or real_state(txn)
+            store_bindings._Rows.__init__ = counted_rows
             with store_timing.metered() as meter:
                 handler(evt, ctx)
         finally:
-            store_bindings.projection = real
+            store_bindings._state, store_bindings._Rows.__init__ = real_state, real_rows
             self.armed = False
         assert (len(self.breakdowns), len(self.snapshots)) == before, "a heartbeat read money or custody"
         assert self.resolves == [], "a heartbeat resolved a path"
+        assert len(states) <= 1 and rows == [], f"a beat reads one bindings revision and no binding row: {states}, {rows}"
         metered = store_timing.snapshot(meter)
-        assert metered.get("current.read", 0) == len(revisions), f"a store read beside the bindings revision: {metered}"
+        assert metered.get("current.read", 0) == len(states), f"a store read beside the bindings revision: {metered}"
         return {key: value for key, value in metered.items() if not key.startswith("current.read")}
 
 

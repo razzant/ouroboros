@@ -176,9 +176,63 @@ def test_a_failed_refresh_is_never_remembered_and_only_a_display_takes_the_last_
     monkeypatch.setattr(store, "open_store", busy)
     with pytest.raises(store.StoreBusy):
         sb.projection(root)  # cannot answer now: never "b is unbound"
-    assert sb.projection(root, last_known=True) is held, "a display may show the last map it read"
+    assert sb.display(root) is held is sb.last_known(root), "a display may show the last map it read"
     monkeypatch.setattr(store, "open_store", real)
     assert list(sb.projection(root)) == ["a", "b"]
+
+
+def test_a_scope_remembers_a_current_read_and_its_failure_never_a_display_fallback(root, monkeypatch):
+    _bind(root, _row("a", origin_absent="system"))
+    held = sb.projection(root)
+    _bind(root, _row("b", origin_absent="system"))
+    real, waits = store.open_store, []
+
+    def busy(*args, **kwargs):
+        waits.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(store, "open_store", busy)
+    with sb.one_read():
+        assert sb.display(root) is held and waits == [0.0], "a display reads without waiting, then shows the last map"
+        with pytest.raises(store.StoreBusy):
+            sb.projection(root)  # the fallback was not remembered: a strict read reads, and cannot answer
+        with pytest.raises(store.StoreBusy):
+            sb.projection(root)
+        assert len(waits) == 2 and waits[1] > 0, "the remembered failure is raised again without a second wait"
+        assert sb.display(root) is held
+    monkeypatch.setattr(store, "open_store", real)
+    with sb.one_read():
+        current = sb.projection(root)
+        monkeypatch.setattr(store, "open_store", busy)
+        assert sb.projection(root) is current and sb.display(root) is current, "one current read per operation"
+    monkeypatch.setattr(store, "open_store", real)
+    with sb.one_read():
+        assert list(sb.projection(root)) == ["a", "b"]
+        _bind(root, _row("c", origin_absent="system"))
+        assert list(sb.projection(root)) == ["a", "b", "c"], "the operation's own bind is seen by its later reads"
+
+
+def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from_the_old_map(root):
+    statements = []
+    with store.open_store(root, write=False) as txn:
+        txn.conn.set_trace_callback(statements.append)
+        sb._state(txn)
+        txn.conn.set_trace_callback(None)
+    assert sum("FROM meta" in sql for sql in statements) == 1
+    import sqlite3
+
+    _bind(root, _row("a", origin_absent="system"))
+    path, copy = store.store_path(root), root / "backup.sqlite"
+    with sqlite3.connect(path) as source, sqlite3.connect(copy) as target:
+        source.backup(target)  # the store at revision 1
+    _bind(root, _row("b", origin_absent="system"))
+    assert list(sb.projection(root)) == ["a", "b"]  # held at revision 2
+    store.close_connections(path)
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    copy.replace(path)  # a restored copy: another file
+    _bind(root, _row("c", origin_absent="system"))  # revision 2 again, another history
+    assert list(sb.projection(root)) == ["a", "c"], "the same (epoch, seq) of another file is read anew"
 
 
 def test_room_rows_and_supplied_rows_carry_their_copies(root):
