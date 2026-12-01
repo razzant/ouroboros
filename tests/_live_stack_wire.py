@@ -89,7 +89,7 @@ class NativeWire(VoiceWire):
         self.begin()
         if self.engine == 'gemini':
             self.put({'toolCall': {'functionCalls': [{'id': cid, 'name': name, 'args': arguments}]}})
-            self.complete(interaction='IN_PROGRESS' if self.calls_in_progress else 'IDLE')
+            self.complete(**({'interaction': 'IN_PROGRESS'} if self.calls_in_progress else {}))  # a patched complete keeps its shape
         else:
             self.complete(output=[{'type': 'function_call', 'call_id': cid, 'name': name,
                                    'arguments': json.dumps(arguments)}])
