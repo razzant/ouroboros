@@ -57,21 +57,40 @@ def safety_configuration_requires_owner(previous: dict, settings: dict, *, befor
     checker. Keep every other checker input at its previous resolved value, so
     this exception never authorizes an explicit model, route, mark or rules edit.
     The gateway supplies effective snapshots to retain operator environment input;
-    the documents still own whether a slot was authored.
+    the documents still own whether a slot was authored. An unauthored slot the save
+    leaves as it was read (an operator's variable) is effective state on both sides,
+    never replaced by a proposal it did not take.
     """
-    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
     from ouroboros.server_runtime import provider_slot_proposals
 
     proposed = {**previous, **settings}
-    resolved_after = safety_configuration(proposed if after is None else after)
+    values_after = _safety_values(proposed if after is None else after)
+    resolved_after = _resolved_safety_configuration(values_after)
     expected = _safety_values(previous if before is None else before)
     if _resolved_safety_configuration(expected) == resolved_after:
         return False
-    proposals = provider_slot_proposals({**SETTINGS_DEFAULTS, **proposed})
+    proposals = provider_slot_proposals(_proposal_input(previous, settings, proposed, before, after))
     for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"):
-        if key not in previous and key not in settings:
+        if key not in previous and key not in settings and expected[key] != values_after[key]:
             expected[key] = proposals[key]
     return _resolved_safety_configuration(expected) != resolved_after
+
+
+def _proposal_input(previous: dict, settings: dict, proposed: dict, before: dict | None, after: dict | None) -> dict:
+    """The access ``provider_slot_proposals`` derives sibling proposals from: defaults over the prepared write,
+    with an UNAUTHORED Main taken at its effective value (the gateway's ``after``/``before`` snapshot carries an
+    operator's environment Main the raw documents lack). Without it, removing a built-in key beside two named
+    connections proposed Light's connection from a Main the save never changed — a disk-saved Main and the
+    identical environment-supplied Main resolved differently. An authored Main keeps the write's own value, so
+    this never explains an explicit checker edit."""
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    base = {**SETTINGS_DEFAULTS, **proposed}
+    effective = after if after is not None else before
+    if effective is not None and "OUROBOROS_MODEL" not in previous and "OUROBOROS_MODEL" not in settings:
+        if "OUROBOROS_MODEL" in effective:
+            base["OUROBOROS_MODEL"] = effective["OUROBOROS_MODEL"]
+    return base
 
 
 def _guard_safety_configuration(settings: dict, *, owner_write: bool = False) -> None:

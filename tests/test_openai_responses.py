@@ -261,7 +261,7 @@ def test_the_light_namer_round_trips_responses_replies_to_the_selected_title(mon
     from ouroboros import project_naming
 
     client = LLMClient(api_key="k")
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: f"openai::{MODEL}")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", f"openai::{MODEL}")  # Light's pair; the explicit lane below is cloud
     sends = _install(monkeypatch, client, [_body(*items) for items, _title in _TITLE_REPLIES])
     got = [project_naming.llm_project_name("Name the harbor map", llm_client=client, use_local=False, single_attempt=True)
            for _items, _title in _TITLE_REPLIES]

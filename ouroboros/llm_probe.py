@@ -383,13 +383,9 @@ def _target_is_configured(target: Mapping[str, Any]) -> bool:
     if provider == "openai-compatible":
         return bool(target.get("base_url") and (target.get("api_key") or target.get("keyless")))
     if provider == "gigachat":
-        return bool(
-            str(target.get("api_key") or "").strip()
-            or (
-                str(target.get("user") or "").strip()
-                and str(target.get("password") or "").strip()
-            )
-        )
+        from ouroboros.credential_refusal import gigachat_auth_ready
+
+        return gigachat_auth_ready(target)
     return bool(str(target.get("api_key") or "").strip())
 
 
@@ -409,6 +405,10 @@ def probe_provider_readiness(
         target = client._resolve_remote_target(model, settings=settings)
         from ouroboros.model_slots import resolve_processing_preference
         target["processing_preference"] = resolve_processing_preference(settings=dict(settings))
+        if str(target.get("provider") or "") == "gigachat" and "access_token" not in target:
+            # Both readiness and construction use the draft's auth. The operator's runtime token cannot confirm a
+            # different account; pin an absent draft token to empty so neither reader borrows it.
+            target["access_token"] = ""
         if not _target_is_configured(target):
             return {
                 "ok": False,
@@ -475,12 +475,10 @@ def probe_provider_readiness(
             dispatch = send_anthropic
 
         elif provider == "gigachat":
-            # The GigaChat library otherwise imports GIGACHAT_ACCESS_TOKEN from
-            # the environment.  A stale inherited token makes its auth wrapper
-            # resend once after 401 even when transport retries are disabled.
-            remote_client = client._new_gigachat_client(
-                {**target, "access_token": ""}, timeout=timeout, max_retries=0,
-            )
+            # The target's token was settled above, so the library never imports a different
+            # GIGACHAT_ACCESS_TOKEN behind it: a stale inherited token would make its auth
+            # wrapper resend once after 401 even when transport retries are disabled.
+            remote_client = client._new_gigachat_client(target, timeout=timeout, max_retries=0)
 
             def send_gigachat(payload):
                 return remote_client.chat(payload)
