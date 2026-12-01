@@ -152,8 +152,9 @@ def test_informed_chance_then_one_smaller_real_request_preserves_sources(tmp_pat
     events = [r for r in _events(tmp_path, "context_reclaim") if r.get("cause") == "output_exhaustion"]
     assert [(r["rung"], r["status"]) for r in events] == [("host_copies", "applied"), ("bodies", "applied")]
     from ouroboros.artifacts import read_actor_source_bytes
-    snapshots = [json.loads(read_actor_source_bytes(tmp_path, "t-exhaust-loop", e["checkpoint_ref"])) for e in events]
-    assert any(BODY == r.get("content") for snap in snapshots for r in snap["messages"])
+    host, bodies = [json.loads(read_actor_source_bytes(tmp_path, "t-exhaust-loop", e["checkpoint_ref"])) for e in events]
+    assert "messages" not in host and any(r.get("content") == _OLD_HOST for r in host["rows"])
+    assert any(BODY == r.get("content") for r in bodies["messages"])
     assert recovery.KEY not in usage and "forced_finalization" not in trace
     assert any("smaller request" in note for note in notes)
     _assert_recovery_reply(tmp_path, "smaller_request")
