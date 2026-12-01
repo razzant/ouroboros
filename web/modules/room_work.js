@@ -249,8 +249,14 @@ export function createRoomWork({
     if (bar) bar.appendChild(shadeAnchor);
     else if (asPanel) page.querySelector('.chat-panel-statusbar')?.insertAdjacentElement('afterend', shadeAnchor);
     else page.appendChild(shadeAnchor);
-    // The element that says "open" for CSS: the Project panel, or Main's header.
+    // The element that says "open" for CSS: the Project panel, or Main's header. Every Project's room shares the panel,
+    // so the marker names the list that set it, and a list takes back only its own (at its fade's end, at its teardown):
+    // a Project left while its list fades never uncovers the next one's open list.
     const openHost = panel || (asPanel ? null : bar);
+    const cover = () => openHost?.setAttribute('data-rw-open', surface.id);
+    const uncover = () => {
+        if (openHost?.getAttribute('data-rw-open') === surface.id) openHost.removeAttribute('data-rw-open');
+    };
 
     // The list hangs under the bar's capsules, measured again whenever the open list paints.
     function placeSurface() {
@@ -1006,7 +1012,7 @@ export function createRoomWork({
         const ms = motionMs('--motion-fade');
         if (!ms || reducedMotion() || typeof surface.animate !== 'function') {
             surface.hidden = true;
-            openHost?.removeAttribute('data-rw-open');
+            uncover();
             return;
         }
         surface.inert = true;
@@ -1017,7 +1023,7 @@ export function createRoomWork({
             folding = null;
             surface.inert = false;
             fold.cancel();
-            if (!open) openHost?.removeAttribute('data-rw-open');
+            if (!open) uncover();
         });
     }
 
@@ -1044,7 +1050,7 @@ export function createRoomWork({
         order = [];
         if (folding) { const fold = folding; folding = null; surface.inert = false; fold.cancel(); }
         surface.hidden = false;
-        openHost?.setAttribute('data-rw-open', '');
+        cover();
         render();
         // A pointer open lands on the (ring-less) inner scrollport so PageDown scrolls it at once;
         // a keyboard open enters the first enabled control.
@@ -1370,7 +1376,7 @@ export function createRoomWork({
             watcher?.disconnect();
             sizer?.disconnect();
             for (const dispose of disposers.splice(0)) dispose();
-            openHost?.removeAttribute('data-rw-open');
+            uncover();
             // The badge returns where the product put it, and the consciousness chip to its bar (a Project's bar outlives
             // its rooms); this module's nodes go.
             if (badgeParent?.isConnected) badgeParent.insertBefore(statusBadge, badgeNext?.parentNode === badgeParent ? badgeNext : null);

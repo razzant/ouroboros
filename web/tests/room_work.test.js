@@ -1087,9 +1087,10 @@ test('a closed list keeps its layer over the composer until its fade ends; with 
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
         const surface = header.querySelector('.rw-surface');
         const layer = () => [header.hasAttribute('data-rw-open'), surface.hidden];
-        // No element animations: closed, the list and its layer go at once.
+        // No element animations: closed, the list and its layer go at once. The marker names the list that set it.
         trigger.click();
         assert.deepEqual(layer(), [true, false]);
+        assert.equal(header.getAttribute('data-rw-open'), surface.id);
         trigger.click();
         assert.deepEqual(layer(), [false, true]);
         // A fade (the stylesheet's token, an element animation that ends when told): the layer stays while the list is
@@ -1117,8 +1118,54 @@ test('a closed list keeps its layer over the composer until its fade ends; with 
         assert.deepEqual([...layer(), again.cancelled], [true, false, true]);
         endAgain();
         await settle();
-        assert.deepEqual(layer(), [true, false]);
+        assert.deepEqual([...layer(), header.getAttribute('data-rw-open')], [true, false, surface.id]);
     } finally { work?.destroy(); restoreDom(prior); }
+});
+
+// Every Project's room shares the panel that carries the open list's marker. A Project left with its list open folds it
+// away; the next Project's list, opened before that fade ends, keeps the panel's cover when the fade ends and when the
+// room left is torn down: a list takes back only the marker that names it (review P12).
+test('a Project left while its list fades leaves the next Project\'s open list its cover, to the end and at teardown', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const made = [];
+    try {
+        const a = projectRoom(mount), b = projectRoom(mount);
+        const panel = a.page.closest('.project-panel');
+        panel.appendChild(b.page);
+        b.page.closest = a.page.closest;  // both rooms live in the one panel, as app.js mounts them
+        const make = ({ page, badge, messages }) => {
+            const work = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages, search: { open() {} },
+                ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
+                works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+            made.push(work);
+            return work;
+        };
+        const triggers = () => a.titleRow.children.filter((el) => el.classList.contains('rw-trigger'));
+        const marker = () => (panel.hasAttribute('data-rw-open') ? panel.getAttribute('data-rw-open') : null);
+        window.getComputedStyle = () => ({ getPropertyValue: (name) => (name === '--motion-fade' ? '180ms' : '') });
+        const roomA = make(a);
+        const surfaceA = a.bar.querySelector('.rw-surface');
+        let endA;
+        surfaceA.animate = () => ({ finished: new Promise((resolve) => { endA = resolve; }), cancel() {} });
+        triggers()[0].click();
+        assert.equal(marker(), surfaceA.id);
+        // Project A is left with its list open (app.js leaves its room and hides its page): its list starts folding.
+        roomA.leave();
+        a.page.hidden = true;
+        const roomB = make(b);
+        const surfaceB = a.bar.querySelectorAll('.rw-surface').find((node) => node !== surfaceA);
+        triggers().at(-1).click();
+        assert.deepEqual([roomB.isOpen(), marker()], [true, surfaceB.id], 'B\'s list names the cover');
+        // A's fade ends after B opened: B keeps the cover.
+        endA();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual([roomB.isOpen(), marker()], [true, surfaceB.id], 'the fade of the room left never uncovers B');
+        // A's teardown leaves it too; B's own teardown takes it.
+        roomA.destroy();
+        assert.equal(marker(), surfaceB.id, 'the room left, torn down, never uncovers B');
+        roomB.destroy();
+        assert.equal(marker(), null);
+    } finally { for (const work of made) work.destroy(); restoreDom(prior); }
 });
 
 // DESIGN "Room work status": View question takes its row's end where the row has no ⋯ (its producer says so), and the

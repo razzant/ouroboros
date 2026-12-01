@@ -1801,6 +1801,44 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     assert transport.posts == [] and transport.decision_posts() == []
 
 
+# Leaving Project A with its list open (its fade slowed so the next list opens inside it) for Project B, whose list is
+# opened as soon as its status is there; every value the panel's cover marker takes from then on (a MutationObserver's
+# records, removals included), whose list it names, and the panel bar's layer, at B's opening and after A's fade.
+_PROJECT_HANDOFF = """async ([other, slow]) => {
+    const panel = document.getElementById('project-panel');
+    const bar = panel.querySelector('.project-panel-bar');
+    const first = bar.querySelector('.rw-trigger:not([hidden])');
+    const surfaceOf = (trigger) => document.getElementById(trigger.getAttribute('aria-controls').split(' ')[0]);
+    const surfaceA = surfaceOf(first);
+    const fading = () => !surfaceA.hidden && surfaceA.getAnimations().some((a) => a.playState === 'running');
+    const values = [];
+    const keep = (records) => records.forEach((r, i) => values.push(i + 1 < records.length ? records[i + 1].oldValue
+        : panel.getAttribute('data-rw-open')));
+    const watch = new MutationObserver(keep);
+    watch.observe(panel, { attributes: true, attributeFilter: ['data-rw-open'], attributeOldValue: true });
+    document.documentElement.style.setProperty('--motion-fade', slow);
+    window.dispatchEvent(new CustomEvent('ouro:open-project', { detail: { project: other } }));
+    let next = null;
+    for (let i = 0; i < 240 && !next; i += 1) {
+        await new Promise(requestAnimationFrame);
+        next = [...bar.querySelectorAll('.rw-trigger')].find((t) => t !== first && !t.hidden && t.getClientRects().length);
+    }
+    if (!next) return { missing: true };
+    const state = () => ({ open: next.getAttribute('aria-expanded'), value: panel.getAttribute('data-rw-open'),
+                           z: getComputedStyle(bar).zIndex });
+    const foldingA = fading();
+    next.click();
+    const opened = { ...state(), foldingA, surfaceA: surfaceA.id, surfaceB: surfaceOf(next).id };
+    for (let i = 0; i < 600 && fading(); i += 1) await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    keep(watch.takeRecords());
+    watch.disconnect();
+    document.documentElement.style.removeProperty('--motion-fade');
+    return { opened, endedA: surfaceA.hidden && !fading(), after: state(), values };
+}"""
+
+
 # Main's status as the room painted it, drawn or not: whether its question glyph is on, and its mark's shape and hue.
 _MAIN_MARK = """() => { const trigger = document.querySelector('#page-chat .rw-trigger');
     const [glyph, mark] = ['.rw-question', '.status-mark'].map((s) => trigger.querySelector(s));
@@ -1832,6 +1870,33 @@ def test_a_room_out_of_sight_keeps_its_bars_last_answer(room_ui):
     settle_frames(page)
     back = page.evaluate(_MAIN_MARK)
     assert back["glyph"] and 0 < back["width"] < 640, back
+    assert transport.posts == [] and transport.decision_posts() == []
+
+
+def test_a_project_switch_hands_the_panels_cover_to_the_next_list(room_ui):
+    """Every Project's room shares the panel that says its list is open (review P12): Project A left with its list open
+    folds it away, and Project B's list opened before that fade ends keeps the panel's cover from its opening, through
+    the end of A's fade and after it; the marker names B's list and the bar stays on the open sheet's layer. Closed,
+    B's own fade takes the cover away."""
+    transport = Transport(room_ui["page"], history={1: reading(6), 42: reading(4, 0, "Project"), 43: reading(3, 0, "Other")},
+                          projects=[PROJECT, OTHER_PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    open_project(page, PROJECT)
+    trigger(page, "project").click()
+    wait_facts(page, "project", lambda f: not f["surfaceHidden"], "Project A's list")
+    settle_unfold(page, "project")
+    handoff = page.evaluate(_PROJECT_HANDOFF, [OTHER_PROJECT, "2500ms"])
+    evidence(f"project-cover-handoff-{room_ui['engine']}", handoff)
+    assert not handoff.get("missing"), handoff
+    opened, after = handoff["opened"], handoff["after"]
+    assert opened["foldingA"], ("B opened inside A's fade", handoff)
+    assert opened["surfaceB"] != opened["surfaceA"], handoff
+    assert (opened["open"], opened["value"]) == ("true", opened["surfaceB"]), handoff
+    assert handoff["endedA"] and (after["open"], after["value"], after["z"]) == ("true", opened["surfaceB"], opened["z"]), handoff
+    assert handoff["values"] and None not in handoff["values"] and handoff["values"][-1] == opened["surfaceB"], handoff
+    page.keyboard.press("Escape")
+    wait_facts(page, "project", lambda f: f["surfaceHidden"], "B's list closed")
+    page.wait_for_function("() => !document.getElementById('project-panel').hasAttribute('data-rw-open')")
     assert transport.posts == [] and transport.decision_posts() == []
 
 
