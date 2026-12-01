@@ -732,7 +732,9 @@ def decompose(count, tokens, start, model, text, *, grow=False, dump=None):
     missing = missing_parts(start["seeded"], held)  # before their size is believed
     w = prepared["input_tokens"]
     index = {part.section_id: part for part in observed["core"].dynamic_head_sections}.get("knowledge_index")
-    index_form = "absent" if index is None else "outline" if "knowledge_index" in observed["addressed"] else "whole"
+    shown = spans.get("knowledge_index")  # r14 (Astra r13): read on the wire, never the builder's word alone
+    index_form = "absent" if index is None else "cut" if not shown or shown not in held else (
+        "outline" if "knowledge_index" in observed["addressed"] else "whole")
     if not any(row["role"] == "user" and text in row["content"] for row in rows):  # not whole in the sent request
         source = work_source(rows, start, text)  # moved only to a source that reads back the whole input (r12)
         return {"W": w, "work": 0, "work_moved": source is not None, **({"work_source": source} if source else {}),
@@ -843,6 +845,8 @@ def fit_problems(row, *, outline_required=False):
         errors.append(f"memory parts not whole in the start: {', '.join(row['memory_parts_missing'])}; "
                       f"Nano would lose them")
     errors += reply_problems(row)
+    if row.get("index_form") == "cut":  # r14 (Astra r13): the text the start rendered for it is not what was sent
+        errors.append("the knowledge index stands in the sent request neither whole nor as its outline")
     if row.get("work_moved"):
         return [*errors, f"the start moved the work to a source instead of keeping {work_floor(WINDOW)} of it whole "
                          f"(exact input {row['W']})"]
@@ -884,9 +888,9 @@ def band_problems(row, lines, model):
     its first send with the round's own lines is refused, and the work moves to its exact source before the passes,
     every memory part whole (#1527; Astra, Grok, Opus and Neon r11: that start ended in context_overflow, nothing
     sent). r13 (Opus r12, A1): it goes in the view the start walks for that pointer, as a start's own pointer does: the
-    room the work left goes back to memory, the knowledge index whole, and the reply follows that view (``max_tokens``
-    the room the window leaves, never the reply floor alone), the floor kept (Astra r12). A refusal for anything but
-    its size stops the lane (``fit_problems``, exit 2)."""
+    room the work left goes back to memory, the knowledge index whole on the wire (r14), and the reply follows that
+    view: above the floor (about 17 800 here, r12 held it at 8 192) and within the window, whatever ceiling the route
+    puts on it (Opus r13, N2). A refusal for anything but its size stops the lane (``fit_problems``, exit 2)."""
     if lines is None:
         return [f"band/{model}: no fitting probe to price the frame: {'; '.join(fit_problems(row))}"]
     fit_problems(row)
@@ -894,14 +898,15 @@ def band_problems(row, lines, model):
     rescue, counts, passes = facts.get("rescue_count"), facts.get("counts") or [], facts.get("passes") or []
     if (row.get("work_moved") and not row.get("memory_parts_missing") and rescue is not None and rescue <= usable
             and len(counts) > 1 and counts[0] > usable and passes[:1] == ["task_input_by_source"]
-            and not reply_problems(row) and row.get("index_form") == "whole" and row["max_tokens"] == WINDOW - row["W"]):
+            and not reply_problems(row) and row.get("index_form") == "whole"
+            and REPLY_FLOOR < row["max_tokens"] <= WINDOW - row["W"]):
         return []
     return [f"band/{model}: memory {row.get('memory_expected')} over this frame's M(W) {row.get('M_measured')}: the "
             f"plan's exact count of its minimum view ({rescue}) should admit it within {usable} and its send, refused "
             f"with the round's lines, move the work to its source in the view walked for it (r12, r13); counts "
             f"{counts}, passes {passes}, refused {row.get('refused')}, work moved {row.get('work_moved')}, memory parts "
             f"missing {row.get('memory_parts_missing')}, index {row.get('index_form')}, max_tokens "
-            f"{row.get('max_tokens')} of the {WINDOW - (row.get('W') or 0)} the window leaves"
+            f"{row.get('max_tokens')} (above {REPLY_FLOOR}, within the {WINDOW - (row.get('W') or 0)} the window leaves)"
             f"{''.join('; ' + e for e in reply_problems(row)) if row.get('W') else ''} (if the band moved, re-place "
             f"BAND_MARGIN)"]
 

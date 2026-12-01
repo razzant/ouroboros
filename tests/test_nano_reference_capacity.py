@@ -78,6 +78,8 @@ def _row(**overrides):
     ({"W": 80_000 - 8_192}, []),
     ({"W": 80_000 - 8_191}, ["input plus the reply floor exceeds the window"]),
     ({"max_tokens": 8_191}, ["the send asks for less than the reply floor: max_tokens 8191"]),  # r13 (Astra r12)
+    # r14 (Astra r13): an index the start rendered whole that the sent request holds neither whole nor as its outline
+    ({"index_form": "cut"}, ["neither whole nor as its outline", "did not yield to its outline"]),
     ({"work": 14_999}, ["work kept whole is under 15000"]),
     ({"index_form": "whole"}, ["did not yield to its outline"]),
     ({"refused": "context_overflow", "W": 73_396}, ["the start does not fit: context_overflow (exact input 73396"]),
@@ -316,7 +318,7 @@ def test_a_mark_cut_short_turns_the_lane_red():
     assert any("memory parts not whole in the start: marks" in error for error in reference.fit_problems(row))
 
 
-def _start(present, monkeypatch):
+def _start(present, monkeypatch, sizes=None):
     """One reference start in the isolation ``run_profile`` gives it, its capture kept."""
     from ouroboros.test_environment import isolated_environment
 
@@ -324,7 +326,7 @@ def _start(present, monkeypatch):
         with patch.dict(os.environ, isolated_environment(Path(scratch), reference.ROOT), clear=True):
             try:
                 return reference.capture_start(WORK, "fixture", _counter([])["fixture"][0],
-                                               {"instruction": FIXTURE_SKILL}, present=present, sizes={})
+                                               {"instruction": FIXTURE_SKILL}, present=present, sizes=sizes or {})
             finally:
                 reference.unload_extensions()
 
@@ -689,6 +691,10 @@ def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(mo
       "round": {**BAND["round"], "counts": [72_121, 57_378]}}, 1),
     ({**BAND, "max_tokens": 8_192}, 1),  # the reply held at the floor while the view leaves more
     ({**BAND, "index_form": "outline"}, 1),  # the index cut where the window has the room
+    ({**BAND, "index_form": "cut"}, 1),  # r14 (Astra r13): its summaries replaced on the wire, its addresses kept
+    # r14 (Opus r13, N2): a route's reply ceiling below the room the window leaves is no failure
+    ({**BAND, "W": 55_000, "max_tokens": 20_000, "round": {**BAND["round"], "counts": [72_121, 55_000]}}, 0),
+    ({**BAND, "max_tokens": 80_000 - BAND["W"] + 1}, 1),  # past the window
 ])
 def test_the_band_profile_sees_the_work_move_at_the_send(monkeypatch, tmp_path, capsys, band, problems):
     """(е) r12: the mark BAND_MARGIN over its M(W) is admitted whole by the plan's exact count and refused by its send
@@ -703,6 +709,37 @@ def test_the_band_profile_sees_the_work_move_at_the_send(monkeypatch, tmp_path, 
     monkeypatch.setattr("sys.argv", ["nano_reference_capacity.py", "--cache", str(tmp_path)])
     result, err = reference.main(), capsys.readouterr().err
     assert result == problems and (not problems or "band/qwen35" in err), err
+
+
+def test_a_moved_works_index_is_whole_only_where_its_full_text_was_sent(tmp_path, monkeypatch):
+    """r14 (Astra r13): a moved work's index form was the builder's word, so a send whose index summaries were replaced
+    at the same size, every address kept, passed the band as whole (exit 0). It is read on the wire now: the captured
+    index's full text in the sent system row or the local notice is whole, its outline an outline, anything else cut."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_input_selection import task_input_pointer
+
+    start = _start(False, monkeypatch, sizes=reference.mature_sizes(12))  # 48 notes, each with its summary
+    count, tokens = _counter([])["fixture"]
+    prepared, whole = start["prepared"]["fixture"], start["plan"].user_content_json
+    pointer = json.loads(task_input_pointer(SimpleNamespace(drive_root=tmp_path), {"id": start["task_id"]}, whole))
+    rows = copy.deepcopy(prepared["messages"])
+    [task] = [row for row in rows if row["role"] == "user" and json.loads(whole) in row["content"]]
+    task["content"] = task["content"].replace(json.loads(whole), pointer)  # the work moved to its exact source
+    start["drive"] = tmp_path
+
+    def decomposed(rows):
+        start["prepared"]["fixture"] = {**prepared, "messages": rows, "input_tokens": count(rows, prepared["tools"])}
+        return reference.decompose(count, tokens, start, "fixture", WORK)
+
+    row = decomposed(rows)
+    assert row["work_moved"] and row["index_form"] == "whole" and row["memory_parts_missing"] == []
+    summary = reference.abracadabra("Nano summary 00", 2).replace("\n", " ")
+    [holder] = [row for row in rows[:2] if summary in row["content"]]
+    holder["content"] = holder["content"].replace(summary, "z" * len(summary))  # its address stays
+    cut = decomposed(rows)
+    assert cut["work_moved"] and cut["index_form"] == "cut" and cut["memory_parts_missing"] == []  # 149ecf9f: whole
+    assert any("neither whole nor as its outline" in error for error in reference.fit_problems(cut))
 
 
 def test_moved_work_is_a_source_the_lane_reads_back(tmp_path):
