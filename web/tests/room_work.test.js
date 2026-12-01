@@ -9,6 +9,7 @@ import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/w
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
+import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
 
@@ -811,6 +812,32 @@ test('a room says Nothing running or queued only on a complete current read; oth
         assert.equal(room.source.fail(room.source.begin()), true, 'the next poll fails with the socket open');
         assert.deepEqual(room.said(), [partial, ['search']], 'a failed poll proves nothing: none is held');
     } finally { made.forEach((work) => work.destroy()); restoreDom(prior); }
+});
+
+// Search this chat is one label in two doors, the composer's "+" and the room's list: the list reads it through its
+// source translation (the overlay never walks the list), so a memory holding only that translation serves both; the
+// group's label is the list's own key (review P2).
+test('the room\'s Search this chat reads the install\'s translation of the composer\'s words', () => {
+    const prior = currentPayload();
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'de', english: false, entries: { 'Search this chat': { text: 'Diesen Chat durchsuchen' } } });
+    const { prior: dom, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        node('div', 'app-page-title-row', header);
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions', header));
+        Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        assert.deepEqual([header.querySelector('.rw-extras').children[0].textContent, header.querySelector('.rw-commands').textContent],
+            ['Diesen Chat durchsuchen', 'Room commands']);
+    } finally { work?.destroy(); restoreDom(dom); applyPayload(prior); }
 });
 
 test('Main with no work opens its list for that sentence, and closes it when the socket opens', () => {

@@ -1703,6 +1703,29 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     assert transport.posts == [] and transport.decision_posts() == []
 
 
+def test_both_search_doors_read_the_installed_translation(room_ui):
+    """Search this chat in the room's list and in the composer's "+" read the install's one translation of those words,
+    a memory that holds only the composer's source text serving both (review P2, owner 27.11.2026)."""
+    transport = Transport(room_ui["page"], history={1: reading(6)}, projects=[PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    wait_facts(page, "main", lambda f: f["tone"] == "online", "an idle Main")
+    page.evaluate("""async () => { const i18n = await import('/static/modules/i18n.js');
+        i18n.setMissTransport(() => Promise.resolve(null));
+        i18n.applyPayload({ language: 'de', english: false, entries: { 'Search this chat': { text: 'Diesen Chat durchsuchen' } } }); }""")
+    trigger(page).click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the room's list")
+    room_door = page.locator("#page-chat .rw-extras [data-room-command='search']").inner_text().strip()
+    page.keyboard.press("Escape")
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the list closed")
+    page.locator("#chat-plus").click()
+    composer_door = page.locator(".chat-plus-menu [data-plus-item='search']")
+    composer_door.wait_for()
+    page.wait_for_function("() => document.querySelector('.chat-plus-menu [data-plus-item=\"search\"]').textContent.includes('Diesen')")
+    assert [room_door, composer_door.inner_text().strip()] == ["Diesen Chat durchsuchen"] * 2
+    page.keyboard.press("Escape")
+    assert transport.posts == []
+
+
 # ------------------------------------------------------------------------------------------------
 # Responsive light/dark geometry and screenshots over real scrolling content.
 

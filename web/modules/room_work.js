@@ -23,7 +23,7 @@ import { createStartFailure, startFailureCause, startingStatus } from './host_st
 import { compareHistoryPosition } from './chat_history_replay.js';
 import { createHistoryReveal } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { questionPresentation, questionWords } from './question_presentation.js';
 import { taskCancelPending } from './log_events.js';
 import { desiredLiveCardPhase, replayTerminalPhase } from './task_phase_chip.js';
@@ -803,8 +803,10 @@ export function createRoomWork({
         if (surface.getAttribute('aria-label') !== label) surface.setAttribute('aria-label', label);
         rows = arrange(collect()).map((row) => Object.assign(row, { lookup: lookupOf(row) }));
         placeChip();
+        // Search this chat is the composer's "+" words, read through their own source translation here, where the
+        // overlay never walks (data-i18n-authored); the group's label is this list's own.
         for (const [node, text] of [[commands, tr('room_work.commands', 'Room commands')],
-            [searchRow, tr('room_work.search', 'Search this chat')]]) if (node && node.textContent !== text) node.textContent = text;
+            [searchRow, tx('Search this chat')]]) if (node && node.textContent !== text) node.textContent = text;
         commands.hidden = !extras.children.length;
         paintTrigger();
         paintNote();
