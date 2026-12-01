@@ -181,6 +181,14 @@ def test_a_failed_refresh_is_never_remembered_and_only_a_display_takes_the_last_
     with pytest.raises(store.StoreBusy):
         sb.projection(root)  # cannot answer now: never "b is unbound"
     assert sb.display(root) is held is sb.last_known(root), "a display may show the last map it read"
+
+    def untyped(*args, **kwargs):  # a read-only report's immutable reader raises SQLite's own errors
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(store, "open_store", untyped)
+    with pytest.raises(sqlite3.OperationalError):
+        sb.projection(root)  # an effect read still fails loudly
+    assert sb.display(root) is held, "a display never fails on the store, a stand-in reader's error included"
     monkeypatch.setattr(store, "open_store", real)
     assert list(sb.projection(root)) == ["a", "b"]
 
