@@ -27,7 +27,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import obligations as o
-from ouroboros import store, store_journal, store_task_cards
+from ouroboros import store, store_bindings, store_journal, store_task_cards
 from ouroboros.store import (
     GENERATION, GENERATION_KEY, IMPORT_LOCK_NAME, LOCK_NAME, PUBLISHED, TIER_ENFORCED, TIER_NAME,
     StoreLost, Txn, document_text, supervisor_row, utc_stamp,
@@ -198,7 +198,7 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
                 raise
     report["duration_seconds"] = round(time.monotonic() - started, 3)
     supervisor_row(root, "current_store_import", {"phase": report["status"],
-                                                  **{key: value for key, value in report.items() if key != "drives"}})
+                                                  **{key: value for key, value in report.items() if key not in ("drives", "_bindings")}})
     return report
 
 
@@ -220,7 +220,7 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
         with store.open_store(root, write=False) as txn:
             facts = {key: txn.meta(key) for key in ("phase", "generation", "lock_tier", "schema_version",
                      "legacy_results", "last_store_body", "job:legacy_reconcile", "job:current_store_import", "export")}
-            derive = rederive or _flags_need_derivation(txn)
+            derive, bindings = rederive or _flags_need_derivation(txn), store_bindings.boot_state(txn)  # its one read
         tier_record = _lock_tier(root, facts["lock_tier"])
         tier = tier_record["tier"]
         retiered = {"retiered_from": header} if header != tier else {}
@@ -231,7 +231,7 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
             changed_body = body_sha is not None and last.get("sha") != body_sha
             upgrade = int(facts["schema_version"] or 1) < store.SCHEMA_VERSION
             flags, quarantined = {}, []
-            report = {"status": "unchanged", "changed": 0, "new": 0, "deleted": 0, "results": facts["legacy_results"]}
+            report = {"status": "unchanged", "changed": 0, "new": 0, "deleted": 0, "results": facts["legacy_results"], "_bindings": bindings}
             if derive or upgrade or retiered or tier_record != facts["lock_tier"] or changed_body or facts["legacy_results"] is None:
                 with store.name_lock(root, IMPORT_LOCK_NAME, timeout_sec=600.0, stale_sec=600.0):
                     if retiered and header == TIER_ENFORCED:  # out of WAL under the tier in use, before the header names another

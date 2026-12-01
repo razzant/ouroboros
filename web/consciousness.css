@@ -63,8 +63,8 @@ textarea.ui-control.consciousness-owner-words {
 .cx-chip.ui-chrome-control[data-off="true"]:not([data-evolving="true"]) .cx-chip-word { color: var(--text-meta); }
 .cx-chip.ui-chrome-control[data-open="1"] { background: var(--chip-float-hover); }
 /* Its sheet is the work list's (room_work.css .rw-shade): its own opaque material hung under the bar's capsules, at
-   most 40rem wide and ending under the bar's last control, so it opens under the chip. */
-.rw-shade.cx-shade { left: auto; width: min(40rem, calc(100% - var(--rw-left, 0px) - var(--rw-right, 0px))); }
+   most 40rem wide and ending under the bar's last control (the left one in right-to-left), so it opens under the chip. */
+.rw-shade.cx-shade { inset-inline-start: auto; width: min(40rem, calc(100% - var(--rw-left, 0px) - var(--rw-right, 0px))); }
 .cx-body {
     display: flex; flex-direction: column; gap: var(--space-2); box-sizing: border-box;
     padding: var(--space-3) var(--space-4) var(--space-4);

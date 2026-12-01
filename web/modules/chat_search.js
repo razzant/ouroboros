@@ -17,6 +17,7 @@ import { SHELL_ICONS, strokeIcon } from './page_icons.js';
 import { formatMsgTime } from './utils.js';
 import { candidateBox, findIn, queryWords, rangesIn, searchKey, shownRow, snippetOf, wordPieces, wordStream } from './chat_search_words.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
+import { noticesBelow } from './toast.js';
 
 const DEBOUNCE_MS = 220;
 const PAGE_MATCHES = 20;
@@ -92,7 +93,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     // The list draws each match once while a search reads (a page can hold thousands): `listed` is the matches it
     // draws, a new search's starting a new list, and `chosen` the one option marked selected.
     let listed = null, chosen = null, sizes = null, sized = 0;
-    let disposeListFade = null;
+    let disposeListFade = null, releaseNotices = null;
     const id = `chat-find-${++surfaces}`;
 
     function build() {
@@ -158,6 +159,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
             if (retryable()) { reads = 0; void read(generation); } else readMore();
         });
         feed.before(root);
+        releaseNotices = noticesBelow(root);  // the page's notices stand below the open sheet, in its room
         // The sheet's height follows its matches, its note, a fold and the window: the room re-measures what it covers,
         // once, in the next frame (its write resizes the feed, which the room observes too; a landing measures itself).
         if (typeof ResizeObserver !== 'function') return;
@@ -520,7 +522,8 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
             closeSearch();
             destroyed = true;
             disposeListFade?.();
-            disposeListFade = null;
+            releaseNotices?.();
+            disposeListFade = releaseNotices = null;
             sizes?.disconnect();
             if (sized) cancelAnimationFrame(sized);
             root?.remove();

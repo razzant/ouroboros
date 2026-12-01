@@ -48,13 +48,21 @@ def _heartbeat_source_time(evt: Dict[str, Any], meta: Dict[str, Any]) -> float |
 def _handle_task_heartbeat(evt: Dict[str, Any], ctx: Any) -> None:
     """Liveness stamp and live frame for one running task; a no-op once it left RUNNING.
 
-    Reads no store (cost law L4): ``last_heartbeat_at`` advances to the beat's own source
+    Reads no store but its room rule's bindings revision, once (cost law L4, ``store_bindings.one_read``):
+    ``last_heartbeat_at`` advances to the beat's own source
     time when that is newer (``_heartbeat_source_time``: a drained backlog never makes a task
     look freshly alive, and a late earlier beat never moves the stamp back), and a root's cost
     figure is the one ``LIVE_ROOT_COSTS`` holds, read again only when the root's money moved.
     Mutates the RUNNING entry IN PLACE (the ``_handle_llm_usage`` rule): a write-back would
     resurrect a task a cross-thread cancel popped between the get and the write.
     """
+    from ouroboros.store_bindings import one_read
+
+    with one_read():
+        _beat(evt, ctx)
+
+
+def _beat(evt: Dict[str, Any], ctx: Any) -> None:
     task_id = str(evt.get("task_id") or "")
     if task_id and task_id in ctx.RUNNING:
         meta = ctx.RUNNING.get(task_id)

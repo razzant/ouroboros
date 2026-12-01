@@ -53,9 +53,10 @@ _RECEIPT_NAME = re.compile(r"[0-9a-f]{64}\.json")
 class PeerLinkError(ValueError):
     """A typed refusal: ``code`` is the wire refusal code, ``status`` its HTTP status."""
 
-    def __init__(self, code: str, message: str = "", status: int = 400) -> None:
+    def __init__(self, code: str, message: str = "", status: int = 400, *, raw_detail: str = "", link_id: str = "") -> None:
         super().__init__(message or code)
-        self.code, self.status = code, status
+        self.code, self.status, self.raw_detail = code, status, str(raw_detail or "")
+        self.link_id = link_id
 
 
 def _sha256(text: str) -> str:
@@ -924,6 +925,9 @@ def _post_introduce(url: str, token: str, body: Mapping[str, Any], *, channel_pa
         except ValueError:
             refusal = None
         code = str(refusal.get("refusal_code") or refusal.get("error") or "") if isinstance(refusal, dict) else ""
+        definite = {"unexpected_fields", "protocol_unsupported", "invite_transport_mismatch", "install_mismatch", "invite_unknown"}
+        if channel_path and not (400 <= response.status_code < 500 and code in definite):
+            raise PeerLinkError("introduce_unreachable", "the other Ouroboros did not confirm the introduction", 502)
         raise PeerLinkError("introduce_refused", f"the other Ouroboros refused: {code or response.status_code}", 502)
     try:
         return response.json()
@@ -931,14 +935,43 @@ def _post_introduce(url: str, token: str, body: Mapping[str, Any], *, channel_pa
         raise PeerLinkError("introduce_unreachable", "the other Ouroboros's answer is not JSON", 502) from exc
 
 
-def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "", label: str = "", own_label: str = "",
-                  note: str = "", may_start: bool) -> dict:
+def _settle_acceptance(root: Any, link_id: str, attempt: str, row: dict) -> None:
+    def settle(document: dict) -> bool:
+        held = document["accepting"].get(link_id)
+        if not _live(held) or held.get("attempt") != attempt:
+            return False
+        del document["accepting"][link_id]
+        document["links"][link_id] = row
+        return True
+    if not update_registry(root, settle):
+        raise PeerLinkError("invite_expired", "this acceptance outlived its deadline; ask for a new invitation", 410)
+
+
+def _finish_ssh_introduction(root: Any, link_id: str, attempt: str, *, accepted: bool) -> None:
+    def finish(document: dict) -> None:
+        current = document["links"].get(link_id)
+        if current is None or current.get("ssh_intro_unconfirmed") != attempt or current.get("revoked_at"):
+            raise PeerLinkError("link_not_pending", "The introduction changed while in progress.", 409)
+        if accepted:
+            current.pop("ssh_intro_unconfirmed")
+        else:
+            # A definite refusal leaves no usable link; keep its key under the same cleanup owner.
+            current["revoked_at"] = utc_now_iso()
+
+    update_registry(root, finish)
+
+
+def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "", ssh_alias: str = "",
+                  label: str = "", own_label: str = "", note: str = "", may_start: bool,
+                  _start_channel=None, _ssh_auto: bool = False, _connect_attempt: str = "") -> dict:
     """My human's paste at B: B's secret and its place for A, then A records B through ``introduce``. The link id is
     reserved first (``accepting``), so a second paste of the same invitation is ``invite_used`` before it writes
-    anything; a refused or unanswered introduction takes back only this attempt's exact key files and reservation,
-    leaving any provisional place Paused and unlinked. For a v2 remote invitation, requires a 12-hex ``session`` and
-    a live, lstat-verified ``l-<link16>.sock`` inside this installation's door directory."""
-    from ouroboros import peer_channel
+    anything. A managed SSH introduction retains its Paused link before sending so an unanswered request keeps its
+    exact link and key; a definite refusal removes that attempt. Other refusals release their own reservation.
+    For a v2 remote invitation, requires a 12-hex ``session`` and
+    a live, lstat-verified ``l-<link16>.sock`` inside this installation's door directory. A managed caller may
+    provide a lazy channel start after this acceptance holds the reservation. Only connect_ssh marks it _ssh_auto."""
+    from ouroboros import peer_channel, peer_ssh_manager
 
     payload = parse_invite(text)
     remote = "door_dir" in payload
@@ -948,20 +981,19 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
     link_id, install_id = payload["link_id"], _own_install_id(root)
     if payload["install_id"] == install_id:
         raise PeerLinkError("same_install", "this invitation comes from this same installation")
-    own_end = None
-    peer_url = ""
-    validated_session = ""
+    own_end, peer_url, validated_session, validated_alias = None, "", "", ""
     if remote:
-        validated_session = peer_channel.validate_session(session)
-        own_end = peer_channel.verify_channel_socket(
-            root, peer_channel.opener_socket_path(root, link_id), require_exists=True,
-        )
+        validated_alias = peer_ssh_manager.normalize_ssh_alias(ssh_alias)
+        if _start_channel is None:
+            validated_session = peer_channel.validate_session(session)
     else:
-        if session:
-            raise PeerLinkError("unexpected_fields", "session applies only to cross-machine (v2) invitations")
+        if session or str(ssh_alias or "").strip():
+            raise PeerLinkError("unexpected_fields", "session and ssh_alias apply only to cross-machine (v2) invitations")
         own_url, peer_url = _url(own_url, "own_url"), _url(payload["url"], "url")
     label = label or _label(payload["label"], "the invitation's label") or "Ouroboros"
     attempt, secret = uuid.uuid4().hex, _new_secret()
+    place_id = ""  # bound before the attempt: a failure before the place is connected must not NameError
+    pending_saved = False
     key_sha256 = _sha256(secret)
 
     def reserve(document: dict) -> bool:
@@ -973,41 +1005,64 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
     if not update_registry(root, reserve):
         raise PeerLinkError("invite_used", "this invitation was already accepted here, or is being accepted", 409)
     try:
+        if remote:
+            if _start_channel is not None:
+                validated_session = peer_channel.validate_session(_start_channel())
+            own_end = peer_channel.verify_channel_socket(root, peer_channel.opener_socket_path(root, link_id), require_exists=True)
         _write_secret(root, link_id, secret, attempt)
         place_id = _connect_peer_place(root, peer_install_id=payload["install_id"], link_id=link_id,
                                        label=label, note=note, mine=True, may_start=may_start)
-        if remote:
-            answer = _post_introduce("", payload["token"], {
-                "link_id": link_id, "install_id": install_id, "session": validated_session,
-                "label": own_label or "Ouroboros", "key_sha256": key_sha256, "may_start": may_start,
-                "protocol": PROTOCOL}, channel_path=own_end)
-        else:
-            answer = _post_introduce(peer_url, payload["token"], {
-                "link_id": link_id, "install_id": install_id, "url": own_url, "label": own_label or "Ouroboros",
-                "key_sha256": key_sha256, "may_start": may_start, "protocol": PROTOCOL})
-        if (not isinstance(answer, dict) or answer.get("install_id") != payload["install_id"]
-                or answer.get("key_sha256") != payload["key_sha256"] or answer.get("link_id") != link_id):
-            raise PeerLinkError("introduce_mismatch", "the answer does not match the invitation", 502)
         code = link_code(link_id, payload["install_id"], install_id, payload["key_sha256"], key_sha256)
         row = {"place_id": place_id, "peer_label": label, "peer_url": peer_url,
                "peer_install_id": payload["install_id"], "own_install_id": install_id,
                "inbound_key_sha256": payload["key_sha256"], "key_set_at": utc_now_iso(), "protocol": PROTOCOL,
-               "created_at": utc_now_iso(), "code": code, "remote_may_start": answer.get("may_start"),
+               "created_at": utc_now_iso(), "code": code, "remote_may_start": payload["may_start"],
                **({"transport": peer_channel.TRANSPORT_CHANNEL, "channel_role": peer_channel.ROLE_OPENER,
-                   "channel_session": validated_session} if remote else {})}
-
-        def settle(document: dict) -> bool:
-            held = document["accepting"].get(link_id)
-            if not _live(held) or held.get("attempt") != attempt:
-                return False
-            del document["accepting"][link_id]
-            document["links"][link_id] = row
-            return True
-        if not update_registry(root, settle):
-            raise PeerLinkError("invite_expired", "this acceptance outlived its deadline; ask for a new invitation",
-                                410)
+                   "channel_session": validated_session, "remote_door_dir": payload["door_dir"],
+                   **({"ssh_alias": validated_alias} if validated_alias else {}),
+                   **({"ssh_auto": True} if _ssh_auto and validated_alias and _start_channel is not None else {})}
+                  if remote else {})}
+        if row.get("ssh_auto"):
+            row.update(ssh_intro_unconfirmed=attempt, ssh_connect_attempt=_connect_attempt)
+            pending_saved = True  # a store error after replace cannot justify deleting the key
+            _settle_acceptance(root, link_id, attempt, row)
+        body = {"link_id": link_id, "install_id": install_id, "label": own_label or "Ouroboros",
+                "key_sha256": key_sha256, "may_start": may_start, "protocol": PROTOCOL,
+                **({"session": validated_session} if remote else {"url": own_url})}
+        try:
+            answer = _post_introduce(peer_url, payload["token"], body, **({"channel_path": own_end} if remote else {}))
+        except PeerLinkError as exc:
+            if row.get("ssh_auto") and exc.code == "introduce_refused":
+                _finish_ssh_introduction(root, link_id, attempt, accepted=False)
+                _drop_attempt_files(root, link_id, attempt, key_sha256)
+            raise
+        if (not isinstance(answer, dict) or answer.get("install_id") != payload["install_id"]
+                or answer.get("key_sha256") != payload["key_sha256"] or answer.get("link_id") != link_id
+                or (row.get("ssh_auto") and answer.get("may_start") is not payload["may_start"])):
+            raise PeerLinkError("introduce_mismatch", "the answer does not match the invitation", 502)
+        if row.get("ssh_auto"):
+            _finish_ssh_introduction(root, link_id, attempt, accepted=True)
+        else:
+            row["remote_may_start"] = answer.get("may_start")
+            _settle_acceptance(root, link_id, attempt, row)
     except Exception:
-        _release_acceptance(root, link_id, attempt, key_sha256)
+        if not pending_saved:
+            _release_acceptance(root, link_id, attempt, key_sha256)
+        if _ssh_auto and place_id:
+            # connect-ssh's own failed attempt leaves nothing behind: the place it connected for this
+            # introduction has no link, no keys and no owner choices of its own to keep, so its row goes
+            # with the attempt. A manual paste keeps its provisional place as before.
+            with contextlib.suppress(Exception):
+                current = read_registry(root)["links"].get(link_id)
+                if not current or (current.get("ssh_intro_unconfirmed") == attempt and current.get("revoked_at")):
+                    from ouroboros.places import AUTHOR_OWNER, STATE_PAUSED, edit_place, place_records
+
+                    records = place_records(root, persist_import=False)
+                    place = records.places.get(place_id)
+                    if (place and place.connector == CONNECTOR and place.conversation_id == link_id
+                            and place.account_id == payload["install_id"] and place.state == STATE_PAUSED
+                            and place.revision == place.connected_revision + 1):
+                        edit_place(root, place_id, "disconnect", author=AUTHOR_OWNER, expected_revision=place.revision)
         raise
     return link_view(root, link_id)
 
@@ -1168,10 +1223,58 @@ def revoke(root: Any, link_id: str) -> dict:
     except PlaceError as exc:
         if exc.code != "place_not_found":
             raise
+    from ouroboros import peer_ssh_manager
+    peer_ssh_manager.notify_link_changed(root, link_id)
     return link_view(root, link_id)
 
 
-def confirm(root: Any, link_id: str) -> dict:
+def reserve_remote_confirmation(root: Any, link_id: str, expected: Mapping[str, Any]) -> None:
+    """Claim the one remote confirmation send for this link and place before dispatch."""
+    def mark(document: dict) -> None:
+        row = document["links"].get(link_id)
+        if (not row or row.get("revoked_at") or row.get("code_confirmed_at")
+                or any(row.get(field) != expected.get(field) for field in
+                       ("place_id", "peer_install_id", "own_install_id", "code", "ssh_alias", "inbound_key_sha256"))):
+            raise PeerLinkError("link_not_pending", "This introduction changed before confirmation.", 409)
+        if row.get("ssh_confirm_sent"):
+            raise PeerLinkError("remote_confirm_unconfirmed", "Read the confirmation there before acting again.", 503)
+        row["ssh_confirm_sent"] = True
+
+    update_registry(root, mark)
+
+
+def clear_remote_confirmation(root: Any, link_id: str) -> None:
+    """Release the submission claim after a definite refusal at the remote door."""
+    def clear(document: dict) -> None:
+        if row := document["links"].get(link_id):
+            row.pop("ssh_confirm_sent", None)
+
+    update_registry(root, clear)
+
+
+def is_ssh_connect_attempt(attempt: str) -> bool:
+    return (attempt.startswith("connect-") and len(attempt) == 40
+            and all(char in "0123456789abcdef" for char in attempt[8:]))
+
+
+def reserve_ssh_connect_attempt(root: Any, attempt: str, alias: str) -> None:
+    """Reserve an owner-side Connect receipt before the invitation request can leave."""
+    def reserve(document: dict) -> None:
+        if attempt in document["accepting"] or any(
+                row.get("ssh_connect_attempt") == attempt for row in document["links"].values()):
+            raise PeerLinkError("connect_attempt_recorded", "Read this Connect attempt instead of sending it again.", 409)
+        document["accepting"][attempt] = {"ssh_alias": alias, "expires_at": _deadline(INVITE_TTL_SEC)}
+    update_registry(root, reserve)
+
+
+def read_ssh_connect_attempt(root: Any, attempt: str) -> dict:
+    """The owner door's exact read, not a new SSH action or a promise of acceptance."""
+    document = read_registry(root)
+    link_id = next((lid for lid, row in document["links"].items() if row.get("ssh_connect_attempt") == attempt), "")
+    return {"link": introduction_view(root, link_id) if link_id else None}
+
+
+def confirm(root: Any, link_id: str, *, ssh_expected: tuple[Mapping[str, Any], int] | None = None) -> dict:
     """My human's check that this side shows the same six digits as the other: the link's place starts (Active) and
     its letters flow from here on. Confirming again changes nothing (a later pause stays my human's)."""
     from ouroboros.places import AUTHOR_OWNER, STATE_ACTIVE, STATE_PAUSED, PlaceError, edit_place
@@ -1180,22 +1283,36 @@ def confirm(root: Any, link_id: str) -> dict:
     row = read_registry(root)["links"].get(link_id)
     if row is None or row.get("revoked_at"):
         raise PeerLinkError("link_unknown", "no such link, or it was revoked", 401)
+    if (not row.get("code_confirmed_at") and ssh_expected is None
+            and (row.get("ssh_confirm_sent") or row.get("ssh_intro_unconfirmed"))):
+        raise PeerLinkError("remote_confirm_unconfirmed", "First check this introduction on the other computer.", 503)
     if not row.get("code_confirmed_at"):
+        check_fields = ("place_id", "peer_install_id", "own_install_id", "code", "ssh_alias",
+                        "inbound_key_sha256", "remote_may_start", "transport", "channel_role")
+        if ssh_expected is not None and any(row.get(k) != ssh_expected[0].get(k) for k in check_fields):
+            raise PeerLinkError("pairing_terms_unconfirmed", "The introduction changed during confirmation.", 503)
         # The place starts before the mark lands: a crash between them leaves letters refused until a new confirm.
-        edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_ACTIVE)
+        place = edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_ACTIVE,
+                           **({"expected_revision": ssh_expected[1]} if ssh_expected is not None else {}))
 
         def mark(document: dict) -> bool:
             current = document["links"].get(link_id)
-            if current is None or current.get("revoked_at"):
+            if (current is None or current.get("revoked_at") or
+                    any(row.get(k) != current.get(k) for k in check_fields)):
                 return False
             current.setdefault("code_confirmed_at", utc_now_iso())
+            current.pop("ssh_confirm_sent", None)
+            current.pop("ssh_intro_unconfirmed", None)
             return True
         if not update_registry(root, mark):
             # A revoke landed while this confirm ran, and its pause may have come before the start above: the place
             # of a revoked link ends Paused whichever of the two wrote last.
             with contextlib.suppress(PlaceError):
-                edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED)
+                edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED,
+                           expected_revision=place.revision)
             raise PeerLinkError("link_unknown", "the link was revoked meanwhile", 401)
+    from ouroboros import peer_ssh_manager
+    peer_ssh_manager.notify_link_changed(root, link_id)
     return link_view(root, link_id)
 
 
@@ -1211,35 +1328,41 @@ def introduction_view(root: Any, link_id: str) -> dict | None:
     if not isinstance(row, dict) or not isinstance(row.get("place_id"), str) or not row["place_id"]:
         raise PeerLinkError("peer_links_unreadable", "The local link record cannot be read now.", 503)
     return {"link_id": link_id, "place_id": row["place_id"], "code_check": _code_check(row),
-            **{key: row.get(key) or "" for key in ("peer_label", "peer_install_id", "code", "revoked_at")}}
+            "own_install_id": row.get("own_install_id") or "",
+            "ssh_pending_step": _ssh_pending_step(row),
+            "ssh_auto": row.get("ssh_auto") is True, "remote_may_start": row.get("remote_may_start"),
+            **{key: row.get(key) or "" for key in
+            ("peer_label", "peer_install_id", "code", "revoked_at", "ssh_alias", "transport")}}
 
 
-def link_view(root: Any, link_id: str) -> dict:
+def link_view(root: Any, link_id: str, *, records=None, switch: str | None = None) -> dict:
     """A link as my human's screens show it: never a secret or a hash of one."""
     row = read_registry(root)["links"].get(link_id)
     if row is None:
         raise PeerLinkError("link_unknown", "no such link", 401)
-    from ouroboros import peer_channel
+    from ouroboros import peer_channel, peer_ssh_manager
     from ouroboros.places import place_records
 
-    records = place_records(root)
+    records = place_records(root, persist_import=False) if records is None else records
     place = records.places.get(row["place_id"])
     is_chan = row.get("transport") == "channel"
-    channel_meta = ({"transport": "channel", "channel_role": row.get("channel_role") or "",
-                     "channel_session": row.get("channel_session") or ""}
-                    if is_chan else {})
     return {"link_id": link_id, "place_id": row["place_id"], "peer_label": row.get("peer_label") or "",
             "peer_url": peer_channel.CHANNEL_ADDRESS_LABEL if is_chan else (row.get("peer_url") or ""),
             "peer_install_id": row.get("peer_install_id") or "",
             "own_install_id": row.get("own_install_id") or "", "code": row.get("code") or "",
             "code_check": _code_check(row), "created_at": row.get("created_at") or "",
+            "ssh_pending_step": _ssh_pending_step(row),
             "revoked_at": row.get("revoked_at") or "", "remote_may_start": row.get("remote_may_start"),
             "remote_unknown_at": row.get("remote_unknown_at") or "", "peer": records.peer(row["place_id"]),
             "state": "removed" if row.get("revoked_at") else (place.state if place is not None else "disconnected"),
-            **channel_meta}
+            **peer_ssh_manager.channel_meta_for_link(root, link_id, row, records=records, switch=switch)}
 
 
-def link_card(root: Any, place_id: str) -> dict | None:
+def _ssh_pending_step(row: Mapping[str, Any]) -> str:
+    return "confirm" if row.get("ssh_confirm_sent") else "introduce" if row.get("ssh_intro_unconfirmed") else ""
+
+
+def link_card(root: Any, place_id: str, *, records=None, switch: str | None = None) -> dict | None:
     """What a linked place's card shows of its link: id, check code, when made or revoked, what the other side
     allows; None when no link names the place or the registry cannot be read (never a key or a hash)."""
     try:
@@ -1249,13 +1372,13 @@ def link_card(root: Any, place_id: str) -> dict | None:
     if found is None:
         return None
     link_id, row = found
-    channel_meta = ({"transport": "channel", "channel_role": row.get("channel_role") or "",
-                     "channel_session": row.get("channel_session") or ""}
-                    if row.get("transport") == "channel" else {})
+    from ouroboros import peer_ssh_manager
     return {"link_id": link_id, "code": row.get("code") or "", "code_check": _code_check(row),
+            "ssh_pending_step": _ssh_pending_step(row),
             "peer_install_id": row.get("peer_install_id") or "", "created_at": row.get("created_at") or "",
             "revoked_at": row.get("revoked_at") or "", "remote_may_start": row.get("remote_may_start"),
-            "remote_unknown_at": row.get("remote_unknown_at") or "", **channel_meta}
+            "remote_unknown_at": row.get("remote_unknown_at") or "",
+            **peer_ssh_manager.channel_meta_for_link(root, link_id, row, records=records, switch=switch)}
 
 
 def mark_remote_unknown(root: Any, link_id: str) -> None:
@@ -1266,6 +1389,8 @@ def mark_remote_unknown(root: Any, link_id: str) -> None:
         if row is not None and not row.get("remote_unknown_at"):
             row["remote_unknown_at"] = utc_now_iso()
     update_registry(root, mark)
+    from ouroboros import peer_ssh_manager
+    peer_ssh_manager.notify_link_changed(root, link_id)
 
 
 def has_outgoing_link(root: Any) -> bool:

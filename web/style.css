@@ -997,7 +997,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     font: inherit;
     font-size: var(--type-body);
     line-height: var(--line-body);
-    text-align: left;
+    text-align: start;
     cursor: pointer;
     transition: var(--motion-tone), --project-reference-fill 0.12s ease;
 }
@@ -1965,20 +1965,21 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
     pointer-events: auto;
 }
 
-/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its right
-   end, the column's edge in a wide room (in RTL too, clear of the notices at the inline end; the bar's width on a
-   phone), over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
-   the composer field's: the sheet radius, half the height of the field alone in it, so the field alone is a capsule
-   and a sheet grown by matches or a note is a card with the same corner, never an oval; the field inside is concentric
-   (the sheet radius less the sheet's inset). Its field row is built as Find a project's is (the words' row has no
-   surface; focus is the field's ring, drawn as shadows), then the count, ↑ newer, ↓ older and × as quiet icon
-   controls; while there are matches their list follows, each a quiet option (author and time in meta ink, the snippet
-   in primary ink, the query's words in the crimson word), the one landed on wearing the chooser's chosen wash. A
-   landing places its row below the sheet (chat_reply.js counts it, and while it is open the feed's top clears it). */
+/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its
+   trailing end, the column's edge in a wide room (the bar's width on a phone; the page's notices stand below it while
+   they would cross it, toast.js), over moving content, so it wears the menus' material (--popup-float, the float
+   shadow). Its corner is the composer field's: the sheet radius, half the height of the field alone in it, so the
+   field alone is a capsule and a sheet grown by matches or a note is a card with the same corner, never an oval; the
+   field inside is concentric (the sheet radius less the sheet's inset). Its field row is built as Find a project's is
+   (the words' row has no surface; focus is the field's ring, drawn as shadows), then the count, ↑ newer, ↓ older and ×
+   as quiet icon controls; while there are matches their list follows, each a quiet option (author and time in meta
+   ink, the snippet in primary ink, the query's words in the crimson word), the one landed on wearing the chooser's
+   chosen wash. A landing places its row below the sheet (chat_reply.js counts it, and while it is open the feed's top
+   clears it). */
 .chat-find {
     position: absolute;
     top: calc(var(--chat-header-bar, 56px) + var(--space-1));
-    right: var(--room-gutter, var(--page-header-padding-x));
+    inset-inline-end: var(--room-gutter, var(--page-header-padding-x));
     z-index: var(--z-page-header);
     box-sizing: border-box;
     display: flex;
@@ -2203,14 +2204,14 @@ html[data-layout="stack"] .chat-find {
     inset-inline: var(--pill-padding-x);
     bottom: var(--space-1);
     height: 2px;
-    border-radius: 1px;
+    border-radius: var(--pill-radius);
     background: var(--status-neutral-bg);
     overflow: hidden;
 }
 
 .chat-budget-bar-fill {
     height: 100%;
-    border-radius: 1px;
+    border-radius: var(--pill-radius);
     background: var(--text-meta);
     transition: width 0.4s ease;
     width: var(--budget-fill, 0);
@@ -2396,8 +2397,9 @@ html[data-layout="stack"] .chat-find {
    feed's inline end (measured, in both directions), where its rows give back the lane chat.js measures
    (--chat-feed-lane, none where scrollbars overlay the page). On a phone a room keeps the stack's smaller inset, so its
    bar keeps every control at the touch minimum: Main's 12 px, a Project's 14 px (its focus corners stand 11 px out from
-   the rows and keep 3 px from the screen's edge); a lane wider than that (a classic 15-17 px bar) widens it to the lane
-   and a little air. A wider Project's adds the lane, so its corners keep their gutter beside the scrollbar (§3 Focus). */
+   the rows and keep 3 px from the screen's edge), and Main's 12 px on a screen under 360 px, where the touch minimum wins
+   over the corners' clearance; a lane wider than that (a classic 15-17 px bar) widens it to the lane and a little air.
+   A wider Project's adds the lane, so its corners keep their gutter beside the scrollbar (§3 Focus). */
 :is(#page-chat, .project-panel, .chat-instance-panel) {
     --room-gutter: max(var(--room-inset, var(--space-4)), calc(var(--space-1) + var(--chat-feed-lane, 0px)),
         calc((100% - var(--room-reading-width)) / 2));
@@ -2407,6 +2409,11 @@ html[data-layout="stack"] #page-chat {
 }
 html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     --room-inset: calc(var(--space-3) + 2px);
+}
+@media (max-width: 359.98px) {
+    html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
+        --room-inset: var(--space-3);
+    }
 }
 :is(.project-panel, .chat-instance-panel) {
     --room-inset: calc(var(--space-4) + var(--chat-feed-lane, 0px));
@@ -2714,7 +2721,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: flex;
     flex-direction: column;
     gap: 7px;
-    text-align: left;
+    text-align: start;
 }
 
 .skill-review-summary-button:hover {
@@ -2723,7 +2730,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .skill-review-summary-main {
     color: var(--status-warn-fg);
-    font-weight: 650;
+    font-weight: 600;
 }
 
 .skill-review-summary-side {
@@ -2745,7 +2752,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .skill-review-toggle-label {
     flex-shrink: 0;
     color: var(--system-sender);
-    font-weight: 650;
+    font-weight: 600;
 }
 
 .skill-review-full {
@@ -2797,7 +2804,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: inline-block;
     width: 11px;
     height: 11px;
-    margin: 0 var(--space-1) 0 0;
+    margin-block: 0;
+    margin-inline: 0 var(--space-1);
     vertical-align: -1px;
     overflow: hidden;
     white-space: nowrap;
@@ -2853,7 +2861,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--text-secondary);
     opacity: 1;
     margin-top: 6px;
-    text-align: right;
+    text-align: end;
     transition: opacity 0.3s ease;
     font-variant-numeric: tabular-nums;
     letter-spacing: 0.02em;
@@ -2872,22 +2880,19 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .msg-swarm-sep { margin-inline: var(--space-1); }
 
 
+/* Each voice's time on its own side, in the writing direction: the owner's at the end, the others' at the start. */
 .chat-bubble.user .msg-time {
-    text-align: right;
+    text-align: end;
 }
 
-.chat-bubble.assistant .msg-time {
-    text-align: left;
-}
-
-.chat-bubble.system .msg-time {
-    text-align: left;
+.chat-bubble:is(.assistant, .system) .msg-time {
+    text-align: start;
 }
 
 /* Progress notes are quiet by their size and the meta ink, never faded as a whole: each keeps its voice's sender ink and
    reads at the meta ink's contrast (DESIGN principle 5; owner 27.11.2026). */
 .chat-bubble.progress {
-    border-left: 2px solid var(--accent-18);
+    border-inline-start: 2px solid var(--accent-18);
     max-width: var(--feed-measure);
 }
 
@@ -3188,7 +3193,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    the neutral chip above. The mark takes the chip's ink; only its moving dots loop. */
 .chat-live-phase {
     gap: calc(var(--space-1) * 1.5);
-    padding: calc(var(--space-1) / 2) var(--space-3) calc(var(--space-1) / 2) var(--space-2);
+    padding-block: calc(var(--space-1) / 2);
+    padding-inline: var(--space-2) var(--space-3);
     line-height: var(--line-meta);
     font-weight: 500;
     white-space: nowrap;
@@ -3313,8 +3319,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     transition: transform 0.18s ease;
 }
 
-/* Details' own state, never the card's: the Reviews door beside it turns only with its own (below). */
-.chat-live-summary-side[aria-expanded="true"] > .chat-live-chevron {
+/* Details' own state, never the card's: the Reviews door beside it turns only with its own (below), and a line's
+   chevron, after its Details as on the card, only with its line. */
+.chat-live-summary-side[aria-expanded="true"] > .chat-live-chevron,
+.chat-live-line-toggle[aria-expanded="true"] > .chat-live-line-expand-label > .chat-live-chevron {
     transform: rotate(180deg);
 }
 
@@ -3939,7 +3947,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .chat-live-review-summary > .chat-live-chevron,
+    .chat-live-chevron,
     .review-check-head > .review-chevron,
     .review-facts-summary > svg { transition: none; }
 }
@@ -4237,7 +4245,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
-    text-align: left;
+    text-align: start;
 }
 
 .chat-live-line-toggle:focus-visible {
@@ -4279,13 +4287,21 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     white-space: nowrap;
 }
 
+/* `Details` and the card's chevron, spaced as on the card; `Show full` alone while the full text waits to be read. */
 .chat-live-line-expand-label {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
     color: var(--text-secondary);
     font-size: var(--type-meta);
     white-space: nowrap;
     flex-shrink: 0;
     padding-top: 1px;
 }
+
+/* The line's arrow says the line's own state beside the same word, so it takes the word's secondary ink, not the card's
+   quiet chevron ink, and stays legible on the open line's tray in either theme. */
+.chat-live-line-expand-label > .chat-live-chevron { color: var(--text-secondary); }
 
 
 .chat-live-line-body {
@@ -5221,6 +5237,49 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     font-size: var(--type-meta);
     font-weight: 500;
 }
+/* An engine named where it matters (computers.js): the monitor for This Mac, the one server glyph for an engine on a
+   server, then its name, at the text's own size and ink. */
+/* An engine that is not built yet (Settings › Claudexor engines, Soon): read in full in the secondary ink, never faded,
+   no chevron, hover or press (DESIGN principle 5). */
+.settings-head[data-engine-soon] .settings-head-soon { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); }
+.computer-mark { display: inline-flex; align-items: center; gap: 3px; min-width: 0; white-space: nowrap; }
+.computer-mark-glyph { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
+.computer-mark-name { overflow: hidden; text-overflow: ellipsis; }
+/* After the model capsule's value, as its tier stands (`gpt-6.2-astra · build-box`), in the value's ink: folded to
+   glyphs the row still says where, and a value cap ellipsizes its name like a value. Open, the strip takes its room. */
+.chat-capsule-computer { display: inline-flex; align-items: center; gap: 3px; min-width: 0; margin-inline: calc(-1 * var(--space-2)) var(--space-3); color: var(--text-meta); }
+.chat-capsule-computer[hidden], .chat-capsule[data-open="true"] .chat-capsule-computer { display: none; }
+.chat-capsule-computer .computer-mark-glyph { color: inherit; }
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-computer .computer-mark-name { max-width: var(--capsule-value-cap); }
+.chat-capsule-sep { margin-inline-end: var(--space-1); color: var(--text-disabled); }
+
+/* A helper session on another computer (remote_sessions.js): the card's line while something is not confirmed — the
+   unconfirmed ring and its word, never colour alone — and its Details. */
+.remote-session-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0;
+    color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.remote-session-chip { display: inline-flex; align-items: center; gap: var(--space-1); }
+.remote-session-words { min-width: 0; overflow-wrap: anywhere; }
+.remote-session-line > .btn { margin-inline-start: auto; }
+.remote-session-facts .ui-segment-group { margin-block: 2px var(--space-1); }
+.remote-session-note { display: block; color: var(--text-meta); }
+.remote-session-files { margin: 0; padding: 0; list-style: none; }
+/* Each delegated row's own computer, once one of the card's sessions runs on another computer. */
+.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); }
+/* Under the room's bar, in flow (Main's note reserves its height; a Project's status bar is in the column): the
+   product's floating surface, the computer's glyph, the line, Check at its end. */
+.remote-outage { display: flex; flex-direction: column; gap: var(--space-1); }
+.chat-page-note > .remote-outage { display: flex; }
+.chat-panel-statusbar > .remote-outage {
+    flex: 1 1 100%;
+    padding: 6px 12px;
+    border-radius: var(--radius-inner);
+    background: var(--surface-float);
+    box-shadow: var(--elev-rest);
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+}
+.remote-outage-line { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-size: var(--type-meta); line-height: var(--line-meta); }
+.remote-outage-line > .btn { flex: 0 0 auto; margin-inline-start: auto; }
 
 /* Mount points (empty and hidden until a control fills them): the dictation mic between the field and Send, and
    contributed chips after the room's capsules on their one line. The host capsules keep priority: the chips slot
@@ -5391,42 +5450,34 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     gap: 6px;
 }
 
+/* A staged file: its name in a capsule, the file's mark or thumbnail at the start and its × in its own round button
+   at the end (ui.css .ui-icon-button), the capsule's end concentric with it. */
 .attach-badge {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 8px 4px 6px;
+    gap: var(--space-2);
+    padding-block: var(--space-1);
+    padding-inline: var(--space-2) var(--space-1);
     background: var(--surface-float);
     border: 1px solid transparent;  /* no rim; forced colours paint it */
     box-shadow: var(--elev-rest);  /* its edge on a light room, as the composer chips beside it have */
     backdrop-filter: var(--glass);
     -webkit-backdrop-filter: var(--glass);
-    border-radius: var(--radius-inner);
-    font-size: var(--type-meta);
+    border-radius: var(--pill-radius);
+    font-size: var(--type-body);
     color: var(--text-primary);
+    min-width: 0;
     max-width: 100%;
 }
 
+/* In a narrow room the file's mark keeps its size and the name gives way, ending in an ellipsis. */
+.attach-badge > svg { flex: none; }
 .attach-name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: min(220px, 56vw);
-}
-
-.attach-remove {
-    flex-shrink: 0;
-    border: none;
-    background: none;
-    color: var(--text-secondary);
-    cursor: pointer;
-    font-size: var(--type-section);
-    line-height: 1;
-    padding: 0 2px;
-}
-
-.attach-remove:hover {
-    color: var(--text-primary);
 }
 
 #chat-input,
@@ -6796,7 +6847,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-meter-action[data-costs-consciousness] > svg { transform: rotate(-90deg); }  /* the set's chevron points down */
 .costs-meter-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--space-4); }
 .costs-meter-figure { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); min-width: 0; font-variant-numeric: tabular-nums; }
-.costs-meter-figure > b { color: var(--text-primary); font-size: var(--type-page); line-height: var(--line-title); font-weight: 650; }
+.costs-meter-figure > b { color: var(--text-primary); font-size: var(--type-page); line-height: var(--line-title); font-weight: 600; }
 .costs-meter-figure > span { color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .costs-meter-left { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; font-variant-numeric: tabular-nums; }
 .costs-meter-note { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); text-wrap: pretty; }
@@ -6906,7 +6957,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-rooms-status:empty, .costs-rooms-note:empty, .costs-rooms-days:empty { display: none; }
 .costs-rooms-total { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); font-variant-numeric: tabular-nums; }
 .costs-rooms-total[hidden] { display: none; }
-.costs-rooms-total > b { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 650; }
+.costs-rooms-total > b { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; }
 .costs-rooms-days { display: grid; margin: 0; padding: 0; list-style: none; }
 /* One scale: every row shares the columns (the amount's own width never narrows its bar), so equal sums draw equal bars. */
 .costs-room-day { display: grid; grid-template-columns: minmax(6.5rem, 9rem) minmax(0, 1fr) minmax(9rem, 32%); align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; padding: var(--space-2) 0; border-bottom: 1px solid rgba(var(--neutral-rgb), 0.04); }
@@ -6992,7 +7043,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     color: var(--text-primary);
     font-size: var(--type-section);
     line-height: var(--line-title);
-    font-weight: 650;
+    font-weight: 600;
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
@@ -7022,10 +7073,11 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 :is(.storage-bar-seg, .storage-key)[data-group="temporary"] { background: var(--status-warn-fg); }
 :is(.storage-bar-seg, .storage-key)[data-group="other"] { background: var(--text-secondary); }
 
-/* The deleted projects' fold: a head row (name · size · growth) over its places. */
+/* The deleted projects' fold: a head row (its name, then its one fact at the end) over its places. */
 .storage-group { padding: var(--space-3) 0; border-top: 1px solid var(--divider); }
 .storage-group:first-child { border-top: 0; }
-.storage-group-head,
+.storage-group-head { display: flex; align-items: baseline; gap: var(--space-2); }
+.storage-group-head > .storage-group-label { flex: 1 1 auto; }
 .storage-place {
     display: grid;
     grid-template-columns: 8px minmax(0, 1fr) auto minmax(56px, auto);
@@ -7034,14 +7086,14 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     align-items: baseline;
 }
 .storage-group-head > .storage-key { grid-column: 1; grid-row: 1; align-self: center; }
-.storage-group-label { grid-column: 2; min-width: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 650; overflow-wrap: anywhere; }
+.storage-group-label { grid-column: 2; min-width: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; overflow-wrap: anywhere; }
 .storage-place-size { grid-column: 3; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); text-align: end; white-space: nowrap; }
 .storage-place-delta { grid-column: 4; text-align: end; white-space: nowrap; }
 .storage-place-why,
 .storage-place-split,
 .storage-place-remover { grid-column: 2 / -1; }
 .storage-place-why { overflow-wrap: anywhere; }  /* the server's reason can name an unbroken absolute path */
-.storage-group-places { display: grid; margin: var(--space-2) 0 0 calc(8px + var(--space-2)); padding: 0; list-style: none; }
+.storage-group-places { display: grid; margin: var(--space-2) 0 0; padding: 0; list-style: none; }
 .storage-place.is-member { grid-template-columns: minmax(0, 1fr) auto minmax(56px, auto); padding-block: var(--space-2); border-top: 1px solid var(--divider); }
 .storage-group-places > .storage-place:first-child { border-top: 0; }
 /* A group folds under its head and one line; the caret is drawn because the row's own layout drops the native marker. */
@@ -7064,7 +7116,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-group-fold[open] > summary::after { transform: rotate(45deg); }
 .storage-group-fold > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
-.storage-group-said { display: block; margin: 2px 0 0 calc(8px + var(--space-2)); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.storage-group-said { display: block; margin: 2px 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .storage-group-open { margin-top: var(--space-2); }
 .storage-group-open > .storage-group-places { margin-top: 0; }
 .storage-place-label { grid-column: 1; min-width: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 500; overflow-wrap: anywhere; }
@@ -7078,9 +7130,10 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .storage-parts-rest { justify-content: flex-start; }
 
 /* The fold of deleted projects' folders under the five groups. Everything else it uses is Storage's own.
-   No key dot and a lighter name: it is not one of the bar's five shares. */
+   No key dot and a lighter name: it is not one of the bar's five shares. Not a folder and not a tray, it starts at the
+   card's own edge as Folders and This disk: do, a step under the trays. */
 .storage-deleted-label { font-weight: 500; }
-.storage-deleted-open { margin-left: calc(8px + var(--space-2)); }
+.storage-folders + .storage-deleted { margin-top: var(--space-3); }
 .storage-deleted-open .storage-group-places { margin: 0; }
 .storage-deleted-open > .storage-meta:first-child { margin-top: 0; }
 .storage-deleted-never { margin-top: var(--space-3); }
@@ -7155,7 +7208,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .storage-free-paths :is(.storage-largest-name.storage-free-path, .storage-largest-size) { font-size: var(--type-meta); line-height: var(--line-meta); }
 .storage-largest-item > .storage-free-why { grid-column: 1 / -1; }  /* a proposed file's role and loss, under its path */
 .storage-free-paths .storage-largest-size { color: var(--text-meta); }
-.storage-free-sub { margin: var(--space-3) 0 0; color: var(--text-primary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 650; }
+.storage-free-sub { margin: var(--space-3) 0 0; color: var(--text-primary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
 .storage-free-picks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin-top: var(--space-2); }
 .storage-free-picks > .storage-meta { margin: 0 auto 0 0; }
 
@@ -7174,8 +7227,6 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 @media (max-width: 640px) {
     .storage-actions { flex-direction: column; align-items: stretch; }
     .storage-actions > .btn { width: 100%; }
-    .storage-group-head { grid-template-columns: 8px minmax(0, 1fr) auto; }
-    .storage-group-head > .storage-place-delta { grid-column: 2 / -1; text-align: start; }
     .storage-place.is-member { grid-template-columns: minmax(0, 1fr) auto; }
     .storage-place.is-member > .storage-place-delta { grid-column: 1 / -1; text-align: start; }
     .storage-free-groups.is-single > .storage-free-group { grid-template-columns: minmax(0, 1fr) auto; }
@@ -7186,23 +7237,28 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .storage-legend { display:flex; flex-wrap:wrap; gap:2px var(--space-4); margin:var(--space-2) 0 0; padding:0; list-style:none; color:var(--text-meta); font-size:var(--type-meta); line-height:var(--line-meta); }
 .storage-legend > li { display:inline-flex; align-items:center; gap:6px; }
 .storage-legend b { color:var(--text-primary); font-weight:600; font-variant-numeric:tabular-nums; }
-.storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:var(--space-5); margin-top:var(--space-2); }
-.storage-folders > ul { padding:0; margin:0; list-style:none; }
-.storage-folder { border-top:1px solid var(--divider); }
-.storage-folder-fold > summary { position:relative; display:grid; grid-template-columns:8px minmax(0,1fr) auto 64px; align-items:center; column-gap:var(--space-2); min-height:32px; padding:4px 18px 4px 0; list-style:none; cursor:pointer; }
-.storage-folder-fold .storage-place-label { grid-column:2; }
-.storage-folder-fold > summary::-webkit-details-marker { display:none; }
-.storage-folder-fold > summary::after { content:''; position:absolute; inset:50% 4px auto auto; width:5px; height:5px; margin-top:-4px; border-right:1.5px solid var(--text-meta); border-bottom:1.5px solid var(--text-meta); transform:rotate(-45deg); }
-.storage-folder-fold[open] > summary::after { transform:rotate(45deg); }
-.storage-folder-fold > summary:focus-visible { outline:2px solid var(--focus-accent-border); outline-offset:2px; border-radius:var(--radius-inner); }
-.storage-folder-open { display:grid; gap:2px; padding:0 0 var(--space-2) calc(8px + var(--space-2)); }
+/* A folder is a tray (Budget limits' row) holding the shared disclosure (ui.css): its caret, the key, the name, the size
+   and the change on one line, the change on a fixed track so every size ends on one edge; what it opens stays in its
+   tray, under the name. The summary carries the tray's inset, so the whole painted tray opens the folder and its focus
+   ring follows the tray. The disclosure brings the caret, the focus ring and, under a finger, its height (the folder's
+   own minimum is the weaker rule); the cells keep their own type. The two halves part as the folders do when stacked. */
+.storage-folders { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-1) var(--space-5); margin-top:var(--space-2); }
+.storage-folders > ul { display:grid; align-content:start; gap:var(--space-1); padding:0; margin:0; list-style:none; }
+.storage-folder { border:1px solid transparent; border-radius:var(--radius-inner); background:var(--surface-tray); }
+.storage-folder-fold > summary { min-height:32px; }
+details.storage-folder-fold > summary { display:grid; grid-template-columns:var(--space-3) 8px minmax(0,1fr) auto 64px; padding:var(--space-1) var(--space-2); font-weight:400; }
+.storage-folder-fold > summary > .storage-key { grid-column:2; }
+.storage-folder-fold > summary > .storage-place-label { grid-column:3; }
+.storage-folder-fold > summary > .storage-place-size { grid-column:4; }
+.storage-folder-fold > summary > .storage-place-delta { grid-column:5; }
+.storage-folder-open { display:grid; gap:2px; padding-block-end:var(--space-2); padding-inline:calc(var(--space-3) + 8px + 3 * var(--space-2)) var(--space-2); }
 .storage-folder-open > * { grid-column:1 / -1; }
 .storage-disk { margin-top:var(--space-3); }
 .storage-cleanup .storage-tray { margin-top:var(--space-3); padding-top:0; border:0; }
 .storage-cleanup-figures { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto; align-items:center; gap:var(--space-2) var(--space-5); }
 .storage-cleanup-figure { display:grid; gap:2px; min-width:0; }
 .storage-cleanup-figure > .storage-meta { margin:0; }
-.storage-cleanup-amount { color:var(--text-primary); font-size:var(--type-page); line-height:var(--line-title); font-weight:650; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.storage-cleanup-amount { color:var(--text-primary); font-size:var(--type-page); line-height:var(--line-title); font-weight:600; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .storage-cleanup-figure.is-quiet .storage-cleanup-amount { font-size:var(--type-section); }
 .storage-cleanup-door { margin-top:var(--space-3); justify-content:flex-start; }
 .storage-cleanup.has-door { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:var(--space-4); }
@@ -7399,7 +7455,7 @@ html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-te
     color: var(--text-primary);
     font-size: var(--type-page);
     line-height: var(--line-title);
-    font-weight: 650;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
     text-wrap: balance;
@@ -7809,8 +7865,10 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Cut (toast.js names it a region), the column takes the pointer itself, as any scrolling box does: a wheel or a finger
    anywhere over it scrolls it in every engine (Linux WebKit finds a scroller only where it takes pointer events).
-   Uncut, its empty box lets the page through. */
+   Uncut, its empty box lets the page through and it does not scroll: a wheel or a finger over a whole notice would
+   carry it into its shadow's room. */
 #toast-stack[tabindex] { pointer-events: auto; }
+#toast-stack:not([tabindex]) { overflow-y: hidden; }
 /* A notice taller than the column shows keeps its close button on screen, at the nearer edge. */
 #toast-stack .toast-dismiss { position: sticky; top: 0; bottom: 0; }
 /* The focused scroll region uses the same ring as other keyboard controls. */
@@ -7915,6 +7973,10 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
+/* A name that opens its sheet ends in a › a gap after its last character, the two one run that does not break
+   (skill_presentation.skillDoorNameHtml): a wrapped name never leaves the › alone on a line, and a name that fits
+   on one line keeps it. */
+.skills-card-name-end { white-space: nowrap; }
 .skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
@@ -11174,13 +11236,14 @@ html[data-layout="stack"] .project-panel {
 }
 
 /* Touch: actions are always visible (no hover), and big enough for a finger. The photo's ••• is a locked .btn, so it
-   takes the minimum through its height token (the lock, ui.css); the attachment's × is a plain button. */
+   takes the minimum through its height token (the lock, ui.css). A staged file's × is the touch minimum itself (ui.css
+   .ui-icon-button, its plate in the middle) and the capsule wraps it end to end, so the whole target lies inside the
+   capsule and the strip, which scrolls, cuts none of it. Two rows of those capsules fill 104px of the strip, so its cap
+   is 136px: with more files the next row's top shows under the strip's lower fade, and four files never look like two. */
 @media (pointer: coarse) {
     .chat-photo-actions summary { --control-h: var(--touch-target-min); min-width: var(--touch-target-min); }
-    .attach-remove {
-        min-width: var(--touch-target-min);
-        min-height: var(--touch-target-min);
-    }
+    .attach-badge { padding-block: 0; padding-inline-end: 0; }
+    .chat-attachment-preview { max-height: 136px; }
 }
 
 @container chatcol (max-width: 620px) {
@@ -12092,7 +12155,7 @@ html[data-layout="stack"] .project-panel {
     color: var(--text-primary);
     font-size: var(--type-body);
     font-weight: 600;
-    text-align: left;
+    text-align: start;
     cursor: pointer;
     transition: var(--motion-tone);
 }
@@ -12157,7 +12220,7 @@ html[data-layout="stack"] .project-panel {
    card's own fill on its top edge: drawn at settlement, it moves no line of the card or after it. */
 .chat-quiz-option-recommended,
 .chat-quiz-option-chosen-cue {
-    margin-left: var(--space-2, 8px);
+    margin-inline-start: var(--space-2, 8px);
     font-size: var(--type-meta);
     font-weight: 600;
 }
@@ -12367,9 +12430,10 @@ html[data-layout="stack"] .project-panel {
 }
 .secret-request-check { align-self: flex-start; }
 
-/* D12: always-visible compact copy icon in the bubble's bottom-right corner. The Reply control joins it in
-   one control row (docs/DESIGN.md "Replies"), and so do the registered message actions between them
-   (message_actions.js): the same 24px square, ink and rhythm, one --space-2 gap. */
+/* D12: always-visible compact copy icon in the bubble's bottom corner at the end of its lines (bottom right in a
+   left-to-right interface). The Reply control joins it in one control row (docs/DESIGN.md "Replies"), and so do the
+   registered message actions between them (message_actions.js): the same 24px square, ink and rhythm, one --space-2
+   gap. The row and the time's gutter beside it mirror with the writing direction. */
 .chat-message-action,
 .chat-message-copy,
 .chat-message-reply {
@@ -12390,10 +12454,10 @@ html[data-layout="stack"] .project-panel {
     transition: opacity 0.15s ease, background 0.15s ease;
 }
 /* On the time's line: the bubble's bottom inset is --space-3, the 24px controls stand --space-2 above its edge. */
-.chat-message-copy { position: absolute; right: var(--space-2); bottom: var(--space-2); }
+.chat-message-copy { position: absolute; inset-inline-end: var(--space-2); bottom: var(--space-2); }
 .chat-message-actions {
     position: absolute;
-    right: var(--space-2);
+    inset-inline-end: var(--space-2);
     bottom: var(--space-2);
     display: flex;
     align-items: center;
@@ -12432,9 +12496,9 @@ html[data-layout="stack"] .project-panel {
 /* Reserve a gutter so the timestamp never sits under the always-visible controls (Copy ends 32px from the
    bubble's edge, Reply and Copy 64px, each registered action one more square and gap; the bubble's own inset is
    --space-4, the gap to the time --space-2); the squares part by the row's own gap, wider under a finger. */
-.chat-bubble.has-copy .msg-time { margin-right: var(--space-5); }
+.chat-bubble.has-copy .msg-time { margin-inline-end: var(--space-5); }
 .chat-bubble.has-reply .msg-time {
-    margin-right: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
+    margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
         - var(--chat-message-actions-gap));
 }
 

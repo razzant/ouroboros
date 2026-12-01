@@ -855,7 +855,12 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     snapshot = snap if isinstance(snap := metadata.get("origin_message_snapshot"), dict) else {}
     if isinstance(origin_ref, dict) and origin_ref.get("row_sha256") and not snapshot.get("input"):
         from ouroboros.projects_registry import project_binding_for_task
-        bound = project_binding_for_task(root, task_id) or {}
+        from ouroboros.store import StoreError
+        try:  # read now: an unreadable binding is a named gap of the opening, never a card answer quietly lost
+            bound = project_binding_for_task(root, task_id, strict=True) or {}
+        except (StoreError, ValueError):
+            bound = {}
+            gaps.append("project_binding_unreadable")
         if bound.get("source_ref") == origin_ref and bound.get("source_input"):
             snapshot = {**snapshot, "input": bound["source_input"]}
     has_opening, original_address = restore_original_opening(root, original, snapshot, result.get("held_owner_messages"))

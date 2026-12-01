@@ -312,7 +312,8 @@ def engine(monkeypatch, tmp_path):
 
     state = {"payload": _live_payload(), "reads": 0, "revision": 0, "now": NOW}
 
-    def read():
+    def read(**_kw):
+        assert _kw == {"join": False}
         state["reads"] += 1
         return state["payload"]
 
@@ -502,11 +503,11 @@ def test_a_missing_descriptor_is_a_failed_read_that_keeps_the_values(engine, mon
 
 def test_a_never_provisioned_engine_is_never_read_and_never_gets_a_file(engine, monkeypatch):
     monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: False)
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: pytest.fail("no engine was ever provisioned"))
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: pytest.fail("no engine was ever provisioned"))
     assert census.refresh() == "no_engine" and not engine["path"].exists()
     monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
     engine["payload"] = _failed_payload("daemon_unreachable")
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: engine["payload"])
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: engine["payload"])
     assert census.refresh() == "failure_debounced"
     engine["now"] += 600
     assert census.refresh() == "failure_without_values"
@@ -592,19 +593,19 @@ def test_a_pending_file_whose_read_fails_stays_pending_with_the_failure(engine):
 
 
 def test_a_read_crossed_by_a_confirmed_account_change_never_publishes_or_confirms(engine, monkeypatch):
-    def crossed():
+    def crossed(**_kw):
         engine["revision"] += 1  # a PATCH or DELETE confirmed while this read was in flight
         return _payload([_profile("claude", "a")], [_row("claude", "a", windows=[(0.3, WEEK)])])
 
     monkeypatch.setattr(claudexor_passive, "_quota_payload", crossed)
     assert census.refresh() == "roster_changed" and not engine["path"].exists()
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: engine["payload"])
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: engine["payload"])
     assert census.refresh() == "written"
     first = census.read_file()
     monkeypatch.setattr(claudexor_passive, "_quota_payload", crossed)
     engine["now"] += 600
     assert census.refresh() == "roster_changed" and census.read_file() == first
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: engine["payload"])
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: engine["payload"])
     engine["payload"] = _failed_payload("daemon_unreachable")
     engine["now"] += 600
     assert census.refresh() == "failure_debounced"
@@ -617,7 +618,7 @@ def test_a_stop_during_the_read_writes_and_confirms_nothing(engine, monkeypatch)
     assert census.refresh() == "written"
     first, stop = census.read_file(), {"now": False}
 
-    def read_then_stop():
+    def read_then_stop(**_kw):
         stop["now"] = True
         payload = _live_payload()
         _spend_the_room(payload)
@@ -734,7 +735,7 @@ def test_a_dispatched_pass_takes_its_request_so_a_restart_never_answers_it_again
     tick_at(2)
     assert engine["reads"] == 2
 
-    def read_and_request():
+    def read_and_request(**_kw):
         engine["reads"] += 1
         census.request_refresh("written during the read")
         return engine["payload"]
@@ -820,3 +821,146 @@ def test_an_unreadable_or_foreign_file_reads_as_no_census(engine):
         assert census._file_state()[0] == "unreadable" and census.read_file() is None
     engine["path"].unlink()
     assert census._file_state() == ("absent", None)
+
+
+def test_real_single_flight_passive_read_crossed_by_account_change_fences_roster_and_preserves_quota_failures(
+    monkeypatch, tmp_path,
+):
+    """End-to-end with unpatched claudexor_passive._quota_payload:
+    1. A join=True passive caller arriving while census.refresh() runs coalesces onto census's fresh Future;
+       if _account_changed crosses while quota is 'ok', refresh returns 'roster_changed' with failing_since=None.
+    2. If _account_changed crosses while quota ALSO fails (503 daemon_recovery_only), refresh enters _record_failure
+       instead of returning 'roster_changed', recording 'failure_recorded' once DUTY_SEC elapses."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+    from ouroboros import config
+
+    clock = {"now": NOW}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(census, "time", SimpleNamespace(time=lambda: clock["now"]))
+    monkeypatch.setattr(census, "_PASS", _fresh_pass())
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "owned_config_dir", lambda: tmp_path / "cx")
+    monkeypatch.setattr(claudexor_accounts, "_ACCOUNTS_REVISION", 0)
+    monkeypatch.setattr(claudexor_accounts, "_FACET_MEMORY", {})
+    monkeypatch.setattr(claudexor_passive, "_PASSIVE_IN_FLIGHT", {})
+    entered, follower_joined, release = Event(), Event(), Event()
+    real_acquire = claudexor_passive._acquire_in_flight
+    calls = []
+    state = {"payload": _live_payload()}
+
+    def spy_acquire(key, *, join=True):
+        shared, owner = real_acquire(key, join=join)
+        if not owner:
+            follower_joined.set()
+        return shared, owner
+
+    def physical_read(*, home, model=None, request_kind="text"):
+        calls.append((str(home), model, request_kind))
+        if not release.is_set():
+            entered.set()
+            assert release.wait(10)
+        return state["payload"]
+
+    monkeypatch.setattr(claudexor_passive, "_acquire_in_flight", spy_acquire)
+    monkeypatch.setattr(claudexor_passive, "_read_quota_payload", physical_read)
+
+    # 1. Crossed while quota == "ok" => "roster_changed", failing_since stays None.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        census_future = pool.submit(census.refresh)
+        assert entered.wait(5)
+        sibling_future = pool.submit(claudexor_passive._quota_payload)
+        assert follower_joined.wait(5)
+        claudexor_accounts._account_changed("claude", "claude-room", False, home=str(tmp_path / "cx"))
+        release.set()
+        outcome = census_future.result(5)
+        sibling = sibling_future.result(5)
+
+    assert len(calls) == 1, "join=True sibling coalesced onto census's fresh in-flight Future"
+    assert outcome == "roster_changed" and census._PASS["failing_since"] is None
+    assert sibling["reads"] == {"catalog": "not_read", "accounts": "not_read", "quota": "ok"}
+    assert census.refresh() == "written" and len(calls) == 2
+
+    # 2. Crossed while quota == "failed" (503) => records failure streak instead of masking as "roster_changed".
+    quota_503 = _payload([_profile("claude", "claude-room")], reads=("ok", "failed"))
+    quota_503["read_errors"] = {"quota": {"code": "daemon_recovery_only", "status_code": 503}}
+    state["payload"] = quota_503
+
+    for step, expected in ((600, "failure_debounced"), (600, "failure_recorded")):
+        clock["now"] += step
+        entered.clear()
+        release.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(census.refresh)
+            assert entered.wait(5)
+            claudexor_accounts._account_changed("claude", "claude-room", False, home=str(tmp_path / "cx"))
+            release.set()
+            assert fut.result(5) == expected
+    stored = census.read_file()
+    assert stored["read"] == "failed" and stored["code"] == "daemon_recovery_only"
+
+
+def test_census_refresh_after_limit_failure_never_joins_pre_request_in_flight_poll(monkeypatch, tmp_path):
+    """Opus #B: dispatch() unlinks REQUEST_FILE before _refresh() runs. If a UI ?view=quota poll was already
+    in flight with pre-exhaustion ('with room') data when note_limit_failure wrote REQUEST_FILE, _refresh()
+    calls _quota_payload(join=False) so it reads fresh post-exhaustion ('at limit') data instead of consuming
+    REQUEST_FILE on the stale pre-request flight."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+    from ouroboros import config
+
+    clock = {"now": NOW}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(census, "time", SimpleNamespace(time=lambda: clock["now"]))
+    monkeypatch.setattr(census, "_PASS", _fresh_pass())
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "owned_config_dir", lambda: tmp_path / "cx")
+    monkeypatch.setattr(claudexor_accounts, "_ACCOUNTS_REVISION", 0)
+    monkeypatch.setattr(claudexor_accounts, "_FACET_MEMORY", {})
+    monkeypatch.setattr(claudexor_passive, "_PASSIVE_IN_FLIGHT", {})
+
+    with_room = _payload([_profile("claude", "a")], [_row("claude", "a", windows=[(0.8, WEEK)])])
+    at_limit = _payload(
+        [_profile("claude", "a")],
+        [_row("claude", "a", state="exhausted", resets_at=_iso(NOW + 3600), windows=[(1.0, WEEK)])],
+    )
+    bg_entered, release_bg = Event(), Event()
+    calls = []
+
+    def physical_read(*, home, model=None, request_kind="text"):
+        idx = len(calls)
+        calls.append(idx)
+        if idx == 0:
+            return with_room
+        if idx == 1:  # pre-request UI poll: captured with_room, still in flight when limit failure happens
+            bg_entered.set()
+            assert release_bg.wait(10)
+            return with_room
+        return at_limit
+
+    monkeypatch.setattr(claudexor_passive, "_read_quota_payload", physical_read)
+    latch = threading.Lock()
+    census.dispatch(clock["now"], True, latch, None, lambda: census.duty_pass(lambda: False, latch),
+                    lambda *_: pytest.fail("latch busy"))
+    assert "claude 1 with room" in census.census_text(census.read_file())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stale_poll = pool.submit(claudexor_passive._quota_payload)
+        assert bg_entered.wait(5)
+        # Engine refuses a run on subscription_window_exhausted while stale_poll is still in flight.
+        census.note_limit_failure("subscription_window_exhausted")
+        assert census.request_mtime() is not None
+        clock["now"] += census.REQUEST_MIN_SEC
+        # Census runs while stale_poll is STILL blocked on release_bg — must NOT join stale_poll!
+        census.dispatch(clock["now"], True, latch, None, lambda: census.duty_pass(lambda: False, latch),
+                        lambda *_: pytest.fail("latch busy"))
+        assert census.request_mtime() is None
+        assert len(calls) == 3, "census started its own fresh read (join=False) without waiting on stale_poll"
+        assert "claude 1 at limit" in census.census_text(census.read_file())
+        release_bg.set()
+        poll_body = stale_poll.result(5)
+    assert poll_body["quota"][0]["availability"]["state"] == "available"
+    assert "claude 1 at limit" in census.census_text(census.read_file())

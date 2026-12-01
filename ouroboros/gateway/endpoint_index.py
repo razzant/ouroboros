@@ -64,10 +64,13 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/letters/{letter_id}/cancel",
     "POST /api/peer-links/invite",
     "POST /api/peer-links/accept",
+    "POST /api/peer-links/connect-ssh",
     "POST /api/peer-links/introduce",
     "GET /api/peer-links/{link_id}",
+    "POST /api/peer-links/{link_id}/remote-code",
     "POST /api/peer-links/{link_id}/confirm",
     "POST /api/peer-links/{link_id}/revoke",
+    "POST /api/peer-links/{link_id}/reconnect",
     "POST /api/skills/{skill}/publish-preflight",
     "GET /api/model-catalog",
     "POST /api/tasks",
@@ -152,6 +155,17 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/review-pool",
     "GET /api/claudexor/status",
     "GET /api/claudexor/maintenance/harnesses",
+    "GET /api/engine-connections",
+    "GET /api/engine-connections/ssh-hosts",
+    "POST /api/engine-connections/{name}/check",
+    "POST /api/engine-connections/{name}/disconnect",
+    "GET /api/engine-connections/{name}/catalog",
+    "POST /api/engine-connections/{name}/test-session",
+    "POST /api/engine-connections/{name}/preflight",
+    "POST /api/engine-connections/{name}/install",
+    "POST /api/remote-sessions/{invocation}/permission",
+    "POST /api/remote-sessions/{invocation}/release-copy",
+    "GET /api/update/remote-impact",
     "POST /api/claudexor/maintenance/operations",
     "GET /api/claudexor/maintenance/operations/{operation_id}",
     "POST /api/claudexor/maintenance/operations/{operation_id}/cancel",
@@ -384,25 +398,36 @@ HTTP_SHAPES: dict[str, Shape] = {
                                                   headers="X-Ouroboros-Link! X-Ouroboros-Install! X-Ouroboros-Protocol!",
                                                   note="the link's own Stop of the letter's root and its helpers (never "
                                                        "my human's); the Stop's owner decides what of a settled root runs"),
-    "POST /api/peer-links/invite": Shape("200:json 400,501,503:json",
+    "POST /api/peer-links/invite": Shape("200:json 400,403,501,503:PeerLinkRefusal",
                                          note="owner door {own_url?, label?, own_label?, note?, may_start, remote?}: "
                                               "one-time v1 (same computer) or v2 (remote channel door_dir) invitation "
                                               "(15 minutes); its key leaves with it unless a link takes it"),
-    "POST /api/peer-links/accept": Shape("200:json 400,409,410,501,502,503:json",
-                                         note="owner door {invite, preview?, own_url?, session?, label?, own_label?, "
-                                              "note?, may_start}: preview or accept (v2 requires 12-hex session and "
-                                              "derived opener socket); one acceptance per link at a time"),
+    "POST /api/peer-links/accept": Shape("200:json 400,401,403,409,410,501,502,503,504:PeerLinkRefusal",
+                                         note="owner door {invite, preview?, own_url?, session?, ssh_alias?, label?, "
+                                              "own_label?, note?, may_start}: preview or accept (v2 uses 12-hex session "
+                                              "or starts an SSH channel holder via ssh_alias); one acceptance per link"),
+    "POST /api/peer-links/connect-ssh": Shape(
+        "200:PeerConnectSshResponse 400,401,403,409,410,501,502,503,504:PeerLinkRefusal", "PeerConnectSshRequest",
+        note="owner door: SSH introduction and remote code check; 409 link_already_pending names the existing link_id"),
     "POST /api/peer-links/introduce": Shape("200:json 400,401,403,503:json", headers="X-Ouroboros-Invite!",
                                             note="the accepting side's call {link_id, install_id, url | session, "
                                                  "key_sha256, label?, may_start?, protocol?} under the one-time "
                                                  "invitation token (main port for v1, letters door for v2)"),
-    "GET /api/peer-links/{link_id}": Shape("200,403,503:json", note="owner only: link null or {link_id, place_id, peer_label, peer_install_id, code, code_check, revoked_at}"),
-    "POST /api/peer-links/{link_id}/confirm": Shape("200:json 400,401,503:json",
-                                                    note="owner door: the six digits match here; the link's place starts"),
-    "POST /api/peer-links/{link_id}/revoke": Shape("200:json 400,401,503:json",
-                                                   note="owner door: the key, the link's answer and message receipts and "
-                                                        "the replies owed there leave, the place pauses; revoking "
-                                                        "again returns the revoked link"),
+    "GET /api/peer-links/{link_id}": Shape(
+        "200:PeerLinkIntroResponse 403,503:PeerLinkRefusal",
+        note="owner-only local pairing read with ssh_auto, ssh_alias and transport; no place/channel materialization"),
+    "POST /api/peer-links/{link_id}/remote-code": Shape(
+        "200:PeerRemoteCodeResponse 400,401,403,409,501,502,503,504:PeerLinkRefusal", "PeerRemoteCodeRequest",
+        note="owner door only; takes {}; reads remote code and code_check for this locally pending automatic SSH link"),
+    "POST /api/peer-links/{link_id}/confirm": Shape(
+        "200:PeerLinkView 400,401,403,409,501,502,503,504:PeerLinkRefusal", "PeerLinkConfirmRequest",
+        note="owner door: local confirmation; confirm_remote compares codes and confirms remote first if still needed"),
+    "POST /api/peer-links/{link_id}/revoke": Shape(
+        "200:PeerLinkRevokeResponse 400,401,403,409,503:PeerLinkRefusal", "PeerLinkRevokeRequest",
+        note="owner door: retires the local link first; revoke_remote reports best-effort cleanup of an automatic SSH link"),
+    "POST /api/peer-links/{link_id}/reconnect": Shape("200:PeerReconnectResponse 400,401,403,409,501,503:PeerLinkRefusal",
+                                                      note="owner door: wakes or restarts an opener SSH channel holder "
+                                                           "and returns check completion separately from the link observation"),
     "DELETE /api/circles/{circle_id}": Shape("200:json 400,409:json", "CircleDeleteRequest", note="its places stay connected and leave it atomically; returns its words and the detached places"),
     "POST /api/skills/{skill}/publish-preflight": Shape(
         "200,400,404,409,503:SkillPublishPreflightResponse", "SkillPublishPreflightRequest",
@@ -445,7 +470,8 @@ HTTP_SHAPES: dict[str, Shape] = {
         f"200,202:TaskCancelResponse {_TASK_ERRORS}", "TaskCancelRequest",
         note="stop_action_id identifies one Stop; an exact retry joins a pending Stop; after teardown it may return 404; 202 = the Stop is recorded and still pending (graceful, or an immediate teardown not yet confirmed)"),
     "POST /api/tasks/{task_id}/hurry": Shape(f"200:TaskHurryResponse {_TASK_ERRORS}", "TaskHurryRequest"),
-    "POST /api/tasks/{task_id}/model": Shape(f"200:TaskModelResponse {_TASK_ERRORS}", "TaskModelRequest"),
+    "POST /api/tasks/{task_id}/model": Shape(
+        "200:TaskModelResponse 400,404,503:ErrorResponse 409:TaskModelRecipientRefusal|ErrorResponse", "TaskModelRequest"),
     "POST /api/tasks/{task_id}/owner-keep": Shape(f"200:OwnerKeepResponse {_TASK_ERRORS}", "OwnerKeepRequest",
                                                   note="keeps exactly this task's materials; status says what the answer could truthfully promise"),
     "POST /api/tasks/{task_id}/pause": Shape(f"200,202:TaskPauseResponse {_TASK_ERRORS}", "TaskPauseRequest"),
@@ -683,6 +709,44 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/claudexor/status": Shape(
         "200:ClaudexorStatusResponse|ClaudexorQuotaResponse", query="view include",
         note=f"passive read, never starts the engine; view=quota answers ClaudexorQuotaResponse; {_ENGINE}"),
+    "GET /api/engine-connections": Shape(
+        "200:EngineConnectionsResponse", query="runs", note="saved remote engines, this installation's last observation "
+        "of each and the stops Emergency Stop still owes there, plus a removed connection still owed one (removed); "
+        "runs (comma-separated run ids, at most 64) adds each one's recorded place and its own session, read by id; "
+        "no host is contacted and no token is returned"),
+    "POST /api/engine-connections/{name}/check": Shape(
+        "200:EngineConnectionCheckResponse 404:ErrorResponse", note="attach-only: reuses the live tunnel, else reads "
+        "the running engine's descriptor over SSH; never starts an engine; a refusal is 200 with ok false and its "
+        "typed code; it reads the SAVED row"),
+    "POST /api/engine-connections/{name}/disconnect": Shape(
+        "200:EngineConnectionDisconnectResponse 404:ErrorResponse", note="requests closure of the local tunnel only; "
+        "no stop request is sent to the engine or its runs; a removed row's name works too, one outside the connection-name grammar is 404"),
+    "GET /api/engine-connections/{name}/catalog": Shape(
+        "200:EngineConnectionCatalogResponse", note="sources, models, harnesses and that engine's own accounts through "
+        "an already open tunnel; offline is a state, not empty"),
+    "POST /api/engine-connections/{name}/test-session": Shape(
+        "200:EngineTestSessionResponse 400,404:ErrorResponse", "EngineTestSessionRequest", note="Add engine's test: one tiny read-only session "
+        "there through the ordinary remote start, with the owner's trust bound to the checked store; its answer or why not"),
+    "POST /api/engine-connections/{name}/preflight": Shape(
+        "200:EnginePreflightResponse", note="Claudexor's own read of an install there (claudexor remote preflight): "
+        "empty, installed or blocked; nothing is installed"),
+    "POST /api/engine-connections/{name}/install": Shape(
+        "200:EngineInstallResponse 400:ErrorResponse", "EngineInstallRequest",
+        note="Install Claudexor on an empty server after the owner's "
+        "explicit press for the preflight shown (claudexor remote install --digest), then the engine checked again "
+        "attach-only; installed is not running, signed in or trusted"),
+    "GET /api/engine-connections/ssh-hosts": Shape(
+        "200:SshHostsResponse", note="concrete Host aliases of ~/.ssh/config for Add computer; nothing is contacted"),
+    "POST /api/remote-sessions/{invocation}/permission": Shape(
+        "200:RemotePermissionResponse 400,409:ErrorResponse", "RemotePermissionRequest",
+        note="the owner's If MacBook Pro goes silent for one "
+        "running remote session, set at once on its engine; an owed stop or Panic refuses (409)"),
+    "POST /api/remote-sessions/{invocation}/release-copy": Shape(
+        "200:RemoteCopyReleaseResponse 409:ErrorResponse", note="lets go the files its record names now, so its host "
+        "copy may be removed once nothing else holds it; a record it cannot read or change is refused, nothing let go"),
+    "GET /api/update/remote-impact": Shape(
+        "200:RemoteImpactResponse", query="target", note="what a code change to target does to connected computers, "
+        "read before Restore, Replace or Update Apply is confirmed; the same report the door says in Main"),
     "GET /api/claudexor/maintenance/harnesses": Shape(
         "200:ClaudexorMaintenanceInventory 400,503:ClaudexorMaintenanceProblem", query="harness fresh checkLatest",
         note=f"passive; an engine refusal keeps the engine's status; {_ENGINE}"),
@@ -803,7 +867,8 @@ PEER_DOOR_ENDPOINTS: tuple[str, ...] = (
 )
 PEER_DOOR_SHAPES: dict[str, Shape] = {
     "POST /api/letters/channel": Shape(
-        "200:json 400,401,403,409,503:json",
-        headers="X-Ouroboros-Link! X-Ouroboros-Install! X-Ouroboros-Protocol!",
-        note="letters door only (door.sock): announce 12-hex channel session {session} and resume owed/queued messages"),
+        "200:PeerChannelAnnouncement|PeerChannelCheckResponse 400,401,403,409,503:json",
+        "PeerChannelAnnounceRequest|PeerChannelCheckRequest",
+        headers="X-Ouroboros-Link! X-Ouroboros-Install! X-Ouroboros-Protocol! X-Ouroboros-Channel-Return",
+        note="letters door only: {session} resumes delivery; {check} observes the session, optionally checking the return leg"),
 }

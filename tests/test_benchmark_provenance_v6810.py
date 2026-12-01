@@ -168,6 +168,10 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     # mirrors that tuple — changing the provenance of an already-reported result to
     # describe a code that cannot appear in it.
     "subagent_executor_unavailable": (False, "agent.py executor_blocked_outcome; a subagent terminal, never a trial's"),
+    # The same unrun subagent terminal when the host could not prepare the child's working folder, or its input files
+    # (nothing sent).
+    "subagent_workspace_unprepared": (False, "agent_dispatch.py executor_blocked_outcome; a subagent terminal, never a trial's"),
+    "subagent_inputs_unprepared": (False, "agent_dispatch.py executor_blocked_outcome; a subagent terminal, never a trial's"),
     # Q1A preflight (2026-08-10 amendments): an explicit harness pin whose child toolset
     # hides the delegate verbs ends the CHILD unrun before any LLM spend — the same
     # subagent-terminal class as subagent_executor_unavailable, never a trial's code.
@@ -212,6 +216,12 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "host_cancelled": (
         False,
         "llm_claudexor.py check_control sends a model-operation cancel request; the POST proves neither operation terminality nor the root task's outcome",
+    ),
+    "owner_panic": (
+        False,
+        "remote_stops.py Emergency Stop's best-effort cancel of a remote engine's model operation carries it as that "
+        "engine control's reasonCode; the POST proves neither operation terminality nor any task's outcome, and no "
+        "task terminal or trial records it",
     ),
     "model_wait_decision_failed": (
         False,
@@ -296,12 +306,38 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "option_index_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
     # #4247 (a question answered with a file, and the bridge's rejoin after an unknown outcome): HTTP replies on the
     # owner-answer ingress; the asking task keeps waiting or running as it was, so no trial ends with any of them.
-    "attachments_invalid": (False, "gateway/task_decision.py refuses files on anything but a quiz answer (HTTP 400) before anything is recorded; never a task terminal"),
-    "rejoin_invalid": (False, "gateway/task_decision.py refuses a rejoin naming more than its request and question (HTTP 400); a read-only route that writes nothing, never a task terminal"),
-    "request_not_recorded": (False, "gateway/task_decision.py rejoin: this request is not the question's recorded winner (HTTP 404, the record's state attached); read-only, never a task terminal"),
+    "attachments_invalid": (
+        False,
+        "gateway/task_decision.py: a file attached to a close, a dismiss or a non-quiz decision is refused (400, "
+        "'a file answers a quiz only') before any answer is recorded; the question and the task are untouched",
+    ),
+    "rejoin_invalid": (
+        False,
+        "gateway/task_decision.py: the bundled bridge's Reply rejoin is refused (400) when it names more than its "
+        "request and question, or carries no usable request_id/decision_id; that read writes and delivers nothing",
+    ),
+    "request_not_recorded": (
+        False,
+        "gateway/task_decision.py: the rejoin read answers 404 because this request is not the question's recorded "
+        "answer (state is included when known), never a task terminal; gateway/control.py and "
+        "ouroboros/update_letter.py carry the same spelling for their own 503 request refusals",
+    ),
     "quiz_history_write_failed": (
         False,
         "gateway/task_decision.py retryable owner-answer history append refusal (503); never a task terminal or trial truncation",
+    ),
+    # A remote-engine door's refusal of ONE request (HTTP 400) — never an attempt the runtime stopped.
+    "recipient_confirmation_invalid": (
+        False,
+        "gateway/task_model.py, gateway/settings.py and gateway/task_model_wait.py: a malformed "
+        "`recipient_confirmation` answer is refused with HTTP 400 before the act, the settings write or the "
+        "decision is judged — nothing saved, nothing sent, never a task terminal",
+    ),
+    "remote_recipient_unconfirmed": (
+        False,
+        "ouroboros/owner_model.py: a model switch cited from the owner's words or press, for a work whose server "
+        "recipient is not confirmed, is refused (409) inside the task document's write before anything changes; "
+        "gateway/task_model.py and supervisor/events_mind_controls.py return it to the asker; never a task terminal",
     ),
     "mailbox_write_failed": (
         False,

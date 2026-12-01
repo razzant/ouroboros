@@ -144,21 +144,33 @@ def admit_captured_wakes(root: Path, admission: PresenceAdmission, event) -> Pre
     return replace(current, fact_labels=admission.fact_labels)
 
 
-def switch_cause(drive_root: Path) -> str:
-    """The switch by its one cause, the one reading behind intake (``focus_state``) and the places' quiet words
-    (``place_projection.switch_state``): ``on``; ``panic`` (a Panic waits, or Panic turned it off); ``off`` (the
-    owner's switch known Off, or the mind's own stop); ``unknown`` (a switch this read cannot know)."""
+def switch_causes(drive_root: Path, *, include_channel: bool = False) -> tuple[str, str]:
+    """(Presence, SSH startup) from one state projection. Known Off suffices for Presence to say it only hears;
+    an automatic SSH start also needs to know that this was an ordinary stop."""
     from ouroboros.consciousness import PANIC_STOP, STOP_SOURCE_KEY, panic_blocks_wake
-    from supervisor.state import control_is, control_value, read_state
+    from supervisor.state import control_value, read_state
+
     if panic_blocks_wake(drive_root):
-        return "panic"
+        return "panic", "panic"
     projection = read_state(drive_root).projection()
-    if control_is(projection, "bg_consciousness_enabled", True):
-        return "on"
-    if not control_value(projection, "bg_consciousness_enabled")[0]:
-        return "unknown"
+    known, enabled = control_value(projection, "bg_consciousness_enabled")
+    if known and enabled is True:
+        return "on", "on"
+    if not known:
+        return "unknown", "unknown"
     known, source = control_value(projection, STOP_SOURCE_KEY)  # an unconfirmed source names no Panic
-    return "panic" if known and source == PANIC_STOP else "off"
+    plain = "panic" if known and source == PANIC_STOP else "off"
+    if not include_channel:
+        return plain, plain
+    from supervisor.panic_choice import start_needs_proof
+
+    return plain, start_needs_proof(projection) or plain
+
+
+def switch_cause(drive_root: Path, *, require_stop_source: bool = False) -> str:
+    """The cause behind intake and place quiet words; the stricter reading only gates automatic SSH startup."""
+    plain, channel = switch_causes(drive_root, include_channel=require_stop_source)
+    return channel if require_stop_source else plain
 
 
 def focus_state(drive_root: Path) -> str:

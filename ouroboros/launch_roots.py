@@ -58,11 +58,12 @@ STATE_COPIES = (Path("state") / "state.json", Path("state") / "state.last_good.j
 EVIDENCE_FILES = (
     Path("state") / "queue_snapshot.json",        # every supervisor start, after init
     Path("state") / "evolution_campaign.json",    # owner/agent evolution control
-    Path("state") / "project_task_bindings.json",  # task -> project binding
+    Path("state") / "project_task_bindings.json",  # task -> project binding (an older body's; rows: current.sqlite)
 )
 EVIDENCE_NONEMPTY_FILES = (Path("logs") / "chat.jsonl",)
 EVIDENCE_DIRS = (Path("task_results"),)
 DIALOGUE_STORE_REL = Path("state") / "dialog.sqlite"  # dialogue_store.STORE_REL; the cutover creates it before init
+CURRENT_STORE_REL = Path("state") / "current.sqlite"  # store.STORE_REL: task bindings live there, unread by a stat
 
 
 class LaunchRoots(NamedTuple):
@@ -175,8 +176,8 @@ def history_evidence(drive_root: Any, *, store_chat: Callable[[Path], bool],
                 return "present", str(rel)
             except FileNotFoundError:
                 confirm_absent(root / rel)
-        if store_chat(root):
-            return "present", str(DIALOGUE_STORE_REL)
+        if found := store_chat(root):  # the store that supplied it: the dialogue's chat rows, or the one it names
+            return "present", found if isinstance(found, str) else str(DIALOGUE_STORE_REL)
         # Before the first cutover an older body's nonempty live file is also
         # evidence. This is a stat only; initialization never imports history.
         for rel in EVIDENCE_NONEMPTY_FILES:
@@ -200,12 +201,13 @@ def history_evidence(drive_root: Any, *, store_chat: Callable[[Path], bool],
 
 
 class _StoreUnread(Exception):
-    """A present dialogue store whose chat rows only its own reader can count."""
+    """A present dialogue or current store whose rows (chat rows, task bindings) only its own reader can count."""
 
 
 def _store_unread(root: Path) -> bool:
-    if os.path.lexists(root / DIALOGUE_STORE_REL):
-        raise _StoreUnread(f"{DIALOGUE_STORE_REL} is present and its rows were not read")
+    for rel in (DIALOGUE_STORE_REL, CURRENT_STORE_REL):
+        if os.path.lexists(root / rel):
+            raise _StoreUnread(f"{rel} is present and its rows were not read")
     return False
 
 
@@ -319,7 +321,10 @@ def _historical_memory(root: Path) -> Tuple[str, str]:
                 confirm_absent(root / rel)
     except OSError as exc:
         return "unknown", f"{type(exc).__name__} errno={exc.errno}"
-    return history_evidence(root, store_chat=lambda r: os.path.lexists(r / DIALOGUE_STORE_REL))
+    found = history_evidence(root, store_chat=lambda r: os.path.lexists(r / DIALOGUE_STORE_REL))
+    if found[0] == "none" and os.path.lexists(root / CURRENT_STORE_REL):  # its bindings were not read: never "none"
+        return "unknown", f"{CURRENT_STORE_REL} is present and its rows were not read"
+    return found
 
 
 def direct_data_dir(environ: Any = None) -> Path:

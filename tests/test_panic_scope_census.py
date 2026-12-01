@@ -328,7 +328,8 @@ def test_the_imported_asgi_lifespan_initializes_the_installation_scope_after_adm
     calls = sorted((node.lineno, node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", ""))
                    for node in ast.walk(lifespan) if isinstance(node, ast.Call))
     line = {name: lineno for lineno, name in reversed(calls)}  # first occurrence wins
-    assert line["admit_data_root"] < line["initialize_installation_scope"] < line["_start_supervisor_if_needed"]
+    # The lifespan's scope seam plants the marker before it touches any forward (``test_remote_panic_order``).
+    assert line["admit_data_root"] < line["prepare_process_scope"] < line["_start_supervisor_if_needed"]
 
 
 def test_initialize_installation_scope_is_idempotent_without_resuming_old_broad_discovery(tmp_path):

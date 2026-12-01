@@ -84,6 +84,7 @@ from ouroboros.llm_openai_compatible import (
     _FALSE_LIKE_ENV_VALUES,  # noqa: F401
     _OpenAICompatibleLaneMixin,  # noqa: F401
     _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401
+    resolve_service_effort,
 )
 from ouroboros.llm_pricing import (
     add_usage,  # noqa: F401
@@ -328,10 +329,14 @@ class LLMClient(
         ``caller_dispatch_deadline_ts`` is a helper's send window, never a wait's end
         (``deadline_utils.caller_deadline_scoped``). ``chat_conversation_id`` is
         caller-owned wire affinity, separate from cache, role and billing scope;
-        no identity is inherited by other calls."""
+        no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
+        this attempt finally takes (``llm_openai_compatible.resolve_service_effort``)."""
+        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
+        check_computer_model(model, use_local, model_role)
+        reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
         messages = self._normalize_system_message_placement(messages)
         with capture_attempt_ids() as attempt_ids:
             if use_local:
@@ -406,10 +411,13 @@ class LLMClient(
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 
         Temperature hints, resource waiting and caller conversation identity
-        follow ``chat``'s effective-route contract."""
+        follow ``chat``'s effective-route contract, and so does a service call's effort."""
+        from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
 
+        check_computer_model(model, use_local, model_role)
+        reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
         messages = self._normalize_system_message_placement(messages)
         no_proxy = no_proxy or transport_no_proxy()
         if use_local:

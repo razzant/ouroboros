@@ -151,6 +151,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/panic_source.py" = "D18"
 "ouroboros/platform_peer.py" = "D18"
 "ouroboros/route_choice.py" = "D12"
+"ouroboros/remote_placement.py" = "D12"  # which computer a new agent session runs on: request, agent, room, Settings
+"ouroboros/remote_recipients.py" = "D12"  # what goes to a server engine: preview, the owner's confirmation, send check
 "ouroboros/schedule_continuation.py" = "D01"
 "ouroboros/api_continuation.py" = "D01"
 "ouroboros/chat_references.py" = "D11"
@@ -246,6 +248,15 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/density_probe.py" = "D03"
 "ouroboros/response_limits.py" = "D03"
 "ouroboros/claudexor_daemon.py" = "D07"
+"ouroboros/remote_engines.py" = "D07"  # named remote Claudexor engines: attach-only SSH tunnel, gateway, binding
+"ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open
+"ouroboros/remote_stops.py" = "D07"  # Emergency Stop's owed remote stops, unknown starts and the re-adoption gate
+"ouroboros/remote_workspace.py" = "D07"  # what crosses to a remote engine's host for one run, and what comes back
+"ouroboros/remote_returns.py" = "D07"  # ignored outputs and large evidence coming home before a host copy may go
+"ouroboros/remote_collector.py" = "D07"  # the host-side plan for listing and collecting a staged copy
+"ouroboros/remote_deadline.py" = "D07"  # a remote session's engine-held deadline (run-deadline/1) and its renewal
+"ouroboros/remote_identity.py" = "D07"  # which installation started remote work
+"ouroboros/remote_ssh.py" = "D07"  # the one OpenSSH session a remote tunnel holds and the principal it proves
 "ouroboros/claudexor_exit_facts.py" = "D07"
 "ouroboros/claudexor_runtime.py" = "D07"
 "ouroboros/claudexor_runtime_retention.py" = "D07"
@@ -439,10 +450,12 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/claudexor_passive.py" = "D11"
 "ouroboros/gateway/claudexor_contracts.py" = "D11"
 "ouroboros/gateway/harness_maintenance.py" = "D11"
+"ouroboros/gateway/engine_connections.py" = "D11"  # /api/engine-connections: list, Check, Disconnect, catalog
 "ouroboros/gateway/claudexor_quota.py" = "D11"
 "ouroboros/gateway/client_contracts.py" = "D11"
 "ouroboros/gateway/contracts.py" = "D11"
 "ouroboros/gateway/management_contracts.py" = "D11"
+"ouroboros/gateway/engine_connection_contracts.py" = "D11"
 "ouroboros/gateway/control.py" = "D11"
 "ouroboros/gateway/agent_note.py" = "D11"  # the command door's agent-note variant: a program's words, never the owner's
 "ouroboros/gateway/update_progress.py" = "D11"
@@ -645,6 +658,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/source_retention.py" = "D16"
 "ouroboros/evidence_packs.py" = "D16"
 "ouroboros/evidence_packer.py" = "D16"
+"ouroboros/unpack_evidence.py" = "D16"  # the standalone restore script written beside the packs
 "ouroboros/onboarding_wizard.py" = "D12"
 "ouroboros/openai_chat_custom.py" = "D02"
 "ouroboros/openai_chat_dispatch.py" = "D02"
@@ -709,6 +723,10 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/presence_runner.py" = "D20"
 "ouroboros/presence_carrier.py" = "D20"  # a Host turn's body in a conversation-lane carrier
 "ouroboros/presence_executions.py" = "D20"  # the Host's live Presence turns and their frame waiters
+"ouroboros/peer_ssh.py" = "D20"  # supervised SSH session holder for a linked Ouroboros letter channel
+"ouroboros/peer_ssh_argv.py" = "D20"  # OpenSSH invocation options for the letter channel
+"ouroboros/peer_ssh_exec.py" = "D20"  # SSH socket, probe, bounded command and process helpers
+"ouroboros/peer_ssh_manager.py" = "D20"  # multi-link SSH channel orchestration, status projection and remote introduction
 "ouroboros/pricing.py" = "D02"
 "ouroboros/command_memory.py" = "D09"
 "ouroboros/process_census.py" = "D09"
@@ -911,6 +929,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/store_journal.py" = "D17"
 "ouroboros/store_hot_facts.py" = "D17"
 "ouroboros/store_task_cards.py" = "D17"
+"ouroboros/store_bindings.py" = "D17"  # task-to-Project bindings: rows, import, export
 "ouroboros/store_timing.py" = "D17"
 "ouroboros/install_identity.py" = "D17"
 "ouroboros/store_import.py" = "D17"
@@ -1499,6 +1518,7 @@ lazy_only = [
   "D01->D11",
   "D02->D05",
   "D02->D11",
+  "D02->D17",
   "D03->D05",
   "D03->D06",
   "D03->D07",

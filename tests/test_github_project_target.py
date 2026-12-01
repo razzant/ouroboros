@@ -91,6 +91,11 @@ def gh_calls(monkeypatch):
             elif route.endswith("/reviews"):
                 output = json.dumps({"id": 1, "body": "text", "state": "COMMENTED", "user": {"login": "fixture"},
                                      "submitted_at": "t", "html_url": f"{BASE}/pull/7#pullrequestreview-1"})
+            elif route.endswith("/actions/runs"):  # GitHub's REST spelling of a commit's runs, each with its attempt.
+                output = json.dumps({"total_count": 1, "workflow_runs": [{
+                    "id": 11, "name": "CI", "path": ".github/workflows/ci.yml", "event": "pull_request",
+                    "status": "completed", "conclusion": "failure", "run_attempt": 1,
+                    "html_url": f"{BASE}/actions/runs/11", "head_sha": SHA}]})
             else:
                 output = "[]"
         elif argv[1:3] == ["pr", "view"]:
@@ -98,8 +103,6 @@ def gh_calls(monkeypatch):
                                  "headRefOid": SHA, "url": f"{BASE}/pull/7"})
         elif argv[1:3] == ["pr", "diff"]:
             output = "diff --git a/x b/x"
-        elif argv[1:3] == ["run", "list"]:
-            output = json.dumps([_run(11, conclusion="failure")])
         elif argv[1:3] == ["run", "view"]:
             output = json.dumps({"jobs": [_job(55, "test", conclusion="failure")]})
         return SimpleNamespace(returncode=0, stdout=output, stderr="")
@@ -116,7 +119,7 @@ _CALLS = [
     ("github_read", {"method": "list", "kind": "pr"}, 1),
     ("github_read", {"method": "get", "kind": "pr", "target": 7, "include": ["diff"]}, 3),
     ("github_write", {"method": "review", "target": 7, "event": "COMMENT", "body": "text"}, 1),
-    ("github_read", {"method": "checks", "target": 7}, 4),
+    ("github_read", {"method": "checks", "target": 7}, 4), ("github_read", {"method": "checks", "target": SHA}, 3),
 ]
 
 
@@ -342,8 +345,8 @@ def test_every_repository_tool_keeps_target_in_all_subcalls(tmp_path, gh_calls, 
     result = entry.handler(ctx, **args, repo=repo)
 
     assert not result.startswith("⚠️"), result
-    # An omitted repo names its one target before the first REST or GraphQL leg; the checks reader has none.
-    assert len(gh_calls) == count + (not repo and args["method"] != "checks")
+    # An omitted repo names its one target before the first REST or GraphQL leg.
+    assert len(gh_calls) == count + (not repo)
     assert "repo" in entry.schema["parameters"]["properties"]
     # A read naming its repository needs no checkout: every leg, the ones that take no repo too, runs in its task_drive.
     scratch = ctx.task_drive_root() if name == "github_read" and repo else None
@@ -366,14 +369,40 @@ def test_every_repository_tool_keeps_target_in_all_subcalls(tmp_path, gh_calls, 
                 continue
             assert "--repo" not in argv  # gh api has no --repo: the route or the typed fields name the repository.
             assert route.startswith("repos/owner/selected/") and hostname == "github.example" and "{owner}" not in route
-        elif repo:
-            assert argv[-2:] == ["--repo", repo]
+        elif repo or args["method"] == "checks":  # The checks reader names its one repository before its first read.
+            assert argv[-2:] == ["--repo", repo or "github.example/owner/selected"]
         else:
             assert "--repo" not in argv
         assert kwargs["cwd"] == str(scratch or expected_cwd)
         if kind != "system":
             assert "GH_REPO" not in kwargs["env"]
         assert kwargs["env"]["GH_HOST"] == "configured.example"
+
+
+def test_checks_name_a_hostless_repository_once_and_read_it_in_full(tmp_path, gh_calls, monkeypatch):
+    """A hostless OWNER/REPO is named on its host by gh itself, once and before any check is read, in the task's own
+    task_drive; every later read and the printed log command then carry that HOST/OWNER/REPO, whatever GH_HOST, the
+    ambient GH_REPO or the selected Project would choose."""
+    ctx, _project = _context(tmp_path, "queued")
+    monkeypatch.setenv("GH_HOST", "configured.example")
+    monkeypatch.setenv("GH_REPO", "unrelated/wrong-repo")
+    entry = next(item for item in github.get_tools() if item.name == "github_read")
+
+    result = entry.handler(ctx, method="checks", target=7, repo="owner/selected")
+
+    full = "github.example/owner/selected"  # The host the repository view's URL names.
+    assert f"    log of the failed steps: gh run view 11 --log-failed --attempt 1 --repo {full}" in result.splitlines()
+    assert [argv[1:3] for argv, _kwargs in gh_calls] == [
+        ["repo", "view"], ["pr", "view"],
+        ["api", f"repos/owner/selected/actions/runs?head_sha={SHA}&per_page=100&exclude_pull_requests=true"],
+        ["run", "view"], ["api", "repos/owner/selected/check-runs/55/annotations?per_page=100"]]
+    assert gh_calls[0][0] == ["gh", "repo", "view", "owner/selected", "--json", "nameWithOwner,url"]
+    for argv, kwargs in gh_calls:
+        assert kwargs["cwd"] == str(ctx.task_drive_root())
+        if argv[1] == "api":
+            assert _api_parts(argv)[1] == "github.example" and "--repo" not in argv
+        elif argv[1:3] != ["repo", "view"]:
+            assert argv[-2:] == ["--repo", full]
 
 
 @pytest.mark.parametrize("failure", ["note", "fileless", "invalid-workspace-mode"])

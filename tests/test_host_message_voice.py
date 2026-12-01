@@ -188,6 +188,7 @@ HOST_ROW_CLASSES = {
     "project_started": ("main_lifecycle", 1),
     "promotion_notice": ("runtime_state", 5),  # refusals (deployment-held body, stale claim, moved branch), failure, success
     "reminder": ("signed_words", 1),
+    "remote_downgrade": ("runtime_state", 1),  # before the next body: remote choices it does not read, and what was asked to stop
     "restart_notice": ("runtime_state", 8),  # includes the saved-for-Restart input acknowledgement
     "rollback_notice": ("runtime_state", 1),
     "retired_settings_notice": ("runtime_state", 2),
@@ -202,7 +203,7 @@ HOST_ROW_CLASSES = {
     "skill_repair": ("owner_act_receipt", 1),  # the owner's Repair; marketplace auto-repair is retired
     "startup_notice": ("runtime_state", 3),  # the boot notice, the storage switch, a fault boot's no-turn row
     "steer_not_delivered": ("not_started", 1),
-    "storage_switch_notice": ("runtime_state", 1),
+    "storage_switch_notice": ("runtime_state", 2),  # a refused switch's outcome; an expected bindings return missing
     "storage_free_notice": ("runtime_state", 1),  # the mind's Free receipt is a Main System row
     "subagent_admission_notice": ("card_row", 1),
     "subagent_started": ("card_row", 1),

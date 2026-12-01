@@ -59,6 +59,9 @@ def test_malformed_closure_refuses_the_whole_partial_update(room, value, already
 
 
 def test_new_task_reopens_but_invalid_and_replayed_bindings_do_not(room, monkeypatch):
+    from ouroboros import store, store_bindings
+    from tests._bindings import break_bindings, heal_bindings
+
     registry.bind_task_to_project(room, "old", "alpha", origin={"absent": "system"})
     registry.update_project(room, "alpha", closed=CLOSED)
     registry.bind_task_to_project(room, "old", "alpha", origin={"absent": "system"})
@@ -67,10 +70,16 @@ def test_new_task_reopens_but_invalid_and_replayed_bindings_do_not(room, monkeyp
         registry.bind_task_to_project(room, "invalid", "alpha", origin={})
     assert registry.get_project(room, "alpha")["closed"] == CLOSED
     with monkeypatch.context() as patch:
-        patch.setattr(registry, "_save_bindings", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        patch.setattr(store_bindings, "bind", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
         with pytest.raises(OSError):
             registry.bind_task_to_project(room, "failed", "alpha", origin={"absent": "system"})
     assert registry.get_project(room, "alpha")["closed"] == CLOSED
+    break_bindings(room)  # the store refuses the bind (typed), nothing is written
+    with pytest.raises(store.StoreMigrating):
+        registry.bind_task_to_project(room, "refused", "alpha", origin={"absent": "system"})
+    heal_bindings(room)
+    assert registry.get_project(room, "alpha")["closed"] == CLOSED
+    assert registry.project_id_for_task(room, "failed") == registry.project_id_for_task(room, "refused") == ""
     registry.bind_task_to_project(room, "new", "alpha", origin={"absent": "system"})
     assert "closed" not in registry.get_project(room, "alpha")
     assert registry.project_id_for_task(room, "new") == "alpha"

@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import pytest
 from PIL import Image, ImageChops
 
+from tests._phone_room_shared import VIEWPORT
 from tests.test_room_work_browser import (
     LONGER_NAME, LONG_NAME, PROJECT, Transport, activity, capture, evidence, facts, open_project, progress, quiz_detail,
     reading, room_ui, row as work_row, settle_frames, settle_unfold, subscription_ui, trigger, wait_facts, waited,
@@ -94,9 +95,13 @@ def _transport(page):
                              project_admission_hold={"label": "Waiting for Project access"})])
 
 
-def _open(ui, *, width, height, theme, room, history_fails=False, panic_unread=False, question=False, **page_options):
-    """The app in its own page (its window, theme and motion preference are the test's), the room's list still closed."""
+def _open(ui, *, width, height, theme, room, history_fails=False, panic_unread=False, question=False, scripts=(),
+          **page_options):
+    """The app in its own page (its window, theme and motion preference are the test's), the room's list still closed;
+    `scripts` run in the page before its own."""
     page = ui["new_page"](viewport={"width": width, "height": height}, color_scheme=theme, **page_options)
+    for script in scripts:
+        page.add_init_script(script)
     transport = _transport(page)
     if question:  # each room has a question waiting on the owner: its row's View question is the action under test
         transport.activities += [activity("rw-ask", **waited("q-main")),
@@ -434,6 +439,167 @@ def test_the_open_list_follows_its_capsules_when_the_bar_resizes(room_ui, room):
     settle_frames(page)
     page.wait_for_timeout(200)
     assert_hangs_under_the_capsules(page.evaluate(_SHEET, room), tag=f"{room}-wide-again")
+
+
+# Main's bar and both sheets under it: where the status capsule starts and the bar's last control ends in the bar's
+# writing direction (the span both sheets take), the open sheets and the page's notices.
+_BOTH_SHEETS = """() => {
+    const bar = document.querySelector('#page-chat .chat-page-header'), title = bar.querySelector('.app-page-title-row');
+    const shown = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+    const controls = [...bar.querySelectorAll('button, summary')].filter((el) => shown(el) && !title.contains(el)
+        && !el.closest('.rw-shade-anchor')).map((el) => el.getBoundingClientRect());
+    const capsule = title.getBoundingClientRect(), rtl = getComputedStyle(bar).direction === 'rtl';
+    const box = (el) => (el && !el.hidden && shown(el) ? el.getBoundingClientRect().toJSON() : null);
+    const stack = document.getElementById('toast-stack');
+    return { start: rtl ? Math.min(...controls.map((b) => b.left)) : capsule.left,
+        end: rtl ? capsule.right : Math.max(...controls.map((b) => b.right)), dir: rtl ? 'rtl' : 'ltr',
+        list: box(document.querySelector('#page-chat .rw-shade:not(.cx-shade)')),
+        shade: box(document.querySelector('#page-chat .rw-shade.cx-shade')), stack: box(stack?.firstElementChild ? stack : null) };
+}"""
+
+
+def _crosses(a, b):
+    return a["left"] < b["right"] and b["left"] < a["right"] and a["top"] < b["bottom"] and b["top"] < a["bottom"]
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_both_sheets_hang_under_the_capsules_either_way_and_page_notices_stand_below(room_ui, direction):
+    """Main's two sheets, the work list and the consciousness chip's Shade, hang from one measure in either writing
+    direction, from the status capsule's start to the bar's last control (owner 27.11, right-to-left variant A; right to
+    left both were a 2 px strip): the list spans it, the Shade ends under the last control (the left one right to left).
+    A page notice that would cross an open sheet stands below it and returns to its place once the sheet closes."""
+    page, _transport = _open(room_ui, width=1230, height=838, theme="dark", room="main")
+    for _ in range(2):  # twice: the app may re-apply its language's direction once
+        page.evaluate("dir => { document.documentElement.dir = dir; }", direction)
+        settle_frames(page)
+    page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+        showToast('A page notice.', 'info', { ttl: 0, haptic: false }); }""")
+    settle_frames(page)
+    own = page.evaluate(_BOTH_SHEETS)
+    assert own["dir"] == direction and own["stack"], own
+    _open_list(page, "main")
+    sheet = page.evaluate(_BOTH_SHEETS)["list"]
+    assert abs(sheet["left"] - own["start"]) <= 1 and abs(sheet["right"] - own["end"]) <= 1, ("the span", own, sheet)
+    assert sheet["width"] > 600, ("a sheet, never a strip", sheet)
+    assert _crosses(own["stack"], sheet), ("the notice at its own place would cross the open list", own, sheet)
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        const t = document.getElementById('toast-stack'); return t.getBoundingClientRect().top >= s.getBoundingClientRect().bottom; }""")
+    listed = page.evaluate(_BOTH_SHEETS)
+    capture(page, f"both-sheets-list-{direction}-{room_ui['engine']}")
+    assert listed["stack"]["top"] >= listed["list"]["bottom"], ("the notice stands below the list", listed)
+    page.keyboard.press("Escape")
+    page.wait_for_function("(top) => Math.abs(document.getElementById('toast-stack').getBoundingClientRect().top - top) < 1",
+                           arg=own["stack"]["top"])
+    page.locator("#page-chat .cx-chip:not([hidden])").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .cx-shade');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    shade = page.evaluate(_BOTH_SHEETS)["shade"]
+    if direction == "ltr":
+        assert abs(shade["right"] - own["end"]) <= 1, ("under the bar's last control, on the right", own, shade)
+    else:
+        assert abs(shade["left"] - own["start"]) <= 1, ("under the bar's last control, on the left", own, shade)
+    assert abs(shade["width"] - min(640, own["end"] - own["start"])) <= 1, ("at most 40rem of the span", own, shade)
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .cx-shade');
+        const t = document.getElementById('toast-stack'); return t.getBoundingClientRect().top >= s.getBoundingClientRect().bottom; }""")
+    opened = page.evaluate(_BOTH_SHEETS)
+    capture(page, f"both-sheets-shade-{direction}-{room_ui['engine']}")
+    assert opened["stack"]["top"] >= opened["shade"]["bottom"], ("the notice stands below the Shade", opened)
+    page.keyboard.press("Escape")
+    page.wait_for_function("(top) => Math.abs(document.getElementById('toast-stack').getBoundingClientRect().top - top) < 1",
+                           arg=own["stack"]["top"])
+
+
+# The page's stack and its notices, whether it waits (held as under a modal), and every control of the open Shade whose
+# centre lies on the screen the room reads, with whether a press there reaches it.
+_SHADE_SCREEN = """() => { const stack = document.getElementById('toast-stack'), toast = stack.querySelector('.toast');
+    const shade = document.querySelector('#page-chat .cx-shade:not([hidden])'), box = (el) => el?.getBoundingClientRect().toJSON() || null;
+    const controls = [...(shade?.querySelectorAll('button, textarea, input, summary, [tabindex="0"]') || [])].filter((el) => el.getClientRects().length)
+        .map((el) => { const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, at = document.elementFromPoint(x, y);
+            return { name: el.className, y, reached: Boolean(at) && el.contains(at) }; })
+        .filter((control) => control.y > 0 && control.y < visualViewport.height);
+    return { screen: visualViewport.height, waits: stack.hasAttribute('data-held'), stack: box(stack), toast: box(toast),
+        shade: box(shade), controls }; }"""
+
+
+def _screen(page, height):
+    """A phone's keyboard comes up or goes down: the room reads `height` px of the screen (keyboard_viewport.js)."""
+    page.evaluate(f"window.__viewport({height})")
+    page.wait_for_function("(h) => getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim() === `${h}px`",
+                           arg=height)
+    settle_frames(page)
+
+
+def test_a_notice_waits_while_the_shade_owns_a_short_screen(room_ui):
+    """A page notice never stands on the open consciousness sheet (owner 30.11.2026: a sheet may cover what lies under
+    it while it owns the interaction; a notice leaves other available controls reachable): on a phone whose keyboard
+    leaves no whole place below the Shade the notice waits, held as under a modal, and every control of the Shade on
+    the screen takes its own press; with the keyboard down it stands whole below the Shade (toast.js)."""
+    page, _transport = _open(room_ui, width=390, height=844, theme="dark", room="main", has_touch=True, scripts=(VIEWPORT,))
+    page.locator("#page-chat .cx-chip:not([hidden])").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .cx-shade');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+        showToast('Saved history could not be read for one Project.', 'danger', { ttl: 0, haptic: false,
+            action: { label: 'Open', run() { window.__acted = (window.__acted || 0) + 1; } } }); }""")
+    settle_frames(page)
+    room = page.evaluate(_SHADE_SCREEN)
+    # The keyboard up, leaving less than the notice's own height below the Shade (the Shade reaching 506 px against a
+    # 450 px screen is the reviewed phone; a shorter fixture Shade gets the screen that leaves it the same lack of room).
+    height = min(450, int(room["shade"]["bottom"] + 8 + room["toast"]["height"] + 18) - 12)
+    _screen(page, height)
+    held = page.evaluate(_SHADE_SCREEN)
+    capture(page, f"shade-short-screen-{room_ui['engine']}")
+    _screen(page, 844)
+    back = page.evaluate(_SHADE_SCREEN)
+    evidence(f"shade-short-screen-{room_ui['engine']}", {"room": room, "held": held, "back": back, "height": height})
+    assert not room["waits"] and room["stack"]["top"] >= room["shade"]["bottom"], ("the case: with room, below the Shade", room)
+    assert held["waits"], ("no whole place below the Shade: the notice waits", held)
+    assert held["controls"] and all(control["reached"] for control in held["controls"]), ("the Shade's controls answer", held)
+    assert not back["waits"] and back["stack"]["top"] >= back["shade"]["bottom"], ("whole below the Shade again", back)
+    assert back["toast"]["bottom"] <= back["screen"], back
+
+# The list's return after a jump (Back to reading) beside ↓ Scroll to latest above a narrow room's composer, both shown
+# as their owners show them (room_work.js showBack unhides it, chat.js marks ↓ visible): their places are under test,
+# not the jump or the reading position that calls them.
+_RETURNS = """() => {
+    const back = document.querySelector('#page-chat .rw-back'), latest = document.querySelector('#page-chat .chat-scroll-bottom-btn');
+    const was = latest.classList.contains('visible');
+    back.hidden = false;
+    latest.classList.add('visible');
+    const out = { back: back.getBoundingClientRect().toJSON(), latest: latest.getBoundingClientRect().toJSON() };
+    back.hidden = true;
+    latest.classList.toggle('visible', was);
+    return out;
+}"""
+# A Project list's title and its first row's name, their words' boxes: both start on one text edge.
+_TEXT_EDGE = """() => {
+    const sheet = document.querySelector('#project-panel .rw-shade:not(.cx-shade)');
+    const words = (el) => { const range = document.createRange(); range.selectNodeContents(el); return range.getBoundingClientRect().toJSON(); };
+    const rtl = getComputedStyle(sheet).direction === 'rtl';
+    const title = words(sheet.querySelector('.rw-title')), name = words(sheet.querySelector('.rw-row .rw-name'));
+    return { rtl, title, name, start: rtl ? [title.right, name.right] : [title.left, name.left] };
+}"""
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_the_lists_own_parts_keep_their_sides_either_way_in_a_narrow_room(room_ui, direction):
+    """In a narrow room, in either writing direction (owner 27.11, right-to-left variant A): Back to reading stands at
+    the composer's start and ↓ Scroll to latest at its end, so neither covers the other; a Project list's rows start on
+    its title's text edge (room_work.css)."""
+    page, _transport = _open(room_ui, width=390, height=844, theme="dark", room="main", has_touch=True)
+    for _ in range(2):  # twice: the app may re-apply its language's direction once
+        page.evaluate("dir => { document.documentElement.dir = dir; }", direction)
+        settle_frames(page)
+    returns = page.evaluate(_RETURNS)
+    open_project(page, PROJECT)
+    _open_list(page, "project")
+    edge = page.evaluate(_TEXT_EDGE)
+    capture(page, f"list-parts-{direction}-{room_ui['engine']}")
+    evidence(f"list-parts-{direction}-{room_ui['engine']}", {"returns": returns, "edge": edge})
+    assert all(returns[part]["width"] > 0 for part in ("back", "latest")), ("the case: both laid out", returns)
+    assert not _crosses(returns["back"], returns["latest"]), ("Back to reading and ↓ stand apart", direction, returns)
+    assert edge["rtl"] == (direction == "rtl"), edge
+    assert abs(edge["start"][0] - edge["start"][1]) <= 1, ("the rows start on the title's text edge", direction, edge)
 
 
 @pytest.mark.parametrize("room", ["main", "project"])

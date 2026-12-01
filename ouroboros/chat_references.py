@@ -712,7 +712,7 @@ def _project_work_here(root, rooms, task: str, chat: int):
 
     lineage = rooms.lineage(task)
     top = str(lineage.get("root_task_id") or task)
-    if any(project_chat_for_task(root, tid) == chat
+    if any(project_chat_for_task(root, tid, strict=True) == chat  # read now: unreadable raises, never "not proven"
            for tid in {task, str(lineage.get("parent_task_id") or ""), top} if tid):
         return True
     ref = _origin_ref(root, top)

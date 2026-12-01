@@ -2,7 +2,7 @@ import { escapeHtmlAttr, isoMicros } from './utils.js';
 import { tr } from './i18n.js';
 import { bindCompactMarkdown, destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
 import { clearReloadParams } from './layers.js';
-import { fluentIcon, renderSkillIcon } from './page_icons.js';
+import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { createRoomHeader, roomBarHtml } from './chat_header.js';
 import { placeRoomEdges, ROOM_EDGE_HTML, watchRoomEdges } from './page_header.js';
@@ -166,12 +166,12 @@ import {
     cardRowEvidenceRef,
     createSubagentCardSummarizer,
     refitCollapsedActivity,
+    LIVE_CHEVRON as CHEVRON,
+    resayLiveCard,
 } from './chat_activity.js';
 
 
 const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
-// Details and Reviews use the shared control glyph; ::after remains the touch hit area.
-const CHEVRON = renderSkillIcon('chevron', { size: 14, className: 'chat-live-chevron' });
 
 
 export function initChat(ctx) {
@@ -1490,7 +1490,9 @@ export function createChatInstance({
             }
         } finally {
             item._fetchingFull = false;
-            if (changed && !destroyed && liveCardRecords.get(record.groupId) === record && record.expandedLineKeys.has(item.lineKey)) {
+            // Read while closed, its action turns from Show full to Details: drawn too.
+            if (changed && !destroyed && liveCardRecords.get(record.groupId) === record
+                && (record.expandedLineKeys.has(item.lineKey) || item.fetchedFull)) {
                 (leaving ? oweTimeline : renderLiveCardTimeline)(record);
             }
             reading.position();
@@ -2866,7 +2868,7 @@ export function createChatInstance({
     }
     const handleHistoryLanguage = () => withStableViewport(() => {
         syncLoadOlderControl();
-        for (const record of liveCardRecords.values()) renderLiveCardMeta(record);  // its line's own words (modelWords, clockLabel)
+        for (const record of liveCardRecords.values()) { renderLiveCardMeta(record); resayLiveCard(record); }  // its line's own words (modelWords, clockLabel), its disclosures'
         replies.retranslateDerivedQuotes();  // a mounted derived question quote's lead, room label and aria follow the new dictionary
     });
     window.addEventListener('ouro:language-changed', handleHistoryLanguage);

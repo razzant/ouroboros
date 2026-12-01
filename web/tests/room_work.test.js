@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { cardRowView, createRoomWork, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
+import { cardRowView, createRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
 import { createTimelineAnchors } from '../modules/chat_render_batch.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
@@ -74,6 +74,35 @@ test('a work\'s row goes to its current episode\'s card, else another shown epis
     assert.equal(workCard(held, new Map([['h0', helper]])), null, 'a helper card is never the work\'s place');
     assert.equal(workCard(held, new Map([['c', card({ root: { isConnected: true, hidden: true } })]])), null,
         'an earlier episode hidden under the chain\'s card is not shown');
+});
+
+// Both sheets under a bar (the work list, the consciousness chip's Shade) hang from one measure (DESIGN "Room work
+// status"; owner 27.11, right-to-left variant A): from the status capsule's start to the bar's last control, mirrored.
+test('a sheet hangs from the status capsule to the bar\'s last control either way; a lone title lends it the bar\'s end', () => {
+    const rect = (left, right, top = 8, bottom = 40) => ({ left, right, top, bottom, width: right - left, height: bottom - top });
+    const hang = (title, controls, direction = 'ltr') => {
+        const written = {};
+        const node = (box, listed = false) => ({ getBoundingClientRect: () => box, getClientRects: () => [box],
+            closest: () => (listed ? {} : null) });
+        const titleRow = { getBoundingClientRect: () => title, contains: () => false };
+        // A 1000 px bar; a control inside an open list (the list's own rows) never counts as the bar's edge.
+        const bar = { querySelector: () => titleRow, querySelectorAll: () => [...controls.map((box) => node(box)), node(rect(0, 1000), true)] };
+        const anchor = { isConnected: true, getBoundingClientRect: () => rect(0, 1000, 0, 0),
+            style: { setProperty: (name, value) => { written[name] = value; } } };
+        const prior = globalThis.getComputedStyle;
+        globalThis.getComputedStyle = () => ({ direction });
+        try { hangUnderCapsules(bar, anchor); } finally { globalThis.getComputedStyle = prior; }
+        return [written['--rw-left'], written['--rw-right'], written['--rw-top']];
+    };
+    // Left to right: from the status capsule's left edge to the last control's right edge, under the capsule; a
+    // control leading the bar (a Project's named return) stays outside the span.
+    assert.deepEqual(hang(rect(60, 300), [rect(16, 52), rect(700, 760), rect(768, 984)]), ['60px', '16px', '40px']);
+    // Right to left, mirrored: from the last control's left edge to the status capsule's right edge (a measure from the
+    // capsule's left edge to the controls' right one left a 2 px sheet here).
+    assert.deepEqual(hang(rect(700, 940), [rect(948, 984), rect(16, 232), rect(240, 300)], 'rtl'), ['16px', '60px', '40px']);
+    // A bar of its title alone: from the title to the bar's end, its left one right to left.
+    assert.deepEqual(hang(rect(16, 300), []), ['16px', '0px', '40px']);
+    assert.deepEqual(hang(rect(700, 984), [], 'rtl'), ['0px', '16px', '40px']);
 });
 
 test('the mounted list holds its order while open, settles ended work and only navigates to a question', async () => {

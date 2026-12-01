@@ -43,6 +43,7 @@ from ouroboros.configured_subagents import (
 from ouroboros.provider_models import (
     OPENAI_DIRECT_DEFAULTS,
     OPENAI_RESPONSES_DIRECT_DEFAULTS,
+    claudexor_engine,
     image_input_from_modalities,
     model_has_credentials_in_settings,
     parse_model_route,
@@ -517,6 +518,14 @@ def role_route_binding(settings: Mapping[str, Any], role: str = "main") -> Dict[
     return {"route": route, **({"processing_preference": processing} if processing in PROCESSING_PREFERENCES else {})}
 
 
+def _row_binding(settings: Mapping[str, Any], role: str) -> Dict[str, Any]:
+    """``role_route_binding`` as a minted catalog row may carry it: ``{}`` for a role on another computer. An agent's
+    computer is its own setting (``remote_placement.remote_route_error``), so no factory or wizard row follows a role
+    there: an empty pool reviews on Main's own route, and a catalog without rows offers Main itself."""
+    binding = role_route_binding(settings, role)
+    return {} if binding and claudexor_engine(binding["route"]["target_id"]) else binding
+
+
 def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """The factory review pool for THIS settings document, as catalog rows (pure).
 
@@ -550,7 +559,7 @@ def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
     settings = _factory_settings(doc)
     main, light = settings["OUROBOROS_MODEL"], str(settings.get("OUROBOROS_MODEL_LIGHT") or "")
     router_panel = list(OPENROUTER_REVIEW_DEFAULTS["triad"])
-    bindings = {role: role_route_binding(settings, role) for role in ("main", "light")}
+    bindings = {role: _row_binding(settings, role) for role in ("main", "light")}
     main = bindings["main"]["route"]["target_id"] if bindings["main"] else main
     router_main = provider_for_model(main) == "openrouter"
     # The router panel runs on Main's connection: a named OpenRouter Main's key and routing pay for it.
@@ -720,7 +729,9 @@ def compile_available_subagents(
         seen.add(identity)
 
     def api_actor(row_id: str, recommendation: str, role: str) -> bool:
-        binding = role_route_binding(settings, role)
+        binding = _row_binding(settings, role)
+        if not binding:
+            return False
         route = RouteSpec(ROUTE_KIND_API_MODEL, binding["route"]["target_id"],
                           binding["route"].get("credential_profile_id", ""))
         processing = binding.get("processing_preference", "")

@@ -176,7 +176,7 @@ def test_roster_keeps_available_facts_when_project_store_is_busy(tmp_path, monke
 
 
 def test_roster_discloses_both_unreadable_task_and_project_enrichment(tmp_path, monkeypatch):
-    from ouroboros import projects_registry
+    from ouroboros import store_bindings
     from ouroboros.peer_roster import independent_roots
     from ouroboros.store import StoreBusy
 
@@ -185,7 +185,7 @@ def test_roster_discloses_both_unreadable_task_and_project_enrichment(tmp_path, 
         raise StoreBusy("busy")
     from ouroboros import task_store
 
-    monkeypatch.setattr(projects_registry, "project_binding_for_task", busy)
+    monkeypatch.setattr(store_bindings, "projection", busy)  # the roster's one read of the bindings
     monkeypatch.setattr(task_store, "documents_by_ids", busy)  # the roster's one read of every root's result
     roster = independent_roots(tmp_path)
     assert roster["incomplete"] is True
