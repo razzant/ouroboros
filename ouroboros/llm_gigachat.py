@@ -103,18 +103,23 @@ class _GigaChatLaneMixin:
         bundle = extra_ca_bundle()
         if bundle:
             kwargs["ca_bundle_file"] = bundle
-        for source, destination in (
-            ("api_key", "credentials"), ("user", "user"), ("password", "password"),
-            ("base_url", "base_url"),
-        ):
-            value = str(target.get(source) or "")
-            # Provider Test carries an explicit access-token field to suppress
-            # inherited auth.  Its empty credential is equally authoritative:
-            # omitting it would let the library reload GIGACHAT_CREDENTIALS.
-            if value or (source == "api_key" and "access_token" in target):
+        # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
+        # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
+        # an authorization key and an access token before a user and password. An init argument outranks that
+        # environment, ``""`` as well as a value (Provider Test's own form): the token is always the target's, and so is
+        # the key when the connection authenticates by user and password.
+        for source, destination in (("api_key", "credentials"), ("user", "user"), ("password", "password"),
+                                    ("base_url", "base_url")):
+            if value := str(target.get(source) or ""):
                 kwargs[destination] = value
-        if "access_token" in target:
-            kwargs["access_token"] = str(target.get("access_token") or "")
+        kwargs.setdefault("credentials", "")
+        # One rule, the one readiness and the cache identity share: the effective token (``gigachat_effective_access_token``)
+        # — an explicit field even when empty, a named connection isolated from the environment, the built-in one pinned
+        # to what readiness checked — is constructed here, so the library never re-infers it from an environment this
+        # caller did not read.
+        from ouroboros.credential_refusal import gigachat_effective_access_token
+
+        kwargs["access_token"] = gigachat_effective_access_token(target)
         if timeout and timeout > 0:
             kwargs["timeout"] = float(timeout)
         if max_retries is not None:
@@ -124,9 +129,12 @@ class _GigaChatLaneMixin:
     def _get_gigachat_client(self, target: Dict[str, Any], timeout: Optional[float] = None):
         """Build (and cache) a GigaChat library client for the given target.
 
-        Auth is whatever the env provides: an authorization key (``credentials``
-        + ``scope``, OAuth) or ``user``/``password`` (basic auth). The library
-        exchanges these for a short-lived access token and refreshes it
+        Auth is the target's own connection: an authorization key (``credentials``
+        + ``scope``, OAuth), an access token, or ``user``/``password`` (basic auth).
+        ``_new_gigachat_client`` passes its key and token explicitly (empty included)
+        and its user and password when it has them, so no other account's
+        ``GIGACHAT_*`` auth from the environment answers for it. The library
+        exchanges a key for a short-lived access token and refreshes it
         automatically, so caching the client across calls is safe. Any other
         ``GIGACHAT_*`` setting present in the environment (e.g.
         ``GIGACHAT_PROFANITY_CHECK``) is picked up by the library itself —
@@ -140,6 +148,9 @@ class _GigaChatLaneMixin:
         (the library takes it at construction), so the safety-supervisor timeout
         SSOT bounds this lane too (v6.54.3); each request of a send is further
         narrowed to the caller's absolute bounds (``_bound_library_request``)."""
+        from ouroboros.credential_refusal import gigachat_effective_access_token, require_gigachat_auth
+
+        require_gigachat_auth(target)  # no usable auth: refuse before a client holds the environment's instead
         credentials = str(target.get("api_key") or "")
         user = str(target.get("user") or "")
         password = str(target.get("password") or "")
@@ -149,7 +160,15 @@ class _GigaChatLaneMixin:
         timeout_key = float(timeout) if timeout and timeout > 0 else None
         from ouroboros.net_transport import extra_ca_bundle
 
-        cache_key = (credentials, user, password, scope, base_url, verify, timeout_key, extra_ca_bundle())
+        # The connection and its effective access token are part of the client's identity: an explicit field (empty
+        # included) outranks the environment, a named connection isolates itself from it, and the built-in one keeps
+        # the operator's headless token — the one rule readiness and Provider Test share
+        # (``gigachat_effective_access_token``). Without them one reused LLMClient handed a named connection the
+        # built-in client's operator token whenever every other field matched.
+        connection = str(target.get("connection") or "")
+        token = gigachat_effective_access_token(target)
+        cache_key = (credentials, user, password, scope, base_url, verify, timeout_key, extra_ca_bundle(),
+                     connection, token)
 
         if cache_key not in self._gigachat_clients:
             self._gigachat_clients[cache_key] = _bind_library_requests(

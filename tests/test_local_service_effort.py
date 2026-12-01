@@ -869,6 +869,55 @@ def test_the_naming_call_uses_the_light_binding_its_slot_check_read(tmp_path, mo
     assert [(call["model"], call["use_local"]) for call in light.calls] == [("openai-compatible::qwen", False)]
 
 
+def test_the_send_reuses_the_producers_one_scoped_selection(tmp_path, monkeypatch):
+    """The skip decision and the send's binding answer one scoped reading: the route is selected once, in
+    the producer, and the worker thread reuses that whole binding (model, lane, account) without selecting
+    again from whatever the document says when it runs. Nothing here reaches a model, a server or a socket."""
+    from ouroboros import project_naming
+    from ouroboros import task_results as results
+
+    _main_on(monkeypatch, "cloud")
+    readings = []
+    real_route = project_naming._light_naming_route
+
+    def one_reading(explicit_local, read=None):
+        readings.append(explicit_local)
+        return real_route(explicit_local, read)
+
+    monkeypatch.setattr(project_naming, "_light_naming_route", one_reading)
+    light = _Light("Model title")
+    _asked_through(monkeypatch, light)
+    results.write_task_result(tmp_path, "one-selection", results.STATUS_RUNNING)
+    project_naming.spawn_turn_namer(tmp_path, "one-selection", "Build the weekly report")
+    _settled("one-selection")
+    assert readings == [None]  # the producer's one reading; the worker thread selected nothing
+    assert [(call["model"], call["use_local"], call["model_account_override"]) for call in light.calls] == [
+        ("openai/gpt-5.2", False, "")]
+    assert results.load_task_result(tmp_path, "one-selection")["model_coined_name"] == "Model title"
+
+
+def test_the_slot_check_reads_the_scope_the_binding_came_from(tmp_path, monkeypatch):
+    """The skip decision answers the scope's one pinned reading, not a fresh take after it."""
+    from ouroboros import project_naming, route_choice
+    from ouroboros import task_results as results
+
+    _main_on(monkeypatch, "built-in")
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "true")
+    pinned_at_check = []
+    real_check = project_naming._light_shares_turn_slot
+
+    def witnessed(light, turn_lead):
+        pinned_at_check.append(route_choice.pinned_route_environ() is not None)
+        return real_check(light, turn_lead)
+
+    monkeypatch.setattr(project_naming, "_light_shares_turn_slot", witnessed)
+    monkeypatch.setattr(project_naming, "llm_project_name", lambda *a, **k: pytest.fail("no model on a shared slot"))
+    results.write_task_result(tmp_path, "scoped", results.STATUS_RUNNING)
+    project_naming.spawn_turn_namer(tmp_path, "scoped", "Build the weekly report")
+    _settled("scoped")
+    assert pinned_at_check == [True]
+
+
 @pytest.mark.parametrize(("main", "turn", "asked"), [
     ("cloud", ("qwen3.5-9b-q8", True), []),
     ("built-in", ("openai/gpt-5.2", False), [(True, SERVICE_EFFORT)]),

@@ -292,10 +292,28 @@ def runtime_setting(key: str, default=None):
         served, value = live_setting(key, default)
         if served:
             return effective_value(key, value)
+    return entry_setting(key, default)
+
+
+def entry_setting(key: str, default=None, environ: Mapping | None = None):
+    """The read a key keeps where no live view answers it: a next-task key from the task's snapshot, else the process
+    environment, or ``environ`` (a copy taken earlier) for a rule that must read one moment. Deployment policy last.
+
+    The task's snapshot outranks a scoped route reading's pinned environment just as it outranks the process's: every
+    route key is a next-task key, so a reader handed one environment and a reader that finds the scope's own answer a
+    task's key from the same place (``route_choice.live_reader``), and a later process projection cannot make the
+    capture and the dispatch seam name different endpoints for one task."""
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.route_choice import ROUTE_SETTING_KEYS, pinned_route_environ
+
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None and _next_task_setting(key):
         return effective_value(key, snapshot.environ.get(key, default))
-    return effective_value(key, os.environ.get(key, default))
+    if environ is None and key in ROUTE_SETTING_KEYS:
+        pinned = pinned_route_environ()
+        if pinned is not None:
+            return effective_value(key, pinned.get(key, default))
+    return effective_value(key, (os.environ if environ is None else environ).get(key, default))
 
 
 def runtime_environ() -> dict[str, str]:

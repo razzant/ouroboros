@@ -785,9 +785,11 @@ def configured_kinds(settings: Mapping[str, Any] | None = None) -> set[str]:
     return {kind for kind, _name in configured_connections(settings)}
 
 
-def direct_only_kinds(settings: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-    """Direct API kinds that serve, in order; none when OpenRouter or a compatible endpoint (the legacy pair too) does."""
-    kinds = configured_kinds(settings)
+def direct_only_kinds(settings: Mapping[str, Any] | None = None, *, kinds: set[str] | None = None) -> tuple[str, ...]:
+    """Direct API kinds that serve, in order; none when OpenRouter or a compatible endpoint (the legacy pair too) does.
+    ``kinds`` reuses an already computed ``configured_kinds`` so a caller that has it does not enumerate the
+    connections a second time (the proposal path reads them once)."""
+    kinds = configured_kinds(settings) if kinds is None else kinds
     if {"openrouter", "openai-compatible"} & kinds:
         return ()
     return tuple(kind for kind in PROVIDER_KINDS if kind in kinds and kind in DIRECT_PROVIDER_DEFAULTS)

@@ -13,6 +13,8 @@ or capability-learning paths.
 from __future__ import annotations
 
 import copy
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -134,6 +136,10 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     A runtime read of one saved document, with no override, also names the saved
     connection it read when the settings writer's record names that document
     (``dispatch_account``: ``provider_connections.connection_dispatch_account``).
+    Where no revision names it, the target carries the generation of the document
+    its reads came from instead (``connection_document``: the file's identity, never a
+    credential and never an accounted account); a read no single document proves
+    carries a value no other read matches.
     """
     explicit_settings = settings is not None
     snapshot = {}
@@ -169,7 +175,9 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
         }
     # Only the runtime view of a saved document names a connection; a mapping or an override may hold any key.
     overridden = explicit_settings or api_key_override is not None
-    witnessed = None if overridden else settings_snapshot()
+    from ouroboros.route_choice import witnessed_settings_snapshot
+
+    witnessed = None if overridden else witnessed_settings_snapshot()
     get = connection_values(route, configured, connection_rows(configured(CONNECTIONS_KEY, None)))
     if provider == "anthropic":
         resolved_model = normalize_anthropic_model_id(resolved_model)
@@ -192,10 +200,45 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                            else capability_base_url(model, snapshot))
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint}
-    if witnessed is not None and settings_snapshot() == witnessed:  # every read above was of that one document
-        if account := connection_dispatch_account(route, witnessed):
+    if witnessed is not None:
+        proven = settings_snapshot() == witnessed  # every read above was of that one document
+        if account := (connection_dispatch_account(route, witnessed) if proven else ""):
             target["dispatch_account"] = account
+        elif proven:
+            target["connection_document"] = "document:" + ":".join(str(part) for part in witnessed[1:])
+        else:
+            import uuid
+
+            target["connection_document"] = f"unproven:{uuid.uuid4().hex}"  # two unproven reads never match
     return target
+
+
+_EXPECTED_CONNECTION: contextvars.ContextVar = contextvars.ContextVar("llm_routing_expected_connection", default=None)
+
+
+def target_connection_identity(target: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+    """The selected remote connection's identity ``(provider, connection, endpoint, dispatch account)``.
+
+    The same tuple the naming call captures beside its route and the dispatch seam checks on the target it actually
+    resolved: a credential is never part of it (no digest of one is kept). Without a revision on either side the last
+    part is the generation of the document each read came from (``resolve_target``'s ``connection_document``), so two
+    empty accounts never stand for one connection across a save; with no saved document (an operator's environment)
+    it stays empty on both."""
+    return (str(target.get("provider") or ""), str(target.get("connection") or ""), str(target.get("base_url") or ""),
+            str(target.get("dispatch_account") or target.get("connection_document") or ""))
+
+
+@contextlib.contextmanager
+def expect_connection(model: str, identity: Tuple[str, str, str, str]):
+    """Bind the connection a caller selected to the normal dispatch of ``model`` in this context.
+
+    ``_resolve_remote_target`` checks the target it resolves for this send against ``identity`` and refuses a moved
+    connection before anything is sent; the target it returns is the one checked, never a later third reading."""
+    token = _EXPECTED_CONNECTION.set((str(model), tuple(identity)))
+    try:
+        yield
+    finally:
+        _EXPECTED_CONNECTION.reset(token)
 
 
 _DIRECT_LANE = {"supports_openrouter_extensions": False, "supports_generation_cost": False}
@@ -670,7 +713,15 @@ class _ProviderRoutingMixin:
         model: str,
         settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        return resolve_target(model, settings, api_key_override=self._api_key_override)
+        target = resolve_target(model, settings, api_key_override=self._api_key_override)
+        expected = _EXPECTED_CONNECTION.get()
+        if (expected is not None and settings is None and self._api_key_override is None
+                and expected[0] == str(model)):
+            if target_connection_identity(target) != expected[1]:
+                from ouroboros.llm_attempt import ConnectionUnavailable
+
+                raise ConnectionUnavailable(expected[1][1] or expected[1][0], "changed")
+        return target
 
     # Non-chat provider facets share the same route, credential and header owner.
     resolve_remote_target = _resolve_remote_target

@@ -171,7 +171,8 @@
               "credentials": "gigachat-fixture-key",
               "base_url": "https://api.giga.chat/v1",
               "timeout": 30.0,
-              "max_retries": 0
+              "max_retries": 0,
+              "access_token": ""
             },
             "payload": {
               "model": "GigaChat-3-Pro",
@@ -330,7 +331,9 @@
               "user": "fixture-user",
               "password": "fixture-password",
               "base_url": "https://api.giga.chat/v1",
-              "max_retries": 0
+              "max_retries": 0,
+              "credentials": "",
+              "access_token": ""
             },
             "payload": {
               "model": "GigaChat-3-Pro",
@@ -444,7 +447,8 @@
               "verify_ssl_certs": true,
               "credentials": "gigachat-fixture-key",
               "base_url": "https://api.giga.chat/v1",
-              "max_retries": 0
+              "max_retries": 0,
+              "access_token": ""
             },
             "payload": {
               "model": "GigaChat-3-Pro",
