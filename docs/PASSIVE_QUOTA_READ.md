@@ -4,8 +4,14 @@
 `api_claudexor_status` calls the full Accounts builder. It takes precedence over
 `include=models`; other status selectors keep their existing behavior.
 
-`gateway/claudexor_passive.py` discovers the owned loopback descriptor and issues
-exactly two concurrent reads, with bearer/protocol headers kept server-side:
+`gateway/claudexor_passive.py` coalesces concurrent same-process callers per
+`(owned_config_dir, model, request_kind, account_read_revision)` onto one
+in-flight `Future` (`await_quota_payload` registers that keyed `Future` on the
+event loop before dispatching worker I/O so simultaneous HTTP requests share the
+first flight; shielded against client disconnect, never cached past completion,
+independent copy per caller; `_quota_payload(join=False)` starts a fresh read),
+discovers that home's loopback descriptor and issues exactly two concurrent
+reads, with bearer/protocol headers kept server-side:
 
 - `GET /v2/credential-profiles` for the account roster.
 - `GET /v2/quota?view=resources_freshness&requestKind=text` for one quota/resource
@@ -152,7 +158,8 @@ unproven or mixed-scope replacement clears it. No new request is made.
 
 ## Subscription census
 
-`subscription_census.py` reads this passive path (`_quota_payload`: the roster and one quota epoch, no handshake
+`subscription_census.py` reads this passive path (`_quota_payload(join=False)` so a pass triggered by a refresh request
+never consumes a read begun before that request: the roster and one quota epoch, no handshake
 or refresh) from its own maintenance duty: every 600 s while a task runs or a direct actor works (a pending-only queue
 reads nothing), or at the next tick after a refresh request, never sooner than 15 s after its previous pass. Any
 process leaves one when the engine refuses or settles a run, a review thread turn, a reviewer seat (a plan fan-out
@@ -247,7 +254,7 @@ field is not a daemon-down observation. Engines without `resources_freshness`
 GET, older engines up to two; the negotiated view is deliberately not cached.
 
 `test_claudexor_quota_passive.py` drives the real handler and synthetic gateway,
-including exact selectors, no lifecycle work, concurrent facets, catalog barrier,
+including exact selectors, single-flight coalescing, no lifecycle work, concurrent facets, catalog barrier,
 malformed/legacy/freshness cases, safe diagnostics and the shared roster decision.
 `test_subagent_inspection.py` covers configured snapshots, strict subjects and the public registry;
 route/review tests preserve dispatch and account-pin behavior.

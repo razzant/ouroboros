@@ -603,7 +603,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return {"ok": False, "error": "selection_authority_changed"}
         if hold:
             return select_held_budget_row(q, task, hold, selected_by=selected_by, observation=observation,
-                                          current=current, locked_tree=locked_tree)
+                                          current=current, locked_tree=locked_tree, locks=held)
         if not pause:
             if not isinstance(candidate_fence, dict):
                 return {"ok": False, "error": "task_not_budget_paused"}

@@ -233,9 +233,9 @@ def test_complete_env_effort_triple_uses_the_saved_format(monkeypatch, independe
 
 
 @pytest.mark.parametrize("exists", [True, False])
-def test_forwarded_nano_is_mains_choice_new_rooms_start_in_max_and_it_survives_restore(monkeypatch, exists):
-    """Main's forwarded Nano is the owner's choice and survives restore; a new room starts in Max all the same
-    (owner 15.11.2026, 3A), whether Main or another room's work creates it."""
+def test_forwarded_nano_is_mains_choice_new_rooms_copy_it_and_it_survives_restore(monkeypatch, exists):
+    """Main's forwarded Nano is the owner's choice and survives restore; a new room copies it once (owner
+    29.11.2026), whether Main or another room's work creates it, never that room's own value."""
     from ouroboros.composer_cognition import read_cognition
 
     if exists:
@@ -246,13 +246,13 @@ def test_forwarded_nano_is_mains_choice_new_rooms_start_in_max_and_it_survives_r
             assert config.get_context_mode() == config.get_owner_context_mode() == "nano"
             saved = captured_cognition()
     create_project(config.DATA_DIR, "from-nano")
-    assert read_cognition(config.DATA_DIR, "from-nano")["context_mode"] == "max"
+    assert read_cognition(config.DATA_DIR, "from-nano")["context_mode"] == "nano"
     with task_settings_scope(snapshot({"id": "project", "project_id": "from-nano"})):
         # A project creating another room never passes on its own overlay either.
         set_room("from-nano", choice("low", "none", "low", "medium"))
         create_project(config.DATA_DIR, "second")
-    second = read_cognition(config.DATA_DIR, "second")
-    assert second["context_mode"] == "max" and second["effort_range"] == read_cognition(config.DATA_DIR)["effort_range"]
+    second, main = read_cognition(config.DATA_DIR, "second"), read_cognition(config.DATA_DIR)
+    assert second["context_mode"] == "nano" == main["context_mode"] and second["effort_range"] == main["effort_range"]
     save_owner({"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false"})
     with task_settings_scope(snapshot({"id": "resumed"})):
         assert config.get_context_mode() == "max"
@@ -266,6 +266,30 @@ def test_main_copy_prefers_explicit_disk_choice_over_forwarded_context(monkeypat
     with task_settings_scope(snapshot({"id": "main"})):
         assert config.get_context_mode() == "max"
     assert create_project(config.DATA_DIR, "from-disk")["cognition"]["context_mode"] == "max"
+
+
+def test_a_fresh_install_starts_main_and_its_first_project_in_low_then_projects_copy_mains_choice():
+    """Owner 29.11.2026: without a settings document Main and its first Project start in Low; a later choice in
+    Main reaches only Projects created after it, and the first keeps its Low."""
+    from ouroboros.composer_cognition import read_cognition
+
+    assert not config.SETTINGS_PATH.exists()
+    assert read_cognition(config.DATA_DIR)["context_mode"] == config.get_owner_context_mode() == "low"
+    assert create_project(config.DATA_DIR, "first")["cognition"]["context_mode"] == "low"
+    for mode in ("max", "nano", "low"):
+        save_owner({"OUROBOROS_CONTEXT_MODE": mode, "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false"})
+        assert create_project(config.DATA_DIR, f"after-{mode}")["cognition"]["context_mode"] == mode
+    assert [read_cognition(config.DATA_DIR, pid)["context_mode"]
+            for pid in ("first", "after-max", "after-nano", "after-low")] == ["low", "max", "nano", "low"]
+
+
+def test_a_work_captured_in_low_does_not_pass_it_to_a_new_project():
+    """A work's own Low (captured at its start or taken for its window) is not Main's saved Context."""
+    save_owner(document("old"))  # Main's saved Context: Max
+    with task_settings_scope(task_settings_snapshot({}, {"OUROBOROS_CONTEXT_MODE": "low"})):
+        assert config.get_context_mode() == "low"
+        created = create_project(config.DATA_DIR, "made-in-low")
+    assert created["cognition"]["context_mode"] == "max"
 
 
 def test_failed_reload_and_ambiguous_low_preserve_runtime_presence_on_main():

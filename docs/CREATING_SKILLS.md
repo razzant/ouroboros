@@ -2151,7 +2151,7 @@ handler may await `record_fact`. A control ending the batch still leaves each ca
 effects keep exact results, an interrupted call states an unknown outcome, the rest say they did not start, then
 `tool_batch` raises that control. Each handler's start reads the call's own end, so Stop or End taken meanwhile starts
 nothing more (End records the same rows, raising nothing). Native outputs answer only the issuing conversation; a fresh
-one holds the unit in setup, and a refused fit ends the call typed `context_capacity`. `tool_batch` returns a list-compatible
+fit holds the unit in setup; if refused, the serving one gets it as one host fact. `tool_batch` returns a list-compatible
 `ToolBatch`; forward its `silent` ids in `ToolOutputs.silent`. `observe_context(row)`
 records a labelled peer observation without private host access. Final captions are
 durable immediately; whole-turn checkpoints are coalesced. The server's host-attributed

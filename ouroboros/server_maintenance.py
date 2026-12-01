@@ -1,4 +1,4 @@
-"""Generation startup and periodic upkeep: custody, delegated runs, cancel latches, owed deliveries,
+"""Generation startup and periodic upkeep: custody, delegated runs, cancel intents, owed deliveries,
 orphaned results, held Continues, post-task synthesis and the subscription census. History-sized work runs
 off-loop; delegated-snapshot GC fails closed on an unreadable log."""
 
@@ -1023,6 +1023,15 @@ def _startup_custody_sweep() -> None:
         settle_task_scopes(DATA_DIR, _live_task_ids)
     except Exception:
         log.debug("Task scope startup sweep failed", exc_info=True)
+    try:  # prior-generation peer SSH masters (session-scoped): settle their identities too
+        from ouroboros.peer_ssh import _settle_prior_generation_masters
+
+        unsettled = _settle_prior_generation_masters(DATA_DIR)
+        if unsettled:
+            log.warning(
+                "Startup custody sweep left prior-generation peer SSH masters alive: %s", unsettled)
+    except Exception:
+        log.debug("Prior-generation peer SSH startup settle failed", exc_info=True)
     _reconcile_delegated_runs(_live_task_ids, remote_engines=False)  # a boot never waits on SSH
     try:
         # D1a boot backfill, ONCE per generation and AFTER the orphan reconcile
@@ -1364,22 +1373,6 @@ def _resume_interrupted_project_deletions() -> None:
         resume_project_deletions(DATA_DIR)
     except Exception:
         log.debug("Project deletion recovery failed", exc_info=True)
-
-
-def _migrate_startup_cancel_latches(drive_root: pathlib.Path) -> None:
-    """Before restore/readers can quarantine an unstamped legacy cancel latch."""
-    try:
-        # Phase A boot migration: legacy ``cancel_requested`` status latches
-        # become ordinary durable cancel intents; the supervisor watchdog then
-        # drives each through custody to a real settled outcome.
-        from ouroboros.startup_migrations import migrate_cancel_latches
-
-        migrated = migrate_cancel_latches(drive_root)
-        if migrated:
-            log.info("Migrated %d legacy cancel latch(es) to durable intents: %s",
-                     len(migrated), migrated)
-    except Exception:
-        log.debug("Legacy cancel-latch migration failed", exc_info=True)
 
 
 def _publish_expired_quiz_frames(expired: list) -> None:

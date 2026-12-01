@@ -232,9 +232,15 @@ def test_response_usage_has_contract_axes_status_and_deduplicates(providers, eng
             assert done["usage"]["text_input_tokens"] == 4
             assert done["usage"]["audio_output_tokens"] == 7
             assert done["usage"]["cached_input_tokens"] == 3
-            if status in {"failed", "incomplete"}:
+            if engine == "grok" and status in {"failed", "incomplete"}:  # xAI's adapter keeps its own handling
                 assert events[-1].kind == "closed"
                 assert events[-1].data == {"reason": status, "resumable": False}
+            elif status == "failed":  # OpenAI: the engine's safe code ends the call; an incomplete answer ends no call
+                assert events[-1].kind == "closed"
+                assert events[-1].data == {"reason": "failed", "resumable": False,
+                                           "detail": "OpenAI failed its answer (no code)"}
+            else:
+                assert all(e.kind != "closed" for e in events)
             wire.put(event)
             assert await adapter.receive() == []
         finally:

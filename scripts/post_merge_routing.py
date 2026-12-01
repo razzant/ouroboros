@@ -1,7 +1,7 @@
 """The post-merge check's hand-over to GitHub: one comment per culprit pull request, one issue per red.
 
-scripts/post_merge_check.py runs the steps and documents them; this is its `route` step, with the
-REST calls it makes through the workflow token (tests pass a fake). Every leg of the check runs on
+The `route` step of `.github/workflows/post-merge.yml` (ARCHITECTURE §8) makes these REST calls
+through the workflow token (tests pass a fake). Every leg of the check runs on
 one operating system and owns the `post-merge-red` issues of that system: the system is part of an
 issue's key, title and machine block, and a leg extends and closes only its own issues. A block
 that names no system is a Linux one: the check had only its Linux leg before 2026-10-28. Stdlib only.
@@ -11,9 +11,9 @@ failures of earlier attempts as `prior_failures` — one {head, run, attempt, ba
 measurement, read from the digest-verified receipt — with `origin` naming this run the same way,
 and returns what is still owed as `record["awaiting_handoff"]`, in that same shape. A record is
 re-filed under its own head and its own attempt link, never under this run's; only an open issue
-that lists it (for a size red, one measuring the base its record names), a whole pass or a
-confirmed disappearance on this system retires it, and a record whose failing head this run has
-not reached is settled by nothing — a late rerun cannot close a newer failure.
+that lists it (for a size red, one measuring the base its record names) or proof of retirement
+on this system settles it. A late rerun cannot settle a newer failure. Exact, executed XFAILs
+retire ordinary pytest reds without proving a pass or changing the other lanes.
 A record is owed by its exact ID, a size red once per base it was measured against (`_owed_key`):
 an issue or a pass for one base settles nothing about another.
 """
@@ -240,11 +240,14 @@ def issue_body(block: dict, *, head: str, run_url: str, author: str = "", seen: 
                         "where none did. The cause may lie elsewhere.")
     rows = "\n".join(f"- {_named(nodeid)}{_note(block, nodeid)}" for nodeid in block["ids"])
     sized = sum(nodeid.startswith(SIZE_PREFIX) for nodeid in block["ids"])  # a size test is never found gone: `_size_hint`
+    ordinary = system_of(block) in SYSTEMS and any(
+        node != NODE_LANE and not node.startswith((LINT_PREFIX, SIZE_PREFIX)) for node in block["ids"])
+    xfail = " A fully executed expected failure (XFAIL) also leaves the ordinary pytest list; it is not a pass." if ordinary else ""
     gone = ("" if sized == len(block["ids"]) else ", or finds one outside the size check gone" if sized
             else ", or finds it gone")
     return (f"{opening}\n\n{rows}\n\n{seen} at `{head}`: {run_url}\n\n{_FORWARD}{_size_hint(block)} The "
             f"post-merge check takes a test off this list when a check on {system} runs it and it passes{gone}, "
-            f"and closes this issue when none is left.\n\n{machine_block(block)}\n")
+            f"and closes this issue when none is left.{xfail}\n\n{machine_block(block)}\n")
 
 
 def _note(block: dict, nodeid: str) -> str:
@@ -362,10 +365,15 @@ def _observation_link(repo: str, head, run, attempt) -> str:
     return f"https://github.com/{repo}/commit/{head}" if head else ""
 
 
+def _retirement(answer, *, xfail: bool) -> str | None:
+    # Historical browser handovers can say xfailed without the ordinary tracker's exact execution proof.
+    return answer if answer in ("passed", "absent") or (xfail and answer == "xfailed") else None
+
+
 def route(github, *, classification: dict, attribution: dict, head: str, run_url: str, recheck,
           size_recheck=None, system: str = "linux", same_run=None, checkpoint=None, owed=(), retire=True,
           removed=None, ancestor=None, owed_same_run=None, prior_failures=(), origin=None) -> dict:
-    """Hand each red over, then take off this system's issues what passes at the head.
+    """Hand each red over, then take off this system's issues what settles at the head.
 
     A culprit's pull request gets one comment and one open issue per culprit pull request is
     created or extended; reds without blame not tracked yet get one issue per kind (per base for
@@ -377,18 +385,17 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
     size red once per base it was measured against (`_owed_key`). One this run still owes is
     re-filed under its own head and its own attempt link — never this run's, which did not see it
     fail — and only an open issue that lists it (for a size red, one measuring the base its
-    record names), a whole pass (a Node lane that passed only its retry is none), or outside the
-    size check a confirmed disappearance on this system and on or after its failing head retires
-    it; a record whose failing head this run has not reached is settled by nothing, whatever an
+    record names), a whole pass (not a Node retry pass), a confirmed disappearance outside the size
+    check, or an exact executed XFAIL in ordinary pytest on this system at or after its failing head
+    settles it; a record whose failing head this run has not reached is settled by nothing, whatever an
     older issue lists or this run saw fail. `checkpoint(record)` then receives that hand-over
-    before any recheck starts, so a
-    step killed during the recheck still leaves it. `same_run(ids)` answers what this run already
-    settles: "passed" at the head on this system, "kept" for an id it owes no recheck (the run ran
-    nothing of its existing module, or its own report was no whole pass); `recheck(ids)` runs the
+    before any recheck starts, so a killed step still leaves the hand-over. `same_run(ids)` answers
+    "passed" or "xfailed" at the head on this system, or "kept" for an id it owes no recheck
+    (its existing module was untouched or its report does not settle it); `recheck(ids)` runs the
     others once and answers `outcomes` values; `size_recheck(base, ids)` does so for size ids,
     measured against `base` — a recorded size red is re-measured against the base its record
-    names, and only a pass against that base takes it off. An issue loses each id that passes,
-    named in a comment, and closes when none is left. A failed GitHub call becomes a warning in
+    names, and only a pass against that base takes it off. Each retired ID is accounted for in a
+    comment before its issue changes, and the issue closes when none is left. Failed calls warn in
     the record and the hand-over goes on. Issues of another system are never read further,
     extended or closed.
     """
@@ -479,6 +486,7 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
     node_green = (NODE_LANE not in failed and (node_whole
                                                or node_flaky and NODE_LANE not in prior["ids"]))
     retry_passed = {row["id"] for row in classification.get("flaky", ()) if row.get("retry") == "passed"}
+    xfail = system in SYSTEMS
     # What earlier attempts left owed: each recorded red as its own obligation (`_owed_key`), whatever this
     # run saw of that ID, and each ID owed without a record under the meaning it had. A flaky pass settles
     # nothing about a recorded red: it is no whole pass, no issue and no disappearance.
@@ -513,10 +521,14 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
         if tracked(key):
             continue
         # A red this run saw fail again is settled by no pass of this run: only a tracker settles it.
+        answer = observed.get(nodeid)
         if nodeid not in failed and (
-                observed.get(nodeid) == "passed" or nodeid == NODE_LANE and node_green
+                answer == "passed" or xfail and answer == "xfailed"
+                or nodeid == NODE_LANE and node_green
                 or nodeid.startswith(LINT_PREFIX) and classification.get("lint_checked")
                 or sized_pass(key) or nodeid in checks and removed and removed(nodeid)):
+            if xfail and answer == "xfailed":
+                record["same_run"][nodeid] = answer
             continue
         outstanding.add(key)
     # What is still owed of the recorded failures is re-filed under each record's own head and
@@ -554,8 +566,9 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
     if current_issues or extra:
         status = _close_green(call, github, current_issues, failed, node_green, head, run_url, recheck, record,
                               lint_checked=bool(classification.get("lint_checked")), size_recheck=size_recheck,
-                              same_run=same_run, extra=extra, beyond=beyond_ids)
-        outstanding -= {(nodeid, None) for nodeid in extra if status.get(nodeid) in ("passed", "absent")}
+                              same_run=same_run, extra=extra, beyond=beyond_ids, retry_passed=retry_passed)
+        outstanding -= {(nodeid, None) for nodeid in extra
+                        if _retirement(status.get(nodeid), xfail=xfail and nodeid not in retry_passed)}
     if known and issues and not retire:
         record["warnings"].append("An older rerun cannot retire this branch’s open failures.")
     record["complete"] = known  # unreadable open issues: no recheck ran, whatever this run handed over
@@ -564,10 +577,11 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
 
 
 def _close_green(call, github, issues, failed, node_green, head, run_url, recheck, record, *,
-                 lint_checked=False, size_recheck=None, same_run=None, extra=(), beyond=()) -> dict:
+                 lint_checked=False, size_recheck=None, same_run=None, extra=(), beyond=(), retry_passed=()) -> dict:
     ids = sorted({nodeid for issue in issues for nodeid in issue["block"]["ids"]
                   if not nodeid.startswith((LINT_PREFIX, SIZE_PREFIX))} - failed - {NODE_LANE} - set(beyond))
-    record["same_run"] = known = dict(same_run(ids)) if same_run and ids else {}
+    known = dict(same_run(ids)) if same_run and ids else {}
+    record["same_run"].update(known)
     rest = sorted((set(ids) | set(extra)) - known.keys())
     record["rechecked"] = dict(recheck(rest)) if rest else {}
     status = {**record["rechecked"], **known}
@@ -580,53 +594,57 @@ def _close_green(call, github, issues, failed, node_green, head, run_url, rechec
         size_status[base] = size_recheck(base, sorted(sized[base]))
         record["rechecked"].update({f"{nodeid} against {base[:12]}": value for nodeid, value in size_status[base].items()})
 
-    def green(block, nodeid):
-        if nodeid in beyond:
-            return False  # a red recorded at a head this run has not reached is not green here
+    def retirement(block, nodeid):
+        if nodeid in beyond or nodeid in failed:
+            return None
         if nodeid == NODE_LANE:
-            return node_green
+            return "passed" if node_green else None
         if nodeid.startswith(LINT_PREFIX):  # the head's whole tree was linted: a finding not seen is gone
-            return lint_checked and nodeid not in failed
+            return "absent" if lint_checked else None
         if nodeid.startswith(SIZE_PREFIX):  # a growth inside a later base is invisible to that check, and a
             # missing size test proves nothing: only a pass against the base the issue measures takes it off
-            return nodeid not in failed and (size_status.get(size_base(block)) or {}).get(nodeid) == "passed"
-        return nodeid not in failed and status.get(nodeid) in ("passed", "absent")
+            return "passed" if (size_status.get(size_base(block)) or {}).get(nodeid) == "passed" else None
+        return _retirement(status.get(nodeid), xfail=system_of(block) in SYSTEMS and nodeid not in retry_passed)
 
     for issue in issues:
         block, number = issue["block"], issue["number"]
-        gone = [nodeid for nodeid in block["ids"] if green(block, nodeid)]
+        gone = {nodeid: answer for nodeid in block["ids"] if (answer := retirement(block, nodeid))}
         system = NAMES[system_of(block)]
         if gone and system_of(block) == "browser" and _reread(call, github, number) != block:
             record["warnings"].append(f"issue #{number} changed since it was read (or did not read again): "
                                       "the next run settles it")
             continue
-        if gone and len(gone) == len(block["ids"]):
-            text = (f"Green at `{head}` on {system}: every test this issue tracks passes on `ouroboros` or no longer "
-                    f"exists ({run_url}). Closing.")
-            if (call(f"comment on #{number}", github.post, f"issues/{number}/comments", {"body": text})[0]
-                    and call(f"close #{number}", github.patch, f"issues/{number}",
-                             {"state": "closed", "state_reason": "completed"})[0]):
-                record["closed"].append(number)
-        elif gone:
-            # The machine block keeps what is still not green; the comments are the record of what left it.
-            rest = _keep(block, [nodeid for nodeid in block["ids"] if nodeid not in gone])
+        if not gone:
+            continue
+        rest = _keep(block, [nodeid for nodeid in block["ids"] if nodeid not in gone])
+        if system_of(block) == "browser" and not rest["ids"]:
+            # The browser reader takes exact IDs from the closed issue's block, not from Markdown.
+            texts = [f"Green at `{head}` on {system}: every test this issue tracks passes on `ouroboros` or no longer "
+                     f"exists ({run_url}). Closing."]
+        else:
             texts = _retired_comments(gone, head=head, run_url=run_url, system=system, left=len(rest["ids"]))
-            if (all(call(f"comment on #{number}", github.post, f"issues/{number}/comments", {"body": text})[0]
-                    for text in texts)
-                    and call(f"narrow #{number}", github.patch, f"issues/{number}", {"body": issue_body(
-                        rest, head=head, run_url=run_url, author=issue.get("author", ""), seen="Still not passing")})[0]):
-                issue["block"] = rest
-                record["narrowed"].append({"issue": number, "ids": gone})
+        if not all(call(f"comment on #{number}", github.post, f"issues/{number}/comments", {"body": text})[0]
+                   for text in texts):
+            continue
+        if not rest["ids"]:
+            if call(f"close #{number}", github.patch, f"issues/{number}",
+                    {"state": "closed", "state_reason": "completed"})[0]:
+                record["closed"].append(number)
+        elif call(f"narrow #{number}", github.patch, f"issues/{number}", {"body": issue_body(
+                rest, head=head, run_url=run_url, author=issue.get("author", ""), seen="Still not passing")})[0]:
+            issue["block"] = rest
+            record["narrowed"].append({"issue": number, "ids": list(gone)})
     return status
 
 
-def _retired_comments(ids, *, head: str, run_url: str, system: str, left: int) -> list[str]:
+def _retired_comments(status, *, head: str, run_url: str, system: str, left: int) -> list[str]:
     """The comments that name the ids leaving an issue, each within GitHub's comment limit."""
-    opening = (f"Green at `{head}` on {system} ({run_url}): these pass on `ouroboros` or no longer exist, so this "
-               "issue no longer tracks them:\n\n")
+    title = "Settled" if "xfailed" in status.values() else "Green"  # browser history reads "Green at"
+    opening = f"{title} at `{head}` on {system} ({run_url}): taking these off the unexpected-failure list:\n\n"
     closing = f"\n\nStill tracked here: {left}."
+    reasons = {"passed": "passed", "absent": "no longer found", "xfailed": "XFAIL (ran and failed as expected)"}
     chunks, rows = [], []
-    for row in (f"- {_named(nodeid)}" for nodeid in ids):
+    for row in (f"- {_named(nodeid)}: {reasons[answer]}" for nodeid, answer in status.items()):
         if rows and len(opening) + len(closing) + sum(len(line) + 1 for line in rows) + len(row) > _COMMENT_LIMIT:
             chunks.append(rows)
             rows = []
