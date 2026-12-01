@@ -1301,13 +1301,12 @@ def test_the_find_sheet_stays_a_step_under_the_rooms_bar_with_the_keyboard_up(sh
     assert abs(raised['fromBar'] - rested['fromBar']) <= 1, (rested, raised)
 
 
-# The typing room read at its newest message: its bar and composer, the feed they float over, the composer's edge.
+# The typing room as it stands (read, never scrolled): its bar and composer, the feed they float over, the composer's edge.
 TYPING_ROOM = """id => {
     const field = document.getElementById(id), area = field.closest('#chat-input-area, .chat-input-area');
     const room = field.closest('.project-panel') || document.getElementById('page-chat');
     const bar = room.querySelector('.project-panel-bar, .chat-page-header');
     const feed = (field.closest('.chat-instance-panel') || room).querySelector('#chat-messages, .chat-messages');
-    feed.scrollTop = feed.scrollHeight;
     const box = (el) => el.getBoundingClientRect();
     const rows = [...feed.querySelectorAll('.chat-bubble')].filter((el) => el.getClientRects().length);
     return {keyboard: document.body.classList.contains('keyboard-open'), bar: getComputedStyle(bar).position,
@@ -1322,12 +1321,9 @@ TYPING_ROOM = """id => {
 def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shell_ui, project_room):
     """An open keyboard makes the room shorter and changes nothing else (owner 27.11, the keyboard's variant A): the bar
     and the composer still float over the feed, which runs to the room's top under the bar, the composer keeps its edge,
-    and the newest message rests just above the composer while it holds a staged file and a draft of three lines."""
-    page = phone(shell_ui, telegram=False)
-    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history([LONG_LINE] * 12)))
-    page.goto(shell_ui['url'])
-    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
-    field, field_id = room_field(page, project_room)
+    and the newest message rests just above the composer while it holds a staged file and a draft of three lines. The
+    room starts at its newest message and is read as it stands, so a reader left behind by the change shows (review A3)."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12)
     scope = '#project-panel' if project_room else '#page-chat'
     page.locator(f'{scope} input[type=file]').first.set_input_files(
         {'name': 'notes.txt', 'mimeType': 'text/plain', 'buffer': b'Notes for the draft.'})
