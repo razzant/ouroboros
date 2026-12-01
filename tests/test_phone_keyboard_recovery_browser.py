@@ -1344,10 +1344,14 @@ def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shel
 
 
 # A typing composer's staged files as a finger meets them: where the composer stands against the bar, every file's × once
-# the strip has been scrolled to it (as a finger scrolls the strip), and whether Send takes its press.
+# the strip has been scrolled to it (as a finger scrolls the strip), and whether Send and the newest message's footer
+# actions take their press.
 STAGED = """id => {
     const area = document.getElementById(id.replace(/input$/, 'input-area')), strip = area.querySelector('.chat-attachment-preview');
     const room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const feed = document.getElementById(id.replace(/input$/, 'messages'));
+    const newest = [...feed.querySelectorAll('.chat-bubble')].filter(el => el.getClientRects().length).at(-1);
+    const footer = newest ? [...newest.querySelectorAll('button')].filter(el => el.getClientRects().length) : [];
     const bar = room.querySelector('.chat-page-header, .project-panel-bar'), send = area.querySelector('.chat-send-inline');
     const box = el => el.getBoundingClientRect();
     const reached = el => { const r = box(el), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
@@ -1366,6 +1370,7 @@ STAGED = """id => {
     const height = el => (el ? Math.round(box(el).height * 10) / 10 : null), style = getComputedStyle(area);
     return {barBottom: box(bar).bottom, areaTop: box(area).top, viewport: visualViewport.height, rows, removes,
             short: Boolean(area.closest('[data-short-room]')), send: reached(send), sendBottom: box(send).bottom,
+            footer: footer.map(reached),
             keyboard: document.body.classList.contains('keyboard-open'),
             parts: {area: height(area), pad: [style.paddingTop, style.paddingBottom], strip: height(strip),
                     badge: height(strip.querySelector('.attach-badge')), row: height(area.querySelector('.chat-toolbar-row')),
@@ -1377,11 +1382,12 @@ STAGED = """id => {
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell_ui, project_room, short):
     """While typing the composer never grows under the room's bar (owner 27.11, the keyboard's variant A; review A1): in
-    a short room its staged files lie in one row that scrolls sideways, every × whole and in reach, Send anchored and
-    every control in reach, and a press at the second ×'s centre removes that file. Four real files with long names, a
-    three-line draft, the page's own viewport handler. A taller room keeps its rows and the newest message's foot (the
-    passing control); a 180 px room sheds feed last, as it sheds air and the capsule row first (DESIGN "The composer
-    field"), so there the feed keeps what the row of files and one field line leave."""
+    a short room its staged files lie in one row that scrolls sideways, every × whole and in reach, Send anchored, the
+    newest message's footer actions and every control in reach, and a press at the second ×'s centre removes that file.
+    Four real files with long names, a three-line draft, the page's own viewport handler. A taller room keeps its rows
+    and the newest message's foot in its clear band (the passing control); a 180 px room sheds feed last, as it sheds
+    air and the capsule row first (DESIGN "The composer field"), so there the feed keeps what the row of files and one
+    field line leave: the footer's time sits behind the bar's lower edge and its actions still take their press."""
     width, height, visible = (667, 375, 180) if short else (390, 844, 508)
     page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height)
     area = page.locator('#' + field_id.replace('input', 'input-area'))
@@ -1404,6 +1410,7 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
     assert staged['rows'] == 1 if short else staged['rows'] >= 2, ('one sideways row in a short room only', staged)
     assert staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, ('Send anchored and in reach', staged)
+    assert staged['footer'] and all(staged['footer']), ("the newest message's footer takes its presses", staged)
     assert not fit['unreached'] and fit['clearHeight'] >= 0, ('every control in reach, the feed above the composer', fit)
     assert fit['foot'] or short, ("the newest message's foot in view", fit)
     assert remaining == 3, ('the press removed its file', staged, remaining)
