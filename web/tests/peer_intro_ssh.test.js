@@ -96,7 +96,7 @@ test('reopening a hand-accepted link\'s check reads no code over SSH and confirm
     sheet = openCodeCheck(manual, { api, askConfirm: async () => true });
     await settled();
     await view.press('[data-intro-differ]');
-    assert.deepEqual(calls, [['revoke', 'lnk-velm', { revokeRemote: false }]]);
+    assert.deepEqual(calls, [['revoke', 'lnk-velm', { revokeRemote: false, expectPending: true }]]);
     sheet.close();
 });
 
@@ -252,7 +252,8 @@ test('Pause holds letters, shows the observed channel separately and never repor
         [channel({ state: 'up', remote_code_check: 'confirmed', subreason: 'return_check_verified' }), 'Channel open', false],
         [channel({ state: 'up', last_check: 'failed' }), 'Last check failed', true],
         [channel({ state: 'waiting_owner', reason: 'auth_required', detail: 'Permission denied (publickey).' }), 'SSH to box-dev needs sign-in', true],
-        [channel({ state: 'stopped', reason: 'not_started' }), 'Channel stopped', false],
+        [channel({ state: 'stopped', reason: 'not_started' }), 'Channel stopped', true],
+        [channel({ state: 'stopped', reason: 'switch_unreadable' }), 'Channel stopped', true],
         [channel({ state: 'stopped', reason: 'panic' }), 'Stopped by Panic', false],
     ];
     for (const [observed, word, retry] of cases) {
@@ -331,6 +332,22 @@ test('on Pause, Reconnect after SSH asked for a sign-in retries only the channel
     await page.press('[data-own-act="reconnect"]');
     assert.deepEqual([asked, edits], [['lnk-velm'], []]);
     assert.equal(page.said('p-velm:channel').textContent, 'Reconnected.');
+});
+
+test('on Pause, an unreadable switch refuses Reconnect in words; a channel without an SSH name offers none', async (t) => {
+    const stopped = placeOf({ state: 'paused', link: linkRaw({ channel: channel({ state: 'stopped', reason: 'switch_unreadable' }) }) });
+    const asked = [], edits = [];
+    const page = blockPage(t, () => [stopped], { reconnectLink: async (id) => { asked.push(id); throw refusal(503, 'switch_unreadable'); },
+        updatePlace: async (...args) => { edits.push(args); return {}; } });
+    await page.press('[data-own-act="reconnect"]');
+    assert.deepEqual([asked, edits], [['lnk-velm'], []]);
+    const line = page.said('p-velm:channel');
+    assert.match(line.textContent, /Could not read whether Panic holds here\. Try Reconnect again\./);
+    assert.equal(line.dataset.tone, 'warn');
+    assert.match(wordsOf(page.body), /Letters are paused\./);
+    const noAlias = placeOf({ state: 'paused', link: linkRaw({ ssh_alias: '',
+        channel: channel({ state: 'stopped', reason: 'not_started' }) }) });
+    assert.doesNotMatch(ownRowHtml(noAlias, { ...UI, open: 'p-velm' }), /data-own-act="reconnect"/, 'no SSH name, no Reconnect');
 });
 
 test('a rule saved over a newer revision still says Changed elsewhere and keeps the draft', async (t) => {
@@ -493,7 +510,7 @@ test('withdrawn on the other computer: the sheet says so and offers Remove link 
         assert.equal(view.control('[data-intro-retry]'), null, `${code}: reading again cannot bring it back`);
         await view.press('[data-intro-remove]');
         assert.match(asked[0], /withdrawn on box-dev/, code);
-        assert.deepEqual(calls, [['lnk-velm', { revokeRemote: false }]], `${code}: removed here only`);
+        assert.deepEqual(calls, [['lnk-velm', { revokeRemote: false, expectPending: true }]], `${code}: removed here only`);
         assert.ok(sheet.closed, code);
     }
     const view = sheetPage(t), removed = [];
@@ -503,7 +520,7 @@ test('withdrawn on the other computer: the sheet says so and offers Remove link 
         revokeLink: async (id, options) => { removed.push([id, options]); return { revokedAt: AT }; } } });
     await settled();
     await view.press('[data-intro-again]');
-    assert.deepEqual(removed, [['lnk-velm', { revokeRemote: false }]], 'the withdrawn introduction\'s record on this side goes first, and only here');
+    assert.deepEqual(removed, [['lnk-velm', { revokeRemote: false, expectPending: true }]], 'the withdrawn introduction\'s record on this side goes first, and only here');
     assert.equal(view.control('[data-intro-name]').getAttribute('value'), 'Velm');
     assert.equal(view.control('[data-intro-ssh]').getAttribute('value'), 'box-dev');
     assert.equal(wordsOf(view.control('[data-intro-go]')), 'Connect');
@@ -635,6 +652,7 @@ test('Connect recovery checks the same attempt twice and never sends a second in
         return json(504, { error: 'response_interrupted' });
     });
     view.env.routes.set('/api/places', earlierPlaces());
+    view.env.routes.set(`/api/peer-links/${id}`, json(200, { link: { ...pendingRaw(id), ssh_pending_step: '' } }));
     const codeRead = `/api/peer-links/${id}/remote-code`;
     view.env.routes.set(codeRead, json(200, { link_id: id, ssh_alias: 'box-dev', remote_code: '418207', code_check: 'pending' }));
     await readyToConnect(t, view, { api: { connectSsh, readLink, readRemoteCode, readPlaces } });
@@ -642,7 +660,7 @@ test('Connect recovery checks the same attempt twice and never sends a second in
     assert.equal(view.control('[data-intro-go]'), null);
     await view.press('[data-intro-check]');
     const read = `/api/peer-links/${attempt}`;
-    assert.deepEqual(view.env.calls, [url, read, read, '/api/places', codeRead]);
+    assert.deepEqual(view.env.calls, [url, read, read, '/api/places', `/api/peer-links/${id}`, codeRead]);
     assert.match(view.html(), /Code here 418 207 Code on box-dev 418 207/);
 });
 
@@ -650,7 +668,7 @@ test('D2-A4: typed existing pending link opens that exact code check without ano
     const view = sheetPage(t), changed = [], posts = [];
     const id = 'lnk-earlier', existing = `/api/peer-links/${id}`, url = '/api/peer-links/connect-ssh';
     view.env.routes.set(url, json(409, { error: 'link_already_pending', refusal_code: 'link_already_pending', link_id: id }));
-    view.env.routes.set(existing, json(200, { link: pendingRaw(id) }));
+    view.env.routes.set(existing, json(200, { link: { ...pendingRaw(id), ssh_pending_step: '' } }));
     view.env.routes.set('/api/places', earlierPlaces());
     view.env.routes.set(`${existing}/remote-code`, (_url, init) => {
         posts.push([init.method, JSON.parse(init.body)]);
@@ -660,7 +678,7 @@ test('D2-A4: typed existing pending link opens that exact code check without ano
     await view.press('[data-intro-go]');
     assert.match(view.html(), /Code here 418 207 Code on box-dev 418 207/);
     assert.equal(view.control('[data-intro-go]'), null);
-    assert.deepEqual(view.env.calls, [url, existing, '/api/places', `${existing}/remote-code`]);
+    assert.deepEqual(view.env.calls, [url, existing, '/api/places', existing, `${existing}/remote-code`]);
     assert.deepEqual(posts, [['POST', {}]]);
     assert.deepEqual(changed, ['p-velm']);
 });
@@ -1056,7 +1074,7 @@ test('R5-A3/K1: Introduce again removes the withdrawn introduction\'s record fir
     await view.press('[data-intro-go]');
     assert.match(view.html(), /Code here 555 123 Code on box-dev 555 123/, 'the new introduction, not the dead check opened again');
     assert.doesNotMatch(view.html(), /withdrawn/);
-    assert.deepEqual(sent, [['revoke', {}], ['connect', '']], 'this side\'s record went first, and only here, so Connect found no pending record');
+    assert.deepEqual(sent, [['revoke', { expect_pending: true }], ['connect', '']], 'this side\'s record went first, and only here, so Connect found no pending record');
 });
 
 test('R5-A3: Introduce again after a lost removal reply reads that link: a removal that landed goes on, one that did not stays put', async (t) => {
@@ -1086,6 +1104,47 @@ test('R5-A3: Introduce again after a lost removal reply reads that link: a remov
     second.close();
 });
 
+for (const action of ['differ', 'again']) {
+    test(`F4: ${action} recovers its own local removal on a guarded retry after the reply and first read were lost`, async (t) => {
+        stubRuleField(t);
+        const view = sheetPage(t), there = `${CHECK}/remote-code`, revoke = `${CHECK}/revoke`;
+        const changed = [], bodies = [];
+        view.env.routes.set(there, action === 'again' ? json(409, { refusal_code: 'remote_link_revoked' })
+            : json(200, { link_id: 'lnk-velm', ssh_alias: 'box-dev', remote_code: '999000', code_check: 'pending' }));
+        let reads = 0;
+        view.env.routes.set(CHECK, () => {
+            reads += 1;
+            if (reads === 2) return json(503, { refusal_code: 'peer_links_unreadable' });
+            return json(200, { link: hereRaw(reads === 1 ? {} : { revoked_at: NEWER }) });
+        });
+        view.env.routes.set(revoke, (_url, init) => {
+            bodies.push(JSON.parse(init.body));
+            return bodies.length === 1 ? new TypeError('Failed to fetch') : json(409, { refusal_code: 'link_not_pending' });
+        });
+        const sheet = openCodeCheck(pending({ ssh_auto: true }), { api: { readRemoteCode, readLink, revokeLink },
+            askConfirm: async () => true, onChanged: (id) => changed.push(id) });
+        await settled();
+        const atOpen = changed.length;
+        await view.press(`[data-intro-${action}]`);
+        assert.match(view.html(), /Removal was not confirmed\./);
+        await view.press(`[data-intro-${action}]`);
+        assert.equal(sheet.closed, false, 'the settled local result is shown, not discarded as a stale sheet');
+        if (action === 'differ') {
+            assert.equal(wordsOf(view.control('#peer-intro-title')), 'Link removed here');
+            assert.match(view.html(), /Removal on box-dev wasn’t confirmed\. Check Circles on box-dev/);
+        } else {
+            assert.equal(view.control('[data-intro-name]').getAttribute('value'), 'Velm');
+            assert.equal(view.control('[data-intro-ssh]').getAttribute('value'), 'box-dev');
+            assert.equal(wordsOf(view.control('[data-intro-go]')), 'Connect');
+        }
+        const guarded = action === 'differ' ? { revoke_remote: true, expect_pending: true } : { expect_pending: true };
+        assert.deepEqual(bodies, [guarded, guarded]);
+        assert.deepEqual(view.env.calls, [CHECK, there, revoke, CHECK, revoke, CHECK], 'the read recovers the outcome without another write');
+        assert.deepEqual(changed.slice(atOpen), ['p-velm']);
+        sheet.close();
+    });
+}
+
 test('R5-K1: a withdrawal found when the sheet opens tells Circles to read the link again', async (t) => {
     const changed = [];
     const view = sheetPage(t);
@@ -1111,7 +1170,7 @@ test('R5-K1: a withdrawal found at They match tells Circles to read the link aga
 async function connectAgain(t, { places = earlierPlaces(), choice = 'private', storedLink = null } = {}) {
     const view = sheetPage(t), id = 'lnk-earlier', existing = `/api/peer-links/${id}`, changed = [];
     view.env.routes.set('/api/peer-links/connect-ssh', json(409, { error: 'link_already_pending', refusal_code: 'link_already_pending', link_id: id }));
-    view.env.routes.set(existing, json(200, { link: storedLink ?? pendingRaw(id) }));
+    view.env.routes.set(existing, json(200, { link: storedLink ?? { ...pendingRaw(id), ssh_pending_step: '' } }));
     view.env.routes.set('/api/places', places);
     view.env.routes.set(`${existing}/remote-code`, json(200, { link_id: id, ssh_alias: 'box-dev', remote_code: '418207', code_check: 'pending' }));
     view.env.routes.set(`${existing}/confirm`, json(200, { ...linkRaw({ link_id: id }), place_id: 'p-velm' }));
@@ -1163,7 +1222,7 @@ test('R5-C7: another rule is another term, and terms that cannot be read resume 
 });
 
 test('R5-C7: an earlier introduction that does not let this Ouroboros ask for work there is never silently resumed', async (t) => {
-    const page = await connectAgain(t, { storedLink: { ...pendingRaw('lnk-earlier'), remote_may_start: false } });
+    const page = await connectAgain(t, { storedLink: { ...pendingRaw('lnk-earlier'), remote_may_start: false, ssh_pending_step: '' } });
     const { view, changed, existing } = page;
     assert.match(view.html(), /An introduction to box-dev is already waiting for its code check\./);
     assert.match(view.html(), /It was made so this Ouroboros cannot ask Velm for work there\./, 'its remote direction is one of its terms');
@@ -1499,7 +1558,7 @@ test('a reopened automatic check takes the confirmation in flight from this link
     assert.equal(wordsOf(held.control('[data-intro-differ]')), 'Remove here');
     await held.press('[data-intro-differ]');
     assert.deepEqual(asked, ['This removes the link on this computer only.']);
-    assert.deepEqual(calls.slice(4), [['revoke', 'lnk-velm', { revokeRemote: false }]], 'removed here only, nothing sent there');
+    assert.deepEqual(calls.slice(4), [['revoke', 'lnk-velm', { revokeRemote: false, expectPending: true }]], 'removed here only, nothing sent there');
     assert.ok(first.closed);
 
     // The other way round: the row still shows a confirmation the host has since cleared; the record alone gives the ordinary choice.
@@ -1525,4 +1584,198 @@ test('a reopened automatic check takes the confirmation in flight from this link
     await unread.press('[data-intro-check]');
     assert.deepEqual(calls, [['here', 'lnk-velm'], ['here', 'lnk-velm']]);
     third.close();
+});
+
+test('Resume of an earlier automatic introduction, Retry and a reopened check offer one choice from a fresh read of that pair; nothing is offered while it reads', async (t) => {
+    // Inert fixture doors only. The terms screen of the earlier introduction stayed open; meanwhile a confirmation was recorded
+    // for that link here (another sheet), and the code there answers late.
+    const page = await connectAgain(t, { choice: 'shared' });
+    const { view, existing } = page;
+    assert.match(view.html(), /already waiting for its code check/);
+    const here = json(200, { link: { ...pendingRaw('lnk-earlier'), ssh_pending_step: 'confirm' } });
+    const late = json(200, { link_id: 'lnk-earlier', ssh_alias: 'box-dev', remote_code: '418207', code_check: 'pending' });
+    let hereAnswer, answer;
+    view.env.routes.set(existing, () => new Promise((resolve) => { hereAnswer = () => resolve(here); }));
+    view.env.routes.set(`${existing}/remote-code`, () => new Promise((resolve) => { answer = () => resolve(late); }));
+    const before = view.env.calls.length;
+    const held = (phase) => {
+        for (const hook of ['[data-intro-match]', '[data-intro-differ]']) assert.equal(view.control(hook)?.disabled, true, `${hook} waits for ${phase}`);
+    };
+    await view.press('[data-intro-resume]');
+    assert.deepEqual(view.env.calls.slice(before), [existing], 'do not ask there before the local record answers');
+    held('the local GET');
+    assert.equal(view.control('[data-intro-resume]'), null, 'the earlier choice is not actionable during the local GET');
+    hereAnswer();
+    await settled();
+    assert.deepEqual(view.env.calls.slice(before), [existing, `${existing}/remote-code`], 'this link here, then the code there');
+    assert.match(view.html(), /Reading the code on box-dev…/);
+    held('remote-code');
+    answer();
+    await settled();
+    const choice = () => [view.html(), view.control('[data-intro-match]')?.disabled, wordsOf(view.control('[data-intro-differ]'))];
+    const resumed = choice();
+    assert.match(resumed[0], /The other computer has not confirmed the result\./, 'the record read now, not the earlier screen');
+    assert.deepEqual(resumed.slice(1), [true, 'Remove here']);
+    view.env.routes.set(existing, here);
+    view.env.routes.set(`${existing}/remote-code`, late);
+    await view.press('[data-intro-retry]');
+    assert.deepEqual(choice(), resumed, 'Retry gives the same choice');
+    page.sheet.close();
+    openCodeCheck(pending({ ssh_auto: true, link_id: 'lnk-earlier' }), { api: { readLink, readRemoteCode } });
+    await settled();
+    assert.deepEqual(choice(), resumed, 'a reopened row gives the same choice');
+    assert.equal(view.env.calls.filter((call) => call.endsWith('/confirm')).length, 0, 'nothing confirmed, nothing sent a second time');
+});
+
+test('Resume closes and notifies Circles when remote-code says the local introduction settled after its GET', async (t) => {
+    const { view, sheet, existing, changed } = await connectAgain(t, { choice: 'shared' });
+    view.env.routes.set(`${existing}/remote-code`, json(409, { refusal_code: 'link_not_pending' }));
+    const before = view.env.calls.length;
+    await view.press('[data-intro-resume]');
+    assert.equal(sheet.closed, true, 'a settled local link must not still offer Remove here');
+    assert.deepEqual(changed, ['p-velm', 'p-velm'], 'Resume selects the row; the settled result updates it');
+    assert.deepEqual(view.env.calls.slice(before), [existing, `${existing}/remote-code`], 'no extra request or write');
+});
+
+test('Check again after a typed confirmation refusal and a failed local read makes a fresh automatic observation', async (t) => {
+    const there = `${CHECK}/remote-code`, confirm = `${CHECK}/confirm`;
+    const { view, sheet } = checkSheet(t, { confirm: json(503, { refusal_code: 'pairing_terms_unconfirmed' }),
+        link: json(503, { refusal_code: 'peer_links_unreadable' }) });
+    await settled();
+    await view.press('[data-intro-match]');
+    assert.match(view.html(), /Could not confirm whether the link started/);
+    assert.match(view.html(), /Could not verify/);
+    assert.deepEqual(view.env.calls, [CHECK, there, confirm, CHECK]);
+    view.env.routes.set(CHECK, json(200, { link: hereRaw() }));
+    await view.press('[data-intro-check]');
+    assert.deepEqual(view.env.calls.slice(4), [CHECK, there], 'Check again reads here and there, without confirming again');
+    const choice = () => [view.html(), view.control('[data-intro-match]')?.disabled, wordsOf(view.control('[data-intro-differ]'))];
+    const kept = choice();
+    assert.doesNotMatch(kept[0], /Could not verify/, 'the old alert is not a result of the new read');
+    assert.deepEqual(kept.slice(1), [false, 'They differ']);
+    sheet.close();
+    openCodeCheck(pending({ ssh_auto: true }), { api: { readLink, readRemoteCode } });
+    await settled();
+    assert.deepEqual(choice(), kept, 'reopening does not offer a different choice');
+});
+
+test('a local confirmation reserved between the two reads holds They match and makes removal local only', async (t) => {
+    const view = sheetPage(t), there = `${CHECK}/remote-code`;
+    let step = '';
+    view.env.routes.set(CHECK, () => json(200, { link: hereRaw({ ssh_pending_step: step }) }));
+    for (const code of ['418207', '999000']) {
+        step = '';
+        view.env.routes.set(there, () => {
+            step = 'confirm';  // a newer observation from the same owner door, not from the remote peer
+            return json(200, { link_id: 'lnk-velm', ssh_alias: 'box-dev', remote_code: code, code_check: 'pending', ssh_pending_step: step });
+        });
+        const before = view.env.calls.length;
+        const open = () => openCodeCheck(pending({ ssh_auto: true }), { api: { readLink, readRemoteCode } });
+        const sheet = open();
+        await settled();
+        assert.equal(view.control('[data-intro-match]')?.disabled, true, `the newer reservation holds confirmation (${code})`);
+        assert.equal(wordsOf(view.control('[data-intro-differ]')), 'Remove here', 'the newer reservation also limits removal');
+        await view.press('[data-intro-match]');
+        const kept = view.html();
+        sheet.close();
+        const reopened = open();
+        await settled();
+        assert.equal(view.html(), kept, 'reopening shows the same confirmation and removal scope');
+        assert.deepEqual(view.env.calls.slice(before), [CHECK, there, CHECK, there], 'no second confirm, revoke or extra GET');
+        reopened.close();
+    }
+});
+
+test('Escape closes an automatic same-terms Resume while the local GET waits and ignores its late reply', async (t) => {
+    const view = sheetPage(t), id = 'lnk-earlier', existing = `/api/peer-links/${id}`, connect = '/api/peer-links/connect-ssh';
+    const here = json(200, { link: hereRaw({ link_id: id }) });
+    let first = true, answer;
+    view.env.routes.set(connect, json(409, { refusal_code: 'link_already_pending', link_id: id }));
+    view.env.routes.set('/api/places', earlierPlaces());
+    view.env.routes.set(existing, () => {
+        if (first) { first = false; return here; }
+        return new Promise((resolve) => { answer = () => resolve(here); });
+    });
+    const sheet = await readyToConnect(t, view, { api: { connectSsh, readLink, readRemoteCode, readPlaces } });
+    await view.press('[data-intro-go]');
+    const calls = [connect, existing, '/api/places', existing];
+    assert.deepEqual(view.env.calls, calls, 'the automatic Resume reached only its local observation');
+    await view.sheet().querySelector('[role="dialog"]').fire('keydown', { key: 'Escape', target: view.control('[data-intro-body]'),
+        preventDefault() {}, stopPropagation() {} });
+    const closedOnEscape = sheet.closed;
+    answer();
+    await settled();
+    assert.equal(closedOnEscape, true, 'Escape closes during the read-only observation');
+    assert.deepEqual(view.env.calls, calls, 'a late reply must not send remote-code or reopen the sheet');
+    assert.equal(view.sheet(), null);
+});
+
+test('a stale They-differ removal refused by the settled link closes the sheet and tells Circles, without a re-read', async (t) => {
+    const view = sheetPage(t), id = 'lnk-velm', url = `/api/peer-links/${id}`;
+    let reads = 0;
+    view.env.routes.set(url, () => json(200, { link: reads++ === 0 ? hereRaw() : hereRaw({ code_check: 'confirmed' }) }));
+    view.env.routes.set(`${url}/remote-code`, json(200, { link_id: id, ssh_alias: 'box-dev', remote_code: '999000', code_check: 'pending' }));
+    let revokes = 0;
+    view.env.routes.set(`${url}/revoke`, () => { revokes += 1; return json(409, { error: 'link_not_pending', refusal_code: 'link_not_pending' }); });
+    const changed = [];
+    const sheet = openCodeCheck(pending({ ssh_auto: true }), { api: { readLink, readRemoteCode, revokeLink },
+        askConfirm: async () => true, onChanged: (placeId) => changed.push(placeId) });
+    await settled();
+    await view.press('[data-intro-differ]');
+    assert.equal(sheet.closed, true, 'the stale removal ends at the settled introduction');
+    assert.deepEqual(changed, ['p-velm'], 'Circles reads the row again');
+    assert.equal(revokes, 1);
+    assert.deepEqual(view.env.calls, [url, `${url}/remote-code`, `${url}/revoke`], 'the refusal is the answer: no second request');
+    assert.equal(view.sheet(), null);
+});
+
+test('F3: a changed removal scope reobserves the pending link and offers Remove here without another removal', async (t) => {
+    const there = `${CHECK}/remote-code`, revoke = `${CHECK}/revoke`, sent = [], changed = [];
+    const { view, sheet } = checkSheet(t, { link: json(200, { link: hereRaw({ ssh_pending_step: 'confirm' }) }),
+        askConfirm: async () => true, onChanged: (id) => changed.push(id) });
+    view.env.routes.set(there, json(200, { link_id: 'lnk-velm', ssh_alias: 'box-dev', remote_code: '999000', code_check: 'pending' }));
+    view.env.routes.set(revoke, (_url, init) => {
+        sent.push(JSON.parse(init.body));
+        return json(409, { refusal_code: 'revoke_scope_changed' });
+    });
+    await settled();
+    assert.equal(wordsOf(view.control('[data-intro-differ]')), 'They differ');
+    await view.press('[data-intro-differ]');
+    assert.equal(sheet.closed, false);
+    assert.equal(wordsOf(view.control('[data-intro-differ]')), 'Remove here');
+    assert.equal(view.control('[data-intro-match]').disabled, true);
+    assert.deepEqual(view.env.calls, [CHECK, there, revoke, CHECK, there]);
+    assert.deepEqual(sent, [{ revoke_remote: true, expect_pending: true }]);
+    assert.deepEqual(changed, [], 'the refusal is not a removal');
+    sheet.close();
+});
+
+test('C5: a lost Connect reply recovered by its attempt ID ends with no Circles refresh after Escape', async (t) => {
+    const view = sheetPage(t), url = '/api/peer-links/connect-ssh', id = 'lnk-paired';
+    let attempt, answer;
+    view.env.routes.set(url, (_address, init) => {
+        attempt = JSON.parse(init.body).attempt_id;
+        view.env.routes.set(`/api/peer-links/${attempt}`, () => json(200, { link: pendingRaw(id) }));
+        return json(504, { error: 'response_interrupted' });
+    });
+    view.env.routes.set('/api/places', earlierPlaces());
+    view.env.routes.set(`/api/peer-links/${id}`, () => new Promise((resolve) => { answer = () => resolve(json(200, { link: { ...pendingRaw(id), ssh_pending_step: '' } })); }));
+    let refreshes = 0;
+    const changed = [];
+    const sheet = await readyToConnect(t, view, { api: { connectSsh, readLink, readRemoteCode, readPlaces },
+        onChanged: (placeId) => changed.push(placeId), refresh: () => { refreshes += 1; } });
+    await view.press('[data-intro-go]');
+    // The same terms resume automatically; the resumed link's observation (this link here) is still reading.
+    assert.deepEqual(view.env.calls, [url, `/api/peer-links/${attempt}`, '/api/places', `/api/peer-links/${id}`]);
+    assert.deepEqual(changed, ['p-velm']);
+    await view.sheet().querySelector('[role="dialog"]').fire('keydown', { key: 'Escape', target: view.control('[data-intro-body]'),
+        preventDefault() {}, stopPropagation() {} });
+    const callsOnEscape = view.env.calls.slice();
+    assert.equal(sheet.closed, true, 'Escape closes during the same-link observation');
+    answer();
+    await settled();
+    assert.deepEqual(view.env.calls, callsOnEscape, 'the late same-link reply sends no remote-code and reopens nothing');
+    assert.deepEqual(changed, ['p-velm']);
+    assert.equal(refreshes, 0, 'a closed sheet does not refresh Circles');
+    assert.equal(view.sheet(), null);
 });
