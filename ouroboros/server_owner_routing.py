@@ -108,17 +108,32 @@ def _start_order(row: Dict[str, Any]) -> tuple:
 
 def _carry_project_room_context(ctx, chat_id, project_id, ingress_chat, client_message_id, roots, routed_to, *, reply=None, source_ref=None):
     """A numeric chat match is only a candidate; context belongs to the decided Project, by each root's binding read
-    now. A binding that cannot be read now keeps the root's admitted Project, and an unknown root set or such a root
-    is named in the log: owner words that reach running work are never silently narrowed."""
+    now. A binding that cannot be read now keeps the root's admitted Project; an unknown root set is the live roots
+    this host holds admitted to that Project. Both are named in the log: owner words never silently narrow."""
     from ouroboros.owner_relay import carry_room_context
     from ouroboros.projects_registry import project_id_for_task
     from ouroboros.store import StoreError
 
     drive_root, members, unread = ctx.DRIVE_ROOT, [], []
-    if roots.gap:
-        log.warning("Owner row %s of room %s: the room's live roots could not be read (%s); its words reach none of "
-                    "them now", client_message_id, chat_id, roots.gap)
-    for root in roots.rows(chat_id):
+    rows = roots.rows(chat_id)
+    if roots.gap:  # the root set is unknown: the live roots this host holds whose admitted Project is the decided one
+        rows = [{**task, "task_id": tid} for tid, task in [
+            *((str(tid), entry.get("task") if isinstance(entry.get("task"), dict) else entry)
+              for tid, entry in list((getattr(ctx, "RUNNING", None) or {}).items()) if isinstance(entry, dict)),
+            *((str(task.get("id") or ""), task) for task in list(getattr(ctx, "PENDING", None) or ()) if isinstance(task, dict))]
+            if tid and task.get("delegation_role") != "subagent" and str(task.get("project_id") or "") == project_id]
+        from supervisor.active_activity import get_direct_activity_registry
+        from supervisor.workers import direct_chat_turn
+
+        for entry in get_direct_activity_registry().actors():  # and the live direct turns admitted there
+            if (lock := getattr(entry.actor, "_owner_message_admission_lock", None)) is not None:
+                with lock:
+                    turn = direct_chat_turn(entry.activity_id)
+                if turn and str(turn.get("project_id") or "") == project_id:
+                    rows.append({**turn, "task_id": str(turn.get("id") or ""), "direct_chat": True})
+        log.warning("Owner row %s of room %s: the room's live roots could not be read (%s); its words reach the %d live "
+                    "root(s) admitted to Project %s", client_message_id, chat_id, roots.gap, len(rows), project_id)
+    for root in rows:
         if not _ordinary_room_reader(ctx, root):
             continue
         try:

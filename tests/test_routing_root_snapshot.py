@@ -117,15 +117,21 @@ def test_a_busy_store_is_a_disclosed_gap_and_the_message_still_gets_its_turn(mai
     assert metadata["main_routing_manifest"]["omissions"]["root_tasks"] is None  # unknown, not zero
 
 
-def test_a_converted_root_never_vanishes_from_its_room_while_the_bindings_cannot_be_read(tmp_path, caplog):
+def test_a_converted_root_never_vanishes_from_its_room_while_the_bindings_cannot_be_read(tmp_path, caplog, monkeypatch):
     """A Project room with a converted root (begun in Main) and a native one. Readable bindings: both are the room's
-    roots. Unreadable (an owed import): the snapshot names its gap, never the native root alone, which the single
-    target rule would have taken; the carriage of the owner's room words names that it reached none."""
+    roots, and the owner's room words reach both. Unreadable (an owed import): the snapshot names its gap, never the
+    native root alone, which the single target rule would have taken; the words still reach the live roots this host
+    admitted to the Project (the native one, as before the bindings moved into the store), never fewer, and the
+    log names the gap and the count."""
     import logging
     from types import SimpleNamespace
 
-    from ouroboros import store_bindings
+    from ouroboros import owner_relay, store_bindings
     from tests._bindings import break_bindings, heal_bindings
+
+    carried = []
+    monkeypatch.setattr(owner_relay, "carry_room_context", lambda _drive, _chat, _mid, members, *_a, **_kw:
+                        carried.append(sorted(member["task_id"] for member in members)))
 
     room = create_project(tmp_path, "alpha", name="Alpha")["chat_id"]
     write_task_result(tmp_path, "t-conv", "running", root_task_id="t-conv", chat_id=1)
@@ -136,13 +142,16 @@ def test_a_converted_root_never_vanishes_from_its_room_while_the_bindings_cannot
         "t-nat": {"task": {"id": "t-nat", "type": "task", "chat_id": room, "project_id": "alpha"}}})
     snap = routing.addressable_roots(ctx)
     assert snap.gap == "" and sorted(row["task_id"] for row in snap.rows(room)) == ["t-conv", "t-nat"]
+    server_owner_routing._carry_project_room_context(ctx, room, "alpha", room, "m-1", snap, "")
+    assert carried == [["t-conv", "t-nat"]]
     break_bindings(tmp_path)
     store_bindings.forget(tmp_path)
     snap = routing.addressable_roots(ctx)
     assert snap.gap and snap.rows(room) == [], "unknown roots, never a room of one"
     with caplog.at_level(logging.WARNING, logger=server_owner_routing.__name__):
-        server_owner_routing._carry_project_room_context(ctx, room, "alpha", room, "m-1", snap, "")
-    assert "reach none of them" in caplog.text
+        server_owner_routing._carry_project_room_context(ctx, room, "alpha", room, "m-2", snap, "")
+    assert carried[-1] == ["t-nat"], "the gap narrows nothing the admitted Project names"
+    assert "reach the 1 live root(s) admitted to Project alpha" in caplog.text
     heal_bindings(tmp_path)
 
 
