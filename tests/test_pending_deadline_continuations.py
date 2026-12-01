@@ -224,6 +224,7 @@ def test_owner_wait_restoration_uses_its_existing_settlement_owner(restart_case,
 @pytest.mark.parametrize("change", ["none", "foreign_transaction", "unreadable_result"])
 def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, monkeypatch, change):  # noqa: F811
     from supervisor import update_merge
+    from supervisor.terminal_delivery import pending_deliveries
     from tests._bindings import break_bindings, heal_bindings
     from tests.test_project_authority_outages import _resolver, _acknowledged_resolver_restart
 
@@ -246,19 +247,16 @@ def test_assisted_resume_checks_current_transaction_before_expiry(host, expiry, 
         unreadable_result(monkeypatch, task["id"])
     expiry.reap()
     assert not queue.RUNNING and not host.attempts
-    # The deadline's owed answer needs the room the bindings name: while they cannot be read it stays owed
-    # (``terminal_delivery.lineage_chat_id`` raises) and the row stays in custody, whatever the transaction says.
-    assert queue.PENDING == [task] and not expiry.frames
-    heal_bindings(host.root)
-    queue.enforce_task_timeouts()  # the next pass hands the marked row to the reaper again
-    assert expiry.jobs.qsize() == 1
-    expiry.reap()
-    assert not queue.RUNNING and not host.attempts
     if change == "none":
+        # The deadline settles while the bindings cannot be read: its answer is owed at the task's own chat as its
+        # unbound address (``terminal_delivery.send_address``), and the send seam's strict room read holds it owed
+        # until the bindings name its room (``message_bus.send_with_budget``).
         assert not queue.PENDING
         assert load_task_result(host.root, task["id"])["reason_code"] == "deadline"
+        assert [row["task_id"] for row in pending_deliveries(host.root)] == [task["id"]]
     else:
         assert queue.PENDING == [task] and not expiry.frames
+    heal_bindings(host.root)
 
 
 def test_spent_owner_wait_after_mark_retains_custody_until_its_owner_settles(restart_case, expiry, monkeypatch):  # noqa: F811
