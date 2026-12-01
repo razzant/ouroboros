@@ -7,7 +7,8 @@
  * brings the row back, and so does any other layout. Like Safari's bars, a direction decides: FOLD.run px one way.
  * A press on ☰, ↓, 📎 or Send is that control's own: the row stays as it is, so nothing slides under the finger
  * before the tap lands. While the owner writes, or the field holds the focus, the row never folds, but in a short
- * keyboard room (measured room height below the bar under 164px, such as Telegram fullscreen's band over a tall keyboard)
+ * keyboard room (measured room height below the bar under 164px, such as Telegram fullscreen's band over a tall keyboard,
+ * or a phone held sideways, where the docked room follows a finger's keyboard: keyboard_viewport.js)
  * the row would leave the feed no line of a message: there it folds while the keyboard is up, the field keeping its
  * focus, until the keyboard goes down or the room grows. The room says so by resizing the feed, and the capsules' owner
  * once a capsule has settled closed; a capsule being worked keeps the row.
@@ -85,9 +86,10 @@ function shortForStaged(room) {
     return area.getBoundingClientRect().height - beyondLine > below - 60 + 1;
 }
 
+// Only a room that follows a soft keyboard (the stack layout, or docked under a finger) is ever keyboard-open.
 export const syncShortRoom = (room) => {
     if (!room?.setAttribute) return false;
-    const typing = isStackLayout() && room.ownerDocument?.body?.classList?.contains?.('keyboard-open');
+    const typing = Boolean(room.ownerDocument?.body?.classList?.contains?.('keyboard-open'));
     const next = !typing ? null : shortRoom(room) ? '' : shortForStaged(room) ? 'staged' : null;
     const now = room.hasAttribute?.('data-short-room') ? room.getAttribute('data-short-room') : null;
     if (now === next) return false;
@@ -156,8 +158,8 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
     // While the owner writes or works a capsule the row stays: the keyboard still occupies the viewport, the field
     // holds the focus (with or without a keyboard), or a capsule is worked.
     const busy = () => keyboard() || Boolean(field && doc?.activeElement === field) || working();
-    // But a short room with the keyboard up has no line of a message to spare for the row (owner 9.11).
-    const cramped = () => keyboard() && Boolean(isStack?.()) && short() && !working();
+    // But a short room with the keyboard up has no line of a message to spare for the row (owner 9.11), in either layout.
+    const cramped = () => keyboard() && short() && !working();
 
     // Folded, the line starts where what lay between it and the field does (the wrap's gap goes with the line), and ☰
     // keeps its place on the line: it goes down by that, then by the field's height less the last line's rise above the

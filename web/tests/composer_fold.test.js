@@ -313,6 +313,44 @@ test('a short keyboard room folds the row, the field keeping the focus; the keyb
     assert.equal(r.observers.some((o) => o.targets.size), false, 'the feed\'s observer goes too');
 });
 
+test('docked under a finger a short keyboard room folds the row too; reading back there never does', () => {
+    const r = rig({ stack: false });
+    r.env.short = true;
+    r.keys.add('keyboard-open');  // a docked room is keyboard-open only under a finger (keyboard_viewport.js)
+    r.doc.activeElement = r.input;
+    r.resize(r.feed);
+    assert.equal(r.fold.folded(), true, 'the keyboard up in a short docked room folds it, the field keeping the focus');
+    r.env.short = false;
+    r.resize(r.feed);
+    assert.equal(r.fold.folded(), false, 'a roomier keyboard brings it back');
+    r.keys.delete('keyboard-open');
+    r.doc.activeElement = null;
+    for (let i = 0; i < 4; i += 1) r.scroll(true);
+    assert.equal(r.fold.folded(), false, 'reading back folds nothing docked');
+});
+
+test('docked under a finger a typing room short by height says so; the keyboard down clears it', () => {
+    const prior = globalThis.document;
+    globalThis.document = { documentElement: { dataset: { layout: 'docked', pointer: 'coarse' } } };
+    try {
+        const keys = new Set(['keyboard-open']);
+        const attrs = new Map();
+        // A phone held sideways: 150px of room under a 56px bar leaves 94px, under the 164px a row and a line need.
+        const room = { getBoundingClientRect: () => ({ height: 150 }),
+            querySelector: (selector) => (selector.includes('page-header') ? { getBoundingClientRect: () => ({ height: 56 }) } : null),
+            hasAttribute: (name) => attrs.has(name), getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+            setAttribute: (name, value) => attrs.set(name, value), removeAttribute: (name) => attrs.delete(name),
+            ownerDocument: { body: { classList: { contains: (c) => keys.has(c) } }, defaultView: {} } };
+        assert.equal(syncShortRoom(room), true, 'the docked keyboard room is short');
+        assert.equal(room.getAttribute('data-short-room'), '');
+        keys.clear();
+        assert.equal(syncShortRoom(room), true, 'the keyboard down: no short room');
+        assert.equal(room.getAttribute('data-short-room'), null);
+    } finally {
+        globalThis.document = prior;
+    }
+});
+
 test('a resize of the room leaves a fold of the owner\'s reading back', () => {
     const r = rig();
     for (let i = 0; i < 3; i += 1) r.scroll(true);

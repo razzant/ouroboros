@@ -12,11 +12,14 @@ const EDITABLE = [
 const keyboardShort = (base, height) => base - height > Math.max(120, base * 0.25);
 const hostMode = () => document.documentElement.dataset?.telegramFullscreen || '';
 const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+// The room follows a soft keyboard in the stack layout and, docked, where the primary input is a finger (a tablet, a phone
+// held sideways): there the content column is the room and the sidebar keeps the window's height (style.css).
+const followsKeyboard = () => isStackLayout() || currentPointer() === 'coarse';
 
 // Phone viewport and soft-keyboard contract:
-// - Room height (--vvh) is visualViewport.height in stack layout (100dvh when docked, untouched while pinch-zoomed,
-//   the layout height while a keyboard-short one has nothing focused and no keyboard close in flight), with document
-//   scroll (window.scrollY) kept at 0 while the room is fixed.
+// - Room height (--vvh) is visualViewport.height where the room follows a keyboard (100dvh docked with a mouse or a
+//   trackpad, untouched while pinch-zoomed, the layout height while a keyboard-short one has nothing focused and no
+//   keyboard close in flight), with document scroll (window.scrollY) kept at 0 while the room is fixed.
 // - keyboard-open is cosmetic only (composer air, short-room fold, the feed's end at the measured composer), derived
 //   from coarse focus + shrink, held across in-session geometry resets and quick refocus while the viewport stays
 //   keyboard-short, and cleared on session end or keyboard-sized viewport growth.
@@ -165,7 +168,7 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         const h = viewportHeight();
         const layoutHeight = window.innerHeight || h;
         const width = window.innerWidth, mode = hostMode(), focused = focusedEditable();
-        if (!isStackLayout()) {
+        if (!followsKeyboard()) {
             cancelChecks();
             focusHeight = heldFloor = 0;
             recentOpen = null;
@@ -260,7 +263,7 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
                 settleTimer = setTimeout(() => {
                     settleTimer = 0;
                     updateVvh();
-                    if (afterBlur && isStackLayout() && !focusedEditable()) watchAfterBlur(true);
+                    if (afterBlur && followsKeyboard() && !focusedEditable()) watchAfterBlur(true);
                 }, SETTLE_MS);
             });
         });
@@ -270,17 +273,17 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         if (!keyboardEditable(event.target)) return;
         watchAfterBlur(false);
         updateVvh(event);
-        if (isStackLayout()) scheduleSettle(false);
+        if (followsKeyboard()) scheduleSettle(false);
     }
 
     function onFocusOut(event) {
         if (!keyboardEditable(event.target) || keyboardEditable(event.relatedTarget)) return;
-        if (keyboardOpen && isStackLayout() && currentPointer() !== 'fine') {
+        if (keyboardOpen && followsKeyboard() && currentPointer() !== 'fine') {
             const h = viewportHeight();
             if (h > 0) recentOpen = { h, width: window.innerWidth, mode: hostMode(), at: nowMs() };
         }
         // Defer clearing keyboard-open to frame 1 so tapping Send or "+" lands its click before padding shifts.
-        if (isStackLayout()) {
+        if (followsKeyboard()) {
             watchAfterBlur(true);
             scheduleSettle(true);
         } else {
@@ -307,7 +310,13 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     for (const type of winEvents) window.addEventListener(type, updateVvh);
     vv?.addEventListener('resize', updateVvh);
     vv?.addEventListener('scroll', updateVvh);
-    const stopLayoutWatch = onLayoutChange(() => updateVvh());
+    // A layout switch (a turn across the docked width) lays the room out anew: a keyboard close in flight with nothing
+    // focused ends there, as the docked layout ended it while only the stack followed a keyboard, so a late keyboard-short
+    // viewport after the turn is still no keyboard (the layout height above).
+    const stopLayoutWatch = onLayoutChange(() => {
+        if (!focusedEditable()) cancelChecks();
+        updateVvh();
+    });
 
     function dispose() {
         cancelChecks();

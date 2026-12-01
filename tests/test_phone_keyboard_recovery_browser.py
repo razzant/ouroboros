@@ -696,6 +696,134 @@ def test_desktop_and_tablet_window_resize_with_focused_field(shell_ui, surface):
         assert_contract(read_state(), vvh=500, reading_y=target_y, keyboard=False)
 
 
+# ---- Scenario 9: Docked under a finger (a phone held sideways, a tablet) and with a mouse ----
+
+def docked_room(ui, project_room, *, width, height, touch, theme='light'):
+    """A docked window of saved rows; ``touch`` is a finger's (a coarse primary pointer), else a mouse's."""
+    page = seed_page({**ui, 'new_page': lambda **options: ui['new_page'](is_mobile=touch, **options)}, width, height,
+                     touch=touch)
+    page.add_init_script(VIEWPORT)
+    page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
+    texts = [f'Saved line {i}. ' + LONG_LINE for i in range(24)]
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(texts)))
+    page.goto(ui['url'])
+    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
+    field, field_id = room_field(page, project_room)
+    page.locator(f'#{field_id.replace("input", "messages")} [data-history-id="chat:{len(texts) - 1}"]').wait_for()
+    page.evaluate('h => window.__viewport(h)', height)
+    still(page)
+    return page, field, field_id
+
+
+DOCKED = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area'));
+    const feed = document.getElementById(id.replace(/input$/, 'messages'));
+    const room = feed.closest('.project-panel') || document.getElementById('page-chat');
+    const bar = room.querySelector('.chat-page-header, .project-panel-bar');
+    const sidebar = document.getElementById('primary-sidebar');
+    const box = el => { const r = el.getBoundingClientRect();
+        return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height}; };
+    const shown = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+    const bubble = [...feed.querySelectorAll('.chat-bubble')].filter(shown).at(-1);
+    const time = bubble?.querySelector('.msg-time');
+    // Each of the sidebar's controls: where its middle lies and whether a press there reaches it.
+    const visible = visualViewport.height;
+    const middle = el => { const r = el.getBoundingClientRect(); return [(r.left + r.right) / 2, (r.top + r.bottom) / 2]; };
+    const controls = [...sidebar.querySelectorAll('button, a[href], input')].map((el, i) => {
+        const hit = shown(el) && middle(el)[1] < innerHeight ? document.elementFromPoint(...middle(el)) : null;
+        return [i, middle(el)[1], Boolean(hit && el.contains(hit))];
+    });
+    return {layout: document.documentElement.dataset.layout, pointer: document.documentElement.dataset.pointer,
+        vvh: getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim(),
+        keyboard: document.body.classList.contains('keyboard-open'), visible, window: innerHeight, scrollY: window.scrollY,
+        room: box(room), bar: box(bar), composer: box(area), sidebar: box(sidebar),
+        foot: time?.textContent.trim() ? box(time) : null, controls,
+        folded: 'folded' in area.querySelector('.chat-input-wrap').dataset,
+        short: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null};
+}"""
+
+# Where a real device's keyboard would stand: a plain band over the window's lower part, for the frames only.
+KEYBOARD_BAND = """on => {
+    document.getElementById('test-keyboard-band')?.remove();
+    if (!on) return;
+    const band = document.createElement('div');
+    band.id = 'test-keyboard-band';
+    band.style.cssText = `position:fixed;left:0;right:0;top:${visualViewport.height}px;bottom:0;z-index:2147483647;`
+        + 'pointer-events:none;background:repeating-linear-gradient(45deg,#8a8f98 0 10px,#9aa0a8 10px 20px);';
+    document.documentElement.appendChild(band);
+}"""
+
+
+def docked_frame(page, name):
+    page.evaluate(KEYBOARD_BAND, True)
+    shot(page, name)
+    page.evaluate(KEYBOARD_BAND, False)
+
+
+@pytest.mark.parametrize('theme', ['light', 'dark'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+@pytest.mark.parametrize('size', [(874, 402, 150), (874, 402, 292), (1180, 820, 420)],
+                         ids=['sideways-150', 'sideways-292', 'tablet-420'])
+def test_a_finger_s_docked_room_takes_the_visible_height_and_the_sidebar_stays_beside_it(shell_ui, size, project_room, theme):
+    """DESIGN "The primary input": docked under a finger (a phone held sideways, a tablet) the content column is the room
+    a soft keyboard shortens, as the phone's is: the bar keeps the column's top, the composer rests on the keyboard, the
+    newest message's foot just above it, and the sidebar stays beside it, its box unchanged and live. The visual viewport is
+    the emulation's (no native keyboard pans this page)."""
+    width, height, visible = size
+    page, field, field_id = docked_room(shell_ui, project_room, width=width, height=height, touch=True, theme=theme)
+    rest_state = page.evaluate(DOCKED, field_id)
+    field.fill('A draft written with the phone held sideways.')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    still(page)
+    typing = page.evaluate(DOCKED, field_id)
+    name = f'docked-finger-{width}x{height}-{visible}-{"project" if project_room else "main"}-{theme}-{shell_ui["engine"]}'
+    facts(name, {'rest': rest_state, 'typing': typing})
+    docked_frame(page, name)
+    assert (typing['layout'], typing['pointer']) == ('docked', 'coarse'), typing
+    # The column is the room and takes the visible height; the composer rests on the keyboard, the bar at the top.
+    assert round(typing['room']['height']) == visible and typing['vvh'] == f'{visible}px', typing
+    assert abs(typing['composer']['bottom'] - visible) <= 1 and typing['scrollY'] == 0, typing
+    assert abs(typing['bar']['top'] - typing['room']['top']) <= 1 and typing['room']['top'] == rest_state['room']['top'], typing
+    # The newest message's foot rests above the composer, clear of the bar.
+    foot = typing['foot']
+    assert foot and foot['bottom'] <= typing['composer']['top'] + 1 and foot['top'] >= typing['bar']['bottom'] - 1, typing
+    # The sidebar beside it is the same box, and in the visible part every control a finger reached at rest it reaches.
+    assert typing['sidebar'] == rest_state['sidebar'], (rest_state['sidebar'], typing['sidebar'])
+    assert typing['room']['left'] >= typing['sidebar']['right'] - 1, typing
+    in_view = {i for i, y, _ in typing['controls'] if y < visible} & {i for i, _, hit in rest_state['controls'] if hit}
+    assert in_view and in_view <= {i for i, _, hit in typing['controls'] if hit}, (rest_state['controls'], typing['controls'])
+    # A keyboard-sized shrink is typed in the phone's form; 110 of 402 px is less than a keyboard's, so the room follows
+    # it as a phone's does without that form.
+    assert typing['keyboard'] is (visible != 292), typing
+    if visible == 150:
+        assert typing['short'] == '' and typing['folded'], typing
+    field.blur()
+    page.evaluate('h => window.__viewport(h)', height)
+    still(page)
+    after = page.evaluate(DOCKED, field_id)
+    assert round(after['room']['height']) == height and not after['keyboard'] and after['sidebar'] == rest_state['sidebar'], after
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+@pytest.mark.parametrize('size', [(874, 402, 150), (874, 402, 292), (1180, 820, 420)],
+                         ids=['sideways-150', 'sideways-292', 'tablet-420'])
+def test_a_mouse_s_docked_room_keeps_the_window_s_height(shell_ui, size, project_room):
+    """A desk with a mouse or a trackpad never meets a soft keyboard: the same shorter visual viewport moves nothing."""
+    width, height, visible = size
+    page, field, field_id = docked_room(shell_ui, project_room, width=width, height=height, touch=False)
+    rest_state = page.evaluate(DOCKED, field_id)
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    still(page)
+    typing = page.evaluate(DOCKED, field_id)
+    facts(f'docked-mouse-{width}x{height}-{visible}-{"project" if project_room else "main"}-{shell_ui["engine"]}',
+          {'rest': rest_state, 'typing': typing})
+    assert (typing['layout'], typing['pointer'], typing['vvh']) == ('docked', 'fine', '100dvh'), typing
+    assert round(typing['room']['height']) == height and not typing['keyboard'], typing
+    assert typing['room'] == rest_state['room'] and typing['sidebar'] == rest_state['sidebar'], (rest_state, typing)
+
+
 # ---- Existing user-facing room, reading-place, gesture, short-room, and caret tests ----
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
