@@ -566,3 +566,45 @@ def test_a_renewal_due_while_its_answer_still_plays_seals_after_that_answer(host
             assert len(run.provider.connections) == 2 and [r['role'] for r in archive] == ['assistant'], (
                 len(run.provider.connections), archive)
     asyncio.run(exercise())
+
+
+def test_a_talking_owner_spends_one_refit_per_renewal_and_the_call_still_switches(host_world, monkeypatch):
+    """E3 liveness (E3REV1 Opus P2/FX5): a Gemini candidate dropped for an answer after its seal is refitted once per
+    renewal; an owner who keeps answering sooner than a fit plus an open would otherwise never let the call switch, and
+    a tool result withheld for a fresh connection would wait with it. Here enable_tools' result waits, the owner asks
+    again every exchange, and a candidate opens in 1.2 s: one candidate is spent on the refit, the next is adopted with
+    the late answer caught up as a model-role turn, and the withheld result is served: three sockets, not two, not more."""
+    import base64
+    _slow_open(monkeypatch, 1.2)
+
+    async def exercise():
+        async with stack(host_world, monkeypatch, 'gemini') as run:
+            first = run.wire
+            first.begin()
+            first.spoken.append('One moment, I will look.')
+            pcm = base64.b64encode(b'\x01\x00' * int(24000 * .8)).decode()
+            first.put({'serverContent': {'modelTurn': {'parts': [{'inlineData': {'mimeType': 'audio/pcm;rate=24000', 'data': pcm}}]},
+                                         'outputTranscription': {'text': 'One moment, I will look.'}}})
+            first.put({'toolCall': {'functionCalls': [{'id': 'p2-call', 'name': 'enable_tools', 'args': {'tools': 'read_file'}}]}})
+            first.complete()
+            await run.wait(lambda: run.call.tool_refit.is_set(), 60)
+            asked = 0
+            while run.host.connection_number == 1 and asked < 8:
+                await asyncio.sleep(.3)
+                wire = run.provider.connections[run.host.connection_number - 1]
+                wire.input_start(f'p2-{asked}')
+                await asyncio.sleep(.8)
+                run.provider.script.append(('say', f'Brisk answer {asked}.'))
+                wire.input_end(f'p2-{asked}', f'Brisk question {asked}.')
+                await run.wait(lambda: any(f'Brisk answer {asked}.' in str(r.get('content')) for r in run.host.messages), 60)
+                asked += 1
+            assert run.host.connection_number > 1, 'the switch waited for the owner to fall silent'
+            await run.wait(lambda: run.call.connected.is_set() and not run.call.tool_refit.is_set(), 60)
+            serving = run.provider.connections[run.host.connection_number - 1]
+            late = [part['text'] for e in serving.sent for turn in e.get('clientContent', {}).get('turns', ())
+                    if turn['role'] == 'model' for part in turn['parts']]
+            print('P2 owner_asked', asked, 'sockets', len(run.provider.connections), 'late_model_turns', late, flush=True)
+            assert len(run.provider.connections) == 3, (asked, len(run.provider.connections))  # one refit, then adopted
+            assert late and all(text.startswith('Brisk answer ') for text in late), late
+            assert 'p2-call' in json.dumps(serving.sent), 'the withheld result is in the adopted connection'
+    asyncio.run(exercise())

@@ -222,7 +222,8 @@ def layout(selected, options):
 
 class GeminiSession(JsonSession):
     silent_context_updates = True
-    # A live update is one user-role text part: the model's own answer can reach a new connection only in its setup.
+    # Even as a model-role turn a late answer in a live update was said again (paid A/B: 1 of 5 model, 1 of 4 user-role
+    # text), so the model's own answer reaches a new connection as its words only in its setup.
     context_updates_carry_model_role = False
     # The engine's documented input (131,072 provider tokens for both selections, read 2026-10-21): the most one prompt
     # can be, so a receipt up to it is held input and a larger one is an aggregate of passes.
@@ -681,32 +682,43 @@ class GeminiSession(JsonSession):
             else:
                 respond = not isinstance(command, ContextUpdate) or command.respond
                 self.turn_busy = respond
-                images = []
+                images, turns, records = [], [], []
+
+                def user_turn():  # the rows since the last model turn, in today's labelled user-role text
+                    if records:
+                        text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(records)
+                        turns.append({'role': 'user', 'parts': [{'text': text}, *images]})
+                    records[:], images[:] = [], []
                 if isinstance(command, Respond):
-                    text = '[Host fact; not owner words]\n' + command.fact
+                    turns.append({'role': 'user', 'parts': [{'text': '[Host fact; not owner words]\n' + command.fact}]})
                 else:
                     # An image in a live update (a screenshot's result, a picture typed into the room) goes as an
                     # inline image part, as at setup; JSON text would carry its base64 as words (I1-gemini F1).
-                    records = []
+                    shown = 0
                     for message in command.messages:
                         from ouroboros.llm_messages import project_wire_messages
                         record = project_wire_messages([message])[0]
+                        if record.get('role') == 'assistant' and isinstance(record.get('content'), str) and not record.get('tool_calls'):
+                            # The model's own answer goes as its own turn: as quoted user text Gemini took it for the
+                            # person's words and said it again (paid run EM3, E3; the A/B: REPORT_E3_MODEL_ROLE).
+                            user_turn()
+                            turns.append({'role': 'model', 'parts': [{'text': record['content']}]})
+                            continue
                         if isinstance(record.get('content'), list):
                             shaped = []
                             for part in record['content']:
                                 if isinstance(part, dict) and part.get('type') == 'image_url':
                                     images.append(image_part(part))
-                                    shaped.append({'type': 'text', 'text': f'[Attached image {len(images)} follows]'})
+                                    shown += 1
+                                    shaped.append({'type': 'text', 'text': f'[Attached image {shown} follows]'})
+                                    self.input_modalities.add('image')
                                 else:
                                     shaped.append(part)
                             record['content'] = shaped
                         records.append(record)
-                    text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(records)
-                    if images:
-                        self.input_modalities.add('image')
+                    user_turn()
                 try:
-                    await self.write({'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}, *images]}],
-                        'turnComplete': respond}})
+                    await self.write({'clientContent': {'turns': turns, 'turnComplete': respond}})
                 except BaseException:
                     self.turn_busy = False  # no turn was asked for: a resumed session must not wait for one to end
                     raise
