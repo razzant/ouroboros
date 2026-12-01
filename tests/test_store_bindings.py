@@ -188,7 +188,7 @@ def test_a_failed_refresh_is_never_remembered_and_only_a_display_takes_the_last_
     monkeypatch.setattr(store, "open_store", untyped)
     with pytest.raises(sqlite3.OperationalError):
         sb.projection(root)  # an effect read still fails loudly
-    assert sb.display(root) is held, "a display never fails on the store, a stand-in reader's error included"
+    assert sb.display(root) is held, "a display shows its last map on a stand-in reader's untyped error too"
     monkeypatch.setattr(store, "open_store", real)
     assert list(sb.projection(root)) == ["a", "b"]
 
@@ -417,8 +417,6 @@ def test_a_bind_commits_inside_the_registry_hold_a_deletion_waits_for(root, monk
     assert registry.project_binding_for_task(root, "t1", strict=True)["project_id"] == "alpha"
     monkeypatch.setattr(sb, "_put", real)
     registry.create_project(root, "beta", name="beta")
-    import sqlite3
-
     holder = sqlite3.connect(store.store_path(root), timeout=0, isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")  # another writer holds the store
     try:

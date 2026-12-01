@@ -377,8 +377,8 @@ def projection(root: Any) -> Dict[str, Any]:
 def display(root: Any) -> Dict[str, Any]:
     """The map a display shows: read now without waiting, else (the store busy or unable to answer) the map this
     process last read (``last_known``; none when it read none). Only a current read is remembered by ``one_read``.
-    A display never fails on the store: a reader standing in for the store's own (a read-only report's immutable
-    one, which raises SQLite's errors untyped) is unable to answer too, and a memory capture goes on without it."""
+    A display never fails on SQLite's errors, typed or untyped: a reader standing in for the store's own (a read-only
+    report's immutable one raises them untyped) is unable to answer too, and a memory capture goes on without it."""
     from ouroboros import store
 
     key = str(pathlib.Path(root))
