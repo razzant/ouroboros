@@ -38,6 +38,7 @@ def test_a_request_under_way_reads_a_total_favourably_until_a_refusal_confirms_i
     record = resolve_window(evidence, 65_536, root=tmp_path)
     assert record.usable == 934_464 and record.total_equivalent == 1_000_000  # a start keeps the reserve
     assert record.admitted == admitted and record.admitted_equivalent == admitted + 65_536
+    assert record.admitted_floor == (8_192 if admitted == 991_808 else None)  # the floor it charges; None: the reserve
     # A refusal at the stated number replaces its source; one above it leaves the stated limit as it was declared.
     assert (record.total.source == "refusal") is (refusal in ("total", "total,input")) and record.total.tokens == 1_000_000
     assert resolve_window(evidence, 8_192, root=tmp_path).admitted == 991_808  # Nano's reserve is the floor: one line
