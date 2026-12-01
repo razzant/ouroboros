@@ -1,5 +1,8 @@
 """Caller-owned physical accounting and engine continuation; private CAS precedes ACK.
-Dispatch, turn-slot, pricing and engine-version semantics: ARCHITECTURE §6."""
+Dispatch, turn-slot, pricing and engine-version semantics: ARCHITECTURE §6. A target's ``connection``
+names the remote engine it runs on (``remote_engines``): the operation opens that engine, its request
+manifest records the bound ``engine_ref`` before the create, and every rejoin or recovery reopens
+the recorded engine only; a change of engine ends the live turn."""
 
 from __future__ import annotations
 
@@ -35,8 +38,8 @@ from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope
 from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
 from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_handed_off
-from ouroboros.transport_custody import (ProcessingNotStarted, ProviderNotDispatched, is_processing_refusal,
-                                         single_physical_send_active)
+from ouroboros.transport_custody import (LegacyResumeSend, ProcessingNotStarted, ProviderNotDispatched,
+                                         is_processing_refusal, single_physical_send_active, single_send_claim)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
@@ -48,9 +51,27 @@ log = logging.getLogger(__name__)
 _PROCESSING_PREFERENCES: dict = {}  # each source's processingPreferences per exact engine build and source id
 
 
-def model_sources(*, processing_view: bool = False) -> dict:
+def metadata_gateway(engine: str = "", *, timeout_sec: float | None = None):
+    """The engine a metadata read asks: the named remote engine (attached when needed), else the owned one."""
+    if engine:
+        from ouroboros import remote_engines
+
+        return remote_engines.gateway(engine, timeout_sec=timeout_sec)
+    return read_owned_gateway(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
+
+
+def serving_engine_version(engine: str = "") -> str:
+    """The version a previous handshake proved for the engine a target names, no new I/O ("" unproven)."""
+    if engine:
+        from ouroboros import remote_engines
+
+        return str((remote_engines.published(engine) or {}).get("engine_version") or "")
+    return owned_engine_version()
+
+
+def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
     """Expose declared model sources and their credential owners, without a routing table."""
-    gateway = read_owned_gateway()
+    gateway = metadata_gateway(engine)
     try:
         if processing_view:
             try:
@@ -65,23 +86,40 @@ def model_sources(*, processing_view: bool = False) -> dict:
         gateway.close()
 
 
+def serving_build(connection: str = ""):
+    """The exact engine build a target's processing list belongs to: This Mac's (``current_engine``), or a remote
+    engine's as its tunnel last proved it (connection, address, home, store, version and build sha); ``None`` while
+    unproven. Keyed so, one engine's declaration never answers for another's: the source of a call's processing
+    parameters is the engine that serves it. No request is made."""
+    if not connection:
+        return current_engine()
+    from ouroboros import remote_engines
+
+    facts = remote_engines.published(connection) or {}
+    proven = tuple(str(facts.get(key) or "") for key in
+                   ("ssh_host", "engine_home", "store", "engine_version", "engine_build_sha"))
+    return ("remote", connection, *proven) if all(proven) else None
+
+
 def prepare_processing_target(target: dict) -> dict:
     """Capture the source's advertised transport preference before building bytes.
 
     No model eligibility inference: this reads the existing model-source owner, only for explicit intent. A retained
     target is reused by every physical preparation of this logical call. The list is a static declaration of the
-    engine build (``claudexor_run_events.declared_live_input`` keeps ``liveInput`` alike): one a read found serves later
-    calls on the build that answered it (``current_engine``, the same before and after the read); a failed read, a
-    missing list, an unknown build or one replaced during the read is asked again.
+    engine build (``claudexor_run_events.declared_live_input`` keeps ``liveInput`` alike) that serves the target, This
+    Mac's or a remote one (``serving_build``): one a read found serves later calls on the build that answered it (the
+    same before and after the read); a failed read, a missing list, an unknown build or one replaced during the read
+    is asked again.
     """
     if not target.get("processing_preference") or "processing_preferences" in target:
         return target
-    known = _PROCESSING_PREFERENCES.get((engine := current_engine(), target.get("source")))  # an unknown one: none kept
+    connection = str(target.get("connection") or "")
+    known = _PROCESSING_PREFERENCES.get((engine := serving_build(connection), target.get("source")))  # unknown: none
     if known is not None:
         return {**target, "processing_preferences": list(known)}
     prepared = {**target, "processing_preferences": []}
     try:
-        sources = timed("claudexor.processing", model_sources, processing_view=True)
+        sources = timed("claudexor.processing", model_sources, processing_view=True, engine=connection)
     except ClaudexorUnavailable:
         return prepared
     source = next((row for row in sources.get("sources", [])
@@ -89,7 +127,7 @@ def prepare_processing_target(target: dict) -> dict:
     preferences = source.get("processingPreferences")
     if isinstance(preferences, list):
         prepared["processing_preferences"] = [value for value in preferences if isinstance(value, str)]
-        if engine and engine == current_engine():  # the build that answered: unchanged across this read
+        if engine and engine == serving_build(connection):  # the build that answered: unchanged across this read
             _PROCESSING_PREFERENCES[(engine, target.get("source"))] = tuple(prepared["processing_preferences"])
     return prepared
 
@@ -258,10 +296,14 @@ class ModelTurnState:
     is stored here — no route comparison, no expiry, no history.
     """
 
-    __slots__ = ("envelope",)
+    __slots__ = ("envelope", "engine", "identity")
 
-    def __init__(self, envelope: dict | None = None):
+    def __init__(self, envelope: dict | None = None, engine: str = ""):
         self.envelope = envelope
+        self.engine = engine  # the engine the envelope belongs to ("" = owned)
+        # That engine's full identity as the dispatch bound it (``turn_engine_identity``; "" = owned): a connection
+        # name re-pointed at another address, home or store is another engine, and its token never goes there.
+        self.identity = ""
 
     def __deepcopy__(self, memo):
         return self
@@ -284,10 +326,50 @@ def turn_state_for_route(slot: ModelTurnState | None, provider: str) -> ModelTur
     return slot
 
 
-def _requested_turn_state(slot: ModelTurnState | None) -> tuple[bool, dict | None]:
-    """(opted in, value to send) for one request, honoring the engine schema floor."""
+def turn_engine_identity(gateway) -> str:
+    """The full identity of the engine ``gateway`` reaches, for a turn token: a remote engine's connection, SSH
+    address, engine home, proven store and SSH principal; "" for the owned engine (whose continuity is unchanged)."""
+    ref = getattr(gateway, "engine_ref", None)
+    if not (isinstance(ref, dict) and ref.get("kind") == "remote"):
+        return ""
+    keys = ("connection", "ssh_host", "engine_home", "store", "principal")
+    return json.dumps([str(ref.get(key) or "") for key in keys])
+
+
+# The host's own record, in a remote answer's continuation route, of the engine that issued it (its identity's parts):
+# it stays with the transcript and its checkpoints and is removed from every send copy (``_request``).
+CONTINUATION_ENGINE_KEY = "_host_engine"
+# The round's own scratch on its target (as its requested effort is), never part of a send copy: the identity that issued
+# the newest continuation its messages carry on the target's connection, proven before any upload whether or not the
+# caller keeps a turn slot (a reviewer's tool rounds keep none: ``_ModelInvocation.bind_engine_identity``).
+_CONTINUATION_ISSUER = "_continuation_issuer"
+
+
+def bind_continuation_engine(message: Any, identity: str) -> None:
+    """Record on a remote engine's answer the engine identity (``turn_engine_identity``) that issued its native
+    continuation and the account its route names, so a conversation restored into a fresh turn slot stays bound to
+    that engine as a live one is. The owned engine ("") records nothing."""
+    native = message.get("nativeContinuation") if isinstance(message, dict) else None
+    if identity and isinstance(native, dict) and isinstance(native.get("route"), dict):
+        native["route"][CONTINUATION_ENGINE_KEY] = json.loads(identity)
+
+
+def bind_turn_engine(slot: ModelTurnState | None, target: dict) -> None:
+    """A dispatch on another engine than the slot's ends that turn: a token another engine holds is never sent here,
+    and the slot then belongs to this engine (a route the owner switched, whose history the loop also leaves behind at
+    its switch seam). Within one engine name the slot keeps the engine identity it first dispatched on: the gateway
+    proves it before anything is uploaded (``_ModelInvocation.bind_engine_identity``)."""
+    if slot is None:
+        return
+    engine = str(target.get("connection") or "")
+    if getattr(slot, "engine", "") != engine:
+        slot.envelope, slot.engine, slot.identity = None, engine, ""
+
+
+def _requested_turn_state(slot: ModelTurnState | None, engine: str = "") -> tuple[bool, dict | None]:
+    """(opted in, value to send) for one request, honoring the serving engine's schema floor."""
     if slot is None or not engine_at_least(
-        owned_engine_version(), config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION
+        serving_engine_version(engine), config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION
     ):
         return False, None
     return True, copy.deepcopy(slot.envelope)
@@ -348,7 +430,13 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
     # Claudexor payloads and tool schemas are opaque here and are never walked.
     # Every model source (today: Codex) shares a donor's cached prefix only up to an input-item boundary (33,024 vs 213,888).
     prepared = project_declared_system_prefix(target, scrub_native_custody(_MessageShapingMixin._normalize_system_message_placement(messages)))
+    issued = ""  # the engine (identity) that issued this conversation's newest continuation on this connection
     for message in prepared:
+        native = message.get("nativeContinuation")
+        issuer = native["route"].pop(CONTINUATION_ENGINE_KEY, None) if isinstance(native, dict) and isinstance(
+            native.get("route"), dict) else None  # the host's own record never reaches an engine
+        if isinstance(issuer, list) and issuer and issuer[0] == str(target.get("connection") or ""):
+            issued = json.dumps(issuer)
         for name in ("_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
                      DISPLAY_KEY,
                      "reasoning", "reasoning_details", "reasoning_content", "response_id", "stop_reason", "_stable_prefix_blocks",
@@ -397,13 +485,32 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
     processing = parameters.get("_processing_submission", target.get("processing_preference"))
     if processing and processing in target.get("processing_preferences", []):
         options["processingPreference"] = processing
-    opted_in, turn_state = _requested_turn_state(parameters.get("model_turn_state"))
+    # A copy rebuilt from an already stripped send copy (a substitution's re-request) keeps the round's issuer.
+    target[_CONTINUATION_ISSUER] = issued or str(target.get(_CONTINUATION_ISSUER) or "")
+    slot = parameters.get("model_turn_state")
+    bind_turn_engine(slot, target)
+    if slot is not None and issued and not getattr(slot, "identity", ""):
+        # A slot that has not dispatched yet (a new loop: a cold restore's) belongs to the engine that issued this
+        # conversation, so ``bind_engine_identity`` refuses another engine behind the same name before any upload.
+        slot.identity = issued
+    opted_in, turn_state = _requested_turn_state(slot, str(target.get("connection") or ""))
     return {"source": target["source"], "model": target["resolved_model"], "account": account,
-            "messages": prepared, "tools": copy.deepcopy(tools or []),
+            "messages": prepared, "tools": _wire_ordered_tools(tools),
             # Absent is the legacy stateless shape; explicit null opts into an
             # active turn that has no captured state yet.
             **({"nativeContinuation": turn_state} if opted_in else {}),
             "toolChoice": copy.deepcopy(parameters.get("tool_choice", "auto")), "options": options}
+
+
+def _wire_ordered_tools(tools: list | None) -> list:
+    """Copies of the schemas in name order, as the OpenAI-shaped transports send them (#3898).
+
+    The registry's order moves when a skill reloads, an MCP server lists again or an extension is
+    enabled; sorted, the same set always sends the same bytes. Nothing else of a schema changes,
+    and the caller's list and objects are left as they were."""
+    ordered = copy.deepcopy(tools or [])
+    ordered.sort(key=lambda item: str(((item or {}).get("function") or {}).get("name") or ""))
+    return ordered
 
 
 class _ModelInvocation:
@@ -496,8 +603,10 @@ class _ModelInvocation:
                 if remaining <= 0:
                     raise last_error or ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
                 try:
-                    self.gateway = timed("daemon.gateway", model_gateway, lambda: ensure_owned_gateway(
-                        admission_wait_sec=remaining, startup_wait_sec=remaining))
+                    engine = str(self.target.get("connection") or "")
+                    self.gateway = (timed("daemon.gateway", metadata_gateway, engine, timeout_sec=remaining) if engine
+                                    else timed("daemon.gateway", model_gateway, lambda: ensure_owned_gateway(
+                                        admission_wait_sec=remaining, startup_wait_sec=remaining)))
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
@@ -513,6 +622,8 @@ class _ModelInvocation:
                     last_error = error
                     self.close()
                     time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, max(0, deadline - time.monotonic())))
+            self.admit_role()  # what this call carries must be consented for the recipient reached
+            self.bind_engine_identity()  # before any byte of this request reaches the engine
             # Freeze capabilities before the one create attempt.
             self.capture_failure_evidence = model_failure_evidence_supported(operations)
             self.capture_effort_evidence = operation_query_supported(operations, method="POST",
@@ -522,12 +633,60 @@ class _ModelInvocation:
             self.request_manifest_ref = persist_call(self.root, task_id=self.task_id, call_id=f"{self.invocation_id}_model_request",
                          call_type="llm_claudexor_request", payload=self.payload, keep_raw=True,
                          manifest={"invocation_id": self.invocation_id, "request_ref": self.request_ref,
-                                   "model_role": self.role,
+                                   "model_role": self.role, **self.engine_binding(),
                                    "capture_failure_evidence": self.capture_failure_evidence,
                                    "capture_effort_evidence": self.capture_effort_evidence})["manifest_ref"]
             host_step("daemon_upload")
         except ClaudexorUnavailable as error:
             raise ClaudexorModelNotDispatched({"code": error.code, "message": str(error)}, model_role=self.role) from None
+
+    def admit_role(self) -> None:
+        """On a server engine, what this call carries must be consented for the recipient its gateway actually reached
+        (``remote_recipients.admit_send``), refused typed before upload. A confirmed placement also binds the engine."""
+        from ouroboros.delegate_start_claims import check_computer_model_gateway
+
+        check_computer_model_gateway(self.gateway, self.role, current_model_wait())
+        if self.target.get("connection"):
+            from ouroboros.remote_recipients import admit_send
+
+            admit_send(self.gateway, self.target, self.role, waiter=current_model_wait())
+
+    def bind_engine_identity(self) -> None:
+        """Bind the task's turn slot to the engine identity it first dispatches on, and keep it there. The same
+        connection name re-pointed at another address, home or store is another engine: everything this conversation
+        holds from the first (its native continuations, the account it prefers, its turn token) was issued there, so a
+        later request of the task is refused before its upload, typed, and nothing reaches the other engine. A new task
+        binds to the engine its connection names then; a restored conversation's fresh slot was already bound by
+        ``_request`` to the engine its continuations name (``bind_continuation_engine``). The engine that issued the
+        continuations a request carries (``_request`` records it on the round's target) is proven the same way with or
+        without a slot: a caller that keeps none (a reviewer's tool rounds) uploads them to that engine only. Both
+        compare the identity this gateway's handshake already proved; no further read is made. The owned engine's
+        identity is "" as before, and an unstamped (legacy) conversation is sent as before."""
+        slot = self.model_turn_state
+        actual = turn_engine_identity(self.gateway)
+        held = (getattr(slot, "identity", "") if slot is not None else "",
+                str(self.target.get(_CONTINUATION_ISSUER) or ""))
+        if any(identity and identity != actual for identity in held):
+            raise ClaudexorUnavailable("model_turn_engine_changed", "This task's conversation runs on the engine its "
+                                       "connection named when it began, and that connection now reaches another "
+                                       "engine (another address, home or store); nothing was sent there. A new task "
+                                       "starts on it; pointing the connection back resumes this one.")
+        if slot is not None:
+            slot.identity = actual
+
+    def engine_binding(self) -> dict:
+        """``{"engine_ref": ...}`` of a remote engine this operation is bound to; ``{}`` for the owned engine."""
+        ref = getattr(self.gateway, "engine_ref", None)
+        return {"engine_ref": dict(ref)} if isinstance(ref, dict) and ref.get("kind") == "remote" else {}
+
+    def reopen(self):
+        """This operation's own engine again (a rejoin never moves to another one)."""
+        binding = self.engine_binding().get("engine_ref")
+        if binding:
+            from ouroboros.remote_engines import bound_gateway
+
+            return bound_gateway(binding)
+        return read_owned_gateway()
 
     def observe_operation(self, *, accepted: bool = False, phase: str = "") -> None:
         """Publish changed custody/activity facts, never account or provider content.
@@ -613,7 +772,8 @@ class _ModelInvocation:
                     response = detail.get("response") or {}
                     if response.get("state") != "ready":
                         raise self.error(detail.get("problem"), detail,
-                                         unknown=(detail.get("dispatch") or {}).get("state") != "not_started")
+                                         unknown=((detail.get("dispatch") or {}).get("state") != "not_started"
+                                                  or _legacy_auth_reply_conflicts(detail)))
                     self.response_ref = response["ref"]
                     raw = self.gateway.get_model_result(self.operation_id, expected_ref=self.response_ref,
                                                         timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC), raw_bytes=True)
@@ -621,6 +781,8 @@ class _ModelInvocation:
                     self.observe_operation(phase="response_received")
                     result = json.loads(raw.decode("utf-8"))
                     if (detail.get("dispatch") or {}).get("state") == "not_started":
+                        if _legacy_auth_reply_conflicts(detail, result):
+                            raise self.error(result.get("problem"), detail, unknown=True)
                         error = self.error(result.get("problem"), detail)
                         error.route = copy.deepcopy(result.get("route") or error.route)
                         raise error
@@ -680,7 +842,7 @@ class _ModelInvocation:
             outcome_custody={"operation_id": self.operation_id, "invocation_id": self.invocation_id})
         episode.wait_iterations += 1
         try:
-            replacement = read_owned_gateway()
+            replacement = self.reopen()
         except ClaudexorUnavailable:
             replacement = None
         if replacement is not None:
@@ -816,7 +978,9 @@ class _ModelInvocation:
             # The engine proved this reply complete and no native continuation (message or turn) carries it: only
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
-        return copy.deepcopy(message), usage
+        message = copy.deepcopy(message)
+        bind_continuation_engine(message, turn_engine_identity(self.gateway))
+        return message, usage
     async def offload(self, function, *args):
         """A cancelled caller leaves the current I/O thread owning its gateway."""
         with self.io_lock:
@@ -940,6 +1104,31 @@ def _processing_failure(result: dict) -> bool:
     return (result.get("problem") or {}).get("code") == "processing_unavailable"
 
 
+def _no_model_work_in_result(result: dict) -> bool:
+    """A typed no-start receipt may omit usage and costs, but cannot contradict them or an answer."""
+    usage, cost = result.get("usage"), result.get("cost")
+    return (result.get("message") is None and not result.get("modelMismatch")
+            and (usage is None or (isinstance(usage, dict) and all(
+                count is None or (type(count) is int and count == 0) for count in usage.values())))
+            and (cost is None or (isinstance(cost, dict) and all(
+                cost.get(key) is None or provider_cost_value(cost[key]) == 0
+                for key in ("cashUsd", "estimatedUsd", "valuationUsd")))))
+
+
+def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:
+    claim = single_send_claim()
+    if not isinstance(claim, LegacyResumeSend) or not claim.auth_reissue:
+        return False
+    problem, stated = (result or {}).get("problem") or {}, detail.get("problem") or {}
+    if "auth_changed" not in (problem.get("code"), stated.get("code")):
+        return False
+    started = ((p.get("context") or {}).get("generationStarted") for p in (problem, stated))
+    return (detail.get("state") != "failed" or stated.get("code") not in (None, "auth_changed")
+            or any(flag is not None and flag is not False for flag in started)
+            or (result is not None and (result.get("outcome") != "failed" or problem.get("code") != "auth_changed"
+                                        or result.get("nativeContinuation") is not None or not _no_model_work_in_result(result))))
+
+
 def _proved_processing_refusal(result: dict) -> bool:
     """Trust the engine's typed proof only if its structured result agrees.
 
@@ -947,18 +1136,13 @@ def _proved_processing_refusal(result: dict) -> bool:
     An acceptance, output or charge contradicts the claimed pre-generation refusal.
     """
     context = (result.get("problem") or {}).get("context") or {}
-    usage, cost = result.get("usage"), result.get("cost") or {}
     processing = result.get("processing") or {}
     return (result.get("outcome") == "failed" and context.get("generationStarted") is False
             and context.get("processingFallback") == "standard"
             and context.get("processingRefusal") in {"capacity", "unsupported"}
-            and result.get("message") is None and not result.get("modelMismatch")
+            and _no_model_work_in_result(result)
             and (result.get("appliedOptions") or {}).get("serviceTier") is None
-            and processing.get("observed") in {None, "unknown"} and not processing.get("observedNative")
-            and (usage is None or (isinstance(usage, dict) and all(
-                count is None or (type(count) is int and count == 0) for count in usage.values())))
-            and all(cost.get(key) is None or provider_cost_value(cost[key]) == 0
-                    for key in ("cashUsd", "estimatedUsd", "valuationUsd")))
+            and processing.get("observed") in {None, "unknown"} and not processing.get("observedNative"))
 
 
 def _processing_repair(target: dict, payload: dict, parameters: dict, invocation: _ModelInvocation,
@@ -988,7 +1172,15 @@ def _unstarted_repair(target: dict, payload: dict, parameters: dict, invocation:
     recorded once that attempt is prepared. A repaired cause refused again, an unknown outcome and every other code
     return None: the caller's refusal path."""
     capture = getattr(error, "physical_attempt_capture", None)
-    if "native" not in repaired and (updated := _reset_native(payload, error, invocation)) is not None:
+    claim = single_send_claim()
+    if claim is not None and not (
+        isinstance(claim, LegacyResumeSend) and claim.auth_reissue and error.code == "auth_changed"
+        and error.operation_id and error.operation_id == invocation.operation_id == invocation.detail.get("id")
+        and invocation.detail.get("state") == "failed" and (invocation.detail.get("dispatch") or {}).get("state") == "not_started"
+        and claim.owns_attempt(invocation.task_id, invocation.invocation_id, capture)
+    ):
+        return None
+    if claim is None and "native" not in repaired and (updated := _reset_native(payload, error, invocation)) is not None:
         cause, repair = "native", (updated, parameters)
     elif "auth" not in repaired and error.code == "auth_changed" and getattr(capture, "state", None) == "released":
         cause, repair = "auth", (payload, parameters)
@@ -1036,17 +1228,18 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             error.presence_all_operations_not_started = all_operations_not_started
             if invocation.response_ref:
                 invocation.acknowledge()
-            if single_physical_send_active():
-                raise
-            updated = capability.refused(invocation, error)
-            if updated is not None:
-                retry_preparation, payload = None, updated
-                continue
-            if capability.ends_chain(error):
-                raise
+            strict = single_physical_send_active()
+            if not strict:
+                updated = capability.refused(invocation, error)
+                if updated is not None:
+                    retry_preparation, payload = None, updated
+                    continue
+                if capability.ends_chain(error):
+                    raise
             repair = _unstarted_repair(target, payload, parameters, invocation, error, repaired)
             if repair is None:
-                rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
+                if not strict:
+                    rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
                 raise
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:
@@ -1086,7 +1279,9 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
 
 def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None):
     """Read retained receipts offline; without terminal facts (custody's ``TERMINAL_STATES``, ``interrupted`` too), read the
-    exact operation. Missing/live/unknown custody defers, unknown dispatch abandons at unknown price; never create or cancel."""
+    exact operation. Missing/live/unknown custody defers, unknown dispatch abandons at unknown price; never create or cancel.
+    An operation created on a remote engine is read only there: ``gateway_factory(request)`` opens its recorded engine (the
+    caller's own probe policy, Retry-After included), else ``run_gateway`` does."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.observability import call_manifest_path, read_call_payload
     task_id, attempt_id = str(row.get("task_id") or ""), str(row.get("attempt_id") or "")
@@ -1107,11 +1302,15 @@ def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None):
     operation_state, dispatch_state = manifest.get("operation_state"), manifest.get("dispatch_state")
     image = request.get("request_kind") == "image"
     raw = payload.get("result_json_utf8") if isinstance(payload, dict) else None
-    gateway = None
+    from ouroboros.execution_domain import is_remote_ref, run_gateway
+
+    gateway, remote = None, is_remote_ref(request.get("engine_ref"))
     try:
         if (operation_state not in TERMINAL_STATES or not dispatch_state
                 or (raw is None and (image or dispatch_state == "response_received"))):
-            gateway = (gateway_factory or read_owned_gateway)()
+            # The engine this operation was created on, never another (``remote_engines``).
+            gateway = ((gateway_factory or (lambda bound: run_gateway(bound, read_owned_gateway)))(request) if remote
+                       else (gateway_factory or read_owned_gateway)())
             detail = gateway.get_model_operation(operation_id, timeout_sec=_READ_TIMEOUT_SEC)
             operation_state = detail.get("state")
             dispatch_state = (detail.get("dispatch") or {}).get("state")
@@ -1147,7 +1346,7 @@ def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None):
         usage, cost, final = _usage(result, row.get("effort"), request_kind=request.get("request_kind", "chat"))
         return "settled", usage, cost, final
     finally:
-        if gateway is not None and gateway_factory is None:
+        if gateway is not None and (gateway_factory is None or remote):
             gateway.close()
 
 
@@ -1194,15 +1393,18 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
             error.presence_all_operations_not_started = all_operations_not_started
             if invocation.response_ref:
                 await invocation.offload(invocation.acknowledge)
-            updated = await invocation.offload(capability.refused, invocation, error)
-            if updated is not None:
-                retry_preparation, payload = None, updated
-                continue
-            if capability.ends_chain(error):
-                raise
+            strict = single_physical_send_active()
+            if not strict:
+                updated = await invocation.offload(capability.refused, invocation, error)
+                if updated is not None:
+                    retry_preparation, payload = None, updated
+                    continue
+                if capability.ends_chain(error):
+                    raise
             repair = _unstarted_repair(target, payload, parameters, invocation, error, repaired)
             if repair is None:
-                rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
+                if not strict:
+                    rotation.refused_call(target, parameters, invocation, error)  # an engine verdict is never re-asked
                 raise
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:

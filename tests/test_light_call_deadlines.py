@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import os
 import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -69,15 +70,15 @@ def call_env(tmp_path, monkeypatch):
     client = LLMClient()
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: route)
     monkeypatch.setattr(client, "_get_remote_client", lambda target: sdk)
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: "openai-compatible::unseen-light")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai-compatible::unseen-light")  # the Light slot: naming reads its pair
     monkeypatch.setattr(ui_translation, "_light_route", lambda: ("openai-compatible::unseen-light", False, True))
     return SimpleNamespace(root=tmp_path, now=now, sends=sends, client=client, sdk=sdk, route=route,
                            observability=observability)
 
 
 def invoke(env, consumer):
-    if consumer == "naming":
-        return project_naming.llm_project_name("Owner request", llm_client=env.client, use_local=False,
+    if consumer == "naming":  # no explicit lane: the Light slot's own pair decides it
+        return project_naming.llm_project_name("Owner request", llm_client=env.client,
                                                drive_root=env.root, task_id="title-task")
     return ui_translation._call_light(env.root, [{"role": "user", "content": "Translate"}], client=env.client)[0]
 
@@ -242,6 +243,183 @@ def test_delayed_background_namer_keeps_the_scheduling_deadline(call_env, monkey
     assert not call_env.sends
 
 
+@pytest.fixture
+def selected_light(call_env, monkeypatch):
+    """A selected Light on a keyed provider, beside a credentialed slot the model could be swapped for.
+
+    The real resolver replaces the fixture's fixed route; every native post is recorded and stopped (the openai-shaped
+    sends are ``call_env.sends``). Returns the recorded posts and a switch that gives the Light its key."""
+    import requests
+
+    for key in ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(call_env.client, "_resolve_remote_target", LLMClient()._resolve_remote_target)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::fictional-main")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "anthropic::fictional-light")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::fictional-fallback")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    posted = []
+
+    def post(*args, **kwargs):
+        posted.append(str(args[-1] if args else kwargs.get("url")))
+        raise requests.ConnectionError("the test sends nothing")
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests.Session, "post", lambda self, *args, **kwargs: post(*args, **kwargs))
+    return posted, lambda: monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+
+
+def _name_turn(call_env, monkeypatch):
+    """The background card namer, its threads inline, over the real client."""
+    original = project_naming.llm_project_name
+    monkeypatch.setattr(project_naming, "llm_project_name",
+                        lambda *args, **kwargs: original(*args, **{**kwargs, "llm_client": call_env.client}))
+
+    class Thread:
+        def __init__(self, *, target, args, name, daemon):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+
+        def join(self):
+            pass
+
+    monkeypatch.setattr(project_naming, "threading", SimpleNamespace(
+        Thread=Thread, Event=threading.Event, Lock=threading.Lock))
+    monkeypatch.setattr(project_naming, "_refresh_root_cost_after_naming", lambda *args: None)
+    from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
+
+    write_task_result(call_env.root, "background-title", STATUS_RUNNING)
+    project_naming.spawn_turn_namer(call_env.root, "background-title", "Owner request")
+    return load_task_result(call_env.root, "background-title")
+
+
+LONG_REQUEST = "Sketch the lighthouse.\n" + "A long brief about the north pier.\n" * 200
+
+
+def _press_for(call_env, monkeypatch, client):
+    """The gateway's Turn into project over ``client``: each ``press(replacement=None)`` is one press of the button,
+    answering ``(status, payload)``; a replacement client takes over the naming model for the presses after it."""
+    from ouroboros.task_results import write_task_result
+    from tests._project_conversion_shared import _convert, _light_client, _origin
+
+    holder = _light_client(monkeypatch, client)
+    write_task_result(call_env.root, "converted", "completed", origin_message_ref=_origin(LONG_REQUEST, "converted"),
+                      origin_message_text=LONG_REQUEST)
+
+    def press(replacement=None):
+        if replacement is not None:
+            holder.client = replacement
+        return _convert(call_env.root, task_id="converted")
+
+    return press
+
+
+def _route_settings():
+    return {key: os.environ.get(key) for key in os.environ if key.startswith(("OUROBOROS_MODEL", "USE_LOCAL", "OPENAI", "ANTHROPIC"))}
+
+
+@pytest.mark.parametrize("consumer", ["conversion", "turn-namer"])
+def test_a_selected_light_without_its_key_sends_nothing_and_is_never_swapped(
+        call_env, selected_light, monkeypatch, caplog, consumer):
+    """The credentialed fallback is the model a separate credential pre-check used to put in Light's place, so the
+    owner's text left for a provider Light never named. Now the selected route refuses before any send
+    (``credential_refusal.CredentialMissing``): the conversion leaves the work in Main with its own 409, the card
+    keeps its display name without model proof, and neither the key-less provider nor the fallback is asked."""
+    from ouroboros.credential_refusal import CredentialMissing
+    from ouroboros.project_placement import NAMING_REFUSALS
+    from ouroboros.projects_registry import project_binding_for_task
+
+    posted, _give_key = selected_light
+    settings = _route_settings()
+    with caplog.at_level("DEBUG", logger="ouroboros.project_naming"):
+        if consumer == "conversion":
+            status, payload = _press_for(call_env, monkeypatch, call_env.client)()
+        else:
+            card = _name_turn(call_env, monkeypatch)
+    refusals = [record.exc_info[1] for record in caplog.records if record.exc_info]
+    assert any(isinstance(error, CredentialMissing) and error.model == "fictional-light" for error in refusals), refusals
+    assert not call_env.sends and posted == []
+    assert settings == _route_settings(), "the refusal changes no setting"
+    if consumer == "conversion":
+        sentence = NAMING_REFUSALS["project_naming_route_unavailable"]
+        assert (status, payload["reason_code"], payload["error"]) == (409, "project_naming_route_unavailable", sentence), payload
+        assert sentence.endswith(".") and "<" not in sentence
+        assert not {"fictional", "anthropic", "key", "http", "Traceback"} & set(sentence.replace(".", "").split())
+        assert project_binding_for_task(call_env.root, "converted") is None
+    else:  # the card keeps its ordinary display name; nothing claims a model coined it, and no new message exists
+        assert card["suggested_name"] == "Owner request" and not card.get("model_coined_name")
+
+
+def test_the_manual_retry_after_that_refusal_names_the_work_with_the_same_light_and_the_whole_request(
+        call_env, selected_light, monkeypatch):
+    from ouroboros.projects_registry import project_binding_for_task
+    from tests._project_conversion_shared import _TitleClient
+
+    posted, give_key = selected_light
+    settings = _route_settings()
+    press = _press_for(call_env, monkeypatch, call_env.client)
+    status, payload = press()
+    assert (status, payload["reason_code"]) == (409, "project_naming_route_unavailable"), payload
+    assert project_binding_for_task(call_env.root, "converted") is None and posted == [] and not call_env.sends
+    give_key()  # the owner fixes Light, then presses the same button again
+    light = _TitleClient()  # synthetic: stands where the provider's reply would be
+    status, payload = press(light)
+    assert status == 200 and payload["project"]["name"] == "Harbor map", payload
+    [call] = light.calls
+    assert (call["model"], call["use_local"], call["model_role"]) == ("anthropic::fictional-light", False, "light")
+    assert call["messages"][0]["content"].endswith(LONG_REQUEST), "the whole request, not a head"
+    assert project_binding_for_task(call_env.root, "converted")["project_id"] == payload["project"]["id"]
+    assert _route_settings() == {**settings, "ANTHROPIC_API_KEY": "fixture"}, "the owner's added key is the only change"
+
+
+@pytest.mark.parametrize("consumer", ["conversion", "turn-namer"])
+def test_the_same_light_with_its_key_reaches_its_own_provider_and_not_the_fallback(call_env, selected_light, monkeypatch, consumer):
+    """The control that makes the refusal above mean something: the recorded post is what a send looks like here."""
+    posted, give_key = selected_light
+    give_key()
+    if consumer == "conversion":
+        _press_for(call_env, monkeypatch, call_env.client)()
+    else:
+        _name_turn(call_env, monkeypatch)
+    assert len(posted) >= 1 and all(url.endswith("/v1/messages") for url in posted) and not call_env.sends
+
+
+@pytest.mark.parametrize("light", ["openai-compatible::fictional-light", "gigachat::fictional-light"],
+                         ids=["compatible-without-address", "gigachat-without-auth"])
+def test_a_selected_light_without_its_address_or_auth_stays_in_main_and_builds_no_client(call_env, selected_light, monkeypatch, light):
+    """Beside a direct OpenAI key (the fixture keeps one) the SDK would have taken a compatible Light without an
+    address for OpenAI's own host, and a GigaChat Light without auth would have posted unauthenticated. Both refuse
+    before an SDK client exists, as the selected route's own refusal: the 409 for it, the work still in Main."""
+    import sys
+
+    import openai
+    from ouroboros.project_placement import NAMING_REFUSALS
+    from ouroboros.projects_registry import project_binding_for_task
+
+    posted, _give_key = selected_light
+    built = []
+
+    def forbid(*args, **kwargs):
+        built.append(kwargs)
+        raise AssertionError("a refused route built an SDK client")
+
+    monkeypatch.setattr(openai, "OpenAI", forbid)
+    monkeypatch.setattr(openai, "AsyncOpenAI", forbid)
+    monkeypatch.setitem(sys.modules, "gigachat", SimpleNamespace(GigaChat=forbid))
+    monkeypatch.setattr(call_env.client, "_get_remote_client", LLMClient()._get_remote_client)  # the real factory
+    for key in ("OPENAI_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL", "GIGACHAT_CREDENTIALS",
+                "GIGACHAT_USER", "GIGACHAT_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", light)
+    status, payload = _press_for(call_env, monkeypatch, call_env.client)()
+    assert (status, payload["reason_code"], payload["error"]) == (
+        409, "project_naming_route_unavailable", NAMING_REFUSALS["project_naming_route_unavailable"]), payload
+    assert built == [] and posted == [] and not call_env.sends
+    assert project_binding_for_task(call_env.root, "converted") is None
+
+
 def test_expired_translation_batch_requeues_without_spending_an_answer_attempt(call_env, monkeypatch):
     from ouroboros import i18n_memory as memory
 
@@ -270,7 +448,8 @@ def test_local_consumer_checks_preparation_deadline(call_env, monkeypatch, consu
     call_env.sdk.chat.completions.create = local_send
     monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=lambda: {}))
     monkeypatch.setattr(call_env.client, "_get_local_client", lambda: call_env.sdk)
-    monkeypatch.setattr(project_naming, "_light_use_local", lambda explicit: True)
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "unseen-local")  # Light on its own local box: one pair, local lane
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "true")
     monkeypatch.setattr(ui_translation, "_light_route", lambda: ("unseen-local", True, True))
     if expired:
         spend_preparation(call_env, monkeypatch, 111)
@@ -299,14 +478,15 @@ def light_lane(call_env, monkeypatch, lane):
         call_env.sdk.chat.completions.create = local_send
         monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=lambda: {}))
         monkeypatch.setattr(call_env.client, "_get_local_client", lambda: call_env.sdk)
-        monkeypatch.setattr(project_naming, "_light_use_local", lambda explicit: True)
+        monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "unseen-local")
+        monkeypatch.setenv("USE_LOCAL_LIGHT", "true")
         monkeypatch.setattr(ui_translation, "_light_route", lambda: ("unseen-local", True, True))
         return ("local-model", {"provider": "local"}), lambda: timeouts
     seen = gigachat_network(monkeypatch, call_env, content="Useful title")
     route = {"provider": "gigachat", "resolved_model": "GigaChat-2", "usage_model": "gigachat::GigaChat-2",
              "access_token": "token", "base_url": "https://giga.test/api/v1"}
     monkeypatch.setattr(call_env.client, "_resolve_remote_target", lambda model: dict(route))
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: route["usage_model"])
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", route["usage_model"])
     monkeypatch.setattr(ui_translation, "_light_route", lambda: (route["usage_model"], False, True))
     return (route["usage_model"], route), lambda: [item.timeout["read"] for item in seen]
 
@@ -372,7 +552,7 @@ def test_managed_naming_checks_preparation_before_model_create(call_env, monkeyp
     gateway = Gateway(results=[result(cash=0, knowledge="exact")])
     monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **kwargs: gateway)
     monkeypatch.setattr(call_env.client, "_resolve_remote_target", LLMClient()._resolve_remote_target)
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
     monkeypatch.setattr(ui_translation, "_light_route", lambda: (MODEL, False, True))
     if expired:
         spend_preparation(call_env, monkeypatch, 111)

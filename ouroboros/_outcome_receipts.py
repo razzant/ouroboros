@@ -795,8 +795,8 @@ def _outstanding(
     reporting ``unreconciled_red_count=2`` for it told the reviewer there were two
     distinct problems to chase. Each identity is represented by its MOST RECENT
     outstanding receipt — the freshest summary and returncode for that verification —
-    and ordered by that receipt, so ``latest_*`` really is the newest outstanding
-    evidence. Receipts carrying no identity at all are never collapsed into each other:
+    and ordered by that receipt, so the set's last element is the newest outstanding
+    evidence (``red_check_fact`` reads it so). Receipts carrying no identity at all are never collapsed into each other:
     they are indistinguishable, not known-equal, and merging them would UNDERCOUNT.
 
     "Is anything still outstanding?" is a question about a SET of identities, and a
@@ -808,9 +808,9 @@ def _outstanding(
     then told the reviewers and the finish-door notice that no verification
     was outstanding, which is the one answer that must be unrepresentable here.
 
-    Computing the outstanding SET per candidate makes it so; the ``latest_*`` helpers
-    are then just its newest element, and callers that need the whole picture (the
-    ``verification_summary`` counts) read the list."""
+    Computing the outstanding SET per candidate makes it so; every caller reads that
+    set (``red_check_fact`` its newest element, the ``verification_summary`` counts the
+    whole list), so the reconciliation rule lives in one place."""
     valid = [receipt for receipt in receipts if isinstance(receipt, dict)]
     outstanding: List[Dict[str, Any]] = []
     for index, receipt in enumerate(valid):
@@ -872,43 +872,6 @@ def unreconciled_masked(
     )
 
 
-def latest_unreconciled_failed(
-    receipts: List[Dict[str, Any]],
-    reconciling_statuses: Collection[str] = RED_RECONCILING_STATUSES,
-) -> Optional[Dict[str, Any]]:
-    """The NEWEST still-unreconciled failed receipt, or ``None`` when the outstanding
-    set is empty — a projection of ``unreconciled_failed``, never its own tracker."""
-    outstanding = unreconciled_failed(receipts, reconciling_statuses)
-    return outstanding[-1] if outstanding else None
-
-
-def latest_unreconciled_masked(
-    receipts: List[Dict[str, Any]],
-    reconciling_statuses: Collection[str] = RED_RECONCILING_STATUSES,
-) -> Optional[Dict[str, Any]]:
-    """The NEWEST still-unreconciled masked pass, or ``None`` when the outstanding set
-    is empty — a projection of ``unreconciled_masked``, never its own tracker."""
-    outstanding = unreconciled_masked(receipts, reconciling_statuses)
-    return outstanding[-1] if outstanding else None
-
-
-def latest_unreconciled_failed_receipt(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Pure core: the most recent RED receipt (``status=="fail"``) with NO later genuine
-    grounding receipt for the SAME verification (a passing run-kind check or an observed
-    artifact — see ``RED_RECONCILING_STATUSES`` above; a later ``declared`` does NOT
-    reconcile). Returns the failing receipt, or ``None``. Structural: the typed receipt
-    status decides pass/fail, and identity is ONE typed key: the ``criterion_id`` when
-    present, else the canonical ``check`` text, else the observed ``paths`` set (owner
-    Q28=B, content-ADDRESSING — never a semantic keyword gate). Kind AND value must match,
-    so a green of another check — or one that omits the id — no longer clears a red; a red
-    with NO key at all keeps the older any-later-green rule. Advisory, never a gate.
-    The NEWEST element of the OUTSTANDING SET (``unreconciled_failed``)
-    — never a single latest-pointer, which a newer red would let erase an older still-red
-    one. No product caller reads this pointer: ``red_check_fact`` (the finish-door notice and the task
-    record) and the verification_summary read the set, so the reconciliation rule lives in one place."""
-    return latest_unreconciled_failed(receipts, RED_RECONCILING_STATUSES)
-
-
 RED_CHECK_TEXT_CAP = 200  # the named check in the notice; the whole receipt stays in verification_receipts.jsonl
 
 
@@ -939,18 +902,3 @@ def red_check_fact(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         "more": len(reds) - 1,
         "check": text[:RED_CHECK_TEXT_CAP] + ("…" if len(text) > RED_CHECK_TEXT_CAP else ""),
     }
-
-
-def latest_unreconciled_masked_pass(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Pure core (v6.52.2): the most recent PASS receipt whose check can MASK the real exit code
-    (``check_exit_masking`` flag from the verify sensor — e.g. ``... | tail``, ``|| true``), with
-    NO later CLEAN (non-masked) grounding receipt (a pass/observed whose check is not masked).
-    Returns the masked passing receipt, or ``None``. Identity is the ``criterion_id`` key when
-    the masked receipt carries one, else ANY clean grounding reconciles: its own text
-    identity is the MASKED command, which the remediation necessarily changes, so the red
-    path's check-text rule would be unclearable (``_reconciles_masked``).
-    The NEWEST element of the OUTSTANDING SET (``unreconciled_masked``),
-    so a cleanly reconciled newer masked check no longer takes an older one with it.
-    FLAG-driven (typed receipt field); advisory only. No product caller reads it: the verification_summary reads
-    the set (``unreconciled_masked``)."""
-    return latest_unreconciled_masked(receipts, RED_RECONCILING_STATUSES)

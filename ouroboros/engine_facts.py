@@ -250,7 +250,11 @@ def _memory_clause(reading: Any) -> str:
     typical = reading.get("typical_worker_bytes")
     worker = (f"typical worker {typical // 2 ** 20} MiB ({reading.get('typical_basis')})"
               if isinstance(typical, int) and not isinstance(typical, bool) else "typical worker size unknown")
-    return (f"memory admission read {reading['read_at']}: available {size('available_bytes')} of "
+    admission = (f" (admission {size('admission_available_bytes')})"
+                 if isinstance(reading.get("admission_available_bytes"), int)
+                 and not isinstance(reading.get("admission_available_bytes"), bool)
+                 and reading.get("admission_available_bytes") != reading.get("available_bytes") else "")
+    return (f"memory admission read {reading['read_at']}: available {size('available_bytes')}{admission} of "
             f"{size('total_bytes')}, reserve {size('reserve_bytes')}, kernel pressure {reading.get('pressure')}, "
             f"{worker}, starting {reading.get('starting_processes')}, new processes admitted "
             f"{reading.get('starts_admitted')} ({reading.get('reason')})")

@@ -32,6 +32,7 @@ import { controlIcon } from './page_icons.js';
 import { modalNotice, showToast } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { describeRoute, normalizeRoute, routeKey, sameRoute, shortName } from './chat_model_routes.js';
+import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 
 // When a change of a work's model takes effect, in the answer's own code (`applied`).
 export const APPLIED_WORDS = Object.freeze({
@@ -84,6 +85,18 @@ export function causeWords(cause) {
     if (!code || CAUSES_SAID.has(code)) return '';
     const reason = CAUSE_WAIT_REASONS[code];
     return reason ? translateString(modelWaitReasonLabel(reason)) : code;
+}
+
+/**
+ * One act on a work's model. A `set` on a server engine is first refused with what this work's conversation would send
+ * there; the owner's answer in the shared dialog sends the same act again with it (recipient_disclosure.js), and a
+ * declined one sends nothing more. Every other act is sent as it is.
+ */
+export function sendAct(act, target, requestId, body, { ask = (preview) => confirmRecipients({ preview,
+    confirmLabel: 'Confirm and switch' }) } = {}) {
+    if (body.action !== 'set') return act(target, requestId, body);
+    return withRecipients((confirmation) => act(target, requestId, confirmation
+        ? { ...body, [CONFIRMATION_FIELD]: confirmation } : body), { ask });
 }
 
 /**
@@ -477,9 +490,9 @@ export function openCardModel(record) {
         sheet?.paint();
         const before = view();
         try {
-            const reply = await deps.act(before.target, requestId, { action,
+            const reply = await sendAct(deps.act, before.target, requestId, { action,
                 ...(route ? { model: route.model, use_local: route.use_local } : {}),
-                ...(action === 'processing' ? { processing: tier } : {}) });
+                ...(action === 'processing' ? { processing: tier } : {}) }, deps.confirm ? { ask: deps.confirm } : {});
             const kept = before.said.said.short;
             if (action === 'processing') {
                 const words = tier ? fmt('{tier} for this work.', { tier: tierWord(tier) }) : tr('model.tier.default_work', 'Default tier for this work.');
@@ -496,6 +509,7 @@ export function openCardModel(record) {
             void store.readRecents();  // the server wrote this act into the recent models
             close({ focus: true });
         } catch (error) {
+            if (error?.declined) return;  // the owner declined what would go to a server engine: nothing changed
             const said = refusalWords(error);
             if (closed) deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
             else {

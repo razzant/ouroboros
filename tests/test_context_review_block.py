@@ -345,7 +345,12 @@ def test_a_settled_review_changes_no_cached_block(tmp_path, monkeypatch):
     sends = []
     for last, measured in (({}, None), (settled, price)):
         monkeypatch.setattr(reviewer_slot_config, "reviewer_slot_last_executions", lambda last=last: last)
-        monkeypatch.setattr(review_price, "review_price", lambda *_a, measured=measured, **_kw: measured)
+
+        class _Seats(dict):  # a coherent return table: every pair the seats ask answers with this pass's price
+            def get(self, _pair, default=None):
+                return measured
+
+        monkeypatch.setattr(review_price, "review_price_table", lambda *_a, **_kw: _Seats())
         messages, _ = context.build_llm_messages(env=env, memory=memory, task={"id": "root", "type": "task", "text": "w"})
         marked = [block["text"] for block in messages[0]["content"] if block.get("cache_control")]
         wire, moved = split_leading_system_prefix(messages)
@@ -357,6 +362,63 @@ def test_a_settled_review_changes_no_cached_block(tmp_path, monkeypatch):
     assert system_before == system_after, "the leading system items keep their bytes"
     assert "0.4321" in tail_after and "2026-10-29T08:00:00" in tail_after, "the settled review rides in C"
     assert "0.4321" not in json.dumps([marked_after, system_after], ensure_ascii=False)
+
+
+def test_a_refused_ledger_is_read_once_per_category_per_build_and_the_next_build_recovers(tmp_path, monkeypatch):
+    """One build of the activity prices several rows: the usage ledger is read at most once per requested category
+    even when the source refuses (the refusal is kept for the rest of the build), a session seat never reads it,
+    and the NEXT build — its own reader — may try again at once and publishes both prices."""
+    from ouroboros import config, review_price as rp, usage_store
+    from ouroboros.review_price import PLAN_USAGE_CATEGORY, REVIEW_USAGE_CATEGORY
+
+    monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
+    monkeypatch.setattr(config, "resolve_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(rp, "_tables", {})
+    reads: list = []
+
+    def refusing(*_args, **_kw):
+        reads.append("refused")
+        raise usage_store.UsageLockUnavailable("the ledger is busy", reason="contention")
+
+    monkeypatch.setattr(usage_store, "read", refusing)
+    cold = _activity()
+    assert len(reads) == 2, "review and plan categories: one attempted read each, whatever the seat count"
+    assert cold["session-key"]["cost_hint"] == SESSION_SEAT_COST_HINT
+    assert cold["critic-key"]["cost_hint"] == cold["packet-key"]["cost_hint"] == COST_UNKNOWN_HINT
+    assert cold["critic-key"]["plan_cost_hint"] == cold["packet-key"]["plan_cost_hint"] == COST_UNKNOWN_HINT
+
+    class _Ledger:  # the import lands: both categories answer with priced seats
+        def __enter__(self):
+            return types.SimpleNamespace(review_seat_costs=lambda category, limit: [
+                {"row_id": "critic-key", "models": "openai/gpt-5.6-terra,gpt-5.6-terra", "priced": True,
+                 "usd": 0.0 if category == REVIEW_USAGE_CATEGORY else 1.25},
+                {"row_id": "packet-key", "models": "openai/gpt-5.6-sol,gpt-5.6-sol", "priced": True, "usd": 2.5}])
+
+        def __exit__(self, *_exc):
+            return False
+
+    reads.clear()
+    monkeypatch.setattr(usage_store, "read", lambda *_a, **_kw: reads.append("read") or _Ledger())
+    warm = _activity()
+    assert len(reads) == 2, "the refusal kept nothing: the next build reads each category again, once"
+    # A measured zero shares the local route's wording, but a paid route still has its own plan price.
+    assert warm["critic-key"]["cost_hint"] == "no API cost per review"
+    assert warm["critic-key"]["plan_cost_hint"] == "≈$1.25 per plan ask (1 measured)"
+    assert warm["packet-key"]["cost_hint"] == "≈$2.50 per review (1 measured)"
+    assert warm["packet-key"]["plan_cost_hint"] == "≈$2.50 per plan ask (1 measured)"
+    assert warm["session-key"]["cost_hint"] == SESSION_SEAT_COST_HINT
+    assert "plan_cost_hint" not in warm["session-key"]
+    for category in (REVIEW_USAGE_CATEGORY, PLAN_USAGE_CATEGORY):
+        path = tmp_path / "state" / f"review_price_table.{category}.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["category"] == category and payload["prices"], category
+    reads.clear()
+    rp._tables.clear()  # another process has no in-memory sample
+    cold_again = _activity()
+    assert not reads, "the published tables answer a cold build without the ledger"
+    for seat, facts in warm.items():
+        assert cold_again[seat]["cost_hint"] == facts["cost_hint"]
+        assert cold_again[seat].get("plan_cost_hint") == facts.get("plan_cost_hint")
 
 
 @pytest.mark.parametrize("enforcement, mode", [("blocking", "pro"), ("advisory", "pro"), ("blocking", "cyber_pro")])

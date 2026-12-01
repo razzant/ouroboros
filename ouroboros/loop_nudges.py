@@ -418,10 +418,10 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     except Exception:
         callable_tools = None
     can_check = callable_tools is None or "verify_and_record" in callable_tools
-    # A declaration that nothing is machine-checkable does not skip it: an early formal record must not buy the
-    # door back (owner 12.11: such a record no longer counts as a check). The notice states the declaration.
+    from ouroboros.deadline_utils import review_deadline_reserve_exhausted  # owner 12.11: declaration alone skips no check
     unexamined = (not told and result_unexamined(llm_trace) and not required_root_wave(tools._ctx)
-                  and not _zero_run_closed(tools._ctx, receipt_rows))
+                  and not _zero_run_closed(tools._ctx, receipt_rows)
+                  and review_deadline_reserve_exhausted(tools._ctx) is None)
     if unexamined:
         mode = get_task_review_mode()  # Off refuses a result review; Required reviews only a root at delivery
         can_review = mode != "off" and (callable_tools is None or "review_change" in callable_tools)
@@ -478,12 +478,6 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
         lines.insert(0, "Before delivery:")
     text = "\n".join([*lines, "Your next answer is not returned for these facts."])
     return text, unexamined or len(lines) > count, red_due
-
-
-def _pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],
-                         receipt_rows: List[Dict[str, Any]]) -> str:
-    """The whole finish-door notice of this moment, nothing told yet (``_pre_delivery_facts``)."""
-    return _pre_delivery_facts(tools, drive_root, task_id, llm_trace, receipt_rows)[0]
 
 
 def _claim_pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],

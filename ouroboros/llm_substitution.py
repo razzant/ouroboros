@@ -22,7 +22,8 @@ adopts no turn state, runs no tool call, and is replaced by a NEW operation
 that names no account, so the engine's own ranking decides where every redo
 lands. Some rounds are refused outright instead: a pin names ONE account, an
 already admitted candidate is bound to exact bytes a redo would change, and a
-caller with no time or no send left cannot pay for another ask. When no redo is
+caller with no time or no send left cannot pay for another ask. A strict
+single-send round spent its send on the mismatched answer. When no redo is
 left, the typed `model_substituted` refusal reaches the caller, whose
 configured fallback chain owns what happens next.
 
@@ -103,10 +104,14 @@ def _identity(route: Any) -> dict:
 
 def plan_account(plan: Any, target: dict, role: str) -> dict:
     """The account an Auto plan of this route and role rests on: its exact account-bound record of the same source
-    and model with a known, fresh window. A pool bound, an unknown window and a profile without its fingerprint
-    qualify nothing (``{}``)."""
+    and model with a known, fresh window, on the same engine (a plan built for another engine's route, the owned one
+    or a named remote one, names none of this engine's accounts). A pool bound, an unknown window and a profile
+    without its fingerprint qualify nothing (``{}``)."""
+    from ouroboros.provider_models import claudexor_engine
+
     route = _identity(getattr(plan, "model_route", None))
     if (not route or getattr(plan, "provider", "") != "claudexor" or getattr(plan, "account_pin", "")
+            or claudexor_engine(str(getattr(plan, "model", "") or "")) != str(target.get("connection") or "")
             or str(getattr(plan, "model_role", "") or "") != str(role or "")
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
             or getattr(plan, "status", "") != "confirmed"
@@ -126,6 +131,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
+    A role's pin is read for the route sent (``model_role_option`` with ``model``): a pin is its engine's own.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
@@ -133,7 +139,8 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     if override is not None and not isinstance(override, str):
         raise ValueError("model_account_override must be a profile name, empty Auto, or None")
     role = parameters.get("model_role", "")
-    pin = override.strip() if override is not None else model_role_option(MODEL_ACCOUNTS_KEY, role)
+    pin = override.strip() if override is not None else model_role_option(MODEL_ACCOUNTS_KEY, role,
+                                                                           model=target.get("usage_model"))
     failed = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
     answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
                                          for message in reversed(messages) if isinstance(message, dict))
@@ -338,11 +345,15 @@ class SubstitutionBudget:
         re-asked raises instead, so the other model's answer never becomes the
         caller's — whatever the reason the redo is unavailable.
         """
+        from ouroboros.transport_custody import single_physical_send_active
+
         fact = substitution_fact(result)
         if fact is None:
             return False
         reason = _redo_allowed(invocation.payload) or (
             "" if self.used < self.redos else "redos_exhausted")
+        if not reason and single_physical_send_active():
+            reason = "send_budget_spent"
         self.used += 1
         account = str((result.get("route") or {}).get("credentialProfileId") or "")
         self.discarded.append({**fact, "account": account, "disposition": reason or "redo"})

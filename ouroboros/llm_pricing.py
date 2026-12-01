@@ -438,7 +438,8 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
                       **({"processing": mode} if mode else {}), **({"price": price} if price else {}),
                       **({"unpriced": True} if condition else {}),
                       # The endpoint's declared token limits, kept beside its tariff (``pricing.declared_token_limits``).
-                      **{key: endpoint[key] for key in ("context_length", "max_prompt_tokens") if endpoint.get(key) is not None}}
+                      **{key: endpoint[key] for key in ("context_length", "max_prompt_tokens", "max_completion_tokens")
+                         if endpoint.get(key) is not None}}
             # An unreadable schedule shows no rates at all; an unpriced one still shows what it is dearer than.
             rows[tag] = _endpoint_pricing_schedule(None if condition == "unknown" else pricing, source)
         return PartialEndpointCatalog(rows) if incomplete and rows else rows

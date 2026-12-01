@@ -13,6 +13,8 @@ import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
 
 const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_v4.json', import.meta.url), 'utf8'));
 const row = (name) => structuredClone(LISTING.skills.find((skill) => skill.name === name));
+// The words a card's name prints: its door's text without the › (skill_presentation.skillDoorNameHtml).
+const doorName = (html) => html.match(/<(button|span)[^>]*class="skills-card-name[^"]*"[^>]*>([\s\S]*?)<\/\1>/)[2].replace(/<[^>]+>/g, '').replace('›', '');
 const FIXES = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_fix_r1.json', import.meta.url), 'utf8')).skills;
 const ROUND2 = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_fix_r2.json', import.meta.url), 'utf8')).skills;
 const chipOf = (html) => html.match(/<span class="skills-card-status"><span class="ui-chip skills-chip" data-tone="([^"]+)"[^>]*>(?:<span class="status-mark"[^>]*>(?:<i><\/i>){3}<\/span>)?([^<]+)</);
@@ -30,7 +32,7 @@ function skill(overrides = {}) {
 
 test('one head: the name opens the detail sheet, marks stay beside it, the who line names the source', () => {
     const html = renderInstalledSkillCard(row('weather'));
-    assert.match(html, /<button type="button" class="skills-card-name ui-hit-area" data-skill="weather" data-skill-action="open_detail"><span data-i18n-authored>weather<\/span><span class="skills-card-name-more" aria-hidden="true">›<\/span><\/button>/);
+    assert.match(html, /<button type="button" class="skills-card-name ui-hit-area" data-skill="weather" data-skill-action="open_detail"><span data-i18n-authored>weathe<\/span><span class="skills-card-name-end"><span data-i18n-authored>r<\/span><span class="skills-card-name-more" aria-hidden="true">›<\/span><\/span><\/button>/);
     assert.match(html, /data-official-mark[^>]*>[\s\S]*?Official<\/button>/, 'Official comes from the install record');
     assert.match(installedWhoHtml(row('weather')), /^Ouroboros · v0\.3\.1 · installed .* by Ouroboros$/);
     assert.match(installedWhoHtml(row('telegram')), /^Built in · v1\.3\.0 · came with Ouroboros /);
@@ -476,7 +478,7 @@ test('skill titles prefer the optional title, then connector label, then canonic
     for (const [fields, expected] of [[{ ...connector, title: 'Email tools' }, 'Email tools'],
         [connector, 'Mailbox'], [{ connects: ['Mail'] }, 'demo'], [{}, 'demo']]) {
         const html = renderInstalledSkillCard(skill(fields));
-        assert.ok(html.includes(`<span data-i18n-authored>${expected}</span>`));
+        assert.equal(doorName(html), expected);
         assert.match(html, /data-skill="demo"/);
         assert.match(html, /skills-detail-label">ID<\/span><span class="skills-detail-value"><code data-i18n-authored>demo<\/code><\/span>/);
     }

@@ -249,7 +249,7 @@ def retain_owner_message(ctx, row=None, *, client_message_id="", source_ref=None
             chat_id = getattr(ctx, "current_chat_id", None)  # a context may carry no chat: Main's lookup
             chat = 1 if chat_id is None else int(chat_id)
             bound = project_chat_for_task_tree(root, str(getattr(ctx, "task_id", "") or ""), meta.get("parent_task_id", ""),
-                                               meta.get("root_task_id", ""))
+                                               meta.get("root_task_id", ""), strict=True)  # unreadable now: raises
             row = _delivery_source(root, client_message_id, rooms={chat, bound} if bound else {chat})
     from ouroboros.tool_access import canonical_data_root
     root = source_root or (row or {}).get("_owner_source_root") or (
@@ -393,10 +393,14 @@ def relay_sender_facts(root, teller_task_id: str) -> dict:
     """Where a note was written, for the receiving room's note card: the teller's room, else its name ("" for a
     nameless work: the card says `Another work`)."""
     from ouroboros.task_results import load_task_result
+    from ouroboros.store import StoreError
     task = load_task_result(root, teller_task_id) if teller_task_id else None
     if not task:
         return {}
-    facts = relay_target_facts(root, teller_task_id, task)
+    try:
+        facts = relay_target_facts(root, teller_task_id, task)
+    except StoreError:  # a card's sender line: its room is unknown now, so the card names none
+        return {}
     name = (facts["target_titles"] or [""])[0] if facts["project_chat_id"] == 0 else facts["project_name"]
     return {"task_id": teller_task_id, "chat_id": facts["project_chat_id"], "name": name}
 
@@ -1061,7 +1065,7 @@ def relay_target_facts(root, target: str, task=None) -> dict:
     from ouroboros.projects_registry import project_chat_for_task, list_reserved_projects
     from ouroboros.task_results import load_task_result
     task = task or load_task_result(root, target) or {}
-    chat_id = project_chat_for_task(root, target) or task.get("chat_id", 1)
+    chat_id = project_chat_for_task(root, target, strict=True) or task.get("chat_id", 1)  # unreadable now: raises
     project = next((p for p in list_reserved_projects(root) if p["chat_id"] == chat_id), {})
     name = work_display_name(task)  # never the work's text or id: a nameless work is the receipt's `the work`
     return {"project_id": str(project.get("id") or ""), "project_name": str(project.get("name") or ("Main" if chat_id else "Hidden")),

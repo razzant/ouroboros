@@ -225,7 +225,8 @@ def test_running_local_dispatch_uses_serving_capacity_without_cloud_fallback(
     assert message["content"] == "local answer"
     assert usage["provider"] == "local"
     assert len(sent) == 1
-    assert sent[0]["messages"][-1]["content"] == text
+    task = sent[0]["messages"][-1]["content"]  # the local layout's notice opens the task (split_local_system_prefix)
+    assert task.startswith("[SYSTEM NOTICE]\n") and task.endswith("[END SYSTEM NOTICE]\n\n" + text)  # the source whole
     assert sent[0]["max_tokens"] == (window // 4 if window else 2048)
     assert plan.output_reserve_tokens == fit.measurement.response_reserve_tokens == sent[0]["max_tokens"]
     assert not ce._load(config.DATA_DIR)["probes"]
@@ -484,7 +485,8 @@ def test_autostart_guard_admits_only_a_configured_source(offline_manager, monkey
     if source.strip():
         download.assert_called_once_with("fixture/source", "fixture.gguf")
         start.assert_called_once_with("/models/fixture.gguf", port=9123, n_gpu_layers=7, n_ctx=8192,
-                                      chat_format="chatml", source="fixture/source", filename="fixture.gguf")
+                                      chat_format="chatml", source="fixture/source", filename="fixture.gguf",
+                                      runtime_checked=True)  # its own check_runtime just passed
         assert "LOCAL_MODEL_SOURCE is empty" not in caplog.text
     else:
         download.assert_not_called()

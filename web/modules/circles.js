@@ -18,7 +18,7 @@ import { tr, fmt } from './i18n.js';
 import { chipHtml, relativeAge, skillIconHtml } from './skill_presentation.js';
 import { PLACES_CHANGED_EVENT, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
 import { noKindChecked, placeInstance, placeModelWord, placeService, placeStateWord, placeTitle, sameWords, writtenByWord } from './consciousness_words.js';
-import { getContributions } from './contributions.js';
+import { getContributions, isPlaceChange } from './contributions.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { modelSuggestions, openPlaceSheet, ownerBotGroupsOff, statusLine } from './place_sheet.js';
@@ -254,7 +254,7 @@ async function readCatalog() {
 }
 
 /** Mount the page: its shell now, its data when it is shown. */
-export function initCircles({ state, showPage, openSettings, read = readPlaces, readStatus = readPlaceConnector,
+export function initCircles({ ws, state, showPage, openSettings, read = readPlaces, readStatus = readPlaceConnector,
     openSheet = openPlaceSheet, openConnect = openConnectPlace, askConfirm = openConfirmDialog, readModels = readCatalog,
     writes = { createCircle, updateCircle, deleteCircle }, contributions = getContributions() } = {}) {
     const page = document.createElement('div');
@@ -274,8 +274,8 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
     // arrivals list, else the one the host names as where this side wrote first (`peerRoom`; a message sent is no arrival).
     const introduced = (placeId) => { own.reveal(placeId); void refresh(); };
     const own = createOwnOuroboroses(body, { places: () => view?.places || [], paint, refresh,
-        openIntro: ({ returnFocus, again }) => openIntroduction({ returnFocus, name: again?.label || '', onChanged: introduced }),
-        openCodeCheck: (place, options) => openCodeCheck(place, { ...options, onChanged: introduced }),
+        openIntro: ({ returnFocus, again }) => openIntroduction({ returnFocus, name: again?.label || '', onChanged: introduced, refresh }),
+        openCodeCheck: (place, options) => openCodeCheck(place, { ...options, onChanged: introduced, refresh }),
         openConversation: (place, options) => openSheet(place, { ...options, circles: view?.circles || null,
             openRoomChatId: place.rooms?.[0]?.chatId ?? null,
             openRoom: wroteRoom(place) ? { room_chat_id: wroteRoom(place).roomChatId } : null }),
@@ -641,6 +641,15 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
         if (!land()) { await refresh(); land(); }
     };
     const offLifecycle = contributions.onLifecycle(onChanged);
+    const offPlaceChange = contributions.onPlaceChange?.(onChanged);  // the host's place notice (a linked channel's change)
+    // The same notice names its place, and ends that place's Reconnect check even when its channel stayed as it was: a check still
+    // Checking… is over there (the read the notice asks for paints the channel without it); other places' checks go on.
+    const offPlaceNotice = ws?.on?.('extension_lifecycle', (frame) => { if (isPlaceChange(frame)) own.settleChecks(frame.data?.place_id); });
+    const offReconnect = ws?.on?.('open', (event) => {
+        // A place notice can be lost while no socket listens: while it was down, and before its first open, which comes after
+        // the first page has begun reading the places.
+        if (event?.previouslyConnected === true || generation > 0) onChanged();
+    });
     page.addEventListener('click', onClick);
     body.addEventListener('toggle', onToggle, true);
     body.addEventListener('input', onInput);
@@ -664,6 +673,9 @@ export function initCircles({ state, showPage, openSettings, read = readPlaces, 
             own.dispose();
             statusReads.clear();  // a late status answer finds no read of this page
             offLifecycle();
+            offPlaceChange?.();
+            offPlaceNotice?.();
+            offReconnect?.();
             disposeBar();
             page.removeEventListener('click', onClick);
             body.removeEventListener('toggle', onToggle, true);

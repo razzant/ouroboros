@@ -1,8 +1,12 @@
 """Physical admission budget shared by the test entrypoints and nested runners.
 
 This bounds initial fan-out, not later allocation: the process owner separately
-watches its tree for overload. The tree is admitted within the room above the host
-reserve (``host_memory.physical_memory``); a failed probe admits one worker.
+watches its tree for overload. Independent runs are admitted within
+``admission_room_bytes`` above the host reserve (``host_memory.physical_memory``:
+on macOS bounded by ``file_bounded_upper_bytes`` under kernel ``warn`` pressure
+``level >= 2``, ``available_bytes`` at ``normal`` ``level == 1``), while a child
+carrying ``OURO_TEST_WORKER_BUDGET`` keeps ``room_bytes`` for the slots its parent
+already admitted; a failed probe admits one worker.
 
 Honest workers (owner 10.10, 2026-11-05): a run admits the CPU default (or the
 documented request) within measured memory, minus what the OTHER live test runs
@@ -114,7 +118,11 @@ def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, s
 
     env = os.environ if env is None else env
     memory = physical_memory()
-    capacity = max(1, memory.room_bytes // TEST_WORKER_PEAK_RSS_BYTES) if memory else 1
+    if memory:
+        room = memory.room_bytes if NESTED_WORKERS_ENV in env else memory.admission_room_bytes
+        capacity = max(1, room // TEST_WORKER_PEAK_RSS_BYTES)
+    else:
+        capacity = 1
     own = min(requested_workers(cpu_workers, env=env), capacity)
     host = HostRuns() if NESTED_WORKERS_ENV in env else other_runs()
     critical = memory is not None and memory.pressure is True and NESTED_WORKERS_ENV not in env

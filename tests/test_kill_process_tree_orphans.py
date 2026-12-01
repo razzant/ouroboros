@@ -126,6 +126,25 @@ def test_terminate_process_tree_spares_only_the_callers_own_group(monkeypatch, c
     assert terminated == ([] if group_signalled else [4242])
 
 
+@pytest.mark.parametrize("state", ("accepted", "denied", "windows"))
+def test_terminate_process_group_id_reports_only_the_signal_request(monkeypatch, state):
+    import signal
+
+    import ouroboros.platform_layer as pl
+
+    requests = []
+
+    def killpg(pgid, signum):
+        requests.append((pgid, signum))
+        if state == "denied":
+            raise PermissionError("signal denied")
+
+    monkeypatch.setattr(pl, "IS_WINDOWS", state == "windows")
+    monkeypatch.setattr(pl.os, "killpg", killpg, raising=False)
+    assert pl.terminate_process_group_id(7777) is (state == "accepted")
+    assert requests == ([] if state == "windows" else [(7777, signal.SIGTERM)])
+
+
 def test_the_local_runtime_install_leads_its_own_group(monkeypatch):
     """Stopping a llama-cpp-python install signals the install's own tree, never the server's group (#2353)."""
     import os

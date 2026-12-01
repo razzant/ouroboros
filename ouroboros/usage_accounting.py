@@ -30,7 +30,7 @@ from ouroboros._usage_response import (
     _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence, refusal_failure_payload, provider_cost_value, refusal_conflicts,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
-from ouroboros.transport_custody import ProcessingNotStarted, release_pre_dispatch_attempt, report_attempt_end
+from ouroboros.transport_custody import ProcessingNotStarted, release_pre_dispatch_attempt, report_attempt_end, single_send_claim
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _named_lock, _number, _TERMINAL,
@@ -283,6 +283,7 @@ class AttemptRequest:
     opencode_go: bool = False  # the exact dispatched route, not a response-supplied billing claim
     candidate_image_digests: Optional[tuple[str, ...]] = None
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
+    local_notice: Optional[Dict[str, Any]] = None  # the local projection's insertion fact (``wire_layout``)
 
     def settlement_policy(self) -> dict:
         return {key: True for key in ("provider_reported_cost_only", "unpriced_add_on") if getattr(self, key)}
@@ -1466,6 +1467,8 @@ def execute_physical_attempt(
         if manifest_ref is not None and not isinstance(manifest_ref, dict):
             raise TypeError("before_dispatch must return a manifest ref object or None")
         prepared_capture = _record_attempt_capture(reservation, request, "reserved", candidate_manifest_ref=manifest_ref)
+        if (claim := single_send_claim()) is not None:
+            claim(reservation)
         request = with_dispatch_stamp(request, mark_dispatched(reservation, candidate_manifest_ref=manifest_ref,
                                                                local_answer_owner_pid=os.getpid()))
         dispatch_capture = replace(prepared_capture, state="dispatched", physical_context=request.physical_context)
@@ -1542,6 +1545,8 @@ async def execute_physical_attempt_async(
         if manifest_ref is not None and not isinstance(manifest_ref, dict):
             raise TypeError("before_dispatch must return a manifest ref object or None")
         prepared_capture = _record_attempt_capture(reservation, request, "reserved", candidate_manifest_ref=manifest_ref)
+        if (claim := single_send_claim()) is not None:
+            await presend_off_loop(claim, reservation)
         dispatch_stamp = await presend_off_loop(
             mark_dispatched, reservation, candidate_manifest_ref=manifest_ref, local_answer_owner_pid=os.getpid(),
         )

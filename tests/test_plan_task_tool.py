@@ -1133,7 +1133,7 @@ def test_an_asks_mixed_evidence_reaches_every_seat_and_every_author_view_apart(h
     assert not {"attach", "attached", "omissions"} & set(rounds["a3"])
     assert (rounds["a4"]["attach"], rounds["a4"]["attached"], "omissions" in rounds["a4"]) == (["notes.md", "b.md"], [notes], False)
     # The context index addresses the plan record for these facts; its named reader returns them exactly.
-    updates, _identities = review_context_updates(ctx, families={"plan": ""})
+    updates = review_context_updates(ctx, families={"plan": ""})
     [index] = [row for row in updates if REVIEW_CONTEXT_INDEX_KEY in row]
     current = json.loads(index["content"].split("\n", 1)[1])["current"]
     [address] = [row for row in current["addresses"].values() if row["what"].startswith("this task's plan record")]

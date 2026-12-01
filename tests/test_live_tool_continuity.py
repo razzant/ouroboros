@@ -441,6 +441,8 @@ def test_a_silent_batch_finishing_on_another_conversation_needs_neither_refit_no
             await asyncio.sleep(.1)
             assert len(host.sessions) == 2, 'its history waits for the next fit; nobody is owed an answer'
             assert not any(isinstance(x, ToolOutputs) or POINTER in str(x) for s in host.sessions for x in s.sent)
+            facts = [x for x in host.sessions[1].sent if 'requested on an earlier connection' in str(x)]
+            assert len(facts) == 1 and facts[0].respond is False, 'one silent host fact on the serving connection'
         finally:
             gate.set()
             host.hub.ended_by_owner = True

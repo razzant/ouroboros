@@ -850,5 +850,7 @@ def ensure_project_scope(evt: dict, ctx: Any) -> dict:
         )
     except Exception as exc:
         _report_binding_failure(tid, pid, exc, path="ensure_project_scope")
-        return {"status": "rejected", "reason": getattr(exc, "reason", "project_binding_failed"),
+        from ouroboros.projects_registry import ProjectAdmissionError  # a store's own reason is no refusal code
+
+        return {"status": "rejected", "reason": exc.reason if isinstance(exc, ProjectAdmissionError) else "project_binding_failed",
                 "project_id": pid, "detail": f"{type(exc).__name__}: {exc}"}

@@ -562,8 +562,8 @@ def _list_schema(schema: dict) -> dict:
                        "not_a_root_task (a child: its root chooses its children, or name it alone if the owner's word "
                        "names it); owner_paused_by_name or pause_author_unknown (a Resume found a Pause Ouroboros "
                        "did not place: it stays; name that root alone by task_id when the owner's word names it). "
-                       "A list Resume never offers or takes a waiting Continue's choice to go on past its predecessor's "
-                       "delegated start of unknown outcome (acceptable_unknown): name that Continue alone."}
+                       "Name a Continue alone to pass its predecessor's delegated start of unknown outcome: a list "
+                       "Resume offers or takes no new choice (acceptable_unknown) and reuses no earlier one."}
     schema["parameters"]["required"] = ["reason"]
     return schema
 

@@ -8,7 +8,7 @@ Candidates use `candidate/<task>` and private pins (§6). Auto-push sends branch
 
 ### CI topology
 
-Keyless `post-merge.yml` coalesces `ouroboros` pushes without blocking merges. Linux/WAL and Windows/PERSIST select each first-parent change and retry reds once; Linux adds ruff F, size vs base and cost (8min k=30; k=100 opt-in). RED separates comparable blame (omitting old fixtures), cost/stage gaps and cost xfails; per-OS `post-merge-red` issues notify PRs until pass (size: same base) or removal (non-size). Base advances only when one attempt measures both legs, hands off reds and has no cost failure; dispatch seeds bootstrap/recovery. Interface windows start pilot `post-merge-browser.yml` (own run, `post-merge-red` issues; one-merge culprit PR comment if base passed; no group/verdict/base).
+Keyless `post-merge.yml` coalesces `ouroboros` pushes without blocking merges. Linux/WAL and Windows/PERSIST select each first-parent change and retry reds once; Linux adds ruff F, size vs base and cost (8min k=30; k=100 opt-in). RED separates comparable blame (omitting old fixtures), cost/stage gaps and cost XFAILs. The hand-over notifies culprit PRs; per-OS `post-merge-red` issues retire rows by pass (size: same base), removal (non-size) or exact executed pytest XFAIL with matching commit, OS, run and attempt (not a pass). Base advances only when one attempt measures both legs, hands off reds and has no cost failure; dispatch seeds bootstrap/recovery. Interface windows start pilot `post-merge-browser.yml` (own run and `post-merge-red` issues; one-merge culprit PR comment if base passed; no group/verdict/base).
 
 | Tier | Jobs | Trust boundary |
 |---|---|---|

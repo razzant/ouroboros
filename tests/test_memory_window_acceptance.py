@@ -427,9 +427,13 @@ def test_an_environment_only_install_starts_in_its_factory_max_or_records_why(tm
     from ouroboros.tools.registry import ToolRegistry
 
     env, memory = _installation(tmp_path / "world", monkeypatch)
-    monkeypatch.setattr(config, "SETTINGS_PATH", env.drive_root / "absent" / "settings.json")
     for key in (*ALL_PROVIDER_CREDENTIAL_KEYS, "OUROBOROS_CONTEXT_MODE", "OUROBOROS_MODEL_CONTEXT_WINDOWS"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(config, "SETTINGS_PATH", env.drive_root / "absent" / "settings.json")
+    assert config.get_context_mode() == "low"  # brand-new install without settings.json defaults to Low
+    silent_settings = env.drive_root / "settings.json"
+    silent_settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", silent_settings)
     task, ctx = {"id": "env-only", "type": "task", "text": "Say hello."}, ToolContext(env.repo_dir, env.drive_root)
     schemas = ToolRegistry(env.repo_dir, env.drive_root).schemas()
     with ScriptedStubModel() as stub:

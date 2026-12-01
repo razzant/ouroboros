@@ -154,10 +154,13 @@ def _reply_floor(caller_max_tokens: int, nano: bool) -> Tuple[int, int]:
     return ceiling, min(NANO_MIN_HEADROOM_TOKENS if nano else MAIN_REPLY_RESERVE_TOKENS, ceiling)
 
 
+COLD_START_TOKEN_DENSITY = 1.65  # conservative cold-estimate multiplier (code/Cyrillic) when sizing raised reply room
+
+
 def reply_allowance_tokens(
     *, caller_max_tokens: int, nano: bool, owner_nano: bool, input_tokens: int,
     raw_input_tokens: Optional[int] = None, window_tokens: Optional[int] = None, exact: bool = False,
-    window_record: Any = None,
+    window_record: Any = None, cold_estimate: bool = False,
 ) -> int:
     """The one reply allowance of a prepared Main candidate (the wire ``max_tokens``).
 
@@ -166,6 +169,7 @@ def reply_allowance_tokens(
     so Low and Max get ``C`` up to that reserve). Under a known window ``W`` the reply
     gets what the window leaves after the input: an
     approximate count admits by the larger of the calibrated and the raw estimate
+    (priced at ``COLD_START_TOKEN_DENSITY`` while still cold-estimated)
     and leaves a slack of ``W / RECLAIM_LOW_WATER_DIVISOR`` for estimate error; an
     exact count (the local server's tokenizer) needs no slack and may raise an
     over-cautious estimate. Without a window the owner's Nano target stands in for
@@ -182,7 +186,10 @@ def reply_allowance_tokens(
             return ceiling
     if window_tokens is not None and int(window_tokens) > 0:
         window = int(window_tokens)
-        measured = int(input_tokens) if exact else max(int(input_tokens), int(raw_input_tokens or input_tokens))
+        raw_floor = int(raw_input_tokens or input_tokens)
+        if cold_estimate and not exact and not nano and ceiling > MAIN_REPLY_RESERVE_TOKENS:
+            raw_floor = math.ceil(raw_floor * COLD_START_TOKEN_DENSITY)
+        measured = int(input_tokens) if exact else max(int(input_tokens), raw_floor)
         slack = 0 if exact else math.ceil(window / RECLAIM_LOW_WATER_DIVISOR)
         return min(ceiling, max(floor, window - measured - slack))
     if owner_nano:
@@ -200,12 +207,13 @@ def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool) -> 
     return int(reserve)
 
 
-def main_reply_may_grow(*, required_book_tokens: int, hinted_start: bool, measurement_basis: str) -> bool:
+def main_reply_may_grow(*, required_book_tokens: int, hinted_start: bool, measurement_basis: str = "",
+                        nano: bool = False) -> bool:
     """Whether a Main request may use a proven ceiling above its reserve. A directly required handbook keeps the reply
     its candidate had without the book (Nano admission charges both); a fresh chat's hinted start keeps the reply its
-    start scope was learned with (``context_window.first_contact_scope``); a cold estimate (chars/4 under-counts code
-    and Cyrillic) does not measure the room a larger reply would take."""
-    return not required_book_tokens and not hinted_start and measurement_basis != "cold_estimate"
+    start scope was learned with (``context_window.first_contact_scope``); outside Nano, cold estimates are
+    conservatively priced via ``COLD_START_TOKEN_DENSITY`` inside ``reply_allowance_tokens``."""
+    return not required_book_tokens and not hinted_start and (not nano or measurement_basis != "cold_estimate")
 
 
 def exact_reply_shortfall(*, caller_max_tokens: int, nano: bool, input_tokens: int, window_tokens: Optional[int]) -> bool:

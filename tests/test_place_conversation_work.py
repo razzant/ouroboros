@@ -620,6 +620,35 @@ def test_a_note_beside_the_handover_stays_the_focus_own_words_in_its_own_row(hos
     assert not steered[0]["quotes"]
 
 
+def test_a_note_whose_room_cannot_be_read_is_not_sent_and_a_handover_beside_it_is_still_reported(host, monkeypatch):
+    """The note waits for the teller's own room; the handover before it is a durable write, never "nothing was sent"."""
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools import control_relay, control_routing, tool_result
+    from ouroboros.tools.control_relay import _tell_task
+
+    world = host()
+    work = reading(world, objective="Open")
+    ctx, _task = _focus_ctx(world, event_of(world, "focus-unread-room", text="Their exact words"))
+    monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: world.data)
+    steered, published = [], []
+    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
+                        lambda _ctx, event: steered.append(event) or ("confirmed", {"status": "delivered"}))
+    monkeypatch.setattr(tool_result, "_publish_tool_result", lambda _ctx, result: published.append(result) or result.text)
+
+    def unreadable(_ctx):
+        raise StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(control_relay, "_teller_room", unreadable)
+    alone = _tell_task(ctx, work["id"], note="Only my note.")
+    assert "nothing was sent" in alone and published[-1].meta.get("operation_outcome") == "completed_no_effect", alone
+    assert published[-1].meta.get("reason_code") == "teller_room_unreadable" and place_rows(world.data, work["id"]) == []
+    beside = _tell_task(ctx, work["id"], note="My own reading of it.", arrival=True)
+    assert "exactly as captured" in beside and "note was not sent" in beside and "nothing was sent" not in beside, beside
+    assert published[-1].meta.get("arrival_handed") is True and "operation_outcome" not in published[-1].meta
+    assert published[-1].meta.get("reason_code") == "teller_room_unreadable"
+    assert len(place_rows(world.data, work["id"])) == 1 and not steered, "the handover stands; the note was never sent"
+
+
 # --- Controls: nothing resumes, nothing lands in a mailbox nobody reads -------------------------------------------
 
 

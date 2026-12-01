@@ -363,7 +363,7 @@ const removerHtml = (row) => (row.remover
     ? `<span class="storage-place-remover" data-i18n-fmt="storage.remover">${text(row.remover)}</span>` : '');
 
 function memberHtml(row) {
-    return `<li class="storage-folder" data-storage-place="${attr(row.id)}"><details class="storage-folder-fold" data-key="place-${attr(row.id)}">
+    return `<li class="storage-folder" data-storage-place="${attr(row.id)}"><details class="ui-disclosure storage-folder-fold" data-key="place-${attr(row.id)}">
         <summary data-key="place-${attr(row.id)}-open"><span class="storage-key" data-group="${attr(row.group)}"></span><span class="storage-place-label">${text(row.label)}</span>${sizeCells(row)}</summary>
         <div class="storage-folder-open">${whyLine(row)}${row.split ? `<span class="storage-place-split">${text(row.split)}</span>` : ''}${removerHtml(row)}${partsHtml(row)}</div>
     </details></li>`;
@@ -441,8 +441,8 @@ export function initStorage({ state, mount } = {}) {
             <div class="dashboard-hero">
                 <div class="storage-summary-text" data-storage-summary></div>
                 <div class="dashboard-hero-actions storage-summary-actions">
-                    <button type="button" class="btn btn-default btn-sm" data-storage-action="measure">Measure sizes</button>
-                    <button type="button" class="btn btn-default btn-sm" data-storage-action="stop" hidden>Stop</button>
+                    <button type="button" class="btn btn-default" data-storage-action="measure">Measure sizes</button>
+                    <button type="button" class="btn btn-default" data-storage-action="stop" hidden>Stop</button>
                 </div>
             </div>
             <details class="ui-disclosure storage-count-details" data-storage-details hidden><summary>Details</summary><div data-storage-facts></div></details>
@@ -452,7 +452,7 @@ export function initStorage({ state, mount } = {}) {
             <h3 class="storage-card-title">Cleanup</h3>
             <div class="storage-retention dashboard-settings" data-storage-settings></div>
             <div class="storage-tray" data-storage-tray></div>
-            <div class="storage-actions storage-cleanup-door"><button type="button" class="btn btn-primary btn-sm" data-free-preview data-key="data-free-preview" data-storage-door hidden>Check for files to remove</button></div>
+            <div class="storage-actions storage-cleanup-door"><button type="button" class="btn btn-primary" data-free-preview data-key="data-free-preview" data-storage-door hidden>Check for files to remove</button></div>
         </section>
         <section class="storage-panel ui-card" aria-label="Folders" data-storage-panel hidden>
             <div class="storage-tray-head"><h3 class="storage-card-title">Folders</h3></div>

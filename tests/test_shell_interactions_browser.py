@@ -527,8 +527,22 @@ ACTION_ROWS = """() => [...document.querySelectorAll('#chat-messages .chat-messa
     }))"""
 
 
+# Each bubble's time words and its row of Reply and Copy, as laid out.
+FOOTERS = """() => [...document.querySelectorAll('#chat-messages .chat-bubble')].filter((b) => b.offsetParent).map((bubble) => {
+    const row = bubble.querySelector(':scope > .chat-message-actions'), time = bubble.querySelector(':scope > .msg-time');
+    if (!row?.offsetParent || !time?.offsetParent) return null;
+    const words = document.createRange();
+    words.selectNodeContents(time);
+    const box = (r) => ({left: r.left, right: r.right, top: r.top, bottom: r.bottom});
+    return {owner: bubble.classList.contains('user'), bubble: box(bubble.getBoundingClientRect()),
+        row: box(row.getBoundingClientRect()), time: box(words.getBoundingClientRect())};
+}).filter(Boolean)"""
+
+
 @pytest.mark.parametrize('width', [1280, 390])
 def test_copy_and_reply_sit_side_by_side_on_one_line(shell_ui, tmp_path, width):
+    """Reply and Copy share one line at the end of a bubble's lines; in a right-to-left interface the row and each
+    voice's time mirror with the writing direction (owner 27.11, right-to-left variant A), and they never meet."""
     page = seed_page(shell_ui, width, 860)
     client, respond = saved_history(tmp_path)
     facts = {'engine': shell_ui['engine'], 'width': width}
@@ -537,6 +551,11 @@ def test_copy_and_reply_sit_side_by_side_on_one_line(shell_ui, tmp_path, width):
         boot(page, shell_ui)
         page.wait_for_selector('#chat-messages .chat-message-actions .chat-message-copy', timeout=20_000)
         facts['rows'] = page.evaluate(ACTION_ROWS)
+        facts['ltr'] = page.evaluate(FOOTERS)
+        for _ in range(2):  # twice: the app may re-apply its language's direction once
+            page.evaluate("document.documentElement.dir = 'rtl'")
+            settle(page)
+        facts['rtl'] = page.evaluate(FOOTERS)
     finally:
         evidence(tmp_path, f'shell-copy-reply-{width}-{shell_ui["engine"]}', facts)
         page.close()
@@ -546,6 +565,18 @@ def test_copy_and_reply_sit_side_by_side_on_one_line(shell_ui, tmp_path, width):
         assert len(row) >= 2 and any('copy' in c['name'] for c in row) and any('reply' in c['name'] for c in row), facts
         assert max(c['top'] for c in row) - min(c['top'] for c in row) <= 0.5, facts
         assert max(c['bottom'] for c in row) - min(c['bottom'] for c in row) <= 0.5, facts
+    for direction in ('ltr', 'rtl'):
+        assert {f['owner'] for f in facts[direction]} == {True, False}, ('both voices drawn', direction, facts)
+        for f in facts[direction]:
+            bubble, row, time = f['bubble'], f['row'], f['time']
+            ltr = direction == 'ltr'
+            # The row ends the lines: at the bubble's right edge, its left one right to left.
+            assert (bubble['right'] - row['right'] if ltr else row['left'] - bubble['left']) <= 10, (direction, f)
+            assert time['right'] <= row['left'] + 0.5 or time['left'] >= row['right'] - 0.5, ('never meet', direction, f)
+            # The owner's time stands at the end of the lines, every other voice's at their start.
+            to_start = time['left'] - bubble['left'] if ltr else bubble['right'] - time['right']
+            to_end = bubble['right'] - time['right'] if ltr else time['left'] - bubble['left']
+            assert (to_end < to_start) if f['owner'] else (to_start < to_end), ('its own side', direction, f)
 
 
 TITLE_BAND = """({band, allowed}) => {
@@ -795,7 +826,7 @@ def test_sidebar_marks_say_new_messages_in_crimson_and_work_in_the_row_ink(shell
     assert facts['unread']['shape'] == 'dot' and facts['unread']['hue'] == 'unread', facts
     assert facts['unread']['fill'] == facts['crimson'] and facts['unread']['ring'] == 'none', facts
     assert facts['unread']['size'] == 7 and facts['unread']['ink'] == facts['readInk'], facts
-    assert facts['unread']['name'].endswith(' · new messages'), facts
+    assert f"{facts['unread']['name']} · ".count(' · new messages · ') == 1, facts  # what its time is may follow (T3)
     assert facts['working']['hue'] == 'ink' and facts['working']['fill'] == facts['working']['ink'], facts
     assert facts['retired'] == 0, facts
 
@@ -1343,7 +1374,8 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
             const b = pin?.getBoundingClientRect();
             const h = b ? document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) : null;
             return {
-                label: menu?.getAttribute('aria-label') || '',
+                label: (menu && (document.getElementById(menu.getAttribute('aria-labelledby'))?.textContent
+                    ?? menu.getAttribute('aria-label'))) || '',
                 actions: [...(menu?.querySelectorAll('[data-prm]') || [])].map(el => el.dataset.prm),
                 pinHit: Boolean(h && pin && (h === pin || pin.contains(h))),
                 pinHitMark: Boolean(h && mark && (h === mark || mark.contains(h))),
@@ -1372,6 +1404,8 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         facts['docked_scrollers'] = [row['node'] for row in sidebar_metrics(page)]
         page.evaluate("() => { const el = document.getElementById('nav-projects-list'); el.scrollTop = el.scrollHeight; }")
         settle(page)
+        last = page.locator('#nav-projects-list .nav-project-item[data-nav-project-id="gate-9"]')
+        last.hover()  # a mouse's way to the last row's ⋯: its hover draws it (an undrawn ⋯ takes no pointer)
         facts['docked_scrolled'] = page.evaluate(probe_js)
         facts['docked_menu'] = open_and_check_last_menu(page)
 
@@ -1381,6 +1415,7 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         facts['short_scrollers'] = [row['node'] for row in sidebar_metrics(page)]
         page.evaluate("() => { const el = document.getElementById('primary-sidebar'); el.scrollTop = el.scrollHeight; }")
         settle(page)
+        last.hover()
         facts['short_scrolled'] = page.evaluate(probe_js)
         facts['short_menu'] = open_and_check_last_menu(page)
 
@@ -1674,9 +1709,9 @@ def test_docked_the_project_panel_comes_in_with_its_room_and_goes_back_with_it(s
     page.add_init_script(HISTORY_READS)
     if read == 'saved':
         room_key = json.dumps([setup_browser.PREVIEW_SCOPE, [PROJECTS[0]['chat_id'], PROJECTS[0]['id']]], separators=(',', ':'))
-        entry = json.dumps({'read': 1, 'rows': [{'id': 'chat:s1', 'role': 'assistant', 'text': 'Saved answer words',
+        entry = json.dumps({'read': 1, 'v': 4, 'rows': [{'id': 'chat:s1', 'role': 'assistant', 'text': 'Saved answer words',
                                                  'speaker': 'Ouroboros'}]}, separators=(',', ':'))
-        page.add_init_script(f"""(() => {{ try {{ localStorage.setItem('ouroboros.chat-preview.v1', '{{"v":3}}');
+        page.add_init_script(f"""(() => {{ try {{ localStorage.setItem('ouroboros.chat-preview.v1', '{{"v":4}}');
             localStorage.setItem({json.dumps('ouroboros.chat-preview.v1:' + room_key)}, {json.dumps(entry)}); }}
             catch {{ /* storage refused: the case then fails on its saved rows */ }} }})()""")
     facts = {'engine': shell_ui['engine'], 'read': read, 'bound': bound}

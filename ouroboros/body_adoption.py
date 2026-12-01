@@ -38,7 +38,7 @@ import pathlib
 import shutil
 import subprocess
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import body_switch
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -604,6 +604,20 @@ def bound_candidate_file(data_dir: Any, rel_path: str) -> Optional[bytes]:
     return stdout if returncode == 0 else None
 
 
+def candidate_file_state(data_dir: Any, rel_path: str) -> Tuple[str, Optional[bytes]]:
+    """``rel_path`` in a bound adoption's candidate, told apart for a reader that must not guess: ``("none", None)``
+    without a bound adoption, ``("untouched", None)`` when the candidate does not change it (the candidate derives
+    from HEAD, so HEAD's file is the answer), ``("changed", bytes)``, and ``("unknown", None)`` when the candidate
+    removed it or reading it failed (a Git timeout included): no answer may be assumed then."""
+    handoff = read(data_dir)
+    if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
+        return "none", None
+    if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
+        return "untouched", None
+    raw = bound_candidate_file(data_dir, rel_path)
+    return ("changed", raw) if raw is not None else ("unknown", None)
+
+
 def holds_checkout(data_dir: Any, repo_dir: Any) -> bool:
     """This boot inherits an adoption transition of THIS checkout: the generic bootstrap reset must not run.
 
@@ -762,7 +776,7 @@ def _publish_on_task(data_dir: Any, repo_dir: Any, result: Dict[str, Any], text:
     """
     from ouroboros.task_results import load_task_result, require_writable_task_result_schema, stamp_task_result_schema
     from ouroboros.task_store import patch_document
-    from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome, lineage_chat_id
+    from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome, send_address
 
     task_id, adoption_id = result["task_id"], str(result.get("adoption_id") or "")
     revision = int(result.get("card_row_revision") or 1)
@@ -793,7 +807,7 @@ def _publish_on_task(data_dir: Any, repo_dir: Any, result: Dict[str, Any], text:
     # Its own room: its Project's chat, else the chat its record names, the hidden partition (0) included.
     # A record that names none (absent, unreadable) has no room here, and Main is never one by default.
     named = task.get("chat_id")
-    chat_id = lineage_chat_id(data_dir, task, task_id) or (named if type(named) is int else None)
+    chat_id = send_address(data_dir, task, task_id) or (named if type(named) is int else None)
     if chat_id is None:
         log.warning("Body adoption %s has no chat for task %s; its row was not sent", adoption_id, task_id)
         return

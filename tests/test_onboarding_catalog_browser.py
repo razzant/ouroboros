@@ -281,21 +281,26 @@ def test_connection_discovery_survives_general_refresh_without_replacing_other_s
     kept()
     evidence = diagnostic_directory(tmp_path / 'frames', 'mixed-catalog', publish=True)
     report = []
+    # Main's own list (its key's) answered above and is not asked again when the draft's list comes back: only what that
+    # list backs (the sources) and what came short are read again. Main keeps its suggestions and its line's own word;
+    # sources that could not be read are said on its line, and a list read in part on the access step, where it is read.
     for label, response, status, expected_main, note in (
         ('transport', {'error': 'Controlled offline'}, 503, ['same-model'], 'could not be read'),
         ('failed', {'items': [], 'model_sources': [], 'errors': [{'error': 'Controlled failure'}]}, 200,
          ['same-model'], 'could not be read'),
         ('partial', {'items': [{'value': 'openai::same-model'}], 'model_sources': [], 'partial': True}, 200,
-         ['same-model'], 'Some model sources'),
+         ['same-model'], ''),
         ('full', {'items': [{'value': 'openai::same-model'}], 'model_sources': general['model_sources']}, 200,
          ['same-model'], ''),
-        ('empty', {'items': [], 'model_sources': [], 'errors': []}, 200, [], ''),
+        ('empty', {'items': [], 'model_sources': [], 'errors': []}, 200, ['same-model'], ''),
     ):
         ui['backend'].update(catalog_response=response, catalog_status=status)
         page.click('#back-btn')
         with page.expect_response('**/api/onboarding/model-catalog'):
             page.click('#onboarding-access-retry')
         expect(page.locator('#onboarding-access-retry')).to_be_enabled()
+        if label == 'partial':
+            expect(page.locator('#onboarding-access-note')).to_contain_text('The model list is incomplete')
         page.click('#next-btn')
         kept()
         assert choices(main) == expected_main, label

@@ -470,7 +470,7 @@ def _settle_writer_capture(drive: Any, entry: Any, block: Dict[str, Any], named:
     if not record or "file_baseline" in record or "untracked_baseline" in record:
         return block  # a copy made before this update keeps its checkout until disposition, as before
     if (block.get("status") == ARTIFACT_STATUS_READY_NO_CHANGES and not block.get("head_moved")
-            and not block.get("file_outputs") and not (named or {}).get("files")):
+            and not block.get("file_outputs") and not block.get("returned_outputs") and not (named or {}).get("files")):
         recorded, note = _dispose_delegated(drive, entry, entry.snapshot_id, "the run changed nothing",
                                             custody.NO_CHANGES, True, disposed_by=entry.task_id, defer_cleanup=defer_cleanup)
         if recorded:

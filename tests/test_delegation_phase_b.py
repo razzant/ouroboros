@@ -70,7 +70,7 @@ def test_configured_nanny_note_states_the_charter_and_defers_truth_to_receipt():
         resolved_from="main", provenance="configured_subagent",
     )
     note = dispatch_executor_note(_resolution(), lane)
-    assert "For fresh work the host starts the exact leaf before your first round" in note
+    assert "For fresh work the host attempts the exact leaf before your first round without waiting; read its receipt." in note
     assert "Restored supervision follows its continuation receipt" in note
     assert "the receipt states custody" in note
     assert "duplicate of already-paid work" in note
@@ -287,7 +287,7 @@ def test_nudge_fact_rides_only_completed_native_only_envelopes(tmp_path):
 
 
 def test_a_refused_attempt_after_the_nudge_is_never_an_accusation(tmp_path):
-    """Final-review finding (codex proton0): a nanny that OBEYED the nudge —
+    """Final-review finding (codex pool-0): a nanny that OBEYED the nudge —
     called delegate_start and was refused typed before any run existed — must
     not be disclosed as having finalized "without delegation". Both durable
     attempt shapes count: the pre-mint typed blocker row and a request row

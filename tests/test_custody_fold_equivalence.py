@@ -28,7 +28,8 @@ def _chain():
     add(custody.CONTAINMENT_FAULT, run_id="a", task_id="t1", detail="synthetic fault")
     add(custody.CONTAINMENT_RESOLVED, run_id="a", task_id="t1")
     add(custody.OUTPUT_SPILLED, run_id="a", task_id="t1", staged=True, artifact="out.txt",
-        full_content=True, sha256="0" * 64)
+        full_content=True, sha256="0" * 64, terminal_sha="terminal",  # the answer's row pins the folder of its facts
+        fact_snapshot={"terminal_sha": "terminal", "run_dir": "/mirror/final/a"})
     add(custody.OUTPUT_CONSUMED, run_id="a", task_id="t1", sha256="0" * 64, reader_task_id="t1")
     add(custody.SETTLED, run_id="a", task_id="t1", cost_usd=1.25, spend_disclosed=True,
         model="test-model", access_profile="test-profile", source="delegated_subagent")
@@ -143,6 +144,8 @@ def test_required_chain_matches_at_every_prefix_and_at_import(tmp_path):
     assert not live["runs"]["a"][0]["project_owned"]
     assert not live["runs"]["d"][0]["project_owned"]
     assert live["runs"]["a"][0]["collection_attempt"]["generation"] == "body"
+    pinned = _reduced(rows[:5])[0]["runs"]["a"][0]  # through the answer's row: both reducers hold its folder, as above
+    assert pinned["collection_attempt"] == {"fact_snapshot": {"terminal_sha": "terminal", "run_dir": "/mirror/final/a"}}
     assert live["runs"]["a"][0]["named_evidence"]["status"] == "partial"
     assert live["runs"]["a"][0]["capture_job"]["id"] == "capture-job"
     assert len(live["marks"]["t1"]["patch_verdicts"]) == 1

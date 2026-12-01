@@ -183,7 +183,7 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
     or an id its record calls queued that the queue does not list yet, keeps the sleep from arming."""
     from ouroboros.project_lease import lane_folder, lane_holders
     from ouroboros.project_placement import queued_lane_folder
-    from ouroboros.projects_registry import _load_bindings
+    from ouroboros.store_bindings import projection
     from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
     from ouroboros.tools.control_task_results import _status_root
@@ -207,7 +207,7 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
         held = folders[0] if folders else ""
     if not held:
         return "", {}
-    bindings, waits = _load_bindings(root, strict=True)["bindings"], {}
+    bindings, waits = projection(root), {}
     for task_id in map(str, task_ids):
         status, task = _queue_task_status(snapshot, task_id)
         if status not in {STATUS_RUNNING, STATUS_SCHEDULED}:

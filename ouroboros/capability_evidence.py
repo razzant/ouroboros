@@ -275,6 +275,13 @@ def _route_hash(provider, endpoint, model, headers, options) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+def _engine_route(model_id: Any) -> bool:
+    """A Claudexor engine route, on the owned engine or a named remote one."""
+    from ouroboros.provider_models import parse_model_route
+
+    return parse_model_route(model_id).kind == "claudexor"
+
+
 def model_account_options(model: str, *, role: str = "", settings: Any = None,
                           credential_profile_id: Optional[str] = None,
                           model_route: Any = None) -> Dict[str, Any]:
@@ -285,11 +292,15 @@ def model_account_options(model: str, *, role: str = "", settings: Any = None,
     a profile name alone never supplies the missing account fingerprint.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
-    from ouroboros.provider_models import parse_claudexor_model
+    from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
+    if not parse_model_route(model).valid:  # an unreadable route is a typed refusal, never a crash of the reader
+        from ouroboros.llm_attempt import ConnectionUnavailable
+
+        raise ConnectionUnavailable(str(model)[:120], "invalid")
     source, native_model = parse_claudexor_model(model)
     pin = (credential_profile_id if credential_profile_id is not None else
-           model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings))
+           model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model))
     options = {"source_id": source, "credential_profile_id": str(pin or "")}
     observed = model_route if isinstance(model_route, dict) else {}
     if (observed.get("source") == source and observed.get("model") == native_model
@@ -305,6 +316,16 @@ def evidence_model_route(evidence: Any, model: str) -> Dict[str, str]:
     return {"source": str(getattr(evidence, "source_id", "") or ""), "model": str(model).partition("=")[2],
             "credentialProfileId": str(getattr(evidence, "credential_profile_id", "") or ""),
             "accountFingerprint": str(getattr(evidence, "account_fingerprint", "") or "")}
+
+
+def carried_model_route(plan: Any, model: str) -> Dict[str, str]:
+    """The route ``plan`` observed, carried to a send of ``model`` only on the engine it was observed on (as
+    ``llm_substitution.plan_account`` names it for a send): a move to another engine asks that
+    engine for its own (``{}``). A rebind holding an explicit receipt passes that instead and never asks here."""
+    from ouroboros.provider_models import claudexor_engine
+
+    same_engine = claudexor_engine(str(getattr(plan, "model", "") or "")) == claudexor_engine(model)
+    return getattr(plan, "model_route", {}) if same_engine else {}
 
 
 # --- Persistence ---------------------------------------------------------------
@@ -706,32 +727,31 @@ def _fresh_density_pairs(
     ]
 
 
+_SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
+
+
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
-                            view_kind: str) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
-    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of one view kind, of any size: ``(this exact route's, its model
-    bucket's)``. Only a Claudexor model has a bucket: its accounts share one engine, serializer and tokenizer."""
+                            view_kind: str, *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
+    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``)."""
     route = str(route_fp or "").strip()
+    allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
     def same_view(item):
-        return str(item[0].get("view_kind") or "") == view_kind
+        return str(item[0].get("view_kind") or "") in allowed
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if str(model_id).startswith("claudexor::") and item[0].get("route_fp") and same_view(item)]
+                   if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)]
     return route_pairs, model_pairs
 
 
 def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
-    """The lowest fresh witness of this route and view (and of a Claudexor model's bucket), whatever its size, capped
-    at 1.0; 1.0 without one; None when the store cannot be read.
-
-    A lower bound of every density a fit of this route applies: ``resolve_main_token_density`` takes one of these
-    witnesses, or a cold estimate of at least 1.0. The start bound (``context_start_bound``) multiplies by it.
-    """
+    """Lowest fresh witness of this route/view (plus ``owner_turn`` for child/nanny) capped at 1.0; ``None`` if unreadable.
+    Lower bound of ``resolve_main_token_density`` for ``context_start_bound``."""
     try:
         store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
-        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind)
+        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
     except Exception:
         log.debug("Density witnesses unreadable; no lower bound", exc_info=True)
         return None
@@ -742,15 +762,8 @@ def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
     view_kind: str = "",
 ) -> Tuple[float, str]:
-    """Newest comparable witness of this exact route and view, else the cold family estimate.
-
-    View kinds are exact: unclassified legacy rows never calibrate a classified
-    focus, own wake or owner turn. When sizing a candidate, compare raw input with raw input (``prompt_chars / 4``),
-    within a factor of two. A small helper cannot calibrate a large conversation. A Claudexor model's accounts share
-    one engine, serializer and tokenizer, and a witness is written under the account that served while a start asks
-    under the one advertised: without an exact-route witness the newest comparable one of the same model bucket,
-    view and basis serves (``fresh_model_usage``), a density estimate only, never a window or an account's anchor.
-    """
+    """Newest comparable witness (0.5x..2x raw input) of this exact route/view, else cold estimate.
+    ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8); ``child``/``nanny`` fall back only to ``owner_turn``."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
 
@@ -764,6 +777,14 @@ def resolve_main_token_density(
                                     for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
+        if view_kind in _SUBAGENT_TREE_VIEWS:
+            parent_route, parent_model = (
+                [item for item in pairs if comparable(item)]
+                for pairs in _main_density_witnesses(store, route_fp, model_id, "owner_turn")
+            )
+            if parent_route:
+                return newest(parent_route), "fresh_route_usage"
+            model_pairs = model_pairs or parent_model
         if model_pairs:
             return newest(model_pairs), "fresh_model_usage"
     except Exception:
@@ -1003,14 +1024,14 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
     """
     from ouroboros.context_timing import counted
     from ouroboros.llm import LLMClient
-    from ouroboros.provider_models import parse_claudexor_model
+    from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
 
     source, native_model = parse_claudexor_model(model)
     options = dict(options or {})
     requested_profile = str(options.get("credential_profile_id") or "")
     counted("catalog_calls", key=(source, requested_profile, native_model))
     catalog = LLMClient.claudexor_model_catalog(source, requested_profile or None,
-                                              requested_model=native_model)
+                                              requested_model=native_model, **claudexor_engine_kwargs(model))
     profile = str(catalog.get("credentialProfileId") or "")
     fingerprint = str(catalog.get("accountFingerprint") or "")
     observed = str(catalog.get("observedAt") or "")

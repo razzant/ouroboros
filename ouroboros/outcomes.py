@@ -20,12 +20,6 @@ from hashlib import sha256
 from typing import Any, Dict, List, Optional
 
 from ouroboros import _outcome_receipts
-# The receipt projections below parameterize the reconciliation core and live
-# with it; these historical names stay resolvable through this module.
-from ouroboros._outcome_receipts import (  # explicit re-exports, one statement
-    latest_unreconciled_failed_receipt as latest_unreconciled_failed_receipt,
-    latest_unreconciled_masked_pass as latest_unreconciled_masked_pass,
-)
 # Tool-call trace vocabulary + execution-axis classifier (leaf module). Re-exported
 # here so `from ouroboros.outcomes import _classify_tool_errors/_POLICY_DENIAL_STATUSES/...`
 # keeps resolving for every historical import site.
@@ -922,6 +916,10 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     from ouroboros.cost_projection import normalize_task_result_cost_planes
 
     public = normalize_task_result_cost_planes(public)
+    from ouroboros.delegate_output import project_task_output_readers
+
+    # A run folder an older receipt printed unnamed is evidence here as well; every ref keeps its stored readers.
+    public = project_task_output_readers(public, readers=False)
     from ouroboros.history_retention import retention_summary
 
     retention = retention_summary(result)

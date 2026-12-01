@@ -2,10 +2,10 @@
 
 A built request holds common governance (A', marked: the core and the one resident Body Map), the handbook a task's
 own contract requires (D, marked; ``context_requires_development``, no binding or subject preloads it),
-identity with my story (B, marked), then knowledge, my rooms and the runtime
-facts (C, unmarked). B depends only on the chronicle, identity, WORLD, the deep review and the
-catalog: the same bytes for Main, a Project's root and a wake. Knowledge edits change only C;
-a new page changes B and never A' or D. Anthropic keeps the message seal and gives a spare
+identity with my story (B, marked), then knowledge, my rooms, WORLD and the runtime
+facts (C, unmarked). B depends only on the chronicle, identity, the deep review and the
+catalog: the same bytes for Main, a Project's root and a wake; each actor's identity reader rides C. Knowledge
+edits change only C; a new page changes B and never A' or D. Anthropic keeps the message seal and gives a spare
 slot to C before schemas. Codex and direct OpenAI keep all stable items and C as one notice (their cache is
 read only inside the leading system group, by prefix: measured 2026-10-03); the view fact of
 the first send reaches the cap info, the task context, one event and the trace.
@@ -17,7 +17,9 @@ Fixture: ``tests._memory_inventory_shared`` (three rooms besides Main, legacy me
 """
 from __future__ import annotations
 
+import ast
 import copy
+import hashlib
 import json
 import pathlib
 import re
@@ -135,7 +137,7 @@ _PRODUCT = ("ouroboros", "supervisor")
 
 
 class KnownLeak(AssertionError):
-    """Every moved label is one the case's strict xfail names and passes its ``_SAME`` check; else the case fails."""
+    """Every moved label is one the case's strict xfail names; else the case fails."""
 
 
 def _release_root(drive):
@@ -315,7 +317,7 @@ def _ctx(env, task_id, drive_root=None):
 
 def _start(env, memory, task, *, ctx, restart=False, reversed_registration=False, window=400_000):
     """What one work sends before its transcript on one model route: the schemas as the Claudexor transport puts them
-    on the wire (``llm_claudexor._request``: the registry's order) and as the OpenAI-shaped transports do
+    on the wire (``llm_claudexor._request``: by name, #3898) and as the OpenAI-shaped transports do
     (``sanitize_function_tools``: sorted), every system block the request declares stable (A' first, B last, D the
     blocks between) and C after them, the delivered user row, and the frame's own facts: the estimate, the start
     room (the allowance beside it) and the host sections it addressed. ``restart`` first runs the startup's WORLD
@@ -335,6 +337,7 @@ def _start(env, memory, task, *, ctx, restart=False, reversed_registration=False
     refreshed = world_profiler.datetime.now(world_profiler.timezone.utc).strftime("%Y-%m-%d") if restart else None
     if restart:
         refresh_world_profile(str(memory.world_path()), str(env.repo_dir), str(env.drive_root))
+    world_bytes = memory.world_path().read_bytes()  # the map this build reads: its date and revision are checked
     registry = ToolRegistry(env.repo_dir, env.drive_root)
     if reversed_registration:  # the same entries, registered in the opposite order
         registry._entries = dict(reversed(list(registry._entries.items())))
@@ -359,7 +362,7 @@ def _start(env, memory, task, *, ctx, restart=False, reversed_registration=False
             "estimate": cap["context_fit"]["max_estimated_tokens"],
             "room": cap["context_fit"]["max_estimated_tokens"] + view.get("floor", {}).get("allowance_tokens", 0),
             "addressed": {row["section_id"] for row in view.get("host_sections_addressed", ())},
-            "refreshed": refreshed}
+            "refreshed": refreshed, "world_sha": hashlib.sha256(world_bytes).hexdigest()}
 
 
 def _named(text):
@@ -473,10 +476,21 @@ def _vary_datetime(env, monkeypatch, *, clocks, base, later, **_kw):
 
 
 def _vary_restart(env, monkeypatch, *, clocks, later, start, **_kw):
+    """Each build's C holds, under WORLD's heading, the date its own startup refresh wrote and the revision of the
+    map bytes that build read; the two builds' revisions differ and neither reaches the other's C."""
     clocks(wall=later, calendar=later)
     start["restart"] = True
+
+    def dated(build):
+        world = build["C"].split("## My World (", 1)[-1]
+        return (f"## System (measured at startup, {build['refreshed']})" in world.split("\nRevision of this map", 1)[0]
+                and f"Revision of this map: {build['world_sha']}." in world)
     return lambda first, second: (_date_reached(first, second) and first["refreshed"] != second["refreshed"]
-                                  and f'"context_captured_at":"{second["refreshed"]}' in second["C"])
+                                  and f'"context_captured_at":"{second["refreshed"]}' in second["C"]
+                                  and dated(first) and dated(second) and first["world_sha"] != second["world_sha"]
+                                  and second["world_sha"] not in first["C"] and first["world_sha"] not in second["C"]
+                                  # the declared head the local lanes keep carries no dated WORLD: byte-identical across restarts
+                                  and first["C"].split("\n\n## This room (", 1)[0] == second["C"].split("\n\n## This room (", 1)[0])
 
 
 def _vary_queue(env, monkeypatch, **_kw):
@@ -497,8 +511,13 @@ def _vary_reviews(env, monkeypatch, **_kw):
     from ouroboros import review_ledger, review_price, reviewer_slot_config
     settled = {"review-1": {"status": "ok", "ts": "2026-10-29T08:00:00+00:00", "cost_usd": 0.4321}}
     price = review_price.ReviewPrice(usd=0.4321, reviews=2, low=0.21, high=0.65)
+
+    class _Seats(dict):  # a coherent return table: every pair the fixture's seats ask answers with their price
+        def get(self, _pair, default=None):
+            return price
+
     monkeypatch.setattr(reviewer_slot_config, "reviewer_slot_last_executions", lambda: settled)
-    monkeypatch.setattr(review_price, "review_price", lambda *_a, **_kw: price)
+    monkeypatch.setattr(review_price, "review_price_table", lambda *_a, **_kw: _Seats())
     for task in ("another-task", "other-task"):
         review_ledger.write_record(env.drive_root, {"record_id": f"rv-{task}", "state": "settled", "task_id": task,
                                                     "root_task_id": task, "surface": "commit_gate",
@@ -526,12 +545,25 @@ def _vary_registration(env, monkeypatch, *, start, **_kw):
 
 def _vary_fork(env, monkeypatch, *, start, **_kw):
     """The second work's actor runs on a fork of the drive; C carries the actor's filesystem facts
-    (``context.py`` ``filesystem_affordance_map``), so the fork's root reaches C of that work alone."""
+    (``context.py`` ``filesystem_affordance_map``) and its reader of the canonical identity: relative on the canonical
+    drive, absolute on the fork (``tool_access_reads.canonical_runtime_reader``), each in its own work's C alone."""
     fork = env.drive_root.parent / "fork"
-    fork.mkdir()
+    (fork / "memory").mkdir(parents=True)  # a stale copy the canonical identity section must not show
+    (fork / "memory/identity.md").write_text("A fork's older snapshot of me.\n", encoding="utf-8")
     start["ctx"] = _ctx(env, "another-task", fork)
     spelled = json.dumps(str(fork.resolve()), ensure_ascii=False)[1:-1]  # as the runtime block writes it
-    return lambda first, second: spelled in second["C"] and spelled not in first["C"]
+    paths = ("memory/identity.md", str((env.drive_root / "memory/identity.md").resolve(strict=False)))
+
+    def recipe(build):  # the call this work's Runtime JSON holds; executed in tests/test_identity_readback.py
+        runtime = json.JSONDecoder().raw_decode(build["C"].split("## Runtime context\n\n", 1)[1])[0]
+        shown = runtime["canonical_readers"]["identity"].split(" (reader address,", 1)[0]
+        call = ast.parse(shown, mode="eval").body
+        return call.func.id, {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+
+    return lambda first, second: (spelled in second["C"] and spelled not in first["C"]
+                                  and [recipe(first), recipe(second)]
+                                  == [("read_file", {"root": "runtime_data", "path": path}) for path in paths]
+                                  and "older snapshot" not in second["B"] + second["C"])
 
 
 def _vary_assignment_size(env, monkeypatch, *, task, **_kw):
@@ -574,37 +606,15 @@ def _vary_mcp(env, monkeypatch, **_kw):
                                           for start in (first, second)))
 
 
-def _same_identity(env, first, second):
-    """Identity alike once the fork's reader address reads as the canonical one, spelled as the producer spells it."""
-    fork = repr(str((env.drive_root / "memory/identity.md").resolve(strict=False)))
-    sections = [_named(start["B"]).get(("## Identity", 1), "") for start in (first, second)]
-    return bool(sections[0]) and sections[0] == sections[1].replace(f"path={fork}", "path='memory/identity.md'")
-
-
 _VARY = {"another_work": _vary_work, "time_time": _vary_time, "datetime": _vary_datetime, "restart": _vary_restart,
          "queue": _vary_queue, "budget": _vary_budget, "review_records": _vary_reviews, "accounts": _vary_accounts,
          "tool_order": _vary_registration, "actor_fork": _vary_fork, "assignment_size": _vary_assignment_size,
          "frame_budget": _vary_frame, "framed_another_day": _vary_framed_day, "mcp_liveness": _vary_mcp}
-_SAME = {"actor_fork": (_same_identity, "the reader address")}  # a case's closer check of its named leak
-
-
-def _frame_known(memory):
-    """What the one framing step of ``frame_budget`` re-forms, from the facts: WORLD's whole form (each ``## `` heading
-    of the file this case wrote) becomes its headings, and ``## Review`` its one-line view."""
-    return {"B ## My World", "B ## Review", *(f"B gone {_label(key)}" for key in _named(memory.load_world_profile())
-                                               if key[0].startswith("## "))}
 
 
 def _leak(item, what, *known):
     return {"marks": pytest.mark.xfail(strict=True, raises=KnownLeak, reason=f"razzant/ouroboros#3231 item {item}: {what}"),
             "known": known}
-
-
-_CLAUDEXOR_ORDER = pytest.mark.xfail(strict=True, raises=KnownLeak, reason=(
-    "razzant/ouroboros#3898: llm_claudexor.py:393 sends the schemas in the registry's order (registry_core.py:759, "
-    "built-ins then extensions then MCP rows as registered); the OpenAI-shaped transports sort them "
-    "(openai_chat_dispatch.py:106), the local and GigaChat transports keep the given order (llm_local.py:204-209, "
-    "llm.py:707-720)"))
 
 
 def _case(fact, item=None, what="", *known, marks=()):
@@ -616,25 +626,23 @@ def _case(fact, item=None, what="", *known, marks=()):
     _case("another_work"),
     _case("time_time"),
     _case("datetime"),
-    _case("restart", 6, "WORLD's measured block is restamped with the startup date (world_profiler.py:141-146, "
-          ":310-321), and the map's revision line under it follows", "B ## System", "B ## What lives here"),
+    _case("restart"),
     _case("queue"),
     _case("budget"),
     _case("review_records"),
     _case("accounts"),
-    _case("tool_order", None, "", "schemas (Claudexor wire) order", marks=_CLAUDEXOR_ORDER),
-    _case("actor_fork", 4, "identity's reader address is relative on the canonical drive, absolute on a fork "
-          "(tool_access_reads.py:32, context.py:699)", "B ## Identity"),
+    _case("tool_order"),
+    _case("actor_fork"),
     _case("assignment_size"),
-    _case("frame_budget", 3, "at one mode and window a larger assignment frames the start: WORLD whole becomes its "
-          "headings and ## Review its one-line view in the same step (memory_floor.py:847-852, :995-996; "
-          "context.py:721-735; subagent_runtime.py:431-441)", _frame_known),
+    _case("frame_budget", 3, "at one mode and window a larger assignment frames the start: ## Review takes its "
+          "one-line view in the step that gives WORLD, in C, its headings (memory_floor.py:847-852, :995-996; "
+          "subagent_runtime.py:431-441)", "B ## Review"),
     _case("framed_another_day"),
     _case("mcp_liveness"),
 ])
 def test_the_shared_blocks_do_not_depend_on_the_capture(tmp_path, monkeypatch, request, case_root, clocks, fact, known):
     """Two works one ``_VARY`` fact apart keep the schemas, A', D, B's sections and order, each fact reaching its witness
-    (``mcp_liveness``: the MCP manager); an open leak raises ``KnownLeak`` only when every moved label is named, ``_SAME`` passing."""
+    (``mcp_liveness``: the MCP manager); an open leak raises ``KnownLeak`` only when every moved label is named."""
     from ouroboros import mcp_client
 
     base, later = _calendar_offsets()
@@ -658,14 +666,14 @@ def test_the_shared_blocks_do_not_depend_on_the_capture(tmp_path, monkeypatch, r
     assert first["D"] and first["wire"] and first["mode"] == "max", "the fixture no longer builds D, schemas and Max"
     task = {"id": "another-task", "chat_id": 1, "text": "a different owner message, later", **REQUIRED}
     start = {"ctx": _ctx(env, "another-task"), "window": window}
-    reached = _VARY[fact](env, monkeypatch, clocks=clocks, base=base, later=later, start=start, task=task)
+    reached = _VARY[fact](env, monkeypatch, clocks=clocks, base=base, later=later, start=start, task=task,
+                          memory=memory)
     second = _start(env, memory, task, **start)
     assert reached(first, second), f"the {fact} fact never reached its witness (the request; for mcp_liveness the manager)"
     moved = _moved(first, second)
-    known = set(known[0](memory) if known and callable(known[0]) else known)
+    known = set(known)
     unexplained = [label for label in moved if label not in known]
     assert not unexplained, f"{fact}: the shared start moved in {unexplained}"
-    assert fact not in _SAME or _SAME[fact][0](env, first, second), f"{fact}: {moved} moved beyond {_SAME[fact][1]}"
     if moved:
         raise KnownLeak(f"{fact}: only the named leak moved: {moved}")
 
@@ -966,13 +974,15 @@ def test_resident_memory_stays_one_block_where_the_allocator_does_not_act(tmp_pa
     assert marks == [True] * (len(content) - 1) + [case == "child"] and not leaked
 
 
-def test_the_view_fact_reaches_the_cap_info_the_task_context_and_one_event(tmp_path):
+def test_the_view_fact_reaches_the_cap_info_the_task_context_and_one_event(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    from ouroboros import config as cfg
     from ouroboros.memory_inventory import VIEW_TRACE_KEY
     from ouroboros.tools.tool_context import ToolContext
 
     env, memory, _rooms = world(tmp_path)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", memory.drive_root / "settings.json")
     ctx = ToolContext(repo_dir=env.repo_dir, drive_root=memory.drive_root, task_id="tmain", task_metadata={},
                       current_chat_id=1)
     # A known window, pinned as the sibling max_room tests do: the default route's catalogue answer is
@@ -1545,6 +1555,9 @@ def test_a_measured_build_times_each_section_on_its_receipt(tmp_path, monkeypatc
     monkeypatch.setattr("shutil.disk_usage", lambda _path: SimpleNamespace(free=1, total=2))  # free space is dated too
 
     env, memory, _rooms = world(tmp_path)
+    from ouroboros import config as cfg
+
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", memory.drive_root / "settings.json")
     events = memory.drive_root / "logs" / "events.jsonl"
     # A work of the alpha Project is running and has authored its focus: the other conversations name it, and their
     # running-focus lookup has a task to read.

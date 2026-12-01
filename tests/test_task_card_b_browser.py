@@ -691,6 +691,218 @@ def test_each_door_chevron_says_its_own_door_in_every_state(engine):
                     card.screenshot(path=shot)
 
 
+
+# A line inside the card that unfolds in place: the card's word with the card's chevron after it, at the inline end in either
+# direction, turned by the line's own state alone and still under reduced motion (the owner's choice of 27.11.2026, #4373
+# item 9). The reasoning row holds the whole thought behind its preview, so it unfolds in place.
+THINKING = ("Сверяю остатки трёх складов по одной выборке, затем пересчитываю итог и длинные названия позиций. " * 6).strip()
+LINE_DOOR = """id => { const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
+    const toggle = [...card.querySelectorAll(':scope > .chat-live-timeline [data-live-line-toggle]')]
+        .find((el) => el.querySelector('.chat-live-line-title')?.textContent.trim() === 'Thinking');
+    if (!toggle) return null;
+    const label = toggle.querySelector('.chat-live-line-expand-label'), chevron = label.querySelector(':scope > .chat-live-chevron');
+    const words = document.createRange();
+    words.selectNodeContents(label.firstChild);
+    const w = words.getBoundingClientRect(), c = chevron?.getBoundingClientRect(), turn = chevron && getComputedStyle(chevron).transform;
+    return {text: label.textContent.trim(), open: toggle.getAttribute('aria-expanded') === 'true',
+        after: c ? (getComputedStyle(label).direction === 'rtl' ? c.right <= w.left + 0.5 : c.left >= w.right - 0.5) : null,
+        turned: Boolean(turn && turn !== 'none' && new DOMMatrix(turn).a < 0),
+        motion: chevron ? getComputedStyle(chevron).transitionDuration : null}; }"""
+# The turn of the card's own Details chevron, whatever the shared speed is: the line's chevron turns as it does.
+CARD_TURN = """id => getComputedStyle(document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]
+    > .chat-live-summary-button [data-live-disclosure] > .chat-live-chevron`)).transitionDuration"""
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_line_unfolds_under_the_cards_details_and_chevron(engine):
+    """A line's local unfold says Details with the card's chevron after the word, in both directions; its chevron turns
+    as the card's does, with the line alone, open and closed again, by pointer or by Enter and Space, while the card's own
+    Details keeps the card's state; under reduced motion both chevrons turn without moving."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
+        page = room["page"]
+        room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+        _settle(page)
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        _settle(page)
+        page.evaluate(CHEVRONS_STILL)
+        turn = page.evaluate(CARD_TURN, "w-root")
+        assert turn not in ("", "0s"), turn
+        closed = page.evaluate(LINE_DOOR, "w-root")
+        assert closed == {"text": "Details", "open": False, "after": True, "turned": False, "motion": turn}, closed
+        line = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking")
+
+        def press(act):
+            act()
+            _settle(page)
+            page.evaluate(CHEVRONS_STILL)
+            return page.evaluate(LINE_DOOR, "w-root")
+
+        opened = press(line.click)
+        assert opened == {"text": "Details", "open": True, "after": True, "turned": True, "motion": turn}, opened
+        assert page.evaluate(DOORS, "w-root")["details"] == [True, True], "the card's Details keeps the card's own state"
+        shot = _evidence(f"line-details-open-{engine}-light-1100.png")
+        if shot:
+            card.screenshot(path=shot)
+        assert press(line.click) == closed, "pressed again it closes, its chevron back"
+        line.focus()
+        assert press(lambda: page.keyboard.press("Enter")) == opened, "Enter opens it"
+        assert press(lambda: page.keyboard.press("Space")) == closed, "Space closes it"
+        assert line.evaluate("el => el === document.activeElement"), "focus stays on the line"
+        page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
+        _settle(page)
+        assert page.evaluate(LINE_DOOR, "w-root")["after"] is True, "right to left, the chevron still follows the word"
+        page.emulate_media(reduced_motion="reduce")
+        _settle(page)
+        assert (page.evaluate(LINE_DOOR, "w-root")["motion"], page.evaluate(CARD_TURN, "w-root")) == ("0s", "0s"), \
+            "reduced motion: the line's chevron and the card's turn without moving"
+
+# The open line's arrow and what is drawn behind it, each composited down to the page as the eye sees them: the tray, the
+# card and the page under it (review W4).
+LINE_ARROW_INK = """id => { const card = document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`);
+    const toggle = [...card.querySelectorAll(':scope > .chat-live-timeline [data-live-line-toggle]')]
+        .find((el) => el.querySelector('.chat-live-line-title')?.textContent.trim() === 'Thinking');
+    const arrow = toggle.querySelector('.chat-live-line-expand-label > .chat-live-chevron');
+    const rgba = (color) => { const n = color.match(/[\\d.]+/g).map(Number); return [n[0], n[1], n[2], n.length > 3 ? n[3] : 1]; };
+    const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
+    const layers = [];
+    for (let node = arrow.parentElement; node; node = node.parentElement) layers.push(rgba(getComputedStyle(node).backgroundColor));
+    const fill = layers.reverse().reduce((under, layer) => over(layer, under), [255, 255, 255, 1]);
+    const css = (c) => `rgb(${c.slice(0, 3).map((v) => v.toFixed(3)).join(', ')})`;
+    return {open: toggle.getAttribute('aria-expanded') === 'true', ink: css(over(rgba(getComputedStyle(arrow).color), fill)),
+        fill: css(fill)}; }"""
+
+
+@pytest.mark.parametrize("engine,theme", [(engine, theme) for engine in ("webkit", "chromium") for theme in ("light", "dark")])
+def test_an_open_lines_arrow_reads_on_its_tray(engine, theme):
+    """The open line's arrow alone says it is open, beside the same word: it reads at 4.5:1 or more on the open line's
+    tray in either theme (the word's secondary ink, not the card's quiet chevron ink)."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, theme, 1100, 750, state=state) as room:
+        page = room["page"]
+        room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+        _settle(page)
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking").click()
+        _settle(page)
+        seen = page.evaluate(LINE_ARROW_INK, "w-root")
+        ratio = _contrast(seen["ink"], seen["fill"])
+        assert seen["open"] and ratio is not None and ratio >= 4.5, (theme, seen, ratio)
+
+
+# A child's saved report, capped on the wire: its line reads the rest on demand (Show full) and keeps what it read.
+REPORT = "REPORT_HEAD\n" + "The saved report reconciles the three weekly stock counts.\n" * 110 + "REPORT_TAIL"
+REPORT_TRACE = "Checked the dated records.\n" * 180 + "TRACE_TAIL"
+REPORT_DETAIL = {"type": "send_message", "is_progress": True, "chat_id": 7, "task_id": "child-1", "delegation_role": "subagent",
+                 "parent_task_id": "root-1", "root_task_id": "root-1", "subagent_task_id": "child-1", "subagent_role": "",
+                 "subagent_event": "completed", "status": "completed", "result": REPORT, "trace_summary": REPORT_TRACE,
+                 "ts": _at("22:40")}
+REPORT_ROWS = [{"chat_id": 7, "role": "system", "is_progress": True, "content": "Reconciling the report.", "narration": True,
+                "ts": _at("22:30"), "task_id": "root-1"},
+               {**REPORT_DETAIL, "role": "system", "content": "", "text": "", "result": REPORT[:4000], "result_truncated": True,
+                "trace_summary": REPORT_TRACE[:4000], "trace_summary_truncated": True}]
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_line_closed_while_its_report_is_read_says_details_once_read(engine):
+    """Show full opens the line and reads the capped report; closed before the read answers, the line still owes it.
+    Once the answer is in, the closed line says Details with its chevron at once, before any press, and opens from what
+    was read without a second read (the owner's choice of 27.11.2026, #4373 item 9)."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 900, 650, chat_id=7, rows=REPORT_ROWS,
+                                                       details={"child-1": REPORT_DETAIL}) as room:
+        page = room["page"]
+        card = page.locator('.chat-live-card[data-task-id="child-1"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        owed = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Show full").first
+        owed.wait_for()
+        row = card.locator(f'[data-live-line-toggle={json.dumps(owed.get_attribute("data-live-line-toggle"))}]')
+        label = row.locator(".chat-live-line-expand-label")
+        room["hold"].add("child-1")
+        row.click()
+        _settle(page)
+        assert len(room["held"]) == 1, "the press opens the line and reads its report"
+        row.click()
+        _settle(page)
+        assert (row.get_attribute("aria-expanded"), label.inner_text()) == ("false", "Show full"), "closed while reading"
+        route, data = room["held"].pop()
+        with page.expect_response(lambda response: "/api/tasks/child-1" in response.url):
+            route.fulfill(content_type="application/json", body=json.dumps(data))
+        _settle(page)
+        assert label.inner_text() == "Details" and label.locator(".chat-live-chevron").count() == 1, label.inner_html()
+        row.click()
+        _settle(page)
+        assert "REPORT_TAIL" in card.locator(":scope > .chat-live-timeline").inner_text()
+        assert not room["held"], "opened from what was read, with no second read"
+
+
+# A translated install, its memory held in the page (no read of the gateway): the card's word and its line's are the
+# install's, as the overlay never walks the card.
+FRENCH = """async () => { const i18n = await import('/static/modules/i18n.js'); i18n.setMissTransport(() => Promise.resolve(null));
+    i18n.applyPayload({language: 'fr', english: false, entries: {'code:chat.live.details': {text: 'Détails'},
+        'code:chat.live.show_full': {text: 'Tout afficher'}}}); }"""
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_translated_install_says_its_own_details_on_the_card_and_its_lines(engine):
+    """With a translation installed, the card's Details and a line's Details read the same translated word, the line's
+    with the card's chevron after it (review W3)."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
+        page = room["page"]
+        page.evaluate(FRENCH)
+        room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+        _settle(page)
+        card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        _settle(page)
+        line = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking")
+        words = [card.locator(":scope > .chat-live-summary-button [data-live-toggle]").inner_text(),
+                 line.locator(".chat-live-line-expand-label").inner_text()]
+        assert words == ["Détails", "Détails"], words
+        assert line.locator(".chat-live-line-expand-label > .chat-live-chevron").count() == 1
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_dictionary_that_arrives_later_resays_the_mounted_cards_words(engine):
+    """A card already open in English says its Details and its line's in the install's language as soon as a dictionary
+    arrives, before any press; a line whose report still waits says its Show full there too (review W10)."""
+    playwright = _skip_without_smoke()
+    state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    with playwright.sync_playwright() as pw:
+        with card_room(pw, engine, "light", 1100, 750, state=state) as room:
+            page = room["page"]
+            room["emit"](WORK + [_say("w-root", THINKING, _at("22:48:30"), reasoning=True)])
+            _settle(page)
+            card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
+            card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+            _settle(page)
+            line = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Thinking")
+            words = lambda: [card.locator(":scope > .chat-live-summary-button [data-live-toggle]").inner_text(),  # noqa: E731
+                             line.locator(".chat-live-line-expand-label").inner_text()]
+            assert words() == ["Details", "Details"], words()
+            page.evaluate(FRENCH)
+            _settle(page)
+            assert words() == ["Détails", "Détails"], words()
+            assert line.locator(".chat-live-line-expand-label > .chat-live-chevron").count() == 1
+        with card_room(pw, engine, "light", 900, 650, chat_id=7, rows=REPORT_ROWS, details={"child-1": REPORT_DETAIL}) as room:
+            page = room["page"]
+            card = page.locator('.chat-live-card[data-task-id="child-1"]')
+            card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+            owed = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Show full").first
+            owed.wait_for()
+            key = owed.get_attribute("data-live-line-toggle")
+            page.evaluate(FRENCH)
+            _settle(page)
+            label = card.locator(f'[data-live-line-toggle={json.dumps(key)}] .chat-live-line-expand-label')
+            assert label.inner_text() == "Tout afficher", label.inner_text()
+
+
 # A Swarm root's stored detail in the host's receipt facts. Details reads it, the way the line reaches a card.
 SWARM = {"status": "failed", "metadata": {"subagents_mode": "swarm"}, "swarm_efficiency": {"subagent_count": 2}}
 SWARM_SHORT = "Swarm · 2 subagents requested"

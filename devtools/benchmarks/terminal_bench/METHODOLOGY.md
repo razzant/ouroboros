@@ -32,7 +32,10 @@ OWNER IMMEDIATELY.**
   `disclosure_ledger.json`, schema `tb_disclosure_ledger.v1`) records the
   reward distribution, timeout/rate-limit/provider-failure histograms,
   per-task pass rate, concurrency, and the multiplier/gating flags actually
-  used, so each run's leaderboard validity is auditable after the fact.
+  used, so each run's leaderboard validity is auditable after the fact. `tb_trial_audit.py`
+  also flags `harness_suspect` (live-server poll retries without recovery before `final`)
+  and screens web/Keenable/shell tool logs for benchmark repository/solution lookups
+  (`online_lookup_suspect`, zeroing `screened_reward` while keeping raw `reward` intact).
 
 ## Task images
 

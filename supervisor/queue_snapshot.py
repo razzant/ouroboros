@@ -273,6 +273,21 @@ def _fence_snapshot_running_rows(rows: Any, *, restored_ids: "set[str]") -> "lis
     return fenced
 
 
+def _owe_remote_stops(root) -> None:
+    """A Panic boot's remote step: nothing without a remote engine connection or recorded remote work; else the owed
+    stops are recorded durably, and a failure here is retried by boot's receipt step (``worker_chat_lane``)."""
+    from ouroboros.delegate_recovery import remote_engines_named
+
+    if not remote_engines_named(root):
+        return
+    try:
+        from ouroboros.remote_stops import record_owed_stops
+
+        record_owed_stops(root)
+    except Exception:
+        log.error("Panic's owed remote stops were not recorded at restore; boot's receipt step retries.", exc_info=True)
+
+
 def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stale: bool, certified: bool = True,
                              direct_caught: "list[str]" = (), handoffs: Optional[dict] = None, door=None,
                              strict: bool = False) -> tuple:
@@ -312,6 +327,8 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     from ouroboros.delegate_recovery import boot_door
     door = boot_door(_queue().DRIVE_ROOT) if door is None else door
     owner_restart, panicked = door == "owner_restart", door == "panic"
+    if panicked:  # before any work is restored: remote work owes its stop (``remote_stops``)
+        _owe_remote_stops(_queue().DRIVE_ROOT)
     sleep_hold_reason = HOLD_PANIC if panicked else HOLD_OWNER_RESTART if owner_restart else HOLD_SAVED_SLEEP_RECOVERY
     transaction = {} if panicked else fresh_return_transaction(_queue().DRIVE_ROOT)
     returning_queue = set(transaction.get("queue_ids") or []) | set(transaction.get("return_ids") or [])
@@ -513,17 +530,21 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
             elif owner_restart and (never_started(task) and schedule_replay or recheck):
                 row = hold_for_owner_restart(dict(task), _queue().DRIVE_ROOT)
             elif (owner_restart and (not schedule_replay or not never_started(task))
-                  or (dispatch == "possible" or verdict == "possible") and not project_hold):
+                  or (dispatch == "possible" or verdict == "possible") and not project_hold and (
+                      not schedule_replay or (saved_refusal := saved_step_refusal(task, _queue().DRIVE_ROOT)))):
                 row = dict(task)  # a committed mark under a stale snapshot is held as visibly as its own
+                if (not transaction and stop_door == "app_stop"
+                        and saved_refusal in {"resume_evidence_unavailable", "saved_work_unverified"}):
+                    # Keep the ordinary exit beside its refusal; Resume must verify the source and attempt again.
+                    hold_stopped_queue(row, _queue().DRIVE_ROOT, stop_door, proof=returned)
                 basis = saved_refusal or (schedule_refusal_basis(verdict) if not schedule_replay else "dispatch_unconfirmed")
-                hold_budget_row(row, reason="dispatch_outcome_unknown",
-                                extra={"refusal_basis": basis},
+                hold_budget_row(row, reason="dispatch_outcome_unknown", extra={"refusal_basis": basis},
                                 result_root=_queue().DRIVE_ROOT)
             elif not project_hold and not schedule_replay:
                 continue  # settled, contended or unprovable: the occurrence reconcile owns it
             elif saved_or_accepted or recheck:
-                # Quit/crash retain ALL accepted work for explicit Resume (#1563).
-                # Project verification is independent: healing it cannot release
+                # Quit/crash retain ALL accepted work for explicit Resume (#1563), a saved step whose next attempt
+                # never launched at any snapshot age. Project verification is independent: healing it cannot release
                 # the owner's application-stop hold, even for a fresh snapshot.
                 row = hold_stopped_queue(dict(task), _queue().DRIVE_ROOT, stop_door, proof=returned,
                                          persist_result=returned is not None)

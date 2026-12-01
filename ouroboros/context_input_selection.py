@@ -77,14 +77,16 @@ def owner_row_standing(row) -> str:
     return "context" if carrier in _BACKGROUND_CARRIERS or carrier.startswith("went to ") else "tree"
 
 
-def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
+def helper_owner_rows_in_system(ctx, messages, system=None, notice=None) -> dict[str, str]:
     """Exact row identities in the helper's rendered owner-word fragment, at its system slot.
 
     The memory renderer puts these words first in the room; the system composer
     puts the room immediately after its captured dynamic head. The accepted send
     holds that system text in the layout its own lane produced: the leading system
     row's blocks, the one string a string-system lane folded them into, a native
-    request's top-level ``system`` blocks, or the OpenAI-family split of that row.
+    request's top-level ``system`` blocks, the OpenAI-family split of that row, or a
+    local server's one system row with its notice, where the send's insertion fact
+    ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
     Only the composed text at that layout's own position attests the placement; a
     printout of a stamp does not, and any other layout attests nothing.
     """
@@ -111,12 +113,13 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
     def folded_matches(folded, composed):
         """Whether a string system row is this lane's own fold of the composed text blocks.
 
-        One join is the local lane's (``llm_local``: a blank line between blocks); the other is
-        the no-separator fold of a lane that flattens block lists into text. A lane that
-        reorders, trims or adds to the blocks matches neither, and ordinary delivery stays.
+        The joins are the built-in lane's (``llm_local``: a blank line between blocks), native
+        Ollama's (``llm_ollama_wire._content_rows``: one newline) and the no-separator fold of a
+        lane that flattens block lists into text. A lane that reorders, trims or adds to the
+        blocks matches none, and ordinary delivery stays.
         """
         texts = block_texts(composed)
-        return bool(texts) and folded in {"\n\n".join(texts), "".join(texts)}
+        return bool(texts) and folded in {"\n\n".join(texts), "\n".join(texts), "".join(texts)}
 
     def split_matches(composed, rows):
         """Whether the sealed rows are the OpenAI-family ``before_task`` split of the composed message.
@@ -140,6 +143,28 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
                    and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
                    for index, row in enumerate(rows[:lead + 1]))
 
+    def local_matches(composed, rows):
+        """Whether the sealed rows open with the local projection of the composed message its insertion
+        fact ``notice`` names (``llm_messages.project_local_system_prefix``): its one system row, as blocks
+        or one lane's fold of them, then the user row the fact names, opened by the same notice under the
+        same end line, whose first end line closes the body the composed message restores, before the
+        task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
+        from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
+
+        if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
+            return False
+        system, opened = rows[:2]
+        texts = block_texts(opened.get("content"))
+        bounds = local_notice_body(texts[0], notice) if texts else None
+        sent, moved, placed = project_local_system_prefix([composed], end=notice["end"]) if bounds else ([], 0, None)
+        if not moved or placed["chars"] != notice["chars"] or not texts[0].startswith(sent[1]["content"]):
+            return False
+        content, kept, after = system.get("content"), sent[0]["content"], texts[0][notice["chars"]:]
+        same = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
+        return (same and system.get("role") == "system" and opened.get("role") == "user"
+                and texts[0].find("\n" + notice["end"], bounds[0] - 1) == bounds[1]  # a reader's end is the host's
+                and (after == "" if notice.get("part") == "alone" else after.startswith("\n\n")))
+
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
     if not getattr(core, "memory_view_json", "") or core.section_task_id != getattr(ctx, "task_id", None):
@@ -158,9 +183,10 @@ def helper_owner_rows_in_system(ctx, messages, system=None) -> dict[str, str]:
         if leading is not None:
             content = leading.get("content")
             if isinstance(content, str):  # a string-system lane folded the declared blocks into one string
-                placed = folded_matches(content, composed.get("content"))
+                placed = folded_matches(content, composed.get("content")) or local_matches(composed, rows)
             else:
-                placed = last_text(content) == composed_tail or split_matches(composed, rows)
+                placed = (last_text(content) == composed_tail or split_matches(composed, rows)
+                          or local_matches(composed, rows))
         else:  # a native lane carries the request's system text outside the message list
             placed = last_text(system) == composed_tail
         if not placed:
@@ -225,7 +251,8 @@ def _historical_anchor(ctx, observation, roots, task_id, *, birth=False):
                     # A native lane keeps the system text outside the message list; the recorded source holds it.
                     native_system = sealed.get("system")
                     owner_rows = helper_owner_rows_in_system(
-                        ctx, physical, native_system if isinstance(native_system, list) else None)
+                        ctx, physical, native_system if isinstance(native_system, list) else None,
+                        manifest.get("local_notice"))
                 break
             except EvidenceUnavailable as exc:
                 unlocated = exc
@@ -409,32 +436,34 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
                       + json.dumps(source, ensure_ascii=False, sort_keys=True), ensure_ascii=False)
 
 
-def _wake_forms(wake: Dict[str, Any]) -> List[str]:
+def _wake_forms(wake: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[str]:
     """A wake's bound deliveries in rescue order (``consciousness_wake.bind_wake_observation``): the projection (my
-    human's card answers and the standing sections whole beside the exact pointer), an older wake's middle step when
-    it bound one, then the bare pointer when bound apart. The choice among them is only ever their actual fit."""
+    human's card answers, any interrupted project work lines and the standing sections whole beside the exact
+    pointer), an older wake's middle step when it bound one, then the bare pointer when bound apart (those lines kept,
+    the sections counted). The choice among them is only ever their actual fit."""
     keys = ("projection_text", "owner_projection_text", "pointer_text")
-    return [text for text in dict.fromkeys(wake.get(key) for key in keys) if text]
+    return [text for text in dict.fromkeys([*(wake.get(key) for key in keys), exact_start]) if text]
 
 
-def wake_deliveries(wake: Dict[str, Any], full: Dict[str, Any]) -> List[Dict[str, Any]]:
+def wake_deliveries(wake: Dict[str, Any], full: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[Dict[str, Any]]:
     """The round boundary's choices (``loop_model_call._project_wake_input``): this wake's bound forms as its first
-    user message, in rescue order with the bare pointer last, each only when strictly smaller than ``full``."""
+    user message, in rescue order (owner-Nano's exact-input pointer last if it was bound at start), only when
+    strictly smaller than ``full``."""
     size = len(json.dumps(full, ensure_ascii=False))
-    forms = [{"role": "user", "content": text} for text in _wake_forms(wake)]
+    forms = [{"role": "user", "content": text} for text in _wake_forms(wake, exact_start=exact_start)]
     return [form for form in forms if len(json.dumps(form, ensure_ascii=False)) < size]
 
 
 def wake_input_checkpoint(wake: Dict[str, Any], content: Any, *, round_idx: int, after_overflow: bool) -> Dict[str, Any]:
     """The record of the wake delivery a request carried (``content``; ``None``: the whole observation): its
     ``form`` is ``whole``, ``projection`` (my human's card answers or the standing sections inline) or ``pointer``
-    (the bare pointer, nothing inline)."""
+    (the bare pointer: no card answer or standing row inline, only any interrupted project work lines)."""
     forms = _wake_forms(wake)
     if content is None:
         form = "whole"
     elif content in forms[:-1]:  # any bound form before the last carries my human's words or standing facts inline
         form = "projection"
-    else:  # the last bound form, or a projection with nothing inline: the bare pointer
+    else:  # the last bound form, or a projection with no card answer or standing row: the bare pointer
         form = "pointer"
     return {"checkpoint_kind": "wake_input_inline" if form == "whole" else "wake_input_by_source", "round": round_idx,
             "after_overflow": after_overflow, "form": form, "composition": wake.get("composition"),
@@ -466,6 +495,35 @@ def wake_projection_inputs(task: Dict[str, Any]) -> List[str]:
                     task.get("id"), type(exc).__name__, exc)
         return []
     return [json.dumps(str(text), ensure_ascii=False, sort_keys=True) for text in _wake_forms(wake)]
+
+
+def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
+    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names project work from
+    conversations that ended technically (its composition's count), larger first: those lines from the verified source,
+    then their count, read in the exact input that pointer names. ``[]`` for any other task."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.consciousness_authority import is_own_clock_wake
+    from ouroboros.consciousness_observation_views import INTERRUPTED_PROJECT_TURN
+    from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    wake = metadata.get(WAKE_OBSERVATION_KEY)
+    count = (wake.get("composition") or {}).get(INTERRUPTED_PROJECT_TURN) if isinstance(wake, dict) else None
+    if not is_own_clock_wake(metadata) or type(count) is not int or count <= 0:
+        return []
+    head = "Project work from conversations that ended technically, named by this wake's observation"
+    notes = []
+    try:
+        source = wake["source"]
+        data = read_actor_source_bytes(source["canonical_root"], str(source["task_id"]), source)
+        # JSON lines: one record per LF (a value may hold any other line separator, e.g. U+2028).
+        rows = [json.loads(line.decode("utf-8")) for line in data.split(b"\n") if line]
+        lines = [row["line"] for row in rows if row.get("kind") == INTERRUPTED_PROJECT_TURN]
+        if len(lines) == count:
+            notes.append(f"{head}:\n" + "\n".join(lines))
+    except (KeyError, TypeError, AttributeError, OSError, ValueError):
+        pass
+    return [*notes, f"{head}: {count}, each a line starting \"- Interrupted project work \" in the exact input above."]
 
 
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
@@ -503,7 +561,8 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     known window holds it; a room-only shortfall, the directly required handbook, an unusable source or an unfit
     rescue names the start (7A). An own-clock wake's bound deliveries come first, in every mode: its projection, then,
     after that too proves physically unfit, its bare pointer (``wake_projection_inputs``); owner-Nano's exact input
-    pointer stays the last rescue (``task_input_pointer``).
+    pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines, else their count
+    (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
     """
     from ouroboros.context_fit import MinimumViewUnfit
 
@@ -525,21 +584,40 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     pointer = task_input_pointer(env, task, user_content_json) if preferred == "nano" else None
     if pointer is None:
         raise unfit
+    for note in wake_interruption_notes(task):
+        noted = json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False)
+        try:
+            contents, mode = fit(noted)
+        except MinimumViewUnfit:
+            continue
+        return contents, mode, {"nano": noted}
     contents, mode = fit(pointer)
     return contents, mode, {"nano": pointer}
 
 
-def whole_wake_input(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Dict[str, Any]:
+def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Optional[str]:
+    """Only the exact extra form that ``rescued_start`` installed on the Nano projection, not a text prefix."""
+    start = getattr(plan, "start", ())
+    shown = getattr(getattr(plan, "nano_projection", None), "user_content_json", None)
+    if not shown or shown == getattr(plan, "user_content_json", None) or start[:1] != ("nano",):
+        return None
+    content = message.get("content")
+    return content if isinstance(content, str) and content == json.loads(shown) and content not in _wake_forms(wake) else None
+
+
+def whole_wake_input(message: Dict[str, Any], plan: Any, wake: Dict[str, Any], *,
+                     exact_start: Optional[str] = None) -> Dict[str, Any]:
     """The whole wake input the round boundary measures again (``loop_model_call._project_wake_input``).
 
-    A first message that already holds one of this wake's deliveries, its projection or its bare pointer
+    A first message that already holds one of this wake's deliveries (including a captured exact-input pointer)
     (``rescued_start``, or a restored transcript), is that message with its plan's captured whole input; any other
     first message is itself.
     """
     from ouroboros.context_fit import extract_plain_text_from_content
 
     whole, captured = copy.deepcopy(message), getattr(plan, "user_content_json", None)
-    if isinstance(captured, str) and extract_plain_text_from_content(message.get("content")) in _wake_forms(wake):
+    if isinstance(captured, str) and extract_plain_text_from_content(
+            message.get("content")) in _wake_forms(wake, exact_start=exact_start):
         whole["content"] = json.loads(captured)
     return whole
 

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import pathlib
+import re
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -19,6 +20,10 @@ from ouroboros.gateway._helpers import json_exception, request_drive_root
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open, post_task_synthesis_is_terminal
 
 log = logging.getLogger(__name__)
+_OBJECT_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # a whole SHA-1 or SHA-256 name as Git writes it
+_REF_NAME = re.compile(r"refs(?:/(?!\.)(?:(?!\.\.|@\{)[^\x00-\x20\x7f~^:?*\[\\/])+(?<!\.lock))+(?<!\.)")
+_PER_WORKTREE = re.compile(r"refs/(?:bisect|worktree|rewritten)/")  # Git keeps these in each worktree's own directory
+_ABSENT = (FileNotFoundError, NotADirectoryError, IsADirectoryError)  # no file of that name at the read
 
 
 def _state_attr(request: Request, name: str, default: Any = None) -> Any:
@@ -27,18 +32,10 @@ def _state_attr(request: Request, name: str, default: Any = None) -> Any:
 
 
 def _git_checkout_identity(repo_dir: Any) -> tuple:
-    """(branch|None, sha) of the ACTUAL runtime git checkout, read-only.
-
-    W2-F3: on a source-mode install nothing ever writes ``current_branch`` /
-    ``current_sha`` into state.json (the supervisor stamps them only on managed
-    update/reset flows), so ``/api/state`` answered ``sha: ""`` / ``branch:
-    null`` while the process demonstrably ran from a real checkout. This reads
-    the identity from the checkout itself — pure stdlib file reads (``.git`` may
-    be a worktree pointer file; branch refs live in the common dir, loose or
-    packed) rather than a ``git`` subprocess, because ``/api/state`` is the UI's
-    poll path. A detached HEAD honestly has no branch; any unreadable layout
-    degrades to ``(None, "")`` — never an invented identity.
-    """
+    """(branch|None, sha) of the git checkout at ``repo_dir`` by stdlib file reads, no ``git`` subprocess on the poll
+    path: a worktree pointer, loose then packed refs (a per-worktree name in the worktree's own directory, where Git
+    keeps it), bounded symbolic links by name under ``refs/``.
+    A detached HEAD has no branch; anything but a whole object name, or an unreadable layout, is ``""``, never invented."""
     try:
         gitpath = pathlib.Path(repo_dir) / ".git"
         if gitpath.is_file():
@@ -51,41 +48,49 @@ def _git_checkout_identity(repo_dir: Any) -> tuple:
         else:
             return None, ""
         head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
-        if not head.startswith("ref: "):
-            # Detached HEAD: a bare commit id and honestly no branch.
-            return None, head if len(head) >= 7 else ""
-        ref = head[5:].strip()
-        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
-        commondir = gitdir
-        pointer_file = gitdir / "commondir"
-        if pointer_file.is_file():
-            commondir = (gitdir / pointer_file.read_text(encoding="utf-8").strip()).resolve()
-        loose = commondir / ref
-        if loose.is_file():
-            return branch, loose.read_text(encoding="utf-8").strip()
-        packed = commondir / "packed-refs"
-        if packed.is_file():
-            for line in packed.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line.endswith(f" {ref}") and not line.startswith(("#", "^")):
-                    return branch, line.split(" ", 1)[0]
+        if not head.startswith("ref:"):  # as Git reads it: "ref:", any blanks, the name
+            return None, head if _OBJECT_NAME.fullmatch(head) else ""
+        ref = head[4:].strip()
+        branch = ref.removeprefix("refs/heads/") if _REF_NAME.fullmatch(ref) else None
+        common = gitdir / "commondir"
+        commondir = (gitdir / common.read_text(encoding="utf-8").strip()).resolve() if common.is_file() else gitdir
+        for _link in range(4):  # Git resolves at most five refs, HEAD included
+            store = gitdir if _PER_WORKTREE.match(ref) else commondir
+            value = _stored_ref(store, ref) if _REF_NAME.fullmatch(ref) else ""
+            if not value.startswith("ref:"):
+                return branch, value if _OBJECT_NAME.fullmatch(value) else ""
+            ref = value[4:].strip()
         return branch, ""
     except Exception:
         return None, ""
 
 
-def _runtime_repo_identity(st: Dict[str, Any]) -> tuple:
-    """(branch, sha) for ``/api/state``: supervisor-stamped state values win
-    (they carry managed update/reset provenance); the live checkout fills the
-    source-mode gap; nothing is invented when both are silent."""
-    branch = st.get("current_branch") or None
-    sha = str(st.get("current_sha") or "")
-    if branch and sha:
-        return branch, sha
+def _stored_ref(gitdir: pathlib.Path, ref: str) -> str:
+    """``ref``'s stored value in ``gitdir``: its loose file (an object name or ``ref: <target>``), else its packed line,
+    or ``""``. A loose file gone at the read is its packed line (``git pack-refs`` writes that before pruning the file);
+    any other failed read raises."""
+    try:
+        return (gitdir / ref).read_text(encoding="utf-8").strip()
+    except _ABSENT:
+        pass
+    try:
+        lines = (gitdir / "packed-refs").read_text(encoding="utf-8").splitlines()
+    except _ABSENT:
+        return ""
+    rows = (line.strip().partition(" ") for line in lines)  # "<object name> <ref>", besides "#" and "^" lines
+    return next((name for name, _, named in rows if named == ref and not name.startswith(("#", "^"))), "")
+
+
+def _runtime_repo_identity(st: Dict[str, Any], checkout: Optional[tuple] = None) -> tuple:
+    """(branch, sha) for ``/api/state``: the commit on disk in the core checkout (``REPO_DIR``; detached: no branch).
+    The supervisor's recorded pair can lag a moved checkout (an unmanaged start never re-stamps it), so it is served
+    only when the checkout names no whole commit, and then whole: never one field from each; nothing is invented."""
     from ouroboros.config import REPO_DIR
 
-    checkout_branch, checkout_sha = _git_checkout_identity(REPO_DIR)
-    return branch or checkout_branch, sha or checkout_sha
+    checkout_branch, checkout_sha = checkout or _git_checkout_identity(REPO_DIR)
+    if checkout_sha or not st.get("current_sha"):
+        return checkout_branch, checkout_sha
+    return st.get("current_branch") or None, str(st["current_sha"])
 
 
 def _evolution_state_public(evolution_state: Dict[str, Any]) -> Dict[str, Any]:
@@ -127,7 +132,7 @@ async def api_health(request: Request) -> JSONResponse:
     from ouroboros.gateway.schema import GATEWAY_ABI_VERSION
 
     runtime_version = get_version()
-    app_version = os.environ.get("OUROBOROS_APP_VERSION", "").strip() or runtime_version
+    app_version = os.environ.get("OUROBOROS_APP_VERSION", "").strip()  # the launcher's stamp: "" without one
     boot = _live_boot(request)
     from supervisor.inline_carrier import inline_executors_fact
 
@@ -153,11 +158,18 @@ async def api_contract(_request: Request) -> JSONResponse:
     return JSONResponse(contract_document(), headers={"Cache-Control": "no-store"})
 
 
-def _served_ui_state(request: Request) -> Dict[str, str]:
-    """This generation's applied main interface. The lifespan attaches the server's ServedUI;
-    before that (or in an app assembled without one) the routes still serve the builtin default."""
+def _served_ui_state(request: Request, revision: Optional[str] = None) -> Dict[str, str]:
+    """This generation's applied main interface, the builtin one with its published ``revision``. The lifespan attaches
+    the server's ServedUI; before that (or in an app assembled without one) the routes still serve the builtin default."""
     served_ui = _state_attr(request, "served_ui")
-    return served_ui.selection.state() if served_ui is not None else {"source": "builtin"}
+    state = served_ui.selection.state() if served_ui is not None else {"source": "builtin"}
+    return {**state, "revision": revision} if revision is not None and state["source"] == "builtin" else state
+
+
+def _builtin_dir(request: Request) -> Any:
+    """The ``web/`` directory ServedUI pinned as the builtin interface, as configured (no file read on the loop);
+    ``None`` in an app without a ServedUI. ``state_publication.checkout_identities`` attributes it to its checkout."""
+    return getattr(_state_attr(request, "served_ui"), "builtin_dir", None)
 
 
 def _describe_bg(request: Request) -> Callable[[bool], dict[str, Any]] | None:
@@ -181,13 +193,15 @@ async def api_consciousness(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(describe), headers={"Cache-Control": "no-store"})
 
 
-def _state_snapshot(request: Request, direct: Optional[tuple] = None) -> Dict[str, Any]:
+def _state_snapshot(request: Request, direct: Optional[tuple] = None,
+                    checkout: Optional[tuple] = None) -> Dict[str, Any]:
     """Collect every heavy synchronous input for the ``/api/state`` payload: the publication's production.
 
     Runs inside the state publication's one executor job (``state_publication.Publisher.refresh``), after
     the revision probe, so state.json reads, the usage-ledger projection, the evolution snapshot and the
     projects/bindings reads never run per request or on the event loop. ``direct`` is the probe's
-    ``(direct turns, complete)``, so the census starts from the rows the revision stamped.
+    ``(direct turns, complete)``, so the census starts from the rows the revision stamped, and ``checkout`` its one
+    observation of the core and builtin checkouts (``state_publication.checkout_identities``; read here when absent).
     """
     from ouroboros.tools.github import github_token_from_env_or_settings
     from ouroboros.config import load_settings
@@ -283,7 +297,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None) -> Dict[st
     )
     panic_recovery, panic_complete = _panic_recovery(decision_owners, work_facts)
     from ouroboros.gateway.main_decisions import main_decisions_snapshot
-    from ouroboros.gateway.state_publication import map_revision, wire_bindings
+    from ouroboros.gateway.state_publication import checkout_identities, map_revision, wire_bindings
     sent_bindings = wire_bindings(task_bindings)  # what a reader receives; the census below keeps the named map
     verdicts = {}  # what this one measurement decided of each row's owner action (its address and availability)
     recovery_rooms = {row["task_id"]: {} for row in panic_recovery}
@@ -334,10 +348,11 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None) -> Dict[st
     from ouroboros.gateway.ui_preferences import main_room_revision
 
     main_visible_revision = main_room_revision(request_drive_root(request))
+    core, builtin = checkout if checkout is not None else checkout_identities(_builtin_dir(request))  # off the loop
     return {
         "st": st,
-        # Resolved here so the checkout file reads stay on the snapshot thread.
-        "runtime_identity": _runtime_repo_identity(st),
+        "runtime_identity": _runtime_repo_identity(st, core),
+        "builtin_revision": builtin[1][:8] if builtin else None,
         "jobs": jobs,
         # Other data roots the census read (a task's ledger root): the next revision probe stamps them too.
         "roots": sorted({str(facts["budget_drive_root"]) for facts in work_facts.values()
@@ -358,6 +373,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None) -> Dict[st
         "subagents_mode": main_cognition(settings)["subagents_mode"],
         "subagents_availability": subagents_availability(settings),
         "main_route": configured_references()["main"],
+        "computers": _computers(),
         "processing_tiers": processing_tiers(settings),
         # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
         "main_chat": {key: value for key, value in main_chat_choice(settings, withheld=True).items()
@@ -381,6 +397,17 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None) -> Dict[st
         **decisions,
         **works,
     }
+
+
+def _computers() -> Optional[Dict[str, Any]]:
+    """Where new sessions start (``remote_placement.state_view``); None when unreadable, never "this computer"."""
+    from ouroboros.remote_placement import state_view
+
+    try:
+        return state_view()
+    except Exception:
+        log.warning("Computers projection unavailable", exc_info=True)
+        return None
 
 
 def _direct_turns_snapshot_safe(*, availability=None, lane_rows=None) -> list:
@@ -1245,19 +1272,19 @@ def current_work_in_room(drive_root: Any, task_bindings: Any, matches: Callable[
     return [task_id for task_id in in_room if not _answer_stored(_task_hot_facts(drive_root, task_id).get("late_phase"))]
 
 
-def _production(request: Request, direct: Optional[tuple]) -> Dict[str, Any]:
+def _production(request: Request, direct: Optional[tuple], checkout: Optional[tuple]) -> Dict[str, Any]:
     """One production of the publication: the snapshot, its produced fields, the bindings map apart."""
     from ouroboros.gateway.state_publication import produced_fields
 
-    snap = _state_snapshot(request, direct=direct)
+    snap = _state_snapshot(request, direct=direct, checkout=checkout)
     return {"fields": produced_fields(snap), "task_bindings": snap["task_bindings"],
             "task_bindings_revision": snap["task_bindings_revision"], "roots": snap["roots"], "jobs": snap["jobs"],
             "member_run_activity": snap["member_run_activity"], "panic_recovery_complete": snap["panic_recovery_complete"],
-            "park_clock_range": snap["park_clock_range"]}
+            "park_clock_range": snap["park_clock_range"], "builtin_revision": snap["builtin_revision"]}
 
 
 async def api_state(request: Request) -> Response:
-    """``StateResponse``, never stored: an open page compares its ``sha`` to spot a new build.
+    """``StateResponse``, never stored: an open page compares ``served_ui.revision``, an older one ``sha``, to spot a new build.
 
     Served from the data root's display publication (``state_publication``): one production per revision,
     shared by every concurrent reader and encoded once; the process facts and the bindings map the client
@@ -1267,7 +1294,8 @@ async def api_state(request: Request) -> Response:
     try:
         ready = _state_attr(request, "supervisor_ready_event")
         publication = await publisher(getattr(request.app, "state", None), request_drive_root(request)).current(
-            lambda direct: _production(request, direct), tasks_ready=bool(ready is not None and ready.is_set()))
+            lambda direct, checkout: _production(request, direct, checkout),
+            tasks_ready=bool(ready is not None and ready.is_set()), builtin_dir=_builtin_dir(request))
         since = str(request.query_params.get("bindings_since") or "")  # the revision of a map the client holds
         unchanged = bool(since) and since == publication.bindings_revision  # a failed read's "" never is
         body = response_body(publication, live_fields(request, publication), bindings_unchanged=unchanged)

@@ -306,6 +306,36 @@ def test_a_room_registered_after_its_messages_keeps_its_last_message_time(bus):
     assert [row["id"] for row in registry.projects_summary(root, by_message=True, limit=None)][:2] == ["fresh", "old"]
 
 
+def test_a_first_message_in_its_rooms_creation_second_moves_the_list_and_says_so(bus):
+    """The list's time and what it is travel as one pair (owner 28.11, T3; the implementation council's finding): a
+    room whose first message is stamped in its creation's very second keeps its time, yet its row now says it is a
+    message, and the public revision an open browse reads moves with it, so a row beyond the feed takes the new words
+    with no history read. An undated history names neither."""
+    root = bus.root
+    project = registry.create_project(root, "zeta", name="Zeta")
+    created, room = str(project["created_at"]), project["chat_id"]
+    rows = lambda: {row["id"]: row for row in registry.projects_summary(root, by_message=True, limit=None)}  # noqa: E731
+    assert not {"last_message_at", "last_message_source"} & set(rows()["zeta"]), "undated: neither, never a guess"
+    dated(root)
+    listable = registry.list_sidebar_projects(root, require_readable=True)
+    assert (rows()["zeta"]["last_message_at"], rows()["zeta"]["last_message_source"]) == (created, "created")
+    assert room_messages.dated(project, {}) == (created, "created")
+    before = room_messages.project_revision(root, listable)
+    message_bus.send_with_budget(room, "First words", ts=created, task_id="z")  # in its creation's second
+    assert time_of(root, room) == created
+    assert (rows()["zeta"]["last_message_at"], rows()["zeta"]["last_message_source"]) == (created, "message")
+    assert room_messages.project_revision(root, listable) != before, "the same time, another fact: a browse reads again"
+    # Every reader of the row carries the pair whole: the feed, the complete list and an addressed row.
+    feed = {row["id"]: row for row in registry.projects_summary(root, include_pinned=True, by_message=True)}
+    addressed = registry.projects_summary(root, project_id="zeta", by_message=True)[0]
+    for row in (feed["zeta"], addressed):
+        assert (row["last_message_at"], row["last_message_source"]) == (created, "message")
+    # Order is unchanged by the fact: a later message is newer, a room without one keeps its creation's place.
+    other = registry.create_project(root, "theta", name="Theta")
+    assert [row["id"] for row in registry.projects_summary(root, by_message=True, limit=None)][:2] == ["theta", "zeta"]
+    assert rows()["theta"]["last_message_source"] == "created" and rows()["theta"]["last_message_at"] == other["created_at"]
+
+
 @contextlib.contextmanager
 def busy_store_and_job_row(monkeypatch):
     """Neither the dialogue store (without waiting) nor the job row can be written meanwhile."""
@@ -441,6 +471,20 @@ def test_legacy_child_words_are_card_content_but_deliveries_and_root_finals_coun
                                  "task_id": "parent", "delivery_id": "final:parent:done", "text": "Root end"}, appearances=[])
     assert time_of(tmp_path, room) == PAST("10:00")
     assert not room_messages.due(tmp_path, {}, {}, False)
+
+
+@pytest.mark.parametrize("fields, child, dates", [
+    pytest.param({}, False, True, id="a-roots-is-its-final"),
+    pytest.param({"delegation_role": "subagent"}, False, False, id="a-childs-its-lineage-lent"),
+    pytest.param({}, True, False, id="a-childs-its-lineage-recovered"),
+    pytest.param({"delivery_id": "cancel:t:stop-1"}, False, False, id="a-stop-episodes"),
+])
+def test_a_stop_receipt_dates_its_room_only_as_a_roots_final(fields, child, dates):
+    """The rule unread and history now share calls a Stop's receipt no card's content (it only names its task, #4549);
+    the room's time stays as it was: a root's receipt is that root's final, a child's a receipt that counts nothing."""
+    row = {"direction": "system", "type": "cancel_receipt", "task_id": "t", "text": "Stopped.", "chat_id": 5,
+           "delivery_id": "final:t:0123456789abcdef", **fields}
+    assert room_messages.counts(row, lambda _row: child) is dates
 
 
 def test_legacy_role_classification_decodes_after_releasing_the_store(tmp_path, monkeypatch):

@@ -22,55 +22,39 @@ from ouroboros.contracts.schema_versions import with_schema_version
 from ouroboros.project_facts import can_be_workspace_shelf, project_display_name, sanitize_project_id
 from ouroboros.project_closure import apply_closed, select_projects
 from ouroboros.project_sources import apply_folder, require_durable_folder
-from ouroboros.store import StoreBusy, StoreMigrating, open_store
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
 from ouroboros.store_capture import capture
 from ouroboros.store_hot_facts import CHAT_VERSION
-from ouroboros import project_registry_recovery as recovery, utils
+from ouroboros import project_registry_recovery as recovery, store_bindings, utils
 from ouroboros.project_registry_recovery import (
     PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_LIFECYCLES as PROJECT_LIFECYCLES, PROJECT_TOMBSTONED,
     registry_path as _registry_path, routing_row as _routing_row, witness_path as _registry_witness_path,
 )
-from ouroboros.utils import atomic_write_json, json_snapshot, read_json_dict, utc_now_iso, strip_markdown
+from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso, strip_markdown
 
 log = logging.getLogger(__name__)
 
-_BINDINGS_NAME = "project_task_bindings.json"
-# Additive schema: unstamped rows are version 0; reconstructed rows may lack
-# optional provenance fields, whose defaults must remain compatible.
-_REGISTRY_SCHEMA_VERSION = 2
-# Bindings optionally retain source_text, source_projectable, measured source_attachments, source_channel,
-# source_text_placeholder and a card answer's typed source_input. origin_absent records an explicitly absent opening.
-_BINDINGS_SCHEMA_VERSION = 1
+# Bindings (``store_bindings``) optionally retain source_text, source_projectable, measured source_attachments,
+# source_channel, source_text_placeholder and a card answer's typed source_input. origin_absent records an
+# explicitly absent opening.
 _LOCK = threading.RLock()
+_REGISTRY_WAIT_SEC = 4.0  # the registry writer lock's acquisition budget; a bind's store write spends what remains
 
 PROJECT_NAME_MAX = 80
 
 
 @contextmanager
-def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = 4.0) -> Iterator[None]:
-    """Server create/bind and worker journal share a sidecar flock for load→modify→atomic-write;
+def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTRY_WAIT_SEC) -> Iterator[None]:
+    """The registry's writer lock (``project_registry_recovery.writer_lock``) for load→modify→atomic-write;
     nested _LOCK serializes threads. A process-local lock alone permits lost updates."""
     utils.assert_test_data_path(target_path)
-    with ExitStack() as locks:
-        if target_path.name == "projects.json":
-            locks.enter_context(recovery.writer_lock(target_path, timeout_sec))
-        else:
-            from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
-            lock_path = target_path.with_name(target_path.name + ".lock")
-            fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec)
-            if fd is None:
-                raise TimeoutError(f"projects_registry: could not lock {lock_path} in time")
-            locks.callback(release_exclusive_file_lock, lock_path, fd)
+    with recovery.writer_lock(target_path, timeout_sec):
         if not _LOCK.acquire(timeout=timeout_sec):
             raise TimeoutError("projects_registry: thread lock busy")
         try:
             yield
         finally:
             _LOCK.release()
-
-
-def _bindings_path(drive_root: Any) -> pathlib.Path:
-    return pathlib.Path(drive_root) / "state" / _BINDINGS_NAME
 
 
 # Keep the registry facade stable; execution reads have their own strict contract.
@@ -112,27 +96,6 @@ def _validated_name(value: Any, fallback: str = "") -> str:
 
 def _save(drive_root: Any, data: Dict[str, Any]) -> None:
     recovery.save(drive_root, with_schema_version(data, recovery.SCHEMA_VERSION))
-
-
-_NO_BINDINGS: Dict[str, Any] = {"bindings": {}}  # what a reader of an absent or unreadable store shares
-
-
-def _load_bindings(drive_root: Any, *, strict: bool = False, fresh: bool = False) -> Dict[str, Any]:
-    """Every reader shares one parse per file identity (``json_snapshot``) and never mutates it;
-    the one writer reads a ``fresh`` copy. Strict raises on an unreadable or malformed store."""
-    data = read_json_dict(_bindings_path(drive_root)) if fresh else json_snapshot(_bindings_path(drive_root),
-                                                                                  strict=strict)
-    if isinstance(data, dict) and isinstance(data.get("bindings"), dict):
-        return data
-    if strict and data is not None:
-        raise ValueError("Project bindings are unavailable")
-    return {"bindings": {}} if fresh else _NO_BINDINGS
-
-
-def _save_bindings(drive_root: Any, data: Dict[str, Any]) -> None:
-    path = _bindings_path(drive_root)
-    # v6.73.0: bindings carry an opt-in _schema_version (legacy files read as 0).
-    atomic_write_json(path, with_schema_version(dict(data), _BINDINGS_SCHEMA_VERSION))
 
 
 # Closed enum of typed origin-absence reasons. ``producer_missing_ref`` is the
@@ -233,10 +196,12 @@ def bind_task_to_project(
 
     This is the post-hoc "Turn into project" bridge: old audit logs remain in
     their original files, while history/live routing can resolve the task's
-    project chat from this lightweight binding.
+    project chat from this lightweight binding (a row of the current store, ``store_bindings``).
 
     ``origin`` is REQUIRED and typed (see ``_validated_origin``). A same-task same-project re-bind that supplies a
     valid ref UPGRADES a ref-less existing row (one-way enrichment); an existing valid ref is never changed.
+    The registry writer lock spans the ACTIVE check and the store commit (deletion is linearized by it); the
+    store's wait is what remains of that lock's own budget, a shorter inherited one kept (``StoreBusy`` past it).
     """
     tid = str(task_id or "").strip()
     pid = sanitize_project_id(project_id)
@@ -247,7 +212,9 @@ def bind_task_to_project(
     if reopen_closed and admission_basis is None and get_reserved_project(drive_root, pid) is None:
         _validated_origin(origin, int(chat_id) if chat_id is not None else project_chat_id(pid))
         create_project(drive_root, pid)
+    store_bindings.prepare(drive_root)  # the schema and a first-touch import, before either lock
     media = _origin_media(drive_root, origin)  # a chat read: never under the registry's cross-process lock
+    requested = time.monotonic()
     # Registry lock linearizes binding with destination deletion.
     with _file_write_lock(_registry_path(drive_root)), \
             project_admission_guard(drive_root, admission_basis) if admission_basis is not None else nullcontext():
@@ -273,50 +240,47 @@ def bind_task_to_project(
             **({"placement_admission": admission_basis} if execution_readmission else {}),
             **origin_fields,
         }
-        with _file_write_lock(_bindings_path(drive_root)):
-            data = _load_bindings(drive_root, fresh=True)
-            existing = data["bindings"].get(tid)
-            enriching = isinstance(existing, dict)
-            if enriching:
-                existing_pid = str(existing.get("project_id") or "")
-                if existing_pid != pid:
-                    raise ValueError(
-                        f"task {tid!r} is already bound to project {existing_pid!r}; "
-                        "project binding is immutable"
-                    )
-                if isinstance(existing.get("source_ref"), dict) or "source_ref" not in origin_fields:
-                    return dict(existing)
-                # The ref-less row gains its origin and keeps its binding time and room.
-                row = {key: value for key, value in existing.items() if key != "origin_absent"}
-                row.update(origin_fields)
-            from ouroboros.room_messages import bindings_identity, bound
-
-            data["bindings"][tid] = row
-            start = bindings_identity(drive_root)  # under the lock: this save's own step of the file
-            _save_bindings(drive_root, data)
-            end = bindings_identity(drive_root)
-            if reopen_closed and not enriching and "closed" in project:
-                apply_closed(project, None)
-                _save(drive_root, registry_data)
-    if not enriching:
+        with acquisition_budget(max(0.0, _REGISTRY_WAIT_SEC - (time.monotonic() - requested))):
+            row, outcome, start, end = store_bindings.bind(drive_root, row, origin_fields)
+        if reopen_closed and outcome == "inserted" and "closed" in project:
+            apply_closed(project, None)
+            _save(drive_root, registry_data)
+    if outcome == "inserted":
         touch_project(drive_root, pid)
-    # Its task's rows and origin now show there (never raises).
-    bound(drive_root, row, start, end)
+    if outcome != "unchanged":
+        from ouroboros.room_messages import bound
+
+        bound(drive_root, row, start, end)  # its task's rows and origin now show there (never raises)
     return dict(row)
 
 
+def _checked(row: Any) -> Any:
+    """A binding a strict reader may rely on: a row naming an exact valid Project id, else ``ValueError``."""
+    if (not isinstance(row, dict) or not isinstance(row.get("project_id"), str) or not row["project_id"]
+            or sanitize_project_id(row["project_id"]) != row["project_id"]):
+        raise ValueError("Project binding is unavailable")
+    return row
+
+
+def _map(drive_root: Any, strict: bool) -> Dict[str, Any]:
+    """The whole slim map: read now (``strict``: the store's typed error when it cannot answer), else a display's
+    (``store_bindings.display``: no wait; the map this process last read while the store cannot answer)."""
+    return store_bindings.projection(drive_root) if strict else store_bindings.display(drive_root)
+
+
 def project_task_bindings(drive_root: Any, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
-    """Copy of the immutable task-to-Project bindings (the shared parse); ``strict`` raises on a broken store or row."""
-    bindings = _load_bindings(drive_root, strict=strict)["bindings"]
-    for task_id in bindings if strict else ():  # a damaged row raises in the per-task reader's own strict check
-        project_binding_for_task(drive_root, task_id, strict=True, bindings_snapshot=bindings)
+    """Copy of the immutable task-to-Project bindings without their retained copies (``_map``). ``strict`` raises
+    when the store cannot answer now and on a damaged row; any other reader is a display."""
+    bindings = _map(drive_root, strict)
+    for row in bindings.values() if strict else ():
+        _checked(row)
     return {str(task_id): dict(row) for task_id, row in bindings.items() if isinstance(row, dict)}
 
 
 def all_task_bindings(drive_root: Any) -> Dict[str, int]:
     """Map task_id -> project chat_id for ALL post-hoc 'Turn into project' bindings:
     the explicit roots (cursor fingerprints, the census). One bounded read; no
-    per-row lock (atomic writes guarantee complete reads)."""
+    per-row lock (a store read transaction is one snapshot)."""
     return {tid: int(row["chat_id"]) for tid, row in all_task_project_bindings(drive_root).items()}
 
 
@@ -328,17 +292,15 @@ def all_task_project_bindings(drive_root: Any, *, strict: bool = False) -> Dict[
     binding places a card: an exact Project id and an exact positive chat, as its
     writer stores them; any other value is no placement, never coerced into one.
     Strict snapshot readers propagate source failures so absence never
-    impersonates completeness."""
+    impersonates completeness; a display reader takes the last map its process read."""
     out: Dict[str, Dict[str, Any]] = {}
     try:
         names = {row["id"]: row.get("name") or row["id"] for row in _load(drive_root)["projects"]}
-        bindings = _load_bindings(drive_root, strict=strict)["bindings"]
-        for tid, row in bindings.items():
+        for tid, row in _map(drive_root, strict).items():
             if not isinstance(row, dict):
                 continue
-            pid, cid = row.get("project_id"), row.get("project_chat_id")
-            if (isinstance(pid, str) and pid and sanitize_project_id(pid) == pid
-                    and type(cid) is int and cid > 0):
+            pid, cid = row.get("project_id"), store_bindings.room_address(row.get("project_chat_id"))
+            if isinstance(pid, str) and pid and sanitize_project_id(pid) == pid and cid:
                 out[str(tid)] = {"project_id": pid, "chat_id": cid, "project_name": str(names.get(pid) or pid)}
     except Exception:
         if strict:
@@ -351,21 +313,25 @@ _PROCESS_STAMP = uuid.uuid4().hex[:8]  # this process's code shapes the map it a
 
 
 def bindings_revision(drive_root: Any) -> str:
-    """An opaque stamp of the files ``all_task_project_bindings`` reads in this process: the identities of the
-    bindings and the registry naming their projects, and whether its commit witness exists (one indication of loss;
-    reconcile touches it each tick, so its times are no part of the stamp). ``""`` when the files are unreadable
-    or changed within a clock tick (``utils._RACY_NS``). It keys the state publication (a touched
-    registry is a new production); the revision a reader holds the map by is the map's own digest
-    (``gateway.state_publication.map_revision``)."""
-    started, stamps = time.time_ns(), [_PROCESS_STAMP]
-    for path in (_bindings_path(drive_root), _registry_path(drive_root)):
-        try:
-            info = path.stat()
-        except FileNotFoundError:
-            stamps.append(None)
-            continue
-        except OSError:
-            return ""
+    """An opaque stamp of what ``all_task_project_bindings`` reads in this process: the bindings' revision (the
+    store's ``(epoch, seq)``, ``store_bindings.revision``), the identity of the registry naming their projects, and
+    whether its commit witness exists (one indication of loss; reconcile touches it each tick, so its times are no
+    part of the stamp). ``""`` when either cannot be read now or the registry changed within a clock tick
+    (``utils._RACY_NS``). It keys the state publication (a touched registry is a new production); the revision a
+    reader holds the map by is the map's own digest (``gateway.state_publication.map_revision``)."""
+    started = time.time_ns()
+    try:
+        stamps: List[Any] = [_PROCESS_STAMP, list(store_bindings.revision(drive_root))]
+    except Exception:
+        log.debug("bindings revision unreadable", exc_info=True)
+        return ""
+    try:
+        info = _registry_path(drive_root).stat()
+    except FileNotFoundError:
+        stamps.append(None)
+    except OSError:
+        return ""
+    else:
         if max(info.st_mtime_ns, info.st_ctime_ns) >= started - utils._RACY_NS:
             return ""
         stamps.append(utils.file_identity(info))
@@ -375,30 +341,45 @@ def bindings_revision(drive_root: Any) -> str:
 
 def project_binding_for_task(drive_root: Any, task_id: str, *, strict: bool = False,
                              bindings_snapshot: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+    """The task's binding: from a caller's ``bindings_snapshot`` (a slim map), else the whole row with its retained
+    opening (``store_bindings.task_row``: Continue forwards it). ``strict`` raises when the store cannot answer
+    now and on a damaged row; any other reader is a display that takes the last map its process read, else None."""
     tid = str(task_id or "").strip()
     if not tid:
         return None
-    # Read needs no lock: atomic_write_json renames into place, so a reader
-    # always sees a complete (old or new) bindings file, never a torn one.
-    bindings = (_load_bindings(drive_root, strict=strict)["bindings"]
-                if bindings_snapshot is None else bindings_snapshot)
-    row = bindings.get(tid)
-    if strict and tid in bindings and (not isinstance(row, dict) or not isinstance(row.get("project_id"), str)
-            or not row["project_id"] or sanitize_project_id(row["project_id"]) != row["project_id"]):
-        raise ValueError("Project binding is unavailable")
+    if bindings_snapshot is not None:
+        held, row = tid in bindings_snapshot, bindings_snapshot.get(tid)
+    else:
+        try:
+            with nullcontext() if strict else acquisition_budget(0):  # a display never waits
+                held, row = store_bindings.task_row(drive_root, tid)
+        except StoreError:
+            if strict:
+                raise
+            log.debug("task binding unreadable now; a display takes the last map", exc_info=True)
+            held, row = False, store_bindings.last_known(drive_root).get(tid)
+    if strict and held:  # a held malformed value (a legacy null too) is unavailable, never unbound
+        _checked(row)
     return dict(row) if isinstance(row, dict) else None
 
 
-def _binding_chat(row: Any) -> int:
-    """The Project chat a binding row names; 0 when it names none or an unreadable one."""
-    try:
-        return int(row.get("project_chat_id") or 0) if isinstance(row, dict) else 0
-    except (TypeError, ValueError):
-        return 0
+def _binding_chat(row: Any, strict: bool = False) -> int:
+    """The Project chat a binding row names (``store_bindings.room_address``); 0 when it names none. ``strict``: a
+    held row naming no room address is unavailable (``ValueError``), never unbound."""
+    chat = store_bindings.room_address(row.get("project_chat_id")) if isinstance(row, dict) else 0
+    if strict and row is not None and not chat:
+        raise ValueError("Project binding is unavailable")
+    return chat
 
 
-def project_chat_for_task(drive_root: Any, task_id: str) -> int:
-    return _binding_chat(project_binding_for_task(drive_root, task_id))
+def _slim(drive_root: Any, task_id: str, strict: bool) -> Any:
+    """The task's row of the whole map (``_map``)."""
+    rows = _map(drive_root, strict)
+    return _checked(rows.get(task_id)) if strict and task_id in rows else rows.get(task_id)
+
+
+def project_chat_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> int:
+    return _binding_chat(_slim(drive_root, str(task_id or "").strip(), strict), strict)
 
 
 def project_id_for_task(drive_root: Any, task_id: str, *, strict: bool = False) -> str:
@@ -406,16 +387,13 @@ def project_id_for_task(drive_root: Any, task_id: str, *, strict: bool = False) 
 
     The binding is the ONE truth about a task's project (owner decision B4=A):
     ``task["project_id"]`` and a worker's in-memory ``ctx.project_id`` are
-    copies that a mid-run conversion never reaches. Reads the one shared parse
-    the live addressing seam already uses, so a hot-path caller pays no extra
-    parse. ``strict=True`` RAISES on an unreadable store instead
-    of reporting "unbound", for the one caller that authorizes creating a
-    project and must not do that blind.
+    copies that a mid-run conversion never reaches. Reads the one whole map
+    the live addressing seam already uses. ``strict=True`` RAISES when the
+    store cannot answer now instead of reporting "unbound", for the callers
+    that authorize creating a project and must not do that blind.
     """
     tid = str(task_id or "").strip()
-    if not tid:
-        return ""
-    row = _load_bindings(drive_root, strict=strict)["bindings"].get(tid)
+    row = _slim(drive_root, tid, strict) if tid else None
     return str(row.get("project_id") or "").strip() if isinstance(row, dict) else ""
 
 
@@ -449,134 +427,6 @@ def origin_claim_lock() -> Any:
     independent works never acquire each other's room through this serializer.
     """
     return _ORIGIN_CLAIM_LOCK
-
-
-def _live_task_ids() -> set:
-    """Best-effort ids of tasks that are running right now: queue roots/children and
-    in-flight direct turns. Used ONLY to break a tie between several projects bound
-    to one origin (legacy state), so the common path never touches the supervisor."""
-    live: set = set()
-    try:
-        from supervisor.queue import _queue_lock
-        from supervisor.workers import PENDING, RUNNING
-
-        with _queue_lock:
-            live.update(str(tid) for tid in RUNNING)
-            live.update(
-                str(row.get("id") or "") for row in (PENDING or ()) if isinstance(row, dict)
-            )
-    except Exception:
-        log.debug("_live_task_ids: queue read failed", exc_info=True)
-    try:
-        from supervisor.active_activity import get_direct_activity_registry
-
-        live.update(str(entry.activity_id) for entry in get_direct_activity_registry().actors())
-    except Exception:
-        log.debug("_live_task_ids: direct activity read failed", exc_info=True)
-    live.discard("")
-    return live
-
-
-def project_id_for_origin(drive_root: Any, origin_ref: Any, *, strict: bool = False,
-                          include_inactive: bool = False, bindings_snapshot: Optional[dict] = None) -> str:
-    """Project bound to ANY task whose binding names this owner-message origin, else "".
-
-    One owner message can spawn several task ids (the direct turn that received
-    it, a root it promotes, a retry of that root), and each of them used to be a
-    separately convertible unit — which is how ONE message minted TWO Projects.
-    The origin is the identity of that work: it is captured at ingress, copied
-    by value onto every task the message spawns, and already stored in the
-    binding's ``source_ref``, so this reverse lookup needs no new field. A
-    malformed ref resolves to "" and never aliases another message.
-
-    Reads the same shared parse ``project_id_for_task`` uses;
-    ``strict=True`` RAISES on an unreadable store, for the callers
-    that authorize creating a project. A binding whose project is no longer
-    ACTIVE does not count, unless admission requests ``include_inactive`` to
-    preserve positive membership evidence even after a room closes/disappears.
-    LEGACY state can name SEVERAL active projects for one origin (the measured
-    incident left exactly that): prefer the one whose task is still LIVE, else the
-    LATEST binding — where the work actually continued — and disclose the choice
-    durably. Never raises on ambiguity; a refusal would either block the owner or
-    re-mint the duplicate it is meant to end.
-    """
-    key = origin_key(origin_ref)
-    if key is None:
-        return ""
-    bindings = bindings_snapshot
-    if bindings is None:
-        bindings = _load_bindings(drive_root, strict=strict)["bindings"]
-    candidates = []
-    for task_id, row in bindings.items():
-        if not isinstance(row, dict) or origin_key(row.get("source_ref")) != key:
-            continue
-        pid = row.get("project_id")
-        # Validate matching evidence before display coercion can alias an ID or
-        # turn corrupt positive membership into an apparently unbound origin.
-        if strict and (not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid):
-            raise ValueError("Project origin binding is unavailable")
-        pid = str(pid or "").strip()
-        if pid:
-            candidates.append((str(row.get("bound_at") or ""), str(task_id), pid))
-    candidates.sort()
-    if not candidates:
-        return ""  # the common case: no binding names this message, so no registry read
-    if not include_inactive:
-        if strict:
-            ids = {row[2] for row in candidates}
-            projects = (_routing_row(row) for row in _load(drive_root, strict=True, project_id="")["projects"]
-                        if row["id"] in ids)
-        else:
-            projects = list_projects(drive_root)
-        active = {project["id"] for project in projects if project["lifecycle"] == PROJECT_ACTIVE}
-        candidates = [row for row in candidates if row[2] in active]
-    if not candidates:
-        return ""
-    chosen = candidates[-1][2]
-    if len({row[2] for row in candidates}) > 1:
-        live = _live_task_ids()
-        chosen = next(
-            (row[2] for row in reversed(candidates) if row[1] in live), candidates[-1][2],
-        )
-        _emit_origin_ambiguous(drive_root, key, candidates, chosen)
-    return chosen
-
-
-_DISCLOSED_AMBIGUOUS_ORIGINS: set = set()
-
-
-def _emit_origin_ambiguous(drive_root: Any, key: tuple, candidates: list, chosen: str) -> None:
-    """Durable disclosure (P1) that one owner message names several projects, and
-    which one the adopt chose. Best-effort; never raises.
-
-    ONCE per (store, origin, choice) per process: legacy state is read on every
-    promote tool call, every promote admission and every convert click, and a fact
-    that has not changed is not news — a row per lookup would bury the disclosure in
-    its own repetitions. A restart discloses once more, and a CHANGED choice (the
-    bound task went live, or a candidate's project was deleted) is a new fact and is
-    always written."""
-    disclosure = (str(drive_root), key, chosen)
-    if disclosure in _DISCLOSED_AMBIGUOUS_ORIGINS:
-        return
-    try:
-        from ouroboros.utils import append_jsonl
-
-        # Marked only once the row is durably appended: a failed append must not
-        # silence every later disclosure of the same fact in this process.
-        written = append_jsonl(pathlib.Path(drive_root) / "logs" / "events.jsonl", {
-            "ts": utc_now_iso(),
-            "type": "project_origin_ambiguous",
-            "origin": {"chat_id": key[0], "client_message_id": key[1]},
-            "candidates": [
-                {"task_id": task_id, "project_id": project_id, "bound_at": bound_at}
-                for bound_at, task_id, project_id in candidates
-            ],
-            "chosen": chosen,
-        })
-        if written:
-            _DISCLOSED_AMBIGUOUS_ORIGINS.add(disclosure)
-    except Exception:
-        log.debug("project_origin_ambiguous row failed", exc_info=True)
 
 
 _TASK_LINEAGE: Dict[tuple, Dict[str, Any]] = {}
@@ -633,35 +483,53 @@ class RoomResolver:
     """One rule for live/history/cognition: nearest explicit binding on task→parent→…,
     then root; else own admitted registered Project chat (never project_id), else 0
     preserves the caller's address. Caller/store lineage is shared. Answers cache per
-    bindings snapshot: conversion invalidates, commit does not; unavailable ancestors
-    retry, absent ids read once per resolver. Strict publication uses fresh bindings
-    and propagates unreadable authority instead of pinning a guessed room. A strict caller's
+    bindings revision (one map object per ``(epoch, seq)``, ``store_bindings.projection``): conversion
+    invalidates, commit does not; unavailable ancestors retry, absent ids read once per resolver. Strict
+    publication propagates unreadable authority instead of pinning a guessed room; ``current`` (an effect)
+    likewise raises the store's typed error when the bindings or the lineage it walks cannot be read now, where a
+    display resolver takes its process's last map and keeps none of the answers it gives from it. A strict caller's
     one registry read (``reserved``, rows by id) answers Project membership, not a parse per task."""
 
-    __slots__ = ("root", "bindings", "answers", "misses", "_projects", "strict", "reserved")
+    __slots__ = ("root", "_bindings", "_answers", "misses", "_projects", "strict", "current", "reserved")
 
-    def __init__(self, drive_root: Any, *, strict: bool = False, reserved: Optional[dict] = None) -> None:
+    def __init__(self, drive_root: Any, *, strict: bool = False, reserved: Optional[dict] = None,
+                 current: bool = False) -> None:
         self.root, self.strict, self.reserved = drive_root, strict, reserved if strict else None
-        self.bindings = _load_bindings(drive_root, strict=strict)["bindings"]  # one ``stat`` per resolver
-        key = str(_bindings_path(drive_root))
-        cached = None if strict else _ROOM_ANSWERS.get(key)
-        if cached is None or cached[0] is not self.bindings:
-            cached = (self.bindings, {})
-            if not strict:
-                _ROOM_ANSWERS[key] = cached
-        self.answers: Dict[str, int] = cached[1]
+        self.current = strict or current
+        self._bindings = self._answers = None  # read at the first question: a resolver asked nothing reads nothing
         self.misses: set = set()
         self._projects: Optional[frozenset] = (
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
 
+    @property
+    def bindings(self) -> Dict[str, Any]:
+        """The map this resolver answers by: one revision read at its first question (``_map``)."""
+        if self._bindings is None:
+            self._bindings = _map(self.root, self.current)
+            key, shared = str(pathlib.Path(self.root)), not self.strict
+            cached = _ROOM_ANSWERS.get(key) if shared else None
+            if cached is None or cached[0] is not self._bindings:
+                cached = (self._bindings, {})
+                if shared:
+                    _ROOM_ANSWERS[key] = cached
+            self._answers = cached[1]
+        return self._bindings
+
+    @property
+    def answers(self) -> Dict[str, int]:
+        self.bindings  # the map first: the answers are keyed by it
+        return self._answers
+
     def _facts(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Cached or read facts; ``{}`` for a known miss; ``None`` when unavailable now."""
         facts = _TASK_LINEAGE.get((str(self.root), task_id))
-        if facts is None and task_id not in self.misses:
-            read = _read_lineage(self.root, [task_id], strict=self.strict)
+        if facts is None and task_id not in self.misses:  # an effect's read keeps a busy store typed (its row goes back)
+            read = _read_lineage(self.root, [task_id], strict=self.strict or self.current)
             if read is None:
                 if self.strict:
                     raise ValueError("project_source_unknown")
+                if self.current:
+                    raise StoreError("task lineage cannot be read now")
                 return None
             facts = read.get(task_id)
             if facts is None:
@@ -674,14 +542,14 @@ class RoomResolver:
         return (self._facts(tid) if tid else None) or {}
 
     def _bound(self, task_id: str) -> int:
-        row = project_binding_for_task(self.root, task_id, strict=self.strict, bindings_snapshot=self.bindings)
+        row = project_binding_for_task(self.root, task_id, strict=self.current, bindings_snapshot=self.bindings)
         if self.strict and row:
             project = (get_reserved_project(self.root, row["project_id"], strict=True) if self.reserved is None
                        else self.reserved.get(row["project_id"]))
             if not project or type(project.get("chat_id")) is not int:
                 raise ValueError("project_source_unknown")
             return project["chat_id"]
-        return _binding_chat(row)
+        return _binding_chat(row, self.current)
 
     def __call__(self, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "") -> int:
         tid = str(task_id or "").strip()
@@ -744,9 +612,13 @@ class RoomResolver:
 
 
 def project_chat_for_task_tree(
-    drive_root: Any, task_id: Any, parent_task_id: Any = "", root_task_id: Any = ""
+    drive_root: Any, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "", *, strict: bool = False
 ) -> int:
-    """The room rule (``RoomResolver``) under its live-addressing name: 0 when none; never raises."""
+    """The room rule (``RoomResolver``) under its live-addressing name: 0 when none. Never raises (live display and
+    telemetry: what cannot be read now answers 0, the caller's own address), unless ``strict``: an effect that must
+    not reach a guessed room gets the store's typed error instead (``RoomResolver(current=True)``)."""
+    if strict:
+        return RoomResolver(drive_root, current=True)(task_id, parent_task_id, root_task_id)
     try:
         return RoomResolver(drive_root)(task_id, parent_task_id, root_task_id)
     except Exception:
@@ -1113,14 +985,14 @@ def create_project(
 
 
 def update_project(
-    drive_root: Any, project_id: str, *, only_if_empty: tuple = (),
-    admission_basis: Optional[dict] = None, return_changed: bool = False, **updates: Any,
+    drive_root: Any, project_id: str, *, only_if_empty: tuple = (), admission_basis: Optional[dict] = None,
+    return_changed: bool = False, lock_wait_sec: float = 4.0, **updates: Any,
 ) -> Optional[Dict[str, Any] | tuple[Dict[str, Any], bool]]:
     """Update metadata, including ``closed={at, by, note}`` or None to reopen.
     Provenance/clone_url/trusted_at are historical attach facts, not live Git data.
-    ``only_if_empty`` compares under the writer lock (a recorded ``no_folder`` is a set folder choice);
-    ``return_changed`` also returns whether it wrote. The folder's own rules (a temporary copy, an
-    unchosen folder over ``no_folder``) raise from ``apply_folder``, writing nothing."""
+    ``only_if_empty`` compares under the writer lock (a recorded ``no_folder`` is a set folder choice), which
+    ``lock_wait_sec`` waits for; ``return_changed`` also returns whether it wrote. The folder's own rules (a
+    temporary copy, an unchosen folder over ``no_folder``) raise from ``apply_folder``, writing nothing."""
     pid = sanitize_project_id(project_id)
     if not pid:
         return None
@@ -1133,7 +1005,7 @@ def update_project(
         # server._latest_project_task_result before its bounded scan).
         "last_task_result_id",
     }
-    with _file_write_lock(_registry_path(drive_root)):
+    with _file_write_lock(_registry_path(drive_root), timeout_sec=lock_wait_sec):
         if admission_basis is not None:
             with project_admission_guard(drive_root, admission_basis):
                 pass  # the writer lock keeps this comparison valid through _save
@@ -1219,13 +1091,9 @@ def complete_project_deletion(drive_root: Any, project_id: str) -> Optional[Dict
             entry["tombstoned_at"] = utc_now_iso()
             entry["delete_error"] = ""
             _save(drive_root, data)
-            try:
-                # Older bodies can discover a room through this marker. Retire it
-                # with its row while preserving the owner's store.
-                (pathlib.Path(drive_root) / "projects" / pid / _PROJECT_MARKER_NAME).unlink(
-                    missing_ok=True)
-            except OSError:
-                log.warning("could not remove %s marker of tombstoned %s", _PROJECT_MARKER_NAME, pid)
+            # Older bodies can discover a room through this marker. Retire it
+            # with its row while preserving the owner's store.
+            _store_marker_due(pathlib.Path(drive_root) / "projects" / pid, entry, repair=True)
             log.info(
                 "Project tombstoned: %s (history, bindings, folder and memory preserved)",
                 pid,
@@ -1264,18 +1132,24 @@ def _read_store_marker(store_dir: pathlib.Path) -> Dict[str, Any]:
     return marker if isinstance(marker, dict) and isinstance(marker.get("id"), str) else {}
 
 
-def _maintain_store_marker(store: pathlib.Path, row: dict) -> None:
+def _store_marker_due(store: pathlib.Path, row: dict, *, repair: bool = False) -> bool:
+    """Is the store's marker stale for its row (absent for a tombstone)? ``repair`` fixes it, writer lock held."""
     marker = store / _PROJECT_MARKER_NAME
     utils.assert_test_data_path(marker)
+    tombstoned = row["lifecycle"] == PROJECT_TOMBSTONED
+    echo = {key: row.get(key) for key in ("id", "name", "origin", "created_at", "cognition")}
     try:
-        if row["lifecycle"] == PROJECT_TOMBSTONED:
+        due = (marker.is_symlink() or marker.exists()) if tombstoned else (
+            row["lifecycle"] == PROJECT_ACTIVE and row.get("origin") != "reconcile" and store.is_dir()
+            and _read_store_marker(store) != echo)
+        if due and repair and tombstoned:
             marker.unlink(missing_ok=True)
-        elif row["lifecycle"] == PROJECT_ACTIVE and row.get("origin") != "reconcile" and store.is_dir():
-            echo = {key: row.get(key) for key in ("id", "name", "origin", "created_at", "cognition")}
-            if _read_store_marker(store) != echo:
-                atomic_write_json(marker, echo)
+        elif due and repair:
+            atomic_write_json(marker, echo)
+        return due
     except OSError:
         log.warning("Project store marker unavailable for %s", row["id"], exc_info=True)
+        return False
 
 
 def unregistered_project_stores(drive_root, rows):
@@ -1292,7 +1166,7 @@ def unregistered_project_stores(drive_root, rows):
         return
     bound = {
         sanitize_project_id(row["project_id"])
-        for row in _load_bindings(drive_root)["bindings"].values()
+        for row in store_bindings.projection(drive_root).values()  # unreadable now: no legacy store registers
         if isinstance(row, dict) and isinstance(row.get("project_id"), str)
     }
     for store in shelves:
@@ -1355,36 +1229,47 @@ def reconcile_projects(drive_root: Any) -> int:
                 recovery.reconcile(drive_root)
             return 0
         cognition = main_cognition()  # settings writers take their lock before the registry's
-        with _file_write_lock(path):
-            snapshot = recovery.read_primary(path)
-            data = recovery.read_bytes(snapshot[1])
-            recovery.validated_registry(data, identity_only=True, preserve_raw=True)
-            rows, editable = [], []
-            for raw in data["projects"]:
-                try:
-                    rows.append(_routing_row(raw))
-                except ValueError:
-                    continue
-                editable.append(raw)
-            complete = len(rows) == len(data["projects"])
-            if complete and recovery.reconcile(drive_root, snapshot=snapshot):
-                return 0
-            original = utils.file_identity(snapshot[0])
-            if original != utils.file_identity(path.lstat()):
-                return 0
-            # Valid neighbours keep their own maintenance. Only a fully readable
-            # registry authorizes importing another store or certifying recovery.
-            seeded = _seed_cognition_rows({"projects": editable}, cognition)
-            stores = pathlib.Path(drive_root) / "projects"
-            for row, raw in zip(rows, editable):
-                row["cognition"] = raw["cognition"]
-                _maintain_store_marker(stores / row["id"], row)
-            added = _register_legacy_stores(drive_root, data, rows, cognition) if complete else 0
-            if added or seeded:
+        stores, due, legacy = pathlib.Path(drive_root) / "projects", None, False
+        while due is None or due or legacy:  # hold 1 certifies and seeds; hold 2 repairs what the reads found due
+            with _file_write_lock(path):
+                snapshot = recovery.read_primary(path)
+                data = recovery.read_bytes(snapshot[1])
+                recovery.validated_registry(data, identity_only=True, preserve_raw=True)
+                rows, editable = [], []
+                for raw in data["projects"]:
+                    try:
+                        rows.append(_routing_row(raw))
+                    except ValueError:
+                        continue
+                    editable.append(raw)
+                complete = len(rows) == len(data["projects"])
+                if complete and recovery.reconcile(drive_root, snapshot=snapshot):
+                    return 0
+                original = utils.file_identity(snapshot[0])
                 if original != utils.file_identity(path.lstat()):
                     return 0
-                _save(drive_root, data)
-            return added
+                # Valid neighbours keep their own maintenance. Only a fully readable
+                # registry authorizes importing another store or certifying recovery.
+                seeded = _seed_cognition_rows({"projects": editable}, cognition)
+                for row, raw in zip(rows, editable):
+                    row["cognition"] = raw["cognition"]
+                    if row["id"] in (due or ()):
+                        _store_marker_due(stores / row["id"], row, repair=True)
+                added = _register_legacy_stores(drive_root, data, rows, cognition) if complete and legacy else 0
+                if added or seeded:
+                    if original != utils.file_identity(path.lstat()):
+                        return 0
+                    _save(drive_root, data)
+                if due is not None:
+                    return added
+            # Every room's store is read outside the lock: an owner's edit never waits behind this look.
+            due = {row["id"] for row in rows if _store_marker_due(stores / row["id"], row)}
+            taken = {row["chat_id"] for row in rows}  # a shelf whose chat is reserved never registers: no second hold
+            try:  # bindings unreadable now: this pass registers no legacy store and still repairs the markers due
+                legacy = complete and any(project_chat_id(pid) not in taken
+                                          for pid, *_ in unregistered_project_stores(drive_root, rows))
+            except StoreError:
+                legacy = False
     except Exception:
         log.warning("Project registry reconcile failed", exc_info=True)
     return 0
@@ -1420,11 +1305,13 @@ def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
 def _with_dialogue_facts(project: Dict[str, Any], room: Optional[dict],
                          messages: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
     """Room facts over the registry row; with dated ``messages`` (``room_messages.read``) also its newest
-    message's time, or its creation while it has none (a registry row made again today keeps its old time)."""
+    message's time, or its creation while it has none (a registry row made again today keeps its old time), with
+    which of the two it is (``room_messages.dated``): a client says "Last message" or "Created" from that fact."""
+    from ouroboros.room_messages import dated
+
     facts = room or {}
-    dated = {} if messages is None else {"last_message_at": messages.get(int(project.get("chat_id") or 0))
-                                         or str(project.get("created_at") or "")}
-    return {**project, "visible_revision": int(facts.get("revision") or 0), **dated,
+    when = {} if messages is None else dict(zip(("last_message_at", "last_message_source"), dated(project, messages)))
+    return {**project, "visible_revision": int(facts.get("revision") or 0), **when,
             "last_active_at": max(str(project.get("last_active_at") or ""), str(facts.get("activity_at") or ""))}
 
 
@@ -1447,7 +1334,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
 
     out: List[Dict[str, Any]] = []
     cognition = main_cognition()
-    bound = {str(row.get("project_id") or "") for row in _load_bindings(drive_root)["bindings"].values()
+    bound = {str(row.get("project_id") or "") for row in store_bindings.display(drive_root).values()  # a display
              if isinstance(row, dict)}
     addressed = chat_id is not None or project_id is not None
     if chat_id is not None:
@@ -1511,7 +1398,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
             "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project),
             "provenance": project.get("provenance") or "",
             "last_active_at": project.get("last_active_at") or "",
-            **({"last_message_at": project["last_message_at"]} if "last_message_at" in project else {}),
+            **({key: project[key] for key in ("last_message_at", "last_message_source")} if "last_message_at" in project else {}),
             **({"closed": dict(project["closed"])} if "closed" in project else {}),
             "lifecycle": project.get("lifecycle") or PROJECT_ACTIVE,
             "routing_generation": int(project.get("routing_generation") or 0),
@@ -1547,7 +1434,6 @@ __all__ = [
     "project_thread_note_for_task",
     "project_chat_for_task_tree",
     "RoomResolver",
-    "project_id_for_origin",
     "project_task_bindings",
     "task_presentation_snapshot",
     "task_presentation_name",

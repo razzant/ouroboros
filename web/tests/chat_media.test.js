@@ -5,6 +5,7 @@ import test from 'node:test';
 import { documentMessageKey } from '../modules/chat_activity.js';
 import { bindComposerFileTargets, decorateContactSource, fileNames, linksMessageHtml, safeHttpUrl, signInPlace } from '../modules/chat_media.js';
 import { createComposerAttachments } from '../modules/chat_attachments.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
 import { NodeStub, fixture } from './helpers/media_dom.js';
 
@@ -538,20 +539,25 @@ test('copy control is an always-visible icon button that marks the bubble (D12)'
 });
 
 test('stylesheet pins the always-visible copy icon and the timestamp reserve (D12)', () => {
-    // (a) The copy control is anchored bottom-right and PERMANENTLY visible:
-    // a non-zero base opacity, never the old hover-reveal opacity 0.
-    // Offsets are a pixel length or a spacing token (Copy shares its recipe with Reply: `.chat-message-copy,
-    // .chat-message-reply { ... }`, so the visible-at-rest opacity may live in that shared rule).
+    // (a) The copy control is anchored at the bottom corner that ends the bubble's lines (bottom right left to right,
+    // bottom left right to left: owner 27.11, right-to-left variant A) and PERMANENTLY visible: a non-zero base
+    // opacity, never the old hover-reveal opacity 0. Offsets are a pixel length or a spacing token (Copy shares its
+    // recipe with Reply: `.chat-message-copy, .chat-message-reply { ... }`, so the visible-at-rest opacity may live in
+    // that shared rule). A physical side would stay put while the time mirrors.
     const length = String.raw`(?:\d+px|var\(--space-\d\))`;
     assert.match(styleCss, /\.chat-message-copy\s*\{[^}]*position:\s*absolute/);
-    assert.match(styleCss, new RegExp(String.raw`\.chat-message-copy\s*\{[^}]*right:\s*${length}`));
+    for (const control of ['chat-message-copy', 'chat-message-actions']) {
+        assert.match(styleCss, new RegExp(String.raw`\.${control}\s*\{[^}]*inset-inline-end:\s*${length}`));
+        assert.doesNotMatch(styleCss, new RegExp(String.raw`\.${control}\s*\{[^}]*[^-](?:left|right):`));
+    }
     assert.match(styleCss, new RegExp(String.raw`\.chat-message-copy\s*\{[^}]*bottom:\s*${length}`));
     // The fractional part must carry a non-zero digit: 0.0 / .0 are invisible.
     assert.match(styleCss, /\.chat-message-copy(?:,\s*\.chat-message-reply)?\s*\{[^}]*opacity:\s*0?\.\d*[1-9]/);
     assert.doesNotMatch(styleCss, /\.chat-message-copy(?:,\s*\.chat-message-reply)?\s*\{[^}]*opacity:\s*0\s*;/);
-    // (b) has-copy bubbles reserve a right gutter so the timestamp can never
-    // sit under the icon (the structural overlap fix); 0px is no reserve.
-    assert.match(styleCss, new RegExp(String.raw`\.chat-bubble\.has-copy\s+\.msg-time\s*\{[^}]*margin-right:\s*(?:[1-9]\d*px|var\(--space-[1-9]\))`));
+    // (b) has-copy bubbles reserve a gutter at the end of the time's line so the timestamp can never sit under the
+    // icon (the structural overlap fix), on the controls' side in either direction; 0px is no reserve.
+    assert.match(styleCss, new RegExp(String.raw`\.chat-bubble\.has-copy\s+\.msg-time\s*\{[^}]*margin-inline-end:\s*(?:[1-9]\d*px|var\(--space-[1-9]\))`));
+    assert.doesNotMatch(styleCss, /\.chat-bubble\.has-(?:copy|reply)\s+\.msg-time\s*\{[^}]*margin-(?:left|right):/);
 });
 
 test('reset disposes listeners, stops players, clears groups, and destroy is final', () => {
@@ -969,6 +975,36 @@ test('a late HEAD answer for a retired message wires nothing: the fallback ends 
         }
     } finally {
         globalThis.fetch = priorFetch;
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
+// A staged file's remove control as the markup draws it: the shared round button (ui.css .ui-icon-button) holding the
+// shared × glyph, with the accessible name it has always had for its file.
+const removeControls = (html) => [...html.matchAll(/<button\b([^>]*\bdata-attachment-remove="[^"]*"[^>]*)>([\s\S]*?)<\/button>/g)]
+    .map(([, attrs, inner]) => ({ round: /\bclass="(?:[^"]*\s)?ui-icon-button[\s"]/.test(attrs), glyph: inner.trim() === SHELL_ICONS.close,
+        name: attrs.match(/\baria-label="([^"]*)"/)?.[1] || '' }));
+
+test('a staged file is removed by the shared × in the shared round button, named for its file', () => {
+    // The scanner sees the old typed × in a private button, and the shared glyph however the markup breaks its lines.
+    assert.deepEqual(removeControls('<button class="attach-remove" type="button" aria-label="Remove attachment a.md" '
+        + 'data-attachment-remove="1">×</button>'), [{ round: false, glyph: false, name: 'Remove attachment a.md' }]);
+    assert.deepEqual(removeControls(`<button class="ui-icon-button attach-remove" type="button" aria-label="Remove attachment a.md"
+        data-attachment-remove="1">
+            ${SHELL_ICONS.close}
+        </button>`), [{ round: true, glyph: true, name: 'Remove attachment a.md' }]);
+    const fx = fixture();
+    try {
+        const parts = Object.fromEntries(['preview', 'attachBtn', 'fileInput', 'input'].map((key) => [key, new NodeStub('div', fx.tracker)]));
+        const composer = createComposerAttachments({ ...parts, onLayout() {}, showToast() {} });
+        composer.stage([new File(['x'], 'plan "draft".md', { type: 'text/markdown' }), new File(['x'], 'b.pdf', { type: 'application/pdf' })]);
+        assert.deepEqual(removeControls(parts.preview.innerHTML), [
+            { round: true, glyph: true, name: 'Remove attachment plan &quot;draft&quot;.md' },
+            { round: true, glyph: true, name: 'Remove attachment b.pdf' }]);
+        assert.doesNotMatch(parts.preview.innerHTML, />\s*×\s*</, 'no typed × beside a staged file');
+        composer.destroy();
+    } finally {
         fx.controller.destroy();
         fx.restore();
     }

@@ -615,7 +615,7 @@ def test_a_tree_without_the_dialogue_store_gets_its_rows_back_at_the_restart_exi
     assert "a reply only the store holds" in (root / "logs" / "chat.jsonl").read_text(encoding="utf-8")
     assert store.probe(root)[0] == "present" and store_switch.read_switch_intent(root) is None
     monkeypatch.setattr(store_switch, "switch_needs", lambda *_: dict.fromkeys(("facts", "money", "handles", "dialogue"), False))
-    assert store_switch.switch_at_restart(root, root, _census()) == {"status": "no_intent"}, "a tree that reads both"
+    assert store_switch.switch_at_restart(root, root, _census())["status"] == "no_intent", "a tree that reads both"
 
 
 @pytest.mark.parametrize("cleanup, blocker", [
