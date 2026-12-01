@@ -180,7 +180,8 @@ class _Call:
             for task in done:
                 await task
         finally:
-            self.consume_revisit()
+            self.attention.revisit_at = None
+            self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
             await self.close_preparation()
             self.timing("offer_idle")  # teardown is no longer waiting for a turn
             # A resume never cancels tools. Actual call teardown owns and joins
@@ -415,10 +416,6 @@ class _Call:
                 pointer["_requested_look"] = True
             self.pending_offers = [row for row in self.pending_offers if not row.get("_canonical")] + [pointer]
 
-    def consume_revisit(self):
-        self.attention.revisit_at = None
-        self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
-
     async def context_update(self, rows, *, request=False):
         # Mailbox and peer rows are already canonical on the host. Check the
         # resulting fit before adding them to this connection; a refit includes
@@ -477,11 +474,9 @@ class _Call:
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
 
     async def prepare_after_answer(self, prepare):
-        """An engine whose live updates cannot carry the model's own words (Gemini) seals a candidate's fit only once the
-        answer in flight is history: sealed before it, that answer would reach the candidate as the person's words (E3)."""
-        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
-                self.response_open or self.pending_spoken or self.spoken_rows or self.unheard() or self.rows.qsize()):
-            await asyncio.sleep(.01)  # its answer is spoken and written; the staleness check stays the net after the seal
+        """Gemini cannot take a late answer as its own words (E3): a candidate seals once the answer in flight is a row."""
+        while not getattr(self.session, 'context_updates_carry_model_role', True) and (self.rows.qsize() or {'response_open', 'pending_spoken', 'unheard'} & set(self.quiet_blockers())):
+            await asyncio.sleep(.01)  # the staleness check (one refit per renewal) stays the net after the seal
         return await prepare(self.preparing_options)
 
     async def take_languages(self, languages):

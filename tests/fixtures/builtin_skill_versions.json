@@ -20,8 +20,8 @@
   "version": "0.1.19"
  },
  "live_conversation": {
-  "content_hash": "7b57a0e563bc3d16250673bd6b19042be998b64d0717868dd522b93ef3133ce6",
-  "version": "0.1.49"
+  "content_hash": "2ebdb2ad3beeb844d5f64df362ef78443ca8573f1ad638cfeb941c774a281c06",
+  "version": "0.1.50"
  },
  "openai_realtime": {
   "content_hash": "c37e3dc51be8c4629ea900686ef887751104f25a329836e64309df424af39597",
