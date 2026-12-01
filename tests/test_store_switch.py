@@ -964,6 +964,24 @@ def test_the_seam_exports_the_bindings_before_the_store_retires_and_the_return_m
     assert list(store_bindings.projection(switch_root)) == ["t1", "older"] and not legacy.exists()
 
 
+def test_a_seam_refused_after_its_bindings_step_owes_no_return_at_the_next_boot(switch_root, target_repo, monkeypatch):
+    """The seam exported the bindings, then its store hand-off was refused: the abandonment withdraws the file and
+    marks the step, so the next ordinary boot imports nothing owed and the map reads (a switch that completed still
+    owes its return: the test below)."""
+    from ouroboros import projects_registry, store_bindings
+
+    repo, old, _new = target_repo
+    projects_registry.bind_task_to_project(switch_root, "t1", "alpha", origin={"absent": "system"})
+    intent(switch_root, old)
+    monkeypatch.setattr(store_switch, "_hand_off_stores", lambda _root: "OperationalError: database is locked")
+    assert store_switch.run_switch_seam(switch_root, repo_dir=repo, owner=Owner(repo))["status"] != "switched"
+    assert receipt(switch_root)["steps"]["bindings"]["status"] == "abandoned"
+    assert not store_bindings.legacy_path(switch_root).exists()
+    store_bindings.forget(switch_root)
+    assert store_bindings.import_legacy(switch_root)["state"] in ("none", "done")
+    assert list(store_bindings.projection(switch_root)) == ["t1"] and not store_bindings.owed_notice(switch_root)
+
+
 def test_a_missing_return_after_the_store_retired_stays_unavailable(switch_root, target_repo):
     """The switch receipt expects the bindings file back; a rebuilt store never publishes an empty table over it."""
     from ouroboros import projects_registry, store_bindings, store_import

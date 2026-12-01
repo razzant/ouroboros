@@ -616,6 +616,8 @@ def _abandon(root: pathlib.Path, receipt: Dict[str, Any]) -> Dict[str, Any]:
                 txn.set_meta("export", {"status": "abandoned", "at": utc_now_iso(), **absorbed})
                 restored.setdefault("facts", []).append(str(drive))
     _abandon_bindings(root, True)  # a no-op without this body's export
+    if isinstance(receipt["steps"].get("bindings"), dict):  # withdrawn: no return of it is owed at the next boot
+        receipt["steps"]["bindings"]["status"] = "abandoned"
     receipt["abandonment"] = {"status": "completed", "at": utc_now_iso(), **restored}
     _write_receipt(root, receipt)
     return restored

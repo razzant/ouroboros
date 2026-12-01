@@ -478,9 +478,11 @@ def _expected_export(root: pathlib.Path, state: Dict[str, Any]) -> Optional[Dict
         return state["export"] if state["export"].get("status") == "completed" else None
     from ouroboros.utils import read_json_dict
 
-    step = ((read_json_dict(root / "state" / "switch_receipt.json") or {}).get("steps") or {}).get("bindings")
+    switch = read_json_dict(root / "state" / "switch_receipt.json") or {}
+    step = (switch.get("steps") or {}).get("bindings")
     merged = (state["import"] or {}).get("merged_exports") or []
-    if isinstance(step, dict) and step.get("status") == "completed" and step.get("sha256") not in merged:
+    if (isinstance(step, dict) and step.get("status") == "completed" and step.get("sha256") not in merged
+            and (switch.get("abandonment") or {}).get("status") != "completed"):  # an abandoned switch owes nothing
         return {**step, "retired_store": True}
     return None
 
