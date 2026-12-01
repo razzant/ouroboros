@@ -319,6 +319,92 @@ def test_a_sealed_page_never_silently_omits_a_founding_message_while_the_binding
     heal_bindings(root)
 
 
+def _traced(monkeypatch):
+    """Every statement the store's transactions run while patched (``store.open_store``)."""
+    import contextlib
+
+    seen, real = [], store.open_store
+
+    @contextlib.contextmanager
+    def traced(*args, **kwargs):
+        with real(*args, **kwargs) as txn:
+            txn.conn.set_trace_callback(seen.append)
+            try:
+                yield txn
+            finally:
+                txn.conn.set_trace_callback(None)
+
+    monkeypatch.setattr(store, "open_store", traced)
+    return seen
+
+
+def test_one_bind_runs_the_same_statements_over_ten_rows_as_over_thousands(tmp_path, monkeypatch):
+    """The bind's cost is flat in the bindings it does not touch: one keyed read, one write, the two meta keys,
+    whatever the table holds (never a whole-map read or rewrite)."""
+    import re
+
+    from tests._bindings import save_bindings
+
+    shapes = []
+    for count in (10, 2000):
+        root = tmp_path / str(count)
+        registry.create_project(root, "alpha", name="alpha")  # the registry first: a binding row is its evidence
+        save_bindings(root, {"bindings": {f"seed-{i}": _row(f"seed-{i}", origin_absent="system") for i in range(count)}})
+        with monkeypatch.context() as scoped:
+            seen = _traced(scoped)
+            registry.bind_task_to_project(root, "fresh", "alpha", origin={"absent": "system"})
+        shapes.append([re.sub(r"'[^']*'|\b\d+\b", "?", statement) for statement in seen])
+        sb.forget(root)
+    assert shapes[0] == shapes[1], "the same statements over 10 and 2,000 rows"
+    assert not any("FROM task_bindings b" in shape and "WHERE" not in shape for shape in shapes[1]), shapes[1]
+
+
+def test_a_bind_commits_inside_the_registry_hold_a_deletion_waits_for(root, monkeypatch):
+    """Deletion is linearized with a bind: a deletion that begins while a bind is inside its store transaction waits
+    for that commit (the registry writer lock spans it), and a store held by another writer fails the bind typed
+    within the registry's own budget, never after the store's 10 s wait."""
+    import threading
+    import time
+
+    registry.create_project(root, "alpha", name="alpha")
+    inside, release, real = threading.Event(), threading.Event(), sb._put
+
+    def paused(*args, **kwargs):
+        inside.set()
+        assert release.wait(30)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sb, "_put", paused)
+    binder = threading.Thread(target=registry.bind_task_to_project, args=(root, "t1", "alpha"),
+                              kwargs={"origin": {"absent": "system"}})
+    binder.start()
+    assert inside.wait(30)
+    deletion = threading.Thread(target=registry.begin_project_deletion, args=(root, "alpha"))
+    deletion.start()
+    deletion.join(1.0)
+    assert deletion.is_alive(), "a deletion never runs while a bind is inside its store transaction"
+    release.set()
+    binder.join(30)
+    deletion.join(30)
+    assert not binder.is_alive() and not deletion.is_alive()
+    assert registry.project_binding_for_task(root, "t1", strict=True)["project_id"] == "alpha"
+    monkeypatch.setattr(sb, "_put", real)
+    registry.create_project(root, "beta", name="beta")
+    import sqlite3
+
+    holder = sqlite3.connect(store.store_path(root), timeout=0, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")  # another writer holds the store
+    try:
+        started = time.monotonic()
+        with pytest.raises(Exception) as caught:
+            registry.bind_task_to_project(root, "t2", "beta", origin={"absent": "system"})
+        assert time.monotonic() - started < store.STORE_WAIT_SEC, "the bind waited no longer than the registry budget"
+        assert isinstance(caught.value, store.StoreError) or "busy" in str(caught.value).lower(), caught.value
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+
 def test_room_rows_and_supplied_rows_carry_their_copies(root):
     _bind(root, _row("a", chat=101, ref=_ref(client="ca"), text="for room a"))
     _bind(root, _row("b", chat=202, ref=_ref(client="cb"), text="for room b"))
