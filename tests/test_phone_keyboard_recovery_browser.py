@@ -1110,6 +1110,141 @@ def test_back_to_reading_and_scroll_down_shown_together_each_take_their_own_pres
     assert both['down']['right'] <= both['back']['left'] + 0.5 or both['back']['right'] <= both['down']['left'] + 0.5, both
 
 
+DICTATED = 'Dictated words waiting for the owner.'
+# A dictation's offer delivered through the production voice component (voice_controls.js bindVoiceControls), as review
+# Astra's flow delivers it: a stand-in engine whose transcription lands after the draft changed, so the component shows
+# its own offer above the composer (Insert, Copy, Discard); the composer's insertAtCursor stands in for composer.js's
+# (the words at the caret). Each call delivers one offer, replacing a waiting one.
+OFFER = """async ({id, text}) => {
+    if (!window.__offer) {
+        const {bindVoiceControls} = await import('./modules/voice_controls.js');
+        const input = document.getElementById(id), slot = document.createElement('span');
+        slot.hidden = true;  // the stand-in's mic slot: no engine runs here, so it shows nothing
+        input.closest('.chat-input-wrap').append(slot);
+        let deliver = null;
+        bindVoiceControls({composer: {input, voiceSlot: slot, insertAtCursor: words => {
+                input.setRangeText(words, input.selectionStart, input.selectionEnd, 'end');
+                input.dispatchEvent(new Event('input', {bubbles: true}));
+            }},
+            speech: {selected: () => ({available: false}), onChange: () => () => {}},
+            makeDictation: options => { deliver = options.onTranscript; return {destroy() {}}; }});
+        window.__offer = words => deliver({kind: 'offer', text: words});
+    }
+    window.__offer(text);
+}"""
+# With or without an offer waiting: its box and each of its actions with what a press at its centre meets; Back to
+# reading and ↓, whether drawn, whether their centre lies under the offer and what a press there meets.
+OFFER_PRESS = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const offer = wrap.querySelector('.voice-offer'), back = wrap.querySelector('.rw-back');
+    const down = area.querySelector('.chat-scroll-bottom-btn'), o = offer?.getBoundingClientRect();
+    const at = el => { const r = el.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        const hit = document.elementFromPoint(x, y);
+        return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, own: Boolean(hit && el.contains(hit)),
+            inOffer: Boolean(hit && offer?.contains(hit)), under: Boolean(o) && x > o.left && x < o.right && y > o.top && y < o.bottom,
+            hitBy: hit ? (hit.closest('button')?.getAttribute('aria-label') || hit.className) : null}; };
+    const drawn = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden'
+        && getComputedStyle(el).pointerEvents !== 'none';
+    return {dir: getComputedStyle(area).direction, kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        offer: o ? {left: o.left, right: o.right, top: o.top, bottom: o.bottom} : null,
+        actions: offer ? [...offer.querySelectorAll('.voice-offer-actions button')].map(at) : [],
+        back: {...at(back), drawn: drawn(back)}, down: {...at(down), drawn: drawn(down)}};
+}"""
+
+
+def work_row_room(ui, *, width, height, visible, staged, direction):
+    """Main at a work's passage through a finger's press on its row in the work list (Back to reading shown), then a
+    draft typed with the keyboard up at ``visible`` px; ``staged``: a reply and four files as well (review Astra's flow)."""
+    from tests import test_room_work_browser as rw
+    page = ui['new_page'](viewport={'width': width, 'height': height}, has_touch=True, is_mobile=True)
+    page.add_init_script(VIEWPORT)
+    history = [*rw.reading(12), rw.progress('rw-live', 'Comparing the cited pages.', 20), *rw.reading(5, 30)]
+    for index, row in enumerate(history):
+        row['row_address'] = f"row:1@{row['ts']}#{index:012x}"  # a saved row's address: its Reply needs it
+    transport = rw.Transport(page, history={1: history}, activities=[rw.activity('rw-live')])
+    rw.open_app({**ui, 'page': page}, transport, theme='light')
+    page.wait_for_selector('#chat-messages .chat-bubble')
+    page.evaluate('h => window.__viewport(h)', height)
+    rw.wait_facts(page, 'main', lambda f: not f['disabled'], 'the work list ready')
+    page.locator('#chat-messages').evaluate('f => { f.scrollTop = f.scrollHeight * 0.4; }')
+    still(page)
+    rw.trigger(page).tap()
+    rw.row_main(page, 'rw-live').tap()
+    rw.wait_facts(page, 'main', lambda f: f['surfaceHidden'] and f['back'], 'Back to reading after a press on the row')
+    page.evaluate("d => { document.documentElement.dir = d; }", direction)  # what i18n.js does for a right-to-left language
+    field = page.locator('#chat-input')
+    if staged:
+        stage_reply(page, 'chat-input')
+        page.locator('#chat-input-area input[type=file]').set_input_files(
+            [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    return page, field
+
+
+def offer_press(page, field, label):
+    """A new offer, then a finger's tap at the centre of its ``label`` action: what the click reached (trusted or not),
+    the draft after it, whether an offer still waits and what the page copied."""
+    field.focus()
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    page.evaluate(OFFER, {'id': 'chat-input', 'text': DICTATED})
+    still(page)
+    box = page.locator(f'#chat-input-area .voice-offer button[aria-label="{label}"]').bounding_box()
+    page.evaluate("""() => { window.__press = null; window.addEventListener('click', e => { window.__press = {
+        trusted: e.isTrusted, label: e.target.closest('button')?.getAttribute('aria-label') ?? String(e.target.className)}; },
+        {once: true, capture: true}); }""")
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.wait_for_function('window.__press')
+    still(page)
+    return page.evaluate("""() => ({...window.__press, draft: document.getElementById('chat-input').value,
+        waiting: Boolean(document.querySelector('#chat-input-area .voice-offer')), copied: window.__copied || []})""")
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+@pytest.mark.parametrize('case', [(1180, 820, 295, True), (390, 844, 508, False)],
+                         ids=['docked-1180x295-reply-files', 'stack-390x508'])
+def test_a_waiting_dictation_offer_takes_its_own_presses_beside_back_to_reading(shell_ui, case, direction):
+    """A dictation's offer waits above the composer while Back to reading is shown (a press on a work row left a
+    passage), on a tablet typing at 295 px with a reply and files and on a phone at 508 px, either writing direction
+    (round 4, Refs #4677). The offer stands at the composer's end and, while its choice waits, above Back to reading and
+    ↓ where they meet: a finger's tap on Insert, Copy and Discard each reaches that action (Insert puts the words in the
+    draft, Copy copies them, Discard leaves the draft), Back to reading and ↓ take their own press where the offer does
+    not lie over them, and both take it again once the offer has closed. Before, Back to reading lay over Insert and Copy
+    right to left on the tablet and in either direction on the phone, and ↓ over Discard left to right on both."""
+    width, height, visible, staged = case
+    page, field = work_row_room(shell_ui, width=width, height=height, visible=visible, staged=staged, direction=direction)
+    page.evaluate(OFFER, {'id': 'chat-input', 'text': DICTATED})
+    still(page)
+    name = f'offer-{width}x{visible}-{direction}-{shell_ui["engine"]}'
+    waiting = page.evaluate(OFFER_PRESS, 'chat-input')
+    facts(name, waiting)
+    assert waiting['dir'] == direction and waiting['offer'] and waiting['back']['drawn'], waiting
+    draft = field.input_value()
+    for label in ('Insert', 'Discard dictated text', 'Copy'):  # Copy last: its "Copied." notice stands over the room
+        press = offer_press(page, field, label)
+        facts(f'{name}-{label.split()[0].lower()}', press)
+        assert press['trusted'] and press['label'] == label and not press['waiting'], (label, press)
+        if label == 'Insert':
+            assert DICTATED in press['draft'] and press['draft'] != draft, press
+            draft = press['draft']
+        else:
+            assert press['draft'] == draft, (label, press)
+        if label == 'Copy':
+            assert press['copied'][-1:] == [DICTATED], press
+    for control in ('back', 'down'):  # while the offer waited
+        seen = waiting[control]
+        assert not seen['drawn'] or (seen['inOffer'] if seen['under'] else seen['own']), (control, waiting)
+    page.wait_for_function("() => !document.querySelector('.toast')")  # the notice's own time (toast.js, 6 s)
+    still(page)
+    closed = page.evaluate(OFFER_PRESS, 'chat-input')
+    facts(f'{name}-closed', closed)
+    assert closed['offer'] is None and closed['back']['drawn'] and closed['back']['own'], closed
+    assert not closed['down']['drawn'] or closed['down']['own'], closed
+
+
 # The sidebar scrolled to its end (the column, or its Projects list where that is the one scroller): its height, the
 # keyboard, its foot's places and its last Project row, each with whether a press at its middle in sight reaches it.
 SIDEBAR_END = """visible => {

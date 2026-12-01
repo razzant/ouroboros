@@ -5238,12 +5238,14 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 }
 .chat-voice-slot[data-voice-state="permission"] .voice-dot { opacity: 0.4; }
 /* Dictated words whose draft changed meanwhile wait above the composer as a float sheet until the owner puts them in,
-   copies or discards them; the draft below stays as it is. */
+   copies or discards them; the draft below stays as it is. The sheet stands at the composer's end, as ↓ does, in either
+   writing direction, and above Back to reading and ↓ (6) where they meet: it exists only while its choice waits
+   (voice_controls.js), so Insert, Copy and Discard take their own press, and those two take theirs again once it closes. */
 .voice-offer {
     position: absolute;
-    right: 0;
+    inset-inline-end: 0;
     bottom: calc(100% + var(--space-2));
-    z-index: 5;
+    z-index: 7;
     box-sizing: border-box;
     width: min(100%, 420px);
     padding: var(--space-3);
@@ -9488,7 +9490,7 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { inset-inline-start: var(--staged-frame-inline, 0px); }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer {
-    right: var(--staged-frame-inline, 0px);
+    inset-inline-end: var(--staged-frame-inline, 0px);
     width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
 }
 
