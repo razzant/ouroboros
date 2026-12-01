@@ -1060,6 +1060,56 @@ def test_what_floats_above_a_typing_composer_shows_only_where_the_band_under_the
             assert not seen['keyboard'] and seen['kind'] is None and seen['place']['drawn'], (control, seen)
 
 
+# ↓ and Back to reading shown together (a navigation left a passage and the feed is off its newest row): each one's box
+# and what a press at its centre meets.
+BOTH = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), wrap = area.querySelector('.chat-input-wrap');
+    const down = area.querySelector('.chat-scroll-bottom-btn'), back = wrap.querySelector('.rw-back');
+    const hidden = back.hidden, visible = down.classList.contains('visible');
+    back.hidden = false;
+    down.classList.add('visible');
+    const press = el => { const r = el.getBoundingClientRect(), hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, own: Boolean(hit && el.contains(hit)),
+            hitBy: hit ? (hit.getAttribute('aria-label') || hit.className) : null}; };
+    const out = {dir: getComputedStyle(area).direction, kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        down: press(down), back: press(back)};
+    back.hidden = hidden;
+    down.classList.toggle('visible', visible);
+    return out;
+}"""
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+@pytest.mark.parametrize('case', [('docked', 1180, 820, 295, True), ('stack', 390, 844, 508, False)],
+                         ids=['docked-1180x295-reply', 'stack-390x508'])
+def test_back_to_reading_and_scroll_down_shown_together_each_take_their_own_press(shell_ui, case, direction):
+    """Back to reading stands at the composer's start and ↓ at its end, in either writing direction (round 3): shown
+    together, neither lies over the other and each takes its own press, in a short room (a tablet at 295 px with a reply
+    and files) and a roomy one (a phone at 508 px). Right to left, Back to reading stood at the physical left, over ↓."""
+    layout, width, height, visible, reply = case
+    if layout == 'docked':
+        page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
+                                            addressed=reply)
+    else:
+        page, field, field_id = loaded_browser_room(shell_ui, False, [LONG_LINE] * 12, width=width, height=height,
+                                                    addressed=reply)
+    page.evaluate("d => { document.documentElement.dir = d; }", direction)  # what i18n.js does for a right-to-left language
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    both = page.evaluate(BOTH, field_id)
+    facts(f'both-{layout}-{width}x{visible}-{direction}-{shell_ui["engine"]}', both)
+    assert both['dir'] == direction and both['down']['own'] and both['back']['own'], both
+    assert both['down']['right'] <= both['back']['left'] + 0.5 or both['back']['right'] <= both['down']['left'] + 0.5, both
+
+
 # The sidebar scrolled to its end (the column, or its Projects list where that is the one scroller): its height, the
 # keyboard, its foot's places and its last Project row, each with whether a press at its middle in sight reaches it.
 SIDEBAR_END = """visible => {
