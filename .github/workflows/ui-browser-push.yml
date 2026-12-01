@@ -1,0 +1,167 @@
+# One-off replacement on the QA branch only. Never merge this file into product.
+name: UI ordinary subset (PR 4652)
+run-name: PARTIAL BY DESIGN - PR 4652 ordinary browser checks
+
+'on':
+  workflow_dispatch:
+    inputs:
+      diagnostic:
+        description: 'ordinary-pr4652- followed by the approved allowlist.json SHA-256'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # Bind to the final reviewed public product commit, NOT the QA workflow commit.
+  PRODUCT_SHA: '55c1868bd73ab5052c56b1ffa398c5151431b044'
+  DIAGNOSTIC: ${{ inputs.diagnostic }}
+
+jobs:
+  plan:
+    name: Ordinary scope and shard plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/qa/pr4652
+          persist-credentials: false
+      - name: Freeze the approved scope
+        id: plan
+        run: python3 -I -S .github/qa/pr4652/ordinary_browser.py plan "$RUNNER_TEMP/pr4652-plan"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ordinary-pr4652-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr4652-plan/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  shard:
+    name: Ordinary browser shard ${{ matrix.index }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 195
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      SHARD: ${{ matrix.index }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: _qa_carrier
+          sparse-checkout: .github/qa/pr4652
+          persist-credentials: false
+      - name: Retain only the carrier outside the product tree
+        run: cp -R _qa_carrier/.github/qa/pr4652 "$RUNNER_TEMP/pr4652-carrier" && mv _qa_carrier "$RUNNER_TEMP/pr4652-carrier-checkout"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the clean product checkout and its approved paths
+        id: selection
+        run: python3 -I -S "$RUNNER_TEMP/pr4652-carrier/ordinary_browser.py" verify "$SHARD"
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install digest-pinned Caddy for separate UI
+        if: ${{ steps.selection.outputs.caddy == 'true' }}
+        id: caddy
+        timeout-minutes: 5
+        env:
+          CADDY_VERSION: '2.11.7'
+          CADDY_SHA256: '727b91701a392de6ebc5027509f548bf39979e5216340d0faed8fa5e69c84f8b'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/caddy.tar.gz"
+          tool_dir="$RUNNER_TEMP/pr4652-caddy"
+          curl --fail --location --silent --show-error --retry 1 --max-time 60 \
+            "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_amd64.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$CADDY_SHA256" "$archive" | sha256sum --check --status
+          mkdir "$tool_dir"
+          tar -xzf "$archive" -C "$tool_dir" caddy
+          "$tool_dir/caddy" version | grep -F "v$CADDY_VERSION "
+          printf 'path=%s\n' "$tool_dir/caddy" >> "$GITHUB_OUTPUT"
+      - name: Install locked Chromium, WebKit and pinned browser tools runtime
+        id: browsers
+        timeout-minutes: 70
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node --pinned-chromium chromium webkit
+      - name: Permit the pinned Chromium sandbox on this hosted Ubuntu runner
+        id: sandbox
+        run: |
+          if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Run only the approved ordinary browser shard
+        id: tests
+        timeout-minutes: 90
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          SEPARATE_UI_CADDY: ${{ steps.caddy.outputs.path }}
+        run: python -I -S "$RUNNER_TEMP/pr4652-carrier/ordinary_browser.py" run "$SHARD" "$RUNNER_TEMP/pr4652-private"
+      - name: Project scope and outcomes (no raw test streams)
+        if: ${{ !cancelled() }}
+        env:
+          TEST_STEP: ${{ steps.tests.outcome }}
+          SETUP_STEP: ${{ steps.python.outcome }}
+          CADDY_STEP: ${{ steps.caddy.outcome }}
+          BROWSER_STEP: ${{ steps.browsers.outcome }}
+          SANDBOX_STEP: ${{ steps.sandbox.outcome }}
+        run: >-
+          python3 -I -S "$RUNNER_TEMP/pr4652-carrier/ordinary_browser.py"
+          report "$SHARD" "$RUNNER_TEMP/pr4652-private" "$RUNNER_TEMP/pr4652-public"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ordinary-pr4652-shard-${{ matrix.index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr4652-public/shard.json
+          if-no-files-found: error
+          retention-days: 7
+
+  reconcile:
+    name: Reconcile ordinary coverage (never full-lane proof)
+    if: ${{ !cancelled() }}
+    needs: [plan, shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/qa/pr4652
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ordinary-pr4652-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr4652-proof
+      - name: Reconcile this attempt, including missing shards
+        if: ${{ !cancelled() }}
+        env:
+          PLAN_JOB: ${{ needs.plan.result }}
+          SHARD_JOB: ${{ needs.shard.result }}
+        run: >-
+          python3 -I -S .github/qa/pr4652/ordinary_browser.py
+          reconcile "$RUNNER_TEMP/pr4652-proof" "$RUNNER_TEMP/pr4652-final"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ordinary-pr4652-reconciliation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr4652-final/reconciliation.json
+          if-no-files-found: error
+          retention-days: 7
