@@ -1,0 +1,96 @@
+name: Focused saved-work Resume check
+on:
+  push:
+    branches: ['ci/verify-saved-work-f0299c1ea9cc']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PRODUCT: 'f0299c1ea9cc83f5dc2bc431983a81e59473ba2d'
+      BASE: '6265cda1f6c6b4fc1771f8b8e4327de0377b8f8b'
+      TREE: 'c9f52c3ee4688ebab683990f2c2b41fcd548e10e'
+      MOD: tests/test_successor_start_choice.py
+      WITNESS: test_a_worked_continue_returns_from_its_saved_place_past_only_its_chosen_start
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Pin product, parent and independent QA overlay
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          test "$(git rev-parse "$PRODUCT^{tree}")" = "$TREE"
+          git checkout --detach "$PRODUCT"
+          echo "Testing $PRODUCT ($TREE) against $BASE; QA $GITHUB_SHA"
+      - uses: ./.github/actions/setup-python-env
+        id: setup
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Unmodified parent must refuse both individual returns for the original reason
+        run: |
+          set -eu
+          git worktree add --detach "$RUNNER_TEMP/before" "$BASE"
+          git show "$PRODUCT:$MOD" > "$RUNNER_TEMP/before/$MOD"
+          cd "$RUNNER_TEMP/before"
+          # Identical recovery setup and Resume calls; assert the parent's typed refusal directly.
+          # The HTTP error body has no `ok` field, so a KeyError in a positive test is not evidence.
+          cat >> "$MOD" <<'PY'
+
+          @pytest.mark.parametrize('door', ['owner', 'mind'])
+          def test_parent_return_control(tmp_path, monkeypatch, door):
+              from ouroboros.work_stop import hold_fact
+              workers, successor, _choice = _chosen_then_stopped(tmp_path, monkeypatch)
+              before = dict(hold_fact(_queued_row(workers, successor)))
+              decisions = _decisions(tmp_path)
+              answer = _resume(door, selected=successor)
+              assert answer.get('error') == 'predecessor_writers_unsettled', answer
+              assert not answer.get('ok') and not answer.get('acceptable_unknown'), answer
+              assert hold_fact(_queued_row(workers, successor)) == before
+              assert _decisions(tmp_path) == decisions
+          PY
+          python -m pytest -o addopts= -vv --tb=short --junitxml="$RUNNER_TEMP/before.xml" "$MOD::test_parent_return_control[owner]" "$MOD::test_parent_return_control[mind]"
+      - name: Return the saved test task, then exercise neighbouring controls
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          python -m pytest -o addopts= -q --tb=short --junitxml="$RUNNER_TEMP/after.xml" \
+            "$MOD" tests/test_resume_hold_exits.py tests/test_mind_controls.py tests/test_saved_pause_conservation.py \
+            tests/test_continue_resume_writer_wait.py::test_a_paused_admitted_continue_names_only_its_own_start \
+            tests/test_continue_resume_writer_wait.py::test_an_unknown_outcome_is_not_a_writer_wait \
+            tests/test_restart_saved_work.py::test_quit_keeps_running_work_and_all_accepted_queue_held_for_resume \
+            tests/test_working_recovery_admission.py::test_saved_accepted_work_returns_through_real_assignment \
+            tests/test_docs_sync.py::test_resident_docs_residue_only_shrinks
+      - name: Verify the two named passes and report coverage
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, xml.etree.ElementTree as ET
+          rows = ET.parse(pathlib.Path(os.environ['RUNNER_TEMP']) / 'after.xml').findall('.//testcase')
+          names = {os.environ['WITNESS'] + '[' + d + ']' for d in ('owner','mind')}
+          for n in sorted(names):
+              case, = [r for r in rows if r.get('name') == n and r.get('classname','').endswith('test_successor_start_choice')]
+              assert all(case.find(tag) is None for tag in ('skipped','error','failure')), case.attrib
+              print('PASS',n)
+          print('Selected rows:',len(rows))
+          PY
+      - name: Check size once against the tested parent
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          # This is an explicit base-to-product comparison, independent of the push that transported the overlay.
+          env -u GITHUB_EVENT_NAME OURO_SIZE_RATCHET_BASE_REF="$BASE" python -m pytest -o addopts= -q -m size_ratchet --tb=short --junitxml="$RUNNER_TEMP/size.xml" tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py tests/test_smoke.py
+      - name: Retain exact JUnit reports
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: saved-work-reports
+          path: |
+            ${{ runner.temp }}/before.xml
+            ${{ runner.temp }}/after.xml
+            ${{ runner.temp }}/size.xml
+          if-no-files-found: error
+          retention-days: 14
