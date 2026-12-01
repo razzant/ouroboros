@@ -813,3 +813,26 @@ def test_a_displaced_row_with_a_full_identity_never_takes_another_rows_files_by_
     assert text.count("read_file(root='artifact_store', path='attachments/") == 2
     store = task_artifact_dir_path(tmp_path, "birth-exact") / "attachments"
     assert sorted(path.read_bytes() for path in store.iterdir()) == [b"other", b"third"]
+
+
+def test_an_absence_is_never_claimed_beside_a_coverage_gap():
+    """A gap says the coverage is unknown: no "No words ... recorded" beside it; without one the marker stands."""
+    assert "No words of my human are recorded" in ow.render_owner_words([], ow.NOT_RECORDED, audience="reviewer")
+    text = ow.render_owner_words([], ow.NOT_RECORDED, audience="reviewer", gaps=["[Host fact: a room could not be read]"])
+    assert "No words of my human" not in text and "could not be read" in text
+
+
+def test_a_damaged_binding_copy_makes_the_words_unknown_never_absent(tmp_path):
+    from ouroboros import store
+    from ouroboros.store import StoreError
+
+    text = "Build the fictional kiln log"
+    ref = build_owner_message_ref(chat_id=1, client_message_id="o-kiln", ts="2026-12-01T00:00:00+00:00", text=text)
+    save_bindings(tmp_path, {"bindings": {"kiln": {"task_id": "kiln", "project_id": "alpha", "project_chat_id": 7,
+                                                   "bound_at": "2026-12-01T00:00:01Z", "source_ref": ref, "source_text": text}}})
+    record = {"id": "kiln", "root_task_id": "kiln"}
+    ow.task_owner_words(tmp_path, "kiln", task=record)  # readable: no raise
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE binding_texts SET text=x'ff'")
+    with pytest.raises(StoreError, match="missing or damaged"):
+        ow.task_owner_words(tmp_path, "kiln", task=record)

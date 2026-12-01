@@ -62,6 +62,7 @@ _STATEMENTS = (
 SCHEMA = "".join(statement + ";\n" for statement in _STATEMENTS)
 _COLUMNS = ("project_chat_id", "text_digest")
 _SLIM = ("task_id", "first_seq", "seq", "facts")
+COPY_UNREADABLE = "source_text_unreadable"  # on a content reader's row: its retained copy is missing or damaged
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _HELD: Dict[str, Tuple[Any, str, int, Dict[str, Any]]] = {}  # root -> (store file, epoch, seq, the slim map then)
 _HELD_LOCK = threading.Lock()
@@ -224,7 +225,10 @@ class _Rows:
         out = []
         for record in self.tuples():
             task_id, value, digest = str(record[0]), json.loads(record[3]), record[4]
-            text = _decoded(record[5], record[6]) if digest and record[5] in ("text", "blob") else None
+            try:
+                text = _decoded(record[5], record[6]) if digest and record[5] in ("text", "blob") else None
+            except ValueError:  # bytes no surrogatepass decoding gives back: this row's copy, not the read, is damaged
+                text = None
             intact = not digest or (text is not None and text_digest(text) == digest)
             out.append((task_id, _joined(value, text) if digest and intact else value, intact))
         return out
@@ -239,21 +243,27 @@ def _read(root: Any, where: str, params: Tuple[Any, ...] = ()) -> "_Rows":
         return _Rows(txn, where, params, texts=True)
 
 
+def _marked(row: Any, intact: bool) -> Any:
+    """A content reader's row: one whose retained copy is missing or damaged says so (``COPY_UNREADABLE``), so its
+    words read as a named gap, never as absent; the store holds no such key."""
+    return {**row, COPY_UNREADABLE: True} if not intact and isinstance(row, dict) else row
+
+
 def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
     """``(held, value)``: whether the store holds a binding for the task and its value as written (its copy joined;
     a held value can be a malformed legacy ``None``). Typed store errors propagate; a copy that is missing or
-    damaged leaves the row without it (named in the log: the export names it too)."""
+    damaged leaves the row without it, marked (``_marked``; the export names it too)."""
     for tid, row, intact in _read(root, "WHERE b.task_id=?", (str(task_id),)).full():
         if not intact:
             log.warning("The retained opening of task %s's binding is missing or damaged", tid)
-        return True, row
+        return True, _marked(row, intact)
     return False, None
 
 
 def room_rows(root: Any, chat_id: int) -> List[Dict[str, Any]]:
     """Every row of one Project room with its copy joined, in insertion order (the room index; texts of this
-    room only). A row whose copy is missing or damaged comes without it."""
-    return [row for _tid, row, _intact in _read(root, "WHERE b.project_chat_id=?", (int(chat_id),)).full()
+    room only). A row whose copy is missing or damaged comes without it, marked (``_marked``)."""
+    return [_marked(row, intact) for _tid, row, intact in _read(root, "WHERE b.project_chat_id=?", (int(chat_id),)).full()
             if isinstance(row, dict)]
 
 
@@ -266,9 +276,12 @@ def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
         return rows
     found = _read(root, "WHERE b.task_id IN (SELECT value FROM json_each(?)) AND b.text_digest IS NOT NULL",
                   (json.dumps(wanted),))
-    copies = {tid: row["source_text"] for tid, row, intact in found.full() if intact and isinstance(row, dict)}
-    return [_joined(row, copies[row["task_id"]]) if isinstance(row, dict) and "source_text" not in row
-            and row.get("task_id") in copies else row for row in rows]
+    read = found.full()
+    copies = {tid: row["source_text"] for tid, row, intact in read if intact and isinstance(row, dict)}
+    damaged = {tid for tid, _row, intact in read if not intact}
+    return [(_joined(row, copies[row["task_id"]]) if row.get("task_id") in copies else _marked(row, False))
+            if isinstance(row, dict) and "source_text" not in row and row.get("task_id") in copies.keys() | damaged
+            else row for row in rows]
 
 
 def revision(root: Any) -> Tuple[str, int]:

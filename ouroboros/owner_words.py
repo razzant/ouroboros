@@ -996,8 +996,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         return found
 
     if room is None:  # an unknown room gives neither a Project's rows nor Main's marks
-        return [], ["[Host fact: the room of this work could not be read here (its task bindings cannot be read now); "
-                    "chat_history reads a room.]"]
+        return [], ["[Host fact: the room of this work could not be read here (its task bindings cannot be read now); chat_history reads a room.]"]
     rows: List[Dict[str, Any]] = []
     gaps: List[str] = []
     lacking: set = set()
@@ -1122,7 +1121,7 @@ def work_words(ctx: Any) -> Tuple[List[Dict[str, Any]], str, List[str]]:
                                                 metadata.get("root_task_id")), accounts)
         rows = _deduped(rows + _held_words(getattr(ctx, "_held_owner_messages", None), root, task_id, context=True,
                                            accounts=accounts, read=True) + live)
-    return rows, "" if rows else _absent(ctx), gaps
+    return rows, "" if rows or gaps else _absent(ctx), gaps  # an unknown coverage is never a claimed absence
 
 
 def source_refs(item: Mapping[str, Any]) -> set:
@@ -1386,15 +1385,16 @@ def _origin_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any], ac
 
 
 def _binding_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any], accounts: Any) -> List[Dict[str, str]]:
-    """The opening the task's binding retained, read now: a store that cannot answer raises (never "not recorded")."""
+    """The opening the task's binding retained, read now: a store that cannot answer, or a retained copy missing or
+    damaged (``store_bindings.COPY_UNREADABLE``), raises: the words are unknown, never "not recorded"."""
     from ouroboros.projects_registry import project_binding_for_task
 
-    binding = _mapping(project_binding_for_task(drive_root, task_id, strict=True))
+    if (binding := _mapping(project_binding_for_task(drive_root, task_id, strict=True))).get("source_text_unreadable"):
+        raise StoreError(f"the retained opening of task {task_id}'s binding is missing or damaged")
     words = "" if binding.get("source_text_placeholder") else binding.get("source_text")
-    return _message_rows(drive_root, task_id, words, binding.get("source_ref"), "binding",
-                         accounts, record.get("held_owner_messages"), snapshot={
-                             "placeholder_text": binding.get("source_text_placeholder"), "attachments": binding.get("source_attachments"),
-                             "input": binding.get("source_input")})
+    return _message_rows(drive_root, task_id, words, binding.get("source_ref"), "binding", accounts, record.get(
+        "held_owner_messages"), snapshot={"placeholder_text": binding.get("source_text_placeholder"),
+                                          "attachments": binding.get("source_attachments"), "input": binding.get("source_input")})
 
 
 def _annotation_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any],
@@ -1520,7 +1520,7 @@ def render_owner_words(rows: Any, absent: str = "", *, audience: str, root_task_
     rows = [row for row in (rows if isinstance(rows, list) else []) if isinstance(row, Mapping) and _kept(row)]
     gaps = [str(line) for line in gaps or () if str(line).strip()]
     if not rows:
-        none = f"No words of my human are recorded for this work (host marker: {absent})." if absent else ""
+        none = f"No words of my human are recorded for this work (host marker: {absent})." if absent and not gaps else ""
         return "\n".join([*([none] if none else []), *gaps])
     origin = _ORIGIN.format(root=root_task_id) if root_task_id else ""
     heading, frame = _LAUNCHED_SESSION if audience == "session" and not current else (_HEADINGS[audience], _FRAMES[audience])

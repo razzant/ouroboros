@@ -249,16 +249,14 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     from ouroboros.chat_chain import source_row_id
     from ouroboros.room_membership import binding_origin_allowed
     from ouroboros.store import StoreError
-    from ouroboros.store_bindings import room_rows, with_texts
+    from ouroboros.store_bindings import room_address, room_rows, with_texts
 
     bound = []
     for row in room_rows(drive_root, project_chat_id) if bindings is None else with_texts(drive_root, bindings):
-        try:
-            same_chat = int(row.get("project_chat_id") or 0) == int(project_chat_id or 0)
-        except (TypeError, ValueError):
-            same_chat = False
-        ref = row.get("source_ref")
-        text = row.get("source_text")
+        same_chat = room_address(row.get("project_chat_id")) == int(project_chat_id or 0)  # an exact room, never coerced
+        ref, text = row.get("source_ref"), row.get("source_text")
+        if same_chat and row.get("source_text_unreadable") and gaps is not None:  # store_bindings.COPY_UNREADABLE
+            gaps.add(f"The retained opening of Project work {row.get('task_id')} could not be read (its stored copy is missing or damaged).")
         if not (same_chat and isinstance(ref, dict) and _source_ref_identity(ref) is not None
                 and ref.get("chat_id") is not None
                 and isinstance(text, str) and text and ref.get("text_sha256") == _text_sha256(text)):

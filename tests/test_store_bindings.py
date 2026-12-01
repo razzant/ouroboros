@@ -445,6 +445,25 @@ def test_a_damaged_copy_is_named_by_the_export_and_never_fatal(root):
         sb.legacy_path(root).read_text(encoding="utf-8"))["bindings"]["t1"]
 
 
+def test_a_damaged_copy_is_marked_for_content_readers_and_exported_without_its_text(root):
+    """A copy whose bytes no decoding gives back (a corrupt BLOB): the room lookup stands, the content readers get
+    the row marked (their words a named gap, never absent), and the export carries every other opening."""
+    _bind(root, _row("t1", ref=_ref(client="c1"), text="kept words"))
+    _bind(root, _row("t2", ref=_ref(client="c2"), text="other words"))
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("UPDATE binding_texts SET text=x'ff' WHERE digest=?", (sb.text_digest("kept words"),))
+    held, row = sb.task_row(root, "t1")
+    assert held and row[sb.COPY_UNREADABLE] is True and "source_text" not in row and row["project_id"] == "room-a"
+    assert sb.COPY_UNREADABLE not in sb.task_row(root, "t2")[1]
+    assert [(r["task_id"], sb.COPY_UNREADABLE in r) for r in sb.room_rows(root, 101)] == [("t1", True), ("t2", False)]
+    slim = sb.projection(root)
+    assert [sb.COPY_UNREADABLE in r for r in sb.with_texts(root, [slim["t1"], slim["t2"]])] == [True, False]
+    receipt = sb.export_for_older_body(root)
+    exported = json.loads(sb.legacy_path(root).read_text(encoding="utf-8"))["bindings"]
+    assert receipt["texts_missing"] == ["t1"] and exported["t2"]["source_text"] == "other words"
+    assert "source_text" not in exported["t1"] and sb.COPY_UNREADABLE not in exported["t1"]
+
+
 def test_nothing_to_export_writes_no_file_but_an_imported_empty_legacy_file_comes_back(tmp_path):
     fresh = tmp_path / "fresh"
     sb.prepare(fresh)

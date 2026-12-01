@@ -1065,6 +1065,20 @@ def test_origin_capture_keeps_retained_source_identity_without_inventing_a_row_h
     assert "origin_ref" not in legacy and legacy["read_gap"]
 
 
+def test_a_damaged_retained_copy_is_a_named_gap_never_an_absent_opening(tmp_path):
+    from ouroboros import store
+    from ouroboros.project_dialogue import project_origin_rows
+
+    rooms, _rows = _install(tmp_path)
+    rid = int(rooms["alpha"])
+    assert project_origin_rows(tmp_path, rid), "readable: the room's retained opening"
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE binding_texts SET text=x'ff'")
+    gaps: set = set()
+    assert project_origin_rows(tmp_path, rid, gaps=gaps) == []
+    assert any("could not be read" in gap and "missing or damaged" in gap for gap in gaps), gaps
+
+
 def test_unreadable_bindings_leave_the_rooms_openings_a_named_gap_never_none(tmp_path):
     """The Project's retained openings live in the bindings rows: while the store cannot read them now the room's
     view names the gap (retried at the next view), never "no opening retained"; readable again, they return."""
