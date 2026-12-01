@@ -874,14 +874,15 @@ def reply_problems(row):
 
 def overflow_problems(row, problems):
     """(г) r12: memory over M(W) is seen only refused for its size, by its numbers (any other refusal stopped the lane in
-    ``fit_problems``), or sent with its work moved to a source the lane read back, every memory part whole and (r13,
-    Astra r12) its reply floor kept; any other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon
-    r11)."""
-    if row.get("refused") or row.get("work_moved") and not row.get("memory_parts_missing") and not reply_problems(row):
+    ``fit_problems``), or sent with its work moved to a source the lane read back, every memory part whole, (r13,
+    Astra r12) its reply floor kept and (r15, Astra r14) its knowledge index on the wire as its view rendered it, whole
+    or its outline, never cut; any other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon r11)."""
+    if row.get("refused") or (row.get("work_moved") and not row.get("memory_parts_missing") and not reply_problems(row)
+                              and row.get("index_form") in ("whole", "outline")):
         return []
     return [f"memory over M(W) {'was sent: ' + '; '.join(problems) if problems else 'fit'}; neither refused for its "
-            f"size nor moved its work to a source with its memory whole and its reply floor kept, the lane cannot see "
-            f"an overflow"]
+            f"size nor moved its work to a source with its memory whole, its index whole or outlined and its reply "
+            f"floor kept, the lane cannot see an overflow"]
 
 
 def band_problems(row, lines, model):

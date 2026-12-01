@@ -640,7 +640,13 @@ def _profiles(overflow, band=BAND):
                                                                 "window": 80_000, "deficit": 3_893}}, (0, 1)),
     ({"refused": "provider_unavailable", "W": None}, (2, 2)),  # Astra r2: 0 and 1, the codes of a working lane
     ({"refused": "context_overflow", "W": 60_000}, (2, 2)),  # the word without the numbers that show it
-    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 18_513}, (0, 1)),  # r11
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 18_513,
+      "index_form": "whole"}, (0, 1)),  # r11
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 18_513,
+      "index_form": "outline"}, (0, 1)),  # its view outlined the index, and the wire carries that outline
+    # r15 (Astra r14): the index's summaries replaced on the wire, its addresses and the source kept, exit 0 on 1774c1fb
+    ({"W": 63_442, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 16_558,
+      "index_form": "cut"}, (1, 1)),
     ({"W": 70_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline", "max_tokens": 10_000},
      (1, 0)),  # it fit
     # r12 (Astra, Grok, Opus, Neon r11): any other sent request is the lane's failure, never a seen overflow
@@ -648,14 +654,17 @@ def _profiles(overflow, band=BAND):
      (1, 1)),
     ({"W": 67_369, "work": 15_096, "memory_parts_missing": ["identity"], "index_form": "outline",
       "max_tokens": 12_631}, (1, 1)),
-    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": ["identity"], "max_tokens": 18_513}, (1, 1)),
-    ({"W": 61_487, "work": 0, "work_moved": False, "memory_parts_missing": [], "max_tokens": 18_513},
-     (1, 1)),  # gone, no source read back
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": ["identity"], "max_tokens": 18_513,
+      "index_form": "whole"}, (1, 1)),
+    ({"W": 61_487, "work": 0, "work_moved": False, "memory_parts_missing": [], "max_tokens": 18_513,
+      "index_form": "whole"}, (1, 1)),  # gone, no source read back
     ({"W": 75_000, "work": 15_058, "memory_parts_missing": [], "index_form": "outline", "max_tokens": 8_192},
      (1, 1)),  # over the floor
     # r13 (Astra r12): a moved work's send keeps the reply floor too, its input W + R and the reply it asks
-    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 64}, (1, 1)),
-    ({"W": 74_510, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 5_490}, (1, 1)),
+    ({"W": 61_487, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 64, "index_form": "whole"},
+     (1, 1)),
+    ({"W": 74_510, "work": 0, "work_moved": True, "memory_parts_missing": [], "max_tokens": 5_490,
+      "index_form": "whole"}, (1, 1)),
 ])
 def test_an_overflow_is_confirmed_by_a_refusal_for_its_size_or_its_moved_work(monkeypatch, tmp_path, capsys, overflow,
                                                                               codes):
