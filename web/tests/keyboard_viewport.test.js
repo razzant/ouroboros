@@ -349,13 +349,16 @@ test('shownRoom remeasures the composer and reflows the reading place synchronou
     const w = world();
     try {
         const calls = [];
-        let shortAttr = false;
+        // The room's short mark ('' short by height; composer_fold.js syncShortRoom writes it).
+        let shortAttr = null;
         const page = {
             ownerDocument: w.doc,
             getBoundingClientRect: () => ({ height: 210 }),
             querySelector: () => ({ getBoundingClientRect: () => ({ height: 93 }) }),
-            hasAttribute: () => shortAttr,
-            toggleAttribute: (_name, on) => { shortAttr = on; calls.push(`short:${on}`); },
+            hasAttribute: () => shortAttr !== null,
+            getAttribute: () => shortAttr,
+            setAttribute: (_name, value) => { shortAttr = value; calls.push(`short:${value === '' ? true : value}`); },
+            removeAttribute: () => { shortAttr = null; calls.push('short:false'); },
         };
         const room = {
             page,

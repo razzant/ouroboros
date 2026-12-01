@@ -1418,6 +1418,7 @@ STAGED = """id => {
     return {barBottom: box(bar).bottom, areaTop: box(area).top, viewport: visualViewport.height, rows, removes,
             cancel: cancelled, sight: Math.round((box(line).top - box(wrap).top) * 10) / 10,
             short: Boolean(area.closest('[data-short-room]')), send: reached(send), sendBottom: box(send).bottom,
+            kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
             footer: footer.map(reached),
             keyboard: document.body.classList.contains('keyboard-open'),
             parts: {area: height(area), pad: [style.paddingTop, style.paddingBottom], strip: height(strip),
@@ -1427,31 +1428,49 @@ STAGED = """id => {
 }"""
 
 
-# The composer scrolled to its other end, the files above in sight (review R2): whether it scrolled, how far ☰'s centre
-# lies from "+"'s and whether ☰ takes its press, and ↓ shown as reading back shows it: still there to a press beneath
-# whatever covers it (clipped, nothing answers there) and how far above the composer it stands (carried, it would sink
-# into the composer as it scrolls).
+# A typing composer holding a staged reply, as a finger meets it (reviews R2, R4): whether it scrolls, and with ↓ and Back
+# to reading shown as reading back shows them, whether each takes a press at its centre (nothing over it) and still
+# answers beneath whatever covers it (clipped, nothing answers there), and how far above the composer it stands; then,
+# scrolled to its other end (the files above in sight), whether it scrolled, how far ☰'s centre lies from "+"'s and
+# whether ☰ takes its press, and whether the field line kept its place at the composer's foot.
 ANCHORED = """id => {
     const area = document.getElementById(id.replace(/input$/, 'input-area'));
     const wrap = area.querySelector('.chat-input-wrap'), menu = area.querySelector('.composer-menu');
     const plus = area.querySelector('.chat-plus-btn'), down = area.querySelector('.chat-scroll-bottom-btn');
+    const line = area.querySelector('.chat-text-row');
     const box = el => el.getBoundingClientRect(), at = wrap.scrollTop;
-    wrap.scrollTop = -wrap.scrollHeight;
-    down.classList.add('visible');
-    const m = box(menu), p = box(plus), d = box(down), w = box(wrap);
     const centre = r => [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
-    const out = {scrolled: wrap.scrollTop !== at, menu: Math.abs(m.top + m.bottom - p.top - p.bottom) / 2,
-        menuReached: menu.contains(document.elementFromPoint(...centre(m))),
-        down: document.elementsFromPoint(...centre(d)).some(el => down.contains(el)), downAbove: w.top - d.bottom};
+    const own = el => el.contains(document.elementFromPoint(...centre(box(el))));
+    const under = el => document.elementsFromPoint(...centre(box(el))).some(n => el.contains(n));
+    let back = wrap.querySelector(':scope > .rw-back'), made = !back;
+    if (made) { back = document.createElement('button'); back.className = 'rw-back'; back.textContent = 'Back to reading';
+        wrap.append(back); }
+    const hidden = back.hidden;
+    back.hidden = false;
+    down.classList.add('visible');
+    const w = box(wrap), before = box(line), a = box(area), d = box(down), b = box(back);
+    const out = {scrolls: wrap.scrollHeight - wrap.clientHeight > 1, scroller: getComputedStyle(wrap).overflowY,
+        backReal: !made, downClear: own(down), downUnder: under(down), downAbove: w.top - d.bottom,
+        backClear: own(back), backUnder: under(back), backAbove: w.top - b.bottom,
+        lineFoot: a.bottom - before.bottom};
+    wrap.scrollTop = -wrap.scrollHeight;
+    const m = box(menu), p = box(plus), after = box(line);
+    Object.assign(out, {scrolled: wrap.scrollTop !== at, menu: Math.abs(m.top + m.bottom - p.top - p.bottom) / 2,
+        menuReached: own(menu), lineMoved: Math.abs(after.bottom - before.bottom) + Math.abs(after.top - before.top)});
     down.classList.remove('visible');
+    if (made) back.remove(); else back.hidden = hidden;
     wrap.scrollTop = at;
     return out;
 }"""
 
 
-@pytest.mark.parametrize('size', [(667, 375, 180, True, False), (667, 375, 180, True, True), (375, 667, 295, False, False),
-                                  (390, 844, 508, False, False)],
-                         ids=['landscape-180', 'landscape-180-reply', 'portrait-295', 'portrait-508'])
+# (width, height, visible px, the room's short kind: '' short by height, 'staged' short for its staged reply and files,
+# None not short; a staged reply)
+@pytest.mark.parametrize('size', [(667, 375, 180, '', False), (667, 375, 180, '', True), (375, 667, 240, 'staged', True),
+                                  (375, 667, 295, None, False), (375, 667, 295, 'staged', True),
+                                  (390, 844, 420, None, True), (390, 844, 508, None, False), (390, 844, 508, None, True)],
+                         ids=['landscape-180', 'landscape-180-reply', 'portrait-240-reply', 'portrait-295',
+                              'portrait-295-reply', 'portrait-420-reply', 'portrait-508', 'portrait-508-reply'])
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell_ui, project_room, size):
     """While typing the composer never grows under the room's bar and its staged files give way before the feed's 60px
@@ -1464,8 +1483,12 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     feed keeps what the row of files and one field line leave, and the newest footer sits behind the bar's band, where a
     press reaches its actions only between the bar's controls. With a staged reply too (review R2) the files and the
     reply scroll together above the anchored field line: the row of files and the reply each fit whole in the sight
-    above it, and every × and the reply's cancel come whole into that sight."""
-    width, height, visible, short, reply = size
+    above it, and every × and the reply's cancel come whole into that sight. A taller room that cannot hold the reply
+    and the files with one field line and the feed's 60px is short for them (review R4: 240 and 295 px): its composer
+    takes the short room's form and keeps those 60px, so ↓ and Back to reading take their press above it; a roomy room
+    keeps its layout (with the reply at 420 px, where the field gives way to two lines first, and at 508 px)."""
+    width, height, visible, kind, reply = size
+    short = kind is not None
     page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height,
                                                 addressed=reply)
     area = page.locator('#' + field_id.replace('input', 'input-area'))
@@ -1490,15 +1513,22 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     page.touchscreen.tap(second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
     remaining = area.locator('.attach-name').all_text_contents()
     facts(name, {'staged': staged, 'fit': fit, 'anchored': anchored, 'remaining': remaining})
-    assert staged['keyboard'] and staged['short'] is short and len(staged['removes']) == 4, staged
+    assert staged['keyboard'] and staged['kind'] == kind and len(staged['removes']) == 4, staged
     assert staged['areaTop'] >= staged['barBottom'] - 0.5, ('the composer never grows under the bar', staged)
     assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
     if reply:  # the reply's cancel too, and each staged row fits whole in the sight above the field line (review R2)
         assert staged['cancel'] and staged['cancel']['whole'] and staged['cancel']['reached'], ('the cancel whole', staged)
         assert max(staged['parts']['strip'], staged['parts']['quote']) <= staged['sight'] + 0.5, ('a whole row', staged)
-        # Scrolled to the files, ☰ stays on the line beside "+", and ↓ stays above the composer, unclipped.
-        assert anchored['scrolled'] and anchored['menu'] <= 1 and anchored['menuReached'], ('☰ beside "+"', anchored)
-        assert anchored['down'] and anchored['downAbove'] >= 7, ('↓ above the composer, unclipped', anchored)
+        # The field line stays at the composer's foot; where the composer scrolls, scrolled to the files ☰ stays on the
+        # line beside "+"; ↓ and Back to reading stand above the composer, unclipped, and outside a room short by height
+        # (whose composer reaches the bar) nothing lies over them (review R4); a roomy room has no scroll at all.
+        assert anchored['lineFoot'] <= 8.5 and anchored['lineMoved'] <= 1, ('the field line pinned', anchored)
+        assert not anchored['scrolls'] or (anchored['scrolled'] and anchored['menu'] <= 1 and anchored['menuReached']), (
+            '☰ beside "+"', anchored)
+        assert anchored['downUnder'] and anchored['backUnder'] and min(anchored['downAbove'], anchored['backAbove']) >= 7, (
+            '↓ and Back to reading above the composer, unclipped', anchored)
+        assert kind == '' or (anchored['downClear'] and anchored['backClear']), ('↓ and Back to reading clear', anchored)
+        assert short or anchored['scroller'] == 'visible', ('a roomy room keeps its layout', anchored)
     assert staged['rows'] == 1 if short else staged['rows'] >= 2, ('one sideways row in a short room only', staged)
     assert staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, ('Send anchored and in reach', staged)
     assert short or (staged['footer'] and all(staged['footer'])), ("the newest footer takes its presses", staged)
@@ -1507,6 +1537,45 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     # The file whose × took the tap is the one gone, not a neighbour (review R3).
     assert remaining == [STAGED_NAME.format(n) for n in (1, 3, 4)], ('the tap removed its own file', remaining)
 
+
+@pytest.mark.parametrize('reading', [False, True], ids=['following', 'reading-back'])
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_reply_staged_while_typing_in_a_low_room_gives_it_the_short_form(shell_ui, project_room, reading):
+    """A reply staged while the owner types in a low room (375×667, 240 px visible) that holds four staged files makes
+    the room short for them (review R4) with nothing else moving: the room says so, and its composer takes the short
+    room's form at once (the capsule row folded, ☰ beside "+"), keeping the feed's 60px, every control in reach, every
+    × and the reply's cancel whole in reach. Read back first, which puts the keyboard away until the Reply's focus
+    brings it back (the visible height held at 240 px here), the feed holds its place as the composer grows, so no
+    scroll of the feed brings the fold: the room's word does."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 24, width=375, height=667,
+                                                addressed=True)
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('window.__viewport(240)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    if reading:  # the owner reads back a little (the keyboard goes away): the feed keeps its place from then on
+        page.locator('#' + field_id.replace('input', 'messages')).evaluate(
+            "f => { f.dispatchEvent(new WheelEvent('wheel', {deltaY: -600})); f.scrollTop -= 600; }")
+        still(page)
+    before = page.evaluate(STAGED, field_id)
+    assert before['kind'] is None, ('the files alone fit this room', before)
+    stage_reply(page, field_id)  # the reply's Reply (its press), the keyboard and the room as they were
+    field.focus()
+    still(page)
+    staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
+    name = (f'staged-reply-while-typing-240{"-reading" if reading else ""}-{"project" if project_room else "main"}'
+            f'-{shell_ui["engine"]}')
+    facts(name, {'before': before, 'staged': staged, 'fit': fit})
+    shot(page, name, {'x': 0, 'y': 0, 'width': 375, 'height': 240})
+    assert staged['kind'] == 'staged' and fit['folded'], ('short for the reply and files, the row folded', staged, fit)
+    assert staged['areaTop'] >= staged['barBottom'] + 59.5, ("the composer keeps the feed's 60px", staged)
+    assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
+    assert staged['cancel'] and staged['cancel']['whole'] and staged['cancel']['reached'], ('the cancel whole', staged)
+    assert not fit['unreached'], ('every control in reach', fit)
 
 
 # A one-finger move over the staged row as the page's own handlers meet it: whether the keyboard's boundary lock

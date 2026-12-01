@@ -9389,6 +9389,11 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-text-row {
     padding-block: var(--space-1);
 }
+/* A room short only for a staged reply and staged files (composer_fold.js syncShortRoom) keeps its feed's 60px: its
+   short-room composer stops that far under the bar, so what floats above the composer stays in the clear. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room="staged"] :is(#chat-input-area, .chat-input-area) {
+    max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px) - 60px);
+}
 /* While typing the staged files give way before those 60px of feed: their strip (112px at rest) keeps to what the room
    leaves after the bar, the unfolded composer and the 60px (the 164px shortRoom counts) and its own gap, never less
    than one row of files (a finger's 44px target in its capsule), and scrolls the rest. */
@@ -9405,13 +9410,13 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
-/* There a staged reply and staged files have no room to lie whole together above the field's line: they scroll
-   together in the composer, whose line ("+", the words, Send, and ☰ beside them) stays anchored at its foot on the
-   field's own material, so the row of files and the reply each come whole into the sight above it. The scroll starts
-   at its foot, the reply in sight and the files' edge above it (column-reverse, the same order on screen and to the
-   keyboard). The composer's area becomes the frame of ☰ and of what floats above the composer (↓, Back to reading, a
-   dictation's offer, there over the bar's band), which the scroll then neither clips nor carries; the scroll keeps the
-   field's focus ring inside its clip, its foot concentric with the field's corner. The wrap holds the one :has()
+/* There (short by height, or for them) a staged reply and staged files have no room to lie whole together above the
+   field's line: they scroll together in the composer, whose line ("+", the words, Send, and ☰ beside them) stays
+   anchored at its foot on the field's own material, so the row of files and the reply each come whole into the sight
+   above it. The scroll starts at its foot, the reply in sight and the files' edge above it (column-reverse, the same
+   order on screen and to the keyboard). The composer's area becomes the frame of ☰ and of what floats above the
+   composer (↓, Back to reading, a dictation's offer), which the scroll then neither clips nor carries; the scroll keeps
+   the field's focus ring inside its clip, its foot concentric with the field's corner. The wrap holds the one :has()
    (DEVELOPMENT "Design System"): its rows ask their siblings, and ☰ reads the place the wrap sets. */
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])) {
     position: static;

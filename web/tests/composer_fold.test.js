@@ -9,7 +9,7 @@
 // Real frames are in the browser lane (tests/test_composer_fold_browser.py).
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FOLD, composerHeightAtRest, createComposerFold, shortRoom } from '../modules/composer_fold.js';
+import { FOLD, composerHeightAtRest, createComposerFold, shortRoom, syncShortRoom } from '../modules/composer_fold.js';
 
 function rig({ stack = true } = {}) {
     const timers = new Map();
@@ -335,6 +335,71 @@ test('shortRoom measures the room height left below its bar without relying on @
     assert.equal(shortRoom(room(210, 56)), true, '210px with a 56px bar drops under 164px');
     assert.equal(shortRoom({}), false);
     assert.equal(shortRoom(null), false);
+});
+
+test('a taller typing room is short for a staged reply and files its composer cannot hold with a line and the feed\'s 60px', () => {
+    const prior = globalThis.document;
+    globalThis.document = { documentElement: { dataset: { layout: 'stack' } } };
+    try {
+        const keys = new Set(['keyboard-open']);
+        // 300px of room under a 56px bar: 244px, of which the composer may take 184 and keep the feed's 60. The field's
+        // one line is 33.2px (its line-height and padding).
+        const strip = { on: true };
+        const reply = {};
+        const field = { offsetHeight: 33.2 };
+        const area = { height: 180, getBoundingClientRect() { return { height: this.height }; },
+            querySelector: (selector) => (selector.includes('attachment-preview') ? strip.on && strip
+                : selector.includes('chat-quote--composer') ? area.reply : selector === 'textarea' ? field : null) };
+        area.reply = reply;
+        const bar = { getBoundingClientRect: () => ({ height: 56 }) };
+        const attrs = new Map();
+        const room = { height: 300, getBoundingClientRect() { return { height: this.height }; },
+            querySelector: (selector) => (selector.includes('page-header') ? bar : area),
+            hasAttribute: (name) => attrs.has(name),
+            getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+            setAttribute: (name, value) => attrs.set(name, value), removeAttribute: (name) => attrs.delete(name),
+            ownerDocument: { body: { classList: { contains: (c) => keys.has(c) } },
+                defaultView: { getComputedStyle: () => ({ lineHeight: '23.2px', paddingTop: '5px', paddingBottom: '5px',
+                    borderTopWidth: '0px', borderBottomWidth: '0px' }) } } };
+        const mark = () => room.getAttribute('data-short-room');
+        assert.equal(syncShortRoom(room), false, 'a composer of 180px fits the 184 it may take');
+        assert.equal(mark(), null);
+        area.height = 230;
+        field.offsetHeight = 80;
+        assert.equal(syncShortRoom(room), false, 'a field of three lines gives way to its one line first: 183.2px then');
+        assert.equal(mark(), null);
+        area.height = 235;
+        field.offsetHeight = 33.2;
+        assert.equal(syncShortRoom(room), true, 'a reply and files make it 235px with one field line: short for them');
+        assert.equal(mark(), 'staged');
+        area.height = 168;
+        assert.equal(syncShortRoom(room), false, 'its short-room form (168px) cannot show the need: the room stays short');
+        assert.equal(mark(), 'staged');
+        area.reply = null;
+        assert.equal(syncShortRoom(room), true, 'the reply goes: the room is no longer short for it');
+        assert.equal(mark(), null);
+        area.reply = reply;
+        area.height = 235;
+        syncShortRoom(room);
+        room.height = 400;
+        area.height = 168;
+        assert.equal(syncShortRoom(room), true, 'the room grows: it asks again from the composer as laid out');
+        assert.equal(mark(), null);
+        strip.on = false;
+        room.height = 300;
+        area.height = 235;
+        assert.equal(syncShortRoom(room), false, 'a reply without staged files is not short for them');
+        assert.equal(mark(), null);
+        strip.on = true;
+        room.height = 210;
+        assert.equal(syncShortRoom(room), true, 'a room short by height is short whatever it holds');
+        assert.equal(mark(), '');
+        keys.clear();
+        assert.equal(syncShortRoom(room), true, 'the keyboard down: no short room');
+        assert.equal(mark(), null);
+    } finally {
+        globalThis.document = prior;
+    }
 });
 
 test('composerHeightAtRest matches offsetHeight across fractional reply-strip motion frames', () => {
