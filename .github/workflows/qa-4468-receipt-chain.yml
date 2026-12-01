@@ -1,0 +1,110 @@
+# QA only: lives on branch qa/4468-receipt-chain-073c790d and nowhere else (never a PR, never merged).
+# One run of the #4468 receipt chain after real evidence packing. The product is the direct parent of the
+# QA commit; the QA commit adds exactly two files: this workflow and tests/test_4468_chain_measure_renewal.py.
+name: QA 4468 receipt chain
+
+on:
+  push:
+    branches:
+      - qa/4468-receipt-chain-073c790d
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail
+
+jobs:
+  receipt-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      QA_BRANCH: qa/4468-receipt-chain-073c790d
+      PRODUCT_COMMIT: "ddec99b35450d345e7b569ab0f984b2d64a91c32"
+      PRODUCT_TREE: "08e65d37f87821336e5c70d7b10c6f0efad87c42"
+      OLD_WRITER: "1697e038b51132988ed3ef9891440cd1691c4c9d"
+      QA_WORKFLOW: .github/workflows/qa-4468-receipt-chain.yml
+      HARNESS: tests/test_4468_chain_measure_renewal.py
+      HARNESS_SHA256: "99989b48995356835785514adca5d1bf2bde05556e23ec4dfa843c29e056bb12"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0  # the harness reads the old writer with git show
+          persist-credentials: false
+
+      - name: Product parent, QA delta, old writer
+        timeout-minutes: 5
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          [ "$GITHUB_REF" = "refs/heads/$QA_BRANCH" ] || die "not $QA_BRANCH: $GITHUB_REF"
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || die "checkout is not the pushed commit"
+          [ "$(git rev-parse --is-shallow-repository)" = false ] || die "shallow clone: no history for the old writer"
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || die "QA commit must have exactly one parent"
+          [ "$(git rev-parse HEAD~1)" = "$PRODUCT_COMMIT" ] || die "parent is $(git rev-parse HEAD~1), not $PRODUCT_COMMIT"
+          [ -z "$(git status --porcelain --untracked-files=all)" ] || die "checkout is not clean"
+          echo "QA commit      $(git rev-parse HEAD)  tree $(git rev-parse 'HEAD^{tree}')"
+          echo "product commit $(git rev-parse HEAD~1)  tree $(git rev-parse 'HEAD~1^{tree}')"
+          [ "$(git rev-parse 'HEAD~1^{tree}')" = "$PRODUCT_TREE" ] || die "wrong product tree"
+          git diff --raw --no-renames --no-abbrev HEAD~1 HEAD
+          [ "$(git diff --name-status --no-renames HEAD~1 HEAD)" = "$(printf 'A\t%s\nA\t%s' "$QA_WORKFLOW" "$HARNESS")" ] \
+            || die "QA delta is not exactly the workflow and the harness"
+          printf '%s  %s\n' "$HARNESS_SHA256" "$HARNESS" | sha256sum --check - || die "harness is not the reviewed file"
+          git cat-file -e "$OLD_WRITER^{commit}" || die "old writer $OLD_WRITER is not in this history"
+          git merge-base --is-ancestor "$OLD_WRITER" HEAD~1 && echo "old writer is an ancestor of the product" || echo "old writer is present but not an ancestor of the product"
+          echo "HOST_COPIES_SOURCE_KIND occurrences in the old writer: $(git show "$OLD_WRITER:ouroboros/context_source_view.py" | grep -c HOST_COPIES_SOURCE_KIND || true)"
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.1'
+          enable-cache: false
+
+      - name: Locked environment on the shipped interpreter (setup-python-env without cache or export check)
+        timeout-minutes: 15
+        run: |
+          echo "runner image: ${ImageOS:-?} ${ImageVersion:-?}"
+          PYTHON_STANDALONE_DEST="$RUNNER_TEMP/shipped-python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 bash scripts/download_python_standalone.sh
+          uv sync --locked --extra browser --group dev --no-install-project --python "$RUNNER_TEMP/shipped-python/bin/python3"
+          .venv/bin/python -c "import sqlite3, sys; print(f'interpreter {sys.executable}: Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}')"
+
+      - name: Selected tests under safe_test (one pytest process, no xdist)
+        timeout-minutes: 25
+        run: |
+          nodes=(
+            # external harness, both cases: the chain through read_file after real packing; the two-pass byte measurement
+            "$HARNESS::test_last_receipt_opens_each_earlier_source_through_read_file_after_packing"
+            "$HARNESS::test_two_refusals_write_fewer_new_bytes_than_the_legacy_producer"
+            # product: writer, note orders, renewal, promotion, Main emergency pass
+            tests/test_context_source_view.py
+            tests/test_skill_context_snapshot.py::test_successor_appends_until_host_copy_recovery_and_retains_exact_source
+            # product: output-exhaustion caller, informed chance then one smaller real request (stream False and True)
+            tests/test_output_exhaustion_recovery.py::test_informed_chance_then_one_smaller_real_request_preserves_sources
+            # product: review-row hand-over at the host_copies rung, and its live voice-call caller
+            tests/test_review_index_row.py::test_a_rewrite_that_admits_the_old_row_hands_it_over_to_its_parts_in_one_candidate
+            tests/test_live_context_recovery.py::test_a_call_hands_old_review_rows_over_before_it_cuts_an_owner_turn
+          )
+          log="$RUNNER_TEMP/qa-4468-pytest.log"
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --timeout 1200 -- \
+            "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -o addopts= "${nodes[@]}" -p no:xdist -vv -rA --color=no --timeout=300 2>&1 | tee "$log"
+          result="$(grep -E '^=+ .* in [0-9.]+s' "$log" | tail -n 1 || true)"
+          echo "pytest: $result"
+          if ! [[ "$result" =~ [0-9]+\ passed ]] || grep -Eq 'skipped|deselected|xfailed|xpassed|error|failed' <<<"$result"; then
+            echo "::error::not an all-passed run: ${result:-no result line}"
+            exit 1
+          fi
+
+      - name: Test names and byte measurements
+        if: ${{ !cancelled() }}
+        run: |
+          log="$RUNNER_TEMP/qa-4468-pytest.log"
+          [ -f "$log" ] || { echo "no pytest log"; exit 0; }
+          {
+            echo '### #4468 receipt chain: tests'
+            echo '```'
+            grep -E '^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS) ' "$log" || true
+            echo '```'
+            echo '### Two-pass byte measurements (new files only: legacy producer vs this product)'
+            echo '```'
+            grep -E '^(legacy|latest) refusal [12] |^total new bytes' "$log" || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
