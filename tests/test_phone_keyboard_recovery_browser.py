@@ -848,6 +848,30 @@ def test_a_finger_s_docked_room_too_short_for_its_bar_and_a_line_leaves_the_care
 
 
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+def test_a_hardware_keyboard_tablet_s_shorter_window_is_no_keyboard(shell_ui, project_room):
+    """A tablet with a hardware keyboard (review A3): its window made shorter as a whole, 1180x820 to 1180x420, with the
+    field focused and the engine's own visual viewport following the window (no emulation). Docked under a finger a
+    keyboard is a visual viewport shorter than the layout one; a window that shrinks as a whole is none: the room takes
+    the window's height without the keyboard room. A visual viewport alone at 420 px opens it (the docked guard above)."""
+    page = seed_page({**shell_ui, 'new_page': lambda **options: shell_ui['new_page'](is_mobile=True, **options)}, 1180, 820,
+                     touch=True)
+    texts = [f'Saved line {i}. ' + LONG_LINE for i in range(24)]
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(texts)))
+    page.goto(shell_ui['url'])
+    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
+    field, field_id = room_field(page, project_room)
+    field.fill('A draft typed on a hardware keyboard.')
+    field.focus()
+    still(page)
+    page.set_viewport_size({'width': 1180, 'height': 420})
+    still(page)
+    state = page.evaluate(DOCKED, field_id)
+    facts(f'docked-hardware-1180x420-{"project" if project_room else "main"}-{shell_ui["engine"]}', state)
+    assert (state['layout'], state['pointer'], state['window'], state['visible']) == ('docked', 'coarse', 420, 420), state
+    assert not state['keyboard'] and state['vvh'] == '420px' and round(state['room']['height']) == 420, state
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 @pytest.mark.parametrize('size', [(874, 402, 150), (874, 402, 292), (1180, 820, 420)],
                          ids=['sideways-150', 'sideways-292', 'tablet-420'])
 def test_a_mouse_s_docked_room_keeps_the_window_s_height(shell_ui, size, project_room):

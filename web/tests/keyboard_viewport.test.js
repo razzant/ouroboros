@@ -740,6 +740,29 @@ test('docked under a finger a visible height short of the room\'s bar and a fiel
     }
 });
 
+// A tablet with a hardware keyboard: its window made shorter as a whole, visual and layout viewports together.
+test('docked under a finger a window that shrinks as a whole is no keyboard; a visual viewport short of the layout one is', () => {
+    const w = world();
+    try {
+        docked(w, 1180, 820, 'coarse');
+        const release = bindKeyboardViewport({ shownRoom: () => null });
+        w.focus(true);
+        w.win.innerHeight = w.vv.height = 420;
+        w.win.emit('resize');
+        w.vv.emit('resize');
+        w.run(300);
+        assert.deepEqual(room(w), { vvh: '420px', cap: '105px', open: false }, 'the whole window shorter: no keyboard');
+        w.win.innerHeight = w.vv.height = 820;
+        w.win.emit('resize');
+        w.run(300);
+        w.vv.height = 420;
+        w.vv.emit('resize');
+        w.run(300);
+        assert.deepEqual(room(w), { vvh: '420px', cap: '105px', open: true }, 'the visual viewport alone shorter: a keyboard');
+        release.dispose();
+    } finally { w.restore(); }
+});
+
 test('a sideways drag over a row that scrolls sideways scrolls it; the boundary lock keeps every other one-finger move', () => {
     const w = world();
     try {

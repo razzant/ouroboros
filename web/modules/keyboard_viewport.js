@@ -30,8 +30,9 @@ function lineOf(field) {
 //   pinch-zoomed; the layout height while a keyboard-short one has nothing focused and no keyboard close in flight),
 //   with document scroll (window.scrollY) kept at 0 while the room is fixed.
 // - keyboard-open is cosmetic only (composer air, short-room fold, the feed's end at the measured composer), derived
-//   from coarse focus + shrink, held across in-session geometry resets and quick refocus while the viewport stays
-//   keyboard-short, and cleared on session end or keyboard-sized viewport growth.
+//   from coarse focus + shrink (docked, only the visual viewport's against the layout one), held across in-session
+//   geometry resets and quick refocus while the viewport stays keyboard-short, and cleared on session end or
+//   keyboard-sized viewport growth.
 export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     const vvhStyle = document.createElement('style');
     vvhStyle.id = 'runtime-vvh';
@@ -253,7 +254,11 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
             focusHeight = Math.max(focusHeight || h, h);
         }
 
-        const open = Boolean(focused && soft && (heldFloor > 0 || keyboardShort(layoutHeight, h) || keyboardShort(focusHeight, h)));
+        // Docked a keyboard is a visual viewport short of the layout one: a window that shrinks as a whole (a tablet's
+        // with a hardware keyboard, made shorter) is none. The stack also reads a paired shrink (Android's resize).
+        const open = Boolean(focused && soft && (isStackLayout()
+            ? heldFloor > 0 || keyboardShort(layoutHeight, h) || keyboardShort(focusHeight, h)
+            : keyboardShort(layoutHeight, h)));
         // WebKit can answer a rotation with a late visual-viewport resize to the keyboard's old height when no keyboard
         // can be up (iOS: a long draft, Done in the docked landscape, portrait again). Nothing focused means no keyboard
         // (an iframe or any other element may hold one): with no close in flight (its quick-refocus memory, settle frames
