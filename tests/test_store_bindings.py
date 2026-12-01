@@ -7,6 +7,8 @@ import errno
 import hashlib
 import json
 import pathlib
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -238,11 +240,11 @@ def test_the_state_is_one_query_and_a_replaced_store_file_is_never_answered_from
         sb._state(txn)
         txn.conn.set_trace_callback(None)
     assert sum("FROM meta" in sql for sql in statements) == 1
-    import sqlite3
 
     _bind(root, _row("a", origin_absent="system"))
     path, copy = store.store_path(root), root / "backup.sqlite"
-    with sqlite3.connect(path) as source, sqlite3.connect(copy) as target:
+    # closed, not only committed: an open handle keeps the store's -wal busy, and Windows refuses to delete it below
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(copy)) as target:
         source.backup(target)  # the store at revision 1
     _bind(root, _row("b", origin_absent="system"))
     assert list(sb.projection(root)) == ["a", "b"]  # held at revision 2
