@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._bindings import save_bindings
 from ouroboros import dialogue_store as ds, owner_words as ow
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.project_dialogue import build_owner_message_ref
@@ -66,8 +67,8 @@ def test_legacy_origin_and_held_copy_share_identity_without_collapsing_another_m
         monkeypatch.setattr("ouroboros.project_dialogue.resolve_owner_message_source", unavailable)
     record = {"id": ROOT, "held_owner_messages": ctx._held_owner_messages}
     if carrier == "binding":
-        monkeypatch.setattr("ouroboros.projects_registry.project_task_bindings", lambda _root: {
-            ROOT: {"source_text": "yes", "source_ref": ref}})
+        save_bindings(tmp_path, {"bindings": {ROOT: {"task_id": ROOT, "project_id": "alpha", "project_chat_id": 101,
+                                                     "source_text": "yes", "source_ref": ref}}})
     else:
         record["metadata"] = {"origin_message_ref": ref}
         if carrier == "origin_text":
@@ -303,8 +304,8 @@ def test_fallback_carriers_keep_the_whole_reply_target(tmp_path, monkeypatch, ca
         if carrier == "origin_text":
             record["origin_message_text"] = owner["text"]
     elif carrier == "binding":
-        monkeypatch.setattr("ouroboros.projects_registry.project_task_bindings", lambda _root: {
-            ROOT: {"source_text": owner["text"], "source_ref": ref}})
+        save_bindings(tmp_path, {"bindings": {ROOT: {"task_id": ROOT, "project_id": "alpha", "project_chat_id": 101,
+                                                     "source_text": owner["text"], "source_ref": ref}}})
     elif carrier == "annotation":
         append_chat_annotation(tmp_path, "reply", action="steer_task", target=ROOT, status="read", routing_token="r")
     elif carrier == "held":

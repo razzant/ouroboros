@@ -213,7 +213,7 @@ def test_a_finished_tasks_stored_result_names_the_late_local_folder_beside_the_r
     assert refreshes == [(entry.task_id, "output_spilled")], "the attempt that follows adds no address to refresh"
     assert stored["delegate_terminal_reconciliation"]["trigger"] == "output_spilled"
     assert late["engine_locator"] == {"primary_output": {"bytes": len(b"complete answer"), "truncated": False},
-                                      "run_dir": str(folder)}
+                                      "run_dir": str(folder), "terminal_sha": after.terminal_source["sha256"]}
     assert late["staged_output"]["sha256"] == after.output_sha and late["staged_output"]["complete"] is True
     assert late["terminal_observation"] == early["terminal_observation"]
     page = delegate_output.delegated_output_source_projection(tmp_path, stored, after.output_sha, 0, 80)
@@ -514,6 +514,231 @@ def test_an_answer_kept_from_an_earlier_observation_keeps_its_own_folder_when_a_
     rows = list(custody.custody_rows(tmp_path))
     assert sum(row.get("type") == custody.OUTPUT_SPILLED for row in rows) == 1
     assert sum(row.get("type") == custody.SETTLED for row in rows) == 1 and len(money) == 1
+
+
+REMOTE = {"kind": "remote", "connection": "vps", "ssh_host": "worker@example", "engine_home": "/e", "principal": "uid-1",
+          "store": "s1", "remote_root": "/copies"}
+
+
+def read_with_its_facts(text, seq, snapshot, run="run-one"):
+    """``(detail, folder)``: a terminal as an ordinary remote read returns it once that read mirrored the run's facts
+    (``RemoteEngineGateway.get_run``), with ``run``'s shelf as the folder; nothing is created on disk."""
+    from ouroboros.remote_engines import fact_mirror_root
+
+    folder = str(fact_mirror_root(REMOTE, run) / "final" / snapshot[:32])
+    detail = terminal(text=text, seq=seq)
+    detail["summary"].update(remoteRunDir="/synthetic/run", runDir=folder,
+                             remoteArtifacts={"state": "mirrored", "snapshot": snapshot, "files": {}})
+    return detail, folder
+
+
+def published_text(root, task_id, sha):
+    """``primary_output.text`` of the whole answer the finished task's stored receipt publishes under ``sha``."""
+    from ouroboros.delegate_output import delegated_output_source_projection
+    from ouroboros.task_results import load_task_result
+
+    page = delegated_output_source_projection(root, load_task_result(root, task_id), sha, 0, 1_000_000)
+    assert page["status"] == "available" and page["source_complete"]
+    return json.loads(page["text"])["primary_output"]["text"]
+
+
+def remote_run_read_with_its_facts(tmp_path, monkeypatch, detail):
+    """A remote run that the ordinary sweep read and settled on ``detail``. Its settlement row keeps the folder that
+    read names, bound to no observation, as every such row does; any further engine read fails the test."""
+    from ouroboros.delegate_custody_reconcile import _reconcile_one
+
+    entry = started(tmp_path, engine_ref=dict(REMOTE))
+    gateway = remote_shell(entry, tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway, "mirror_run_facts", lambda *_a, **_kw: pytest.fail("its facts are here already"))
+    with monkeypatch.context() as read:
+        read.setattr(gateway, "get_run", lambda *_a, **_kw: copy.deepcopy(detail))
+        assert _reconcile_one(tmp_path, gateway, entry)["settled"]
+    assert current.run(tmp_path, entry.run_id).engine_locator["run_dir"] == detail["summary"]["runDir"]
+    return entry, gateway
+
+
+def test_a_settlement_folder_is_shown_neither_for_its_own_read_nor_beside_a_newer_observation(
+        tmp_path, monkeypatch, money):
+    """The settlement row keeps the folder its read named, and nothing binds that folder to an observation. The
+    finished task's receipt names no folder while A is current, and none once B arrives with no folder confirmed:
+    ``get_task_result`` gives B and the settlement's other locators. The row keeps what it recorded; nothing is
+    collected, read or paid again."""
+    from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+
+    seen_a, folder_a = read_with_its_facts("answer A", 4, "a" * 64)
+    entry, _gateway = remote_run_read_with_its_facts(tmp_path, monkeypatch, seen_a)
+    write_task_result(tmp_path, entry.task_id, STATUS_COMPLETED)
+    assert refresh_terminal_reconciliation(tmp_path, entry.task_id)
+    assert "run_dir" not in stored_receipt(tmp_path, entry.task_id)["engine_locator"]
+    newer = terminal(text="answer B", seq=5)
+    newer["summary"].update(remoteRunDir="/synthetic/run", remoteArtifacts={"state": "deferred"})
+    assert body.observe_run(tmp_path, entry, newer)
+    assert refresh_terminal_reconciliation(tmp_path, entry.task_id)
+    held, told = current.run(tmp_path, entry.run_id), told_by_get_task_result(tmp_path, entry.task_id)
+    assert told["terminal_observation"]["sha256"] == held.terminal_source["sha256"]
+    assert told["engine_locator"] == {"primary_output": {"bytes": len(b"answer A"), "truncated": False}}
+    assert "staged_output" not in told and held.engine_locator["run_dir"] == folder_a
+    rows = list(custody.custody_rows(tmp_path))
+    assert not any(row.get("type") in (custody.OUTPUT_SPILLED, custody.COLLECTION_ATTEMPTED) for row in rows)
+    assert sum(row.get("type") == custody.SETTLED for row in rows) == 1 and len(money) == 1
+
+
+def test_a_first_answer_mirrored_by_the_ordinary_read_keeps_its_folder_past_a_newer_observation(
+        tmp_path, monkeypatch, money):
+    """The sweep's own read of observation A had already mirrored its facts, so no later call put the folder there.
+    Answer A is retained, then observation B replaces A before the task's first receipt goes out: that receipt names
+    B with no folder (not even the settlement's, which is A's) and answer A, whole, with A's own."""
+    from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+
+    seen_a, folder_a = read_with_its_facts("answer A", 4, "a" * 64)
+    entry, gateway = remote_run_read_with_its_facts(tmp_path, monkeypatch, seen_a)
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    answer = current.run(tmp_path, entry.run_id)
+    sha_a = answer.terminal_source["sha256"]
+    assert (answer.output_terminal_sha, answer.output_run_dir) == (sha_a, folder_a)
+
+    newer = terminal(text="answer B", seq=5)
+    newer["summary"].update(remoteRunDir="/synthetic/run", remoteArtifacts={"state": "deferred"})
+    assert body.observe_run(tmp_path, entry, newer)
+    write_task_result(tmp_path, entry.task_id, STATUS_COMPLETED)
+    assert refresh_terminal_reconciliation(tmp_path, entry.task_id)
+    told = told_by_get_task_result(tmp_path, entry.task_id)
+    sha_b = current.run(tmp_path, entry.run_id).terminal_source["sha256"]
+    assert told["terminal_observation"]["sha256"] == sha_b != sha_a and "run_dir" not in told["engine_locator"]
+    shown = told["staged_output"]
+    assert (shown["sha256"], shown["terminal_sha"], shown["run_dir"]) == (answer.output_sha, sha_a, folder_a)
+    assert published_text(tmp_path, entry.task_id, answer.output_sha) == "answer A"
+    rows = list(custody.custody_rows(tmp_path))
+    assert sum(row.get("type") == custody.SETTLED for row in rows) == 1 and len(money) == 1
+
+
+def test_an_answer_takes_its_own_folder_into_history_when_the_next_one_is_published_whole(
+        tmp_path, monkeypatch, money):
+    """Receipt A is out; observation B and its answer then land in one receipt, with no receipt of answer A under B in
+    between. Answer A goes to the earlier outputs with the folder it was published with, B keeps its own, both read
+    whole by their digests, and a repeat reads, publishes and pays nothing again. Each folder its receipt publishes
+    opens to its own observation's facts."""
+    from pathlib import Path
+
+    from ouroboros import config
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")  # the fact mirror's shelf is this test's own
+    seen_a, folder_a = read_with_its_facts("answer A", 4, "a" * 64)
+    seen_b, folder_b = read_with_its_facts("answer B", 5, "b" * 64)
+    for folder, facts in ((folder_a, "observation A\n"), (folder_b, "observation B\n")):
+        (Path(folder) / "final").mkdir(parents=True)
+        (Path(folder) / "final" / "telemetry.yaml").write_text(facts, encoding="utf-8")
+    entry, gateway = remote_run_read_with_its_facts(tmp_path, monkeypatch, seen_a)
+    write_task_result(tmp_path, entry.task_id, STATUS_COMPLETED)
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    first = stored_receipt(tmp_path, entry.task_id)
+    assert first["staged_output"]["run_dir"] == first["engine_locator"]["run_dir"] == folder_a != folder_b
+
+    assert body.observe_run(tmp_path, entry, seen_b)
+    refreshes = refresh_triggers(monkeypatch)
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    after, row = current.run(tmp_path, entry.run_id), stored_receipt(tmp_path, entry.task_id)
+    assert refreshes == [(entry.task_id, "output_spilled")], "B and its answer went out in one receipt"
+    own = row["staged_output"]
+    assert (own["sha256"], own["terminal_sha"], own["run_dir"]) == (
+        after.output_sha, after.terminal_source["sha256"], folder_b)
+    assert row["engine_locator"]["run_dir"] == folder_b
+    assert row["other_staged_outputs"] == [first["staged_output"]]
+    assert first["staged_output"]["terminal_sha"] == first["terminal_observation"]["sha256"] != own["terminal_sha"]
+    assert published_text(tmp_path, entry.task_id, own["sha256"]) == "answer B"
+    assert published_text(tmp_path, entry.task_id, first["staged_output"]["sha256"]) == "answer A"
+    assert [(Path(ref["run_dir"]) / "final" / "telemetry.yaml").read_text(encoding="utf-8") for ref in (
+        row["engine_locator"], own, *row["other_staged_outputs"])] == [
+        "observation B\n", "observation B\n", "observation A\n"]
+
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    assert stored_receipt(tmp_path, entry.task_id) == row
+    kinds = [item.get("type") for item in custody.custody_rows(tmp_path)]
+    assert kinds.count(custody.OUTPUT_SPILLED) == 2 and kinds.count(custody.SETTLED) == 1 and len(money) == 1
+
+
+@pytest.mark.parametrize("mirrored", [True, False])
+def test_one_answer_of_two_observations_keeps_the_folder_of_each(tmp_path, monkeypatch, money, mirrored):
+    """A short read of the same finished run is another observation with the very same answer bytes. The digest stays
+    readable whole; A's folder stays with A, and B names its own once its facts are read, never A's. The Wrap up
+    document says that one saved text once."""
+    from ouroboros.owner_stop_receipt import _run_texts
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+
+    seen_a, folder_a = read_with_its_facts("same answer", 4, "a" * 64)
+    entry, gateway = remote_run_read_with_its_facts(tmp_path, monkeypatch, seen_a)
+    write_task_result(tmp_path, entry.task_id, STATUS_COMPLETED)
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    first = stored_receipt(tmp_path, entry.task_id)
+    assert first["staged_output"]["run_dir"] == folder_a
+    folder_b = tmp_path / "mirror" / "final" / "synthetic-b"
+    folder_b.mkdir(parents=True)
+    again = terminal(text="same answer", seq=4)
+    again["summary"].update(remoteRunDir="/synthetic/run", remoteArtifacts={"state": "deferred"})
+    assert body.observe_run(tmp_path, entry, again)
+    monkeypatch.setattr(gateway, "mirror_run_facts", lambda *_a, **_kw: (
+        (folder_b, {"state": "mirrored"}) if mirrored else (None, {"state": "unread", "code": "remote_ssh_timeout"})))
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    after, row = current.run(tmp_path, entry.run_id), stored_receipt(tmp_path, entry.task_id)
+    assert after.output_sha == first["staged_output"]["sha256"] == row["staged_output"]["sha256"]
+    assert row["other_staged_outputs"] == [first["staged_output"]]
+    own, sha_b = row["staged_output"], after.terminal_source["sha256"]
+    if mirrored:
+        assert (own["terminal_sha"], own["run_dir"]) == (sha_b, str(folder_b))
+        assert row["engine_locator"]["run_dir"] == str(folder_b)
+    else:
+        assert not {"terminal_sha", "run_dir"} & set(own) and "run_dir" not in row["engine_locator"]
+    assert published_text(tmp_path, entry.task_id, after.output_sha) == "same answer"
+    said = [label for label, text, _note in _run_texts(tmp_path, entry.task_id, row, {}) if text]
+    assert sum("saved output" in label for label in said) == 1
+    assert sum(item.get("type") == custody.SETTLED for item in custody.custody_rows(tmp_path)) == 1 and len(money) == 1
+
+
+@pytest.mark.parametrize("case", ["another_run", "elsewhere"])
+def test_a_folder_the_mirror_did_not_make_for_this_run_is_never_published(tmp_path, monkeypatch, money, case):
+    """An observation whose bytes name a folder off this run's own shelf keeps its answer whole and its folder
+    unknown, on its answer and beside it: the path alone proves nothing."""
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+
+    seen, _folder = read_with_its_facts("answer A", 4, "a" * 64, run="run-two" if case == "another_run" else "run-one")
+    if case == "elsewhere":
+        seen["summary"]["runDir"] = str(tmp_path / "final" / ("a" * 32))
+    entry, gateway = remote_run_read_with_its_facts(tmp_path, monkeypatch, seen)
+    write_task_result(tmp_path, entry.task_id, STATUS_COMPLETED)
+    body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    row = stored_receipt(tmp_path, entry.task_id)
+    assert not {"terminal_sha", "run_dir"} & set(row["staged_output"]) and "run_dir" not in row["engine_locator"]
+    assert current.run(tmp_path, entry.run_id).output_run_dir == ""
+    assert published_text(tmp_path, entry.task_id, row["staged_output"]["sha256"]) == "answer A"
+
+
+@pytest.mark.parametrize("facts", [True, False], ids=["with_output_facts", "folder_alone"])
+def test_an_older_receipts_unnamed_folder_leaves_with_the_next_refresh(tmp_path, monkeypatch, money, facts):
+    """A receipt an older version wrote showed the settlement's folder beside the run's observation, naming none. The
+    next refresh, with that observation's own folder still unconfirmed, publishes the run's locator without it: beside
+    the output facts, or empty when the folder was the settlement's only fact. Nothing is read or paid again."""
+    from ouroboros import delegate_terminal
+    from ouroboros.task_results import STATUS_COMPLETED, load_task_result, write_task_result
+
+    seen, folder = read_with_its_facts("answer A", 4, "a" * 64)
+    if not facts:
+        del seen["primaryOutput"]
+    entry, _gateway = remote_run_read_with_its_facts(tmp_path, monkeypatch, seen)
+    write_task_result(tmp_path, entry.task_id, STATUS_COMPLETED)
+    assert delegate_terminal.refresh_terminal_reconciliation(tmp_path, entry.task_id)
+    receipt = stored_receipt(tmp_path, entry.task_id)
+    assert receipt["engine_locator"] == (
+        {"primary_output": {"bytes": len(b"answer A"), "truncated": False}} if facts else {})
+    audit = load_task_result(tmp_path, entry.task_id)["delegate_terminal_reconciliation"]
+    older = {**receipt, "engine_locator": {**receipt["engine_locator"], "run_dir": folder}}  # as it was printed
+    assert delegate_terminal.record_terminal_reconciliation(tmp_path, entry.task_id, {**audit, "terminal_runs": [older]})
+    assert stored_receipt(tmp_path, entry.task_id) == older
+    assert delegate_terminal.refresh_terminal_reconciliation(tmp_path, entry.task_id)
+    assert stored_receipt(tmp_path, entry.task_id) == receipt
+    assert sum(row.get("type") == custody.SETTLED for row in custody.custody_rows(tmp_path)) == 1 and len(money) == 1
 
 
 def test_a_refused_new_answer_row_is_not_collected_while_unchanged_bytes_are(tmp_path, monkeypatch, money):

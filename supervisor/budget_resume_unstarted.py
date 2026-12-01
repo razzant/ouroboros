@@ -50,36 +50,45 @@ def observe_admitted_retry(q, observation, *, gaps):
 
 
 def observe_predecessor_starts(q, task, predecessor, blockers):
-    """For the addressed Resume of a never-started Continue only, off the queue lock: the starts it may name, each with
-    its tree (``delegate_resume.predecessor_starts``: the census is solely proven read-only unbound starts, its
-    predecessor's own or carried by that predecessor's own choice), and what its grant would meet now. ``{}`` offers
-    nothing and leaves the predecessor refusal as it was."""
+    """For the addressed Resume of a Continue only, off the queue lock: the starts it may go past, each with its tree,
+    and what its grant would meet now. With no ``_working_recovery`` or queued admitted dispatch, the existing
+    fresh-choice path covers a never-started Continue and a repaired restart question wait. Saved work under a plain
+    application stop instead goes past exactly the read-only unbound starts this Continue already chose, proven
+    again (``chosen_starts``, owner, 30 Nov). ``{}`` offers nothing and leaves the previous refusal unchanged."""
     from ouroboros.delegate_resume import predecessor_starts, selects
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.work_stop import current_stop
     from supervisor.queue_transitions import queued_admitted_dispatch
 
-    task_id = str(task.get("id") or "")
-    if (not predecessor or not selects(task_id) or "_working_recovery" in task or queued_admitted_dispatch(task)
-            or str(task.get("root_task_id") or task_id) != task_id):
+    task_id, carrier = str(task.get("id") or ""), governing_continuation(task)
+    chosen = carrier == "working" and current_stop(task).get("door") == "app_stop"
+    if (not predecessor or not selects(task_id) or str(task.get("root_task_id") or task_id) != task_id
+            or not chosen and ("_working_recovery" in task or queued_admitted_dispatch(task))):
         return {}
     root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
-    proven = predecessor_starts(root, predecessor, task_id, blockers)
-    return {"predecessor_starts": proven, "choice_resume_refusal": _choice_refusal(q, task, root, task_id)} \
-        if proven else {}
+    proven = predecessor_starts(root, predecessor, task_id, blockers, chosen=chosen)
+    return {"chosen_starts" if chosen else "predecessor_starts": proven,
+            "choice_resume_refusal": _choice_refusal(q, task, root, task_id)} if proven else {}
 
 
-def accept_predecessor_starts(task, observation, writers, root, *, fence_id):
-    """The owner's choice for a never-started Continue (owner, 24 Nov): Resume it past the exact unbound read-only
-    starts its predecessor left or carried, never sent again, after the restart, money and clock refusals its grant
-    would meet. ``decide`` offers or records the choice for this task and its current stop: ``fence_id`` (its closed
+def accept_predecessor_starts(task, observation, writers, root, *, fence_id, locks=None):
+    """Resume a Continue past the exact unbound read-only starts its predecessor left or carried, never sent again,
+    after the restart, money and clock refusals its grant would meet. On the fresh-choice path it takes the owner's choice
+    (owner, 24 Nov): ``decide`` offers or records it for this task and its current stop: ``fence_id`` (its closed
     fence, or "" when none is closed) and the queue hold this release also ends (its own records,
-    ``control_identity``), so a retry after a failed release reuses it and a newer hold asks again. Queue lock held.
-    ``None``: all accepted."""
-    from ouroboros.delegate_resume import decide
+    ``control_identity``), so a retry after a failed release reuses it and a newer hold asks again. For app-stop saved work,
+    the choice this Continue made stands (``chosen_starts``): nothing is offered or recorded, and each start is read again where
+    this release commits and kept so until the door ends (``starts_standing``, on its exit stack ``locks``). Queue lock
+    held. ``None``: past all of them."""
+    from ouroboros.delegate_resume import decide, starts_standing
     from ouroboros.work_stop import control_identity, selection_record
 
     if refusal := observation.get("choice_resume_refusal") or _retry_clock_refusal(task):
         return refusal
     task_id = str(task.get("id") or "")
+    if observation.get("chosen_starts"):
+        standing = locks is not None and locks.enter_context(starts_standing(root, writers, task_id))
+        return None if standing else {"ok": False, "error": "selection_authority_changed"}
     hold = control_identity({}, selection_record(task))
     hold_id = "hold:" + hashlib.sha256(json.dumps(hold, sort_keys=True, default=str).encode()).hexdigest()[:24] \
         if hold else ""

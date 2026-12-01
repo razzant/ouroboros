@@ -94,16 +94,16 @@ def _known_budget_exhausted() -> bool:
         return False
 
 
-def _places(root: Any) -> Any:
+def _places(root: Any, *, read_only: bool = False) -> Any:
     from ouroboros.places import PlaceError, place_records
 
     try:
-        return place_records(root)
+        return place_records(root, persist_import=False) if read_only else place_records(root)
     except PlaceError as exc:
         raise LetterRefused("store_unavailable", f"the place store cannot be read now ({exc.code})") from exc
 
 
-def _link_refusal(request: Request, caller: dict) -> tuple[str, str] | None:
+def _link_refusal(request: Request, caller: dict, *, read_only: bool = False) -> tuple[str, str] | None:
     """What every letter route checks first, the same for a letter, an answer, a read and a cancel: the protocol,
     both installations' ids and the link's place, as they stand now."""
     from ouroboros.install_identity import recorded_id
@@ -115,7 +115,8 @@ def _link_refusal(request: Request, caller: dict) -> tuple[str, str] | None:
         return "install_mismatch", "the sender's install id differs from the one this link was made with"
     if recorded_id(root) != caller["own_install_id"]:
         return "install_mismatch", "this installation's data directory moved since the link was made"
-    if _places(root).places.get(caller["place_id"]) is None:
+    records = _places(root, read_only=True) if read_only else _places(root)
+    if records.places.get(caller["place_id"]) is None:
         return "link_unknown", "this link's place is no longer connected"
     return None
 
@@ -1035,7 +1036,10 @@ async def _owner_call(request: Request, operation: Any) -> JSONResponse:
     try:
         return JSONResponse(await run_sync_to_completion(operation, request, body), headers=_NO_STORE)
     except PeerLinkError as exc:
-        return JSONResponse(refusal_body(exc.code, str(exc)), status_code=exc.status, headers=_NO_STORE)
+        refusal = refusal_body(exc.code, str(exc), raw_detail=exc.raw_detail)
+        if exc.link_id:
+            refusal["link_id"] = exc.link_id
+        return JSONResponse(refusal, status_code=exc.status, headers=_NO_STORE)
     except PlaceError as exc:
         return JSONResponse(refusal_body(exc.code or "place_invalid", str(exc)),
                             status_code=503 if exc.code == "places_unreadable" else 400, headers=_NO_STORE)
@@ -1051,26 +1055,49 @@ def _announce_channel(request: Request, caller: dict, body: Any) -> JSONResponse
 
     root = request_drive_root(request)
     facts = {"link_id": caller["link_id"], "place_id": caller["place_id"]}
+    check = isinstance(body, dict) and set(body) == {"check"}
     try:
-        refusal = _link_refusal(request, caller)
+        refusal = _link_refusal(request, caller, read_only=True) if check else _link_refusal(request, caller)
         if refusal is not None:
-            return _refuse(root, *refusal, **facts)
+            return _refuse(root, *refusal, audited=not check, **facts)
+        if check:
+            return JSONResponse(peer_channel.check_channel_session(root, caller["link_id"], body["check"]), headers=_NO_STORE)
         if not isinstance(body, dict) or set(body) != {"session"}:
-            return _refuse(root, "unexpected_fields", "channel announce takes exactly {session}", **facts)
+            return _refuse(root, "unexpected_fields", "channel takes exactly {session} or {check}", **facts)
         result = peer_channel.set_channel_session(root, caller["link_id"], body["session"])
     except (LetterRefused, PeerLinkError) as exc:
-        return _refuse(root, exc.code, str(exc), **facts)
+        return _refuse(root, exc.code, str(exc), audited=not check, **facts)
     peer_channel_queue.trigger_link_flush(root, caller["link_id"])
     return JSONResponse(result, headers=_NO_STORE)
 
 
 async def api_letters_channel(request: Request) -> JSONResponse:
     """Dedicated letters-door route ``POST /api/letters/channel`` (R6): never mounted on the main port."""
+    from ouroboros import peer_channel
+    from ouroboros.peer_links import PeerLinkError
+
     caller = _peer(request)
     if caller is None:
         return await asyncio.to_thread(_refuse, request_drive_root(request), "link_unknown", "a link key is required")
     body = await request_json_or(request, None)
-    return await run_sync_to_completion(_announce_channel, request, caller, body)
+    response = await run_sync_to_completion(_announce_channel, request, caller, body)
+    if (response.status_code != 200 or not isinstance(body, dict) or set(body) != {"check"}
+            or request.headers.get(peer_channel.RETURN_CHECK_HEADER) != "1"):
+        return response
+    root, link_id, session = request_drive_root(request), caller["link_id"], body["check"]
+    try:
+        target = await run_sync_to_completion(peer_channel.channel_return_target, root, link_id, session)
+    except PeerLinkError as exc:
+        result = {"channel_end_missing": "unavailable", "channel_session_stale": "mismatch",
+                  "link_unknown": "mismatch"}.get(exc.code, "unreadable")
+    else:
+        # No registry lock or sync worker is held while the terminal check crosses the return socket.
+        result = await peer_channel.observe_channel_return(target, link_id, session)
+    if result == "verified":
+        response = await run_sync_to_completion(_announce_channel, request, caller, body)
+        if response.status_code != 200:
+            return response
+    return JSONResponse({**json.loads(response.body), "return_check": result}, headers=_NO_STORE)
 
 
 def _invite(request: Request, body: dict) -> dict:
@@ -1086,17 +1113,66 @@ def _invite(request: Request, body: dict) -> dict:
 
 
 def _accept(request: Request, body: dict) -> dict:
+    from ouroboros import peer_ssh_manager
     from ouroboros.peer_links import PeerLinkError, accept_invite, preview_invite
 
-    if set(body) - {"invite", "preview", "own_url", "label", "own_label", "note", "may_start", "session"}:
+    allowed = {"invite", "preview", "own_url", "label", "own_label", "note", "may_start", "session", "ssh_alias"}
+    if set(body) - allowed:
         raise PeerLinkError("unexpected_fields",
-                            "accept takes invite, preview, own_url, label, own_label, note, may_start and session")
+                            "accept takes invite, preview, own_url, label, own_label, note, may_start, session and ssh_alias")
     if body.get("preview") is True:
         return preview_invite(body.get("invite"))
     session = body["session"] if "session" in body else ""
+    ssh_alias = body["ssh_alias"] if "ssh_alias" in body else ""
+    if ssh_alias and not isinstance(ssh_alias, str):
+        raise PeerLinkError("invalid_ssh_alias", "ssh_alias must be a string", 400)
+    if str(ssh_alias or "").strip() and not session:
+        return peer_ssh_manager.accept_remote_invite(
+            request_drive_root(request), invite=body.get("invite"), ssh_alias=str(ssh_alias).strip(),
+            label=body.get("label", ""), own_label=body.get("own_label", ""),
+            note=body.get("note", ""), may_start=body.get("may_start"),
+        )
     return accept_invite(request_drive_root(request), body.get("invite"), own_url=_own_url(request, body),
-                         session=session, label=body.get("label") or "", own_label=body.get("own_label") or "",
-                         note=body.get("note") or "", may_start=body.get("may_start"))
+                         session=session, ssh_alias=str(ssh_alias or "").strip(), label=body.get("label") or "",
+                         own_label=body.get("own_label") or "", note=body.get("note") or "",
+                         may_start=body.get("may_start"))
+
+
+def _connect_ssh(request: Request, body: dict) -> dict:
+    from ouroboros import peer_ssh_manager
+    from ouroboros.peer_links import PeerLinkError
+
+    allowed = {"ssh_alias", "label", "own_label", "note", "may_start", "remote_may_start", "attempt_id"}
+    if set(body) - allowed:
+        raise PeerLinkError("unexpected_fields",
+                            "connect-ssh takes ssh_alias, label, own_label, note, may_start, remote_may_start and attempt_id")
+    if "ssh_alias" not in body or not isinstance(body.get("ssh_alias"), str) or not body["ssh_alias"].strip():
+        raise PeerLinkError("invalid_ssh_alias", "ssh_alias is required", 400)
+    remote_may_start = body.get("remote_may_start", True)
+    return peer_ssh_manager.connect_ssh(
+        request_drive_root(request), ssh_alias=body["ssh_alias"].strip(),
+        label=body.get("label", ""), own_label=body.get("own_label", ""),
+        note=body.get("note", ""), may_start=body.get("may_start"), remote_may_start=remote_may_start,
+        **({"attempt_id": body["attempt_id"]} if "attempt_id" in body else {}),
+    )
+
+
+def _remote_code(request: Request, body: dict) -> dict:
+    from ouroboros import peer_ssh_manager
+    from ouroboros.peer_links import PeerLinkError
+
+    if body:
+        raise PeerLinkError("unexpected_fields", "remote-code takes no fields")
+    return peer_ssh_manager.remote_code(request_drive_root(request), str(request.path_params["link_id"]))
+
+
+def _reconnect(request: Request, body: dict) -> dict:
+    from ouroboros import peer_ssh_manager
+    from ouroboros.peer_links import PeerLinkError
+
+    if body:
+        raise PeerLinkError("unexpected_fields", "reconnect takes no fields")
+    return peer_ssh_manager.reconnect_link(request_drive_root(request), str(request.path_params["link_id"]))
 
 
 async def api_peer_link_invite(request: Request) -> JSONResponse:
@@ -1107,27 +1183,65 @@ async def api_peer_link_accept(request: Request) -> JSONResponse:
     return await _owner_call(request, _accept)
 
 
+async def api_peer_link_connect_ssh(request: Request) -> JSONResponse:
+    """Owner-only automated cross-machine SSH introduction (never mounted on the letters door)."""
+    return await _owner_call(request, _connect_ssh)
+
+
+async def api_peer_link_remote_code(request: Request) -> JSONResponse:
+    """Owner-only read of the remote code for a pending automatic SSH introduction."""
+    return await _owner_call(request, _remote_code)
+
+
+async def api_peer_link_reconnect(request: Request) -> JSONResponse:
+    """Owner-only SSH channel reconnect/wake (never mounted on the letters door)."""
+    return await _owner_call(request, _reconnect)
+
+
 async def api_peer_link_read(request: Request) -> JSONResponse:
     """Owner-only local read while an invitation is open; no place or letter history."""
-    from ouroboros.peer_links import introduction_view
+    from ouroboros.peer_links import introduction_view, is_ssh_connect_attempt, read_ssh_connect_attempt
 
-    return await _owner_call(request, lambda req, _body: {
-        "link": introduction_view(request_drive_root(req), req.path_params["link_id"])})
+    def read(req: Request, _body: dict) -> dict:
+        link_id = req.path_params["link_id"]
+        root = request_drive_root(req)
+        if is_ssh_connect_attempt(link_id):
+            return read_ssh_connect_attempt(root, link_id)
+        return {"link": introduction_view(root, link_id)}
+
+    return await _owner_call(request, read)
+
+
+def _revoke(request: Request, body: dict) -> dict:
+    from ouroboros import peer_ssh_manager
+    from ouroboros.peer_links import PeerLinkError, revoke
+
+    if set(body) - {"revoke_remote"}:
+        raise PeerLinkError("unexpected_fields", "revoke takes only optional revoke_remote")
+    revoke_remote = body.get("revoke_remote", False)
+    if type(revoke_remote) is not bool:
+        raise PeerLinkError("invalid_request", "revoke_remote must be a boolean")
+    link_id = str(request.path_params["link_id"])
+    if revoke_remote:
+        return peer_ssh_manager.revoke_with_remote(request_drive_root(request), link_id, revoke_remote=True)
+    return revoke(request_drive_root(request), link_id)
 
 
 async def api_peer_link_revoke(request: Request) -> JSONResponse:
-    from ouroboros.peer_links import revoke
-
-    link_id = str(request.path_params["link_id"])
-    return await _owner_call(request, lambda req, _body: revoke(request_drive_root(req), link_id))
+    return await _owner_call(request, _revoke)
 
 
 def _confirm(request: Request, body: dict) -> dict:
-    from ouroboros.peer_links import PeerLinkError, confirm
+    from ouroboros import peer_ssh_manager
+    from ouroboros.peer_links import PeerLinkError
 
-    if body:
-        raise PeerLinkError("unexpected_fields", "confirm takes no fields: my human compared the codes")
-    return confirm(request_drive_root(request), str(request.path_params["link_id"]))
+    if set(body) - {"confirm_remote"}:
+        raise PeerLinkError("unexpected_fields", "confirm takes no fields or optional confirm_remote")
+    confirm_remote = body.get("confirm_remote", False)
+    if type(confirm_remote) is not bool:
+        raise PeerLinkError("invalid_request", "confirm_remote must be a boolean")
+    link_id = str(request.path_params["link_id"])
+    return peer_ssh_manager.confirm_with_remote(request_drive_root(request), link_id, confirm_remote=confirm_remote)
 
 
 async def api_peer_link_confirm(request: Request) -> JSONResponse:
@@ -1173,9 +1287,12 @@ def peer_owner_routes() -> list[Route]:
     """Owner-only link management routes mounted exclusively on the main server."""
     return [Route("/api/peer-links/invite", api_peer_link_invite, methods=["POST"]),
             Route("/api/peer-links/accept", api_peer_link_accept, methods=["POST"]),
+            Route("/api/peer-links/connect-ssh", api_peer_link_connect_ssh, methods=["POST"]),
             Route("/api/peer-links/{link_id}", api_peer_link_read, methods=["GET"]),
+            Route("/api/peer-links/{link_id}/remote-code", api_peer_link_remote_code, methods=["POST"]),
             Route("/api/peer-links/{link_id}/confirm", api_peer_link_confirm, methods=["POST"]),
-            Route("/api/peer-links/{link_id}/revoke", api_peer_link_revoke, methods=["POST"])]
+            Route("/api/peer-links/{link_id}/revoke", api_peer_link_revoke, methods=["POST"]),
+            Route("/api/peer-links/{link_id}/reconnect", api_peer_link_reconnect, methods=["POST"])]
 
 
 def peer_letter_routes() -> list[Route]:

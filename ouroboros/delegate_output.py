@@ -20,7 +20,7 @@ import pathlib
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
 from ouroboros.delegate_custody import RunCustody as _RunCustody
@@ -189,7 +189,7 @@ def _rootless_read(direct: Dict[str, Any]) -> Dict[str, Any]:
     return {**direct, "arguments": {key: value for key, value in args.items() if key != "root"}}
 
 
-def project_output_readers(row: Dict[str, Any], publisher_task_id: str = "") -> Dict[str, Any]:
+def project_output_readers(row: Dict[str, Any], publisher_task_id: str = "", *, readers: bool = True) -> Dict[str, Any]:
     """Prefer the receipt-bound reader, without changing retained receipt bytes.
 
     ``task_id`` on a source is its staging store, NOT its physical publisher.
@@ -198,11 +198,17 @@ def project_output_readers(row: Dict[str, Any], publisher_task_id: str = "") -> 
     Direct staging reads remain available to the owner for D7 acknowledgement
     and open for any other actor whose read roots hold the file (``_rootless_read``).
     No source is opened and no read grant or consumption receipt is created.
+    A run folder no observation names reads as ``unbound_run_dir`` (``bound_folder``);
+    ``readers=False`` applies only that and keeps every stored reader (``public_task_result``).
     """
     projected = dict(row)
+    seen = row.get("terminal_observation")
 
     def source(ref: Any) -> Any:
         if not isinstance(ref, dict):
+            return ref
+        ref = bound_folder(ref)
+        if not readers:
             return ref
         old = ref.get("source_read")
         args = old.get("arguments") if isinstance(old, dict) else None
@@ -226,13 +232,16 @@ def project_output_readers(row: Dict[str, Any], publisher_task_id: str = "") -> 
     for key in ("other_staged_outputs", "other_terminal_observations"):
         if isinstance(row.get(key), list):
             projected[key] = [source(ref) for ref in row[key]]
+    if isinstance(row.get("engine_locator"), dict):
+        projected["engine_locator"] = bound_folder(
+            row["engine_locator"], "terminal_sha", seen.get("sha256") if isinstance(seen, dict) else None)
     return projected
 
 
-def project_task_output_readers(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Read projection for current, predecessor and Wrap up receipt locators."""
+def project_task_output_readers(data: Dict[str, Any], *, readers: bool = True) -> Dict[str, Any]:
+    """Read projection for current, predecessor and Wrap up receipt locators (``readers``: ``project_output_readers``)."""
     def rows(value: Any, publisher: str) -> Any:
-        return ([project_output_readers(row, publisher) if isinstance(row, dict) else row
+        return ([project_output_readers(row, publisher, readers=readers) if isinstance(row, dict) else row
                  for row in value] if isinstance(value, list) else value)
 
     def audit(value: Any, publisher: str) -> Any:
@@ -303,23 +312,64 @@ def observation_folder(entry, sha: Any) -> str:
     return folder if isinstance(folder, str) else ""
 
 
+# A folder a receipt printed on a ref without naming the observation it was mirrored for is evidence, never an address.
+_UNBOUND = "unbound_run_dir"
+_FOLDER_KEYS = ("run_dir", "run_dir_for", _UNBOUND)
+
+
+def bound_folder(ref: Any, marker: str = "run_dir_for", observed: Any = None) -> Any:
+    """``ref`` whose ``run_dir`` stays its address only where ``ref[marker]`` names the observation the folder was
+    mirrored for: an answer's ``run_dir_for`` equal to its own ``terminal_sha`` (the default), an engine locator's
+    ``terminal_sha`` equal to ``observed``, its row's terminal observation, when that is known. Any other folder on the
+    remote fact shelf (``on_fact_shelf``) proves no observation's and becomes ``unbound_run_dir``; a folder off it (a
+    local run's own, or a path from elsewhere, proven by nothing here) stays as recorded."""
+    folder = ref.get("run_dir") if isinstance(ref, Mapping) else None
+    if not (isinstance(folder, str) and folder):
+        return ref
+    observed = observed or ref.get("terminal_sha")
+    if observed and ref.get(marker) == observed:
+        return ref
+    from ouroboros.remote_fact_mirror import on_fact_shelf
+
+    if not on_fact_shelf(folder):
+        return ref
+    return {**{key: value for key, value in ref.items() if key != "run_dir"}, _UNBOUND: folder}
+
+
+def _folder_of(*refs: Mapping[str, Any]) -> Dict[str, Any]:
+    """Folder facts of the first of ``refs`` holding an address (``run_dir``), else of the first holding evidence."""
+    for keys in (("run_dir", "run_dir_for"), (_UNBOUND,)):
+        for ref in refs:
+            if ref.get(keys[0]):
+                return {key: ref[key] for key in keys if key in ref}
+    return {}
+
+
+def _folderless(ref: Mapping[str, Any]) -> Dict[str, Any]:
+    return {key: value for key, value in ref.items() if key not in _FOLDER_KEYS}
+
 def recorded_engine_locator(entry) -> Optional[Dict[str, Any]]:
-    """Settlement facts plus the exact terminal observation's later, complete local fact mirror, if any."""
-    folder = observation_folder(entry, entry.terminal_source.get("sha256"))
-    if folder:
-        return {**(entry.engine_locator or {}), "run_dir": folder}
-    return entry.engine_locator
+    """Settlement facts plus the exact terminal observation's later, complete local fact mirror, if any, named by that
+    observation (``terminal_sha``) as an answer's address is, so a merge tells it from one an older receipt printed
+    unbound (``kept_run_folder``). A remote run's settlement row names no observation, so a folder it holds is shown
+    for none (``observation_folder`` binds one)."""
+    sha = entry.terminal_source.get("sha256")
+    folder, locator = observation_folder(entry, sha), entry.engine_locator
+    if locator and (getattr(entry, "engine_ref", None) or {}).get("kind") == "remote":
+        locator = {key: value for key, value in locator.items() if key != "run_dir"}
+    return {**(locator or {}), "run_dir": folder, "terminal_sha": sha} if folder else locator
 
 
-def earlier_answer(entry) -> Dict[str, Any]:
-    """What a receipt's ``staged_output`` adds when the retained answer materializes an earlier terminal observation
-    than the current one: that observation (``terminal_sha``) and, once known, its own folder (``run_dir``); ``{}``
-    for the current observation's answer, whose folder ``recorded_engine_locator`` publishes."""
+def answer_address(entry) -> Dict[str, Any]:
+    """What a receipt's ``staged_output`` adds for the retained answer's own address: the terminal observation it
+    materializes (``terminal_sha``) and that observation's local folder (``run_dir``, named by it in ``run_dir_for``:
+    ``bound_folder``), which the ref keeps wherever it goes next (``published_answers``). An answer with no such
+    folder names its observation only when it is not the current one."""
     sha, current = entry.output_terminal_sha, entry.terminal_source.get("sha256")
-    if not (sha and current and sha != current):
-        return {}
     folder = observation_folder(entry, sha)
-    return {"terminal_sha": sha, **({"run_dir": folder} if folder else {})}
+    if not folder and not (sha and current and sha != current):
+        return {}
+    return {"terminal_sha": sha, **({"run_dir": folder, "run_dir_for": sha} if folder else {})}
 
 
 def same_observation(row: Dict[str, Any], old: Dict[str, Any]) -> bool:
@@ -338,26 +388,69 @@ def carried_locators(row: Dict[str, Any], old: Dict[str, Any], keys: tuple) -> D
                       if key in old and key not in row and (keep or key != "engine_locator")}}
 
 
+def _proven_folder(locator: Any, sha: Any, own: Any) -> str:
+    """The folder a stored engine ``locator`` proves for terminal observation ``sha``, "" while unproven: the one it
+    names by that observation (``recorded_engine_locator``), else, naming none, the run's one engine folder that the
+    audit's own locator ``own`` publishes alike (a local run's). An older receipt printed a remote run's settlement
+    folder beside whichever observation stood, naming none: it proves no observation's."""
+    folder = locator.get("run_dir") if isinstance(locator, dict) else None
+    if not (sha and isinstance(folder, str) and folder):
+        return ""
+    if "terminal_sha" in locator:
+        return folder if locator["terminal_sha"] == sha else ""
+    return folder if isinstance(own, dict) and "terminal_sha" not in own and own.get("run_dir") == folder else ""
+
+
 def kept_run_folder(row: Dict[str, Any], old: Dict[str, Any]) -> Dict[str, Any]:
     """``row``, one run's receipt after an audit's merge, with the folder its stored receipt ``old`` published when the
     audit names none: it read custody before the local copy of the run's remote facts was recorded
-    (``recorded_engine_locator``). Only beside the same terminal observation: another's never takes the path.
-    An answer kept from an earlier observation (``earlier_answer``) keeps the folder ``old`` published for that
-    very answer, on it or beside the observation it names, as its own ``run_dir``: bound by digests, never by name."""
-    locator, kept = row.get("engine_locator"), old.get("engine_locator")
+    (``recorded_engine_locator``). Only a folder named by the same terminal observation: another's never takes the
+    path, nor one an older receipt printed beside it unnamed (a local run's own folder is fixed at settlement).
+    An answer kept from an earlier observation (``answer_address``) keeps the folder ``old`` published for that
+    very answer, on it or proven beside the observation it names (``_proven_folder``), as its own ``run_dir`` named
+    by it (``run_dir_for``): bound by digests, never by name. A snapshot ``old`` printed unnamed proves neither
+    (``bound_folder``)."""
     seen, shown = row.get("terminal_observation"), old.get("terminal_observation")
+    locator, kept = row.get("engine_locator"), bound_folder(
+        old.get("engine_locator"), "terminal_sha", shown.get("sha256") if isinstance(shown, dict) else None)
     if (all(isinstance(part, dict) for part in (locator, kept, seen, shown)) and kept.get("run_dir")
-            and not locator.get("run_dir") and seen.get("sha256") and seen.get("sha256") == shown.get("sha256")):
-        row = {**row, "engine_locator": {**locator, "run_dir": kept["run_dir"]}}
-    answer, before = row.get("staged_output"), old.get("staged_output")
+            and not locator.get("run_dir") and seen.get("sha256") and seen.get("sha256") == shown.get("sha256")
+            and kept.get("terminal_sha") == seen["sha256"]):
+        row = {**row, "engine_locator": {**locator, "run_dir": kept["run_dir"], "terminal_sha": seen["sha256"]}}
+    answer, before = row.get("staged_output"), bound_folder(old.get("staged_output"))
     if not (isinstance(answer, dict) and answer.get("terminal_sha") and not answer.get("run_dir")
             and isinstance(before, dict) and before.get("sha256") == answer.get("sha256")):
         return row
     observed = answer["terminal_sha"]
     folder = (before.get("run_dir") if before.get("terminal_sha") == observed else None) or (
-        kept.get("run_dir") if isinstance(kept, dict) and isinstance(shown, dict)
+        _proven_folder(kept, observed, locator) if isinstance(shown, dict)
         and shown.get("sha256") == observed else None)
-    return {**row, "staged_output": {**answer, "run_dir": folder}} if isinstance(folder, str) and folder else row
+    if not (isinstance(folder, str) and folder):
+        return row
+    return {**row, "staged_output": {**_folderless(answer), "run_dir": folder, "run_dir_for": observed}}
+
+
+def published_answers(refs: List[Mapping[str, Any]], row: Mapping[str, Any]) -> tuple:
+    """``(own, others)`` of one run's receipt merge: ``row``'s own answer and every other answer ``refs`` holds (the
+    stored receipt's published refs first, ``row``'s own last), each with the address it was published with
+    (``answer_address``): one entry per digest and observation, a folder carried only within one, a ref naming no
+    observation kept only where no other names its digest; a folder is an address only where proven, else evidence
+    (``bound_folder``). An own answer an audit read before its folder was recorded takes the address (or evidence)
+    published for its digest beside ``row``'s own observation: paired by digests, never by path."""
+    keyed: Dict[tuple, Dict[str, Any]] = {}
+    for ref in refs:
+        ref = bound_folder(ref)
+        key = (ref["sha256"], str(ref.get("terminal_sha") or ""))
+        keyed[key] = {**_folderless(ref), **_folder_of(ref, keyed.get(key, {}))}
+    own, seen = row.get("staged_output"), row.get("terminal_observation")
+    if isinstance(own, Mapping) and own.get("sha256"):
+        own = keyed.pop((own["sha256"], str(own.get("terminal_sha") or "")), own)
+        known = keyed.get((own["sha256"], str(seen.get("sha256") or "")), {}) if isinstance(seen, Mapping) else {}
+        if not own.get("terminal_sha") and _folder_of(known):
+            keyed.pop((own["sha256"], known["terminal_sha"]))
+            own = {**_folderless(own), "terminal_sha": known["terminal_sha"], **_folder_of(known)}
+    named = {own.get("sha256") if isinstance(own, Mapping) else None, *(sha for sha, observed in keyed if observed)}
+    return own, [ref for (sha, observed), ref in sorted(keyed.items()) if observed or sha not in named]
 
 
 # Proven-coverage ledger for staged artifacts: merged, sorted character intervals

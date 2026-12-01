@@ -526,7 +526,9 @@ class HeartbeatOutbound(TypedDict):
     ts: NotRequired[str]
 
 
-class ExtensionLifecycleOutbound(TypedDict):  # On this notice, re-read GET /api/widgets and GET /api/extensions.
+# Re-read widgets/extensions on load/unload. An Ouroboros place_changed with
+# data.place_id invalidates only GET /api/places for Circles (CLIENT_CONTRACT §11).
+class ExtensionLifecycleOutbound(TypedDict):
     """Outbound extension lifecycle notification."""
 
     type: Literal["extension_lifecycle"]

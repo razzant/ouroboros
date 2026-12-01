@@ -555,7 +555,8 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
             drive_started(_pool().DRIVE_ROOT, candidate)
             _mirror_assigned_running_status(candidate)
             selection = resume_read(queue, candidate) if lane else None  # C2's reads for the put, before Q
-            with scheduled_start(queue.DRIVE_ROOT, candidate) as allowed, queue._queue_lock:
+            from supervisor.queue import bindings_before_q  # the revalidation's bindings, read before Q
+            with scheduled_start(queue.DRIVE_ROOT, candidate) as allowed, bindings_before_q(queue.DRIVE_ROOT), queue._queue_lock:
                 if not allowed:
                     return False
                 if lane and not (_launch_claim_held(queue, candidate, worker, token)

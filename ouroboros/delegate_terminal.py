@@ -246,7 +246,7 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
     complete as an observation, never proof that the whole output was collected. A row
     that recorded none of them adds no key, so its stored receipt stays byte-identical.
     """
-    from ouroboros.delegate_output import earlier_answer, recorded_engine_locator, staged_output_address
+    from ouroboros.delegate_output import answer_address, recorded_engine_locator, staged_output_address
 
     facts: Dict[str, Any] = {}
     if row.terminal_source:
@@ -258,12 +258,14 @@ def _answer_locators(drive_root: Any, row: Any) -> Dict[str, Any]:
                 "task_id": str(row.task_id),
                 "delegated_output_sha256": str(row.terminal_source.get("sha256") or "")}},
         }
-    if locator := recorded_engine_locator(row):
-        facts["engine_locator"] = dict(locator)
+    # A remote settlement whose only fact was its unbound folder publishes its locator empty: an older receipt that
+    # printed that folder is not carried back whole (``carried_locators``).
+    if (locator := recorded_engine_locator(row)) or row.engine_locator:
+        facts["engine_locator"] = dict(locator or {})
     if row.output_source and row.output_artifact:
         address = staged_output_address(drive_root, row)
         facts["staged_output"] = {
-            **dict(row.output_source), "complete": bool(row.output_complete), **earlier_answer(row),
+            **dict(row.output_source), "complete": bool(row.output_complete), **answer_address(row),
             **({"read": {"tool": "read_file", "arguments": {
                 **address, "start_line": 1, "max_lines": 2000}}} if address else {}),
             "source_read": {"tool": "get_task_result", "arguments": {
@@ -620,13 +622,11 @@ def _published_observations(receipt: Mapping[str, Any]) -> List[Mapping[str, Any
 
 
 def _keep_published_outputs(row: Dict[str, Any], old: Mapping[str, Any]) -> Dict[str, Any]:
-    """``row`` plus every digest ``old`` published beside ``row``'s own ``staged_output``."""
-    refs = {ref["sha256"]: ref for receipt in (old, row) for ref in _published_refs(receipt)}
-    own = row.get("staged_output")
-    refs.pop(own.get("sha256") if isinstance(own, Mapping) else None, None)
+    """``row`` plus every digest ``old`` published beside ``row``'s own ``staged_output``, each with its address."""
+    from ouroboros.delegate_output import published_answers
+    own, others = published_answers([*_published_refs(old), *reversed(_published_refs(row))], row)
     kept = {key: value for key, value in row.items() if key not in (_OTHER_OUTPUTS_KEY, _OTHER_OBSERVATIONS_KEY)}
-    if refs:
-        kept[_OTHER_OUTPUTS_KEY] = [refs[sha] for sha in sorted(refs)]
+    kept.update({**({"staged_output": own} if own else {}), **({_OTHER_OUTPUTS_KEY: others} if others else {})})
     observations = {ref["sha256"]: ref for receipt in (old, row) for ref in _published_observations(receipt)}
     own_observation = row.get("terminal_observation")
     observations.pop(own_observation.get("sha256") if isinstance(own_observation, Mapping) else None, None)

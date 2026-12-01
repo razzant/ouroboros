@@ -29,13 +29,13 @@ def test_native_question_census_agrees_with_current_detail(tmp_path, kind):
                                               'quiz_state': 'open', 'ts': asked['asked_at']}]
 
 
-def test_unreadable_binding_is_unknown_in_both_readers(tmp_path, monkeypatch):
-    from ouroboros import projects_registry as registry
+def test_unreadable_binding_is_unknown_in_both_readers(tmp_path):
+    from tests._bindings import break_bindings
     create_project(tmp_path, 'context-a', name='Context A')
     write_task_result(tmp_path, 'native', 'completed', chat_id=1)
     record_asked(tmp_path, 'native', quiz_id='q', question='Which?', options=['A'])
     record_publication(tmp_path, 'native', 'q', 1)
-    monkeypatch.setattr(registry, '_load_bindings', lambda *a, **kw: (_ for _ in ()).throw(ValueError('unreadable')))
+    break_bindings(tmp_path)
     detail = detail_client(tmp_path).get('/api/tasks/native').json()
     snapshot = main_decisions_snapshot(tmp_path, [], {})
     assert detail['question_rooms']['q'] == {'state': 'unknown'}

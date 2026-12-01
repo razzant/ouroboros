@@ -530,17 +530,21 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
             elif owner_restart and (never_started(task) and schedule_replay or recheck):
                 row = hold_for_owner_restart(dict(task), _queue().DRIVE_ROOT)
             elif (owner_restart and (not schedule_replay or not never_started(task))
-                  or (dispatch == "possible" or verdict == "possible") and not project_hold):
+                  or (dispatch == "possible" or verdict == "possible") and not project_hold and (
+                      not schedule_replay or (saved_refusal := saved_step_refusal(task, _queue().DRIVE_ROOT)))):
                 row = dict(task)  # a committed mark under a stale snapshot is held as visibly as its own
+                if (not transaction and stop_door == "app_stop"
+                        and saved_refusal in {"resume_evidence_unavailable", "saved_work_unverified"}):
+                    # Keep the ordinary exit beside its refusal; Resume must verify the source and attempt again.
+                    hold_stopped_queue(row, _queue().DRIVE_ROOT, stop_door, proof=returned)
                 basis = saved_refusal or (schedule_refusal_basis(verdict) if not schedule_replay else "dispatch_unconfirmed")
-                hold_budget_row(row, reason="dispatch_outcome_unknown",
-                                extra={"refusal_basis": basis},
+                hold_budget_row(row, reason="dispatch_outcome_unknown", extra={"refusal_basis": basis},
                                 result_root=_queue().DRIVE_ROOT)
             elif not project_hold and not schedule_replay:
                 continue  # settled, contended or unprovable: the occurrence reconcile owns it
             elif saved_or_accepted or recheck:
-                # Quit/crash retain ALL accepted work for explicit Resume (#1563).
-                # Project verification is independent: healing it cannot release
+                # Quit/crash retain ALL accepted work for explicit Resume (#1563), a saved step whose next attempt
+                # never launched at any snapshot age. Project verification is independent: healing it cannot release
                 # the owner's application-stop hold, even for a fresh snapshot.
                 row = hold_stopped_queue(dict(task), _queue().DRIVE_ROOT, stop_door, proof=returned,
                                          persist_result=returned is not None)
