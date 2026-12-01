@@ -63,8 +63,8 @@ def dispatch_executor_note(decision: Optional[SubagentExecutorResolution],
                  if provenance else " ")
     return (
         f"EXECUTOR: your parent selected the configured agent-session route ({route}). "
-        "You are its Ouroboros NANNY." + cognition + "For fresh work the host starts the exact leaf "
-        "before your first round. Restored supervision follows its continuation receipt; "
+        "You are its Ouroboros NANNY." + cognition + "For fresh work the host attempts the exact leaf "
+        "before your first round without waiting; read its receipt. Restored supervision follows its continuation receipt; "
         "the receipt states custody, and waiting is your own call "
         "(delegate_wait when you want its facts). Your "
         "supervisory rounds are for judgment — verify and integrate what the run "
@@ -95,8 +95,12 @@ def executor_blocked_outcome(
     the producer's detail, the reset instant, #1241) and names the alternatives recorded at this refusal, not ranked
     and not checked. Their rows stay whole in the usage and in the task's recorded ``subagent_availability``, which
     ``task_id`` (the refused task) lets the text address exactly; the owner's descriptions of them are resident in
-    the parent's Available subagents when present, so the text does not repeat them (owner, 27.11.2026).
-    ``reason_code`` keeps its codes.
+    the parent's Available subagents when present, so the text does not repeat them (owner, 27.11.2026). A start
+    its producer refused while preparing the folder its run works in (``workspace_unprepared`` in the recorded
+    refusal facts, never inferred from a reason name), or else its input files (``inputs_unprepared``), names none
+    and states only what is established: that folder or those files were not prepared and no request to start the
+    model was sent, which by itself says nothing of the route or of a sign-in; its card reads
+    ``subagent_workspace_unprepared`` or ``subagent_inputs_unprepared``. ``reason_code`` keeps its codes.
     """
     from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
 
@@ -104,6 +108,9 @@ def executor_blocked_outcome(
     api_row = availability.get("route_kind") == "api_model" or (
         decision.requested == "native" and decision.reason == "credentials_unavailable")
     reason = "credentials_unavailable" if api_row else str(decision.reason or "configured_session_unavailable")
+    folder = not api_row and availability.get("workspace_unprepared") is True
+    inputs = not api_row and not folder and availability.get("inputs_unprepared") is True
+    unsent = "working folder" if folder else "input files" if inputs else ""  # what the producer could not prepare
     verbs = "delegate tools (delegate_start/delegate_wait/delegate_cancel)"
     # Q1A preflight (2026-08-10): a healthy route whose child toolset hides the verbs, or whose introspection
     # failed (visibility UNKNOWN, not disproven); the fix is tool policy, not waiting for the route.
@@ -113,7 +120,8 @@ def executor_blocked_outcome(
                                     "policy or task contract that hides them",
         "delegate_visibility_unverified": f"the toolset introspection failed, so the visibility of the {verbs} "
                                           "could not be verified",
-    }.get(reason, f"its route cannot run: {reason}")
+    }.get(reason) or (f"Ouroboros could not prepare its {unsent} ({reason}), so no request to start its model "
+                      "was sent" if unsent else f"its route cannot run: {reason}")
     alternatives = availability.get("alternatives") if isinstance(availability.get("alternatives"), list) else []
     # Each handle as the scheduler takes it (compared, never parsed: some hold spaces or brackets).
     names = [str(row.get("subagent_id") or "") for row in alternatives if isinstance(row, dict)]
@@ -126,7 +134,9 @@ def executor_blocked_outcome(
         # The producer's own words (a refused snapshot provision names the lock holder), not only a code (#1241).
         + (f" {availability['detail']}" if availability.get("detail") else "")
         + " The task was NOT run and spent nothing; the host did not substitute another model, route or substrate."
-        + (" Configured alternatives at this refusal (not ranked, availability not checked; descriptions in "
+        + (" By itself this says nothing about whether its route is available or needs a new sign-in; this subagent "
+           "can be scheduled again once the cause above is cleared." if unsent
+           else " Configured alternatives at this refusal (not ranked, availability not checked; descriptions in "
            "Available subagents when present): " + json.dumps(names, ensure_ascii=False) + "." + reader if names else "")
     )
     # The codes stay literal (the provenance drift guard reads them from this keyword).
@@ -135,6 +145,7 @@ def executor_blocked_outcome(
         terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE,
         reason_code=("delegate_tools_invisible" if reason == "delegate_tools_invisible"
                      else "delegate_visibility_unverified" if reason == "delegate_visibility_unverified"
+                     else "subagent_workspace_unprepared" if folder else "subagent_inputs_unprepared" if inputs
                      else "subagent_executor_unavailable"),
     )
 
@@ -194,7 +205,8 @@ def _record_executor_resolution(
 def _blocked_executor_terminal(cap_info: Dict[str, Any], task: Optional[Dict[str, Any]] = None) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """p34's typed terminal for a blocked executor pin, rebuilt from the facts
     cap_info carried across the (ctx, messages, cap_info) seam. The placeholder
-    method p2 kept for exactly this synthesis is deleted; this is the one body."""
+    method p2 kept for exactly this synthesis is deleted; this is the one body.
+    Its trace note is the terminal's own ``reason_code``: one cause per record."""
     text, usage = executor_blocked_outcome(SubagentExecutorResolution(
         requested=str(cap_info.get("executor_blocked_requested") or "harness"),
         executor="blocked",
@@ -203,7 +215,7 @@ def _blocked_executor_terminal(cap_info: Dict[str, Any], task: Optional[Dict[str
     ), availability=(task or {}).get("subagent_availability")
         if isinstance((task or {}).get("subagent_availability"), dict) else {},
         task_id=str((task or {}).get("id") or ""))
-    return text, usage, {"reasoning_notes": ["subagent_executor_unavailable"], "tool_calls": []}
+    return text, usage, {"reasoning_notes": [usage["reason_code"]], "tool_calls": []}
 
 
 def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:

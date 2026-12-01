@@ -598,18 +598,27 @@ def find_started_runs(gateway: Any, record: Mapping[str, Any]) -> Tuple[List[str
     return list(dict.fromkeys(found)), facts
 
 
-def _named_run(record: Mapping[str, Any], ref: Mapping[str, Any], facts: Mapping[str, Any]) -> Tuple[str, str]:
-    """``(job, listed)``: the job a refused start's own answer named (this read's, ``accepted_after_refusal``, else
-    the one its permission on this very engine and store keeps, ``remote_deadline.start_refusal``) and the name its
-    store lists it by now, its run once one is bound (``job_runs``); ``("", "")`` when none was named. The permission
-    is read where its start wrote it, the installation's data root, never a custody drive; nothing is asked of the
-    engine. ``listed`` counts only when the found identities name it."""
+def kept_answer(invocation_id: str, ref: Any) -> Optional[Dict[str, Any]]:
+    """What a refused remote start's own answer said of the job it named, as its permission on this very engine and
+    store (``ref``) keeps it (``remote_deadline.start_refusal``), in ``delegate_accepted.named_command``'s words:
+    ``{}`` when it keeps none, ``None`` when no such permission can be read, so what an answer said is unknown. Read
+    where its start wrote it, the installation's data root, never a custody drive; nothing is asked of the engine."""
     from ouroboros.remote_deadline import bound_to, read
 
-    job, invocation = str(record.get("accepted_job") or ""), str(record.get("invocation_id") or "")
-    if not job and invocation:
-        kept = read(invocation) or {}
-        job = str(kept.get("accepted_job") or "") if bound_to(kept, ref) else ""
+    kept = read(invocation_id) if invocation_id else None
+    if kept is None or not bound_to(kept, ref):
+        return None
+    job, store = str(kept.get("accepted_job") or ""), str(kept.get("accepted_store") or "")
+    return {"jobId": job, "state": str(kept.get("accepted_state") or ""), "storeId": store,
+            "reported": not store} if job else {}
+
+
+def _named_run(record: Mapping[str, Any], ref: Mapping[str, Any], facts: Mapping[str, Any]) -> Tuple[str, str]:
+    """``(job, listed)``: the job a refused start's own answer named (this read's, ``accepted_after_refusal``, else
+    the one its permission keeps, ``kept_answer``) and the name its store lists it by now, its run once one is bound
+    (``job_runs``); ``("", "")`` when none was named. ``listed`` counts only when the found identities name it."""
+    job = str(record.get("accepted_job") or "") or str((kept_answer(
+        str(record.get("invocation_id") or ""), ref) or {}).get("jobId") or "")
     return job, (str((facts.get("job_runs") or {}).get(job) or job) if job else "")
 
 
@@ -619,8 +628,9 @@ def locate_started(gateway: Any, record: Mapping[str, Any]) -> Any:
     body this computer recorded. The first found, or the job a refused start's own answer named (this read's, else the
     one its permission keeps) once its proven store lists it, by its run once one is bound to it (else
     ``unavailable``: not confirmed), is the run its reader binds once (``delegate_accepted.recover``:
-    nothing is cancelled, replayed or sent; a start Emergency Stop owes a stop is ``resolve_owed_start``'s); any other
-    is named. Nothing found is ``not_found``, no proof that nothing started; another store answers for nothing."""
+    nothing is cancelled, replayed or sent; a start Emergency Stop owes a stop is ``resolve_owed_start``'s), beside the
+    job id the store pairs with it (``alias``); any other is named. Nothing found is ``not_found``, no proof that
+    nothing started; another store answers for nothing."""
     import json
 
     from ouroboros.delegate_accepted import Lookup
@@ -647,7 +657,8 @@ def locate_started(gateway: Any, record: Mapping[str, Any]) -> Any:
                       f"{json.dumps(facts, sort_keys=True)}")
     first = held or runs[0]
     others = [run for run in runs if run != first]
-    return Lookup("found", store_id=store, run_id=first,
+    alias = next((job for job, run in (facts.get("job_runs") or {}).items() if run == first), "")
+    return Lookup("found", store_id=store, run_id=first, facts={"alias": alias} if alias else None,
                   detail=f"also listed for it: {', '.join(others)}" if others else "")
 
 
@@ -738,6 +749,6 @@ def resolve_owed_start(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
 
 __all__ = ["PANIC_STOP_UNCONFIRMED", "SWEEP_OWNED_SOURCE", "TASK_GROUPS_ROUTE", "TUNNEL_HOME",
            "cancel_open_model_operations", "close_forwards", "discharged", "find_started_runs", "grant_found",
-           "incident_after", "locate_started", "lookup_due", "maintained", "owed", "owed_start",
+           "incident_after", "kept_answer", "locate_started", "lookup_due", "maintained", "owed", "owed_start",
            "owed_stop_counts", "panic_stop_work", "record_owed_stops", "refuse_owed_start", "remote_configured",
            "resolve_owed_start", "resolve_unsent_start", "task_group_id", "unsent"]

@@ -157,7 +157,13 @@ def _fail(tool: str, code: str, detail: str, **extra: Any) -> ToolResult:
 
 # The typed facts a refused snapshot provision may carry; the same keys ride the
 # refusal payload, the $0 terminal, the availability row and the START_FAILED row.
-REFUSAL_FACT_KEYS = ("cause", "holder", "waited_sec", "retryable", "retry_hint", "input_files")
+# ``workspace_unprepared`` is the producer's own word that a definitely unrun start failed
+# while the host prepared the folder its run works in (its validation, hold, registration
+# or private copy); ``inputs_unprepared`` that it failed while the host prepared that start's
+# inputs (``delegate_readonly_inputs.start_inputs``: their selection, copies or staging). A
+# refused child's notice reads them, the folder's first (``agent_dispatch.executor_blocked_outcome``).
+REFUSAL_FACT_KEYS = ("cause", "holder", "waited_sec", "retryable", "retry_hint", "input_files",
+                     "workspace_unprepared", "inputs_unprepared")
 
 
 def _emit(ctx: ToolContext, kind: str, payload: Dict[str, Any]) -> bool:
