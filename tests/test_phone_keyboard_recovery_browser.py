@@ -698,14 +698,16 @@ def test_desktop_and_tablet_window_resize_with_focused_field(shell_ui, surface):
 
 # ---- Scenario 9: Docked under a finger (a phone held sideways, a tablet) and with a mouse ----
 
-def docked_room(ui, project_room, *, width, height, touch, theme='light'):
-    """A docked window of saved rows; ``touch`` is a finger's (a coarse primary pointer), else a mouse's."""
+def docked_room(ui, project_room, *, width, height, touch, theme='light', texts=None, addressed=False):
+    """A docked window of saved rows; ``touch`` is a finger's (a coarse primary pointer), else a mouse's; ``addressed``
+    rows offer Reply (room_history)."""
     page = seed_page({**ui, 'new_page': lambda **options: ui['new_page'](is_mobile=touch, **options)}, width, height,
                      touch=touch)
     page.add_init_script(VIEWPORT)
     page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
-    texts = [f'Saved line {i}. ' + LONG_LINE for i in range(24)]
-    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(texts)))
+    texts = texts or [f'Saved line {i}. ' + LONG_LINE for i in range(24)]
+    page.route('**/api/chat/history**',
+               lambda route: route.fulfill(json=room_history(texts, route.request.url, addressed)))
     page.goto(ui['url'])
     page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
     field, field_id = room_field(page, project_room)
@@ -903,6 +905,72 @@ def test_a_short_docked_room_turned_upright_folds_with_its_menu_beside_plus(shel
     assert sideways['layout'] == 'docked' and sideways['folded'] and sideways['dy'] == '', sideways
     assert turned['layout'] == 'stack' and turned['folded'], turned
     assert turned['off'] <= 1 and turned['top'] >= 0 and turned['bottom'] <= turned['visible'] + 0.5 and turned['reached'], turned
+
+
+# ↓ in a typing composer as reading back shows it: its box; whether it is whole (a press inset at each of its sides meets it
+# or what lies over it: nothing clips it there); whether it lies over the part of the staged files' strip their scroller
+# shows; and what a press at its centre meets (it, or what lies over it while it still answers beneath).
+DOWN = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area')), down = area.querySelector('.chat-scroll-bottom-btn');
+    const strip = area.querySelector('.chat-attachment-preview'), room = area.closest('.project-panel') || document.getElementById('page-chat');
+    const box = el => el.getBoundingClientRect(), d = box(down), bar = box(room.querySelector('.chat-page-header, .project-panel-bar'));
+    const x = (d.left + d.right) / 2, y = (d.top + d.bottom) / 2, height = visualViewport.height;
+    const answers = (px, py) => py >= 0 && py < height && document.elementsFromPoint(px, py).some(n => down.contains(n));
+    let s = box(strip), shown = {top: s.top, bottom: s.bottom, left: s.left, right: s.right};
+    for (let a = strip.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+        const st = getComputedStyle(a);
+        if (st.overflowX === 'visible' && st.overflowY === 'visible') continue;
+        const v = box(a);
+        shown = {top: Math.max(shown.top, v.top), bottom: Math.min(shown.bottom, v.bottom), left: Math.max(shown.left, v.left),
+            right: Math.min(shown.right, v.right)};
+    }
+    const hit = y >= 0 && y < height ? document.elementFromPoint(x, y) : null;
+    return {kind: area.closest('[data-short-room]')?.getAttribute('data-short-room') ?? null,
+        row: getComputedStyle(area.querySelector('.chat-toolbar-row')).position, dir: getComputedStyle(area).direction,
+        down: {top: d.top, bottom: d.bottom, left: d.left, right: d.right}, files: shown,
+        areaTop: box(area).top, barBottom: bar.bottom, viewport: height,
+        shown: d.width > 0 && d.height > 0 && getComputedStyle(down).visibility !== 'hidden' && getComputedStyle(down).opacity === '1',
+        whole: [[x, d.top + 2], [x, d.bottom - 2], [d.left + 2, y], [d.right - 2, y]].every(([px, py]) => answers(px, py)),
+        overFiles: Math.min(d.right, shown.right) > Math.max(d.left, shown.left) + 0.5
+            && Math.min(d.bottom, shown.bottom) > Math.max(d.top, shown.top) + 0.5,
+        reached: Boolean(hit && down.contains(hit)), hitBy: hit ? (hit.getAttribute('aria-label') || hit.className || hit.tagName) : null,
+        beneath: answers(x, y)};
+}"""
+
+
+# (width, height, visible px, a staged reply too, direction)
+@pytest.mark.parametrize('case', [(1180, 820, 295, True, 'ltr'), (1180, 820, 295, True, 'rtl'), (874, 402, 150, False, 'ltr'),
+                                  (874, 402, 150, False, 'rtl'), (874, 402, 150, True, 'ltr'), (874, 402, 150, True, 'rtl')],
+                         ids=['tablet-295-reply-ltr', 'tablet-295-reply-rtl', 'sideways-150-ltr', 'sideways-150-rtl',
+                              'sideways-150-reply-ltr', 'sideways-150-reply-rtl'])
+def test_a_finger_s_short_docked_room_keeps_its_scroll_down_above_the_staged_files(shell_ui, case):
+    """Docked under a finger a short typing room holds its staged files (and a staged reply) as the phone's does (review N2):
+    ↓, shown as reading back shows it, stands whole above the composer, clear of the files' strip, and takes its press;
+    in a room short by height, whose composer reaches the bar, it stands in the bar's band and still answers beneath what
+    covers it there, as C-3 accepted for the phone (R4)."""
+    width, height, visible, reply, direction = case
+    page, field, field_id = docked_room(shell_ui, False, width=width, height=height, touch=True, texts=[LONG_LINE] * 12,
+                                        addressed=reply)
+    page.evaluate("d => { document.documentElement.dir = d; }", direction)  # what i18n.js does for a right-to-left language
+    area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
+    area.locator('input[type=file]').set_input_files(
+        [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
+    field.fill('A draft\nwith a second line\nand a third')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    area.locator('.chat-scroll-bottom-btn').evaluate("b => b.classList.add('visible')")  # as reading back shows it
+    still(page)
+    down = page.evaluate(DOWN, field_id)
+    name = f'docked-down-{width}x{visible}{"-reply" if reply else ""}-{direction}-{shell_ui["engine"]}'
+    facts(name, down)
+    docked_frame(page, name)
+    assert down['kind'] is not None and down['row'] == 'static', down
+    assert down['shown'] and down['whole'] and not down['overFiles'], down
+    assert down['reached'] or (down['kind'] == '' and down['areaTop'] <= down['barBottom'] + 0.5 and down['beneath']), down
 
 
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])

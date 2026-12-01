@@ -9468,6 +9468,11 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     inset-inline-start: var(--staged-menu-start, auto);
     bottom: var(--staged-menu-bottom, auto);
 }
+/* A short room's capsule row frames nothing, in either layout (the stack's row never does): ↓ stands against the wrap,
+   or against the area where the wrap scrolls a staged reply and files, as the rules below place it. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-toolbar-row {
+    position: static;
+}
 /* ↓, Back to reading and a dictation's offer keep their place against the composer's top whichever box frames them, the
    wrap or the area (above): their own rules' offsets, the area's air and gutters taken off. */
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
