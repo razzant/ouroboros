@@ -1222,6 +1222,10 @@ def test_a_waiting_dictation_offer_takes_its_own_presses_beside_back_to_reading(
     waiting = page.evaluate(OFFER_PRESS, 'chat-input')
     facts(name, waiting)
     assert waiting['dir'] == direction and waiting['offer'] and waiting['back']['drawn'], waiting
+    if width >= 720:  # the docked tablet's composer holds both apart: the offer at its end, Back to reading at its start
+        offer, back = waiting['offer'], waiting['back']
+        apart = offer['right'] <= back['left'] + 0.5 if direction == 'rtl' else back['right'] <= offer['left'] + 0.5
+        assert apart, ('the offer stands at the composer end, clear of Back to reading', waiting)
     draft = field.input_value()
     for label in ('Insert', 'Discard dictated text', 'Copy'):  # Copy last: its "Copied." notice stands over the room
         press = offer_press(page, field, label)
