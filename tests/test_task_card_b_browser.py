@@ -742,6 +742,52 @@ def test_a_line_unfolds_under_the_cards_details_and_chevron(engine):
         _settle(page)
         assert page.evaluate(LINE_DOOR, "w-root")["motion"] == "0s", "reduced motion: the chevron turns without moving"
 
+# A child's saved report, capped on the wire: its line reads the rest on demand (Show full) and keeps what it read.
+REPORT = "REPORT_HEAD\n" + "The saved report reconciles the three weekly stock counts.\n" * 110 + "REPORT_TAIL"
+REPORT_TRACE = "Checked the dated records.\n" * 180 + "TRACE_TAIL"
+REPORT_DETAIL = {"type": "send_message", "is_progress": True, "chat_id": 7, "task_id": "child-1", "delegation_role": "subagent",
+                 "parent_task_id": "root-1", "root_task_id": "root-1", "subagent_task_id": "child-1", "subagent_role": "",
+                 "subagent_event": "completed", "status": "completed", "result": REPORT, "trace_summary": REPORT_TRACE,
+                 "ts": _at("22:40")}
+REPORT_ROWS = [{"chat_id": 7, "role": "system", "is_progress": True, "content": "Reconciling the report.", "narration": True,
+                "ts": _at("22:30"), "task_id": "root-1"},
+               {**REPORT_DETAIL, "role": "system", "content": "", "text": "", "result": REPORT[:4000], "result_truncated": True,
+                "trace_summary": REPORT_TRACE[:4000], "trace_summary_truncated": True}]
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_a_line_closed_while_its_report_is_read_says_details_once_read(engine):
+    """Show full opens the line and reads the capped report; closed before the read answers, the line still owes it.
+    Once the answer is in, the closed line says Details with its chevron at once, before any press, and opens from what
+    was read without a second read (the owner's choice of 27.11.2026, #4373 item 9)."""
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 900, 650, chat_id=7, rows=REPORT_ROWS,
+                                                       details={"child-1": REPORT_DETAIL}) as room:
+        page = room["page"]
+        card = page.locator('.chat-live-card[data-task-id="child-1"]')
+        card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
+        owed = card.locator(":scope > .chat-live-timeline [data-live-line-toggle]").filter(has_text="Show full").first
+        owed.wait_for()
+        row = card.locator(f'[data-live-line-toggle={json.dumps(owed.get_attribute("data-live-line-toggle"))}]')
+        label = row.locator(".chat-live-line-expand-label")
+        room["hold"].add("child-1")
+        row.click()
+        _settle(page)
+        assert len(room["held"]) == 1, "the press opens the line and reads its report"
+        row.click()
+        _settle(page)
+        assert (row.get_attribute("aria-expanded"), label.inner_text()) == ("false", "Show full"), "closed while reading"
+        route, data = room["held"].pop()
+        with page.expect_response(lambda response: "/api/tasks/child-1" in response.url):
+            route.fulfill(content_type="application/json", body=json.dumps(data))
+        _settle(page)
+        assert label.inner_text() == "Details" and label.locator(".chat-live-chevron").count() == 1, label.inner_html()
+        row.click()
+        _settle(page)
+        assert "REPORT_TAIL" in card.locator(":scope > .chat-live-timeline").inner_text()
+        assert not room["held"], "opened from what was read, with no second read"
+
+
 # A Swarm root's stored detail in the host's receipt facts. Details reads it, the way the line reaches a card.
 SWARM = {"status": "failed", "metadata": {"subagents_mode": "swarm"}, "swarm_efficiency": {"subagent_count": 2}}
 SWARM_SHORT = "Swarm · 2 subagents requested"

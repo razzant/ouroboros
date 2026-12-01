@@ -1489,7 +1489,9 @@ export function createChatInstance({
             }
         } finally {
             item._fetchingFull = false;
-            if (changed && !destroyed && liveCardRecords.get(record.groupId) === record && record.expandedLineKeys.has(item.lineKey)) {
+            // Read while closed, its action turns from Show full to Details: drawn too.
+            if (changed && !destroyed && liveCardRecords.get(record.groupId) === record
+                && (record.expandedLineKeys.has(item.lineKey) || item.fetchedFull)) {
                 (leaving ? oweTimeline : renderLiveCardTimeline)(record);
             }
             reading.position();
