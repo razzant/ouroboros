@@ -487,14 +487,15 @@ def _position_runs(positions):
 def physical_cut_record(positions, prior, source, *, listed=()):
     """The cut's one host record: which positions left, the owner's words last, which concluded records' review parts
     show as their decision list (``listed``), and the exact checkpoint reader. Every candidate pays for its words, so
-    naming the order costs no more than the older record's opening; a cut that lists nothing says what it said before."""
+    naming the order costs no more than the older record's opening; a cut that lists nothing says what it said before.
+    Listed positions are named one by one (no ranges), so each costs its own characters whatever its neighbours."""
     return bound_host_row('context_physical_cut', (
         "[Host record: this window's physical cut, not a summary or an authored fold.] "
         + (f"Rows left the view, owner's words last: zero-based positions {_position_runs(positions)}. " if positions else '')
         + ("Review decisions of changes the data shows ended (merged, landed or concluded by me) show as their decision "
-           f"list at positions {_position_runs(listed)}: the reviewers' words are one read away at each decision's "
-           "address and each whole earlier row is at its position in this checkpoint; decisions of changes still in "
-           "work stay whole. " if listed else '')
+           f"list at positions {', '.join(map(str, listed))}: the reviewers' words are one read away at each "
+           "decision's address and each whole earlier row is at its position in this checkpoint; decisions of changes "
+           "still in work stay whole. " if listed else '')
         + (f"Earlier physical-cut address records at positions {_position_runs(sorted(prior))} remain exact in that checkpoint. " if prior else '')
         + "Newest owner turn, assignment, core, notes and last exchange stay. "
         f"Read the exact original rows in this checkpoint JSON array: {json.dumps(source, sort_keys=True)}."))
@@ -552,8 +553,9 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     fitting prefix is never passed over. Publish one exact cut.
 
     ``fine`` is the unrounded size of the same request (the estimator's characters), ``None`` the rounded ``measure``
-    itself. It decides which lists stay: characters add up row by row, so a list stays exactly when it makes the set
-    smaller by at least one character, while a rounded price can tie two sets a character apart.
+    itself. It decides which lists stay, as a rounded price can tie two sets a character apart: characters add up row
+    by row and position by position (the record names each listed position on its own), so the one pass keeps exactly
+    the lists that save at least one character, the smallest of all list sets whenever any list saves one.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
     from ouroboros.review_resident_rows import decision_list_row

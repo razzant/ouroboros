@@ -783,17 +783,20 @@ def test_a_list_never_leaves_and_a_list_that_saves_nothing_is_never_offered(tmp_
     assert all(row in kept for row in rows if REVIEW_CONTEXT_INDEX_KEY in row)
 
 
+def _checkpoint(rows):
+    """The checkpoint address a cut of ``rows`` names (its exact bytes' reader), as the cut computes it."""
+    from ouroboros.artifacts import actor_source_reference
+    raw = json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
+    return actor_source_reference(category='context_checkpoints', source_id=hashlib.sha256(raw).hexdigest(), data=raw,
+                                  extension='json')
+
+
 def _priced_cut(rows, positions, listed=(), *, lists=None):
     """The view a cut spending exactly ``positions`` and listing ``listed`` publishes, as the cut writes it (``lists``:
     the writer of each list, else the real one with the accounts' own fact)."""
-    import hashlib
-
-    from ouroboros.artifacts import actor_source_reference
     from ouroboros.context_renewal import physical_cut_record
     from ouroboros.review_resident_rows import concluded_parts, decision_list_row
-    raw = json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
-    source = actor_source_reference(category='context_checkpoints', source_id=hashlib.sha256(raw).hexdigest(), data=raw,
-                                    extension='json')
+    source = _checkpoint(rows)
     ended, write, out = concluded_parts(rows), lists or decision_list_row, []
     for i, row in enumerate(rows):
         if i == min([*positions, *listed]):
@@ -1111,5 +1114,48 @@ def test_the_lists_that_stay_are_decided_on_characters_so_the_fitting_pair_keeps
     assert rows[2] in kept and all(rows[i] in kept for i in working), "the owner's words and the records in work stay"
     kept, receipt = cut(boundary + 1)
     assert receipt['positions'] == [*head, *prose] and receipt['listed_positions'] == [first] and rows[2] in kept
+    _kept, receipt = cut(boundary - 1)
+    assert 2 in receipt['positions'] and 'listed_positions' not in receipt
+
+
+@pytest.mark.parametrize('groups', [1, 4])
+def test_the_record_names_each_listed_position_so_neighbouring_lists_never_cost_the_owners_words(
+        tmp_path, monkeypatch, groups):
+    """Astra RQ1G G2, through the cut with the estimator's characters as ``fine``: groups of three adjacent concluded
+    records (the first one's list saves a lot, its two neighbours' lists save nothing on the wire) and a record in work
+    after each group. The record names each listed position on its own, so a neighbour's list costs its position and
+    leaves, and the first of each group is kept; the window is padded until that set sits exactly on a token boundary.
+    There (with four groups also at the next two tokens) the clock leaves, the first of each group is listed, and the
+    owner's earlier words and the records in work stay (with adjacent positions named as one range, removing an
+    interior list first lengthened the record, the walk kept neighbours and the owner's words left); one token less,
+    no set of lists fits and the owner's words pay."""
+    from ouroboros.review_resident_rows import concluded_parts
+    price = estimate_context_prompt_tokens
+    count = 4 * groups
+    rows = _review_window(count=count, concluded=tuple(n for n in range(1, count + 1) if n % 4), clock=True)
+    firsts = list(range(4, 4 + count, 4))  # record n stands at 3 + n, after the clock
+    neighbours, working = [p for f in firsts for p in (f + 1, f + 2)], [f + 3 for f in firsts]
+    saving = {**{f: 1000 for f in firsts}, **{n: 800 for n in neighbours}}
+    sized = _sized_lists(monkeypatch, saving)
+    source, ended = _checkpoint(rows), concluded_parts(rows)
+    for n in neighbours:  # the list then saves nothing of the part's serialized size
+        saving[n] -= (price([rows[n]], chars=True)
+                      - price([sized(rows[n], source=source, position=n, concluded=ended[n][1])], chars=True))
+    for pad in range(4):  # the firsts' set exactly on a token boundary: one more character costs a token
+        rows[1] = {**rows[1], 'content': 'Assignment.' + ' ' * pad}
+        chars = price(_priced_cut(rows, [3], firsts, lists=sized), chars=True)
+        if chars % 4 == 0:
+            break
+    assert chars % 4 == 0 and all(price(_priced_cut(rows, [3], sorted([*firsts, n]), lists=sized), chars=True) > chars
+                                  for n in neighbours), "the fixture: each neighbour's list costs its position"
+    boundary = chars // 4
+
+    def cut(usable):
+        return physical_window_cut(rows, drive_root=tmp_path, task_id=f'groups-{groups}-{usable}', measure=price,
+                                   usable=usable, fine=lambda view: price(view, chars=True))
+    for usable in range(boundary, boundary + (1 if groups == 1 else 3)):
+        kept, receipt = cut(usable)
+        assert receipt['positions'] == [3] and receipt['listed_positions'] == firsts, (usable, receipt)
+        assert rows[2] in kept and all(rows[i] in kept for i in working), "the owner's words and the records in work"
     _kept, receipt = cut(boundary - 1)
     assert 2 in receipt['positions'] and 'listed_positions' not in receipt
