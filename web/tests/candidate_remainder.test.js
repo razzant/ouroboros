@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { taskTerminalSummary, taskTerminalPhase } from '../modules/log_events.js';
-import { buildTimelineItemHtml, candidateRemainderBody, syncCandidateRemainderItem } from '../modules/chat_activity.js';
+import { buildTimelineItemHtml, candidateRemainderBody, readCandidateRemainder, syncCandidateRemainderItem } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
 import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 
@@ -71,6 +71,33 @@ test('bounded terminal fact loads all exact paths from the existing task detail,
     assert.equal(record.items[0].body, text, 'a later compact frame does not erase loaded details');
     source.mutation_evidence.terminal_candidate_snapshot.captured_at = '2026-10-25T13:00:00Z';
     assert.equal(candidateRemainderBody(source, compact), null, 'a different snapshot is not the summary source');
+});
+
+// A list read on demand: until it is read the closed line says how many paths wait and what reads them (Show full, the
+// line's own command); once read and kept, the line keeps the count alone and its Details unfolds the paths in place.
+// No hint names the old Expand (review W5).
+test('read once, the closed line keeps its count and stops asking to be read', () => {
+    const compact = { state: 'known', count: 2, paths_omitted: 2, task_id: 'owning-root',
+        snapshot_at: '2026-10-25T12:00:00Z', baseline_hash: 'baseline' };
+    const source = { mutation_evidence: { terminal_candidate_snapshot: { captured_at: compact.snapshot_at, baseline_hash: 'baseline',
+        surfaces: [{ canonical_root: '/saved/candidate', base_commit: 'abc123', uncommitted_paths: ['one.txt', 'two.txt'] }] } } };
+    const record = { groupId: id, items: [], expandedLineKeys: new Set() };
+    syncCandidateRemainderItem(record, detail(compact));
+    const { prior } = installDom();
+    try {
+        const line = () => buildTimelineItemHtml(record.items[0], record);
+        assert.match(line(), /2 recorded file paths are not loaded\.\n\nShow full reads the saved file list\./);
+        assert.match(line(), /class="chat-live-line-expand-label">Show full</);
+        record.items[0].fetchedFull = readCandidateRemainder(record.items[0], source);  // the read chat.js makes
+        for (const when of ['read', 'a later compact frame']) {
+            if (when !== 'read') syncCandidateRemainderItem(record, detail(compact));
+            assert.match(line(), /2 recorded file paths\.</, when);
+            assert.doesNotMatch(line(), /not loaded|reads the saved file list|Expand/, when);
+            assert.match(line(), /class="chat-live-line-expand-label">Details</, when);
+        }
+        record.expandedLineKeys.add(record.items[0].lineKey);
+        assert.match(line(), /Files:\none\.txt\ntwo\.txt/, 'its Details unfolds the paths in place');
+    } finally { restoreDom(prior); }
 });
 
 test('the remainder sentence is terminated before the existing task-time note', () => {
