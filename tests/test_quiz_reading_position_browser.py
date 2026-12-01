@@ -78,13 +78,6 @@ SLOT_MOTION = """slot => {
         curve: run ? {progress: run.effect.getComputedTiming().progress, elapsed: run.currentTime, duration: timing.duration,
             easing: timing.easing, from: parseFloat(keys[0].height), to: parseFloat(keys[keys.length - 1].height)} : null};
 }"""
-# From here on, the timeline time of each end of a held box's height transition (`window.__boxEnds`).
-BOX_ENDS = """() => {
-    window.__boxEnds = [];
-    document.addEventListener('transitionend', (event) => {
-        if (event.propertyName === 'height' && event.target.classList?.contains('chat-settle-slot')) window.__boxEnds.push(document.timeline.currentTime);
-    }, true);
-}"""
 # The stylesheet's motion for a closing box, its time in milliseconds however the token spells it (`280ms`, `0.28s`).
 CLOSE_MOTION = """() => {
     const root = getComputedStyle(document.documentElement), time = root.getPropertyValue('--motion-close').trim();
@@ -449,14 +442,15 @@ CLOSING = """([quiz, observed]) => new Promise(done => {
 })"""
 
 
-def _closes_on_its_curve(steps, motion, above, rest, ends):
+def _closes_on_its_curve(steps, motion, above, rest):
     """The held box closes by one height transition from the box it held to the run of the record it holds (measured
     from the record, not the box's target), on the published close motion, and in every frame from the last one before
     it until the box is gone the box stands on that transition's curve and the observed `line` has moved by exactly what
     the box gave up: a line below the box rises into it; a line `above` it comes down as the feed's end comes down to
     meet the shorter card, once the end has taken up the distance the reader kept from it (`end` in the held frame). The
-    box goes only once its transition has run to its end (an end of it in `ends`, or its time run out), and on the
-    first frame without it the line stands at `rest`, the travel the test knows from the geometry before the close.
+    box goes only once its own transition's time has run out (judged by that transition alone: another element's end
+    proves nothing), and on the first frame without it the line stands at `rest`, the travel the test knows from the
+    geometry before the close.
     The engine's own animation and clock say where the motion is, so this holds however few frames an engine draws,
     and a jump still fails: no transition, one that starts short of the held box, stops short of the record or runs
     another motion, a box off its curve or past its end, a box taken away before its motion ends, a line that moves by
@@ -485,8 +479,7 @@ def _closes_on_its_curve(steps, motion, above, rest, ends):
     # When the transition began on the timeline: once it runs, a frame's clock less its time run (the latest is exact).
     began = max(step['clock'] - step['curve']['elapsed'] for step in steps[first:gone] if step['curve'])
     away = steps[gone]
-    assert any(end <= away['clock'] for end in ends) or away['clock'] - began >= curve['duration'] - 1, \
-        ('the box goes only once its transition has run to its end', began, ends, away)
+    assert away['clock'] - began >= curve['duration'] - 1, ('the box goes only once its transition has run to its end', began, away)
     moved = away['line'] - held['line'] if above else held['line'] - away['line']
     assert abs(moved - rest) <= 1, ('the first frame without the box shows the line at rest', held, away, rest)
 
@@ -502,13 +495,11 @@ def test_a_short_answer_at_the_tail_closes_its_box_smoothly_after_release(quiz_l
     source.update(quiz_state='answered', answered_index=1, comment='')
     passage = '[data-client-message-id="reading-37"] .message'
     gap = card.evaluate('n => parseFloat(getComputedStyle(n).rowGap)')
-    page.evaluate(BOX_ENDS)
     trace = page.evaluate(GESTURE, ['reading-37', 'short-tail', -8, 3, frame, 0, passage])
     closing = page.evaluate(CLOSING, ['short-tail', passage])
-    ends = page.evaluate('window.__boxEnds')
     rested = card.evaluate(CHIN)
     (_evidence_dir(tmp_path) / f'short-tail-{browser_engine}.json').write_text(
-        json.dumps({'touch': trace, 'closing': closing, 'rested': rested, 'ends': ends}, indent=1), encoding='utf-8')
+        json.dumps({'touch': trace, 'closing': closing, 'rested': rested}, indent=1), encoding='utf-8')
     last_held = [step for step in trace if step['phase'] == 'held'][-1]
     assert last_held['passageVisible'] and last_held.get('chosen') == WINNER, trace
     assert trace[0]['st'] - last_held['st'] >= 12, trace
@@ -524,7 +515,7 @@ def test_a_short_answer_at_the_tail_closes_its_box_smoothly_after_release(quiz_l
     assert last_held['record'] == 0, last_held
     _closes_on_its_curve([{**step, 'line': step['passage']} for step in trace]
                          + [{**step, 'line': step['top']} for step in closing], page.evaluate(CLOSE_MOTION), above=True,
-                         rest=max(0.0, last_held['slot'] + gap - last_held['end']), ends=ends)
+                         rest=max(0.0, last_held['slot'] + gap - last_held['end']))
     assert not rested['slot'] and abs(rested['gap'] - rested['margin']) <= 1 and closing[-1]['end'] <= 2, (rested, closing)
     _screenshot(page, tmp_path, f'short-tail-{browser_engine}')
 
@@ -796,12 +787,10 @@ def test_a_no_comment_receipt_closes_the_field_box_at_rest_and_keeps_no_empty_ch
     field = card.locator('.chat-quiz-comment-box').evaluate('n => n.getBoundingClientRect().height')
     gap = card.evaluate('n => parseFloat(getComputedStyle(n).rowGap)')
     source.update(quiz_state='answered', answered_index=1, comment='')
-    page.evaluate(BOX_ENDS)
     steps = page.evaluate(SETTLING, [frame, 'short-plain'])
-    ends = page.evaluate('window.__boxEnds')
     rested = card.evaluate(CHIN)
     (_evidence_dir(tmp_path) / f'short-plain-{browser_engine}-{motion}.json').write_text(
-        json.dumps({'start': start, 'field': field, 'gap': gap, 'steps': steps, 'rested': rested, 'ends': ends}, indent=1),
+        json.dumps({'start': start, 'field': field, 'gap': gap, 'steps': steps, 'rested': rested}, indent=1),
         encoding='utf-8')
     _screenshot(page, tmp_path, f'short-plain-{browser_engine}-{motion}')
     # Confirmed, the record takes the field's box at once: the settlement moves nothing.
@@ -816,7 +805,7 @@ def test_a_no_comment_receipt_closes_the_field_box_at_rest_and_keeps_no_empty_ch
     if motion == 'smooth':  # on the sheet curve, frame by frame, to the record's own run (none here)
         assert confirmed['record'] == 0, confirmed
         _closes_on_its_curve([{**step, 'line': step['time']} for step in steps], page.evaluate(CLOSE_MOTION), above=False,
-                             rest=field + gap, ends=ends)
+                             rest=field + gap)
     else:  # reduced motion: at once, with no transition
         between = {round(top) for top in times if times[-1] + 1 < top < start - 1}
         assert not between and not any(step['moving'] for step in steps), steps
