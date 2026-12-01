@@ -1,0 +1,108 @@
+name: Personal Telegram qualification
+on:
+  push:
+    branches: [qa/telegram-notification-qualification-18708668]
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Select the product commit
+        id: product
+        run: |
+          test "$(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")" = .github/workflows/g43-telegram-qualification.yml
+          git checkout --detach "$GITHUB_SHA^1"
+          git rev-parse --verify 'HEAD^1^{commit}'
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Qualify rollback and child notifications
+        id: tests
+        timeout-minutes: 30
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: HEAD^1
+        run: |
+          cases=(tests/test_telegram_outbox.py)
+          pick() {
+            local module=$1 node
+            shift
+            for node in "$@"; do cases+=("tests/test_${module}.py::test_${node}"); done
+          }
+          pick telegram_outbox_admission the_queues_head_never_runs_while_its_own_decision_waits_for_its_card an_undecided_document_keeps_its_message_and_its_files_reference 'the_filter_before_saving_says_what_each_handler_decides[chat.document-event13]'
+          pick telegram_outbox_copies a_child_incident_held_for_an_unknown_root_ends_as_its_saved_decision_says what_a_filter_holds_back_as_published_is_never_saved_nor_waits_for_a_token canonical_media_keeps_its_bytes_through_a_busy_queue_connect_error_429_and_restart deciding_a_waiting_photo_ends_no_silent_progress_run content_that_waits_while_its_filter_changes_ends_superseded_and_keeps_its_only_copy
+          cases+=(tests/test_{telegram_routing_notices,update_stash_recovery,child_terminal_incident_placement,telegram_markdown}.py)
+          pick telegram_reply_references a_reply_about_a_helper_runs_in_its_project_and_quotes_that_helpers_card a_reply_to_an_old_card_or_its_notice_is_answered_on_what_the_maps_still_hold
+          pick telegram_format_parity formatter_and_raw_chunker_match_old_u16len send_message_defensively_skips_whitespace_only_chunks
+          pick telegram_subagent_cards a_cards_placed_row_is_a_progress_note_here a_terminal_answer_reaches_telegram_alone_and_keeps_every_reply wrap_up_receipt_row_goes_while_other_card_rows_follow_the_toggle
+          pick completion_notices actual_outcome_summary_and_phone
+          pick update_merge_assisted restore_keeps_both_update_and_interleaved_foreign_stash marker_guarded_restore_replay_does_not_wipe_restored_work
+          pick update_dirty_stash conflicting_restore_keeps_stash_and_discloses rollback_restores_stashed_local_work
+          pick update_flow_composition dirty_work_survives_rollback_after_the_stash_prolog conflicting_restore_after_full_flow_is_disclosed_not_dropped
+          pick update_attempt_consumers real_boot_rollback_concludes_only_in_the_restored_generation interrupted_restore_keeps_meaning_after_preservation_and_cleanup_retry
+          pick git_lock_owners owner_work_stashed_before_a_lock_appeared_waits_gated_and_returns_once_git_can_apply_it a_clean_index_with_an_unfinished_operation_is_not_a_finished_rollback
+          pick task_room_rule every_task_addressed_send_takes_its_room_now_or_is_held_never_the_producers a_task_addressed_send_reads_its_room_within_one_slice_and_names_contention_typed
+          pick store_switch the_seam_exports_the_bindings_before_the_store_retires_and_the_return_merges_them a_door_whose_bindings_file_cannot_be_written_refuses_and_binds_open_again
+          pick chat_history_paging a_childs_unknown_outcome_reads_the_same_on_the_newest_an_older_and_an_exact_page a_childs_stored_ending_reads_the_same_on_the_newest_an_older_and_an_exact_page
+          pick builtin_skill_source bundled_telegram_reseed_delivers_the_current_version a_bundled_skill_payload_changes_only_with_its_version
+          pick smoke no_oversized_modules size_ratchet_manifest_matches_live_tree size_ratchet_transition_against_explicit_base no_extremely_oversized_functions
+          python scripts/run_tests.py --evidence-dir "$RUNNER_TEMP/qualification" \
+            -o addopts= -n0 -q --tb=short --timeout=300 \
+            -m 'not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke' \
+            "${cases[@]}"
+
+      - name: Keep named outcomes
+        if: always()
+        env:
+          PRODUCT: ${{ steps.product.outputs.sha }}
+          TEST_STEP: ${{ steps.tests.outcome }}
+        run: |
+          dir="$RUNNER_TEMP/qualification/focused"
+          out="$RUNNER_TEMP/outcomes.jsonl"
+          jq -nc --arg product "$PRODUCT" --arg qa "$GITHUB_SHA" --arg step "$TEST_STEP" \
+            '{product:$product,qa:$qa,test_step:$step}' > "$out"
+          if [[ -s "$dir/results.json" ]]; then
+            jq -c '({session_exit_code,tests_collected}),
+              (.collection_failures[] | {nodeid,outcome:"collection_error"}),
+              (.collection_skips[] | {nodeid:.,outcome:"collection_skip"}),
+              (.reports[] | select(.phase == "call" or .outcome != "passed") |
+                {nodeid,phase,outcome,expected_failure:(.wasxfail != null)})' \
+              "$dir/results.json" >> "$out"
+            jq -e --argjson required '["tests/test_update_stash_recovery.py::test_rollback_with_a_distinct_returned_byte_name_offers_no_stash_command","tests/test_update_stash_recovery.py::test_returned_stash_paths_keep_distinct_byte_names_in_the_journal","tests/test_update_stash_recovery.py::test_a_clean_tree_after_a_failed_restore_offers_the_command_only_when_no_file_came_back[kept]","tests/test_update_stash_recovery.py::test_a_clean_tree_after_a_failed_restore_offers_the_command_only_when_no_file_came_back[returned]","tests/test_telegram_outbox.py::test_an_accepted_child_incident_survives_an_undecided_root_at_its_retry[unreadable]","tests/test_telegram_outbox.py::test_an_unreadable_root_leaves_a_fresh_child_incident_on_its_card[busy]","tests/test_telegram_outbox.py::test_a_child_incident_goes_out_once_its_root_is_confirmed_finished[synthesis_running]","tests/test_telegram_outbox.py::test_a_live_sender_leaves_a_held_rollback_notice_to_the_next_load[all]","tests/test_telegram_outbox.py::test_a_live_sender_leaves_a_held_rollback_notice_to_the_next_load[telegram_only]","tests/test_telegram_outbox_admission.py::test_the_filter_before_saving_says_what_each_handler_decides[chat.document-event13]","tests/test_telegram_outbox_copies.py::test_a_child_incident_held_for_an_unknown_root_ends_as_its_saved_decision_says[this_bridge]","tests/test_builtin_skill_source.py::test_bundled_telegram_reseed_delivers_the_current_version"]' '
+              . as $s | all($required[]; . as $n |
+                ([$s.reports[] | select(.nodeid == $n and (.is_subtest != true) and
+                    .outcome == "passed" and .wasxfail == null) | .phase] | sort) == ["call","setup","teardown"])' \
+              "$dir/results.json" >/dev/null
+          else
+            echo '{"session":"no_final_export"}' >> "$out"
+            if [[ -s "$dir/events.jsonl" ]]; then
+              jq -Rc 'fromjson? | select(.event == "collection_error" or
+                (.event == "report" and (.phase == "call" or .outcome != "passed"))) |
+                {event,nodeid,phase,outcome,expected_failure:(.wasxfail != null)}' \
+                "$dir/events.jsonl" >> "$out"
+            fi
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: telegram-qualification
+          path: ${{ runner.temp }}/outcomes.jsonl
+          if-no-files-found: error
