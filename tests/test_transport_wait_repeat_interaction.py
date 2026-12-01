@@ -17,7 +17,7 @@ import ouroboros.loop as loop_mod
 import ouroboros.loop_llm_call as call_mod
 import ouroboros.loop_transport as loop_transport
 from ouroboros.loop import run_llm_loop
-from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.outcomes import derive_loop_outcome
 from tests.test_loop_transport_wait import _FakeClock
 from tests.test_transport_death_retry import (
@@ -25,17 +25,15 @@ from tests.test_transport_death_retry import (
     _death,
     _events,
     _loop_kwargs,
-    _no_chain,
     _overflow_failure,
     _presence_turn,
     _released_connect,
-    _status_failure,
 )
 from tests._shared import saved_settings
 
 
 def _held_repeat(kwargs):
-    """A retained round with one unresolved explicit repeat, before its next free redial."""
+    """Materialize old evidence alone; no Resume grant accompanies it."""
     registry, model = kwargs["tools"], kwargs["llm"]
     original = model.chat
     seeded = False
@@ -43,8 +41,7 @@ def _held_repeat(kwargs):
         nonlocal seeded
         if not seeded:
             usage = registry._ctx._accumulated_usage
-            usage[TRANSPORT_DEATHS_KEY] = {"round_id": f"{usage['execution_id']}:round:1",
-                "count": 1, "backoff_sec": 4.0, "error_kind": "transport_unavailable"}
+            usage[RESTORED_UNKNOWN_ROUND_KEY] = {"round_id": f"{usage['execution_id']}:round:1"}
             seeded = True
         return original(**options)
     model.chat = send
@@ -84,7 +81,7 @@ def test_presence_unknown_uses_paced_recovery_without_paid_repeat_counter(
     assert result == "done" and llm.calls == deaths + 1
     assert no_sleep == [] and len(clock.sleeps) == deaths
     assert clock.sleeps == [4.0, 8.0][:deaths]
-    assert TRANSPORT_DEATHS_KEY not in usage
+    assert RESTORED_UNKNOWN_ROUND_KEY not in usage
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
     events = _events(tmp_path, "network_wait")
     assert len([row for row in events if row["phase"] == "entered"]) == 1
@@ -92,20 +89,9 @@ def test_presence_unknown_uses_paced_recovery_without_paid_repeat_counter(
 
 
 
-@pytest.mark.parametrize("turn,with_record", [
-    ("managed", False), ("presence", True), ("presence", False),
-])
-def test_wait_episode_exhausted_on_a_round_holding_a_repeat_record_takes_the_unknown_source(
-    tmp_path, monkeypatch, no_sleep, turn, with_record,
-):
-    """death → granted repeat RELEASED (`transport_unavailable`) → wait episode →
-    window exhausted (a managed task's deadline, an interactive turn's idle
-    bound): the round still holds an unresolved paid attempt, so the record
-    fence outranks the wait terminal — durable source
-    `provider_outcome_unknown_no_resend`, owner text saying both that it waited
-    and that an earlier attempt stays unresolved; execution status and reason
-    code stay the wait terminal's. Control: the same episode without a record
-    keeps `transport_unavailable_no_resend` and the byte-identical base wording."""
+@pytest.mark.parametrize("turn", ["managed", "presence"])
+def test_wait_episode_exhaustion_keeps_the_ordinary_transport_terminal(tmp_path, monkeypatch, no_sleep, turn):
+    """Without an unresolved saved round, a released attempt stays eligible for paced redial."""
     from ouroboros.config import get_finalization_grace_sec
 
     clock = _FakeClock(monkeypatch)
@@ -117,131 +103,44 @@ def test_wait_episode_exhausted_on_a_round_holding_a_repeat_record_takes_the_unk
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     script = [_released_connect] * 12
     llm = _ScriptedLLM(*script)
-    notes = []
-    kwargs = _loop_kwargs(tmp_path, llm, notes)
+    kwargs = _loop_kwargs(tmp_path, llm, [])
     if turn == "managed":
         deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 8)
         kwargs["tools"]._ctx.task_metadata = {"deadline_at": deadline.isoformat()}
     else:
         _presence_turn(kwargs)
-    if with_record:
-        _held_repeat(kwargs)
     result, usage, trace = run_llm_loop(**kwargs)
-    # Each failed redial may revisit alternatives; a retained repeat record never may.
-    if with_record:
-        assert walks == []
-    else:
-        assert len(walks) > 1 and set(walks) == {"transport_unavailable"}
-
-    assert 2 <= llm.calls <= len(script)  # the episode ended; the turn never recovered
-    assert no_sleep == []  # only free redials follow the retained record
+    assert len(walks) > 1 and set(walks) == {"transport_unavailable"}
+    assert 2 <= llm.calls <= len(script) and no_sleep == []
     ended = [row["detail"] for row in _events(tmp_path, "network_wait") if row["phase"] == "ended"]
     assert ended == ["deadline_after_final_redial" if turn == "managed" else "interactive_wait_window_exhausted"]
-    assert usage["execution_status"] == "infra_failed"
-    assert usage["reason_code"] == "provider_unavailable"
+    assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "provider_unavailable")
     base = loop_transport.provider_terminal_fallback_text(
         {}, is_context_overflow=False, is_transport_wait=True, waited_sec=sum(clock.sleeps),
         interactive=turn != "managed", is_deadline_exhausted=False,
     )
     assert "waited and redialed" in base
-    if with_record:
-        assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
-        assert usage[TRANSPORT_DEATHS_KEY]["count"] == 1
-        assert "1 earlier physical attempt(s) of the last dispatched round" in result
-        assert "any recorded bound is retained" in result
-        assert "Retry when connectivity returns" not in result
-        assert "Inspect the preserved facts before starting another run." in result
-        # #869: the unknown terminal ends with the no-resend fence AND the money
-        # uncertainty: no bound is invented when the attempt has none.
-        assert result.endswith(
-            loop_transport._unknown_terminal_recovery_hint(usage) + loop_transport.UNKNOWN_ATTEMPT_COST_NOTE)
-    else:
-        assert trace["forced_finalization"]["source"] == "transport_unavailable_no_resend"
-        assert TRANSPORT_DEATHS_KEY not in usage
-        assert result == base  # byte-identical base wording
+    assert trace["forced_finalization"]["source"] == "transport_unavailable_no_resend"
+    assert RESTORED_UNKNOWN_ROUND_KEY not in usage
+    assert result == base
 
 
-def test_deadline_refused_redial_still_names_the_class_the_repeat_was_released_with(
-    tmp_path, monkeypatch, no_sleep,
-):
-    """death → granted repeat RELEASED (`transport_unavailable`) → wait episode →
-    the owner window closes while the episode sleeps, so the next FREE redial is
-    refused before dispatch (`deadline_refused_dispatch`) and the sticky kind
-    becomes `deadline_exhausted`. The terminal is still the record's, and its
-    repeat sentence names the class the repeat itself was released with — the
-    sticky kind by then belongs to the refusal of a later, free, $0 redial and
-    would misname the paid attempt the owner is being told about."""
-    from ouroboros.config import get_finalization_grace_sec
-
-    monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", _no_chain)
+def test_a_saved_round_without_an_explicit_grant_cannot_enter_a_paid_redial(tmp_path, monkeypatch, no_sleep):
+    """A historical record is evidence even when the current attempt visibly never dispatched."""
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "other/model")
-    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    llm = _ScriptedLLM(_released_connect, _released_connect)
-    notes = []
-    kwargs = _presence_turn(_loop_kwargs(tmp_path, llm, notes))
-    _held_repeat(kwargs)
-    # Room for the grant (backoff 4 s + the admission reserve) and for one wait.
-    metadata = {"deadline_at": (
-        datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 8)
-    ).isoformat()}
-    kwargs["tools"]._ctx.task_metadata = metadata
+    walks = []
+    monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", _failing_walk(walks))
     clock = _FakeClock(monkeypatch)
-
-    def _window_closes_while_waiting(sec, _wake):
-        clock.sleep(sec, _wake)
-        metadata["deadline_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
-        return False
-
-    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", _window_closes_while_waiting)
-    result, usage, trace = run_llm_loop(**kwargs)
-
-    assert llm.calls == 1  # the free attempt released; the next redial never dispatched
-    assert no_sleep == [] and len(clock.sleeps) == 1
-    assert [row["reason_code"] for row in _events(tmp_path, "llm_not_dispatched")] == ["deadline_exhausted"]
-    ended = [row["detail"] for row in _events(tmp_path, "network_wait") if row["phase"] == "ended"]
-    assert ended == ["deadline_refused_dispatch"]
-    assert usage["_last_llm_error_kind"] == "deadline_exhausted"  # the refusal's kind, not the repeat's
-    assert usage[TRANSPORT_DEATHS_KEY]["count"] == 1
-    assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
-    assert usage["execution_status"] == "infra_failed" and usage["reason_code"] == "provider_unavailable"
-    assert "provider wait" in result and "redialed" not in result
-    assert "the repeat failed as transport_unavailable" in result
-    assert "deadline_exhausted" not in result
-
-
-def test_generic_terminal_names_the_class_the_repeat_was_released_with(tmp_path, monkeypatch, no_sleep):
-    """death → granted repeat RELEASED (`transport_unavailable`) → wait episode →
-    the free redial gets past the connect phase and fails as a 400, which ends
-    the episode (the transport is passable) and leaves the round fenced on its
-    record. The generic no-call terminal names the class the repeat itself
-    failed with, exactly as the wait terminal does: the sticky `bad_request`
-    belongs to the free redial, not to the paid attempt the owner is told about."""
-    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL_FALLBACKS="")  # a saved blank: no chain
-    monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", _no_chain)
-    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
-    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "other/model")
-    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    llm = _ScriptedLLM(_released_connect, lambda: _status_failure(400))
-    notes = []
-    kwargs = _presence_turn(_loop_kwargs(tmp_path, llm, notes))
+    llm = _ScriptedLLM(_released_connect, _released_connect)
+    kwargs = _presence_turn(_loop_kwargs(tmp_path, llm, []))
     _held_repeat(kwargs)
     result, usage, trace = run_llm_loop(**kwargs)
-
-    assert llm.calls == 2  # released attempt, then one free redial
-    assert no_sleep == []
-    ended = [row["detail"] for row in _events(tmp_path, "network_wait") if row["phase"] == "ended"]
-    assert ended == ["error_kind_changed:bad_request"]
-    assert usage["_last_llm_error_kind"] == "bad_request"  # the free redial's class stays the sticky kind
-    assert usage[TRANSPORT_DEATHS_KEY]["count"] == 1
-    assert usage[TRANSPORT_DEATHS_KEY]["error_kind"] == "transport_unavailable"
+    assert llm.calls == 1 and not walks and not clock.sleeps and not no_sleep
+    assert not _events(tmp_path, "network_wait")
+    assert usage[RESTORED_UNKNOWN_ROUND_KEY]["round_id"]
+    assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "provider_unavailable")
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
-    assert usage["execution_status"] == "infra_failed" and usage["reason_code"] == "provider_unavailable"
-    assert "waited and redialed" not in result  # the generic arm, not the wait terminal
-    assert "1 earlier physical attempt(s) of the last dispatched round" in result
-    assert "the repeat failed as transport_unavailable" in result
-    assert "the repeat failed as bad_request" not in result
+    assert "no terminal provider outcome" in result and "not a settled receipt" in result
 
 
 def test_fallback_chain_fence_holds_inside_a_wait_episode_too(monkeypatch):
@@ -252,7 +151,7 @@ def test_fallback_chain_fence_holds_inside_a_wait_episode_too(monkeypatch):
     primary's first one (no episode open yet) leaves the walk to its own continuation."""
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     routable = SimpleNamespace(exact_model_route=False, task_id="t")
-    record = {"round_id": "r", "count": 1, "backoff_sec": 4.0}
+    record = {"round_id": "r"}
     episode = loop_transport.TransportWaitEpisode(started_monotonic=1.0, interactive=True, wait_bound_sec=900.0)
 
     assert loop_transport.fallback_chain_allowed(routable, "transport_unavailable", None, {}) is True
@@ -261,7 +160,7 @@ def test_fallback_chain_fence_holds_inside_a_wait_episode_too(monkeypatch):
     for kind in ("transport_unavailable", "provider_outcome_unknown", "bad_request"):
         assert loop_transport.fallback_chain_allowed(routable, kind, episode, {}, primary_acting=True) is True
         assert loop_transport.fallback_chain_allowed(routable, kind, episode, {}) is True
-        assert loop_transport.fallback_chain_allowed(routable, kind, None, {TRANSPORT_DEATHS_KEY: record}) is False
+        assert loop_transport.fallback_chain_allowed(routable, kind, None, {RESTORED_UNKNOWN_ROUND_KEY: record}) is False
     rejoinable = {"_pending_transport_outcome": {"same_operation_recoverable": True}}
     assert loop_transport.fallback_chain_allowed(routable, "provider_outcome_unknown", None, rejoinable) is False
     presence = SimpleNamespace(exact_model_route=False, task_id="t", current_task_type="presence")
@@ -340,7 +239,7 @@ def test_latched_wait_cause_outranks_the_overflow_a_failed_local_pass_left(tmp_p
     assert usage["execution_status"] == "infra_failed"
     assert usage["reason_code"] == "provider_unavailable"
     assert trace["forced_finalization"]["source"] == "transport_unavailable_no_resend"
-    assert TRANSPORT_DEATHS_KEY not in usage
+    assert RESTORED_UNKNOWN_ROUND_KEY not in usage
     ended = [row["detail"] for row in _events(tmp_path, "network_wait") if row["phase"] == "ended"]
     assert ended == ["deadline_exhausted" if turn == "managed" else "interactive_wait_window_exhausted"]
     base = loop_transport.provider_terminal_fallback_text(
@@ -395,7 +294,7 @@ def test_round_record_outranks_a_wait_cause_that_holds_an_overflow_kind(tmp_path
     both the wait and the unresolved attempt, never the overflow salvage."""
     accumulated = {
         # A record an episode can hold names the class its repeat was released with.
-        TRANSPORT_DEATHS_KEY: {"round_id": "r", "count": 1, "backoff_sec": 4.0, "error_kind": "transport_unavailable"},
+        RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"},
         "_last_llm_error_kind": "context_overflow",
         "execution_status": "infra_failed", "reason_code": "llm_api_error",
     }
@@ -413,8 +312,8 @@ def test_round_record_outranks_a_wait_cause_that_holds_an_overflow_kind(tmp_path
     assert usage["execution_status"] == "infra_failed"
     assert usage["reason_code"] == "provider_unavailable"
     assert "The task spent" in text and "provider wait" in text
-    assert "1 earlier physical attempt(s) of the last dispatched round" in text
-    assert "the repeat failed as transport_unavailable" in text
+    assert "no terminal provider outcome" in text
+    assert "not a settled receipt" in text
     assert "context exceeded" not in text
 
 

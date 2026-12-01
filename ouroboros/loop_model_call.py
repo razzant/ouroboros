@@ -31,7 +31,7 @@ from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKEN
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
-from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_round_limits import (_coarsen_memory_view, _record_presend_fit_refusal, _run_emergency_address_pass,
                                          _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
 from ouroboros.observability import new_execution_id
@@ -694,7 +694,7 @@ def _fallback_route_follows(ctx: _RoundModelCallContext) -> bool:
 
     tool_ctx = ctx.tools._ctx
     if (bool(getattr(tool_ctx, "exact_model_route", False)) or getattr(tool_ctx, "route_wait_on_primary", False)
-            or isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
+            or isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         return False
     return _route_follows(_route_candidates(
         tool_ctx, ctx.active_model, ctx.active_use_local,
@@ -849,8 +849,7 @@ def _dispatch_round_model(
 ) -> Tuple[Any, float]:
     from ouroboros.model_wait import current_model_wait
     from ouroboros.loop_messages import _pending_owner_input_kinds, append_context_facts
-    from ouroboros.loop_transport import emit_model_substitution, emit_route_notice, transport_repeat_stop_requested
-    from ouroboros.owner_mailbox import OwnerMailboxPeek
+    from ouroboros.loop_transport import emit_model_substitution, emit_route_notice
     from ouroboros.send_clock import main_clock_policy
     from ouroboros.subagent_bootstrap import is_configured_api_child
     from ouroboros.capability_breakage import append_change_row
@@ -861,7 +860,6 @@ def _dispatch_round_model(
     if append_context_facts(ctx) or changed:
         disposition = _loop()._measure_round_main_fit(
             ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
-    mailbox_peek = OwnerMailboxPeek()
     ctx.tools._ctx._transport_repeat_control_reason = ""
 
     waiter = current_model_wait()
@@ -905,7 +903,6 @@ def _dispatch_round_model(
                 deadline_ts=_loop()._task_deadline_epoch(ctx.tools),
                 transport_reserve_sec=task_pacing.get_finalization_grace_sec(),
                 attempt_cap=attempt_cap,
-                stop_retry_check=(lambda: transport_repeat_stop_requested(ctx.tools._ctx, mailbox_peek=mailbox_peek)) if attempt_cap is None else None,
                 owner_input_check=(lambda: sorted(_pending_owner_input_kinds(ctx.tools._ctx, ids=True))) if attempt_cap is None else None,
                 allow_server_web_search=_loop()._server_web_allowed_by_task(ctx.tools._ctx),
                 physical_context=(with_attempt_prefix(_physical_context_for_fit(disposition, plan), ctx.accumulated_usage) if disposition is not None else None),
@@ -1327,7 +1324,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     remember_size_refusal(ctx, failed_capture, measured=disposition is not None)  # whole, before any early return
     if disposition is None:
         return msg, cost, ctx.active_context_mode
-    if isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict):
+    if isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
         _emit_overflow_retry_skipped(ctx, "round_holds_unresolved_attempt")
         return msg, cost, ctx.active_context_mode
     if not refused:  # a provider's refusal stating its window in tokens: the route learns it, the plan is rebound (P1)
@@ -1465,7 +1462,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)
         failed_capture = _refused_candidate(refused) if refused else _loop().last_physical_attempt_capture()
         remember_size_refusal(ctx, failed_capture, measured=True)  # the round's latest, before any early return
-        if isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict):
+        if isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
             return _skipped("round_holds_unresolved_attempt")
         ctx.accumulated_usage.pop(REFUSED_CANDIDATE_KEY, None)  # consumed past that return, as it always was
         if not _failed_capture_is_comparable(failed_capture):

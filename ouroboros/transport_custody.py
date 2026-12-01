@@ -100,7 +100,7 @@ def is_loopback_base_url(base_url: Any) -> bool:
     vLLM setups) is a LOCAL server even though its provider name is not
     "local": its connect failure means that server is down, not that the
     network egress is — so such routes must never classify as a remote
-    transport outage worth waiting out, nor earn a paid repeat. Loopback is
+    transport outage worth waiting out. Loopback is
     the whole class: ``localhost`` by name (one trailing dot tolerated, as the
     resolver does), every 127.0.0.0/8 address in every form ``inet_aton``
     accepts — the dotted quad, the ``127.1`` / ``127.0.1`` shorthands, decimal
@@ -278,7 +278,7 @@ def _requests_protocol_death(exc: BaseException) -> Any:
     when urllib3 signals a ``ProtocolError`` while the BODY is being read.
     ``ChunkedEncodingError`` does NOT subclass ``ConnectionError`` (its MRO goes
     straight to ``RequestException``), so it has to be named here; it can only
-    carry a body-read failure, so the walk below decides it exactly as before.
+    carry a body-read failure, so include it in diagnostic cause reporting.
 
     requests wraps the urllib3 ``ProtocolError`` (whose own args carry the
     ``RemoteDisconnected``) as the wrapper's first argument, and urllib3 keeps a
@@ -286,8 +286,8 @@ def _requests_protocol_death(exc: BaseException) -> Any:
     ``__cause__``. The deepest match wins so the durable cause type is the most
     specific fact (``RemoteDisconnected`` over ``ProtocolError``). A
     proxy-tunnel failure (a requests or urllib3 ``ProxyError`` anywhere on the
-    walk) is never a death, whatever it wraps: the tunnel, not the provider
-    request, is what died, and that class keeps the base no-resend terminal.
+    walk) is not diagnosed as a lost provider response: the tunnel failed.
+    The returned cause is evidence for reporting, not a decision to send again.
     """
     try:
         import http.client
@@ -314,56 +314,85 @@ def _requests_protocol_death(exc: BaseException) -> Any:
     return found
 
 
-def is_retryable_transport_death(exc: BaseException) -> bool:
-    """True when a DISPATCHED request died with a typed transport death that a
-    bounded paid repeat (a NEW physical attempt) may follow.
+# Keep the original checkpoint field and payload: the previous body uses both
+# the identity and the original repeat metadata when it reads a saved round.
+RESTORED_UNKNOWN_ROUND_KEY = "_transport_deaths"
+LEGACY_RESUME_SEND_KEY = "_legacy_resume_send"
 
-    The class is deliberately narrow: httpx ``ReadError`` / ``WriteError`` /
-    ``RemoteProtocolError`` reached through the explicit ``__cause__`` chain the
-    OpenAI SDK sets (``raise APIConnectionError(request=request) from err``), or
-    the requests/urllib3 Anthropic-native shape — a ``ConnectionError`` or a
-    body-read ``ChunkedEncodingError`` carrying
-    ``urllib3.exceptions.ProtocolError`` / ``http.client.RemoteDisconnected``.
-    NOT a timeout of any kind (a ``ReadTimeout`` is "we gave up", the provider
-    may still be working), NOT a provider status/body error, NOT a pre-dispatch
-    failure (that custody is ``released`` and owned by the free wait episode),
-    and — the classifier's locality gate — NOT a local provider or a loopback
-    route, whose dead server is not a network fault worth paying for again. A
-    missing capture proves nothing and fails closed.
 
-    Running turns, Presence included, use shared configured-route recovery
-    (``loop_transport.new_generation_after_unknown``). This predicate serves
-    ``loop_llm_call``'s explicit low-level repeat API and retained old records,
-    a compatibility surface, not production Presence policy. Each opted-in
-    repeat has its own attempt and unknown cost; ``TRANSPORT_DEATHS_KEY`` binds
-    the count/failure to its round. Budget/deadline still bind, and an open
-    record permits only a typed-death repeat or free pre-dispatch redial.
-    """
-    if is_pre_dispatch_transport_failure(exc):
-        return False  # the free released class: the two predicates are never both true
-    capture = _capture_on_chain(exc)
-    if (
-        capture is None
-        or str(getattr(capture, "state", "") or "") not in ("dispatched", "unresolved", "settled")
-        or not outcome_unknown_on_chain(exc)
-        or str(getattr(capture, "provider", "") or "") == "local"
-        or bool(getattr(capture, "route_is_loopback", False))
-    ):
+def legacy_transport_round(usage: Mapping[str, Any]) -> dict | None:
+    """Read old evidence without interpreting its count/backoff as a new grant."""
+    old = usage.get(RESTORED_UNKNOWN_ROUND_KEY)
+    return old if isinstance(old, dict) else None
+
+
+def round_provider_outcome_unknown(usage: Mapping[str, Any]) -> bool:
+    """Read the round's terminal evidence, not eligibility for recovery."""
+    return (legacy_transport_round(usage) is not None or bool(usage.get("_pending_transport_outcome"))
+            or usage.get("_last_llm_error_kind") == "provider_outcome_unknown")
+
+
+def restore_transport_round(usage: dict) -> None:
+    """Keep the saved retry flag false for older readers after rollback."""
+    if legacy_transport_round(usage) is not None:
+        usage["_last_llm_retry_same_request"] = False
+
+
+def arm_legacy_resume(usage: dict, task_id: str, round_idx: int, grant: Mapping[str, Any]) -> None:
+    """Travel with the consumed grant, not with the historical counter."""
+    old = legacy_transport_round(usage)
+    round_id = f"{usage.get('execution_id')}:round:{round_idx}"
+    grant_id = grant.get("grant_id")
+    if (old and old.get("round_id") == round_id and grant_id and grant.get("authority") == "explicit_resume"
+            and (legacy_resume_send(usage, round_idx) or {}).get("grant_id") != grant_id):
+        usage[LEGACY_RESUME_SEND_KEY] = dict(task_id=task_id, round_idx=round_idx, round_id=round_id, grant_id=grant_id)
+
+
+def legacy_resume_send(usage: Mapping[str, Any], round_idx: int) -> dict | None:
+    # Keep this scope through that round's tail even after a usable reply clears the old evidence.
+    record = usage.get(LEGACY_RESUME_SEND_KEY)
+    return record if isinstance(record, dict) and record.get("round_idx") == round_idx else None
+
+
+def prepare_legacy_round(usage: dict, round_idx: int) -> None:
+    if legacy_resume_send(usage, round_idx) is None:
+        usage.pop(LEGACY_RESUME_SEND_KEY, None)
+        old = legacy_transport_round(usage)
+        if old is not None and old.get("round_id") != f"{usage.get('execution_id')}:round:{round_idx}":
+            usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
+
+
+def legacy_resume_send_available(record: Mapping[str, Any], task_id: str, round_id: str) -> bool:
+    """Only a positive release of this reservation proves another send is still owed."""
+    if (record.get("task_id"), record.get("round_id")) != (task_id, round_id) or not record.get("grant_id"):
         return False
-    try:
-        import httpx
+    if not (attempt_id := record.get("attempt_id")):
+        return True
+    from ouroboros import usage_store
 
-        death_types: tuple = (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
-    except Exception:  # pragma: no cover - httpx ships with the runtime
-        death_types = ()
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while isinstance(current, BaseException) and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, death_types) or _requests_protocol_death(current) is not None:
-            return True
-        current = current.__cause__
-    return False
+    try:
+        with usage_store.read(record["ledger_root"], allow_stale=True) as txn:
+            row = txn.attempt(attempt_id)
+    except Exception:
+        log.warning("Legacy Resume cannot read release for its physical attempt %s", attempt_id, exc_info=True)
+        return False
+    return bool(row and row.get("task_id") == task_id and row.get("state") == "released")
+
+
+def legacy_resume_held(usage: Mapping[str, Any], task_id: str, round_idx: int) -> bool:
+    if (record := legacy_resume_send(usage, round_idx)) is not None:
+        return not legacy_resume_send_available(record, task_id, f"{usage.get('execution_id')}:round:{round_idx}")
+    return legacy_transport_round(usage) is not None
+
+
+def claim_legacy_resume_send(record: dict, task_id: str, round_id: str, reservation: Any) -> None:
+    from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+    from ouroboros.working_checkpoint import save_model_call
+
+    if not legacy_resume_send_available(record, task_id, round_id):
+        raise PhysicalAttemptPreconditionFailed("legacy Resume send already claimed", attempt_id=reservation.attempt_id)
+    record.update(attempt_id=reservation.attempt_id, ledger_root=str(reservation.drive_root))
+    save_model_call(require_scope=True)  # after local admission; before mark_dispatched and wire send
 
 
 def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None) -> bool:
@@ -434,10 +463,7 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
         fields["model_output_received"] = True
     if getattr(error, "explicit_timeout", False) is True:
         fields["explicit_timeout"] = True
-    # The same walk the death predicate uses: the explicit ``__cause__`` chain,
-    # plus — at every link including the error itself, because the requests lane
-    # raises its ConnectionError bare — the typed death requests keeps in
-    # ``args``/``reason`` rather than on ``__cause__``.
+    # Walk explicit causes and the typed requests causes held in args/reason.
     seen = set()
     current: Any = error
     while isinstance(current, BaseException) and id(current) not in seen:

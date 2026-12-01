@@ -44,7 +44,9 @@ from ouroboros.llm_routing import _resolver_route
 from ouroboros.send_clock import main_send_scope
 from ouroboros.task_pacing import main_loop_wire_options, task_chat_conversation_id
 from ouroboros.task_custody import canonical_owner_root
-from ouroboros.transport_custody import ProcessingNotStarted, ProviderNotDispatched, attempt_custody_event_fields, is_pre_dispatch_transport_failure, is_retryable_transport_death, outcome_unknown_on_chain
+from ouroboros.transport_custody import (RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched,
+                                        attempt_custody_event_fields, is_pre_dispatch_transport_failure,
+                                        legacy_transport_round, outcome_unknown_on_chain, round_provider_outcome_unknown)
 from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDIATE_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS,
                                        TOOL_CALL_FINISH_REASONS, output_exhaustion_facts, provider_answer, reply_usability,
                                        response_finish_reason, typed_values, usage_reply_usability)
@@ -174,17 +176,6 @@ _TRANSIENT_BACKOFF_CAP_SEC = NETWORK_WAIT_BACKOFF_MAX_SEC
 # sleep plus a useful follow-up attempt — burning the last minutes of a task
 # deadline sleeping between retries is worse than failing visibly.
 _DEADLINE_RETRY_FLOOR_SEC = 10.0
-# Bounded PAID repeat of a dispatched request whose socket died with a typed
-# transport death (transport_custody.is_retryable_transport_death — never a
-# timeout, status, body error or pre-dispatch failure): an inline Presence turn's
-# primary round dispatch alone opts in, at most this many extra physical sends per
-# ROUND (≤3 unresolved upper bounds), each its own ledger attempt; backoff by death
-# ordinal. Every other caller passes 0: its new generation is the round's recovery.
-_TRANSPORT_DEATH_RETRIES = 2
-_TRANSPORT_DEATH_BACKOFF_SEC = (4.0, 8.0)
-# Round-keyed repeat counter on the shared usage dict ({"round_id", "count"}): the wait episode's free
-# redial re-enters call_llm_with_retry with the SAME round id, so the budget must not re-arm per invocation.
-TRANSPORT_DEATHS_KEY = "_transport_deaths"
 # Stamped by the round gate before each round call: an open wait episode paces its own redials, so its call sends once.
 TRANSPORT_WAIT_REDIAL_KEY = "_transport_wait_redial"
 # A local pre-dispatch refusal's own candidate facts (``LocalContextTooLargeError.refused_candidate``), for the
@@ -414,8 +405,7 @@ def _sleep_within_deadline(
     """Sleep ``seconds`` if the task deadline (epoch seconds) allows another
     attempt afterwards. Returns False — without sleeping — when the remaining
     time budget cannot absorb the backoff, signalling the caller to stop.
-    An optional wake also returns False after interrupting sleep: the paid
-    transport repeat's typed control, an ordinary repeat's unread owner words."""
+    Optional owner input or a typed control may interrupt the wait early."""
     if deadline_ts and float(deadline_ts) - time.time() < float(seconds) + _DEADLINE_RETRY_FLOOR_SEC:
         return False
     if wake_check is not None:
@@ -456,23 +446,13 @@ def _deadline_not_dispatched(
     if llm_call_id:
         timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
               phase="failed", kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
-    # Record the refusal without minting an LLM operation or attempt. While THIS
-    # round holds an unresolved attempt (its record) AND the sticky kind is unknown
-    # (a pending granted repeat, or the unknown terminal) the kind must not become
-    # `deadline_exhausted` — that would re-open the forced-final rail over a possibly
-    # live request — and a never-sent grant is un-counted; a refused FREE redial
-    # keeps the base stamps (the record still fences forced-final and the chain).
-    if _transport_death_repeats(accumulated_usage, round_id) and accumulated_usage.get("_last_llm_error_kind") == "provider_outcome_unknown":
-        if accumulated_usage.get("_last_llm_retry_same_request"):
-            _uncount_transport_death(accumulated_usage)
-    else:
-        accumulated_usage.update(
-            _last_llm_error_kind="deadline_exhausted",
-            _last_llm_error="owner deadline exhausted before dispatch",
-            _last_llm_retry_same_request=False,
-            execution_status="infra_failed",
-            reason_code="deadline_exhausted",
-        )
+    # The current refusal and the older unresolved attempt are separate facts.
+    accumulated_usage.update(_last_llm_retry_same_request=False, execution_status="infra_failed",
+                             reason_code="deadline_exhausted")
+    if not (legacy_transport_round(accumulated_usage) is not None
+            and accumulated_usage.get("_last_llm_error_kind") == "provider_outcome_unknown"):
+        accumulated_usage.update(_last_llm_error_kind="deadline_exhausted",
+                                 _last_llm_error="owner deadline exhausted before dispatch")
     append_jsonl(drive_logs / "events.jsonl", {
         "ts": utc_now_iso(),
         "type": "llm_not_dispatched",
@@ -503,9 +483,6 @@ class _LlmErrorContext:
     deadline_ts: Optional[float] = None
     max_retries: int = 0
     transient_budget: int = 0
-    transport_death_retries: int = 0
-    transport_reserve_sec: Optional[float] = None
-    stop_retry_check: Optional[Callable[[], bool]] = None
     owner_input_check: Optional[Callable[[], List[str]]] = None  # unread owner input ids: a granted repeat yields to them
     requested_profile: Optional[str] = None
     use_local: Optional[bool] = None  # the asked route's locality, for its failure row
@@ -845,26 +822,6 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     return LlmErrorClassification("provider_error", True, status_code, provider_code)
 
 
-def _uncount_transport_death(accumulated_usage: Dict[str, Any]) -> None:
-    """A granted repeat that never left the host is no repeat: take it back off the round record."""
-    record = accumulated_usage.get(TRANSPORT_DEATHS_KEY) or {}
-    record["count"] = int(record.get("count") or 0) - 1
-    if record["count"] <= 0:
-        accumulated_usage.pop(TRANSPORT_DEATHS_KEY, None)
-    accumulated_usage["_last_llm_retry_same_request"] = False
-
-
-def _transport_death_repeats(accumulated_usage: Dict[str, Any], round_id: str) -> int:
-    """Paid repeats already spent on THIS round's transport deaths; a record from
-    another round is dropped (and a usable response pops it) so neither the
-    budget nor the terminal hint ever reads a stale count."""
-    record = accumulated_usage.get(TRANSPORT_DEATHS_KEY)
-    if isinstance(record, dict) and record.get("round_id") == round_id:
-        return int(record.get("count") or 0)
-    accumulated_usage.pop(TRANSPORT_DEATHS_KEY, None)
-    return 0
-
-
 def _scope_lineage() -> Dict[str, str]:
     """The producer's own known lineage, never a history walk."""
     scope = current_usage_scope()
@@ -889,8 +846,6 @@ def _record_llm_call_error(
     tier_conflict = getattr(error, "processing_refusal_conflict", False)
     timed_out = bool(not tier_conflict and ctx.configured_api_child and custody_fields.get("explicit_timeout") and custody_fields.get("model_output_received"))
     will_retry = classification.retry_same_request or timed_out  # a typed timeout after output, HTTP-shaped or not (#1886)
-    repeats = _transport_death_repeats(ctx.accumulated_usage, ctx.round_id)
-    backoff = None
     if classification.kind == "provider_outcome_unknown":
         ctx.accumulated_usage["_pending_transport_outcome"] = {
             **custody_fields, "model": ctx.model, "operation_id": str(getattr(error, "operation_id", "") or ""),
@@ -901,29 +856,9 @@ def _record_llm_call_error(
             **({"retain_partial_reply": True} if getattr(error, "retain_partial_reply", False) else {}),
             **({"same_operation_recoverable": True} if getattr(error, "same_operation_recoverable", False) else {}),
         }
-        # Only an explicit low-level repeat budget repeats here; each running turn's
-        # new generation belongs to the round's recovery (its continuation and the configured routes).
-        if (
-            not tier_conflict and not getattr(error, "retain_partial_reply", False) and is_retryable_transport_death(error)
-            and repeats < ctx.transport_death_retries and ctx.attempt < ctx.transient_budget - 1
-        ):
-            backoff = _TRANSPORT_DEATH_BACKOFF_SEC[min(repeats + 1, len(_TRANSPORT_DEATH_BACKOFF_SEC)) - 1]
-            will_retry = not owner_deadline_exhausted(
-                deadline_ts=ctx.deadline_ts,
-                reserve_sec=backoff + max(ctx.transport_reserve_sec or 0.0, _DEADLINE_RETRY_FLOOR_SEC),
-            )
-    elif repeats and classification.kind != "transport_unavailable":
-        # The fence, as a class: a round still holding an unresolved attempt (a repeat
-        # was granted, no usable response since) sends nothing further whatever THIS
-        # failure's class; a released ($0) repeat is the free wait episode's to redial.
-        will_retry = False
-    if will_retry and backoff is not None:
-        ctx.accumulated_usage[TRANSPORT_DEATHS_KEY] = {
-            "round_id": ctx.round_id, "count": repeats + 1, "backoff_sec": backoff,
-        }
-    elif repeats:
-        # The granted repeat's own failure class (a grant writes no class; a later free redial finds it filled).
-        ctx.accumulated_usage[TRANSPORT_DEATHS_KEY].setdefault("error_kind", classification.kind)
+    elif (isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
+          and classification.kind != "transport_unavailable"):
+        will_retry = False  # a later failure is not permission to dial over the old unresolved request
     identity = {
         "task_id": ctx.task_id, "execution_id": ctx.execution_id, "round_id": ctx.round_id, **_scope_lineage(),
         "llm_call_id": ctx.llm_call_id, "round": ctx.round_idx, "attempt": ctx.attempt + 1,
@@ -1011,14 +946,13 @@ def _stop_after_llm_error(ctx: _LlmErrorContext) -> bool:
         return True  # its repeat failed, whatever the class: the no-call terminal reads the record and this row
     if error_kind == "transport_unavailable" and (
             (failure.get("provider_code") != "transport_not_delivered" and not daemon_not_delivered(failure))
-            or accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY) or isinstance(accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
+            or accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY) or isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         # One free attempt: configured routes and the round's episode own an unreachable route's recovery, an open episode
-        # paces its own redials and a held paid repeat sends nothing more. The engine's not-delivered receipt and a typed
+        # paces its own redials and a restored unresolved round sends nothing more. The engine's not-delivered receipt and a typed
         # Claudexor prepare failure before create first repeat within the ordinary bound, as an overloaded route does.
         return True
     if error_kind == "provider_outcome_unknown":
-        from ouroboros.loop_transport import wait_transport_repeat
-        return wait_transport_repeat(ctx)
+        return True
     is_transient = error_kind in _TRANSIENT_RETRY_KINDS
     timed_out = ctx.configured_api_child and failure.get("explicit_timeout") and failure.get("model_output_received")
     # Non-transient retryables: max_retries capped by the loop ceiling (primary: no-op); a timeout after output: one.
@@ -1067,13 +1001,12 @@ def provider_no_call_source(accumulated_usage: Dict[str, Any], deadline_exhauste
     Unknown in-flight outcome forbids a RESEND (outranks the wall); a SPENT same-model wall makes one more forced
     call a second full retry window; the deadline_local rail keeps its grace call, so ``deadline_exhausted``
     suppresses the wall but not a granted timeout repeat (its parent decides). A round still holding an unresolved
-    attempt (its transport-death record: written at a grant, cleared only by a usable response) forbids the resend
+    attempt from a legacy continuation forbids the resend
     whatever the sticky kind. Sources: ``provider_outcome_unknown_no_resend``, ``resource_refusal_no_resend`` and
     ``same_route_refusal_no_resend`` (typed refusals, an unsent policy one too), ``timeout_repeat_spent_no_resend``
     (``TIMEOUT_REPEAT_KEY``), ``retry_wall_exhausted_no_repay`` (``RETRY_WALL_EXHAUSTED_KEY``, a per-invocation bool
     on the shared usage dict). The rail stamps ``provider_unavailable`` except for ``resource_refusal_no_resend``."""
-    if (str(accumulated_usage.get("_last_llm_error_kind") or "") == "provider_outcome_unknown"
-            or accumulated_usage.get("_pending_transport_outcome") or isinstance(accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
+    if round_provider_outcome_unknown(accumulated_usage):
         return "provider_outcome_unknown_no_resend", False
     if accumulated_usage.get("resource_refusal"): return "resource_refusal_no_resend", True  # typed temporary refusal: no route or owner wait recovered it
     if (same_route_refusal(accumulated_usage)
@@ -1323,9 +1256,9 @@ def call_llm_with_retry(
     physical_context: Optional[PhysicalAttemptContext] = None,
     candidate_predicate: Optional[Callable[[Any], Any]] = None,
     task_attempt: Any = None, response_meta_out: Optional[Dict[str, Any]] = None,
-    transport_reserve_sec: Optional[float] = None, transport_death_retries: int = 0,
+    transport_reserve_sec: Optional[float] = None,
     initial_messages: Optional[List[Dict[str, Any]]] = None,
-    stop_retry_check: Optional[Callable[[], bool]] = None, owner_input_check: Optional[Callable[[], List[str]]] = None,
+    owner_input_check: Optional[Callable[[], List[str]]] = None,
     model_role: str = "main", model_turn_state: Any = None, model_account_override: Optional[str] = None,
     processing_preference: Optional[str] = None, physical_send_claim: Optional[Callable[[Any], None]] = None,
     send_clock_policy: Any = None, max_tokens: int = MAIN_LOOP_MAX_TOKENS, configured_api_child: bool = False,
@@ -1339,6 +1272,7 @@ def call_llm_with_retry(
     attempt's sent allowance); the sent value lives on the physical candidate."""
     from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.physical_attempt_context import with_wire_admission
+    from ouroboros.transport_custody import claim_legacy_resume_send, legacy_resume_send, legacy_resume_send_available
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     _replace_response_meta(response_meta_out)
     drive_root = pathlib.Path(drive_logs).parent
@@ -1346,13 +1280,18 @@ def call_llm_with_retry(
         accumulated_usage.pop(key, None)  # last-invocation markers (see the keys)
     execution_id = str(accumulated_usage.setdefault("execution_id", new_execution_id()))
     round_id = f"{execution_id}:round:{round_idx}"
-    _transport_death_repeats(accumulated_usage, round_id)  # drops another round's record before anything reads it
+    resume_send = legacy_resume_send(accumulated_usage, round_idx)
+    if resume_send is not None and not legacy_resume_send_available(resume_send, task_id, round_id):
+        return None, None
+    restored = legacy_transport_round(accumulated_usage)
+    if restored is None or restored.get("round_id") != round_id:
+        accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
     record = accumulated_usage.get(TIMEOUT_REPEAT_KEY) or {}
     if timeout_repeat_blocked(accumulated_usage): return None, None
     if record and not record.get("state") and record.get("round_id") != round_id:
         accumulated_usage.pop(TIMEOUT_REPEAT_KEY, None)  # legacy, unrelated round
     context_fit_event_fields = _context_fit_event_fields(accumulated_usage) if physical_context is not None else {}
-    transient_budget = 1 if local_consideration else _attempt_loop_budget(max_retries, attempt_cap)
+    transient_budget = 1 if local_consideration or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
     if task_attempt is not None:
         accumulated_usage["_task_attempt"] = task_attempt
     task_attempt = accumulated_usage.get("_task_attempt")
@@ -1439,8 +1378,9 @@ def call_llm_with_retry(
                 return None, None
             _emit_main_llm_call_state(event_queue, call_identity, "started")
             repeat = TIMEOUT_REPEAT_KEY in accumulated_usage
-            if repeat or letter: kwargs["wait_for_resources"] = False
-            strict = (single_physical_send(lambda reservation: _claim_timeout_repeat(accumulated_usage, call_ids, reservation)) if repeat
+            if repeat or letter or resume_send is not None: kwargs["wait_for_resources"] = False
+            strict = (single_physical_send(lambda r: claim_legacy_resume_send(resume_send, task_id, round_id, r))
+                      if resume_send is not None else single_physical_send(lambda r: _claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
                       else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
@@ -1497,7 +1437,7 @@ def call_llm_with_retry(
                     response_ref=response_ref, transient_budget=transient_budget,
                     context_fit_event_fields=context_fit_event_fields, task_attempt=task_attempt, attempts=attempts)
                 _emit_main_llm_call_state(event_queue, call_identity, "failed")
-                if not permanent and attempt < transient_budget - 1 and accumulated_usage.keys().isdisjoint((TRANSPORT_DEATHS_KEY, TIMEOUT_REPEAT_KEY)):
+                if not permanent and attempt < transient_budget - 1 and accumulated_usage.keys().isdisjoint((RESTORED_UNKNOWN_ROUND_KEY, TIMEOUT_REPEAT_KEY)):
                     if _sleep_within_deadline(min(2.0 ** attempt, _TRANSIENT_BACKOFF_CAP_SEC), deadline_ts):
                         # Only a glitch that is actually retried asks the gateway for a fresh response.
                         response_cache_bypass_requested |= (
@@ -1513,7 +1453,7 @@ def call_llm_with_retry(
                 return None, cost
             attempts.close(None, accumulated_usage)  # a refusal outlived by its own retry still has one row and fact
             for stale in ("execution_status", "result_status", "reason_code", RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY,
-                          TRANSPORT_DEATHS_KEY, TIMEOUT_REPEAT_KEY, "_pending_transport_outcome"):
+                          RESTORED_UNKNOWN_ROUND_KEY, TIMEOUT_REPEAT_KEY, "_pending_transport_outcome"):
                 accumulated_usage.pop(stale, None)  # a USABLE response closes the round's repeat records
             accumulated_usage["rounds"] = accumulated_usage.get("rounds", 0) + 1
             prompt_cache_ttl, cache_hit_rate, gap_since_prev_round_sec, duration_ms = (
@@ -1585,8 +1525,7 @@ def call_llm_with_retry(
                     context_fit_event_fields=context_fit_event_fields,
                     task_attempt=task_attempt, deadline_ts=deadline_ts,
                     max_retries=max_retries, transient_budget=transient_budget,
-                    transport_death_retries=transport_death_retries, transport_reserve_sec=transport_reserve_sec,
-                    stop_retry_check=stop_retry_check, owner_input_check=owner_input_check,
+                    owner_input_check=owner_input_check,
                     configured_api_child=configured_api_child,
                     requested_profile=host_route.get("credential_profile_id", model_account_override),
                     prior_attempt_id=prior, refused_send=attempts.close(e, accumulated_usage),

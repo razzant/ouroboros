@@ -26,8 +26,9 @@ from ouroboros.openrouter_attribution import (
     openrouter_connection_base_url,
 )
 from ouroboros.transport_custody import (  # noqa: F401 -- the names this module published before they moved
-    apply_processing_preference, attempt_pricing_fields, carries_add_on_charge, processing_transport_modes,
-    provider_reported_cost_only, routing_admits_any_endpoint, sealed_provider_routing, submitted_processing_mode,
+    ProviderNotDispatched, apply_processing_preference, attempt_pricing_fields, carries_add_on_charge,
+    processing_transport_modes, provider_reported_cost_only, routing_admits_any_endpoint, sealed_provider_routing,
+    single_physical_send_active, submitted_processing_mode,
 )
 from ouroboros.provider_connections import (
     connection_dispatch_account, connection_rows, connection_values, settings_snapshot,
@@ -240,10 +241,13 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
     SDK fallback if a redirect-free transport cannot be built."""
     from ouroboros.net_transport import keepalive_http_client
 
-    refuses = target.get("follow_redirects") is False
+    single_send = single_physical_send_active()
+    refuses = single_send or target.get("follow_redirects") is False
     http_client = keepalive_http_client(async_client=async_client, follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
+        if single_send:
+            raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free client for this single send")
         if target.get("provider") == "openrouter":
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenRouter")
         if is_go_chat_route(target.get("provider"), target.get("base_url")):
@@ -710,7 +714,7 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import extra_ca_bundle
 
         cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")))
+                     bool(target.get("keyless")), single_physical_send_active())
         if cache_key not in self._remote_clients:
             self._remote_clients[cache_key] = self._new_remote_client(target)
         return self._remote_clients[cache_key]
@@ -730,15 +734,37 @@ class _ProviderRoutingMixin:
         from ouroboros.local_model import local_dispatch_port
 
         port = local_dispatch_port()
-        if self._local_client is None or self._local_port != port:
+        # Keyed like the remote caches: the strict one-send scope keeps its own
+        # SDK client, so ordinary local sends never share it (and vice versa).
+        single_send = single_physical_send_active()
+        if (port, single_send) not in self._local_clients:
             from openai import OpenAI
-            self._local_client = OpenAI(
-                base_url=f"http://127.0.0.1:{port}/v1",
-                api_key="local",
-                max_retries=0,
-            )
-            self._local_port = port
-        return self._local_client
+
+            kwargs: Dict[str, Any] = {
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "api_key": "local",
+                "max_retries": 0,
+            }
+            if single_send:
+                # A redirect answered by the HTTP layer would re-POST the same
+                # candidate: the strict scope stops at the first ordinary
+                # redirect, and without a redirect-free SDK client it refuses
+                # before a send (mirroring ``_remote_http_client``).
+                from ouroboros.net_transport import keepalive_http_client
+
+                http_client = keepalive_http_client(follow_redirects=False)
+                if http_client is None:
+                    raise ProviderNotDispatched(
+                        "the OpenAI SDK cannot build a redirect-free local client for this single send")
+                kwargs["http_client"] = http_client
+            else:
+                from ouroboros.net_transport import keepalive_http_client
+
+                http_client = keepalive_http_client()
+                if http_client is not None:
+                    kwargs["http_client"] = http_client
+            self._local_clients[(port, single_send)] = OpenAI(**kwargs)
+        return self._local_clients[(port, single_send)]
 
     def _get_async_remote_client(self, target: Dict[str, Any]):
         base_url = str(target.get("base_url") or "")
@@ -748,7 +774,7 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import extra_ca_bundle
 
         cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")))
+                     bool(target.get("keyless")), single_physical_send_active())
 
         client = self._async_remote_clients.get(cache_key)
         if client is None:

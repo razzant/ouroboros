@@ -19,7 +19,7 @@ from ouroboros import usage_accounting as ua
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
 from ouroboros.llm import LLMClient
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
-from ouroboros.transport_custody import is_pre_dispatch_transport_failure, is_retryable_transport_death
+from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 from tests._native_model_testing import MODEL, REF, ROUTE, Gateway as Gateway, result, setup as setup
 from tests._usage_store_testing import ledger_rows
 
@@ -346,7 +346,7 @@ def test_control_connect_failure_after_acceptance_stays_unknown(setup):
         client.chat([{"role": "user", "content": "hi"}], MODEL, timeout=0.01)
     error = raised.value
     assert error.code == "model_outcome_unknown" and error.operation_id == "op-0"
-    assert not is_pre_dispatch_transport_failure(error) and not is_retryable_transport_death(error)
+    assert not is_pre_dispatch_transport_failure(error)
     assert ledger(root)[-1]["state"] == "unresolved" and len(gateway.accepted_operations) == 1
     assert not gateway.acks
 

@@ -272,6 +272,126 @@ def test_cached_async_client_carries_keepalive_transport(monkeypatch):
     assert isinstance(built_clients[0].get("transport"), httpx.AsyncHTTPTransport)
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_cached_sdk_keeps_redirect_policy_separate_for_one_send(monkeypatch, asynchronous):
+    import asyncio
+
+    from openai import APIStatusError
+
+    from ouroboros.transport_custody import ProviderNotDispatched, single_physical_send
+
+    _clear_proxy_env(monkeypatch)
+    calls = []
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("only the inert test transport may receive a request")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", no_network)
+
+    def receive(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(307, headers={"Location": "/v1/fixture"})
+        assert request.url.path == "/v1/fixture"
+        return httpx.Response(200, json={"id": "fixture", "object": "chat.completion", "choices": []})
+
+    monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_k: httpx.MockTransport(receive))
+    target = {"provider": "openai", "base_url": "https://model.invalid/v1", "api_key": "fixture-key"}
+    lane = "_get_async_remote_client" if asynchronous else "_get_remote_client"
+    client = LLMClient(api_key="fixture-key")
+    get = getattr(client, lane)
+
+    async def submit(sdk):
+        result = sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hello"}])
+        return await result if asynchronous else result
+
+    async def check():
+        ordinary = get(target)
+        strict = None
+        try:
+            assert (await submit(ordinary)).id == "fixture"
+            with single_physical_send(lambda _reservation: None):
+                strict = get(target)
+                assert strict is not ordinary and get(target) is strict
+                with pytest.raises(APIStatusError) as refused:
+                    await submit(strict)
+                assert refused.value.status_code == 307
+
+                # No redirect-safe transport means no generation, even when
+                # the SDK could otherwise construct a default client.
+                with monkeypatch.context() as unavailable:
+                    unavailable.setattr(net_transport, "keepalive_http_client", lambda **_kwargs: None)
+                    with pytest.raises(ProviderNotDispatched):
+                        getattr(LLMClient(api_key="fixture-key"), lane)(target)
+            assert get(target) is ordinary and (await submit(ordinary)).id == "fixture"
+        finally:
+            for sdk in (ordinary, strict):
+                if sdk is not None:
+                    closed = sdk.close()
+                    if asynchronous:
+                        await closed
+
+    asyncio.run(check())
+    first, redirected = ("POST", "/v1/chat/completions"), ("POST", "/v1/fixture")
+    assert calls == [first, redirected, first, first, redirected]
+
+
+def test_local_sdk_stops_at_first_ordinary_redirect_for_one_send(monkeypatch):
+    """The built-in local OpenAI SDK client follows ordinary redirects but
+    stops at the first one inside the strict single-send scope; without a
+    redirect-free constructor the strict send refuses before any I/O."""
+    _clear_proxy_env(monkeypatch)
+    calls: list = []
+
+    def no_network(self, request):
+        raise AssertionError(f"real HTTP attempted: {request.url}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
+
+    def receive(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(307, headers={"Location": "/v1/fixture"})
+        return httpx.Response(200, json={"id": "fixture", "object": "chat.completion",
+            "created": 1, "model": "m", "choices": [{"index": 0, "message":
+            {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+
+    from ouroboros import net_transport, local_model
+    monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *a, **k: httpx.MockTransport(receive))
+    monkeypatch.setattr(local_model, "local_dispatch_port", lambda: 8345)
+
+    from ouroboros.llm import LLMClient
+    from ouroboros.transport_custody import ProviderNotDispatched, single_physical_send
+    from openai import APIStatusError
+
+    client = LLMClient(api_key="fixture-key")
+    ordinary = client._get_local_client()
+    assert ordinary.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+    assert len(calls) == 2
+
+    calls.clear()
+    with single_physical_send(lambda _reservation: None):
+        with pytest.raises(APIStatusError) as caught:
+            client._get_local_client().chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+    assert caught.value.status_code == 307
+    assert len(calls) == 1
+
+    calls.clear()
+    monkeypatch.setattr(net_transport, "keepalive_http_client", lambda *a, **k: None)
+    fresh = LLMClient(api_key="fixture-key")
+    with single_physical_send(lambda _reservation: None):
+        with pytest.raises(ProviderNotDispatched):
+            fresh._get_local_client()
+    assert not calls
+
+    calls.clear()
+    assert ordinary.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+    first, redirected = ("POST", "/v1/chat/completions"), ("POST", "/v1/fixture")
+    assert calls == [first, redirected]
+
+
 def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):
     """The cached-client transports forward SDK-equivalent pool limits — an
     explicit transport would otherwise silently downgrade openai's 1000/100

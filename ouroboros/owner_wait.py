@@ -1248,6 +1248,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     from ouroboros.context_view_facts import FRESH_FACTS_KEY  # so is a facts row's freshness: a cold return keeps the row
     from ouroboros.model_wait import adopt_handoff_clock, budget_paused_seconds
     from ouroboros.settings_integrity import restore_cognition
+    from ouroboros.transport_custody import restore_transport_round
 
     ctx = tools._ctx
     restore_cognition(state.get("cognition"))
@@ -1266,14 +1267,12 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
         loaded.update(state.get("actor_loaded_tool_names") or ())
     trace.update(state["trace"])
     usage.update({key: value for key, value in state["usage"].items() if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY)})
+    restore_transport_round(usage)  # suppress the obsolete retry flag for rollback readers
     seen.update(state["seen"])
     ctx._loop_mailbox_seen_ids = seen
     ctx._sleep_interaction_seen = dict(state.get("sleep_interaction_seen") or {})
-    # A legacy state without this map shows each current hold once more before its wait arms.
     ctx._held_dependencies_seen = dict(state.get("held_dependencies_seen") or {})
-    # Each record's place: an older source read whole later never replaces a newer one (``model_sleep._record_holds``).
     ctx._held_dependencies_order = dict(state.get("held_dependencies_order") or {})
-    # A shortened hold view's exact source stays readable to completion (``model_sleep.credit_hold_source``).
     ctx._held_dependency_sources = dict(state.get("held_dependency_sources") or {})
     ctx._wake_sources = dict(state.get("wake_sources") or {})  # refs survive, with what of them was delivered
     restore_read_coverage(str(ctx.task_id), state.get("read_coverage"))
@@ -1432,6 +1431,8 @@ def context_start_route(ctx: Any, task: dict, state: dict, initial_effort: str, 
 def _restores_unsent_pause(state: dict) -> bool:
     """True only when an exact live pause proved zero physical dispatches: missing answers or working checkpoints stay
     unknown, never an unread start."""
+    from ouroboros.transport_custody import legacy_transport_round
+
     pause = state.get("_pause_row")
     if not isinstance(pause, dict) or type(pause.get("physical_calls")) is not int or pause["physical_calls"] != 0:
         return False
@@ -1440,7 +1441,7 @@ def _restores_unsent_pause(state: dict) -> bool:
     usage = state.get("usage") or {}
     return not (point.get("recovered_from_working") or point.get("abandoned_model_attempts")
                 or observations.get("_last_context_observation") or observations.get("_main_send_observations")
-                or usage.get("_pending_transport_outcome") or usage.get("_transport_deaths")
+                or usage.get("_pending_transport_outcome") or legacy_transport_round(usage) is not None
                 or usage.get("_prefix_answers")
                 or any(isinstance(row, dict) and row.get("role") == "assistant"
                        for row in (state.get("messages") or ())))

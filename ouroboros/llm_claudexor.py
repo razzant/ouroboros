@@ -1350,6 +1350,8 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
             error.presence_all_operations_not_started = all_operations_not_started
             if invocation.response_ref:
                 await invocation.offload(invocation.acknowledge)
+            if single_physical_send_active():
+                raise
             updated = await invocation.offload(capability.refused, invocation, error)
             if updated is not None:
                 retry_preparation, payload = None, updated

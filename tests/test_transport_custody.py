@@ -260,77 +260,14 @@ def _sdk_wrapped(cause: BaseException, capture=None):
         return exc
 
 
-@pytest.mark.parametrize("cause_cls", [httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError])
-def test_typed_transport_death_on_dispatched_remote_route_is_retryable(cause_cls):
-    from ouroboros.transport_custody import is_retryable_transport_death
-
-    exc = _sdk_wrapped(cause_cls("socket died after dispatch"), _unresolved_capture())
-    assert is_retryable_transport_death(exc) is True
-
-
-@pytest.mark.parametrize("cause_cls", [
-    httpx.ReadTimeout, httpx.ConnectError, httpx.PoolTimeout,
-])
-def test_timeouts_and_pre_dispatch_failures_are_not_transport_deaths(cause_cls):
-    """A timeout is "we gave up" (the provider may still be working); a connect
-    failure is the free released class — neither earns a paid repeat."""
-    from ouroboros.transport_custody import is_retryable_transport_death
-
-    exc = _sdk_wrapped(cause_cls("not a death"), _unresolved_capture())
-    assert is_retryable_transport_death(exc) is False
-
-
 def test_httpx_proxy_error_is_pre_dispatch_never_a_death():
     """A tunnel/CONNECT failure is the free released class even when it rides a
     dispatched-looking capture: the pre-dispatch predicate is evaluated first,
     so the two predicates can never both be true."""
-    from ouroboros.transport_custody import is_pre_dispatch_transport_failure, is_retryable_transport_death
+    from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 
     exc = _sdk_wrapped(httpx.ProxyError("CONNECT tunnel failed"), _unresolved_capture())
     assert is_pre_dispatch_transport_failure(exc) is True
-    assert is_retryable_transport_death(exc) is False
-
-
-def test_provider_status_error_is_not_a_transport_death():
-    from ouroboros.transport_custody import is_retryable_transport_death
-
-    exc = RuntimeError("HTTP 503 upstream unavailable")
-    exc.status_code = 503
-    exc.physical_attempt_capture = _unresolved_capture(provider_status_code=503)
-    assert is_retryable_transport_death(exc) is False
-
-
-def test_implicit_context_chain_never_proves_a_transport_death():
-    """Only an explicit ``raise ... from`` carries transport provenance."""
-    from ouroboros.transport_custody import is_retryable_transport_death
-
-    try:
-        raise httpx.ReadError("earlier leg died")
-    except httpx.ReadError:
-        try:
-            raise RuntimeError("later wrapper without a cause")
-        except RuntimeError as exc:
-            exc.physical_attempt_capture = _unresolved_capture()
-            assert exc.__context__ is not None
-            assert is_retryable_transport_death(exc) is False
-
-
-@pytest.mark.parametrize("capture", [
-    _unresolved_capture(provider="local"),
-    ua.PhysicalAttemptCapture(
-        attempt_id="pa-rel", model="m", provider="openrouter", state="released",
-        candidate_measurement_kind="opaque",
-    ),
-    None,
-])
-def test_local_loopback_released_or_captureless_death_is_not_retryable(capture):
-    """The classifier's locality gate: a dead local/loopback server is not a
-    network fault worth paying for again; released custody is the free
-    pre-dispatch class, never a paid repeat; a missing capture fails closed."""
-    from ouroboros.transport_custody import is_retryable_transport_death
-
-    exc = _sdk_wrapped(httpx.ReadError("socket died"), capture)
-    assert is_retryable_transport_death(exc) is False
 
 
 def test_requests_protocol_error_with_remote_disconnected_is_a_transport_death():
@@ -339,23 +276,20 @@ def test_requests_protocol_error_with_remote_disconnected_is_a_transport_death()
 
     import requests
     import urllib3
-    from ouroboros.transport_custody import is_pre_dispatch_transport_failure, is_retryable_transport_death
+    from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 
     disconnected = http.client.RemoteDisconnected("Remote end closed connection without response")
     exc = requests.exceptions.ConnectionError(
         urllib3.exceptions.ProtocolError("Connection aborted.", disconnected)
     )
     exc.physical_attempt_capture = _unresolved_capture(provider="anthropic")
-    assert is_retryable_transport_death(exc) is True
     assert is_pre_dispatch_transport_failure(exc) is False  # the two predicates are exclusive
     # The same fact through an explicit wrapper (the recovery ladder re-raises with a cause).
-    assert is_retryable_transport_death(_sdk_wrapped(exc, _unresolved_capture(provider="anthropic"))) is True
     # urllib3 may hand the same fact over as MaxRetryError(reason=ProtocolError).
     retried = requests.exceptions.ConnectionError(urllib3.exceptions.MaxRetryError(
         None, "/messages", reason=urllib3.exceptions.ProtocolError("Connection aborted.", disconnected),
     ))
     retried.physical_attempt_capture = _unresolved_capture(provider="anthropic")
-    assert is_retryable_transport_death(retried) is True
 
 
 def test_requests_chunked_body_disconnect_is_a_transport_death():
@@ -372,7 +306,6 @@ def test_requests_chunked_body_disconnect_is_a_transport_death():
     from ouroboros.transport_custody import (
         attempt_custody_event_fields,
         is_pre_dispatch_transport_failure,
-        is_retryable_transport_death,
     )
 
     assert not issubclass(
@@ -383,15 +316,12 @@ def test_requests_chunked_body_disconnect_is_a_transport_death():
         urllib3.exceptions.ProtocolError("Connection broken: IncompleteRead(0 bytes read)", disconnected)
     )
     exc.physical_attempt_capture = _unresolved_capture(provider="anthropic")
-    assert is_retryable_transport_death(exc) is True
     assert is_pre_dispatch_transport_failure(exc) is False  # the two predicates stay exclusive
     assert attempt_custody_event_fields(exc)["transport_cause_type"] == "RemoteDisconnected"
     # The same fact through an explicit wrapper (the recovery ladder re-raises with a cause).
-    assert is_retryable_transport_death(_sdk_wrapped(exc, _unresolved_capture(provider="anthropic"))) is True
     # A body failure with no typed transport cause is not a death.
     untyped = requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead(0 bytes read)")
     untyped.physical_attempt_capture = _unresolved_capture(provider="anthropic")
-    assert is_retryable_transport_death(untyped) is False
     assert "transport_cause_type" not in attempt_custody_event_fields(untyped)
 
 
@@ -431,32 +361,18 @@ def test_requests_lane_event_fields_name_the_innermost_typed_cause(data_root):
     assert rows[-1]["reason"].startswith("ConnectionError [cause: RemoteDisconnected]:")
 
 
-def test_requests_read_timeout_and_connect_shapes_are_not_transport_deaths():
+def test_bare_requests_timeouts_split_on_the_pre_dispatch_contract():
+    """A read timeout may follow a send; a connect timeout proves no send."""
     import requests
-    import urllib3
-    from ouroboros.transport_custody import is_retryable_transport_death
+    from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 
     capture = _unresolved_capture(provider="anthropic")
-    timeout = requests.exceptions.ReadTimeout("read timed out")
-    timeout.physical_attempt_capture = capture
-    assert is_retryable_transport_death(timeout) is False
+    read_timeout = requests.exceptions.ReadTimeout("read timed out")
+    read_timeout.physical_attempt_capture = capture
     connect_timeout = requests.exceptions.ConnectTimeout("connect timed out")
     connect_timeout.physical_attempt_capture = capture
-    assert is_retryable_transport_death(connect_timeout) is False
-    read_timeout_wrapped = requests.exceptions.ConnectionError(
-        urllib3.exceptions.MaxRetryError(
-            None, "/messages", reason=urllib3.exceptions.ReadTimeoutError(None, "/messages", "read timed out"),
-        )
-    )
-    read_timeout_wrapped.physical_attempt_capture = capture
-    assert is_retryable_transport_death(read_timeout_wrapped) is False
-    refused = requests.exceptions.ConnectionError(
-        urllib3.exceptions.MaxRetryError(
-            None, "/messages", reason=urllib3.exceptions.NewConnectionError(None, "connection refused"),
-        )
-    )
-    refused.physical_attempt_capture = capture
-    assert is_retryable_transport_death(refused) is False
+    assert not is_pre_dispatch_transport_failure(read_timeout)
+    assert is_pre_dispatch_transport_failure(connect_timeout)
 
 
 def test_requests_proxy_tunnel_death_is_neither_pre_dispatch_nor_a_death():
@@ -470,7 +386,7 @@ def test_requests_proxy_tunnel_death_is_neither_pre_dispatch_nor_a_death():
 
     import requests
     import urllib3
-    from ouroboros.transport_custody import is_pre_dispatch_transport_failure, is_retryable_transport_death
+    from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 
     tunnel_died = requests.exceptions.ProxyError(urllib3.exceptions.MaxRetryError(
         None, "/messages", reason=urllib3.exceptions.ProxyError(
@@ -479,7 +395,6 @@ def test_requests_proxy_tunnel_death_is_neither_pre_dispatch_nor_a_death():
     ))
     tunnel_died.physical_attempt_capture = _unresolved_capture(provider="anthropic")
     assert is_pre_dispatch_transport_failure(tunnel_died) is False
-    assert is_retryable_transport_death(tunnel_died) is False
     refused = requests.exceptions.ProxyError(urllib3.exceptions.MaxRetryError(
         None, "/messages", reason=urllib3.exceptions.ProxyError(
             "Cannot connect to proxy.", urllib3.exceptions.NewConnectionError(None, "connection refused"),
@@ -487,11 +402,9 @@ def test_requests_proxy_tunnel_death_is_neither_pre_dispatch_nor_a_death():
     ))
     refused.physical_attempt_capture = _unresolved_capture(provider="anthropic")
     assert is_pre_dispatch_transport_failure(refused) is True
-    assert is_retryable_transport_death(refused) is False
     bare = requests.exceptions.ProxyError("proxy refused the CONNECT")
     bare.physical_attempt_capture = _unresolved_capture(provider="anthropic")
     assert is_pre_dispatch_transport_failure(bare) is False
-    assert is_retryable_transport_death(bare) is False
 
 
 def _capture(state, status=None):

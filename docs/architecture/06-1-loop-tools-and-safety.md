@@ -132,7 +132,7 @@ History adapts on send: OpenAI Chat's custom/function/none ladder (`openai_chat_
 
 Before output, `llm_fallback.py` retries attempted OpenRouter providers once if none shares the final status, else walks configured fallbacks. Only leading system messages govern; later ones become user notices. Proven no-send is $0; a pre-work tier refusal is sent (price needs a receipt); preference permits one Standard retry. Any turn can interrupt `network_wait` without stopping thought. Expiry never resends; Kill/Panic/crash/hard-Stop silence proves no outcome.
 
-`provider_outcome_unknown` keeps liability: `loop_transport.new_generation_after_unknown` needs ended receiving, no viable rejoin and host input binding the new attempt to the old identity, route and charge; contradictory tier refusals block it. Earlier tool results stay; only the accepted reply runs later tools. A live leaf parks its nanny (`delegate_hold.py`). `usage_accounting.execute_physical_attempt` owns sends; `transport_custody` tracks them.
+`provider_outcome_unknown` keeps liability: `loop_transport.new_generation_after_unknown` needs ended receiving, no viable rejoin and host input binding the new attempt to the old identity, route and charge; contradictory tier refusals block it. Earlier tool results stay; only the accepted reply runs later tools. Old checkpoints retain their unresolved-round evidence across Resume and re-pause, including for rollback. An exact explicit Resume grants its round one new send, claimed before dispatch so a restart cannot renew it (§6.2). A live leaf parks its nanny (`delegate_hold.py`). `usage_accounting.execute_physical_attempt` owns sends; `transport_custody` tracks them.
 
 | Rail | Owner | Bound | What it repeats |
 |---|---|---|---|
