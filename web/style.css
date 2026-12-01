@@ -9357,10 +9357,14 @@ body.keyboard-open :is(#chat-messages, .chat-messages) {
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
 }
-/* Capsule hints pass below Panic. The search sheet still floats over the bar's material. */
+/* Capsule hints pass below Panic. The search sheet still floats over the bar's material and ends a step above the
+   measured composer, its matches scrolling inside it: it covers the feed it owns, never the composer. */
 body.keyboard-open :is(.chat-page-header, .project-panel-bar),
 body.keyboard-open .chat-find {
     z-index: calc(var(--z-page-header) + 1);
+}
+body.keyboard-open .chat-find {
+    max-height: calc(var(--vvh) - var(--chat-header-bar, 56px) - var(--chat-composer-height, 92px) - 2 * var(--space-1));
 }
 /* A short room's composer keeps --space-1 between its rows (a folded row takes it along) and inside the field (one
    line there: its corner stays a capsule's, the sheet radius clamped to half its height). */
