@@ -275,6 +275,13 @@ def _route_hash(provider, endpoint, model, headers, options) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+def _engine_route(model_id: Any) -> bool:
+    """A Claudexor engine route, on the owned engine or a named remote one."""
+    from ouroboros.provider_models import parse_model_route
+
+    return parse_model_route(model_id).kind == "claudexor"
+
+
 def model_account_options(model: str, *, role: str = "", settings: Any = None,
                           credential_profile_id: Optional[str] = None,
                           model_route: Any = None) -> Dict[str, Any]:
@@ -285,11 +292,15 @@ def model_account_options(model: str, *, role: str = "", settings: Any = None,
     a profile name alone never supplies the missing account fingerprint.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
-    from ouroboros.provider_models import parse_claudexor_model
+    from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
+    if not parse_model_route(model).valid:  # an unreadable route is a typed refusal, never a crash of the reader
+        from ouroboros.llm_attempt import ConnectionUnavailable
+
+        raise ConnectionUnavailable(str(model)[:120], "invalid")
     source, native_model = parse_claudexor_model(model)
     pin = (credential_profile_id if credential_profile_id is not None else
-           model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings))
+           model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model))
     options = {"source_id": source, "credential_profile_id": str(pin or "")}
     observed = model_route if isinstance(model_route, dict) else {}
     if (observed.get("source") == source and observed.get("model") == native_model
@@ -305,6 +316,16 @@ def evidence_model_route(evidence: Any, model: str) -> Dict[str, str]:
     return {"source": str(getattr(evidence, "source_id", "") or ""), "model": str(model).partition("=")[2],
             "credentialProfileId": str(getattr(evidence, "credential_profile_id", "") or ""),
             "accountFingerprint": str(getattr(evidence, "account_fingerprint", "") or "")}
+
+
+def carried_model_route(plan: Any, model: str) -> Dict[str, str]:
+    """The route ``plan`` observed, carried to a send of ``model`` only on the engine it was observed on (as
+    ``llm_substitution.plan_account`` names it for a send): a move to another engine asks that
+    engine for its own (``{}``). A rebind holding an explicit receipt passes that instead and never asks here."""
+    from ouroboros.provider_models import claudexor_engine
+
+    same_engine = claudexor_engine(str(getattr(plan, "model", "") or "")) == claudexor_engine(model)
+    return getattr(plan, "model_route", {}) if same_engine else {}
 
 
 # --- Persistence ---------------------------------------------------------------
@@ -742,9 +763,9 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
-    local = _local_route_fps(store, model_id) if str(model_id).startswith("claudexor::") else frozenset()
+    local = _local_route_fps(store, model_id) if _engine_route(model_id) else frozenset()
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if str(model_id).startswith("claudexor::") and item[0].get("route_fp") and same_view(item)
+                   if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)
                    and str(item[0]["route_fp"]) not in local]
     return route_pairs, model_pairs
 
@@ -1040,14 +1061,14 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
     """
     from ouroboros.context_timing import counted
     from ouroboros.llm import LLMClient
-    from ouroboros.provider_models import parse_claudexor_model
+    from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
 
     source, native_model = parse_claudexor_model(model)
     options = dict(options or {})
     requested_profile = str(options.get("credential_profile_id") or "")
     counted("catalog_calls", key=(source, requested_profile, native_model))
     catalog = LLMClient.claudexor_model_catalog(source, requested_profile or None,
-                                              requested_model=native_model)
+                                              requested_model=native_model, **claudexor_engine_kwargs(model))
     profile = str(catalog.get("credentialProfileId") or "")
     fingerprint = str(catalog.get("accountFingerprint") or "")
     observed = str(catalog.get("observedAt") or "")

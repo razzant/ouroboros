@@ -374,13 +374,20 @@ def handle_presence_turn_settled(evt: Dict[str, Any], ctx: Any) -> None:
     handler(evt, ctx)
 
 def _handle_peer_link_wake(evt: Dict[str, Any], ctx: Any) -> None:
-    """Wake the server's per-link peer delivery coordinator after a worker enqueue, exchange, or task control."""
+    """Wake the server after a worker enqueue, exchange, task control, or link/place edit."""
     from ouroboros import peer_channel_queue
 
     root = str(evt.get("drive_root") or getattr(ctx, "DRIVE_ROOT", "") or "")
     if not root:
         return
     lid = str(evt.get("link_id") or "")
+    if evt.get("reconcile_ssh") is True:
+        from ouroboros import peer_ssh_manager
+
+        # Retirement can wait for SSH to exit. It belongs to the server, not to its event-dispatch thread.
+        target, args = (peer_ssh_manager.sync_link, (root, lid)) if lid else (peer_ssh_manager.sync_all, (root,))
+        threading.Thread(target=target, args=args, name="peer-ssh-reconcile", daemon=True).start()
+        return
     if lid:
         peer_channel_queue.trigger_link_flush(root, lid, external=True)
     else:

@@ -465,3 +465,43 @@ test('destroy takes the list\'s listeners off the field and the grid', () => {
     l.type('model');
     assert.deepEqual(l.outline().slice(0, 1), ['main *'], 'a destroyed list answers nothing');
 });
+
+test('a connected computer\'s source leads a work in the sheet: its models, its brand and the server glyph, and no other row wears it', async () => {
+    const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
+    const remote = [{ name: 'vps', label: 'build-box', state: 'connected', sources: [{ id: 'codex', label: 'Codex', credentialHarness: 'codex',
+        models: [{ id: 'gpt-6-remote', label: 'gpt-6-remote', value: 'claudexor@vps::codex=gpt-6-remote' }] }] },
+        { name: 'lab', label: 'Lab box', state: 'offline' }];
+    let remoteReads = 0;
+    const catalogStore = createModelCatalogStore({ readCatalog: async () => SOURCES, readPreferences: async () => ({}),
+        readRemote: async () => { remoteReads += 1; return remote; } });
+    await catalogStore.read();
+    await catalogStore.read();  // fresh: neither read again
+    assert.equal(remoteReads, 1, 'one read of the computers per sheet opening while fresh');
+    const index = catalogStore.index();
+    const source = index.source('remote:vps:codex');
+    assert.deepEqual([source?.label, source?.computer, source?.computerLabel, source?.count], ['Codex', 'vps', 'build-box', 1]);
+    assert.ok(!index.sources.some((entry) => entry.id.startsWith('remote:lab:')), 'a computer not connected lists nothing');
+    const store = { index: () => index, status: () => ({ read: true }), pins: () => [], isPinned: () => false };
+    const l = mountList({ store, main: ASTRA, current: ASTRA });
+    // One row's markup as the grid drew it (the double's nodes keep no innerHTML of their own).
+    const rowHtml = (rowKey) => {
+        const html = l.grid.innerHTML;
+        const at = html.indexOf(`data-row="${rowKey}"`);
+        if (at < 0) return '';
+        const next = html.indexOf('role="row"', at);
+        return html.slice(at, next < 0 ? html.length : next);
+    };
+    l.press('sources');
+    assert.ok(l.entry('source:remote:vps:codex'), 'the computer\'s source is one of the sources');
+    assert.match(rowHtml('source:remote:vps:codex'), /data-computer="vps"[\s\S]*build-box/);
+    // The server glyph is a computer's only: no key or subscription source of this computer wears it.
+    for (const id of ['subscription:codex', 'openrouter', 'openai']) {
+        assert.ok(rowHtml(`source:${id}`), id);
+        assert.doesNotMatch(rowHtml(`source:${id}`), /data-computer=/, id);
+    }
+    l.press('source:remote:vps:codex');
+    const remoteRow = rowHtml(key(route('claudexor@vps::codex=gpt-6-remote')));
+    assert.ok(remoteRow, 'its model is listed under it');
+    assert.match(remoteRow, /data-computer="vps"/);
+    assert.match(remoteRow, /<svg class="model-source-mark"/, 'with Codex\'s mark from that computer\'s descriptor');
+});

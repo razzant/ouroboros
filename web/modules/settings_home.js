@@ -14,6 +14,7 @@ import { apiClient, fetchJson, withinRequestLifetime } from './api_client.js';
 import { confirmAndSendRestart, headerBudgetPresentation } from './chat_activity.js';
 import { routeSource, shortName } from './chat_model_routes.js';
 import { accountName, accountRows, claudexorStatus, facetReadState, familyLabel, READ_OK, STATUS_READ_LIFETIME_MS } from './claudexor_status_store.js';
+import { computersFromSettings } from './computers.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { PLACES_CHANGED_EVENT, normalizeConsciousness, parseRoster } from './consciousness_api.js';
 import { headlineView } from './consciousness_dashboard.js';
@@ -235,6 +236,11 @@ export function homeAnswers(facts = {}) {
     });
     const accountsAnswer = accountsWords(accounts, settings);
     if (accountsAnswer !== undefined) out.accounts = accountsAnswer;
+    // This Mac's built-in engine and the server engines saved beside it; their state is the page's own read.
+    say('engines', settings, (s) => {
+        const n = computersFromSettings(s)?.engines.length || 0;
+        return n ? count(n, 'This computer and {n} server engine', 'This computer and {n} server engines') : fmt('This computer');
+    });
     const extensions = extensionsWords(skills, tools);
     if (extensions !== undefined) out['page:skills'] = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));

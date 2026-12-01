@@ -1,7 +1,7 @@
 """Saved Context, Effort, Subagents and model choice of Main and each registered Project room.
 
-A new Project copies Main's Effort and Subagents once and starts its Context in Max, whatever Main's Context
-is (``new_room_cognition``; owner 15.11.2026, 3A: a room never inherits Main's temporary Low); a legacy row frozen
+A new Project copies Main's saved Context, Effort and Subagents once (``new_room_cognition``; owner 29.11.2026:
+the selected Context, never a work's temporary Low or a retired auto-Low); a legacy row frozen
 at migration keeps Main's Context and Effort, its Subagents Auto, and a recovered row its saved cognition or
 Main's. Reads stay read-only; every settings writer freezes legacy rooms before changing Main.
 Registry writers take their Main snapshot before the registry lock, never acquiring settings under it.
@@ -259,10 +259,15 @@ def _update_room(drive_root: Any, project_id: str, change) -> Any:
 
 
 def update_project_model_choice(drive_root: Any, project_id: str, choice: Mapping[str, Any]) -> tuple[dict, dict]:
-    """Save just this room's model choice; its processing tier stays."""
+    """Save just this room's model choice; its processing tier stays. Every door (the composer, a request in chat)
+    writes here: a model of its own on a server engine is judged on the row as this write reads it, and the owner's
+    consent lands in the same write (``remote_recipients.judge_room_choice``)."""
+    from ouroboros.remote_recipients import judge_room_choice
+
     current = normalize_model_choice(choice)
 
     def change(project: dict) -> tuple[dict, dict]:
+        judge_room_choice(project, current)  # refuses before anything changes
         previous = project_model_choice(project)
         project.pop("model_choice_copied", None)  # every write here is a choice made for this room
         if current == MAIN_REFERENCE:
@@ -322,8 +327,9 @@ def main_cognition(settings: Mapping[str, Any] | None = None) -> dict:
 
 
 def new_room_cognition(baseline: Mapping[str, Any]) -> dict:
-    """A new room's cognition: Main's Effort and Subagents, its Context in Max (owner 15.11.2026, 3A)."""
-    return {**copy.deepcopy(dict(baseline)), "context_mode": "max"}
+    """A new room's cognition: a copy of Main's as ``main_cognition`` reads it, its saved Context included
+    (owner 29.11.2026)."""
+    return copy.deepcopy(dict(baseline))
 
 
 def project_cognition(project: Mapping[str, Any], baseline: Mapping[str, Any]) -> dict:

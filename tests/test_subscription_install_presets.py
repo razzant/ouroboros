@@ -758,9 +758,9 @@ def test_factory_review_rows_mint_the_shipped_panel_for_each_install_class():
     assert [row["subagent_id"] for row in factory_review_rows({"USE_LOCAL_MAIN": True, "LOCAL_MODEL_SOURCE": "o/m.gguf",
                                                                "OUROBOROS_MODEL": "owner/local-main"})] == ["review-1"]
     managed = factory_review_rows({"OUROBOROS_MODEL": "claudexor::codex=gpt-6-astra",
-                                   "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "koshak"})})
+                                   "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "lagoon"})})
     assert [row["route"] for row in managed] == [
-        {"kind": "api_model", "target_id": "claudexor::codex=gpt-6-astra", "credential_profile_id": "koshak"}]
+        {"kind": "api_model", "target_id": "claudexor::codex=gpt-6-astra", "credential_profile_id": "lagoon"}]
     # Without a local source the flag routes nowhere: nothing to run. With no configured
     # access at all the shipped (router) panel stands, as the shipped defaults do.
     assert factory_review_rows({"USE_LOCAL_MAIN": True}) == []

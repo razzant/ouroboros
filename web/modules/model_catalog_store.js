@@ -23,17 +23,21 @@ import {
 } from './route_editor_primitives.js';
 import { MODEL_CATALOG_TIMEOUT_MS, catalogReadFailed, invalidateModelCatalogReads, mergeModelCatalog } from './settings_catalog.js';
 import { buildModelIndex, normalizeRoute, routeKey, routeSource, sameRoute } from './chat_model_routes.js';
+import { readRemoteEngines } from './computers.js';
 
 const CATALOG_FRESH_MS = 5 * 60 * 1000;
+// A computer's own catalog is read with the sheet's, again after half a minute: its tunnel opens and closes.
+const REMOTE_FRESH_MS = 30 * 1000;
 /** The `if_unchanged` condition naming the API connection a write's route was shown on: its `_meta.connections`
  *  revision as displayed (owner_settings.connection_revision), compared with that connection now under the lock. */
 export const CONNECTION_CONDITION = 'connection';
-/** The picker id of the API connection a route sends to (`kind` or `kind@name`); '' for a subscription or the local
- *  model, which have none. */
+/** The picker id of the API connection a route sends to (`kind` or `kind@name`); '' for a subscription, this
+ *  computer's or a server engine's (paid by that engine's own accounts), or the local model, which have none. */
 export function apiConnectionOf(raw) {
     const route = normalizeRoute(raw);
     const source = route ? routeSource(route) : '';
-    return !route || route.use_local || source === 'local' || source.startsWith('subscription:') ? '' : source;
+    return !route || route.use_local || source === 'local' || source.startsWith('subscription:') || source.startsWith('remote:')
+        ? '' : source;
 }
 /** Each API connection's revision as one settings read gives it (`_meta.connections[].revision`). */
 const revisionsOf = (settings) => new Map((Array.isArray(settings?._meta?.connections) ? settings._meta.connections : [])
@@ -129,7 +133,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     readSettings = () => apiClient.settings(), savePreferences = (body) => apiClient.saveUiPreferences(body),
     readProcessing = (value) => fetchCatalog(`?processing_model=${encodeURIComponent(value)}`, (data) =>
         Boolean(data?.processing) || Array.isArray(data?.items)),
-    now = () => Date.now() } = {}) {
+    readRemote = () => readRemoteEngines(), now = () => Date.now() } = {}) {
     // `served`: the pins as the server last said them; `pins`: what this window shows, those with each route's latest
     // unanswered press here on top (`pinning`: `{ route | null, seq }`). `pinOut` counts the writes out or queued,
     // `pinWriting` is the last of them; `pinsWritten` counts the answers adopted, so a read knows whether one came after
@@ -142,7 +146,9 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         generation: null, detailEpoch: 0, revisions: null,
         // `sourceEpoch` counts connection changes; until a catalog read sent under the latest one answers, the
         // transport of `staleSources` (null: every API row's) is told by no earlier read; `readAgain`: one is owed.
-        sourceEpoch: 0, staleSources: new Set(), readAgain: false, settingsSeen: 0 };
+        sourceEpoch: 0, staleSources: new Set(), readAgain: false, settingsSeen: 0,
+        // The connected computers' own sources and models (computers.js `readRemoteEngines`); [] until read.
+        remote: [], remoteAt: 0, remoteReading: null };
     /** A catalog answer as it may be adopted: one read under the current source whole; one from before a connection
      *  changed (or another reader's, while one is owed) without the changed sources' transport. */
     const fit = (data, epoch = -1) => {
@@ -173,7 +179,29 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         state.readAt = state.failed || staleForTier() || (handed && (otherTierHeld() || namedTierFigures() < said)) ? null : now();
     }
 
+    /** What the connected computers serve, read when a sheet reads its catalog (and after half a minute again); a
+     *  failed read keeps the last answer, whose rows each name their own state. */
+    function readRemoteSources({ force = false } = {}) {
+        if (state.remoteReading) return state.remoteReading;
+        if (!force && state.remoteAt && now() - state.remoteAt < REMOTE_FRESH_MS) return Promise.resolve();
+        state.remoteReading = (async () => {
+            try {
+                const list = await readRemote();
+                if (!Array.isArray(list)) throw new Error('The computer catalog was not read.');
+                state.remote = list;
+            } catch {
+                // Keep the last choices for display, but an unavailable read names no tier observation.
+                state.remote = state.remote.map((entry) => ({ ...entry, store_id: '' }));
+            }
+            state.remoteAt = now();
+            state.remoteReading = null;
+            notify();
+        })();
+        return state.remoteReading;
+    }
+
     function read({ force = false } = {}) {
+        void readRemoteSources({ force });
         if (state.reading) {
             // An open while a read is out for a different or not-yet-known tier rechecks freshness when it answers.
             if (state.readTier !== state.cacheTier) return state.reading.then(() => read({ force }));
@@ -415,7 +443,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     }
 
     return {
-        read, readRecents, readConnections, setPinned, readDetail,
+        read, readRecents, readConnections, setPinned, readDetail, readRemoteSources,
         /** How many times the held endpoint answers were dropped for another connection: a reader that asked under an
          *  earlier count asks again. */
         detailEpoch: () => state.detailEpoch,
@@ -448,7 +476,9 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         /** The index of the catalog as last read (chat_model_routes.js), built once per change. Each row keeps the
          *  catalog's own price; whoever says a row decides whether its context pays it (`describeRoute`'s tier). */
         index() { return state.index ||= buildModelIndex({ catalog: state.catalog || {}, connections: state.connections,
-            cacheTier: state.cacheTier }); },
+            cacheTier: state.cacheTier, remoteEngines: state.remote }); },
+        /** The connected computers as last read for the sheet (`readRemoteEngines`), [] before any. */
+        remoteEngines: () => state.remote,
         tierPriced: tierPricedFor,
         recents: () => state.recents,
         pins: () => state.pins,
