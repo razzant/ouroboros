@@ -52,10 +52,9 @@ DENSITY_VIEW_KINDS = {"consciousness": "own_wake", "presence": "focus", "integra
 def extract_plain_text_from_content(content: Any) -> str:
     """Text of a string or multipart message content, for transcript sealing.
 
-    The one extractor lives in ``loop_messages`` (the retired ``delivery_protocol``
-    leaf carried a copy). Read at CALL time: ``loop_messages`` imports
-    ``ouroboros.llm`` at module top and the LLM lanes import this module, so a
-    top-level import here would be an import cycle.
+    The one extractor lives in ``loop_messages``. Read at CALL time: ``loop_messages``
+    imports ``ouroboros.llm`` at module top and the LLM lanes import this module, so
+    a top-level import here would be an import cycle.
     """
     from ouroboros.loop_messages import _extract_plain_text_from_content
 
