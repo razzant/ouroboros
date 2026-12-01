@@ -202,7 +202,7 @@ def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> Non
             return None  # a witness the resolver could not compare at ``sendable`` would be asked for on every start
         return rows, schemas
 
-    exact = _instance_count(sample)
+    exact = _instance_count(sample, None)  # its schemas are the sample's, rendered with it
     if exact > 0:  # ``covers``: an older witness of another size keeps no newer one out
         record_token_density(root, LOCAL_DENSITY_MODEL, prompt_chars=(shown[0][2] + 3) // 4 * 4, prompt_tokens=exact,
                              source=LOCAL_START_SOURCE, route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
