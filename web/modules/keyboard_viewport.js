@@ -15,13 +15,18 @@ const nowMs = () => (typeof performance !== 'undefined' && typeof performance.no
 // The room follows a soft keyboard in the stack layout and, docked, where the primary input is a finger (a tablet, a phone
 // held sideways): there the content column is the room and the sidebar keeps the window's height (style.css).
 const followsKeyboard = () => isStackLayout() || currentPointer() === 'coarse';
-// One line of a field: its line height with its padding and border (the message field's `1.45em + 10px`); an input is one
+// What a room holds under its bar for a field's first line: the line with what lies over it, the field's own border and
+// padding and, for a composer's message field, the text row's padding and the composer's air above the field (the
+// capsule row a short room folds is not counted). In the keyboard room these are its own; at rest the larger resting
+// ones, so the room takes over only where the whole line fits and then keeps it down to its own measure. An input is one
 // line whole, and a field whose line height the engine leaves `normal` is read as it stands.
 function lineOf(field) {
     if (!field) return 0;
     const style = getComputedStyle(field), px = (value) => parseFloat(value) || 0, line = px(style.lineHeight);
     if (!line || field.matches?.('input')) return field.getBoundingClientRect?.().height || 0;
-    return line + px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth);
+    const row = field.closest?.('.chat-text-row'), area = row?.closest?.('#chat-input-area, .chat-input-area');
+    const over = area ? px(getComputedStyle(area).paddingTop) + px(getComputedStyle(row).paddingTop) : 0;
+    return over + px(style.borderTopWidth) + px(style.paddingTop) + line;
 }
 
 // Phone viewport and soft-keyboard contract:
@@ -51,8 +56,8 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     const focusedEditable = () => keyboardEditable(document.activeElement);
 
-    // A room is at least its bar and one line of its field (the focused one, else the room's message field), as the room
-    // on screen lays them out, or the page in the content column. A visible height short of that holds no room (a
+    // A room is at least its bar and the first line of its field with what lies over it (the focused field, else the
+    // room's message field), as the room on screen lays them out, or the page in the content column. A visible height short of that holds no room (a
     // sideways phone's Safari with several tabs leaves 16px over the keyboard): there a docked page does not follow the
     // keyboard; it stays as tall as the window and the browser pans to the caret line, as before the room followed.
     function holdsARoom(h, focused) {

@@ -853,6 +853,32 @@ def test_a_finger_s_docked_room_too_short_for_its_bar_and_a_line_leaves_the_care
         assert (caret['vvh'], caret['keyboard']) == ('150px', True) and caret['bottom'] <= visible + 0.5, caret
 
 
+def test_a_finger_s_docked_room_takes_over_only_where_the_typed_line_fits_whole(shell_ui):
+    """The switch between the browser's pan and the docked keyboard room (review D3): swept up from 16 px and back down,
+    each visible height shows the draft's caret line whole: below the switch the page stays the window's and the line
+    is painted whole in it; above it the keyboard room holds the line between its bar and the keyboard. Where the room
+    takes over counts what lies between the bar's bottom and the field's first line (the composer's air, the text row's
+    and the field's padding), so 98 px, which cut the line's last 1.6 px, is the browser's."""
+    page, field, field_id = docked_room(shell_ui, False, width=874, height=402, touch=True)
+    field.fill('A line above\nAnother saved line\nThe current caret line')
+    field.focus()
+    rows = []
+    for visible in (16, 96, 97, 98, 100, 101, 102, 108, 114, 120, 124, 126, 150, 126, 120, 114, 108, 102, 101, 100, 98, 97, 96, 16):
+        page.evaluate('h => window.__viewport(h)', visible)
+        still(page)
+        caret = page.evaluate(CARET_LINE, field_id)
+        caret['bar'] = page.evaluate("() => document.querySelector('#page-chat .chat-page-header').getBoundingClientRect().bottom")
+        rows.append(caret)
+    facts(f'docked-switch-sweep-{shell_ui["engine"]}', {'rows': rows})
+    for row in rows:
+        if row['keyboard']:
+            assert row['hit'] and row['bar'] - 0.5 <= row['top'] and row['bottom'] <= row['visible'] + 0.5, row
+        else:
+            painted_top, painted_bottom = row['painted']
+            assert row['vvh'] == '100dvh' and row['hit'] and painted_top - 0.5 <= row['top'] and row['bottom'] <= painted_bottom + 0.5, row
+    assert {row['keyboard'] for row in rows} == {True, False}, 'the sweep crosses the switch'
+
+
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 def test_a_hardware_keyboard_tablet_s_shorter_window_is_no_keyboard(shell_ui, project_room):
     """A tablet with a hardware keyboard (review A3): its window made shorter as a whole, 1180x820 to 1180x420, with the

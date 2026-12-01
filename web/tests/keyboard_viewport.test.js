@@ -752,6 +752,34 @@ test('docked under a finger a visible height short of the room\'s bar and a fiel
     }
 });
 
+// The composer around the room's field as a short keyboard room lays it out: the air over the field, the text row's padding.
+const composerAround = (w, { air = 4, row = 4 } = {}) => {
+    const area = { style: { paddingTop: `${air}px` } };
+    const textRow = { style: { paddingTop: `${row}px` }, closest: (selector) => (selector.includes('input-area') ? area : null) };
+    const own = w.field.closest;
+    w.field.closest = (selector) => (selector.includes('chat-text-row') ? textRow : own.call(w.field, selector));
+};
+
+// Between the bar's bottom and the field's first line lie the composer's air, the text row's padding and the field's own:
+// 64px of bar, 4 + 4 + 5px over a 23.2px line make 100.2px (review D3: 98px clipped the line's last 1.6px).
+test('docked under a finger the room takes over only where the field\'s first line fits whole under its bar', () => {
+    const w = world();
+    try {
+        docked(w, 874, 402, 'coarse');
+        const shown = roomOnScreen(w);
+        composerAround(w);
+        const release = bindKeyboardViewport({ shownRoom: () => shown });
+        w.focus(true);
+        const at = (visible) => { w.vv.height = visible; w.vv.emit('resize'); w.run(300); return room(w); };
+        for (const visible of [98, 100]) {
+            assert.deepEqual(at(visible), { vvh: '100dvh', cap: null, open: false }, `${visible}px: the line would be cut`);
+        }
+        assert.deepEqual(at(101), { vvh: '101px', cap: '28px', open: true }, '101px: the whole line fits');
+        assert.deepEqual(at(100), { vvh: '100dvh', cap: null, open: false }, 'and back at 100px');
+        release.dispose();
+    } finally { w.restore(); }
+});
+
 // A tablet with a hardware keyboard: its window made shorter as a whole, visual and layout viewports together.
 test('docked under a finger a window that shrinks as a whole is no keyboard; a visual viewport short of the layout one is', () => {
     const w = world();
