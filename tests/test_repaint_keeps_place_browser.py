@@ -133,7 +133,7 @@ def test_a_repaint_keeps_every_scrolled_box_where_the_owner_left_it(gate_ui, tmp
             tabs = page.locator(f'#page-{name} {selector}').all()
             if name == 'dashboard':
                 assert [tab.get_attribute('data-dashboard-tab') for tab in tabs] == [
-                    'logs', 'activity', 'consciousness', 'costs', 'updates', 'storage', 'evolution']
+                    'activity', 'logs', 'consciousness', 'costs', 'updates', 'storage', 'evolution']
             for index in range(max(1, len(tabs))):
                 tab = 'page'
                 if tabs:

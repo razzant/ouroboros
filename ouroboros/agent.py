@@ -1494,10 +1494,10 @@ class OuroborosAgent:
         records nothing — no fact, no chip. A BLOCKED harness pin (#363) records
         the route the pin named and the resolution refused, from the cap_info
         projection `_fill_executor_blocked_caps` wrote, so the child's card can
-        say `{harness} · blocked` beside its typed `subagent_executor_unavailable`
-        terminal; a pin blocked at dispatch keeps an empty durable route, a refused
-        start keeps its route with ``blocked`` (only ``harness`` is audited). A blocked
-        API-model actor names no route and stays chip-less.
+        say `{harness} · blocked` beside its typed unstarted terminal (a refused route,
+        an unprepared folder or input files, hidden or uncheckable tools); a pin blocked at
+        dispatch keeps an empty durable route, a refused start keeps its route with
+        ``blocked`` (only ``harness`` is audited). A blocked API-model actor names no route and stays chip-less.
         """
         if not isinstance(self._current_task_metadata, dict):
             return

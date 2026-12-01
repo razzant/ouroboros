@@ -312,7 +312,8 @@ def engine(monkeypatch, tmp_path):
 
     state = {"payload": _live_payload(), "reads": 0, "revision": 0, "now": NOW}
 
-    def read():
+    def read(**_kw):
+        assert _kw == {"join": False}
         state["reads"] += 1
         return state["payload"]
 
@@ -502,11 +503,11 @@ def test_a_missing_descriptor_is_a_failed_read_that_keeps_the_values(engine, mon
 
 def test_a_never_provisioned_engine_is_never_read_and_never_gets_a_file(engine, monkeypatch):
     monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: False)
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: pytest.fail("no engine was ever provisioned"))
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: pytest.fail("no engine was ever provisioned"))
     assert census.refresh() == "no_engine" and not engine["path"].exists()
     monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
     engine["payload"] = _failed_payload("daemon_unreachable")
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: engine["payload"])
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: engine["payload"])
     assert census.refresh() == "failure_debounced"
     engine["now"] += 600
     assert census.refresh() == "failure_without_values"
@@ -592,19 +593,19 @@ def test_a_pending_file_whose_read_fails_stays_pending_with_the_failure(engine):
 
 
 def test_a_read_crossed_by_a_confirmed_account_change_never_publishes_or_confirms(engine, monkeypatch):
-    def crossed():
+    def crossed(**_kw):
         engine["revision"] += 1  # a PATCH or DELETE confirmed while this read was in flight
         return _payload([_profile("claude", "a")], [_row("claude", "a", windows=[(0.3, WEEK)])])
 
     monkeypatch.setattr(claudexor_passive, "_quota_payload", crossed)
     assert census.refresh() == "roster_changed" and not engine["path"].exists()
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: engine["payload"])
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: engine["payload"])
     assert census.refresh() == "written"
     first = census.read_file()
     monkeypatch.setattr(claudexor_passive, "_quota_payload", crossed)
     engine["now"] += 600
     assert census.refresh() == "roster_changed" and census.read_file() == first
-    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda: engine["payload"])
+    monkeypatch.setattr(claudexor_passive, "_quota_payload", lambda **_kw: engine["payload"])
     engine["payload"] = _failed_payload("daemon_unreachable")
     engine["now"] += 600
     assert census.refresh() == "failure_debounced"
@@ -617,7 +618,7 @@ def test_a_stop_during_the_read_writes_and_confirms_nothing(engine, monkeypatch)
     assert census.refresh() == "written"
     first, stop = census.read_file(), {"now": False}
 
-    def read_then_stop():
+    def read_then_stop(**_kw):
         stop["now"] = True
         payload = _live_payload()
         _spend_the_room(payload)
@@ -734,7 +735,7 @@ def test_a_dispatched_pass_takes_its_request_so_a_restart_never_answers_it_again
     tick_at(2)
     assert engine["reads"] == 2
 
-    def read_and_request():
+    def read_and_request(**_kw):
         engine["reads"] += 1
         census.request_refresh("written during the read")
         return engine["payload"]

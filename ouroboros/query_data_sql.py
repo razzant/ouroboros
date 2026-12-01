@@ -20,14 +20,14 @@ import tempfile
 import threading
 import time
 
-from ouroboros import store
+from ouroboros import store, store_bindings
 
 MAX_BYTES = 8 * 1024 * 1024
 HEAP_BYTES = 134217728
 PRAGMAS = {"table_info", "table_xinfo", "table_list", "index_list", "index_info"}
 # db=current READ admits rows of these tables (plus the table-valued forms of the PRAGMAS below); the
 # authorizer and the failed-statement hint share the one list (task bodies and cards: op=json kind=task_result).
-CURRENT_TABLES = ("tasks", "sqlite_master", "sqlite_schema")
+CURRENT_TABLES = ("tasks", "task_bindings", "binding_texts", "sqlite_master", "sqlite_schema")
 # pragma_table_info('t') and its siblings read exactly what the admitted PRAGMAs read.
 _PRAGMA_TABLES = frozenset("pragma_" + name for name in PRAGMAS)
 # Executor lifecycle allowances, never SQL phase budgets. After the operation deadline the parent
@@ -53,11 +53,16 @@ class QueryDeadline(RuntimeError):
         self.elapsed_sec = time.monotonic() - budget.started
 
 
+class BindingsUnavailable(store.StoreMigrating):
+    """A statement read the task bindings while their import is failed or owed: unavailable, never empty rows."""
+
+
 class _Budget:
     def __init__(self, seconds):
         self.seconds, self.started = seconds, time.monotonic()
         self.expires = self.end = self.started + seconds
         self.phase = "acquire"
+        self.unready = ""  # the bindings import's failed/owed state, read with the publication
 
     def remaining(self):
         remaining = self.end - time.monotonic()
@@ -104,6 +109,8 @@ def _source(root, db, budget):
         with store.open_store(root, write=False, wait_sec=budget.remaining()) as txn:
             if txn.phase() != store.PUBLISHED:
                 raise store.StoreRetired("current store is not published")
+            receipt = txn.meta(store_bindings.IMPORT)
+            budget.unready = receipt["state"] if isinstance(receipt, dict) and receipt.get("state") in ("failed", "owed") else ""
             budget.remaining()
             yield store.probe(root)[1]  # the owner's header protocol; metadata also carries mount identity
     elif db == "money":
@@ -165,11 +172,13 @@ def _connection(path, tier, budget):
         conn.close()
 
 
-def _authorizer(db):
+def _authorizer(db, unready=None):
     def authorize(action, first, second, database, origin):
         allowed = action in {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE}
         if action == sqlite3.SQLITE_READ:
             allowed = db != "current" or first in CURRENT_TABLES or str(first).lower() in _PRAGMA_TABLES
+            if allowed and unready is not None and unready["state"] and first in (store_bindings.TABLE, store_bindings.TEXTS):
+                allowed, unready["read"] = False, True  # never rows of an import that failed or is owed
         elif action == sqlite3.SQLITE_FUNCTION:
             allowed = str(second).lower() != "load_extension"
         elif action == sqlite3.SQLITE_PRAGMA:
@@ -178,7 +187,7 @@ def _authorizer(db):
     return authorize
 
 
-def _fetch(conn, request):
+def _fetch(conn, request, unready=""):
     conn.execute("PRAGMA query_only=ON").close()
     # Older SQLite (3.37.0 and 3.40.1 seen; 3.51.0 no longer) authorizes a connection's first use of a
     # pragma table as an UPDATE of sqlite_master, which the authorizer refuses. Declaring the admitted
@@ -191,10 +200,16 @@ def _fetch(conn, request):
         except sqlite3.OperationalError as exc:
             if not str(exc).startswith("no such table"):
                 raise
-    conn.set_authorizer(_authorizer(request["db"]))
+    gate = {"state": unready, "read": False}
+    conn.set_authorizer(_authorizer(request["db"], gate))
     cursor = conn.cursor()
     try:
-        cursor.execute(request["query"])
+        try:
+            cursor.execute(request["query"])
+        except sqlite3.DatabaseError as exc:
+            if gate["read"]:
+                raise BindingsUnavailable(f"task bindings unavailable: their import is {unready}") from exc
+            raise
         result = {"columns": [col[0] for col in cursor.description or ()],
                   "rows": [], "truncated": False}
         used = len(json.dumps(result, ensure_ascii=False).encode("utf-8")) + 32
@@ -233,7 +248,7 @@ def _execute(request):
                 with _connection(path, tier, budget) as conn:
                     if not request["snapshot"]:
                         budget.enter("sql")
-                        return _fetch(conn, request)
+                        return _fetch(conn, request, budget.unready)
                     budget.enter("snapshot_copy")
                     target = scratch / "snapshot.sqlite"
                     # Trusted SQL only: user SQL never runs on this connection.
@@ -253,7 +268,7 @@ def _execute(request):
             finally:
                 cursor.close()
             budget.enter("sql")
-            return _fetch(conn, request)
+            return _fetch(conn, request, budget.unready)
     except (sqlite3.Error, OSError, ValueError, RuntimeError, MemoryError) as exc:
         if isinstance(exc, store.StoreBusy) and exc.reason == "contention":
             budget.remaining()
@@ -357,6 +372,8 @@ def _result(request):
                 "message": str(exc), "phase": getattr(exc, "phase", "acquire")}
     except MemoryError as exc:
         return {"status": "error", "code": "memory_limit", "exception_class": "MemoryError", "phase": getattr(exc, "phase", "acquire")}
+    except BindingsUnavailable as exc:  # their import failed or is owed: never empty rows
+        return {"status": "unavailable", "code": "bindings_unavailable", "message": str(exc), "phase": getattr(exc, "phase", "sql")}
     except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         return {"status": "error", "code": "query_failed", "exception_class": type(exc).__name__,
                 "message": str(exc), "phase": getattr(exc, "phase", "acquire")}

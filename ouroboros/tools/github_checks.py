@@ -1,6 +1,9 @@
 """Reader of one commit's GitHub checks for ``github_read(method="checks")``: facts and unavailable sources, never a verdict.
 
-Not a tool module: ``github.py`` registers the tool and owns the transport this reader calls.
+Not a tool module: ``github.py`` registers the tool and owns the transport this reader calls. One repository, named as
+HOST/OWNER/REPO before the first read, carries every read of a call: the pull request (read again after a wait, with or
+without its rollup), the commit's runs and their jobs. The runs are one bounded REST page that names each run's attempt
+in the same answer (gh 2.46 cannot export it from ``gh run list``), and a run's jobs are read pinned to that attempt.
 """
 
 from __future__ import annotations
@@ -12,8 +15,9 @@ from collections import Counter
 from typing import Dict, List, Optional
 
 from ouroboros.tool_capabilities import tool_result_limit
-from ouroboros.tools.github import GhResult, _gh_run, _refuse
+from ouroboros.tools.github import GhResult, _gh_run, _leg_target, _refuse
 from ouroboros.tools.registry import ToolContext
+from ouroboros.tools.tool_result import append_published_text
 from ouroboros.utils import utc_now_iso
 
 # GitHub's states in report order: the finished ones, then the unfinished ones (`expected`: a required commit status
@@ -74,6 +78,12 @@ def _whole(value: object) -> Optional[int]:
     return value if isinstance(value, int) else None
 
 
+def _attempt(run: dict) -> int:
+    """The attempt GitHub lists a run at, or 0 when its answer names none: an absent attempt is never assumed."""
+    attempt = _whole(run.get("attempt"))
+    return attempt if attempt and attempt > 0 else 0
+
+
 def _gh_json(res: GhResult, kind: type):
     """The parsed answer of a successful gh call when it has the expected container type, else None."""
     try:
@@ -81,6 +91,49 @@ def _gh_json(res: GhResult, kind: type):
     except json.JSONDecodeError:
         return None
     return data if isinstance(data, kind) else None
+
+
+def _run_list(res: GhResult, sha: str) -> tuple:
+    """The commit's runs in GitHub's REST answer with how many it listed and counts, or why the answer cannot stand for
+    them: no count or list, a run without its id or head commit, a count without runs, or other commits' runs only.
+
+    Each run keeps GitHub's words under this reader's own keys. A run's ``name`` is its run-name where the workflow
+    sets one, else its workflow's name, so it names neither for certain: the workflow is its ``path``, and ``title``
+    is the run's display title (a pull request's or commit's title, or the run-name)."""
+    data = _gh_json(res, dict)
+    rows, total = (data.get("workflow_runs"), data.get("total_count")) if data is not None else (None, None)
+    if not isinstance(rows, list) or type(total) is not int or total < 0:
+        return None, "no object with total_count and a workflow_runs list"
+    if not all(isinstance(row, dict) and (_whole(row.get("id")) or 0) > 0
+               and _FULL_SHA_RE.fullmatch(str(row.get("head_sha") or "").lower()) for row in rows):
+        return None, "a run without its id or head commit"
+    runs = [{"databaseId": row.get("id"), "url": row.get("html_url"), "attempt": row.get("run_attempt"),
+             "status": row.get("status"), "conclusion": row.get("conclusion") or "", "event": row.get("event"),
+             "path": row.get("path"), "title": row.get("display_title"), "name": row.get("name")}
+            for row in rows if str(row["head_sha"]).lower() == sha]
+    if total and not rows:
+        return None, f"total_count {total} beside an empty workflow_runs list"
+    if rows and not runs:
+        return None, "only runs of other commits listed"
+    return (sorted(runs, key=_rank), len(rows), total), ""
+
+
+def _runs_unknown(ctx: ToolContext, res: GhResult, problem: str, commit: str, seen: Optional[List[dict]]) -> str:
+    """End a call on a run-list read that failed or answered unusable JSON, under that read's own error type.
+
+    A read during the wait names what the last read that answered listed, as that read's, never as the runs' state
+    now: the call then reports none of its checks, like a call whose first read failed."""
+    if seen is not None:
+        what = (f"An earlier read of this call listed the workflow runs of {commit}: {len(seen)}"
+                + (f" — {_state_counts(seen)}" if seen else "") + "; this later read failed, so the call reports none "
+                "of its checks: what GitHub holds since that read is unknown.")
+    else:
+        what = (f"The workflow runs of {commit} {'are unknown' if problem else 'were not read'}, so this call reports "
+                "none of its checks.")
+    if problem:
+        return _refuse(ctx, f"⚠️ TOOL_ERROR: GitHub's workflow runs JSON is unusable ({problem}). {what} Its answer "
+                            f"began: {_one_line(res.text, 300)}", "TOOL_ERROR")
+    return append_published_text(ctx, res.text, "\n" + what)
 
 
 def _gh_failure(res: GhResult) -> str:
@@ -134,17 +187,28 @@ def _job_lines(jobs: List[dict], notes: Dict[int, List[str]]) -> List[str]:
     return lines
 
 
-def _run_block(run: dict, slug: str, log_failed: bool, jobs_line: str) -> str:
-    """The lines a listed run always carries: its id, state and URL, then the commands and job counts that go with it."""
-    run_id, target = run.get("databaseId"), f" --repo {slug}" if slug else ""
-    block = [(f"- {_one_line(run.get('workflowName'), 80)} ({_one_line(run.get('event'), 30)}) run {run_id} "
-              f"attempt {run.get('attempt')}: {_check_state(run)} {_one_line(run.get('url'), 200)}").rstrip()]
+def _run_block(run: dict, repository: str, log_failed: bool, jobs_line: str) -> str:
+    """The lines a listed run always carries: its workflow, event, id, attempt, state and URL, its title, then the
+    commands and job counts that go with it.
+
+    The workflow is the path GitHub gives for the run; without one, the run's name stands in, labelled as such. GitHub's
+    free text (title, name) is quoted, so it never reads as a field of the report. Each command names the attempt
+    listed here and the repository in full; without a listed attempt, gh reads the latest one, and the line says so."""
+    run_id, attempt, at = run.get("databaseId"), _attempt(run), f" --repo {repository}"
+    path, title, name = (_one_line(run.get(key), 100) for key in ("path", "title", "name"))
+    event = _one_line(run.get("event"), 30)
+    workflow = f"workflow {path}" if path else f"run name {name!r}" if name else "workflow not named"
+    block = [(f"- {workflow}{f' ({event})' if event else ''} run {run_id} attempt {attempt or 'unknown'}: "
+              f"{_check_state(run)} {_one_line(run.get('url'), 200)}").rstrip()]
+    if title:
+        block.append(f"    title: {title!r}")
     if log_failed:
-        block.append(f"    log of the failed steps: gh run view {run_id} --log-failed{target}")
-    attempt = _whole(run.get("attempt")) or 0
+        block.append(f"    log of the failed steps: gh run view {run_id} --log-failed --attempt {attempt}{at}"
+                     if attempt else f"    log of the failed steps of the latest attempt (the attempt of this run is "
+                                     f"unknown): gh run view {run_id} --log-failed{at}")
     if attempt > 1:  # The run list holds the latest attempt of a run only.
         earlier = "attempt 1 is" if attempt == 2 else f"attempts 1 to {attempt - 1} are"
-        block.append(f"    {earlier} not read: gh run view {run_id} --attempt 1{target}")
+        block.append(f"    {earlier} not read: gh run view {run_id} --attempt 1{at}")
     return "\n".join(block + ([jobs_line] if jobs_line else []))
 
 
@@ -251,12 +315,27 @@ class _Sources:
         self.annotation_failures: List[str] = []
         self.annotation_reads: List[str] = []
 
+    def _timeout(self) -> int:
+        return min(30, int(self.deadline - time.monotonic()))
+
     def call(self, args: List[str], bound: bool = True) -> GhResult:
-        left = int(self.deadline - time.monotonic())
+        left = self._timeout()
         if left < 1:
             return GhResult(False, "⚠️ GH_TIMEOUT: the deadline of this call was reached before the request.",
                             None, None, "deadline")
-        return _gh_run(args, self.ctx, timeout=min(30, left), **({"repo": self.repo} if bound else {}))
+        return _gh_run(args, self.ctx, timeout=left, **({"repo": self.repo} if bound else {}))
+
+    def pin(self) -> str:
+        """Name the one repository every later read addresses as HOST/OWNER/REPO; else the refusal that ends the call.
+
+        The caller's repository as written when it names its host; a hostless one on the host gh names for it (``gh
+        repo view OWNER/REPO`` keeps gh's own default-host rule); an omitted one is the selected repository on the
+        host GitHub names for it. It is never named again, so a default changed during a wait moves no later read."""
+        target, refusal = _leg_target(self.ctx, self.repo, require_target=True, host_lookup_timeout=self._timeout())
+        if target is None:
+            return refusal.text
+        self.repo = f"{target.host}/{target.slug}"
+        return ""
 
     def pull_request(self, number: int) -> GhResult:
         """Head, state and check rollup of the pull request; GitHub can refuse the rollup alone."""
@@ -268,13 +347,18 @@ class _Sources:
         return res
 
     def jobs(self, run: dict) -> tuple:
-        """The jobs of one run, or None and the line that says why they are unreadable."""
-        res = self.call(["run", "view", str(run.get("databaseId")), "--json", "jobs"])
-        data = _gh_json(res, dict)
+        """The jobs of the attempt the run list names, or None and the line that says why they are unreadable.
+
+        Pinned to that attempt, so a re-run started after the list cannot put another attempt's jobs under it."""
+        attempt = _attempt(run)
+        res = self.call(["run", "view", str(run.get("databaseId")), "--attempt", str(attempt), "--json", "jobs"]
+                        ) if attempt else None
+        data = _gh_json(res, dict) if res is not None else None
         jobs = data.get("jobs") if data is not None else None
         if isinstance(jobs, list):
             return [job for job in jobs if isinstance(job, dict)], ""
-        self.job_failures.append(_gh_failure(res) if data is None else "the answer holds no jobs list")
+        self.job_failures.append("GitHub named no attempt for the run" if res is None else
+                                 _gh_failure(res) if data is None else "the answer holds no jobs list")
         return None, f"    jobs: unavailable ({self.job_failures[-1]})"
 
     def annotations(self, job: dict) -> List[str]:
@@ -323,6 +407,9 @@ def get_checks(ctx: ToolContext, number: object = 0, sha: object = "", wait_seco
     started = time.monotonic()
     wait = max(0, min(wait, _CHECKS_WAIT_CAP_SEC))
     src = _Sources(ctx, repo, started + wait + _CHECKS_READ_BUDGET_SEC)
+    refusal = src.pin()  # Before any check is read; a repo that is not [HOST/]OWNER/REPO is refused before any gh call.
+    if refusal:
+        return refusal
     pr: dict = {}
     if number:
         res = src.pull_request(number)
@@ -332,19 +419,22 @@ def get_checks(ctx: ToolContext, number: object = 0, sha: object = "", wait_seco
         sha = str(pr.get("headRefOid") or "").lower()
         if not _FULL_SHA_RE.fullmatch(sha):
             return _refuse(ctx, f"⚠️ TOOL_ERROR: GitHub returned no head commit for pull request #{number}.", "TOOL_ERROR")
-    slept = False
-    while True:  # Completion is judged on the runs of the fixed SHA, not on the jobs listed so far.
-        res = src.call(["run", "list", "--commit", sha, "--limit", str(_CHECKS_RUN_LIMIT), "--json",
-                        "databaseId,workflowName,event,status,conclusion,attempt,url,headSha"])
-        if not res.ok:
-            return res.text
-        rows = _gh_json(res, list)
-        if rows is None:
-            return _refuse(ctx, f"⚠️ TOOL_ERROR: failed to parse workflow runs JSON: {res.text[:500]}", "TOOL_ERROR")
-        runs = sorted((run for run in rows if isinstance(run, dict) and str(run.get("headSha") or sha).lower() == sha),
-                      key=_rank)
+    host, _, slug = src.repo.partition("/")
+    listing = ["api", f"repos/{slug}/actions/runs?head_sha={sha}&per_page={_CHECKS_RUN_LIMIT}"
+                      "&exclude_pull_requests=true", "--hostname", host]
+    slept, seen = False, None
+    # Completion is judged on the runs of the fixed SHA, not on the jobs listed so far, and only on a page that holds
+    # every run GitHub counts for the commit: a run left off the page may be unfinished. An empty page keeps waiting
+    # for a run that registers late.
+    while True:
+        res = src.call(listing)
+        listed, problem = _run_list(res, sha) if res.ok else (None, "")
+        if listed is None:  # The report stands on this source, unlike a jobs read, whose failure is a named gap in it.
+            return _runs_unknown(ctx, res, problem, f"commit {sha} in {src.repo}", seen)
+        runs, returned, total = listed
+        seen, complete = runs, total == returned == len(runs)
         left = started + wait - time.monotonic()
-        if left <= 0 or (runs and all(run.get("status") == "completed" for run in runs)):
+        if left <= 0 or (complete and runs and all(run.get("status") == "completed" for run in runs)):
             break
         time.sleep(min(_CHECKS_POLL_SEC, left))
         slept = True
@@ -367,8 +457,7 @@ def get_checks(ctx: ToolContext, number: object = 0, sha: object = "", wait_seco
             src.rollup_gap = src.rollup_gap or "pull request check rollup (GitHub's rollup describes the moved head)"
 
     where = _GH_REPO_URL_RE.match(str((runs[0].get("url") if runs else "") or pr.get("url") or ""))
-    repository = "/".join(where.groups()) if where else (repo or "resolved by the GitHub CLI from the Project directory")
-    slug = ("/".join(where.groups()[1:]) if where.group(1) == "github.com" else repository) if where else repo
+    repository = "/".join(where.groups()) if where else src.repo  # GitHub's own spelling when an answer gives it.
     # Without the rollup's job counts a run GitHub calls success is read for its own job counts; with them, such a
     # run is read when the rollup holds a failed job of it (a `continue-on-error` job fails inside a success run).
     flagged = {"".join(_GH_RUN_ID_RE.findall(str(check.get("detailsUrl") or ""))[:1])
@@ -395,7 +484,7 @@ def get_checks(ctx: ToolContext, number: object = 0, sha: object = "", wait_seco
         # job or step.
         log_failed = run.get("status") == "completed" and (
             _check_state(run) in _CHECKS_FAILED or any(_job_failed(job) for job in jobs or []))
-        blocks.append((run, _run_block(run, slug, log_failed, jobs_line), detail))
+        blocks.append((run, _run_block(run, repository, log_failed, jobs_line), detail))
     over = len(unread)
     read = ["workflow runs", f"jobs (runs: {len(expanded) - len(src.job_failures)}" + (
                 f"; jobs not read for {over} runs: one call reads the jobs of {_CHECKS_EXPANDED_RUNS} runs" if over else "") + ")",
@@ -410,8 +499,10 @@ def get_checks(ctx: ToolContext, number: object = 0, sha: object = "", wait_seco
         facts.append("A commit SHA the repository does not hold and a commit with no run yet read the same" + (
             "." if repo else "; the repository is the one the GitHub CLI resolves from the Project directory "
                              "(pass repo='[HOST/]OWNER/REPO' to name it)."))
-    if len(rows) >= _CHECKS_RUN_LIMIT:
-        facts.append(f"The run list is read up to {_CHECKS_RUN_LIMIT} runs; GitHub may hold more for this commit.")
+    if not complete:  # One page; GitHub's own count says whether it holds the commit's every run.
+        other = returned - len(runs)
+        facts.append(f"The run list is read up to {_CHECKS_RUN_LIMIT} runs; GitHub counts {total} for this commit and "
+                     f"listed {returned}" + (f", {other} of them for another commit" if other else "") + ".")
     lists, closing = [], ["Other checks: not read — " + (
         "the pull request check rollup is unavailable." if number else
         "a commit SHA target reads GitHub Actions workflow runs only; "

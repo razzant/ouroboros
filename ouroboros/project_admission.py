@@ -287,14 +287,13 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
     ancestor and launching-task bindings are authority; a shared origin message is not.
     Explicit scopes remain valid without any room binding.
     """
-    from ouroboros.projects_registry import _load_bindings
+    from ouroboros.store_bindings import projection
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     intent = metadata.get("resource_intent")
     intent = intent if isinstance(intent, dict) else {}
     pid = str(task.get("project_id") or intent.get("project_id") or "").strip()
-    bindings = (_load_bindings(drive_root, strict=True)["bindings"]
-                if bindings_snapshot is None else bindings_snapshot)
+    bindings = projection(drive_root) if bindings_snapshot is None else bindings_snapshot
     identities = [task.get(k) for k in ("id", "original_task_id", "timeout_retry_from", "root_task_id", "parent_task_id")]
     identities += [metadata.get(k) for k in ("origin_task_id", "origin_root_task_id")]
     known = intent.get("kind") == "room_default"

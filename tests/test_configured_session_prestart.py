@@ -131,17 +131,17 @@ def test_a_refused_start_names_its_alternatives_and_leaves_their_rows_to_the_rec
     rows = [{"subagent_id": name, "recommended_use": text, "route_kind": "agent_session", "target_id": name,
              "availability": "check_at_dispatch"} for name, text in advice.items()]
     monkeypatch.setattr(runtime, "exact_start", lambda _ctx, _prompt, _spec: _fail(
-        "delegate_start", "registration_busy", "The workspace fence is busy.", definitely_unrun=True))
+        "delegate_start", "credential_pool_exhausted", "Every account of this route is spent.", definitely_unrun=True))
     monkeypatch.setattr(runtime, "current_subagent_alternatives", lambda _exclude: [dict(row) for row in rows])
     ctx = SimpleNamespace(task_id="child", drive_root=tmp_path, budget_drive_root=str(tmp_path), task_metadata={})
     task = {"id": "child", "configured_subagent": _snapshot(_settings(_session_row()), "session-builder"),
             "task_contract": {"objective": "Critique"}, "budget_drive_root": str(tmp_path)}
     assert bootstrap_before_context(ctx, task, SimpleNamespace(executor="harness", blocked=False)) == ""
-    refusal = SubagentExecutorResolution(requested="harness", executor="blocked", reason="registration_busy")
+    refusal = SubagentExecutorResolution(requested="harness", executor="blocked", reason="credential_pool_exhausted")
     text, usage = executor_blocked_outcome(refusal, availability=task["subagent_availability"], task_id="child")
     assert all(json.dumps(name) in text for name in advice)
     assert 'get_task_result(task_id="child", authority_fields=["subagent_availability"])' in text
-    assert "The workspace fence is busy." in text and "NOT run" in text
+    assert "Every account of this route is spent." in text and "NOT run" in text
     assert not any(words[:40] in text for words in advice.values())  # no description is repeated
     assert usage["alternatives"] == rows and task["subagent_availability"]["alternatives"] == rows
 
@@ -158,11 +158,67 @@ def test_a_refused_start_names_its_alternatives_and_leaves_their_rows_to_the_rec
     assert "alternatives" not in bare and "get_task_result" not in bare
 
 
+@pytest.mark.parametrize("reason", ["registration_busy", "execution_snapshot_failed"])
+def test_a_start_refused_for_its_working_folder_says_so_and_offers_no_other_model(monkeypatch, tmp_path, reason):
+    """The producer refused the start while it prepared the child's working folder (its registration hold, its
+    private copy) and says so (``workspace_unprepared``): no request to start its model was sent. The parent's notice
+    states just that in place of "its route cannot run", says it proves nothing about the route or a sign-in and
+    names no other model; the record keeps the alternatives whole, the card leads with the start that was not sent
+    and its cause, and the trace names that one cause. The same code without the producer's word reads as before:
+    the notice follows what the producer recorded, never a reason's name."""
+    import ouroboros.subagent_runtime as runtime
+    from ouroboros.agent_dispatch import _blocked_executor_terminal, executor_blocked_outcome
+    from ouroboros.project_dialogue import _completion_verdict
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+    from ouroboros.subagent_dispatch_notes import _fill_executor_blocked_caps
+    from ouroboros.subagents import SubagentExecutorResolution
+
+    rows = [{"subagent_id": "helper-b", "route_kind": "agent_session", "target_id": "agy=model-b"}]
+    detail = "Could not enter the workspace fence: the lock was not free in time. Nothing was sent."
+    monkeypatch.setattr(runtime, "exact_start", lambda _ctx, _prompt, _spec: _fail(
+        "delegate_start", reason, detail, definitely_unrun=True, workspace_unprepared=True))
+    monkeypatch.setattr(runtime, "current_subagent_alternatives", lambda _exclude: [dict(row) for row in rows])
+    ctx = SimpleNamespace(task_id="child", drive_root=tmp_path, budget_drive_root=str(tmp_path), task_metadata={})
+    task = {"id": "child", "configured_subagent": _snapshot(_settings(_session_row()), "session-builder"),
+            "task_contract": {"objective": "Critique"}, "budget_drive_root": str(tmp_path)}
+    assert bootstrap_before_context(ctx, task, SimpleNamespace(executor="harness", blocked=False)) == ""
+    assert task["subagent_availability"]["workspace_unprepared"] is True, "the producer's word rides the record"
+    cap_info = {}
+    _fill_executor_blocked_caps(ctx, cap_info, None, task)
+    text, usage, trace = _blocked_executor_terminal(cap_info, task)  # the child's own $0 terminal
+    assert text.startswith(f"⚠️ SUBAGENT_UNAVAILABLE: this subagent could not start: Ouroboros could not prepare its "
+                           f"working folder ({reason}), so no request to start its model was sent. {detail}"), text
+    assert "NOT run and spent nothing" in text and text.endswith(
+        "By itself this says nothing about whether its route is available or needs a new sign-in; this subagent can be "
+        "scheduled again once the cause above is cleared."), text
+    assert "route cannot run" not in text and "alternatives" not in text and "helper-b" not in text, text
+    assert (usage["reason_code"], usage["unavailable_reason"], usage["host_fallback"]) == (
+        "subagent_workspace_unprepared", reason, False)
+    assert trace["reasoning_notes"] == ["subagent_workspace_unprepared"], "one cause per record"
+    assert usage["alternatives"] == rows and task["subagent_availability"]["alternatives"] == rows
+    record = {"status": "failed", "reason_code": usage["reason_code"], "outcome_axes": {"execution": {
+        "status": usage["execution_status"], "reason_code": usage["reason_code"]}}}
+    assert _completion_verdict(record, {}) == "No start sent: working folder not prepared; nothing was spent."
+    unmarked = {key: value for key, value in task["subagent_availability"].items() if key != "workspace_unprepared"}
+    plain, plain_usage = executor_blocked_outcome(
+        SubagentExecutorResolution(requested="harness", executor="blocked", reason=reason), availability=unmarked,
+        task_id="child")
+    assert f"its route cannot run: {reason}" in plain and '"helper-b"' in plain, plain
+    assert plain_usage["reason_code"] == "subagent_executor_unavailable"
+    both, both_usage = executor_blocked_outcome(  # the folder's word outranks the inputs' (never stamped together)
+        SubagentExecutorResolution(requested="harness", executor="blocked", reason=reason),
+        availability={**task["subagent_availability"], "inputs_unprepared": True}, task_id="child")
+    assert (both, both_usage["reason_code"]) == (text, "subagent_workspace_unprepared")
+
+
 @pytest.mark.parametrize("payload", [
     # A custody handle means a run may exist: never a $0 terminal.
     {"status": "refused", "reason": "credential_pool_exhausted", "run_id": "run-x"},
     {"status": "refused", "reason": "daemon_unreachable",
      "pending_invocation_id": "inv-1"},
+    # The producer's words that nothing was sent yield to a handle too.
+    {"status": "refused", "reason": "readonly_inputs_unavailable", "definitely_unrun": True,
+     "inputs_unprepared": True, "pending_invocation_id": "inv-1"},
     # Unparseable output proves nothing about the run's absence.
     "not-json-at-all",
 ])
@@ -576,3 +632,74 @@ def test_a_budget_continuation_never_pre_starts_the_leaf_again_and_hydrates_cust
     task.pop("_budget_pause_resume")
     bootstrap_before_context(_ctx(), task, dispatch)
     assert len(starts) == 1 and "Build" in starts[0]
+
+
+@pytest.mark.parametrize("receipt_kind", ["budget_resume", "bootstrap_already_claimed"])
+@pytest.mark.parametrize("recorded", ["bound_saw_failed", "observed_failed", "bound_saw_running"])
+def test_a_continuing_nannys_first_receipt_names_the_end_already_recorded_for_its_work(monkeypatch, tmp_path,
+                                                                                      receipt_kind, recorded):
+    """The nanny's first receipt after a budget Resume, and after a restart that found its first
+    start already claimed, keeps what custody already records of how its accepted work ended: the end the read that
+    bound it validated (a sweep saw the command fail), or the terminal custody observed and has not collected. It says
+    so by that work's id, beside how delegate_wait collects it, and offers no live run; a binding read running claims
+    no end. Read from the invocation's metadata in custody (no request body, no engine), nothing started or settled."""
+    import ouroboros.delegate_evidence as evidence_mod
+    import ouroboros.subagent_runtime as runtime
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_bootstrap_identity import claim_initial_invocation
+    from ouroboros.subagent_bootstrap import _pre_start_leaf, append_startup_receipt, bootstrap_before_context
+
+    monkeypatch.setattr(runtime, "exact_start", lambda *_a, **_k: pytest.fail("the saved start is never repeated"))
+    monkeypatch.setattr(evidence_mod, "task_execution_evidence", lambda _root, _tid: {"delegated_runs_started": 1})
+    snapshot = _snapshot(_settings(_session_row()), "session-builder")
+    identity = {key: str(snapshot.get(key) or "") for key in ("selected_subagent_id", "config_fingerprint")}
+    custody._CUSTODY.clear()
+    assert custody.record_start_requested(tmp_path, run_id="", task_id="child-resumed", invocation_id="inv-first",
+                                          idempotency_key="inv-first", max_seconds=60, request={"prompt": "Build"},
+                                          project_id="", project_owned=False, route="codex", **identity)
+    assert custody.record_started(tmp_path, custody.RunCustody(
+        run_id="job-1", task_id="child-resumed", route_id="codex", invocation_id="inv-first", **identity),
+        shape={"accepted_start_lookup": "found", **(
+            {"accepted_start_state": "running" if recorded == "bound_saw_running" else "failed"}
+            if recorded != "observed_failed" else {})})
+    if recorded == "observed_failed":  # observed by its body, not yet collected: no settlement
+        assert custody.emit(tmp_path, custody.TERMINAL_OBSERVED, {
+            "run_id": "job-1", "task_id": "child-resumed", "state": "failed", "observation_seq": 1,
+            "source_ref": {"sha256": "a" * 64}})
+    custody._CUSTODY.clear()
+    ctx = SimpleNamespace(task_id="child-resumed", drive_root=tmp_path, budget_drive_root=str(tmp_path),
+                          task_metadata={})
+    if receipt_kind == "budget_resume":
+        dispatch = SimpleNamespace(executor="harness", blocked=False,
+                                   executor_resolution=SimpleNamespace(route=SimpleNamespace(route_id="codex")))
+        task = {"id": "child-resumed", "configured_subagent": snapshot, "task_contract": {"objective": "Build"},
+                "_budget_pause_resume": {"pause_id": "p1", "grant_id": "g1", "grant_generation": 1}}
+        wake = bootstrap_before_context(ctx, task, dispatch)
+        receipt = json.loads(wake)
+        assert receipt["status"] == "configured_session_budget_continuation", receipt
+        [work] = receipt["continuation"]["runs"]
+    else:
+        claim_initial_invocation(tmp_path, "child-resumed", {"invocation_id": "inv-first", **identity})
+        wake = _pre_start_leaf(ctx, {"id": "child-resumed", "configured_subagent": snapshot}, {})
+        receipt = json.loads(wake)
+        work = receipt["startup"]
+        assert (receipt["status"], work["invocation_state"], work["physical_start"]) == (
+            "configured_session_continuation", "started", "not_repeated"), receipt
+    assert (work["run_id"], work.get("settled", False)) == ("job-1", False), work
+    messages = []
+    append_startup_receipt(SimpleNamespace(drive_root=tmp_path, budget_drive_root=str(tmp_path)), messages, wake)
+    guidance = messages[0]["content"]
+    assert "This saved episode is continuing; the host did not start another leaf." in guidance, guidance
+    if recorded == "bound_saw_running":
+        assert "accepted_start_state" not in work and "already ended" not in guidance, (work, guidance)
+        assert "Liveness is unobserved." in guidance, guidance
+        return
+    if recorded == "bound_saw_failed":
+        assert work["accepted_start_state"] == "failed" and not work.get("terminal_state"), work
+        ended = "When the engine was read to bind it, the command it accepted had already ended (failed)."
+    else:
+        assert work["terminal_state"] == "failed" and "accepted_start_state" not in work, work
+        ended = "Custody records that it had already ended (failed)."
+    assert (f'For run_id "job-1": {ended} delegate_wait collects such an outcome; if collection is still pending, '
+            "the call may wait. Otherwise liveness is unobserved.") in guidance, guidance
+    assert not [row for row in custody.custody_rows(tmp_path) if row.get("type") == custody.SETTLED], "nothing settles"

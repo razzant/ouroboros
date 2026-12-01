@@ -1,10 +1,12 @@
 """A Project registry an older body lost: the synthetic pre-upgrade state the read-only archive is tested on (#3294).
 
-Every file is written as bytes, never through the registry's or the bindings' writers, so no modern registry,
-lock or backup ever exists for the storage layer to restore or reconcile from, before or after the loss:
+Every registry file is written as bytes, never through the registry's writers, so no modern registry, lock or
+backup ever exists for the storage layer to restore or reconcile from, before or after the loss:
 ``lost_registry`` leaves the old zero-byte commit witness with no ``projects.json`` and no lock (checked, not
 cleaned), ``write_registry`` a registry for a case that needs one readable or malformed, ``write_bindings`` the
-task bindings. Shared by the reader's unit tests and its browser scenario; it starts no writer of its own.
+task bindings as the rows of ``state/current.sqlite`` (the test seam ``tests._bindings``, never the registry's
+bind, which takes its lock). Shared by the reader's unit tests and its browser scenario; it starts no writer of
+its own.
 """
 from __future__ import annotations
 
@@ -58,9 +60,8 @@ def binding(task_id: str, pid: str, *, origin: str = "", origin_id: str = "", or
     return row
 
 
-def write_bindings(root: Any, rows: Iterable[Dict[str, Any]]) -> pathlib.Path:
-    """``state/project_task_bindings.json`` holding ``rows`` by their task ids."""
-    path = pathlib.Path(root) / "state" / "project_task_bindings.json"
-    path.write_text(json.dumps({"bindings": {row["task_id"]: row for row in rows}, "_schema_version": 1}),
-                    encoding="utf-8")
-    return path
+def write_bindings(root: Any, rows: Iterable[Dict[str, Any]]) -> None:
+    """The task bindings holding exactly ``rows`` by their task ids (every earlier row replaced)."""
+    from tests._bindings import save_bindings
+
+    save_bindings(root, {"bindings": {row["task_id"]: row for row in rows}})
