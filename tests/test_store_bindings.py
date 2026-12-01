@@ -278,6 +278,45 @@ def test_a_malformed_legacy_file_fails_typed_stays_and_never_reads_as_no_binding
     assert sb.import_legacy(tmp_path)["state"] == "done" and list(sb.projection(tmp_path)) == ["t1"]
 
 
+def test_an_import_that_cannot_read_the_legacy_file_records_its_failure_never_an_empty_map(tmp_path, monkeypatch):
+    """The first boot on this change: a store with the empty table and no receipt yet, a legacy file the process
+    cannot read (a permission refused). The import records ``owed`` before its first read and ``failed`` after it;
+    the boot step's last line records a failure that escaped. Readers answer unavailable, never "unbound"."""
+    import pathlib
+
+    from ouroboros import startup_migrations  # noqa: F401  (the boot step that calls record_failure)
+
+    with store.open_store(tmp_path, write=True) as txn:  # a fresh schema-15 store, no receipt yet
+        txn.set_meta("probe", 1)
+    legacy = sb.legacy_path(tmp_path)
+    _legacy(tmp_path, {"t1": _row("t1")})
+    real, pending = pathlib.Path.read_bytes, []
+
+    def refuse(path):
+        if path == legacy:
+            pending.append(_meta(tmp_path, sb.IMPORT))
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pathlib.Path, "read_bytes", refuse)
+        outcome = sb.import_legacy(tmp_path)
+    assert pending[0]["state"] == "owed", "recorded before the first read of the file"
+    assert outcome["state"] == "failed" == _meta(tmp_path, sb.IMPORT)["state"] and "PermissionError" in outcome["error"]
+    sb.forget(tmp_path)
+    with pytest.raises(StoreMigrating):
+        sb.projection(tmp_path)
+    with pytest.raises(StoreMigrating):
+        registry.project_id_for_task(tmp_path, "t1", strict=True)
+    assert sb.import_legacy(tmp_path)["state"] == "done", "the next boot that can read the file imports it"
+    assert registry.project_id_for_task(tmp_path, "t1", strict=True) == "room-a"
+    sb.record_failure(tmp_path, RuntimeError("an import that escaped"))
+    with pytest.raises(StoreMigrating):
+        sb.projection(tmp_path)
+    assert _meta(tmp_path, sb.IMPORT)["legacy"] is True, "the receipt keeps what it proved"
+    sb.forget(tmp_path)
+
+
 def test_an_import_conflict_keeps_the_table_row_and_names_both_values(root):
     _bind(root, _row("t1", project="room-a", chat=101, origin_absent="system"))
     _legacy(root, {"t1": _row("t1", project="room-b", chat=202, origin_absent="system")})

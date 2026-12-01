@@ -546,19 +546,50 @@ def _archive(root: pathlib.Path, source: pathlib.Path, sha: str) -> str:
 def import_legacy(root: Any) -> Dict[str, Any]:
     """The boot import (also run by the first write that creates the table): the legacy file merged in one
     transaction, then archived byte-identical, or removed when its bytes are this store's own unchanged export;
-    the older writer's ``.lock`` name removed. A failure records ``failed`` (readers unavailable, the file
-    stays); a completed export this root expects back whose file is gone records ``owed`` and tells the owner
-    once. Idempotent: a death after the commit finds the receipt and only finishes the move."""
+    the older writer's ``.lock`` name removed. Before its first read of anything it records ``owed`` (pending), so
+    readers are unavailable, never empty, until it records its outcome; any failure records ``failed`` with the
+    error (readers unavailable, the file stays); a completed export this root expects back whose file is gone
+    records ``owed`` and tells the owner once. Idempotent: a death after the commit finds the receipt and only
+    finishes the move."""
     from ouroboros import store
 
     root = pathlib.Path(root)
-    source = legacy_path(root)
-    with store.open_store(root, write=False) as txn:
+    with store.open_store(root, write=True) as txn:
         if not _present(txn):
             return {"state": "unavailable", "reason": "the store predates the bindings table"}
         state = _state(txn)
-    prior = state["import"] if isinstance(state["import"], dict) else {}
-    kept = {key: prior[key] for key in ("legacy", "merged_exports") if key in prior}
+        prior = state["import"] if isinstance(state["import"], dict) else {}
+        kept = {key: prior[key] for key in ("legacy", "merged_exports") if key in prior}
+        if prior.get("state") not in ("failed", "owed"):  # a recorded failure or debt already reads as unavailable
+            txn.set_meta(IMPORT, {**kept, "state": "owed", "reason": "import_pending", "at": utc_now_iso()})
+    try:
+        return _import(root, legacy_path(root), state, prior, kept)
+    except Exception as exc:
+        outcome = {**kept, "state": "failed", "error": f"{type(exc).__name__}: {exc}", "at": utc_now_iso()}
+        _record(root, outcome, clear_export=False)
+        log.error("Task bindings import failed; the file stays and bindings read as unavailable", exc_info=True)
+        return outcome
+
+
+def record_failure(root: Any, exc: BaseException) -> None:
+    """Best effort for an import that escaped (the boot step's last line): ``failed`` with the error, so readers
+    answer unavailable, never an empty map."""
+    from ouroboros import store
+
+    try:
+        with store.open_store(root, write=True) as txn:
+            if _present(txn):
+                prior = txn.meta(IMPORT) if isinstance(txn.meta(IMPORT), dict) else {}
+                txn.set_meta(IMPORT, {**{key: prior[key] for key in ("legacy", "merged_exports") if key in prior},
+                                      "state": "failed", "error": f"{type(exc).__name__}: {exc}", "at": utc_now_iso()})
+    except Exception:
+        log.error("The failure of the task bindings import was not recorded", exc_info=True)
+
+
+def _import(root: pathlib.Path, source: pathlib.Path, state: Dict[str, Any], prior: Dict[str, Any],
+            kept: Dict[str, Any]) -> Dict[str, Any]:
+    from ouroboros import store
+
     expected = _expected_export(root, state)
     try:
         raw = source.read_bytes()
@@ -580,6 +611,7 @@ def import_legacy(root: Any) -> Dict[str, Any]:
             _record(root, outcome, clear_export=True)
         else:
             outcome = dict(prior)
+            _record(root, outcome, clear_export=False)  # the pending mark gives way to the receipt it replaced
     else:
         sha = hashlib.sha256(raw).hexdigest()
         own = isinstance(state["export"], dict) and state["export"].get("sha256") == sha
