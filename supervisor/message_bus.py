@@ -1292,21 +1292,24 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             # and every transport alike, whichever producer addressed it. A child row
             # that reached here without its lineage borrows it from the same cached
             # facts (never a result read), so its card nests it live and on replay.
-            # A durable row its producer requires is an effect: a room the store cannot name now raises (the
-            # producer keeps it owed); a live frame or a quiet row keeps its producer's address.
-            durable = require_write and not is_progress
+            # Every task-addressed send is an effect: its room by the room rule read now, strictly. A room the
+            # store cannot name now (or a damaged binding) raises for a durable row (its producer keeps it owed)
+            # and withholds a transient frame: never the producer's room as if the task were unbound.
+            from ouroboros.store import StoreError
+
             try:
-                rooms = RoomResolver(DATA_DIR, current=durable)
+                rooms = RoomResolver(DATA_DIR, current=True)
                 chat_id = rooms(task_id, meta.get("parent_task_id"), meta.get("root_task_id")) or chat_id
                 lineage = {} if meta.get("parent_task_id") else rooms.lineage(task_id)
                 for key in ("parent_task_id", "root_task_id", "delegation_role"):
                     if lineage.get(key) and not meta.get(key):
                         meta[key] = lineage[key]
-            except Exception as exc:
-                from ouroboros.store import StoreError
-
-                if durable and isinstance(exc, StoreError):
-                    raise
+            except (StoreError, ValueError) as exc:
+                if require_write or not is_progress:
+                    raise StoreError(f"the room of task {task_id} cannot be read now ({type(exc).__name__}: {exc})") from exc
+                log.debug("progress frame of %s withheld: its room cannot be read now", task_id, exc_info=True)
+                return {"chat_id": 0, "withheld": "task_room_unreadable"}
+            except Exception:
                 log.debug("room rule failed for %s; the producer's address stands", task_id, exc_info=True)
 
         if not is_progress and task_id:

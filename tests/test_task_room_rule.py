@@ -197,6 +197,31 @@ def test_an_unadmitted_id_is_answered_but_a_miss_is_never_remembered(tmp_path):
         assert pr.project_chat_for_task_tree(tmp_path, task_id) == rooms["a"], "admission creates the facts"
 
 
+def test_every_task_addressed_send_takes_its_room_now_or_is_held_never_the_producers(tmp_path, monkeypatch):
+    """The one send seam reads the room rule strictly for every task-addressed send. While the bindings cannot be
+    read now a durable row (required, or a chat row) raises, so its producer or the outbox keeps it owed, and a
+    transient progress frame is withheld: nothing reaches the producer's room. Readable, a bound task's rows reach
+    its Project room and an unbound task's its own chat."""
+    from ouroboros import store
+    from tests._bindings import break_bindings, heal_bindings
+
+    rooms = _world(tmp_path)
+    bus, sent = _bus(monkeypatch, tmp_path)
+    write_task_result(tmp_path, "free-1", "running", root_task_id="free-1", chat_id=1)
+    break_bindings(tmp_path)
+    for kwargs in ({"require_write": True}, {}):
+        with pytest.raises(store.StoreError):
+            bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice", **kwargs)
+    held = bus.send_with_budget(1, "Working", is_progress=True, task_id="root-1", role="system", system_type="host_progress")
+    assert held == {"chat_id": 0, "withheld": "task_room_unreadable"} and sent == []
+    heal_bindings(tmp_path)
+    assert bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice",
+                                require_write=True)["chat_id"] == rooms["a"]
+    assert bus.send_with_budget(1, "Answer", task_id="free-1", role="system", system_type="host_notice",
+                                require_write=True)["chat_id"] == 1, "a proved unbound task keeps its own chat"
+    assert [args[0] for args, _kwargs in sent] == [rooms["a"], 1]
+
+
 def _busy_store(monkeypatch, busy):
     """``open_store`` raises StoreBusy while ``busy["on"]``: the store under contention."""
     from ouroboros import store
