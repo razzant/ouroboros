@@ -7968,6 +7968,10 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
+/* A name that opens its sheet ends in a › a gap after its last character, the two one run that does not break
+   (skill_presentation.skillDoorNameHtml): a wrapped name never leaves the › alone on a line, and a name that fits
+   on one line keeps it. */
+.skills-card-name-end { white-space: nowrap; }
 .skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
