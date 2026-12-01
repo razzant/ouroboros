@@ -506,7 +506,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.review_history_view import capture_review_history_messages
 
         runtime_data, supplemental = capture_review_history_messages(runtime_data, task_id=str(task.get("id") or ""),
-                                                                     drive_root=canonical_root)
+                                                                     drive_root=canonical_root, actor=ctx)
         # The predecessor mind's notes are the first row after the assignment, then a late answer's
         # asker's, as information only (neither is a declared input).
         notes = [] if declared else [row for row in (predecessor_notes_message(task, drive_root=canonical_root),

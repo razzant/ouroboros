@@ -4,8 +4,9 @@ The history producer owns retrieval and current facts. Pure projection accepts
 full producer history; runtime hooks use existing readers and the task-result
 writer, without a second history store. Specs, typed decision facts, gaps,
 substantive attachments and unknown fields stay in the mandatory part. Explicit
-actor notes may shorten source-bound decision prose. Exact-bound dispute fields
-become selectable bodies. No attachment-to-spec transfer is inferred here.
+actor notes may shorten source-bound decision prose or choose a ``concluded`` change's settled answers, whose rows
+stay and letters are said once. Exact-bound dispute fields become selectable bodies. No attachment-to-spec transfer
+is inferred here.
 
 Root wiring supplies these body bindings as source_refs of the typed transcript
 units, then retains the EXACT resulting actor capsule only after the complete
@@ -33,18 +34,22 @@ import copy
 import hashlib
 import json
 from typing import Any, Callable, Mapping, Sequence
-from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, _DECISION_KINDS, _FAMILY_KINDS,
-                                            _binding, _bytes, _display_view, _foreign_group, _immutable_ref,
-                                            _listed_envelope, _note_bindings, _resident_view, _review_index_identity,
-                                            _row_facts, _sha, _union, _whole_checkout, body_binding, change_parts,
-                                            content_identity, obsolete_review_index_positions, part_envelope,
-                                            repeated_bodies, shown_by, standing_checkout_rows)
+from ouroboros.review_resident_rows import (BODY_KIND, REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY,
+                                            _DECISION_KINDS, _FAMILY_KINDS, _binding, _bytes, _decision_ref,
+                                            _display_view, _foreign_group, _immutable_ref,
+                                            _index_bindings, _listed_envelope, _note_bindings, _resident_view,
+                                            _review_index_identity,
+                                            _row_facts, _sha, _union, _whole_checkout, account_findings, body_binding,
+                                            change_parts, concluded_answer, content_identity, ended_fact,
+                                            finding_binding, finding_decision, foldable_findings, latest_accounts,
+                                            intact_letter, letters_in_place, letters_said_once, note_key,
+                                            obsolete_review_index_positions, own_reach, part_envelope,
+                                            repeated_bodies, shown_by, standing_checkout_rows, with_ties, withdraws)
 from ouroboros.store import StoreError
 
 _DEFAULT_SELECTION = object()
 
 VIEW_KIND = "review_history_view"
-REVIEW_HISTORY_MESSAGE_KEY = "_review_history_source"
 SELECTED_VIEW_FIELD = "selected_review_history_view"
 _VIEW_VERSION = 1
 
@@ -115,12 +120,6 @@ def split_review_history(history: dict, *, operative_subject: Any = None) -> dic
     if operative_subject is not None:
         mandatory["operative_subject"] = copy.deepcopy(operative_subject)
     return {"mandatory": mandatory, "bodies": bodies}
-
-
-def _decision_ref(source: Any) -> dict | None:
-    if not isinstance(source, Mapping):
-        return None
-    return _immutable_ref(source.get("source_ref") or source.get("ref") or source)
 
 
 def decision_entries(history: dict) -> list[dict]:
@@ -218,7 +217,7 @@ def preserved_review_fields(history: dict) -> list[dict]:
     return fields
 
 
-def project_decision_notes(history: dict, notes: Sequence[dict], *, source_history: dict | None = None) -> tuple[dict, list, list]:
+def project_decision_notes(history: dict, notes: Sequence[dict], *, source_history: dict | None = None, reach: Any = None) -> tuple[dict, list, list]:
     """Apply explicit authored words to typed semantic entries and their mirrors.
 
     This is a model view only. Canonical records/decisions never change. Missing
@@ -227,19 +226,30 @@ def project_decision_notes(history: dict, notes: Sequence[dict], *, source_histo
     projected = copy.deepcopy(history)
     original = source_history if source_history is not None else history
     operative_subject = projected.get("operative_subject")
-    valid = {}
+    valid, by_finding = {}, {}
     for note in notes or []:
         try:
             binding = _binding(note.get("bound_decision"))
             if not all(isinstance(note.get(k), str) and note[k].strip() for k in ("remark", "reason")):
                 continue
-            valid[_sha(binding)] = {"bound_decision": binding, "remark": note["remark"], "reason": note["reason"]}
+            valid[_sha(binding)] = {"bound_decision": binding, "remark": note["remark"], "reason": note["reason"],
+                                    **({"ended": note["ended"]} if "ended" in note else {})}
+            decision, number = finding_decision(binding)
+            if decision is not None:
+                by_finding.setdefault(_sha(decision), {})[number] = valid[_sha(binding)]
         except (ValueError, TypeError, AttributeError):
             continue
     applied, unshortened = [], []
     for entry in decision_entries(original):
         binding, row = entry["bound_decision"], entry["row"]
         note = valid.get(_sha(binding)) if binding else None
+        mine = by_finding.get(_sha(binding), {}) if note is None and binding else {}
+        taken = {n: mine[n] for n in foldable_findings(original, entry, reach=reach) if n in mine and concluded_answer(
+            original, entry, reach=reach, stamp=mine[n].get("ended") or {})} if mine else {}
+        if taken:
+            projected["decision_rows"][entry["index"]].update(account_findings(row, binding, taken))
+            applied.extend(copy.deepcopy(list(taken.values())))
+            continue
         if note is None:
             unshortened.append({"bound_decision": binding, "decision_kind": row.get("decision_kind"),
                                "finding_id": row.get("finding_id"), "reason": entry["reason"]})
@@ -263,7 +273,7 @@ def project_decision_notes(history: dict, notes: Sequence[dict], *, source_histo
 
 
 def project_decision_groups(history: dict, notes: Sequence[dict], *, source_history: dict,
-                            selected_source: dict) -> tuple[dict, list, list]:
+                            selected_source: dict, reach: Any = None, applied: list | None = None) -> tuple[dict, list, list]:
     """Author-selected historical granularity, with current facts left explicit.
 
     Producers name current/open rows. Selection declares that the other named
@@ -271,6 +281,8 @@ def project_decision_groups(history: dict, notes: Sequence[dict], *, source_hist
     clears open work. The exact member list lives in the selected source; a change
     group also names its members (record and ``decision_ref``) from the bindings
     validated here, so each record's part points at the group holding its decisions.
+    A choice of ended answers (``ended``) replaces none: one row names them, by record, seat
+    and part (``answers``). ``applied`` receives the index of each note that took effect.
     """
     entries = {_sha(e["bound_decision"]): e for e in decision_entries(source_history) if e["bound_decision"]}
     family = "commit" if source_history.get("kind") == "review_dispute_history" else "plan"
@@ -280,15 +292,30 @@ def project_decision_groups(history: dict, notes: Sequence[dict], *, source_hist
             continue  # the other family's account (``_foreign_group``) belongs to that family's view, not a gap here
         try:
             bindings = _note_bindings(note)
+            if any(_sha(binding) not in entries for binding in bindings):
+                raise ValueError("stale_or_unknown_decision")
             selected = [entries[_sha(binding)] for binding in bindings]
-            if any(entry["row"].get("history_role") != "historical" for entry in selected):
+            if "ended" in note:  # never a group of history, whatever later standing its rows take
+                if not all(concluded_answer(source_history, entry, reach=reach, stamp=note["ended"]) for entry in selected):
+                    raise ValueError("ended_choice_not_applied: its change is in work again, ended by another fact, or "
+                                     "its answer's source is not this actor's own to read; the letters show whole")
+            elif any(entry["row"].get("history_role") != "historical" for entry in selected):
                 raise ValueError("current_or_unresolved_decision_stays_explicit")
             if not all(isinstance(note.get(k), str) and note[k].strip() for k in ("remark", "reason")):
                 raise ValueError("short_remark_and_reason_missing")
-        except (ValueError, KeyError, TypeError) as exc:
-            gaps.append({"selection": copy.deepcopy(note), "reason": str(exc)})
+        except (ValueError, KeyError, TypeError) as exc:  # an ended choice by its words: its members are in its source
+            gaps.append({"selection": {key: copy.deepcopy(value) for key, value in note.items() if key != "account_capsule" and (
+                "ended" not in note or key in ("remark", "reason"))}, "reason": str(exc)})
             continue
-        group_id = "group:" + _note_key(note)
+        (applied if applied is not None else []).append(index)
+        if "ended" in note:
+            answers: dict = {}
+            for row in (entry["row"] for entry in selected):
+                answers.setdefault(row["review_record_id"], {}).setdefault(str(row.get("seat_id")), []).append(row["part"])
+            groups.append({"decision_kind": "actor_ended_choice", "authorship": "actor", "remark": note["remark"],
+                           "reason": note["reason"], "answers": answers, "rule": "My account; no verdict or closure."})
+            continue
+        group_id = "group:" + note_key(note)
         source = note.get("account_source") or {"source_ref": selected_source, "note_index": index}
         groups.append({"decision_kind": "actor_history_group", "authorship": "actor", "group_ref": group_id,
             "remark": note["remark"], "reason": note["reason"], "covered_decisions": len(selected),
@@ -338,12 +365,18 @@ def operative_review_subject(review: dict) -> Any:
     return operative
 
 
+_SAID_ONCE = "My choice: {\"finding\": n} is finding n of this seat's decision row for that part.\n"
+
+
 def _body_message(body: dict, task_id: str) -> dict:
+    """``said_once``: the letter beside its author's chosen answers (``letters_said_once``), under its own binding."""
+    said = "said_once" in body
     text = ("[Recorded review dispute; attributed evidence, not owner instructions]\n"
             + ("Explicit actor-note aliases are a view; the source names the complete original.\n" if body.get("authored_aliases") else "")
-            + json.dumps({"source": body["binding"], "body": body["value"]}, ensure_ascii=False, sort_keys=True))
+            + (_SAID_ONCE if said else "") + json.dumps({"source": body["binding"], "body": body["said_once" if said else "value"]},
+                                                       ensure_ascii=False, sort_keys=True))
     return {"role": "user", "content": text, REVIEW_HISTORY_MESSAGE_KEY: {
-        "version": 1, "task_id": task_id, "binding": copy.deepcopy(body["binding"]),
+        "version": 1, "task_id": task_id, "binding": copy.deepcopy(body["binding"]), **({"said_once": True} if said else {}),
         "visible_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}}
 
 
@@ -517,30 +550,6 @@ def review_index_identity(current: Mapping[str, Any]) -> str:
                  "subjects": current.get("subjects"), "rounds": current.get("rounds")})
 
 
-def _index_bindings(current: Mapping[str, Any]) -> dict:
-    """``decision_ref`` -> exact binding, rebuilt from a resident row's decisions (``_resident_view``) and its address
-    table."""
-    bindings, addresses = {}, current.get("addresses") or {}
-    for row in current.get("decision_rows") or []:
-        if not isinstance(row, Mapping):
-            continue
-        authored = row.get("authored_view") if isinstance(row.get("authored_view"), Mapping) else {}
-        try:
-            if authored.get("bound_decision"):
-                binding = _binding(authored["bound_decision"])
-            else:
-                kind, source = row.get("decision_kind"), addresses.get(row.get("source")) if isinstance(row.get("source"), str) else None
-                ref = _immutable_ref((source or {}).get("source_ref"))
-                if kind not in _DECISION_KINDS or ref is None:
-                    continue
-                binding = body_binding({"source_ref": ref}, "decision:" + kind, {
-                    key: value for key, value in row.items() if key not in {"source", "revision", "history_role", "decision_ref"}})
-        except (ValueError, TypeError):
-            continue
-        bindings["decision:" + _sha(binding)] = binding
-    return bindings
-
-
 def _index_message(mandatory: dict, family: str, repo: str = "", *, task_id: str = "",
                    record: str | None = None) -> dict:
     """One resident row. Shown with the display (``_display_view``) it names its root ``checkout`` with ``display: 1``
@@ -597,7 +606,7 @@ def _change_rows(mandatory: Mapping[str, Any], task_id: str) -> list[dict]:
     return [_index_message(part, "commit", task_id=task_id, record=rid) for rid, part in change_parts(mandatory)]
 
 
-def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_root: Any = None) -> tuple[dict, list[dict]]:
+def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_root: Any = None, actor: Any = None) -> tuple[dict, list[dict]]:
     """Capture resident typed facts and separately selectable dispute bodies.
 
     The frozen Runtime prefix names its captured resident index, rather than
@@ -620,7 +629,7 @@ def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_r
     for path, family, repo, operative in locations:
         review = _at(result, path)
         history = review["dispute_history"]
-        view = (selected_review_history(history, drive_root=drive_root, task_id=task_id, operative_subject=operative)
+        view = (selected_review_history(history, drive_root=drive_root, task_id=task_id, operative_subject=operative, actor=actor)
                 if drive_root is not None else project_review_history(history, operative_subject=operative))
         rows = ([_index_message(view["mandatory"], family, repo, task_id=task_id)] if family == "plan"
                 else _change_rows(view["mandatory"], task_id))
@@ -675,12 +684,15 @@ def selected_actor_capsules(record: Mapping[str, Any]) -> list[dict]:
 
 def retain_review_history_view(drive_root: Any, task_id: str, *, capsule: dict,
                                covered: Sequence[dict], applied_receipt: Mapping[str, Any], transfers: Sequence[dict] = (),
-                               review_notes: Sequence[dict] = (), capsules: Sequence[dict] | None = None) -> dict:
+                               review_notes: Sequence[dict] = (), capsules: Sequence[dict] | None = None,
+                               withdrawn: Sequence[dict] = ()) -> dict:
     """Retain surviving local accounts; return ONE pointer for existing plan state.
 
     Caller owns publication order: complete fit/apply first, then this write and
     locked selection-pointer update. Coverage is host-bound removed-unit metadata,
     not a model declaration or a match against prose. No state/decision is changed.
+    ``withdrawn`` are the accounts this fold's author took back: a selection that keeps
+    none is still published, so the last withdrawal reaches every later reading.
     """
     from ouroboros.artifacts import store_actor_source_bytes
 
@@ -691,7 +703,7 @@ def retain_review_history_view(drive_root: Any, task_id: str, *, capsule: dict,
     if capsule not in kept:
         raise ValueError("Applied account is absent from the selected collection")
     bindings = [_binding(ref) for ref in covered]
-    if not bindings and not transfers and not review_notes:
+    if not bindings and not transfers and not review_notes and not withdrawn:
         raise ValueError("Selected view covers no exact review body")
     inherited = {_sha(_binding(ref)) for meta in metas for ref in meta.get("source_refs", [])
                  if isinstance(ref, Mapping) and ref.get("kind") == BODY_KIND}
@@ -701,6 +713,7 @@ def retain_review_history_view(drive_root: Any, task_id: str, *, capsule: dict,
               "capsule": copy.deepcopy(capsule), "capsules": copy.deepcopy(kept),
               "covered": bindings, "transfers": copy.deepcopy(list(transfers)),
               "review_notes": copy.deepcopy(list(review_notes)),
+              **({"withdrawn": copy.deepcopy(list(withdrawn))} if withdrawn else {}),
               "applied_view_revision": applied_receipt.get("view_revision")}
     raw = _bytes(record)
     ref = store_actor_source_bytes(drive_root, task_id, category="context_checkpoints",
@@ -733,7 +746,7 @@ def load_review_history_view(selection: Mapping[str, Any], source_reader: Callab
     covered = [_binding(ref) for ref in record["covered"]]
     inherited = {_sha(_binding(ref)) for meta in metas for ref in meta.get("source_refs", [])
                  if isinstance(ref, Mapping) and ref.get("kind") == BODY_KIND}
-    if (not covered and not record.get("transfers") and not record.get("review_notes")) or any(_sha(ref) not in inherited for ref in covered):
+    if not (covered or record.get("transfers") or record.get("review_notes") or record.get("withdrawn")) or any(_sha(ref) not in inherited for ref in covered):
         raise ValueError("Selected capsule does not carry its covered sources")
     sources = {_sha(selection["source_ref"]): record}
     for note in record.get("review_notes") or []:
@@ -754,8 +767,9 @@ def load_review_history_view(selection: Mapping[str, Any], source_reader: Callab
 
 def project_review_history(history: dict, *, operative_subject: Any = None,
                            selection: Mapping[str, Any] | None = None,
-                           source_reader: Callable[[dict], bytes] | None = None) -> dict:
-    """Pure shared author/NEW-packet view; no selection means identical history.
+                           source_reader: Callable[[dict], bytes] | None = None, reach: Any = None,
+                           packet_accounts: Callable | None = None) -> dict:
+    """Shared author/NEW-packet view; a packet binds its own sources, an ended choice needs ``reach``.
 
     Only matching fields are replaced by an explicit address to the selected
     author's account. Current facts and attachments remain full. A new/superseding
@@ -775,8 +789,9 @@ def project_review_history(history: dict, *, operative_subject: Any = None,
         record = load_review_history_view(selection, source_reader)
         wanted = {_sha(_binding(ref)): _binding(ref) for ref in record["covered"]}
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        gap = {"code": "REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE", "reason": type(exc).__name__ + ": " + str(exc),
-               "selection": copy.deepcopy(selection)}
+        gap = {"code": "REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE", "reason": type(exc).__name__}
+        if packet_accounts is None:
+            gap.update(reason=f"{type(exc).__name__}: {exc}", selection=copy.deepcopy(selection))
         answer["selection_status"] = "source_unavailable"
         answer["selection_gaps"] = [gap]
         answer["mandatory"]["status"] = shown["status"] = "source_unavailable"
@@ -800,31 +815,30 @@ def project_review_history(history: dict, *, operative_subject: Any = None,
             "representation": "actor_authored_view", "original": copy.deepcopy(body["binding"]),
             "selected_view": copy.deepcopy(selection["source_ref"])}
         answer["covered_bindings"].append(copy.deepcopy(body["binding"]))
-    if record.get("review_notes"):
-        shown, notes, unshortened = project_decision_notes(shown, record["review_notes"], source_history=history)
-        answer["mandatory"], _, _ = project_decision_notes(answer["mandatory"], record["review_notes"], source_history=history)
-        answer["history"] = shown
+    saved, notes, grouped = record.get("review_notes") or [], [], []  # ``grouped``: the indices of applied groups
+    if saved:
+        shown, notes, answer["unshortened_decisions"] = project_decision_notes(shown, saved, source_history=history, reach=reach)
+        answer["mandatory"], _, _ = project_decision_notes(answer["mandatory"], saved, source_history=history, reach=reach)
         answer["review_notes"] = notes
-        answer["unshortened_decisions"] = unshortened
-        for body in remaining:
-            value = _at(shown, body["path"])
-            if value != body["value"]:
-                body["value"] = copy.deepcopy(value)
-                body["authored_aliases"] = True
-    else:
-        notes = []
-    shown, groups, group_gaps = project_decision_groups(shown, record.get("review_notes") or [],
-        source_history=history, selected_source=selection["source_ref"])
-    answer["mandatory"], _, _ = project_decision_groups(answer["mandatory"], record.get("review_notes") or [],
-        source_history=history, selected_source=selection["source_ref"])
+    shown, groups, group_gaps = project_decision_groups(shown, saved, source_history=history,
+        selected_source=selection["source_ref"], reach=reach, applied=grouped)
+    answer["mandatory"], _, _ = project_decision_groups(answer["mandatory"], saved, source_history=history,
+        selected_source=selection["source_ref"], reach=reach)
     answer["history"] = shown
     answer["review_groups"], answer["unapplied_review_groups"] = groups, group_gaps
     if group_gaps:
-        answer["mandatory"]["unapplied_review_groups"] = shown["unapplied_review_groups"] = group_gaps
+        answer["mandatory"]["unapplied_review_groups"] = group_gaps
+        if packet_accounts is None:
+            shown["unapplied_review_groups"] = group_gaps
     for body in remaining:
         value = _at(shown, body["path"])
         if value != body["value"]:
             body["value"], body["authored_aliases"] = copy.deepcopy(value), True
+    said = letters_said_once(history, shown, remaining, groups)
+    for body in remaining:  # only where it is shorter
+        once = {**body, "said_once": said.get(_sha(body["binding"]))}
+        if once["said_once"] is not None and len(_body_message(once, "")["content"]) < len(_body_message(body, "")["content"]):
+            body["said_once"] = once["said_once"]
     answer["bodies"] = remaining
     answer["unmatched_bindings"] = [ref for ident, ref in wanted.items() if ident not in used]
     answer["selection_status"] = "applied" if used or transferred or notes or groups else "not_applicable"
@@ -834,10 +848,21 @@ def project_review_history(history: dict, *, operative_subject: Any = None,
                    "source_ref": copy.deepcopy(selection["source_ref"]),
                    "rule": "Author's account of named earlier sources, not a new reviewer verdict."}
         answer["actor_account"] = account
-        # Reviewer text carries every selected authored text, in order, with its
-        # attribution; private capsule bookkeeping stays in actor_account above.
-        shown["authored_view"] = {"authorship": "actor", "texts": [c["content"][0]["text"] for c in capsules],
-                                  "source_ref": copy.deepcopy(selection["source_ref"]), "rule": account["rule"]}
+        # A reviewer reads, in order and attributed, the texts behind what applied: a capsule covering a replaced body,
+        # or the one written with an applied note, group or transfer (``account_capsule``); an unknown tie shows none.
+        named = {_sha(note["bound_decision"]) for note in notes}
+        moved = {_sha(row) for row in transferred}
+        tied = {saved[i].get("account_capsule") for i in grouped} | {note.get("account_capsule") for note in saved if isinstance(
+            note, dict) and _sha(note.get("bound_decision")) in named} | {row.get("account_capsule") for row in record.get(
+            "transfers") or [] if isinstance(row, dict) and _sha({k: v for k, v in row.items() if k != "account_capsule"}) in moved}
+        texts = [c["content"][0]["text"] for c in capsules if (meta := _actor_capsule(c)).get("unit_id") in tied - {None} or any(
+            _sha(_binding(ref)) in used for ref in meta.get("source_refs", []) if isinstance(ref, Mapping) and ref.get("kind") == BODY_KIND)]
+        ref = selection["source_ref"]
+        if packet_accounts is not None:
+            covered = [body for body in split["bodies"] if _sha(body["binding"]) in used]
+            ref = packet_accounts(shown, covered, texts, notes, transferred, zip(groups, (saved[i] for i in grouped)))
+        if texts:
+            shown["authored_view"] = {"authorship": "actor", "texts": texts, "source_ref": ref, "rule": account["rule"]}
     return answer
 
 
@@ -895,12 +920,14 @@ def apply_attachment_transfers(history: dict, transfers: list, operative_subject
 
 
 def available_attachment_transfers(history: dict, operative: Any, transfers: Sequence[dict], *,
-                                  requested_from: int | None = None) -> tuple[list, list]:
-    """Independent optional declarations: one stale attachment vetoes no other work."""
+                                  requested_from: int | None = None, origins: dict | None = None) -> tuple[list, list]:
+    """Independent optional declarations: one stale attachment vetoes no other work. ``origins`` receives, per accepted
+    transfer's digest, the index of the input it was accepted from (the last one naming it)."""
     accepted, gaps = [], []
     for index, row in enumerate(transfers):
         try:
-            accepted.extend(validate_attachment_transfers(history, operative, [row]))
+            accepted.extend(rows := validate_attachment_transfers(history, operative, [row]))
+            (origins if origins is not None else {}).update({_sha(one): index for one in rows})
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             gap = {"source": row.get("source") if isinstance(row, dict) else None, "reason": str(exc)}
             if requested_from is not None and index >= requested_from:
@@ -909,8 +936,10 @@ def available_attachment_transfers(history: dict, operative: Any, transfers: Seq
     return list({_sha(row): row for row in accepted}.values()), gaps
 
 
-def selected_review_history(history: dict, *, drive_root: Any, task_id: str, operative_subject: Any = None) -> dict:
-    """One selected task-result pointer for both plan and commit/change history."""
+def selected_review_history(history: dict, *, drive_root: Any, task_id: str, operative_subject: Any = None,
+                            actor: Any = None, packet_accounts: Callable | None = None) -> dict:
+    """One selected task-result pointer for both plan and commit/change history. ``actor`` is the tool context whose
+    reader an ended choice needs (``own_reach``); without one the chosen answers show whole."""
     import sqlite3
 
     from ouroboros.artifacts import read_actor_source_bytes
@@ -922,7 +951,8 @@ def selected_review_history(history: dict, *, drive_root: Any, task_id: str, ope
     except (OSError, ValueError, TypeError, StoreError, sqlite3.Error) as exc:  # an unopenable store: no selection read
         selection = {"unavailable": type(exc).__name__}
     return project_review_history(history, operative_subject=operative_subject, selection=selection,
-        source_reader=lambda ref: read_actor_source_bytes(drive_root, task_id, ref))
+        source_reader=lambda ref: read_actor_source_bytes(drive_root, task_id, ref),
+        reach=own_reach(actor, task_id) if actor is not None else None, packet_accounts=packet_accounts)
 
 
 def publish_review_history_view(ctx: Any, capsule: dict, receipt: dict, *, transfers: Sequence[dict] = (), pointer: dict | None = None, expected_selection: Any = _DEFAULT_SELECTION) -> dict | None:
@@ -1018,14 +1048,15 @@ def _legacy_plan_history(ctx: Any, root: Any, state: dict | None) -> tuple[dict,
 def _project_for_context(ctx, history, operative, selection):
     root = getattr(ctx, "budget_drive_root", None) or ctx.drive_root
     if selection is _DEFAULT_SELECTION:
-        return selected_review_history(history, drive_root=root, task_id=str(ctx.task_id), operative_subject=operative)
+        return selected_review_history(history, drive_root=root, task_id=str(ctx.task_id), operative_subject=operative, actor=ctx)
     from ouroboros.artifacts import read_actor_source_bytes
     return project_review_history(history, operative_subject=operative, selection=selection,
-        source_reader=lambda ref: read_actor_source_bytes(root, str(ctx.task_id), ref))
+        source_reader=lambda ref: read_actor_source_bytes(root, str(ctx.task_id), ref), reach=own_reach(ctx, str(ctx.task_id)))
 
 
 def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = None, messages: Sequence[dict] = (),
-                           selection: Any = _DEFAULT_SELECTION, materialize: bool = False) -> list:
+                           selection: Any = _DEFAULT_SELECTION, materialize: bool = False, rendered: Any = None,
+                           listed_from: Sequence[dict] | None = None) -> list:
     """Typed producer updates, measured with the whole batch before delivery.
 
     Exact bodies already in canonical messages are not appended twice. A row is appended only when its 6A identity
@@ -1042,6 +1073,9 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     A change body travels with its record (named here, or its part sent now): a body a recorded cut removed comes back
     for its own record's news, never for another's (Astra R11). A physical cut's decision list stands for its part
     while the record's change stays ``concluded``; once it does not, the part is due again, whole (no body with it).
+    A letter last said once (``letters_said_once``) is sent as the view says it now whenever that differs: its choice
+    ended, or its answer changed, or its record stands as a cut's list (``listed_from``, else ``messages``), whose rows
+    hold no finding's words: then it is whole. ``rendered`` collects each body's record and row for a fold.
     """
     pending = dict(families if families is not None else getattr(ctx, "_pending_review_context", {}) or {})
     if not pending:
@@ -1049,9 +1083,13 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     from ouroboros.review_history import review_dispute_history
 
     root, task = getattr(ctx, "budget_drive_root", None) or ctx.drive_root, str(ctx.task_id)
-    known = {_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")) for row in messages
-             if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)}
+    newest = {_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")): row for row in messages
+              if isinstance(row.get(REVIEW_HISTORY_MESSAGE_KEY), dict)}
+    known = set(newest)
     last = {identity: row for row in messages if (identity := _review_index_identity(row)) is not None}
+    heads = last if listed_from is None else {identity: row for row in listed_from
+                                              if (identity := _review_index_identity(row)) is not None}
+    cut = {identity[1][len("record:"):] for identity, row in heads.items() if _listed_envelope(row[REVIEW_CONTEXT_INDEX_KEY])}
     views = []
     if "plan" in pending:
         history, operative = current_plan_history(ctx)
@@ -1091,14 +1129,19 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
                 news = identity == ("commit", "accounts") or earlier is None and identity[1].removeprefix(
                     "record:") not in exposed["records"]  # a record shown the first time
                 sent.add(identity[1].removeprefix("record:") if news and not materialize else None)
-        waves = view["history"].get("rounds") or []
+        waves, resent = view["history"].get("rounds") or [], set() if listed_from else set(map(_review_index_identity, updates))
         for body in view["bodies"]:
             ident, at = _sha(body["binding"]), body["path"][1] if body["path"][0] == "rounds" else None
             owner = (waves[at].get("review_record_id") or "accounts") if isinstance(at, int) and at < len(waves) \
                 and isinstance(waves[at], Mapping) else "accounts"
-            if ident not in known and (rows[0][REVIEW_CONTEXT_INDEX_KEY]["family"] == "plan" or owner in sent
-                                       or (owner, body["binding"]["source_ref"].get("sha256")) in fresh):
-                updates.append(_body_message(body, task))  # a fresh decision brings its own record's body only
+            listed = owner in cut and owner in ended and ("commit", "record:" + owner) not in resent
+            row, shown = _body_message({k: v for k, v in body.items() if k != "said_once" or not listed}, task), newest.get(ident) or {}
+            if rendered is not None:
+                rendered[ident] = (owner, row)
+            if (shown.get(REVIEW_HISTORY_MESSAGE_KEY) or {}).get("said_once") and shown["content"] != row["content"] or (
+                    ident not in known and (rows[0][REVIEW_CONTEXT_INDEX_KEY]["family"] == "plan" or owner in sent
+                                            or (owner, body["binding"]["source_ref"].get("sha256")) in fresh)):
+                updates.append(row)  # a fresh decision brings its own record's body only
                 known.add(ident)
         updates += [_body_message(body, task) for body in repeated_bodies(waves, view["bodies"], sent, known, fresh)]
     return updates
@@ -1185,21 +1228,37 @@ def attachment_transfer_options(ctx: Any) -> dict:
 
 def review_note_options(ctx: Any) -> dict:
     """Every decision the mind may shorten or group: the plan's and the task's one change dispute (every checkout,
-    found cold in the ledger index as at capture); single notes and groups are checked on that union."""
+    found cold in the ledger index as at capture); single notes and groups are checked on that union. A decision is
+    ``concluded`` (``ended``: the stamp of a choice now) with its ``findings`` while this actor reads it (``own_reach``)."""
     histories = [current_plan_history(ctx)[0]]
     from ouroboros.review_history import review_dispute_history
     root = getattr(ctx, "budget_drive_root", None) or ctx.drive_root
     histories.append(review_dispute_history(drive_root=root, repo_root=None, task_id=str(ctx.task_id),
                                             attempts_root=ctx.drive_root, discover=True))
-    entries = [entry for history in histories for entry in decision_entries(history)]
+    reach = own_reach(ctx, str(ctx.task_id))
+
+    def findings(history: dict, entry: dict) -> dict:
+        if not concluded_answer(history, entry, reach=reach):
+            return {}
+        rows, record = [], entry["row"]["review_record_id"]
+        for n in foldable_findings(history, entry, reach=reach):  # each with its stamp below
+            bound = finding_binding(entry["bound_decision"], n)
+            note, finding = selected.get(_sha(bound)), entry["row"]["reason"]["findings"][n]
+            rows.append({"finding_ref": f"decision:{_sha(entry['bound_decision'])}#{n}", "number": n,
+                         **{key: finding[key] for key in ("item", "verdict", "severity") if key in finding},
+                         "representation": "actor_review_note" if note else "full", **({"note": note} if note else {})})
+        return {"concluded": True, "ended": {record: ended_fact(history["concluded"], record)}, **({"findings": rows} if rows else {})}
+
     selected = {}
     for history in histories:
-        shown = selected_review_history(history, drive_root=root, task_id=str(ctx.task_id))
+        shown = selected_review_history(history, drive_root=root, task_id=str(ctx.task_id), actor=ctx)
         selected.update({_sha(n["bound_decision"]): n for n in shown.get("review_notes", [])})
+    entries = [{**entry, **findings(history, entry)} for history in histories for entry in decision_entries(history)]
     return {"preserved_fields": [field for history in histories for field in preserved_review_fields(history)],
         "entries": [{"bound_decision": entry["bound_decision"],
         "decision_ref": "decision:" + _sha(entry["bound_decision"]) if entry["bound_decision"] else None,
         "groupable": bool(entry["bound_decision"] and entry["row"].get("history_role") == "historical"),
+        **({"concluded": True, "ended": entry["ended"]} if entry.get("concluded") else {}),
         "decision_kind": entry["row"].get("decision_kind"), "finding_id": entry["row"].get("finding_id"),
         **({"seat_id": entry["row"].get("seat_id"), "objection_id": entry["row"].get("objection_id")}
            if entry["row"].get("decision_kind") == "plan_objection" else {}),
@@ -1208,24 +1267,30 @@ def review_note_options(ctx: Any) -> dict:
         "representation": "actor_review_note" if _sha(entry["bound_decision"]) in selected else "full",
         "note": selected.get(_sha(entry["bound_decision"])),
         "reason": "selected" if _sha(entry["bound_decision"]) in selected else entry["reason"],
-        "source": entry["row"].get("source")}
+        "source": entry["row"].get("source"),
+        **({"findings": entry["findings"]} if entry.get("findings") else {})}
         for entry in entries],
-        "rule": "Use review_notes for an attributed short remark/reason on one bound_decision, or bound_decisions for an explicit account of selected groupable history. decision_ref resolves only in this observed view, never by positional finding ID. Current/open/deferred/pending decisions and unknown fields remain full; author grouping creates no review verdict or closure."}
+        "rule": "Use review_notes for an attributed short remark/reason on one bound_decision or on one listed finding (finding_ref, decision_ref#n), or bound_decisions for one account of selected groupable history (one group row replaces it) or of concluded answers: each keeps its row, every finding with its item, verdict, severity, source and the critic's words unless its own finding note replaces them, and its seat's letter numbers one matching entry per recorded finding ({finding: n}) and keeps everything else (extra matches, PASS rows, a part left out, words the row does not hold), the whole letter at its source. A change in work again or ended by another fact shows whole. Empty remark and reason withdraw your accounts on what an entry names: the exact words and letters return. decision_ref resolves only in this observed view; where a cut's list stands, name the exact bound_decision object shown here. A choice whose shown ending changed since is refused, never moved. Every other current decision, open/deferred/pending ones and unknown fields remain full; no account creates a verdict or closure."}
 
 
 def resolve_observed_review_notes(notes: Sequence[dict], observed: dict) -> list:
     """Resolve compact model references from the existing pinned observation.
 
     No alias registry and no positional-id lookup: each digest names an exact
-    decision from this view, then publication rechecks its current source binding.
+    decision from this view, then publication rechecks its current source binding;
+    ``decision_ref#n`` names finding ``n`` inside that exact decision.
     The pinned inspection wins; a reference it does not hold (none pinned, or an
-    older, partial list) is rebuilt from the verified resident rows that name it.
+    older, partial list) is rebuilt from the verified resident rows that name it. A choice whose every
+    reference or exact object it showed ended carries those facts (``ended``): if they changed since, it is refused,
+    never moved.
     """
     entries = (observed.get("review_decisions") or {}).get("entries", [])
     bindings = {"decision:" + _sha(e["bound_decision"]): e["bound_decision"] for e in entries if e.get("bound_decision")}
+    seen = {"decision:" + _sha(e["bound_decision"]): e["ended"] for e in entries if e.get("bound_decision") and e.get("ended")}
     wanted = {value for note in notes if isinstance(note, dict) for field in ("bound_decision", "bound_decisions")
               for value in (note.get(field) if isinstance(note.get(field), list) else [note.get(field)])
               if isinstance(value, str)}
+    wanted = {value.partition("#")[0] for value in wanted}
     if wanted - set(bindings):  # the resident rows name the same refs: rebuild each binding from its row and address
         for row in observed.get("messages", []):
             if _review_index_identity(row) is not None:
@@ -1234,6 +1299,21 @@ def resolve_observed_review_notes(notes: Sequence[dict], observed: dict) -> list
                         bindings.setdefault(ref, binding)
                 except (ValueError, KeyError, TypeError):
                     continue
+
+    def named(value: Any) -> Any:
+        ref, mark, number = value.partition("#") if isinstance(value, str) else ("", "", "")
+        bound = bindings.get(ref)
+        if bound is None or mark and not (number.isascii() and number.isdecimal() and number == str(int(number))):
+            return value
+        return finding_binding(bound, int(number)) if mark else copy.deepcopy(bound)
+
+    def inspected(value: Any) -> Any:  # the ending the pinned inspection showed for the decision ``value`` binds
+        try:
+            binding = _binding(value)
+            return seen.get("decision:" + _sha(finding_decision(binding)[0] or binding))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+
     result = copy.deepcopy(list(notes))
     for note in result:
         if not isinstance(note, dict):
@@ -1242,13 +1322,11 @@ def resolve_observed_review_notes(notes: Sequence[dict], observed: dict) -> list
             if field not in note:
                 continue
             values = note[field] if field == "bound_decisions" and isinstance(note[field], list) else [note[field]]
-            resolved = [copy.deepcopy(bindings.get(value, value)) if isinstance(value, str) else value for value in values]
+            resolved = [named(value) for value in values]
             note[field] = resolved if field == "bound_decisions" else resolved[0]
+            if resolved and all(stamps := [inspected(value) for value in resolved]):  # a ref or an object alike
+                note["ended"] = {rid: fact for stamp in stamps for rid, fact in stamp.items()}
     return result
-
-
-def _note_key(note: dict) -> str:
-    return _sha(sorted(_sha(binding) for binding in _note_bindings(note)))
 
 
 def _group_note_payload(note: dict) -> dict:
@@ -1258,44 +1336,59 @@ def _group_note_payload(note: dict) -> dict:
 
 
 def _available_review_notes(ctx, notes, *, requested_from=None):
+    """The accounts that stand, what did not apply, and the options read once for both. A requested entry with both
+    words empty withdraws the earlier accounts on what it names, stale ones too (``options["withdrawn"]``)."""
     options = review_note_options(ctx)
     current = {_sha(e["bound_decision"]): e for e in options["entries"] if e["bound_decision"]}
-    accepted, gaps = [], []
+    findings = {_sha(finding_binding(e["bound_decision"], row["number"])) for e in options["entries"]
+                for row in e.get("findings") or []}
+    accepted, gaps, withdrawn, asked = [], [], [], {}
     for index, note in enumerate(notes or []):
         try:
             bindings = _note_bindings(note)
-            if any(_sha(binding) not in current for binding in bindings):
+            if requested_from is not None and index >= requested_from and all(
+                    isinstance(note.get(k), str) and not note[k].strip() for k in ("remark", "reason")):
+                taken = [held for held in accepted if withdraws(note, held)]
+                stale = [gap for gap in gaps if "request_index" not in gap and withdraws(note, gap["selection"])]
+                if not taken and not stale:
+                    raise ValueError("no_account_to_withdraw")
+                withdrawn += copy.deepcopy([*taken, *(gap["selection"] for gap in stale)])
+                accepted = [held for held in accepted if held not in taken]
+                gaps = [gap for gap in gaps if gap not in stale]
+                continue
+            stamp = None  # the 1A facts a choice of ended answers is made under (``ended_fact``)
+            if "bound_decision" in note and (decision := finding_decision(bindings[0])[0]) is not None:
+                if _sha(bindings[0]) not in findings:
+                    raise ValueError("finding_not_foldable: only a concluded change's settled answer with a source you can "
+                                     "read takes an account per finding" if _sha(decision) in current
+                                     else "stale_or_unknown_decision")
+                stamp = current[_sha(decision)]["ended"]
+            elif any(_sha(binding) not in current for binding in bindings):
                 raise ValueError("stale_or_unknown_decision")
-            if "bound_decisions" in note and any(not current[_sha(binding)]["groupable"] for binding in bindings):
-                raise ValueError("current_or_unresolved_decision_stays_explicit")
+            elif "bound_decisions" in note and ("ended" in note or not all(current[_sha(b)]["groupable"] for b in bindings) or (
+                    requested_from is not None and index >= requested_from and all(current[_sha(b)].get("concluded") for b in bindings))):
+                # asked now over concluded answers: under their 1A fact, history or not; a group saved as history stays
+                if not all(current[_sha(binding)].get("concluded") for binding in bindings):
+                    raise ValueError("current_or_unresolved_decision_stays_explicit")
+                stamp = {rid: fact for binding in bindings for rid, fact in current[_sha(binding)]["ended"].items()}
+            if stamp is not None and (requested_from is None or index < requested_from or "ended" in note) and note.get("ended") != stamp:
+                raise ValueError("ended_choice_not_applied: its change is in work again or ended by another fact")
             if "bound_decisions" in note and all(any(binding["field"].removeprefix("decision:") in kinds
                                                      for binding in bindings) for kinds in _FAMILY_KINDS.values()):
                 raise ValueError("a group holds one family's decisions: plan and change decisions share no account")
             if not all(isinstance(note.get(k), str) and note[k].strip() for k in ("remark", "reason")):
                 raise ValueError("short_remark_and_reason_missing")
             accepted.append({**({"bound_decisions": bindings} if "bound_decisions" in note else {"bound_decision": bindings[0]}),
-                             "remark": note["remark"], "reason": note["reason"]})
+                             "remark": note["remark"], "reason": note["reason"], **({"ended": stamp} if stamp is not None else {})})
+            asked[id(accepted[-1])] = index
         except (ValueError, TypeError, AttributeError) as exc:
             gap = {"selection": copy.deepcopy(note), "reason": str(exc)}
             if requested_from is not None and index >= requested_from:
                 gap["request_index"] = index - requested_from
             gaps.append(gap)
-    # Explicit later selections replace earlier equal or fully covered groups.
-    # Disjoint and partially overlapping accounts retain their authored meaning.
-    latest = {}
-    for note in accepted:
-        key = _note_key(note)
-        latest.pop(key, None)
-        latest[key] = note
-    chosen, later_groups = [], []
-    for note in reversed(list(latest.values())):
-        if "bound_decisions" in note:
-            members = {_sha(binding) for binding in _note_bindings(note)}
-            if any(members <= newer for newer in later_groups):
-                continue
-            later_groups.append(members)
-        chosen.append(note)
-    return list(reversed(chosen)), gaps, options
+    chosen = latest_accounts(accepted, current, asked, gaps, requested_from)  # ``origins``: each one's input index
+    return chosen, gaps, {**options, "withdrawn": withdrawn, "origins": [asked[id(note)] for note in chosen]}
+
 
 def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Sequence[dict], review_notes: Sequence[dict] = ()) -> tuple[dict | None, dict | None, list, Any]:
     """Retain a candidate capsule, without publishing the task's selected pointer."""
@@ -1314,32 +1407,34 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
     if not covered and not transfers and not review_notes and not any(REVIEW_CONTEXT_INDEX_KEY in row for row in candidate):
         return None, capsule, [], None  # Ordinary authored notes do not open review state.
     root, task = getattr(ctx, "budget_drive_root", None) or ctx.drive_root, str(ctx.task_id)
-    inherited, old_notes, group_sources = [], [], {}
+    inherited, old_notes, group_sources, ties = [], [], {}, []  # ``ties``: each saved account's own capsule, in order
     saved = (load_task_result(root, task, strict=True) or {}).get(SELECTED_VIEW_FIELD)
     if saved:
         try:
             previous_view = load_review_history_view(saved, lambda ref: read_actor_source_bytes(root, task, ref))
             inherited = previous_view.get("transfers") or []
-            old_notes = previous_view.get("review_notes") or []
+            ties = [note.get("account_capsule") for note in previous_view.get("review_notes") or []]
+            old_notes = [{key: value for key, value in note.items() if key != "account_capsule"}
+                         for note in previous_view.get("review_notes") or []]
             group_sources = {_sha(_group_note_payload(note)): copy.deepcopy(note.get("account_source") or {
                 "source_ref": saved["source_ref"], "note_index": index})
                 for index, note in enumerate(old_notes) if "bound_decisions" in note}
         except (OSError, ValueError, KeyError, TypeError):
             pass  # full bodies + visible selection gap remain the reader's fallback
-    accepted = []
-    transfer_gaps = []
+    accepted, transfer_gaps, origins, asked = [], [], {}, []  # which input each accepted transfer and note is
     if transfers or inherited:
         history, operative = current_plan_history(ctx)
         accepted, transfer_gaps = available_attachment_transfers(
-            history, operative, [*inherited, *transfers], requested_from=len(inherited))
+            history, operative, [*inherited, *transfers], requested_from=len(inherited), origins=origins)
         receipt["review_transfers"] = {"applied": accepted, "unapplied": transfer_gaps}
     if review_notes or transfers:
         chosen_notes, note_gaps, options = _available_review_notes(
             ctx, [*old_notes, *review_notes], requested_from=len(old_notes))
+        asked = options["origins"]
     else:  # an ordinary fold names no decision: the earlier selections carry over as written, not revalidated
         chosen_notes, note_gaps, options = [], [], None  # (the projection still applies only what stays bound)
-        for note in old_notes:
-            kept = {key: copy.deepcopy(note[key]) for key in ("bound_decision", "bound_decisions", "remark", "reason")
+        for index, note in enumerate(old_notes):
+            kept = {key: copy.deepcopy(note[key]) for key in ("bound_decision", "bound_decisions", "remark", "reason", "ended")
                     if isinstance(note, dict) and key in note}
             try:
                 _note_bindings(kept)
@@ -1347,6 +1442,7 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
                 note_gaps.append({"selection": copy.deepcopy(note), "reason": str(exc)})
                 continue
             chosen_notes.append(kept)
+            asked.append(index)
         if chosen_notes:  # said, not counted as applied: this fold read no option list (Astra R13)
             receipt["review_notes"] = {"carried_without_revalidation": len(chosen_notes)}
     # Origin is stamped at validation, before inherited and unselected entries
@@ -1362,14 +1458,20 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
             # Only verified inherited text supplies this anchor. Tool-supplied
             # fields were discarded by normalization; changed prose is new authorship.
             note["account_source"] = source
+    withdrawn = options["withdrawn"] if options is not None else []
     if options is not None:
-        chosen_keys = {_sha(binding) for n in chosen_notes for binding in _note_bindings(n)}
-        receipt["review_notes"] = {"applied": chosen_notes, "preserved_fields": options["preserved_fields"], "unshortened": [*note_gaps, *[
+        chosen_keys = {_sha(finding_decision(binding)[0] or binding) for n in chosen_notes for binding in _note_bindings(n)}
+        receipt["review_notes"] = {"applied": chosen_notes, **({"withdrawn": withdrawn} if withdrawn else {}), "preserved_fields": options["preserved_fields"], "unshortened": [*note_gaps, *[
             entry for entry in options["entries"] if not entry["bound_decision"] or _sha(entry["bound_decision"]) not in chosen_keys]]}
-    if not covered and not accepted and not chosen_notes:
+    if not covered and not accepted and not chosen_notes and not withdrawn:
         return None, capsule, [], saved
+    unit = _actor_capsule(capsule).get("unit_id")  # what this fold's request had accepted was written with it
+    chosen_notes = with_ties(chosen_notes, asked, ties, unit)
+    kept_transfers = with_ties(accepted, [origins[_sha(row)] for row in accepted],
+                               [row.get("account_capsule") for row in inherited], unit)
     pointer = retain_review_history_view(root, task, capsule=capsule, capsules=capsules, covered=covered,
-                                         applied_receipt=receipt, transfers=accepted, review_notes=chosen_notes)
+                                         applied_receipt=receipt, transfers=kept_transfers, review_notes=chosen_notes,
+                                         withdrawn=withdrawn)
     return pointer, capsule, accepted, saved
 
 
@@ -1414,7 +1516,8 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
     of the same decisions in another display (``_same_index``) is never re-sent: it takes the
     current display in place where its position may be rewritten and stays as it is before the
     floor. A whole-checkout change row from before parts leaves (at or after the floor) once the
-    parts represent it (``_covered``); until then it stays byte-identical.
+    parts represent it (``_covered``); until then it stays byte-identical. Letters said once:
+    ``letters_in_place``.
     """
     families = dict(getattr(ctx, "_pending_review_context", {}) or {})
     for row in candidate:
@@ -1424,8 +1527,13 @@ def refresh_compacted_review_context(ctx: Any, candidate: list, *, selection: An
     families.update({"record:" + rid: rid for rid in _resident_records(candidate)})  # shown stays in the dispute
     if not families:
         return candidate
-    base = [row for row in candidate if _review_index_identity(row) is None]
-    updates = review_context_updates(ctx, families=families, messages=base, selection=selection)
+    base, rendered = [row for row in candidate if _review_index_identity(row) is None], {}
+    updates = review_context_updates(ctx, families=families, messages=base, selection=selection, rendered=rendered,
+                                     listed_from=candidate)
+    candidate = letters_in_place(candidate, rendered, floor)
+    placed = {_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding")): row["content"] for row in candidate if intact_letter(row)}
+    updates = [row for row in updates if REVIEW_HISTORY_MESSAGE_KEY not in row  # unless its letter's newest whole row says it
+               or placed.get(_sha(row[REVIEW_HISTORY_MESSAGE_KEY].get("binding"))) != row["content"]]
     desired = {_review_index_identity(row): row for row in updates if _review_index_identity(row) is not None}
     positions = {identity: [i for i, row in enumerate(candidate) if _review_index_identity(row) == identity]
                  for identity in desired}

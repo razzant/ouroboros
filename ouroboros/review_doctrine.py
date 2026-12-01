@@ -628,7 +628,8 @@ def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, 
     of its checkout's series (``succeeds``), only while no head still in work reaches it, and not past its own word of
     work unless the head ended after that word. Supersession alone, a folder, a timer or silence concludes nothing; a
     receipt concludes only the record it names; an unreadable store proves nothing. No verdict, standing, brief or card
-    changes: the window's emergency cut alone reads this."""
+    changes: the window's emergency cut and the author's own
+    ``review_notes`` (``review_resident_rows.concluded_answer``) alone read this."""
     from ouroboros.task_results import load_task_result
 
     receipts, adopted = [], set()

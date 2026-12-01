@@ -812,7 +812,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms; restore_view_address: whole note; next boundary. Main: no note with selectors except fold_last_n/untold owner duties. Native-review bars view_address: ToolContext lacks memory fit snapshot. Receipt estimates reread; later uncached input."},
                         "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
-                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset names the rest."},
+                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
                         "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
                         "working_note": {"type": "string", "description": "For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
                         "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},
@@ -827,15 +827,15 @@ def get_tools() -> List[ToolEntry]:
                             "bound_decisions": {"type": "array", "items": {"anyOf": [{"type": "object"}, {"type": "string"}]}},
                             "remark": {"type": "string"}, "reason": {"type": "string"}},
                             "required": ["remark", "reason"], "additionalProperties": False},
-                            "description": "With working_note, exact observed bindings/decision_ref (not positional IDs) annotate a decision or closed history, keeping verdicts, contracts, open facts and gaps; stale bindings stay whole."},
+                            "description": "With working_note, observed decision_refs note a decision, a finding (decision_ref#n), closed history or ended answers as one; empty words withdraw; verdicts, contracts, open facts, gaps, stale refs stay whole."},
                         "review_transfers": {"type": "array", "items": {"type": "object", "properties": {
                             "source": {"type": "object"}, "operative_spec_sha256": {"type": "string"},
                             "decision_ids": {"type": "array", "items": {"type": "string"}}},
                             "required": ["source", "operative_spec_sha256", "decision_ids"]},
-                            "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; a stale transfer stays whole."},
+                            "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; stale ones stay whole."},
                         "keep_last_n": {
                             "type": "integer",
-                            "description": "With working_note and no keep_unit_ids: recent completed tool units to keep raw (2-20).",
+                            "description": "With working_note, no keep_unit_ids: recent completed tool units kept raw (2-20).",
                         },
                         "fold_last_n": {"type": "integer", "minimum": 1, "description": "With nonblank working_note, alone: fold the newest N completed tool units and everything after the first."},
                     },
