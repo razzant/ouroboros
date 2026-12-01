@@ -258,7 +258,7 @@ def test_campaign_keeps_readable_text_when_status_and_actions_grow(subscription_
 
 
 # The campaign's three verbs and the story's status line as laid out: each verb's box and whether its words are cut,
-# the card's inner width, and the status line's parts (the separators' own display kept).
+# the card's inner width, the tab body's width, and the status line's parts (the separators' own display kept).
 _NARROW_FACTS = """() => {
     const card = document.querySelector('.evo-campaign'), s = getComputedStyle(card);
     const box = (n) => { const r = n.getBoundingClientRect(); return {x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width, h: r.height}; };
@@ -266,9 +266,12 @@ _NARROW_FACTS = """() => {
         const n = document.getElementById(id); return [id, {...box(n), cut: n.scrollHeight > n.clientHeight + 1}]; }));
     const status = [...document.querySelector('.evo-story-status').children].map((n) => ({
         cls: n.className, text: n.textContent.trim(), shown: getComputedStyle(n).display !== 'none', ...box(n)}));
-    return {verbs, status, coarse: matchMedia('(pointer: coarse)').matches,
+    return {verbs, status, coarse: matchMedia('(pointer: coarse)').matches, body: box(document.getElementById('page-evolution')).w,
         available: card.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight), left: box(card).x + parseFloat(s.paddingLeft)};
 }"""
+# The sidebar width the owner keeps (his /api/ui/preferences, the stand's snapshot of 26.11.2026): beside it and the
+# Dashboard's section list, his 1230×838 window at 100 % leaves the tab body 524 px, a 1180×820 tablet 474 px.
+OWNER_SIDEBAR = 426
 
 
 @pytest.mark.parametrize("touch", [False, True])
@@ -276,13 +279,22 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
     """On a narrow tab body (owner 27.11.2026, #4371 item 1) Start campaign… takes the whole row and Pause and Run
     review… share the next, half each, so none stands alone; Pause keeps its place while it has nothing to pause. The
     version check starts its own line and no dot ends the line before it, while a failure keeps the dot before Try
-    again. Under a finger a verb keeps the touch minimum and grows with a long translation instead of cutting it. A wide
-    body keeps the three verbs on one row and the check beside the count."""
+    again. Under a finger a verb keeps the touch minimum and grows with a long translation instead of cutting it. A wider
+    body, as the owner's docked desk pane or a tablet's in landscape, keeps the three verbs on one row and the check
+    beside the count."""
     page = subscription_ui["new_page"](has_touch=touch)
     try:
         ui = {**subscription_ui, "page": page}
         answers = {"now": history(refresh="running")}
         checking = "() => document.querySelector('.evo-story-status').textContent.includes('Checking for new versions')"
+        page.route("**/api/ui/preferences", lambda route: route.fulfill(json={"sidebar_width": OWNER_SIDEBAR})
+                   if route.request.method == "GET" else route.fallback())
+
+        def one_row(facts):
+            start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
+            assert abs(start["y"] - pause["y"]) <= 0.5 and abs(pause["y"] - review["y"]) <= 0.5, ("one row", facts)
+            count, dot, check = facts["status"][:3]
+            assert dot["shown"] and abs(check["y"] - count["y"]) <= 2, ("the check beside the count", facts)
 
         def rows(facts):
             start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
@@ -299,6 +311,15 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         rows(english)
         assert page.locator("#evo-stop").is_disabled(), "Pause keeps its place while there is nothing to pause"
         setup_browser.capture(page, f"evolution-narrow-{'touch' if touch else 'mouse'}")
+        # Wider: the owner's docked pane beside the sidebar he keeps, and a tablet's in landscape.
+        for (width, height), body in [((1230, 838), 524), ((1180, 820), 474)]:
+            page.set_viewport_size({"width": width, "height": height})
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            wide = page.evaluate(_NARROW_FACTS)
+            assert abs(wide["body"] - body) <= 2, ("the docked tab body", width, wide["body"])
+            one_row(wide)
+            setup_browser.capture(page, f"evolution-wide-{width}-{'touch' if touch else 'mouse'}")
+        page.set_viewport_size({"width": 390, "height": 844})
         # A long translation: the same rows, and the verb grows instead of cutting its words.
         page.route("**/api/ui/i18n", lambda route: route.fulfill(json={"language": "de", "english": False,
                    "revision": 1, "entries": {"Run review…": {"text": "Eine unabhängige Überprüfung der Arbeit starten…"}}}))
@@ -329,18 +350,6 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         page.locator(".evo-story-status [data-retry]").wait_for()
         failed = page.evaluate(_NARROW_FACTS)["status"]
         assert [part["shown"] for part in failed if part["text"] == "·"] == [True, True], failed
-        # A wide body: one row of verbs and the check beside the count, its dot shown.
-        answers["now"] = history(refresh="running")
-        page.set_viewport_size({"width": 1440, "height": 900})
-        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', {detail: {tab: 'evolution'}}))")
-        page.wait_for_function("() => document.querySelector('.evo-story-status').textContent.includes('Checking for new versions')")
-        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-        wide = page.evaluate(_NARROW_FACTS)
-        start, pause, review = (wide["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
-        assert abs(start["y"] - pause["y"]) <= 0.5 and abs(pause["y"] - review["y"]) <= 0.5, ("one row", wide)
-        count, dot, check = wide["status"][:3]
-        assert dot["shown"] and abs(check["y"] - count["y"]) <= 2, ("the check beside the count", wide)
-        setup_browser.capture(page, f"evolution-wide-{'touch' if touch else 'mouse'}")
     finally:
         page.close()
 
