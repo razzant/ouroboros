@@ -246,22 +246,28 @@ def test_early_promotion_refusals_have_positive_never_admitted_evidence(host, re
 
 def test_admission_and_revalidation_read_bindings_once_per_operation(host, monkeypatch):  # noqa: F811
     """One read of the current bindings map per admission and per revalidation pass, however many rows it
-    covers: never a display's last-known map, never a per-task row read beside it."""
+    covers: never a display's last-known map, never a per-task row read beside it. A read is counted where it reaches
+    the store (``store_bindings._current``): an admission's read before Q serves its reads under Q from memory."""
     from ouroboros import store_bindings
     from supervisor.task_admission import revalidate_project_holds
 
     reads = []
-    projection, task_row = store_bindings.projection, store_bindings.task_row
+    current, display, task_row = store_bindings._current, store_bindings.display, store_bindings.task_row
 
-    def counted(root, **kwargs):
-        reads.append("last_known" if kwargs.get("last_known") else "current")
-        return projection(root, **kwargs)
+    def counted(root, key):
+        reads.append("current")
+        return current(root, key)
+
+    def counted_display(root):
+        reads.append("last_known")
+        return display(root)
 
     def counted_row(root, task_id):
         reads.append("row")
         return task_row(root, task_id)
 
-    monkeypatch.setattr(store_bindings, "projection", counted)
+    monkeypatch.setattr(store_bindings, "_current", counted)
+    monkeypatch.setattr(store_bindings, "display", counted_display)
     monkeypatch.setattr(store_bindings, "task_row", counted_row)
     for i in range(8):
         row = {"id": f"main-{i}", "type": "task", "chat_id": 1, "root_task_id": f"main-{i}",
