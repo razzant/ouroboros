@@ -1,40 +1,23 @@
 #!/usr/bin/env python3
 """Check what landed on `ouroboros`, find the merge that broke it and hand it over.
 
-    python scripts/post_merge_check.py base [--evidence-dir DIR]
-    python scripts/post_merge_check.py growth --evidence-dir DIR --base BASE --head HEAD
-    python scripts/post_merge_check.py classify --evidence-dir DIR [--lint] [--size --base BASE]
-    python scripts/post_merge_check.py attribute --evidence-dir DIR --base BASE --head HEAD
-    python scripts/post_merge_check.py route --evidence-dir DIR --run-url URL [--os linux|windows]
-    python scripts/post_merge_check.py summary --evidence-dir DIR [--os linux|windows]
+See `python scripts/post_merge_check.py --help`, `.github/workflows/post-merge.yml` and ARCHITECTURE §8.
+First-parent bisection needs comparable evidence for blame, not RED. Historical probes omit incomparable protected
+paths and need fresh, coherent Python exports or runner-confirmed Node results. Routing notifies culprit PRs at new
+or expanded filings even if filing fails, retires per-leg issue rows and files returning reds anew. No block,
+revert or schedule; GitHub uses only the job's GITHUB_TOKEN. `base` runs on the stdlib-only window interpreter;
+Git, Ruff and tests run as subprocesses.
 
-`.github/workflows/post-merge.yml` runs these steps after pushes to `ouroboros` in the official
-repository (owner decision 3A, 2026-10-21), on a Linux and a Windows leg (owner decision 3A,
-2026-10-28). Nobody waits before a merge; merges that land while a check runs are checked
-together by the next one. A test that fails is run once more: passing then makes it FLAKY
-(reported, not handed over), anything else makes it FAILED. On the Linux leg two deterministic
-gates are FAILED with no retry: each finding of the release's lint gate (`ruff check --select F`,
-owner decision 2A, 2026-10-22) and each red test of its size check (`pytest -m size_ratchet`,
-measured against the check's base; the window's book-growth mode comes from the `growth` step).
-First-parent bisection needs comparable evidence for blame, not for RED. Historical probes omit
-the protected path if not comparable and take only fresh, coherent Python exports and Node results their runner confirms. Routing comments
-on culprit PRs at new or expanded filings, even if filing fails. It narrows or closes per-leg
-`post-merge-red` issues as IDs clear and files returning reds anew. No block, revert or schedule; GitHub uses only
-the job's GITHUB_TOKEN. The script imports only stdlib-based code (`base` runs on the bare `window`
-interpreter); Git, Ruff and test runners run as subprocesses.
-
-DIR is the evidence root of `scripts/run_tests.py --selected --keep-going --evidence-dir DIR`
-(selection.json, parallel/, serial/: tests/ci_evidence.py's results.json and events.jsonl). Each
-step adds its record beside them: base.json, growth.json, classification.json (sessions in retry/
-and size/), attribution.json (probes/), routing.json (recheck/, recheck-size/). The window both legs
-measure, and the hand-over records one attempt leaves the next, are scripts/post_merge_window.py's.
+`scripts/run_tests.py --selected --keep-going --evidence-dir DIR` writes selection.json and both passes' results.json
+and events.jsonl (tests/ci_evidence.py). Steps add base, growth, classification (retry/, size/), attribution (probes/)
+and routing JSON (recheck/, recheck-size/). post_merge_window.py owns the shared range and attempt hand-over.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 from collections import Counter
-from functools import cache
+from functools import cache, partial
 import hashlib
 import json
 import os
@@ -307,6 +290,16 @@ def _tells_tests_apart(session: dict) -> bool:
     return session["selected"] is not None or _parent_calls(session) is not None
 
 
+def _exact_xfails(session: dict) -> set[str]:
+    """Exact executed XFAILs in a terminal export whose parent tests the caller has reconciled."""
+    eligible = expected_failures(session["rows"]).keys() - _shared(session) - candidates(session).keys()
+    if session["selected"] is not None:
+        eligible.intersection_update(session["selected"])
+    parents = Counter((r["nodeid"], r["phase"]) for r in session["rows"] if not r.get("is_subtest"))
+    return {node for node in eligible if all(parents[node, phase] == 1 for phase in COUNT_PHASES)
+            and not any(_inside(node, parent) for parent in session["collection"] + session["collection_skips"])}
+
+
 def outcomes(session: dict, ids, *, whole: bool = False) -> dict[str, str]:
     """Classify ids within the selected lane: failures/hangs fail, test/collector skips never pass, executed xfails stay
     xfailed (ci_verdicts). Aggregates need every selected member to run whole; excluded exact ids stay unknown.
@@ -374,8 +367,6 @@ def _defined_prefix(source: str, names: list[str]) -> list[str]:
     return found
 
 
-# --- running tests ---------------------------------------------------------------------------
-
 def run_pytest(args, directory: Path, *, cwd: Path | None = None, env: dict | None = None) -> int:
     """One `scripts/run_tests.py` session of `args` in the checkout `cwd`, evidence in `directory`.
 
@@ -439,26 +430,34 @@ def check_ids(ids, directory: Path, *, read_source, run=run_pytest) -> dict[str,
     return result
 
 
-def recheck_ids(ids, directory: Path, *, head: str = "", read_source=working_source, run=run_pytest,
-                budget=RECHECK_SECONDS) -> dict[str, str]:
-    """`outcomes` of exactly `ids` at `head` after one session that collects their modules whole, runs only the tests they
-    name (tests/ci_evidence.py `--ci-listed`; older trees: ``check_ids``) and starts none after `budget` s, from the module
-    `head` picks (sorted, rotated by its CRC-32: a slow red front holds back no fixed tail): the rest stays unknown. An id
-    is absent when its file is gone, or its module collected without an error yet held no test it names (a renamed test,
-    a parameter that left); a deselected test, a skip at collection or a session without its final export proves none. A
-    pass needs a session that names its selection or reported every test it collected (`_tells_tests_apart`): the journal
-    of a killed one retires nothing, though its reds and skips stand."""
+def recheck_ids(ids, directory: Path, *, head: str = "", system: str = "", run_id: str = "", attempt: str = "",
+                read_source=working_source, run=run_pytest, budget=RECHECK_SECONDS, retire_xfail=False) -> dict[str, str]:
+    """Recheck via `--ci-listed`, rotating by `head` so the start budget starves no fixed tail.
+    Absence needs a missing file or an unmatched ID from clean collection, not deselection, skips or a journal.
+    A pass needs disambiguated whole execution. Only XFAIL retirement needs a fresh bound export; browser XFAIL is diagnostic."""
     present = [nodeid for nodeid in ids if read_source(nodeid.split("::", 1)[0]) is not None]
     result = {nodeid: "absent" for nodeid in ids if nodeid not in present}
     if present:
         (listed := Path(directory) / "listed.txt").parent.mkdir(parents=True, exist_ok=True)
         listed.write_text("".join(nodeid + "\n" for nodeid in present), encoding="utf-8")
         start = zlib.crc32(head.encode()) % len(modules := sorted({nodeid.split("::", 1)[0] for nodeid in present}))
-        run([*modules[start:], *modules[:start], f"--ci-listed={listed}", f"--session-timeout={budget}"], directory)
-        session = read_session(directory)
-        shared = _shared(session)  # N raw tests behind one public ID pool their phases: no pass is known to be theirs
-        apart = _tells_tests_apart(session)  # a journal, or an export short of a collected test, may hide a sibling of one ID
+        args = [*modules[start:], *modules[:start], f"--ci-listed={listed}", f"--session-timeout={budget}"]
+        if retire_xfail:
+            session = fresh_pytest_export(directory, partial(run, args, directory), read_session) or read_session(directory)
+        else:
+            run(args, directory)
+            session = read_session(directory)
+        shared, apart, xfailed = _shared(session), _tells_tests_apart(session), set()
+        if (retire_xfail and all((head, system, run_id, attempt)) and session["system"] == system
+                and session["github"] == {"sha": head, "run_id": run_id, "run_attempt": attempt}
+                and type(wrapper := session.get("runner_exit")) is int and wrapper == session["exit"] and wrapper in (0, 1, 2)):
+            try:
+                if _git("rev-parse", "--verify", "HEAD") == head:  # The export's GITHUB_SHA is an environment claim.
+                    xfailed = _exact_xfails(session) if session["final"] and apart else set()
+            except (OSError, subprocess.SubprocessError):
+                pass  # Without the checkout witness, XFAIL remains unknown.
         result.update({nodeid: "unknown" if answer == "passed" and (not apart or any(_inside(node, nodeid) for node in shared))
+                       or retire_xfail and answer == "xfailed" and nodeid not in xfailed
                        else answer for nodeid, answer in outcomes(session, present, whole=True).items()})
         broken = {node.split("::", 1)[0] for node in session["collection"]}  # a module that did not collect whole
         result.update({nodeid: "absent" for nodeid in session["unmatched"]
@@ -686,7 +685,7 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
         return 0, "was red without a failing test (read its log)"
     expected, ended = inventory.get("expected"), inventory.get("executed")
     if not (type(inventory.get("collection_reports")) is int and inventory["collection_reports"] > 0
-            and isinstance(expected, list) and isinstance(ended, list)):
+            and all(isinstance(ids, list) and all(isinstance(node, str) for node in ids) for ids in (expected, ended))):
         return 0, "has no completed collection inventory"
     if len(set(expected)) != len(expected) or Counter(expected) != Counter(ended):
         return 0, "inventory: expected and executed test ids differ (missing or duplicate execution)"
@@ -1162,36 +1161,42 @@ def command_attribute(args) -> int:
 
 # --- route -----------------------------------------------------------------------------------
 
-def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: str = "",
+def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: str = "", attempt: str = "",
                       recheck_unselected: bool = False) -> dict[str, str]:
-    """What this run's selected passes settle of `ids`, by their final exports at `head` on `system` in this run: "passed"
-    for a test they ran whole (setup, call and teardown reported, every report passed; a module, class or function id
-    proves nothing, nor does an id that several tests of a pass share, `_shared`, nor one of a pass that cannot tell its
-    tests apart, `_tells_tests_apart`), "kept" for an id that is owed no recheck: its own report was no whole pass or came
-    from such a pass, or they ran nothing of its module, whose file exists. The recheck gets
-    the rest: an id without a report in a module they ran (a removed or renamed test, one its pass never reached, a
-    module or class id) and a test whose file is gone."""
-    selection = _read_json(Path(evidence) / "selection.json")
-    wanted, passed, spoiled, reported = set(ids), set(), set(), set()
-    for label in (selection.get("outcomes") or {}) if isinstance(selection, dict) else ():
+    """Return passed/xfailed for settled exact IDs, kept for reported or (by default) untouched live IDs; recheck the rest.
+    XFAIL needs both CLI passes' terminal, inventory-bound public coverage to rule out a second test with that ID."""
+    selection = _read_json((evidence := Path(evidence)) / "selection.json")
+    outcome_by_pass = selection.get("outcomes") if isinstance(selection, dict) else None
+    wanted, passed, xfailed, spoiled, reported, seen_in_passes = set(ids), set(), set(), set(), set(), Counter()
+    covered: dict[str, list[str]] = {}
+    for label, outcome in outcome_by_pass.items() if isinstance(outcome_by_pass, dict) else ():
         inventory = (selection.get("inventory") or {}).get(label) or {}
-        session = read_session(Path(evidence) / label, session_id=inventory.get("session"))
-        if not (session["final"] and head and session["github"].get("sha") == head and session["system"] == system
-                and (not run_id or session["github"].get("run_id") == run_id)):
+        session = read_session(evidence / label, session_id=inventory.get("session"))
+        identity = session["github"]
+        if not (session["final"] and head and identity.get("sha") == head and session["system"] == system
+                and (not run_id or identity.get("run_id") == run_id) and (not attempt or str(identity.get("run_attempt")) == attempt)):
             continue
+        names = {row["nodeid"] for row in session["rows"]}
+        seen_in_passes.update(wanted & names)
         whole, bad = _ran_whole(session)
+        # Inventory validates counts and exit; only the public reports identify the tests after redaction.
+        expected = set()
+        if (run_id and attempt and inventory.get("session") and not session["unfinished_starts"]
+                and not _selected_pass(outcome, inventory, session, candidates(session))[1]):
+            covered[label] = session["collection_skips"]
+            expected = _exact_xfails(session) if wanted & bad else set()
+        passed |= whole if label in covered or _tells_tests_apart(session) else set()
+        xfailed.update(expected)
         broken = {node.split("::", 1)[0] for node in session["collection"]}
-        # A pass that cannot tell its tests apart (an xdist export that left a collected test unreported) clears nothing:
-        # what it reported stays owed (kept below); the recheck still gets the ids it never reported.
-        passed |= whole if _tells_tests_apart(session) else set()
-        # An id that several tests of this pass share pools their phases: no whole pass is known to be one test's.
-        spoiled |= bad | _shared(session) | {nodeid for nodeid in wanted if nodeid.split("::", 1)[0] in broken}
-        reported |= {row["nodeid"] for row in session["rows"]}
-    passed, ran = wanted & passed - spoiled, {node.split("::", 1)[0] for node in reported}
-    kept = {nodeid for nodeid in wanted - passed if nodeid in reported or (
-        not recheck_unselected and nodeid.split("::", 1)[0] not in ran
-        and working_source(nodeid.split("::", 1)[0]) is not None)}
-    return {**dict.fromkeys(sorted(passed), "passed"), **dict.fromkeys(sorted(kept), "kept")}
+        spoiled.update(bad - expected, _shared(session), (node for node in wanted if node.split("::", 1)[0] in broken))
+        reported |= names
+    settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
+               if node not in xfailed or ({"parallel", "serial"} <= covered.keys() and seen_in_passes[node] == 1
+                   and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
+    ran = {node.split("::", 1)[0] for node in reported}
+    kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (
+        not recheck_unselected and (module := node.split("::", 1)[0]) not in ran and working_source(module) is not None)]
+    return {**settled, **dict.fromkeys(kept, "kept")}
 
 
 def command_route(args, environ=os.environ) -> int:
@@ -1227,12 +1232,10 @@ def command_route(args, environ=os.environ) -> int:
             current_tip = False
     prior = prior or []
     classification = _read_json(evidence / "classification.json") or {}
-    pending_size = sorted({node for row in prior for node in row["ids"] if node.startswith(SIZE_PREFIX)})
     # This run's own size gate settles a recorded size red only when it measured strictly: an approved growth is no pass.
-    if (pending_size and classification.get("size_checked")
-            and (classification.get("size") or {}).get("mode", "block") == "block"):
-        checked = size_status(read_session(evidence / "size"), pending_size)
-        classification["size_passed"] = [node for node, status in checked.items() if status == "passed"]
+    if classification.get("size_checked") and (classification.get("size") or {}).get("mode", "block") == "block":
+        if pending_size := sorted({node for row in prior for node in row["ids"] if node.startswith(SIZE_PREFIX)}):
+            classification["size_passed"] = [node for node, status in size_status(read_session(evidence / "size"), pending_size).items() if status == "passed"]
 
     def save(handed):
         """What a step killed during the recheck leaves, and the final record. Earlier records this leg could not read
@@ -1243,17 +1246,15 @@ def command_route(args, environ=os.environ) -> int:
             handed = {**handed, "history_gaps": list(gaps.values())}
         _write_json(evidence / "routing.json", handed if whole else {**handed, "untracked": None})
 
+    identity = dict(head=head, system=args.os, run_id=str(run_id) if run_id else "", attempt=str(attempt))
+    selected = partial(same_run_verdicts, evidence, **identity)
     record = route(github, prior_failures=prior, retire=current_tip, ancestor=cache(is_ancestor),
                    origin={"head": head, "run": run_id, "attempt": attempt, "base": window.get("base")},
                    removed=lambda node: working_source(node.split("::", 1)[0]) is None,
                    classification=classification,
                    attribution=_read_json(evidence / "attribution.json") or {}, head=head, run_url=args.run_url,
-                   recheck=lambda ids: recheck_ids(ids, evidence / "recheck", head=head),
-                   same_run=lambda ids: same_run_verdicts(evidence, ids, head=head, system=args.os,
-                                                        run_id=environ.get("GITHUB_RUN_ID", "")),
-                   owed_same_run=lambda ids: same_run_verdicts(evidence, ids, head=head, system=args.os,
-                                                             run_id=environ.get("GITHUB_RUN_ID", ""),
-                                                             recheck_unselected=True),
+                   recheck=partial(recheck_ids, directory=evidence / "recheck", retire_xfail=True, **identity),
+                   same_run=selected, owed_same_run=partial(selected, recheck_unselected=True),
                    # A book that grew is measured strictly here: a later approval covers its own merge only.
                    size_recheck=lambda base, ids: size_status(size_session(
                        evidence / "recheck-size" / base[:12], base=base), ids), system=args.os,
@@ -1388,7 +1389,7 @@ def render_summary(evidence: Path, merged=(), web: str = "", system: str = "linu
     if debt is None:
         problems.append("earlier untracked failures could not be read")
     elif still_owed := set(debt) - {row["id"] for row in failed}:
-        problems.append("earlier failures still lack a passing result or a tracking issue: " + ", ".join(sorted(still_owed)))
+        problems.append("earlier failures still lack a settling result or a tracking issue: " + ", ".join(sorted(still_owed)))
     red = bool(failed or problems or any((classification.get("not_run") or {}).values()))
     cost_lines = ["Cost contract: not selected on Windows (measured on Linux)."] if system == "windows" else []
     if system == "linux" and cost_outcome is not None:
@@ -1455,19 +1456,19 @@ def render_summary(evidence: Path, merged=(), web: str = "", system: str = "linu
                   + (" …" if len(nodes) > 20 else "")]
     lines += [f"- {_cell(note)}" for note in attribution.get("notes") or []]
     if routing:
-        narrowed = [f"{_numbers([row.get('issue')], web, 'issues')} ({len(row.get('ids') or [])} passing again)"
+        narrowed = [f"{_numbers([row.get('issue')], web, 'issues')} ({len(row.get('ids') or [])} removed from tracking)"
                     for row in routing.get("narrowed") or [] if isinstance(row, dict)]
         lines += ["", "### Hand-over", "", f"Pull request comments: {_numbers(routing.get('comments'), web, 'pull')}. "
                   f"Issues created: {_numbers(routing.get('created'), web, 'issues')}; updated: "
                   f"{_numbers(routing.get('updated'), web, 'issues')}; "
                   + (f"narrowed: {', '.join(narrowed)}; " if narrowed else "")
-                  + f"closed as green: {_numbers(routing.get('closed'), web, 'issues')}."]
+                  + f"closed tracking issues: {_numbers(routing.get('closed'), web, 'issues')}."]
         if routing.get("complete") is False:
             lines.append("- The hand-over above went out, but the recheck of the open issues did not finish: "
                          "what it narrowed or closed afterwards is not recorded here.")
-        if stalled := [node for node, status in (routing.get("rechecked") or {}).items() if status == "unknown"]:
-            lines.append(f"- {len(stalled)} tracked test(s) got no result in the recheck (it starts none after "
-                         f"{RECHECK_SECONDS} s, and a deselected test never reports), so they stay tracked.")
+        if unknown := list((routing.get("rechecked") or {}).values()).count("unknown"):
+            lines.append(f"- {unknown} tracked test(s) still lack a conclusive recheck: no proof of an exact XFAIL, or "
+                         f"no result (the recheck starts none after {RECHECK_SECONDS} s; deselected tests never report).")
         lines += [f"- **Warning:** {_cell(warning)}" for warning in routing.get("warnings") or []]
     return "\n".join(lines) + "\n", red
 
@@ -1578,7 +1579,7 @@ def main(argv: list[str] | None = None) -> int:
     step.add_argument("--head", required=True)
     step.add_argument("--max-probes", type=int, default=MAX_PROBES)
     step.add_argument("--work-dir", type=Path, help="parent of the probe worktrees (default: RUNNER_TEMP)")
-    step = commands.add_parser("route", help="close this system's green issues and hand each red over")
+    step = commands.add_parser("route", help="hand over reds and retire settled failures for this system")
     step.add_argument("--evidence-dir", type=Path, required=True)
     step.add_argument("--run-url", required=True)
     step.add_argument("--head")
