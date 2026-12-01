@@ -1430,7 +1430,8 @@ STAGED = """id => {
 
 # A typing composer holding a staged reply, as a finger meets it (reviews R2, R4): whether it scrolls, and with ↓ and Back
 # to reading shown as reading back shows them, whether each takes a press at its centre (nothing over it) and still
-# answers beneath whatever covers it (clipped, nothing answers there), and how far above the composer it stands; then,
+# answers beneath whatever covers it (clipped, nothing answers there), how far above the composer it stands and how
+# far in from the composer's end (↓) or start (Back to reading) as the files' strip spans it; then,
 # scrolled to its other end (the files above in sight), whether it scrolled, how far ☰'s centre lies from "+"'s and
 # whether ☰ takes its press, and whether the field line kept its place at the composer's foot.
 ANCHORED = """id => {
@@ -1448,10 +1449,11 @@ ANCHORED = """id => {
     const hidden = back.hidden;
     back.hidden = false;
     down.classList.add('visible');
-    const w = box(wrap), before = box(line), a = box(area), d = box(down), b = box(back);
+    const w = box(wrap), before = box(line), a = box(area), d = box(down), b = box(back), s = box(area.querySelector('.chat-attachment-preview'));
     const out = {scrolls: wrap.scrollHeight - wrap.clientHeight > 1, scroller: getComputedStyle(wrap).overflowY,
         backReal: !made, downClear: own(down), downUnder: under(down), downAbove: w.top - d.bottom,
         backClear: own(back), backUnder: under(back), backAbove: w.top - b.bottom,
+        downEnd: s.right - d.right, backStart: b.left - s.left,
         lineFoot: a.bottom - before.bottom};
     wrap.scrollTop = -wrap.scrollHeight;
     const m = box(menu), p = box(plus), after = box(line);
@@ -1528,6 +1530,10 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
         assert anchored['downUnder'] and anchored['backUnder'] and min(anchored['downAbove'], anchored['backAbove']) >= 7, (
             '↓ and Back to reading above the composer, unclipped', anchored)
         assert kind == '' or (anchored['downClear'] and anchored['backClear']), ('↓ and Back to reading clear', anchored)
+        # They keep their place against the composer's top, as in any room: a step above it, ↓ a step in from its end,
+        # Back to reading at its start (review R4).
+        assert max(abs(anchored['downAbove'] - 8), abs(anchored['backAbove'] - 8), abs(anchored['downEnd'] - 8),
+                   abs(anchored['backStart'])) <= 1, ("↓ and Back to reading in their place", anchored)
         assert short or anchored['scroller'] == 'visible', ('a roomy room keeps its layout', anchored)
     assert staged['rows'] == 1 if short else staged['rows'] >= 2, ('one sideways row in a short room only', staged)
     assert staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, ('Send anchored and in reach', staged)

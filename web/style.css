@@ -9428,7 +9428,10 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     margin: 0 calc(-1 * var(--space-1)) calc(-1 * var(--space-1));
     border-radius: 0 0 calc(var(--radius-sheet) + var(--space-1)) calc(var(--radius-sheet) + var(--space-1));
     /* ☰ at the scroll's foot beside "+": the typing air and the line's padding below it, plus the fold's move down,
-       which the fold's own translate takes back. */
+       which the fold's own translate takes back; and what floats above the composer measured from the area: its air
+       above the wrap, its gutters beside it. */
+    --staged-frame-block: var(--composer-air);
+    --staged-frame-inline: var(--room-gutter, var(--space-4));
     --staged-menu-position: absolute;
     --staged-menu-start: calc(var(--room-gutter, var(--space-4)) + 6px);
     --staged-menu-bottom: calc(var(--composer-typing-pad) + var(--space-1) + var(--fold-menu-dy, 0px));
@@ -9450,6 +9453,17 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     position: var(--staged-menu-position, relative);
     inset-inline-start: var(--staged-menu-start, auto);
     bottom: var(--staged-menu-bottom, auto);
+}
+/* ↓, Back to reading and a dictation's offer keep their place against the composer's top whichever box frames them, the
+   wrap or the area (above): their own rules' offsets, the area's air and gutters taken off. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+    bottom: calc(100% + var(--space-2) - var(--staged-frame-block, 0px));
+}
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { left: var(--staged-frame-inline, 0px); }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer {
+    right: var(--staged-frame-inline, 0px);
+    width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
 }
 
 /* ===========================================================================
