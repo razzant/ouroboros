@@ -745,12 +745,15 @@ def _with_reaction(entry: Mapping[str, Any], text: str) -> str:
     return (f"{text}\n{note}" if text else note) if note else text
 
 
-def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False) -> str:
+def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, parent_reader: str = "",
+                  place_body: str | None = None) -> str:
     """Keep observed delivery metadata distinct from the quoted message body.
 
     A task summary without text is the host's typed facts row: its recorded facts are
     its text (``_host_facts_text``), the same words in chat history, its search and
-    memory rows. A host notice's step and raw details follow its phrase (``host_notice``)."""
+    memory rows. A host notice's step and raw details follow its phrase (``host_notice``).
+    A wake's proven duplicate view, only where shorter, can replace the place body or its shown reply parent's words;
+    connector metadata and the exact row address still use the original entry."""
     if entry.get("type") == "task_summary" and not _text(entry.get("text")):
         return _host_facts_text(entry)
     from ouroboros.chat_uploads import attachment_ref_delivery_block
@@ -759,7 +762,8 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False) -> str
     if declared_author(entry):  # an agent's note: its literal body as program data, never the neutral receipt fact
         content = agent_note_text(entry)
     else:
-        content = "" if delivery and entry.get("text_placeholder") else str(entry.get("text", ""))
+        content = (place_body if place_body is not None else
+                   "" if delivery and entry.get("text_placeholder") else str(entry.get("text", "")))
     text = _with_reaction(entry, content) + notice_text(entry)
     if delivery:
         text = "\n\n".join(part for part in (text, delivery) if part)
@@ -767,7 +771,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False) -> str
     message = _mapping(transport.get("message"))
     if entry.get("type") == "presence_delivery" and message:
         text += "\n[Delivery details: " + json.dumps(dict(message), ensure_ascii=False, sort_keys=True) + "]"
-    elif facts := place_message_facts(entry):
+    elif facts := place_message_facts(entry, parent_reader=parent_reader):
         text += ("\n\n" if text else "") + facts
     evidence = entry.get("late_evidence")  # an old task-acceptance late-settlement row; nothing writes one now
     if entry.get("type") == "acceptance_late_settlement" and isinstance(evidence, Mapping):
@@ -781,7 +785,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False) -> str
     return text + relation_text(entry, model=model_reply) + private_contact_text(entry)
 
 
-def place_message_facts(entry: Mapping[str, Any]) -> str:
+def place_message_facts(entry: Mapping[str, Any], *, parent_reader: str = "") -> str:
     """What the connector reported about an inbound place row's message (``presence_message_facts``), as its own
     labelled block for a reader to set beside the row's words, never inside them; ``""`` for any other row and for a
     call's utterance, which keeps its opening's (``presence_call.call_utterance``). A cut names the row's recorded
@@ -801,7 +805,8 @@ def place_message_facts(entry: Mapping[str, Any]) -> str:
         address = context_address(entry if isinstance(entry, dict) else dict(entry))  # a projection keeps its body
         source = "memory_read(source_ref=" + json.dumps(address, ensure_ascii=False, sort_keys=True,
                                                         separators=(",", ":")) + ")"
-    return connector_facts(message, text=str(entry.get("text") or ""), sender=dialogue_speaker(entry), source=source)
+    return connector_facts(message, text=str(entry.get("text") or ""), sender=dialogue_speaker(entry), source=source,
+                           parent_reader=parent_reader)
 
 
 def private_contact(row: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1215,7 +1220,8 @@ def _detail_words(value: Any, sep: str = ", ") -> str:
     return str(value)
 
 
-def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False) -> str:
+def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, parent_reader: str = "",
+                    place_body: str | None = None) -> str:
     """The text of one chat row without JSON: quiz options and answers and a Presence delivery's
     details, as words (``chat_history`` keeps ``dialogue_text``, which also renders empty host facts)."""
     message = _mapping(_mapping(row.get("transport")).get("message"))
@@ -1230,7 +1236,7 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False) -> str
         return _question_text(row, quiz) + private_contact_text(row)
     if row.get("type") == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
         return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply)
-    return dialogue_text(row, model_reply=model_reply)
+    return dialogue_text(row, model_reply=model_reply, parent_reader=parent_reader, place_body=place_body)
 
 
 def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
@@ -1285,8 +1291,9 @@ def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
 
 
 def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any],
-                      indent: str = "", model_reply: bool = False) -> str:
-    """One chat row in memory text: its header, a space, its words (``render_row_text``), never cut.
+                      indent: str = "", model_reply: bool = False, parent_reader: str = "",
+                      place_body: str | None = None) -> str:
+    """One chat row: its header, a space and its words, whole unless the wake has a proven duplicate view.
 
     Each later line of the words starts with ``indent``: the view indents them so a row's own
     ``## …`` lines never read as sections; ``memory_read`` prints them as they are.
@@ -1295,7 +1302,7 @@ def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
         from ouroboros.chat_chain import format_address
 
         return late_program_locator(format_address(dict(address)))
-    words = render_row_text(row, model_reply=model_reply)
+    words = render_row_text(row, model_reply=model_reply, parent_reader=parent_reader, place_body=place_body)
     if indent:
         words = words.replace("\n", "\n" + indent)
     return memory_row_header(address, row, author=author) + " " + words
