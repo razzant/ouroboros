@@ -997,3 +997,57 @@ def test_a_list_that_pays_only_beside_a_later_unit_keeps_the_newer_owner_turn(tm
     usable = _chars(_priced_cut(rows, [older, newer, prose]))
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='turns', measure=_chars, usable=usable)
     assert receipt['positions'] == [older, newer, prose] and 'listed_positions' not in receipt
+
+
+def _five_reviews(scale=100):
+    """Astra's RQ1M window: the owner's earlier instruction, an old tool exchange, five review records of the change
+    dispute (each ``concluded_history``'s rec-2 part under its own id; rec-1, rec-3 and rec-5 concluded, rec-2 and
+    rec-4 still in work between them), the task accounts, the newest owner turn and the current exchange; no prose."""
+    from ouroboros import review_history_view as view
+    from ouroboros.review_resident_rows import change_parts
+    from tests.test_review_index_row import ENDED, concluded_history
+
+    parts = dict(change_parts(concluded_history(scale=scale, noted=False)[1]))
+    records = [view._index_message(json.loads(json.dumps(parts['rec-2']).replace('rec-2', f'rec-{n}')), 'commit',
+                                   task_id='cut-task', record=f'rec-{n}') for n in range(1, 6)]
+    accounts = view._index_message({**parts[''], 'concluded': {f'rec-{n}': dict(ENDED) for n in (1, 3, 5)}}, 'commit',
+                                   task_id='cut-task', record='')
+    rows = _with_reviews(ended=())
+    return [*rows[:5], *records, accounts, *rows[-2:]]
+
+
+def test_lists_that_stand_in_for_each_other_at_a_token_boundary_keep_one_and_the_owners_words(tmp_path, monkeypatch):
+    """Astra RQ1M M1, on the product's estimator: the first concluded record's list pays the cut record's words, the
+    other two each free one character more than naming their position costs, so at a token boundary either of them
+    beside the first fits and the first alone does not. There the tool exchange leaves, the first list and one of the
+    two are spent and the owner's earlier words stay (dropping every list whose removal from all of them changed
+    nothing dropped both, and the owner's words left); one token more, the first alone and the other two stay whole;
+    one token less, no set of lists fits and the owner's words pay as before."""
+    price = estimate_context_prompt_tokens
+    rows = _five_reviews()
+    first, third, fifth = 5, 7, 9
+    saving = {first: 1000, third: 800, fifth: 800}
+    sized = _sized_lists(monkeypatch, saving)
+
+    def chars(listed):
+        return price(_priced_cut(rows, [3, 4], listed, lists=sized), chars=True)
+    for small in (third, fifth):  # each frees one character more than naming its position costs
+        saving[small] += 1 - (chars((first,)) - chars((first, small)))
+    for pad in range(4):  # the assignment padded so that the first list alone sits one token above the boundary
+        rows[1] = {**rows[1], 'content': 'Assignment.' + ' ' * pad}
+        tokens = {listed: price(_priced_cut(rows, [3, 4], listed, lists=sized)) for listed in (
+            (), (first,), (first, third), (first, fifth), (third, fifth), (first, third, fifth))}
+        if (tokens[(first,)] - 1 == tokens[(first, third)] == tokens[(first, fifth)] == tokens[(first, third, fifth)]
+                < min(tokens[()], tokens[(third, fifth)])):
+            break
+    else:
+        raise AssertionError('the fixture: no padding puts either small list beside the first at one token boundary')
+    boundary = tokens[(first, third, fifth)]
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='boundary', measure=price, usable=boundary)
+    assert receipt['positions'] == [3, 4] and receipt['listed_positions'] in ([first, third], [first, fifth])
+    assert rows[2] in kept and rows[6] in kept and rows[8] in kept, "the owner's words and the records in work stay"
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='above', measure=price, usable=boundary + 1)
+    assert receipt['positions'] == [3, 4] and receipt['listed_positions'] == [first] and rows[2] in kept
+    assert rows[third] in kept and rows[fifth] in kept
+    kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='below', measure=price, usable=boundary - 1)
+    assert receipt['positions'] == [2, 3, 4] and 'listed_positions' not in receipt

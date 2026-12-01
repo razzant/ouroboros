@@ -542,9 +542,11 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     Batched image floors can raise the price when an image leaves. An expensive
     last prefix proves nothing about an earlier interval. The lists are priced
     together, the cut record's words paid once for all of them: the units before
-    them first, then the fewest lists that pay their share, then, where the window
-    still does not fit, the fewest later units with or without the lists (the lists
-    when they let fewer leave, and then the fewest of them). A cheaper fitting
+    them first; then the lists, each leaving the set only when the set still kept
+    costs no more without it and never the last (so the kept set costs no more than
+    all of them and fits wherever they do), and the fewest of those; then, where the
+    window still does not fit, the fewest later units with or without the lists (the
+    lists when they let fewer leave, and then the fewest of them). A cheaper fitting
     prefix is never passed over. Publish one exact cut.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
@@ -613,13 +615,15 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     else:  # the units before the lists, then the lists priced together, then the units after them
         head, tail = groups[:groups.index(run[0])], groups[groups.index(run[-1]) + 1:]
         found = first_fit([], head) if head else None
-        if found is None:
-            whole = candidate([*head, *run])[-1]  # a list pays its share when the run costs more without it
-            paying = run if len(run) == 1 else [unit for unit in run if candidate(
-                [*head, *(other for other in run if other is not unit)])[-1] > whole]
+        if found is None:  # prune against the set still kept, never the last: two lists that stand in for each
+            paying, cost = run, candidate([*head, *run])[-1]  # other at a token boundary keep one of them
+            for unit in run:
+                rest = [other for other in paying if other is not unit]
+                if rest and (trial := candidate([*head, *rest])[-1]) <= cost:
+                    paying, cost = rest, trial
             found = first_fit(head, paying)
             if found is None and tail:
-                bare, shown = first_fit(head, tail), first_fit([*head, *paying], tail) if paying else None
+                bare, shown = first_fit(head, tail), first_fit([*head, *paying], tail)
                 found = (first_fit(head, paying, tail[:shown[0]]) if shown is not None
                          and (bare is None or shown[0] < bare[0]) else bare)
     if found is None:
