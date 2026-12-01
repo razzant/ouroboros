@@ -9405,6 +9405,47 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
+/* There a staged reply and staged files have no room to lie whole together above the field's line: they scroll
+   together in the composer, whose line ("+", the words, Send, and ☰ beside them) stays anchored at its foot on the
+   field's own material, so the row of files and the reply each come whole into the sight above it. The scroll starts
+   at its foot, the reply in sight and the files' edge above it (column-reverse, the same order on screen and to the
+   keyboard). The composer's area becomes the frame of ☰ and of what floats above the composer (↓, Back to reading, a
+   dictation's offer, there over the bar's band), which the scroll then neither clips nor carries; the scroll keeps the
+   field's focus ring inside its clip, its foot concentric with the field's corner. The wrap holds the one :has()
+   (DEVELOPMENT "Design System"): its rows ask their siblings, and ☰ reads the place the wrap sets. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])) {
+    position: static;
+    flex-direction: column-reverse;
+    overflow: hidden auto;
+    overscroll-behavior-y: contain;
+    scrollbar-width: none;
+    padding: 0 var(--space-1) var(--space-1);
+    margin: 0 calc(-1 * var(--space-1)) calc(-1 * var(--space-1));
+    border-radius: 0 0 calc(var(--radius-sheet) + var(--space-1)) calc(var(--radius-sheet) + var(--space-1));
+    /* ☰ at the scroll's foot beside "+": the typing air and the line's padding below it, plus the fold's move down,
+       which the fold's own translate takes back. */
+    --staged-menu-position: absolute;
+    --staged-menu-start: calc(var(--room-gutter, var(--space-4)) + 6px);
+    --staged-menu-bottom: calc(var(--composer-typing-pad) + var(--space-1) + var(--fold-menu-dy, 0px));
+}
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"]))::-webkit-scrollbar { display: none; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible:has(~ .chat-field > .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 3; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field:has(> .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 0; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field > .chat-quote--composer:not([data-motion="shut"]) ~ .chat-text-row {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    border-radius: 0 0 var(--radius-sheet) var(--radius-sheet);
+    background: var(--surface-float);
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+}
+/* The folded ☰ stays where the fold puts it, on the line beside "+", unless the wrap above places it. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
+    position: var(--staged-menu-position, relative);
+    inset-inline-start: var(--staged-menu-start, auto);
+    bottom: var(--staged-menu-bottom, auto);
+}
 
 /* ===========================================================================
    Multi-project sidebar + right thread panel (v6.32.0)

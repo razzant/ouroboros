@@ -10,6 +10,7 @@ import json
 import os
 import re
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -164,9 +165,21 @@ def loaded_telegram_room(ui, project_room, fullscreen, texts, *, width=390, heig
     return page, field, field_id
 
 
-def loaded_browser_room(ui, project_room, texts, *, width=390, height=844):
+def room_history(texts, url, addressed):
+    """The room's page; ``addressed`` gives each row its physical address in the room the request reads (Main without
+    ``chat_id``), as saved rows carry it, so a row offers Reply (chat_reply.js needs an address)."""
+    data = history(texts)
+    if addressed:
+        chat = int(parse_qs(urlparse(url).query).get('chat_id', ['1'])[0])
+        for n, row in enumerate(data['messages']):
+            row['row_address'] = f"row:{chat}@{row['ts']}#{n:012x}"
+    return data
+
+
+def loaded_browser_room(ui, project_room, texts, *, width=390, height=844, addressed=False):
     page = phone(ui, telegram=False, width=width, height=height)
-    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(texts)))
+    page.route('**/api/chat/history**',
+               lambda route: route.fulfill(json=room_history(texts, route.request.url, addressed)))
     page.goto(ui['url'])
     page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
     field, field_id = room_field(page, project_room)
@@ -1343,46 +1356,102 @@ def test_typing_keeps_the_floating_room_with_a_staged_file_and_a_long_draft(shel
     assert abs(typing['newest'] - typing['areaTop']) <= 1.5, ('the newest message rests just above the composer', typing)
 
 
+def stage_reply(page, field_id):
+    """The newest message's Reply stages its quote as the field's first line (at rest once its opening has run)."""
+    page.locator('#' + field_id.replace('input', 'messages')).locator('.chat-message-reply').last.evaluate('b => b.click()')
+    page.wait_for_function("""id => { const q = document.getElementById(id.replace(/input$/, 'input-area'))
+        .querySelector('.chat-quote--composer'); return Boolean(q) && !q.matches('[data-motion], [data-hold]'); }""",
+                           arg=field_id)
+
+
 STAGED_NAME = 'project-design-review-attachment-{}.txt'
-# A finger scrolling the staged strip until a file's × lies inside it (the strip alone moves).
-REVEAL = """button => { const strip = button.closest('.chat-attachment-preview');
-    const r = button.getBoundingClientRect(), view = strip.getBoundingClientRect();
-    strip.scrollLeft += r.left < view.left ? r.left - view.left : Math.max(0, r.right - view.right);
-    strip.scrollTop += r.top < view.top ? r.top - view.top : Math.max(0, r.bottom - view.bottom); }"""
-# A typing composer's staged files as a finger meets them: where the composer stands against the bar, every file's × once
-# the strip has been scrolled to it, and whether Send and the newest message's footer actions take their press.
+# A finger scrolling the composer until a staged × lies in the middle of what it sees: each scroller around it from the
+# inside out (the strip; the composer, where staged files and a reply scroll together), whose sight ends above a field
+# line anchored over its foot. The scroller stops at its ends.
+REVEAL = """button => {
+    const area = button.closest('.chat-input-area, #chat-input-area');
+    for (let el = button.parentElement; el && el !== area; el = el.parentElement) {
+        const style = getComputedStyle(el), r = button.getBoundingClientRect(), view = el.getBoundingClientRect();
+        const line = el.querySelector(':scope > .chat-field > .chat-text-row');
+        const bottom = line && getComputedStyle(line).position === 'sticky'
+            ? Math.min(view.bottom, line.getBoundingClientRect().top) : view.bottom;
+        if (/auto|scroll/.test(style.overflowX)) el.scrollLeft += (r.left + r.right - view.left - view.right) / 2;
+        if (/auto|scroll/.test(style.overflowY)) el.scrollTop += (r.top + r.bottom - view.top - bottom) / 2;
+    } }"""
+# A typing composer's staged content as a finger meets it: where the composer stands against the bar, every file's × and
+# a staged reply's cancel once scrolled into sight (whole: inside every box that clips it, and its centre and each side
+# answer a press as itself, so nothing lies over it), what each staged row and the sight above the field line measure,
+# and whether Send and the newest message's footer actions take their press.
 STAGED = """id => {
     const area = document.getElementById(id.replace(/input$/, 'input-area')), strip = area.querySelector('.chat-attachment-preview');
+    const wrap = area.querySelector('.chat-input-wrap'), line = area.querySelector('.chat-text-row');
+    const quote = area.querySelector('.chat-quote--composer'), cancel = quote?.querySelector('.chat-quote-cancel');
     const room = area.closest('.project-panel') || document.getElementById('page-chat');
     const feed = document.getElementById(id.replace(/input$/, 'messages'));
     const newest = [...feed.querySelectorAll('.chat-bubble')].filter(el => el.getClientRects().length).at(-1);
     const footer = newest ? [...newest.querySelectorAll('button')].filter(el => el.getClientRects().length) : [];
     const bar = room.querySelector('.chat-page-header, .project-panel-bar'), send = area.querySelector('.chat-send-inline');
     const box = el => el.getBoundingClientRect();
-    const reached = el => { const r = box(el), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
-        const hit = y < visualViewport.height ? document.elementFromPoint(x, y) : null; return Boolean(hit && el.contains(hit)); };
-    const removes = [...strip.querySelectorAll('.attach-remove')].map(button => {
-        (""" + REVEAL + """)(button);
-        const r = box(button), view = box(strip);
-        return {whole: r.left >= view.left - 0.5 && r.right <= view.right + 0.5 && r.top >= view.top - 0.5 && r.bottom <= view.bottom + 0.5,
-                reached: reached(button)};
-    });
-    strip.scrollLeft = 0;
-    strip.scrollTop = 0;
+    const answers = (el, x, y) => { const hit = y < visualViewport.height ? document.elementFromPoint(x, y) : null;
+        return Boolean(hit && el.contains(hit)); };
+    const reached = el => { const r = box(el); return answers(el, (r.left + r.right) / 2, (r.top + r.bottom) / 2); };
+    const clips = el => { const out = [];
+        for (let a = el.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+            const s = getComputedStyle(a);
+            if (s.overflowX !== 'visible' || s.overflowY !== 'visible') out.push(a);
+        }
+        return out; };
+    const sight = el => {
+        (""" + REVEAL + """)(el);
+        const r = box(el), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        const inside = clips(el).every(a => { const v = box(a);
+            return r.left >= v.left - 0.5 && r.right <= v.right + 0.5 && r.top >= v.top - 0.5 && r.bottom <= v.bottom + 0.5; });
+        const sides = [[x, r.top + 2], [x, r.bottom - 2], [r.left + 2, y], [r.right - 2, y]].every(([px, py]) => answers(el, px, py));
+        return {whole: inside && sides, reached: reached(el)};
+    };
+    const scrolls = [strip, wrap].map(el => [el.scrollLeft, el.scrollTop]);
+    const removes = [...strip.querySelectorAll('.attach-remove')].map(sight);
+    const cancelled = cancel ? sight(cancel) : null;
+    [strip, wrap].forEach((el, n) => { [el.scrollLeft, el.scrollTop] = scrolls[n]; });
     const rows = new Set([...strip.querySelectorAll('.attach-badge')].map(b => Math.round(box(b).top))).size;
     const height = el => (el ? Math.round(box(el).height * 10) / 10 : null), style = getComputedStyle(area);
     return {barBottom: box(bar).bottom, areaTop: box(area).top, viewport: visualViewport.height, rows, removes,
+            cancel: cancelled, sight: Math.round((box(line).top - box(wrap).top) * 10) / 10,
             short: Boolean(area.closest('[data-short-room]')), send: reached(send), sendBottom: box(send).bottom,
             footer: footer.map(reached),
             keyboard: document.body.classList.contains('keyboard-open'),
             parts: {area: height(area), pad: [style.paddingTop, style.paddingBottom], strip: height(strip),
                     badge: height(strip.querySelector('.attach-badge')), row: height(area.querySelector('.chat-toolbar-row')),
-                    field: height(area.querySelector('.chat-field')), wrapGap: getComputedStyle(area.querySelector('.chat-input-wrap')).rowGap}};
+                    field: height(area.querySelector('.chat-field')), quote: height(quote), line: height(line),
+                    wrapGap: getComputedStyle(wrap).rowGap}};
 }"""
 
 
-@pytest.mark.parametrize('size', [(667, 375, 180, True), (375, 667, 295, False), (390, 844, 508, False)],
-                         ids=['landscape-180', 'portrait-295', 'portrait-508'])
+# The composer scrolled to its other end, the files above in sight (review R2): whether it scrolled, how far ☰'s centre
+# lies from "+"'s and whether ☰ takes its press, and ↓ shown as reading back shows it: still there to a press beneath
+# whatever covers it (clipped, nothing answers there) and how far above the composer it stands (carried, it would sink
+# into the composer as it scrolls).
+ANCHORED = """id => {
+    const area = document.getElementById(id.replace(/input$/, 'input-area'));
+    const wrap = area.querySelector('.chat-input-wrap'), menu = area.querySelector('.composer-menu');
+    const plus = area.querySelector('.chat-plus-btn'), down = area.querySelector('.chat-scroll-bottom-btn');
+    const box = el => el.getBoundingClientRect(), at = wrap.scrollTop;
+    wrap.scrollTop = -wrap.scrollHeight;
+    down.classList.add('visible');
+    const m = box(menu), p = box(plus), d = box(down), w = box(wrap);
+    const centre = r => [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+    const out = {scrolled: wrap.scrollTop !== at, menu: Math.abs(m.top + m.bottom - p.top - p.bottom) / 2,
+        menuReached: menu.contains(document.elementFromPoint(...centre(m))),
+        down: document.elementsFromPoint(...centre(d)).some(el => down.contains(el)), downAbove: w.top - d.bottom};
+    down.classList.remove('visible');
+    wrap.scrollTop = at;
+    return out;
+}"""
+
+
+@pytest.mark.parametrize('size', [(667, 375, 180, True, False), (667, 375, 180, True, True), (375, 667, 295, False, False),
+                                  (390, 844, 508, False, False)],
+                         ids=['landscape-180', 'landscape-180-reply', 'portrait-295', 'portrait-508'])
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell_ui, project_room, size):
     """While typing the composer never grows under the room's bar and its staged files give way before the feed's 60px
@@ -1393,10 +1462,15 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     ×'s centre removes that file. Four real files with long names, a three-line draft, the page's own viewport handler.
     A 180 px room sheds feed last, as it sheds air and the capsule row first (DESIGN "The composer field"): there the
     feed keeps what the row of files and one field line leave, and the newest footer sits behind the bar's band, where a
-    press reaches its actions only between the bar's controls."""
-    width, height, visible, short = size
-    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height)
+    press reaches its actions only between the bar's controls. With a staged reply too (review R2) the files and the
+    reply scroll together above the anchored field line: the row of files and the reply each fit whole in the sight
+    above it, and every × and the reply's cancel come whole into that sight."""
+    width, height, visible, short, reply = size
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=width, height=height,
+                                                addressed=reply)
     area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
     area.locator('input[type=file]').set_input_files(
         [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
     field.fill('A draft\nwith a second line\nand a third')
@@ -1405,18 +1479,26 @@ def test_a_staged_files_remove_stays_in_reach_while_typing_in_a_short_room(shell
     page.wait_for_function("document.body.classList.contains('keyboard-open')")
     still(page)
     staged, fit = page.evaluate(STAGED, field_id), page.evaluate(FIT, field_id)
-    name = f'staged-remove-{width}x{visible}-{"project" if project_room else "main"}-{shell_ui["engine"]}'
+    anchored = page.evaluate(ANCHORED, field_id) if reply else None
+    name = (f'staged-remove-{width}x{visible}{"-reply" if reply else ""}-{"project" if project_room else "main"}'
+            f'-{shell_ui["engine"]}')
     shot(page, name, {'x': 0, 'y': 0, 'width': width, 'height': visible})
-    area.locator('.attach-remove').nth(1).evaluate(REVEAL)  # as a finger scrolls the strip to that file
+    area.locator('.attach-remove').nth(1).evaluate(REVEAL)  # as a finger scrolls the composer to that file
     settle(page)
     second = area.locator('.attach-remove').nth(1).bounding_box()
     # A finger's tap at the × centre: only touch meets a keyboard room (a fine pointer never opens one).
     page.touchscreen.tap(second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
     remaining = area.locator('.attach-name').all_text_contents()
-    facts(name, {'staged': staged, 'fit': fit, 'remaining': remaining})
+    facts(name, {'staged': staged, 'fit': fit, 'anchored': anchored, 'remaining': remaining})
     assert staged['keyboard'] and staged['short'] is short and len(staged['removes']) == 4, staged
     assert staged['areaTop'] >= staged['barBottom'] - 0.5, ('the composer never grows under the bar', staged)
     assert all(r['whole'] and r['reached'] for r in staged['removes']), ('every × whole and in reach', staged)
+    if reply:  # the reply's cancel too, and each staged row fits whole in the sight above the field line (review R2)
+        assert staged['cancel'] and staged['cancel']['whole'] and staged['cancel']['reached'], ('the cancel whole', staged)
+        assert max(staged['parts']['strip'], staged['parts']['quote']) <= staged['sight'] + 0.5, ('a whole row', staged)
+        # Scrolled to the files, ☰ stays on the line beside "+", and ↓ stays above the composer, unclipped.
+        assert anchored['scrolled'] and anchored['menu'] <= 1 and anchored['menuReached'], ('☰ beside "+"', anchored)
+        assert anchored['down'] and anchored['downAbove'] >= 7, ('↓ above the composer, unclipped', anchored)
     assert staged['rows'] == 1 if short else staged['rows'] >= 2, ('one sideways row in a short room only', staged)
     assert staged['send'] and staged['sendBottom'] <= staged['viewport'] + 0.5, ('Send anchored and in reach', staged)
     assert short or (staged['footer'] and all(staged['footer'])), ("the newest footer takes its presses", staged)
@@ -1448,25 +1530,31 @@ GESTURE = """strip => {
 }"""
 
 
-def touch_drag(page, x0, x1, y, steps=24):
-    """A trusted one-finger drag (Chromium's touch input), straight from x0 to x1 at y."""
+def touch_drag(page, start, end, steps=24):
+    """A trusted one-finger drag (Chromium's touch input), straight from ``start`` to ``end`` (x, y)."""
     session = page.context.new_cdp_session(page)
-    session.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x0, 'y': y}]})
+    session.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': start[0], 'y': start[1]}]})
     for step in range(1, steps + 1):
-        point = {'x': x0 + (x1 - x0) * step / steps, 'y': y}
+        point = {'x': start[0] + (end[0] - start[0]) * step / steps, 'y': start[1] + (end[1] - start[1]) * step / steps}
         session.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [point]})
     session.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
     session.detach()
 
 
+@pytest.mark.parametrize('reply', [False, True], ids=['files', 'files-reply'])
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
-def test_a_finger_swipes_a_short_rooms_files_into_view_and_taps_one(shell_ui, project_room):
+def test_a_finger_swipes_a_short_rooms_files_into_view_and_taps_one(shell_ui, project_room, reply):
     """A short typing room's staged files lie in one sideways row (review A1). A finger's sideways drag over it
     scrolls it toward the files offscreen while the keyboard's boundary lock keeps vertical travel, and a tap on the ×
-    of a file that started offscreen removes that file (review R1). Chromium drives a trusted touch drag; both engines
-    check the page's own handlers with cancelable touches, as WebKit offers no trusted drag here."""
-    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=667, height=375)
+    of a file that started offscreen removes that file (review R1). With a staged reply too the files and the reply
+    scroll together above the field's line, starting at its foot with the reply in sight (review R2): a finger's drag
+    down brings the row of files whole into sight before the same sideways drag and tap. Chromium drives trusted touch
+    drags; both engines check the page's own handlers with cancelable touches, as WebKit offers no trusted drag here."""
+    page, field, field_id = loaded_browser_room(shell_ui, project_room, [LONG_LINE] * 12, width=667, height=375,
+                                                addressed=reply)
     area = page.locator('#' + field_id.replace('input', 'input-area'))
+    if reply:
+        stage_reply(page, field_id)
     area.locator('input[type=file]').set_input_files(
         [{'name': STAGED_NAME.format(n), 'mimeType': 'text/plain', 'buffer': b'text'} for n in range(1, 5)])
     field.fill('A draft\nwith a second line\nand a third')
@@ -1474,20 +1562,30 @@ def test_a_finger_swipes_a_short_rooms_files_into_view_and_taps_one(shell_ui, pr
     page.evaluate('window.__viewport(180)')
     page.wait_for_function("document.body.classList.contains('keyboard-open')")
     still(page)
-    strip = area.locator('.chat-attachment-preview')
+    strip, wrap, line = (area.locator(s) for s in ('.chat-attachment-preview', '.chat-input-wrap', '.chat-text-row'))
     owned = strip.evaluate(GESTURE)
-    assert owned == {'sideways': False, 'vertical': True}, ('sideways to the row, vertical to the lock', owned)
+    # Vertical travel over the files belongs to the composer's own scroll toward them while a reply shares it.
+    assert owned == {'sideways': False, 'vertical': not reply}, ('sideways to the row, vertical as it scrolls', owned)
     if shell_ui['engine'] != 'chromium':
         return
+    name = f'staged-swipe{"-reply" if reply else ""}-{"project" if project_room else "main"}'
+    clip = {'x': 0, 'y': 0, 'width': 667, 'height': 180}
+    shot(page, f'{name}-before', clip)
+    if reply:  # the reply in sight at the scroll's foot, the files above it; a drag down brings them
+        quote, files = area.locator('.chat-quote--composer').bounding_box(), strip.bounding_box()
+        assert files['y'] < wrap.bounding_box()['y'], ('the scroll starts at its foot, the files above', files)
+        touch_drag(page, (quote['x'] + quote['width'] / 2, quote['y'] + 10), (quote['x'] + quote['width'] / 2, 175))
+        still(page)
+        files, top, sight = strip.bounding_box(), wrap.bounding_box()['y'], line.bounding_box()['y']
+        assert files['y'] >= top - 0.5 and files['y'] + files['height'] <= sight + 0.5, ('the files whole', files, sight)
+        shot(page, f'{name}-down', clip)
     last, box = area.locator('.attach-remove').last, strip.bounding_box()
     inside = lambda r: r['x'] >= box['x'] - 0.5 and r['x'] + r['width'] <= box['x'] + box['width'] + 0.5  # noqa: E731
     start = last.bounding_box()
     assert not inside(start), ('the last file starts offscreen', start, box)
-    name = f'staged-swipe-{"project" if project_room else "main"}'
-    clip = {'x': 0, 'y': 0, 'width': 667, 'height': 180}
-    shot(page, f'{name}-before', clip)
     for _ in range(3):  # a finger repeats the drag when one stroke stops short of the last file
-        touch_drag(page, box['x'] + box['width'] - 30, box['x'] + 30, box['y'] + box['height'] / 2)
+        y = box['y'] + box['height'] / 2
+        touch_drag(page, (box['x'] + box['width'] - 30, y), (box['x'] + 30, y))
         still(page)
         if inside(last.bounding_box()):
             break

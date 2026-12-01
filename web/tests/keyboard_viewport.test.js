@@ -595,3 +595,38 @@ test('a sideways drag over a row that scrolls sideways scrolls it; the boundary 
         release.dispose();
     } finally { w.restore(); }
 });
+
+test('a scroller that starts at its foot takes the vertical drags it can scroll; the lock keeps the rest', () => {
+    const w = world();
+    try {
+        const release = bindKeyboardViewport({ shownRoom: () => null });
+        w.focus(true);
+        w.vv.height = 180;
+        w.vv.emit('resize');
+        assert.equal(read(w).open, true);
+        // A short room's staged reply and files scrolling together above the field's line: 164 px in 120, column-reverse,
+        // so it starts at its foot (scrollTop 0) and runs negative toward the files above.
+        const wrap = { style: { display: 'flex', flexDirection: 'column-reverse', overflowX: 'hidden', overflowY: 'auto' },
+            parentElement: w.doc.body, scrollHeight: 164, clientHeight: 120, scrollTop: 0 };
+        const files = { style: { overflowX: 'auto', overflowY: 'hidden' }, parentElement: wrap,
+            scrollWidth: 600, clientWidth: 600, scrollHeight: 60, clientHeight: 60, scrollTop: 0 };
+        const drag = (dy) => {
+            w.doc.emit('touchstart', { target: files, touches: [{ clientX: 300, clientY: 100 }] });
+            let cancelled = false;
+            w.doc.emit('touchmove', { target: files, touches: [{ clientX: 300, clientY: 100 + dy }],
+                preventDefault: () => { cancelled = true; } });
+            return cancelled;
+        };
+        assert.equal(drag(40), false, 'at its foot a drag down brings the files above into sight');
+        assert.equal(drag(-40), true, 'nothing lies below its foot: the lock holds');
+        wrap.scrollTop = -44;
+        assert.equal(drag(40), true, 'at its top nothing lies above: the lock holds');
+        assert.equal(drag(-40), false, 'back toward its foot');
+        // The same scroller laid out from its top counts its offset from there.
+        Object.assign(wrap, { scrollTop: 0 });
+        wrap.style.flexDirection = 'column';
+        assert.equal(drag(40), true, 'a scroller at its top keeps the lock for a drag down');
+        assert.equal(drag(-40), false, 'and scrolls toward its end');
+        release.dispose();
+    } finally { w.restore(); }
+});

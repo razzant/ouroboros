@@ -45,10 +45,15 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
             : document.documentElement.clientHeight;
     }
 
+    // A scroller that starts at its foot (column-reverse: a short room's staged reply and files above the field's line)
+    // counts its offset up from there, negative.
     function scrollsThisWay(target, dy) {
         for (let el = target; dy && el && el !== document.body; el = el.parentElement) {
-            if (!['auto', 'scroll'].includes(getComputedStyle(el).overflowY) || el.scrollHeight <= el.clientHeight) continue;
-            if (dy > 0 ? el.scrollTop > 0 : Math.ceil(el.scrollTop + el.clientHeight) < el.scrollHeight) return true;
+            const style = getComputedStyle(el);
+            if (!['auto', 'scroll'].includes(style.overflowY) || el.scrollHeight <= el.clientHeight) continue;
+            const travelled = /flex/.test(style.display) && style.flexDirection === 'column-reverse'
+                ? el.scrollHeight - el.clientHeight + el.scrollTop : el.scrollTop;
+            if (dy > 0 ? travelled > 0 : Math.ceil(travelled + el.clientHeight) < el.scrollHeight) return true;
         }
         return false;
     }
