@@ -17,6 +17,11 @@ import { boundedText } from './utils.js';
 // The phases a skill lifecycle job's last progress row carries (ouroboros/skill_lifecycle_queue.py `_notify_chat`).
 const LIFECYCLE_ENDS = new Set(['completed', 'failed', 'cancelled']);
 
+/** The host's place notice on the lifecycle socket (`{skill: "ouroboros", action: "place_changed", data: {place_id}}`,
+ *  CLIENT_CONTRACT §11): read the places again, nothing of a skill changed. Only Circles hears it (`onPlaceChange`);
+ *  every other listener of `extension_lifecycle` passes it by. */
+export const isPlaceChange = (frame) => frame?.skill === 'ouroboros' && frame?.action === 'place_changed';
+
 const EMPTY = Object.freeze({ contributions: [], offers: {}, preferences: {}, voice: {}, icons: [], problems: {} });
 
 const objectOr = (value, fallback) => (value && typeof value === 'object' && !Array.isArray(value) ? value : fallback);
@@ -51,6 +56,7 @@ export function createContributionsStore({ client = apiClient } = {}) {
     const faults = new Map();  // key -> { revision, reason, skill, skill_label, label }
     const listeners = new Set();
     const lifecycleListeners = new Set();
+    const placeListeners = new Set();
     const detachers = new Set();
 
     function notify(set = listeners) {
@@ -185,10 +191,18 @@ export function createContributionsStore({ client = apiClient } = {}) {
             lifecycleListeners.add(listener);
             return () => lifecycleListeners.delete(listener);
         },
+        /** Called at each place notice (`isPlaceChange`), which reads nothing here. */
+        onPlaceChange(listener) {
+            placeListeners.add(listener);
+            return () => placeListeners.delete(listener);
+        },
         /** Read at boot and on every trigger that may change what is live. Returns the disposer. */
         attach({ ws = null, target = globalThis.window } = {}) {
             const read = () => { void store.refresh(); };
-            const lifecycle = () => { read(); notify(lifecycleListeners); };
+            const lifecycle = (frame) => {
+                if (isPlaceChange(frame)) { notify(placeListeners); return; }
+                read(); notify(lifecycleListeners);
+            };
             const ended = (msg) => {
                 const phase = (msg?.lifecycle || msg?.progress_meta?.lifecycle)?.phase;
                 if (msg?.system_type === 'skill_lifecycle' && LIFECYCLE_ENDS.has(phase)) lifecycle();
@@ -213,6 +227,7 @@ export function createContributionsStore({ client = apiClient } = {}) {
             for (const detach of [...detachers]) detach();
             listeners.clear();
             lifecycleListeners.clear();
+            placeListeners.clear();
         },
     };
     return store;
