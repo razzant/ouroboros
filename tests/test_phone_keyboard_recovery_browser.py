@@ -500,6 +500,42 @@ def test_paired_keyboard_rotation_keeps_keyboard_open_and_last_line_visible(shel
     assert restored['room'] == 360 and restored['focused'] and not restored['keyboard'], restored
 
 
+TURNED_ROOM = """() => ({room: Math.round(document.getElementById('page-chat').getBoundingClientRect().height),
+    window: innerHeight, vvh: getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim(),
+    layout: document.documentElement.dataset.layout, keyboard: document.body.classList.contains('keyboard-open'),
+    focused: document.activeElement !== document.body})"""
+
+
+def test_a_late_keyboard_short_viewport_after_a_rotation_leaves_an_unfocused_room_the_whole_window(shell_ui):
+    """The device check (iOS 26.5, iPhone 17, Safari): a long draft typed in portrait with the keyboard up, turned to
+    landscape where the shell docks and Done closes the keyboard, turned back; WebKit then resized the visual viewport
+    late to the keyboard's old 340 px with nothing focused, and the room stayed that short over an empty lower half.
+    Nothing focused holds no keyboard: the room takes the whole window. The visual viewport is the emulation's."""
+    page, field, _ = loaded_browser_room(shell_ui, False, [LONG_LINE] * 12, width=402, height=714)
+    field.fill('\n'.join(['A long draft written in portrait.'] * 6))
+    field.focus()
+    page.evaluate('window.__viewport(340)')
+    page.wait_for_function("document.body.classList.contains('keyboard-open')")
+    still(page)
+    page.set_viewport_size({'width': 874, 'height': 292})
+    page.evaluate("() => { window.dispatchEvent(new Event('orientationchange')); window.__viewport(150); }")
+    page.wait_for_function("document.documentElement.dataset.layout === 'docked'")
+    field.blur()  # Done in the docked landscape
+    page.evaluate('window.__viewport(292)')
+    still(page)
+    page.set_viewport_size({'width': 402, 'height': 714})
+    page.evaluate("() => { window.dispatchEvent(new Event('orientationchange')); window.__viewport(714); }")
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    still(page)
+    page.evaluate('window.__viewport(340)')  # the late resize to the keyboard's old height
+    still(page)
+    turned = page.evaluate(TURNED_ROOM)
+    facts(f'turned-back-unfocused-{shell_ui["engine"]}', turned)
+    shot(page, f'turned-back-unfocused-{shell_ui["engine"]}')
+    assert turned == {'room': 714, 'window': 714, 'vvh': '714px', 'layout': 'stack', 'keyboard': False,
+                      'focused': False}, turned
+
+
 # ---- Scenario 5: Pinch zoom while the keyboard is up ----
 
 def test_pinch_zoom_while_keyboard_is_up_and_silent_restore_after_unpinch(shell_ui):
