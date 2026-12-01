@@ -118,6 +118,8 @@ export function sequence(kind, seed, { length = 24 } = {}) {
         cancelAnimationFrame: (id) => frames.delete(id),
         setTimeout: (fn, ms) => { timers.set(++ids, { fn, at: now + ms }); return ids; },
         clearTimeout: (id) => timers.delete(id),
+        // A window computes styles; these elements carry none (no room is on screen here: nothing to measure).
+        getComputedStyle: () => ({}),
     };
     const prior = Object.fromEntries(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
     for (const [k, v] of Object.entries(globals)) Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });

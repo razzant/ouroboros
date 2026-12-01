@@ -15,11 +15,20 @@ const nowMs = () => (typeof performance !== 'undefined' && typeof performance.no
 // The room follows a soft keyboard in the stack layout and, docked, where the primary input is a finger (a tablet, a phone
 // held sideways): there the content column is the room and the sidebar keeps the window's height (style.css).
 const followsKeyboard = () => isStackLayout() || currentPointer() === 'coarse';
+// One line of a field: its line height with its padding and border (the message field's `1.45em + 10px`); an input is one
+// line whole, and a field whose line height the engine leaves `normal` is read as it stands.
+function lineOf(field) {
+    if (!field) return 0;
+    const style = getComputedStyle(field), px = (value) => parseFloat(value) || 0, line = px(style.lineHeight);
+    if (!line || field.matches?.('input')) return field.getBoundingClientRect?.().height || 0;
+    return line + px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth);
+}
 
 // Phone viewport and soft-keyboard contract:
 // - Room height (--vvh) is visualViewport.height where the room follows a keyboard (100dvh docked with a mouse or a
-//   trackpad, untouched while pinch-zoomed, the layout height while a keyboard-short one has nothing focused and no
-//   keyboard close in flight), with document scroll (window.scrollY) kept at 0 while the room is fixed.
+//   trackpad, or docked where the visible height cannot hold the room's bar and a line of its field; untouched while
+//   pinch-zoomed; the layout height while a keyboard-short one has nothing focused and no keyboard close in flight),
+//   with document scroll (window.scrollY) kept at 0 while the room is fixed.
 // - keyboard-open is cosmetic only (composer air, short-room fold, the feed's end at the measured composer), derived
 //   from coarse focus + shrink, held across in-session geometry resets and quick refocus while the viewport stays
 //   keyboard-short, and cleared on session end or keyboard-sized viewport growth.
@@ -40,6 +49,20 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     }
 
     const focusedEditable = () => keyboardEditable(document.activeElement);
+
+    // A room is at least its bar and one line of its field (the focused one, else the room's message field), as the room
+    // on screen lays them out, or the page in the content column. A visible height short of that holds no room (a
+    // sideways phone's Safari with several tabs leaves 16px over the keyboard): there a docked page does not follow the
+    // keyboard; it stays as tall as the window and the browser pans to the caret line, as before the room followed.
+    function holdsARoom(h, focused) {
+        const page = shownRoom()?.page;
+        const shown = Boolean(page?.getClientRects?.().length);
+        const place = shown ? (page.closest?.('#page-chat, .project-panel') || page)
+            : document.querySelector?.('#content > .page.active');
+        const bar = place?.querySelector?.('.chat-page-header, .project-panel-bar, .app-page-header');
+        const field = focused || (shown ? page.querySelector?.('.chat-field textarea') : null);
+        return h >= (bar?.getBoundingClientRect?.().height || 0) + lineOf(field);
+    }
 
     function viewportHeight() {
         const visual = window.visualViewport?.height;
@@ -168,7 +191,7 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         const h = viewportHeight();
         const layoutHeight = window.innerHeight || h;
         const width = window.innerWidth, mode = hostMode(), focused = focusedEditable();
-        if (!followsKeyboard()) {
+        if (!followsKeyboard() || (!isStackLayout() && h < layoutHeight && !pinchMagnified() && !holdsARoom(h, focused))) {
             cancelChecks();
             focusHeight = heldFloor = 0;
             recentOpen = null;

@@ -705,6 +705,41 @@ test('docked under a finger a late keyboard-short viewport with nothing focused 
     } finally { w.restore(); }
 });
 
+// A room on screen: its bar and its message field, which the world's field is (a textarea of 23.2px lines and 5px padding).
+const roomOnScreen = (w, bar = 64) => {
+    Object.assign(w.field, { matches: (selector) => selector.split(',').map((part) => part.trim()).includes('textarea'),
+        style: { lineHeight: '23.2px', paddingTop: '5px', paddingBottom: '5px', borderTopWidth: '0px', borderBottomWidth: '0px' } });
+    const header = { getBoundingClientRect: () => ({ height: bar }) };
+    const page = { getClientRects: () => [1], closest: () => null,
+        querySelector: (selector) => (selector.includes('textarea') ? w.field : selector.includes('header') ? header : null) };
+    return { page, composer: { remeasureInput: (fn) => fn() }, reflowViewport() {} };
+};
+
+// Safari with several tabs leaves 16px over a sideways phone's keyboard (the chair's device check): no room fits there.
+test('docked under a finger a visible height short of the room\'s bar and a field line leaves the page to the browser; 150px is a room', () => {
+    for (const layout of ['docked', 'stack']) {
+        const w = world();
+        try {
+            docked(w, layout === 'docked' ? 874 : 390, layout === 'docked' ? 402 : 844, 'coarse');
+            w.doc.documentElement.dataset.layout = layout;
+            const shown = roomOnScreen(w);
+            const release = bindKeyboardViewport({ shownRoom: () => shown });
+            w.focus(true);
+            w.vv.height = 16;
+            w.vv.emit('resize');
+            w.run(300);
+            // 16px cannot hold a 64px bar and a 33.2px line (23.2 and its padding): docked, the page stays the window's.
+            assert.deepEqual(room(w), layout === 'docked' ? { vvh: '100dvh', cap: null, open: false }
+                : { vvh: '16px', cap: '28px', open: true }, `${layout}: 16px visible`);
+            w.vv.height = 150;
+            w.vv.emit('resize');
+            w.run(300);
+            assert.deepEqual(room(w), { vvh: '150px', cap: '37px', open: true }, `${layout}: 150px visible holds the room`);
+            release.dispose();
+        } finally { w.restore(); }
+    }
+});
+
 test('a sideways drag over a row that scrolls sideways scrolls it; the boundary lock keeps every other one-finger move', () => {
     const w = world();
     try {

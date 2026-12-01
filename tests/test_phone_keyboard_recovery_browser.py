@@ -807,6 +807,46 @@ def test_a_finger_s_docked_room_takes_the_visible_height_and_the_sidebar_stays_b
     assert round(after['room']['height']) == height and not after['keyboard'] and after['sidebar'] == rest_state['sidebar'], after
 
 
+# The field's caret line (the draft's last row, as the field scrolls it) and the part of the window the page paints (the
+# body clips everything to its box: the window's height, or the visible height while the keyboard room is fixed).
+CARET_LINE = """id => {
+    const f = document.getElementById(id), s = getComputedStyle(f), line = parseFloat(s.lineHeight);
+    f.setSelectionRange(f.value.length, f.value.length);
+    const start = parseFloat(s.paddingTop), end = parseFloat(s.paddingBottom);
+    const rows = Math.round((f.scrollHeight - start - end) / line);
+    const r = f.getBoundingClientRect(), top = r.top + parseFloat(s.borderTopWidth) + start + line * (rows - 1) - f.scrollTop;
+    const body = document.body.getBoundingClientRect(), hit = document.elementFromPoint((r.left + r.right) / 2, top + line / 2);
+    return {top, bottom: top + line, painted: [Math.max(0, body.top), Math.min(innerHeight, body.bottom)],
+        visible: visualViewport.height, hit: Boolean(hit && (hit === f || f.contains(hit))),
+        vvh: getComputedStyle(document.documentElement).getPropertyValue('--vvh').trim(),
+        keyboard: document.body.classList.contains('keyboard-open'),
+        room: (f.closest('.project-panel') || document.getElementById('page-chat')).getBoundingClientRect().height};
+}"""
+
+
+@pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
+@pytest.mark.parametrize('visible', [16, 150])
+def test_a_finger_s_docked_room_too_short_for_its_bar_and_a_line_leaves_the_caret_to_the_browser(shell_ui, visible, project_room):
+    """Safari with several tabs leaves 16 px over a sideways phone's keyboard (review A1): the 64 px bar alone is taller,
+    so a room there would put the draft's caret line outside the page. Where the visible height cannot hold the room's
+    bar and one line of its field, the docked page does not follow the keyboard: it stays as tall as the window with the
+    caret line laid out whole in it, and the browser pans its visual viewport to that line (headless engines do not
+    pan; the line is read where the page paints it). 150 px holds them: the keyboard room, the caret line in view."""
+    page, field, field_id = docked_room(shell_ui, project_room, width=874, height=402, touch=True)
+    field.fill('A line above\nAnother saved line\nThe current caret line')
+    field.focus()
+    page.evaluate('h => window.__viewport(h)', visible)
+    still(page)
+    caret = page.evaluate(CARET_LINE, field_id)
+    facts(f'docked-caret-874x402-{visible}-{"project" if project_room else "main"}-{shell_ui["engine"]}', caret)
+    painted_top, painted_bottom = caret['painted']
+    assert caret['hit'] and painted_top - 0.5 <= caret['top'] and caret['bottom'] <= painted_bottom + 0.5, caret
+    if visible == 16:
+        assert (caret['vvh'], caret['keyboard'], round(caret['room'])) == ('100dvh', False, 402), caret
+    else:
+        assert (caret['vvh'], caret['keyboard']) == ('150px', True) and caret['bottom'] <= visible + 0.5, caret
+
+
 @pytest.mark.parametrize('project_room', [False, True], ids=['main', 'project'])
 @pytest.mark.parametrize('size', [(874, 402, 150), (874, 402, 292), (1180, 820, 420)],
                          ids=['sideways-150', 'sideways-292', 'tablet-420'])
