@@ -27,7 +27,8 @@ from ouroboros import task_pacing, routing_wait
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _restore_context_fit_usage, _snapshot_context_fit_usage,
                                       cited_limit_refusal, main_input_anchor, measured_units, record_input_anchor,
-                                      refused_request_density, reservation_refusal, reserve_retry_smaller, sent_reply_tokens)
+                                      refused_request_density, reservation_refusal, reserve_retry_smaller, retry_smaller,
+                                      sent_reply_tokens)
 from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, REFUSAL_PASSES, WHOLE_CATEGORY  # one rung order; dispatch stays in this driver
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
@@ -1159,9 +1160,9 @@ def _failed_capture_is_comparable(capture: Any) -> bool:
     )
 
 
-def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, reply_bound: bool = True) -> Callable[[Any], bool]:
+def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, moved: bool = False) -> Callable[[Any], bool]:
     """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
-    ``reply_bound``: its reply under the failed allowance, except a start whose work went to its exact source.
+    ``moved``: a start whose work went to its exact source; no failed reply ceiling, and its exact tokens where counted.
 
     Size recovery also binds the round. Output recovery may carry its exact
     comparison with an unsent prepared view in the saved task across rounds.
@@ -1176,12 +1177,12 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, re
             request.candidate_measurement_kind == "canonical_json_v1"
             and request.provider == failed.provider
             and request.model == failed.model
-            and (not reply_bound or request.max_completion_tokens <= failed.max_completion_tokens)  # the failed allowance
+            and (moved or request.max_completion_tokens <= failed.max_completion_tokens)  # the failed allowance
             and (not same_round or None not in (request.physical_context, failed.physical_context)
                  and request.physical_context.round_id == failed.physical_context.round_id)
             and request.candidate_raw_sha256 != failed.candidate_raw_sha256
             and request.candidate_context_size_bytes is not None
-            and (int(request.candidate_context_size_bytes) < int(failed.candidate_context_size_bytes)  # size recovery
+            and (retry_smaller(failed, request, exact=moved)  # size recovery (``context_anchor.retry_smaller``)
                  or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
         )
 
@@ -1496,7 +1497,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         try:
             retry_msg, retry_cost = _loop()._dispatch_round_model(
                 ctx, fit, attempt_cap=1,
-                candidate_predicate=_strict_context_shrink_predicate(failed_capture, reply_bound=not moved),
+                candidate_predicate=_strict_context_shrink_predicate(failed_capture, moved=moved),
                 max_tokens=None if moved else min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS),
             )
         except PhysicalAttemptPreconditionFailed:  # the changed, unsent view is not the refused request

@@ -193,6 +193,28 @@ def reserve_retry_smaller(failed: Any, request: Any) -> bool:
     return 0 < asked <= MAIN_REPLY_RESERVE_TOKENS < sent and grown < sent - asked
 
 
+def retry_smaller(failed: Any, request: Any, *, exact: bool = False) -> bool:
+    """Whether ``request`` is strictly smaller than the refused ``failed`` candidate it retries: in bytes, or, with
+    ``exact`` (a start whose work went to its exact source, #4528 r14), in the tokens the serving instance counted for
+    both on one route against one window, where it counted them. A pointer to a dense input beside memory written in
+    more bytes per token can be the larger in bytes and the smaller in tokens (Astra r13: Chinese note summaries, the
+    whole index refused at 232 014 > 223 559 bytes for 63 510 < 72 028 tokens); the send's own admission still binds
+    the retry."""
+    was, now = _exact_count(failed), _exact_count(request)
+    if exact and None not in (*was, *now) and (was[1], was[2]) == (now[1], now[2]):
+        return now[0] < was[0]
+    return int(request.candidate_context_size_bytes) < int(failed.candidate_context_size_bytes)
+
+
+def _exact_count(candidate: Any) -> Tuple[Optional[int], Optional[int], Optional[str]]:
+    """``(input tokens, window, route)`` the serving instance counted for ``candidate`` on its route: a pre-dispatch
+    refusal's facts (``llm_attempt.refused_candidate_facts``) or a sealed request's own; None where nothing was counted."""
+    route = getattr(getattr(candidate, "physical_context", None), "route_fp", None)
+    if getattr(candidate, "input_tokens", None) is not None:
+        return candidate.input_tokens, getattr(candidate, "context_window_tokens", None), route
+    return getattr(candidate, "prompt_tokens_exact", None), getattr(candidate, "context_window_tokens_exact", None), route
+
+
 def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int, *, measured: bool = False,
                          candidate: Any = None, round_id: str = "") -> None:
     """Remember the smallest input estimate ``plan``'s model refused by size in this task.

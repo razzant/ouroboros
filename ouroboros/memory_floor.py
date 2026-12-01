@@ -1547,10 +1547,14 @@ def rescued_inputs(plan: Any) -> Tuple[List[str], bool]:
     """The deliveries this plan's start used in place of its whole input (``context_input_selection.rescued_start``,
     held on its projections), in production's rescue order: a wake's bound form (every mode's) first, owner-Nano's
     exact input pointer (Nano's alone) last; and whether that last is production's last rescue, so its refusal is
-    one. Nothing is read or written: what the start did not capture is not here."""
+    one. A pointer a refused send put in place (``SENT_POINTER_KEY``) is the send's, not the start's (Astra r13).
+    Nothing is read or written: what the start did not capture is not here."""
+    from ouroboros.context_input_selection import SENT_POINTER_KEY
+
     held = {mode: plan.projection(mode).user_content_json for mode in MODES}
     wake = held["max"] or held["low"]
-    pointer = held["nano"] if held["nano"] and held["nano"] != wake else None
+    sent = (plan.projection("nano").memory_facts or {}).get(SENT_POINTER_KEY)
+    pointer = held["nano"] if held["nano"] and held["nano"] != wake and not sent else None
     rescues = [text for text in (wake, pointer) if text]
     return rescues, bool(pointer) and plan.preferred_mode == "nano"
 

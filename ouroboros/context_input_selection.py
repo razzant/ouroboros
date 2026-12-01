@@ -439,6 +439,9 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
 
 # A start view's receipt fact (``rescued_start``): the serving instance's exact count that admitted it whole.
 EXACT_VIEW_KEY = "exact_view_tokens"
+# The fact of a view a refused send walked for its exact input pointer (``exact_input_delivery``): the pointer is the
+# send's, never a rescue its start chose (``memory_floor.rescued_inputs``, Astra r13).
+SENT_POINTER_KEY = "input_pointer_at_send"
 
 
 def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any]) -> Any:
@@ -447,8 +450,9 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
     (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines, so no view of the known window holds
     the whole input beside them (#1527). ``(the pointer as the first user content, the plan whose view the start walks
     for that pointer)``: the view the start-time rescue sends (``rescued_start``), the room the work leaves going back
-    to memory (BIBLE P1: an outline only where the window needs the room); the plan as it is when even that walk is
-    refused. ``None`` otherwise, or when the source cannot be retained (``task_input_pointer``)."""
+    to memory (BIBLE P1: an outline only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it
+    is (the view its count admitted, r12) when even that walk is refused, or fails. ``None`` otherwise, or when the
+    source cannot be retained (``task_input_pointer``)."""
     from dataclasses import replace
 
     from ouroboros.context_fit import MinimumViewUnfit, _request_tokens
@@ -464,7 +468,9 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
         return None
     try:
         contents, walked = start_view(plan, pointer)
-    except MinimumViewUnfit:
+    except Exception as error:  # a walk that failed ends no round (Opus r13, N1): the pointer goes out all the same
+        if not isinstance(error, MinimumViewUnfit):
+            log.warning("The send-time pointer's walk failed; the view its count admitted stays", exc_info=True)
         return json.loads(pointer), plan
     if walked != mode:
         return json.loads(pointer), plan
@@ -473,7 +479,7 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
                                 room_data=data, provider=plan.provider, base_url=plan.route_base_url)
     view = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
                    estimated_tokens=estimated, calibrated_tokens=int(estimated * projection.calibration_ratio),
-                   user_content_json=pointer, room_data=data, **projection_fields(system, facts))
+                   user_content_json=pointer, room_data=data, **projection_fields(system, {**facts, SENT_POINTER_KEY: True}))
     return json.loads(pointer), replace(plan, **{f"{mode}_projection": view})
 
 

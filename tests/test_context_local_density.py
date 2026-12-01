@@ -859,6 +859,85 @@ def test_only_an_unread_start_input_is_replaced_by_its_pointer(routes, monkeypat
     assert (task_row["content"] == json.loads(core.user_content_json)) is read
 
 
+def _admitted_band_start(routes, monkeypatch, tmp_path):
+    """A start whose minimum view its count admitted just under the usable input (``_counted_just_under``): its first
+    send, with the round's own lines, is refused, and the exact input pointer goes out. ``(env, task, plan)``."""
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    _instance(monkeypatch, _exact(_counted_just_under([], (usable + 100) / view, usable), window=80_000), window=80_000)
+    plan = _start(env, core, task, local)()
+    assert plan.projection("nano").user_content_json is None  # admitted whole by its count
+    return env, task, plan
+
+
+def test_the_pointer_retry_is_smaller_by_the_tokens_its_instance_counted(routes, monkeypatch, tmp_path):
+    """Astra r13: the pointer's retry was compared with the refused send in bytes. Beside memory written in more bytes
+    per token (Chinese note summaries) a pointer the instance counted at 63 510 < 72 028 tokens stood at 232 014 >
+    223 559 bytes: refused, and the passes left the index's outline and an 8 192 reply. Where one instance counted
+    both against one window, its tokens decide; bytes decide where nothing comparable was counted, and for every other
+    pass."""
+    from dataclasses import replace as changed
+
+    from ouroboros import loop_model_call
+
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path)
+    seen, build = [], loop_model_call._strict_context_shrink_predicate
+
+    def recorded(failed, **options):
+        predicate = build(failed, **options)
+        return lambda request: seen.append((failed, options, request)) or predicate(request)
+
+    monkeypatch.setattr(loop_model_call, "_strict_context_shrink_predicate", recorded)
+    _message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and passes[0] == "task_input_by_source"
+    failed, options, request = seen[0]  # the pointer step's retry
+    assert request.prompt_tokens_exact < failed.input_tokens  # the instance counted the pointer smaller
+    larger = changed(request, candidate_context_size_bytes=failed.candidate_context_size_bytes + 1)
+    moved = build(failed, **options)
+    assert moved(larger)  # 149ecf9f: refused by its bytes
+    assert not moved(changed(larger, context_window_tokens_exact=failed.context_window_tokens + 1))  # another window
+    assert not moved(changed(larger, physical_context=changed(request.physical_context, route_fp="another")))
+    assert not moved(changed(larger, prompt_tokens_exact=None))  # nothing counted
+    assert not moved(changed(larger, prompt_tokens_exact=failed.input_tokens))  # not smaller in tokens either
+    assert not build(failed)(changed(larger, max_completion_tokens=failed.max_completion_tokens))  # a pass: bytes
+
+
+def test_a_pointer_walk_that_fails_sends_the_pointer_in_the_view_its_count_admitted(routes, monkeypatch, tmp_path,
+                                                                                    caplog):
+    """Opus N1 r13: a failure of the send-time pointer's own walk other than a refusal ended the round with nothing
+    sent; the pointer now goes out in the view the start's count admitted (r12), and the failure is logged."""
+    import logging
+
+    from ouroboros import context_input_selection
+
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path)
+
+    def broken(*_args, **_kwargs):
+        raise OSError("a host section checkpoint could not be written")
+
+    monkeypatch.setattr(context_input_selection, "start_view", broken)
+    with caplog.at_level(logging.WARNING, logger=context_input_selection.log.name):
+        message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and passes[0] == "task_input_by_source" and message["content"] == "Reply."
+    assert "[Exact task input source]" in _flat(sent[0]["messages"]) and call.context_fit_plan is plan
+    assert "pointer's walk failed" in caplog.text and "could not be written" in caplog.text
+
+
+def test_the_pairwise_start_fit_reads_the_input_its_start_chose_after_a_send_moved_it(routes, monkeypatch, tmp_path):
+    """Astra r13: after a refused send moved the input to its pointer, the pairwise start fit read that pointer as a
+    rescue the start had chosen and said "input: rescued" of a start that went out whole; it reads the start's form."""
+    from ouroboros import memory_floor, memory_view as mv
+
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path)
+    snapshots = {"now": mv.snapshot_from_json(plan.core.memory_view_json)}
+    before = memory_floor.counterfactual_starts(plan, snapshots)
+    _message, _passes, sent, call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and call.context_fit_plan.projection("nano").user_content_json  # the send's own pointer
+    assert memory_floor.counterfactual_starts(call.context_fit_plan, snapshots) == before
+    assert before["arms"]["now"] == {
+        "unmeasured": "a local route's exact count decides this view (rescued_start); this read asks no count"}
+
+
 def test_the_pairwise_start_fit_never_says_an_exactly_admitted_start_did_not_fit(routes, monkeypatch, tmp_path):
     """Opus r11 (3): the chronicle's next-start read refits the start's own memory by the estimate alone. Of a start its
     local exact count sent whole it said the whole input does not fit, the opposite of what was sent; it now names the
