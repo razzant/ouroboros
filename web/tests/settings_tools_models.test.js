@@ -1054,6 +1054,68 @@ test('Web search adopts a read, a return snapshot and a fallback through the sam
     assert.deepEqual(keyShown(), ['deepseek', true, false, 'api:deepseek@team', false], 'a failed own read keeps the adopted Key');
 });
 
+test('a Web search Save sends and settles only what stood at its press; what is changed during its read, its write or an older reread stays unsaved', async (t) => {
+    const page = await open(t, 'models/role/websearch');
+    const endpoint = page.routes.get('/api/settings'), held = { GET: null, POST: null };
+    // A held read answers the document as it stood when it was asked; a held write is written when it is let go.
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        const gate = init.method === 'POST' ? held.POST : held.GET;
+        const answer = init.method === 'POST' ? null : await endpoint(url, init);
+        if (gate) { gate.reached = true; await gate.promise; }
+        return answer || endpoint(url, init);
+    });
+    const hold = (kind) => { held[kind] = deferred(); return held[kind]; };
+    const release = async (kind) => { const gate = held[kind]; held[kind] = null; gate.resolve(); await settle(); };
+    const [source, model] = ['#s-websearch-source', '#s-websearch-model'].map((selector) => page.container.querySelector(selector));
+    const [save, discard] = ['[data-editor-save]', '[data-editor-discard]'].map((selector) => page.container.querySelector(selector));
+    const result = () => page.container.querySelector('[data-editor-result]').textContent;
+    const posted = () => page.server.posts.map((post) => post.settings);
+    const state = () => [source.value, model.value, discard.hidden, page.handle.unsaved()];
+    const shown = async () => {
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'models/role/websearch' } }));
+        await settle();
+    };
+    await typeInto(model, 'synthetic-a');
+    const reading = hold('GET');
+    const pending = page.container.fire('click', { target: save });
+    await settle();
+    assert.deepEqual([reading.reached, posted()], [true, []], 'the Save is at its own settings read');
+    await typeInto(model, 'synthetic-b');
+    source.value = 'ddgs';
+    await source.fire('change', { target: source });
+    const writing = hold('POST');
+    await release('GET');
+    assert.deepEqual([writing.reached, posted()], [true, []], 'and now at its write');
+    await typeInto(model, 'synthetic-c');
+    await release('POST');
+    await pending;
+    await settle();
+    assert.deepEqual(posted(), [{ OUROBOROS_WEBSEARCH_MODEL: 'synthetic-a' }], 'what stood at its press, and nothing made after it');
+    assert.equal(page.server.values.OUROBOROS_WEBSEARCH_BACKEND, 'auto', 'a source chosen after the press is not written');
+    assert.deepEqual(state(), ['ddgs', 'synthetic-c', false, true], 'its receipt and reread settle only that version');
+    assert.equal(result(), 'Earlier changes saved. Your latest edits are unsaved.');
+    await shown();  // a later read keeps them, and nothing is written without its own Save
+    assert.deepEqual([state(), posted().length], [['ddgs', 'synthetic-c', false, true], 1]);
+    await page.press(save);
+    assert.deepEqual(posted().at(-1), { OUROBOROS_WEBSEARCH_BACKEND: 'ddgs', OUROBOROS_WEBSEARCH_MODEL: 'synthetic-c' });
+    assert.deepEqual(state(), ['ddgs', 'synthetic-c', true, false]);
+    assert.match(result(), /^Saved/, 'an ordinary Save settles as ever');
+    // A read begun before a Save that answers after the Save's own reread never brings the older choice back.
+    await typeInto(model, 'synthetic-d');
+    const older = hold('GET');
+    await shown();
+    assert.equal(older.reached, true, 'the page read of the stored choice is on its way');
+    held.GET = null;
+    await page.press(save);
+    assert.deepEqual(state(), ['ddgs', 'synthetic-d', true, false]);
+    older.resolve();
+    await settle();
+    assert.deepEqual([state(), page.server.values.OUROBOROS_WEBSEARCH_MODEL], [['ddgs', 'synthetic-d', true, false], 'synthetic-d']);
+    await typeInto(model, 'synthetic-never-saved');
+    await page.press(discard);
+    assert.deepEqual([state(), posted().length], [['ddgs', 'synthetic-d', true, false], 3], 'Discard brings the stored choice back, and posts nothing');
+});
+
 test('the fallbacks keep their per-role entries through an order change, a removal and one fallback\'s own Save', () => {
     const list = fallbackEntries(VALUES);
     assert.deepEqual(list.map((entry) => [entry.value, entry.context]), [['anthropic::claude-a', 0], ['moonshotai/kimi', 128000], ['openai::gpt-b', 0]]);

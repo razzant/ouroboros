@@ -7,6 +7,7 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { downloadViaHostBridge, setInlineStatus } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
 import { formatBytes } from './storage_format.js';
+import { editsChanged, readUnsaved } from './tab_state.js';
 
 // A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon; page_icons.js
 // has no file glyph), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
@@ -132,7 +133,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         contextPath: '',
         editorPath: '',
         editorOriginalFilename: '',
-        editorOriginal: '',
+        editorOriginal: '',  // the file's text as last confirmed; null while a write may have changed it (saveCurrentFile)
         editorValue: '',
         editorDirty: false,
         editorWritable: false,
@@ -219,17 +220,12 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         downloadBtn.hidden = !fileSelected;
         openExternalBtn.hidden = !fileSelected;
         markUnsaved();
+        editsChanged();  // after every change of `editorDirty`, which only a write the server confirmed clears on Save
     }
 
     function resetEditorState() {
-        state.editorPath = '';
-        state.editorOriginalFilename = '';
-        state.editorOriginal = '';
-        state.editorValue = '';
-        state.editorDirty = false;
-        state.editorWritable = false;
-        state.editorIsNew = false;
-        state.editorFilename = '';
+        Object.assign(state, { editorPath: '', editorOriginalFilename: '', editorOriginal: '', editorValue: '', editorDirty: false,
+            editorWritable: false, editorIsNew: false, editorFilename: '' });
         updateEditorActions();
     }
 
@@ -522,7 +518,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // A draft kept (owner 2026-11-03) began from `editorOriginal`: shown again, Files says if the file changed meanwhile.
     async function noticeChangedElsewhere() {
         const { editorPath: path, editorOriginal: original } = state;
-        if (!state.editorDirty || state.editorIsNew || !path) return;
+        if (!state.editorDirty || state.editorIsNew || !path || original === null) return;  // unknown: nothing to compare
         const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
         if (!data || state.editorPath !== path || state.editorOriginal !== original || !state.editorDirty) return;
         if (!data.is_text || data.truncated || (data.content || '') !== original) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
@@ -782,25 +778,20 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             ? (state.path && state.path !== '.' ? `${state.path}/${relName}` : relName)
             : state.editorPath;
         if (!savePath) return;
-        const editor = previewContentEl.querySelector('.files-editor');
-        const nameInput = previewContentEl.querySelector('.files-editor-name');
-        const content = state.editorValue;
+        const editor = previewContentEl.querySelector('.files-editor'), nameInput = previewContentEl.querySelector('.files-editor-name');
+        const content = state.editorValue, original = state.editorOriginal;
         state.editorSaving = true;
+        state.editorOriginal = null;  // the file holds either text until the write answers
         if (nameInput) nameInput.disabled = true;
         updateEditorActions();
         showStatus('Saving…');
         try {
-            const data = await jsonPost('/api/files/write', {
-                path: savePath,
-                content,
-                create: state.editorIsNew,
-            });
+            const data = await jsonPost('/api/files/write', { path: savePath, content, create: state.editorIsNew });
             if (editor !== previewContentEl.querySelector('.files-editor')) return;
             state.selectedPath = data.path || savePath;
             state.selectedType = 'file';
             state.editorPath = state.selectedPath;
-            state.editorFilename = data.name || relName;
-            state.editorOriginalFilename = state.editorFilename;
+            state.editorOriginalFilename = state.editorFilename = data.name || relName;
             state.editorIsNew = false;
             state.editorOriginal = content;
             state.editorDirty = state.editorValue !== content;
@@ -809,6 +800,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             previewPathEl.textContent = data.display_path || state.editorPath;
             previewMetaEl.textContent = metaLine(formatBytes(data.size), 'editable');
             showStatus(state.editorDirty ? 'Saved. Newer edits are still unsaved.' : 'Saved.', 'success');
+        } catch (error) {
+            // Refused before it was sent (`saved: false`, api_client.js): the file is as it was. Any other failure may
+            // have written it, so the editor's text stays unsaved, and nothing is written again without a Save.
+            if (error?.body?.saved === false && editor === previewContentEl.querySelector('.files-editor')) {
+                state.editorOriginal = original;
+                state.editorDirty = state.editorValue !== original || state.editorFilename !== state.editorOriginalFilename;
+            }
+            throw error;
         } finally {
             state.editorSaving = false;
             if (nameInput) nameInput.disabled = false;
@@ -968,13 +967,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         event.preventDefault();
         event.returnValue = '';
     });
+    readUnsaved(() => state.editorDirty, 'files');  // a renewed macOS window asks its owner about them (window_handover.js)
 
     document.addEventListener('keydown', (event) => {
         const active = document.activeElement;
-        const inEditor = active && (
-            active.classList?.contains('files-editor') ||
-            active.classList?.contains('files-editor-name')
-        );
+        const inEditor = active?.matches?.('.files-editor, .files-editor-name');
         const dialogOpen = Boolean(document.querySelector('[aria-modal="true"]'));
         if (!page.classList.contains('active')) return;
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {

@@ -18,6 +18,7 @@ import { getContributions } from './contributions.js';
 import { extensionActionStatus } from './extension_status_text.js';
 import { bindSettingRows, settingsRow } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
+import { editsChanged } from './tab_state.js';
 import { rowsOf } from './settings_rows.js';
 import { skillTitle } from './skill_presentation.js';
 import { collectSafeFieldValues, normalizeTone, renderSafeField, setInlineStatus } from './ui_helpers.js';
@@ -234,7 +235,7 @@ export async function renderExtensionSettingsSections(root, sections, {
                 }
                 // A check saves nothing, so it announces no settings change to other pages.
                 if (!check) {
-                    if (stillSent) edits.delete(form);
+                    if (stillSent) { edits.delete(form); editsChanged(); }
                     globalThis.window?.dispatchEvent(new CustomEvent('ouro:settings-updated', {
                         detail: { reason: 'extension settings saved', source: 'settings', skill, route },
                     }));

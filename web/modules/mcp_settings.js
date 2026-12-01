@@ -19,6 +19,7 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { controlIcon } from './page_icons.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
+import { editsChanged } from './tab_state.js';
 import { rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 
@@ -724,7 +725,7 @@ async function writeServer(card, server, view) {
     const confirmed = landed(outcome) || unchanged;
     const inDoubt = outcome.state === 'unknown';
     if (!confirmed && outcome.state !== 'changed_elsewhere' && !inDoubt) { sayOutcome(server, outcome); return; }
-    if (confirmed && !newer()) dirty.delete(server);
+    if (confirmed && !newer()) { dirty.delete(server); editsChanged(); }
     if (confirmed) {
         // A fresh GET can canonicalize the id and mask fields. Its receipt token identifies the
         // exact list we wrote. Keep edits based on that version, even across a return to this page.
@@ -889,6 +890,7 @@ function bindCardEvents(card, rowServer) {
             const read = await reload(boundView, () => {
                 if (draftGenerations.get(rowServer) !== generation) return false;
                 dirty.delete(rowServer);
+                editsChanged();
                 return true;
             });
             if (read && editorView && editorShown(editorView)) {
@@ -910,6 +912,7 @@ function bindCardEvents(card, rowServer) {
         if (saving.has(rowServer) || (isLive(rowServer) && heldEditor(rowServer))) return;
         if (!isLive(rowServer)) {
             dirty.delete(rowServer);
+            editsChanged();
             staleDrafts.delete(rowServer);
             draftServer = null;
             view.ctx.openSettings?.('tools');
@@ -928,6 +931,7 @@ function bindCardEvents(card, rowServer) {
         }
         if (!landed(outcome) && outcome.state !== 'changed_elsewhere') { sayOutcome(rowServer, outcome); return; }
         dirty.delete(rowServer);
+        editsChanged();
         await reload(view);
         void refreshStatus();
         if (editorView === view && editorShown(view)) showList(view, outcomeWords(outcome, `Removed ${name}.`), '', index);

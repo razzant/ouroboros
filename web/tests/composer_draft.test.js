@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSavedDraft } from '../modules/composer_draft.js';
+import { readTabKeys, tabValue } from '../modules/tab_state.js';
 import { memoryStorage, roomKey } from './chat_dom_fixture.js';
 
 const open = (local, session = memoryStorage(), key = roomKey, durable = true) => createSavedDraft({
@@ -132,6 +133,30 @@ test('a refused body or selector write never clears another successfully saved t
     }
 });
 
+test('words carried from another origin become this one\'s ordinary draft, never in place of other words it keeps', () => {
+    for (const [here, once, cold, afterSend] of [[null, false, 'carried words', null], ['carried words', false, 'carried words', null],
+        ['first version', true, 'carried words', null], ['other words', false, 'other words', 'other words']]) {
+        const local = memoryStorage(), tab = memoryStorage(), own = open(local);
+        if (here) own.save(here);
+        tab.setItem(roomKey('ouro_chat_text_v1'), JSON.stringify({ id: null, text: 'carried words', carried: true,
+            from: 'a revision there', ...(once ? { was: own.revision() } : {}) }));  // once: the very revision they were here
+        assert.equal(open(local, tab).restore(), 'carried words', 'the tab shows its own words');
+        assert.equal(open(local).restore(), cold, `${here}: opening the room erases no other words`);
+        const sender = open(local, tab);
+        assert.equal(sender.restore(), 'carried words', 'again after a reload');
+        sender.release(sender.revision());  // a Send, as the composer ends a sent draft
+        sender.clearTab();
+        assert.equal(open(local).restore(), afterSend, `${here}: a Send ends only the words it sent`);
+    }
+    const local = memoryStorage(), tab = memoryStorage();
+    open(local).save('other words');
+    tab.setItem(roomKey('ouro_chat_text_v1'), JSON.stringify({ id: null, text: 'carried words', carried: true }));
+    const draft = open(local, tab);
+    draft.restore();
+    draft.save('carried words, edited');
+    assert.equal(open(local).restore(), 'carried words, edited', 'edited here, they are the room\'s last ordinary write');
+});
+
 test('ordinary typing and tab reload do not retain an edit history', () => {
     const local = memoryStorage(), tab = memoryStorage();
     for (let i = 0; i < 30; i++) {
@@ -146,6 +171,25 @@ test('ordinary typing and tab reload do not retain an edit history', () => {
     draft.restore();
     draft.release(draft.revision());
     assert.equal(local.length, 1, 'only the inert selector remains after Send');
+});
+
+test('a tab record its sessionStorage refuses is read from this page alone, until the storage takes it or the room closes', () => {
+    const local = memoryStorage(), tab = memoryStorage(), put = tab.setItem, head = roomKey('ouro_chat_text_v1');
+    const draft = open(local, tab);
+    draft.save('first words');
+    tab.setItem = (key, value) => { if (key === head) throw new Error('no room'); put(key, value); };
+    draft.save('second words');
+    assert.equal(tab.getItem(head), null, 'the first words never stand for the second');
+    assert.equal(JSON.parse(tabValue(head, tab)).text, 'second words');
+    assert.equal(open(local).restore(), 'second words', 'the durable draft is as ever');
+    tab.setItem = put;
+    draft.save('third words');
+    assert.deepEqual([JSON.parse(tab.getItem(head)).text, readTabKeys()], ['third words', []], 'taken again: nothing is read from here');
+    tab.setItem = () => { throw new Error('no room'); };
+    draft.save('fourth words');
+    assert.deepEqual(readTabKeys(), [head]);
+    draft.dispose();
+    assert.deepEqual(readTabKeys(), [], 'a closed room is read no more');
 });
 
 test('immediate command is kept only by its original tab under the existing rules', () => {

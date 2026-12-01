@@ -1,6 +1,7 @@
 import { isPanicFrame, panicWithoutSocket } from './panic.js';
 import { openSignIn, readState } from './api_client.js';
 import { documentScope, provenScope, dropPaintedPreviews } from './chat_preview.js';
+import { reloadWhenSaved } from './tab_state.js';
 /** WebSocket manager; connect after modules register listeners.
  *
  * Outbound messages sent while the socket is down are queued in memory (at most
@@ -138,6 +139,10 @@ export function decideServedPage(prevSha, state, previouslyConnected, coreOwnedP
 }
 
 const RELOAD_REASONS = { reload_changed: 'sha-change', reload_unknown: 'sha-unknown', reload_source: 'ui-source' };
+// The reloads that keep this installation and its profile: in a macOS window that can be renewed they are tab_state.js's,
+// which waits while an editor holds an unsaved change (the socket meanwhile reconnecting as ever) and first writes into
+// the tab what the page alone holds. A foreign profile and another interface source never wait and take nothing along.
+const KEEPS_INSTALLATION = new Set(['sha-change', 'sha-unknown', 'socket-disconnect']);
 
 export class WS {
     constructor(url) {
@@ -240,7 +245,9 @@ export class WS {
     }
 
     _refreshWindow(reason = '') {
-        window.location.replace(this._freshWindowUrl(reason));
+        const reload = () => window.location.replace(this._freshWindowUrl(reason));
+        if (KEEPS_INSTALLATION.has(reason) && !this.foreignProfile() && reloadWhenSaved(reload)) return;
+        reload();
     }
 
     _applyServedDecision(state, previouslyConnected, storeServedSha) {

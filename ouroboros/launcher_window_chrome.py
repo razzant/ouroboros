@@ -221,7 +221,7 @@ def _handler_class():
 
         class OuroborosWindowChromeHandler(Foundation.NSObject):
             def userContentController_didReceiveScriptMessage_(self, controller, message):
-                self.chrome.receive(message.body())
+                self.chrome.receive(message.body(), message)
 
         _classes["handler"] = OuroborosWindowChromeHandler
     return _classes["handler"]
@@ -425,6 +425,7 @@ class WindowChrome:
         self._hiding_lock = threading.Lock()  # a reopen may drop that close from another thread
         self._appearance: Optional[str] = None  # None: inherited
         self._sent: tuple = ()
+        self._shared = False  # a second view of this window's configuration was made (launcher_webview_renewal)
         self._closed = False
 
     @property
@@ -484,9 +485,12 @@ class WindowChrome:
         self._wanted = True
         self._reconcile()
 
-    def receive(self, body: Any) -> None:
-        """A message of a document's shell script (main thread, in the order its documents sent them)."""
+    def receive(self, body: Any, message: Any = None) -> None:
+        """A message of a document's shell script (main thread, in the order its documents sent them). Once a second view
+        shares the script (``share_script``), only a ``message`` of the view this window has is its word."""
         if self._closed or self._native is None:
+            return
+        if self._shared and (message is None or message.webView() != self._webview):
             return
         try:
             message = dict(body)
@@ -583,6 +587,29 @@ class WindowChrome:
         """The window's page zoom changed (main thread, ``launcher_page_zoom``): the band, in CSS px, changes with it."""
         if not self._closed and self._webview is not None:
             self._publish()
+
+    def share_script(self) -> None:
+        """Main thread (``launcher_webview_renewal``): a second view is about to be made from the old one's configuration,
+        whose content controller carries this leaf's script and handler; its documents do not speak for the window until
+        ``adopt_view`` names it."""
+        self._shared = True
+
+    def adopt_view(self, webview: Any) -> None:
+        """Main thread (``launcher_webview_renewal``): the window's documents are ``webview``'s now; the measurements go
+        there."""
+        if not self._closed and self._webview is not None:
+            self._webview, self._sent = webview, ()
+
+    def transitioning(self) -> bool:
+        """Main thread: AppKit is moving this window into or out of full screen (WillEnter until DidEnter, WillExit
+        until DidExit), when its web view is not replaced (``launcher_webview_renewal``)."""
+        return self._phase in ("entering", "exiting")
+
+    @property
+    def document(self) -> float:
+        """Main thread: which document the window shows, by its time origin, as that document's script last said it
+        (``launcher_webview_renewal``: an answer about an earlier one decides nothing for it)."""
+        return self._doc
 
     def _publish(self) -> None:
         """Tell the current document what the window actually covers; the page reserves nothing else."""

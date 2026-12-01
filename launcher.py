@@ -94,6 +94,7 @@ from ouroboros.launcher_server_reaper import QuitEngineStop, reap_same_install_s
 from ouroboros.launcher_context_menu import attach_every_window, enable_quote_menu
 from ouroboros.launcher_readiness import wait_for_server as _wait_for_server
 from ouroboros.launcher_window_chrome import paint_room, transfer_when_windowed
+from ouroboros.launcher_webview_renewal import NO_RENEWAL, main_view_renewal
 from ouroboros.standalone_page import window_page as _window_page
 from ouroboros.launcher_windows_runtime import (  # noqa: F401  (re-exported: same objects, prior launcher surface)
     _prepare_windows_webview_runtime,
@@ -280,7 +281,7 @@ _quit = QuitEngineStop(LAUNCHER_STOP_GRACE_SEC)  # only an explicit Quit ends th
 # branch, for the case where the launcher, not the agent, decided the restart.
 _agent_restart_requested = threading.Event()
 _agent_exit_before_ready = threading.Event()  # the child exited before it served: the UI wait ends now
-_webview_window = None
+_webview_window, _view_renewal = None, NO_RENEWAL  # the main window; on macOS, its web view's renewal (#2791)
 # Linux-only browser-fallback flag (#56): set by _detect_headless() when no
 # pywebview GUI backend can initialize. Stays False on macOS/Windows — the
 # probe never runs there, so every `if _headless:` branch is dead code on
@@ -753,6 +754,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
             _update_server_process_record_port(proc.pid, actual_port)
             if _wait_for_server(actual_port, abort_event=_shutdown_event, proc=proc):
                 _generation_port = actual_port
+                _view_renewal.generation_ready()
             else:
                 log.warning("Agent server exited before it answered /api/health on port %d", actual_port)
 
@@ -832,8 +834,9 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT) -> None:
                         "import them — see the pip output above for the cause.",
                         MAX_CRASH_RESTARTS, CRASH_WINDOW_SEC,
                     )
-            if launcher_sources_changed(REPO_DIR, bundle_dir=_bundle_dir(), source_root=pathlib.Path(__file__).parent):
-                _exec_source_launcher(transfer_when_windowed)  # refused: this shell starts the next generation
+            due = launcher_sources_changed(REPO_DIR, bundle_dir=_bundle_dir(), source_root=pathlib.Path(__file__).parent)
+            # A due handoff execs (refused: the next generation starts here); the owner's Restart or Update renews the window
+            _view_renewal.after_restart_exit(proc.pid, due, _exec_source_launcher, transfer_when_windowed)
             continue
 
         now = time.time()
@@ -1339,7 +1342,7 @@ def main(argv=()):
     if _shutdown_event.is_set():
         return
 
-    global _webview_window
+    global _webview_window, _view_renewal
     port = _requested_server_port()  # the lifecycle loop clears the previous generation first
 
     # Headless: handlers BEFORE the lifecycle thread spawns server.py — a
@@ -1409,18 +1412,18 @@ def main(argv=()):
         return
 
     def _resolve_bridge_file_url(raw_url: str) -> str:
-        """Validate a loopback file-bridge URL, returning the resolved full URL.
-
-        Shared SSOT for both the download-to-Downloads and open-in-default-app
-        bridge methods so the loopback guard cannot drift between them.
-        """
-        full_url = urllib.parse.urljoin(f"http://127.0.0.1:{actual_port}", str(raw_url or ""))
+        """Validate a loopback file-bridge URL, returning the resolved full URL: the one guard of the download-to-Downloads
+        and open-in-default-app methods, bound to the ready generation's own port, never the startup one."""
+        endpoint = _ready_setup_endpoint()
+        if endpoint is None:
+            raise ValueError("the local Ouroboros server is not ready")
+        full_url = urllib.parse.urljoin(f"http://127.0.0.1:{endpoint[0]}", str(raw_url or ""))
         parsed = urllib.parse.urlparse(full_url)
         if parsed.scheme != "http":
             raise ValueError("file URL must be http://")
         if parsed.hostname not in {"127.0.0.1", "localhost"}:
             raise ValueError("desktop file access is limited to the local Ouroboros server")
-        if parsed.port != actual_port:
+        if parsed.port != endpoint[0]:
             raise ValueError("file URL port must match the local Ouroboros server")
         if parsed.path != "/api/files/download" and not parsed.path.startswith(("/api/extensions/", "/api/tasks/")):
             raise ValueError("file URL path must be /api/files/download, /api/extensions/<skill>/... or /api/tasks/...")
@@ -1451,7 +1454,7 @@ def main(argv=()):
         def request_panic_consciousness_start(self) -> dict:
             try:
                 return request_panic_consciousness_start(
-                    _generation_port or actual_port, self._native_confirm, _send_agent_stdin_line)
+                    _generation_port, self._native_confirm, _send_agent_stdin_line)
             except Exception as exc:
                 log.warning("Post-Panic consciousness confirmation failed: %s", exc, exc_info=True)
                 return {"submitted": False, "error": f"Native confirmation failed: {exc}"}
@@ -1571,6 +1574,7 @@ def main(argv=()):
     )
     enable_quote_menu(window, url)
     _webview_window = attach_media_permissions(background.attach(window), url)  # Persist cookies and website data (ouroboros.theme); rebuild/limits: ARCHITECTURE §3.
+    _view_renewal = main_view_renewal(window, background, _ready_setup_endpoint)
     webview.start(func=background.run, debug=False, private_mode=False,
                   menu=setup_recovery_menu(window, _ready_setup_endpoint))
 

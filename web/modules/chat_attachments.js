@@ -15,6 +15,7 @@ import { fmt, tr } from './i18n.js';
 import { apiClient, apiFetch } from './api_client.js';
 import { documentReaderKind } from './document_reader.js';
 import { SHELL_ICONS } from './page_icons.js';
+import { broughtTabValue, readTabKey, tabChanged } from './tab_state.js';
 
 // At most this many `[Attached file: …]` lines ride the message text.
 export const ATTACHMENT_PREVIEW_COUNT = 25;
@@ -273,7 +274,8 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
             <span class="attach-badge" data-attachment-id="${escapeHtmlAttr(item.id)}">
                 ${item.thumb ? `<img class="attach-thumb" src="${escapeHtmlAttr(item.thumb)}" alt="">`
                     : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path><polyline points="13 2 13 9 20 9"></polyline></svg>'}
-                <span class="attach-name" title="${escapeHtmlAttr(item.display_name)}">${escapeHtml(item.display_name)}</span>
+                <span class="attach-name" title="${escapeHtmlAttr(item.display_name)}">${escapeHtml(item.missing
+                    ? fmt('Attach again: {name}', { name: item.display_name }) : item.display_name)}</span>
                 <button class="ui-icon-button attach-remove" type="button" title="Remove" aria-label="Remove attachment ${escapeHtmlAttr(item.display_name)}" data-attachment-remove="${escapeHtmlAttr(item.id)}" ${uploading ? 'disabled aria-disabled="true"' : ''}>${SHELL_ICONS.close}</button>
             </span>
         `).join('');
@@ -296,7 +298,8 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
             showToast('Wait for the current upload to finish before changing attachments.', 'error');
             return;
         }
-        pending = pending.concat(incoming.map((file) => ({
+        const names = new Set(incoming.map((file) => file.name || 'upload'));  // attached again: its reminder has done its work
+        pending = pending.filter((item) => !(item.missing && names.has(item.display_name))).concat(incoming.map((file) => ({
             id: (globalThis.crypto && typeof crypto.randomUUID === 'function')
                 ? crypto.randomUUID()
                 : `attachment-${Date.now()}-${Math.random().toString(16).slice(2)}`,
@@ -328,6 +331,9 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
         const uploaded = [];
         setUploading(true);
         try {
+            const missing = items.find((item) => item.missing);
+            if (missing) throw new Error(fmt('“{name}” did not come along when the window was renewed. Attach it again or remove it.',
+                { name: missing.display_name }));
             for (const item of items) {
                 if (!connected()) throw new Error('Connection closed during upload. Reconnect and try again.');
                 if (item.upload) {
@@ -386,12 +392,18 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
                 if (upload) item.upload = upload;
             }
         },
-        restoreUploads(uploads) {
+        // `missing`: names of files the old page alone held, which a renewed window could not bring (window_handover.js):
+        // each is a badge to attach again or remove, and a Send asks for that instead of going without the file.
+        restoreUploads(uploads, missing = []) {
             pending = (Array.isArray(uploads) ? uploads : []).map(draftUpload).filter(Boolean)
-                .map((upload, index) => ({ id: `saved-${index}`, display_name: upload.display_name, upload }));
+                .map((upload, index) => ({ id: `saved-${index}`, display_name: upload.display_name, upload }))
+                .concat(missing.map((name, index) => ({ id: `missing-${index}`, display_name: name, missing: true })));
             if (pending.length) render();
         },
         get uploads() { return pending.flatMap(item => item.upload ? [item.upload] : []); },
+        get missing() { return pending.flatMap(item => item.missing ? [item.display_name] : []); },
+        /** The names of everything staged here without an upload the host already stores. */
+        get unsaved() { return pending.flatMap(item => item.upload ? [] : [item.display_name]); },
         destroy() { pending.forEach(revoke); pending = []; },
         get count() { return pending.length; },
         get busy() { return uploading; },
@@ -500,8 +512,8 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
     }
     const sweep = () => { for (const id of [...proven.keys()]) if (lapsed(id)) withdraw(id); };
     let unreadable = false;  // a kept copy this tab cannot read restores nothing, and says so
-    try {
-        const kept = storage && storageKey ? storage.getItem(storageKey) : null;
+    try {  // or the copies a renewed window brought that this tab's storage refused (tab_state.js)
+        const kept = storage && storageKey ? storage.getItem(storageKey) ?? broughtTabValue(storageKey) : null;
         for (const entry of kept === null ? [] : JSON.parse(kept)) {
             const frame = keptFrame(entry?.frame);
             if (frame) frames.set(String(frame.client_message_id), { frame, reply: entry.reply, views: attachmentViews(entry.views),
@@ -514,18 +526,26 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
         'This tab could not read an unsaved message it kept for a reload, so it cannot be offered again.'), 'error',
         { haptic: false });
 
+    const keptList = () => JSON.stringify([...frames.values()]
+        .map(({ frame, reply, views, ts, deliveryUnknown }) => ({ frame: keptFrame(frame), reply, views, ts,
+            ...(deliveryUnknown ? { deliveryUnknown: true } : {}) })));
+    // While the storage refuses the list, this page answers for its key (tab_state.js): a renewed window and the page's own
+    // reload take the copies as they stand now, never a list the storage kept from before.
+    let unkept = null;
     function persist() {
         if (!storage || !storageKey) return;
         try {
             if (!frames.size) storage.removeItem(storageKey);
-            else storage.setItem(storageKey, JSON.stringify([...frames.values()]
-                .map(({ frame, reply, views, ts, deliveryUnknown }) => ({ frame: keptFrame(frame), reply, views, ts,
-                    ...(deliveryUnknown ? { deliveryUnknown: true } : {}) }))));
+            else storage.setItem(storageKey, keptList());
+            unkept?.();
+            unkept = null;
         } catch {
+            unkept ||= readTabKey(storageKey, () => (frames.size ? keptList() : null));
             showToast(tr('chat.send_unconfirmed_unkept',
                 'This tab could not keep the unsaved message for a reload. Send again still works until then.'), 'error',
                 { haptic: false });
         }
+        tabChanged(storageKey);
     }
 
     function forget(id) {
@@ -760,6 +780,6 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
         get unreconciled() { return [...frames.values()].some(entry => entry.restored); },
         get count() { return [...frames.values()].filter(entry => !entry.deliveryUnknown).length; },
         /** Room teardown: this instance forgets; the tab's kept copies stay for the room's next instance. */
-        release() { frames.clear(); proven.clear(); globalThis.removeEventListener?.('ouro:panic', onPanic); },
+        release() { frames.clear(); proven.clear(); unkept?.(); unkept = null; globalThis.removeEventListener?.('ouro:panic', onPanic); },
     };
 }

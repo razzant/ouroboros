@@ -269,7 +269,7 @@ def test_task_bound_saved_skill_export_matches_detail_and_bridge_prefix(tmp_path
     launcher = pathlib.Path(__file__).resolve().parents[1] / "launcher.py"
     function = next(n for n in ast.walk(ast.parse(launcher.read_text()))
                     if isinstance(n, ast.FunctionDef) and n.name == "_resolve_bridge_file_url")
-    namespace = {"actual_port": 8000, "urllib": urllib}
+    namespace = {"_ready_setup_endpoint": lambda: (8000, None), "urllib": urllib}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(launcher), "exec"), namespace)
     assert namespace["_resolve_bridge_file_url"](url) == "http://127.0.0.1:8000" + url
     with pytest.raises(ValueError):

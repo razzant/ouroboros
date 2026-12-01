@@ -25,6 +25,7 @@ import { readSettings } from './settings_controls.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { extensionsPageOf, isDoorId, settingsPageFor } from './settings_pages.js';
 import { markView, paintStatusMark, statusMarkHtml } from './status_mark.js';
+import { readUnsaved } from './tab_state.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 // The registry pages this section opens: each registers its family when it is imported (settings_pages.js).
 import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, refreshStatus, retireMcpStatusRead } from './mcp_settings.js';
@@ -147,6 +148,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     const sectionLevels = createSectionLevels({ place: PLACE, pane, layers, shown, ctx: pageCtx, title: extensionsTitle,
         own: (path) => (VIEWS.has(path) ? { el: viewsEl } : null), onTitled: () => paintLead() });
     const { levels, top } = sectionLevels;
+    const releaseUnsaved = readUnsaved(() => sectionLevels.unsaved(), 'extensions');  // as Settings' (window_handover.js)
     const beside = () => levels.length > 0 && visible(rail);
     const rowsOnScreen = () => shown() && !document.hidden && visible(rail);
     let railShown = false;
@@ -495,6 +497,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
                 } };
         },
         destroy() {
+            releaseUnsaved();
             sectionLevels.destroy();
             disposeFade();
             offLeave?.();

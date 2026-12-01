@@ -5,6 +5,7 @@ import {
     WS, decide, decideServedPage, pageOwnedByCore, RECOVERY_HEALTHY_PROBE_LIMIT, SERVER_ANSWERS_EVENT,
     WATCHDOG_CLOSE_CODE, watchdogCloseReason,
 } from '../modules/ws.js';
+import { editsChanged, readUnsaved } from '../modules/tab_state.js';
 
 // Behavior coverage for the served-SHA reconciliation contract (netres Lane B):
 // one SSOT decision drives both the post-open refresh and the socket-down
@@ -167,6 +168,38 @@ test('first open remembers the served SHA without reloading; later opens compare
         assert.equal(env.replaced.length, 1);
         assert.match(env.replaced[0], /_ouro_reason=sha-change/);
     } finally {
+        await teardown(ws);
+    }
+});
+
+test('in the macOS shell the reload for new code waits for an editor\'s unsaved change; a foreign profile never does', async () => {
+    const env = installEnv([{ body: { sha: 'abc' } }]);
+    globalThis.window.webkit = { messageHandlers: { ouroborosWindowTab: { postMessage() {} } } };  // the shell's port
+    let editing = true;
+    const release = readUnsaved(() => editing);  // an editor's own marker (files.js, a Settings or Extensions form)
+    const ws = new WS('ws://unused');
+    try {
+        ws._refreshStateAfterOpen(false);
+        await settle();
+        env.setFetch(async () => ({ ok: true, json: async () => ({ sha: 'def' }) }));
+        ws._refreshStateAfterOpen(true);
+        await settle();
+        assert.equal(env.replaced.length, 0, 'the decision stands; the editor stays');
+        editsChanged();  // an uncertain write, a cancelled dialog: still unsaved
+        assert.equal(env.replaced.length, 0);
+        editing = false;  // a Save the server confirmed, or the owner's Discard
+        editsChanged();
+        assert.equal(env.replaced.length, 1);
+        assert.match(env.replaced[0], /_ouro_reason=sha-change/);
+        editing = true;
+        ws._refreshWindow('profile-change');
+        ws._refreshWindow('ui-source');
+        assert.equal(env.replaced.length, 3, 'a foreign profile and another interface source go at once');
+        delete globalThis.window.webkit;  // a browser keeps its own leave question
+        ws._refreshWindow('sha-change');
+        assert.equal(env.replaced.length, 4);
+    } finally {
+        release();
         await teardown(ws);
     }
 });

@@ -118,6 +118,19 @@ class PageZoom:
             self._closed = True
             self._view = self._form = None
 
+    def adopt_view(self, view: Any) -> None:
+        """macOS main thread, before a fresh view's first load (``launcher_webview_renewal``): it takes the size, and
+        later changes go to it."""
+        with self._lock:
+            if self._closed or self._kind != "cocoa":
+                return
+            self._view, factor = view, self._percent / 100
+        if factor != 1:
+            try:
+                view.setPageZoom_(factor)
+            except Exception:
+                log.warning("The fresh web view refused the window's size %.2f.", factor, exc_info=True)
+
     # -- the View menu (macOS) -------------------------------------------------------------------------------------
     def _shown(self) -> None:
         """pywebview ``shown`` (a worker thread): pywebview builds the app's menus on the main thread right after it,

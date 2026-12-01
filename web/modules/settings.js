@@ -29,6 +29,7 @@ import { extensionsPageOf, settingsPageFor } from './settings_pages.js';
 import { createSectionLevels, isVisible as visible } from './section_levels.js';
 import { HAND_WRITTEN, HOME_ROWS } from './settings_rows.js';
 import { resetSecretReveals } from './settings_secrets.js';
+import { readUnsaved } from './tab_state.js';
 // The page modules: each registers its family when it is imported (settings_pages.js).
 import './settings_ui.js';
 import './settings_accounts.js';
@@ -94,6 +95,8 @@ export function initSettings(ctx = {}) {
     const sectionLevels = createSectionLevels({ place: 'settings', pane: levelsEl, layers, shown, ctx: pageCtx,
         title: settingsTitle, onTitled: () => paintLead() });
     const { levels, top, arrive, revealRow } = sectionLevels;
+    // A renewed macOS window asks the owner about a form's unsaved words before it replaces this page (window_handover.js).
+    const releaseUnsaved = readUnsaved(() => sectionLevels.unsaved(), 'settings');
     // Landing (owner 13.11, "1. C"): from 40rem the list and an open page always stand together, never an empty pane;
     // a second press of the chosen row keeps its page when that page is on top, and returns to it from a deeper level
     // (the chosen row is the open page's own: a door from one page of the list to another chooses the other).
@@ -407,6 +410,7 @@ export function initSettings(ctx = {}) {
         disposeFade();
         disposeOverviewFade?.();
         offReconnect?.();
+        releaseUnsaved();
         sectionLevels.destroy();
         window.removeEventListener('ouro:page-shown', onPageShown);
         document.removeEventListener('visibilitychange', onVisible);

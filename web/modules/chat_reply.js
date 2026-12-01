@@ -18,6 +18,7 @@ import { afterMotion } from './motion.js';
 import { readBand } from './project_read_state.js';
 import { bindExcerptAction, clearExcerptHighlight, excerptRange, highlightExcerpt } from './chat_reply_excerpt.js';
 import { createChatSearch } from './chat_search.js';
+import { broughtTabValue, readTabKey, tabChanged } from './tab_state.js';
 import { foldHides } from './project_answer.js';
 
 export const REPLY_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"'
@@ -125,6 +126,8 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     // The room's search lands through the same reveal, leaving the keyboard in its field (chat_search.js).
     search = createChatSearch({ chatId, feed, present, onLayout: () => onDomWrite(fitSearch),
         reveal: (address, isCurrent, locate) => reveal(address, isCurrent, null, { focus: false, locate }) });
+    // A passage this tab's storage refused is kept by this page alone; a renewed window takes it from here (tab_state.js).
+    const releaseTab = storageKey ? readTabKey(storageKey, () => (staged ? JSON.stringify(staged) : null)) : () => {};
     let destroyed = false;
     // `held`: the reader's own live-edge intent while a reveal is pending (a reveal sets stick false itself).
     let revealGeneration = 0, revealing = 0, held = null;
@@ -141,6 +144,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
                 showToast(tr('chat.reply.draft_storage', 'This quote will only be kept until this tab reloads.'), 'info');
             }
         }
+        tabChanged(storageKey);
     };
 
     const rowOf = (address) => (address ? [...feed.querySelectorAll('[data-row-address]')]
@@ -411,8 +415,8 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         return button;
     }
 
-    try {
-        const saved = storage && storageKey ? storage.getItem(storageKey) : '';
+    try {  // or the quote a renewed window brought that this tab's storage refused (tab_state.js)
+        const saved = storageKey ? storage?.getItem(storageKey) ?? broughtTabValue(storageKey) : '';
         if (saved) { staged = normalizeReplyRef(JSON.parse(saved)); paint(false); }
     } catch { staged = null; }
 
@@ -631,6 +635,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         release: releaseQuoteFades,
         destroy() {
             destroyed = true;
+            releaseTab();
             clearTimeout(targetTimer);
             search.destroy();
             selection.destroy();

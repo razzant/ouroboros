@@ -8,6 +8,7 @@ import { bindSourcePickers } from './source_picker.js';
 import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
+import { editsChanged } from './tab_state.js';
 import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
@@ -1445,7 +1446,7 @@ function mountRole(container, { path, ctx }, slot, index) {
                 }
             }
         } catch (error) { outcome = { state: 'refused', effect: 'now', withheld: '', message: error?.message || String(error), code: '' }; }
-        if (landed(outcome) || outcome.state === 'changed_elsewhere' || outcome.state === 'unchanged') { dirty = false; await read(); }
+        if (landed(outcome) || outcome.state === 'changed_elsewhere' || outcome.state === 'unchanged') { dirty = false; editsChanged(); await read(); }
         setButtonBusy(button, false);
         const words = moved ? { text: moved, tone: 'warn' } : saveWords(outcome);
         say(words);
@@ -1453,7 +1454,7 @@ function mountRole(container, { path, ctx }, slot, index) {
     const onClick = (event) => {
         const hit = (selector) => event.target.closest?.(selector);
         if (hit('[data-editor-save]')) void save(hit('[data-editor-save]'));
-        else if (hit('[data-editor-discard]')) { dirty = false; void read(); }
+        else if (hit('[data-editor-discard]')) { dirty = false; editsChanged(); void read(); }
     };
     const accountCatalog = watchAccountModelCatalog(({ firstConfirmation }) =>
         editor.refreshCatalogs({ subscriptionsOnly: true, joinPending: firstConfirmation }));
@@ -1497,7 +1498,8 @@ function mountWebSearch(container, { path, ctx }) {
     const key = container.querySelector('#s-websearch-key');
     let searchKeys = {};  // the DeepSeek keys of Accounts the Key select offers
     let dirty = false;
-    let previews = 0;
+    let edits = 0;  // the owner's changes so far: a Save sends and settles only those made before its press
+    let previews = 0, reads = 0;
     const save = container.querySelector('[data-editor-save]');
     const discard = container.querySelector('[data-editor-discard]');
     const formControls = [source, model, key, save, discard].filter(Boolean);
@@ -1539,29 +1541,36 @@ function mountWebSearch(container, { path, ctx }) {
         void showPreview();
     };
     const read = async () => {
+        const mine = ++reads;
         let settings;
         try { settings = await ctx.readSettings(); } catch { settings = settingsSnapshot(); }
-        adopt(settings);
+        if (mine === reads || !asRead) adopt(settings);  // an older answer never stands over a newer read's, a Save's included
     };
     const say = (words) => setResult(container.querySelector('[data-editor-result]'), words);
-    const edited = () => { dirty = true; syncSearchKey(source, model, key, searchKeys);
+    const edited = () => { dirty = true; edits += 1; syncSearchKey(source, model, key, searchKeys);
         container.querySelector('[data-editor-discard]').hidden = false; say({}); void showPreview(); };
     const onClick = async (event) => {
         const button = event.target.closest?.('[data-editor-save]');
-        if (event.target.closest?.('[data-editor-discard]')) { dirty = false; container.querySelector('[data-editor-discard]').hidden = true; void read(); return; }
+        if (event.target.closest?.('[data-editor-discard]')) { dirty = false; editsChanged(); container.querySelector('[data-editor-discard]').hidden = true; void read(); return; }
         if (!button) return;
+        // The press is the Save: its fields, the read they began from and its edits, before anything is awaited.
+        const { backend, model: text } = selection(), sent = edits, base = asRead;
+        const wanted = { OUROBOROS_WEBSEARCH_BACKEND: backend, OUROBOROS_WEBSEARCH_MODEL: text };
+        const body = Object.fromEntries(Object.entries(wanted).filter(([key, value]) => value !== base?.[key]));
         setButtonBusy(button, true);
         let outcome;
         try {
             const fresh = await ctx.readSettings();
-            const wanted = { OUROBOROS_WEBSEARCH_BACKEND: selection().backend, OUROBOROS_WEBSEARCH_MODEL: selection().model };
-            const body = Object.fromEntries(Object.entries(wanted).filter(([key, value]) => value !== asRead?.[key]));
             outcome = await writeModelKeys('models:websearch', body, fresh, { ask: ctx.ask });
             if (landed(outcome)) asRead = wanted;  // the new baseline before the reread, for typing that reread keeps
         } catch (error) { outcome = { state: 'refused', effect: 'now', withheld: '', message: error?.message || String(error), code: '' }; }
         setButtonBusy(button, false);
-        if (landed(outcome) || outcome.state === 'unchanged') { dirty = false; container.querySelector('[data-editor-discard]').hidden = true; await read(); }
-        say(saveWords(outcome));
+        const settled = landed(outcome) || outcome.state === 'unchanged', later = sent !== edits;
+        // A change made after the press stays unsaved, with its Discard, and the reread keeps it in the fields (adopt).
+        if (settled && !later) { dirty = false; editsChanged(); container.querySelector('[data-editor-discard]').hidden = true; }
+        say(settled && later ? { text: `${landed(outcome) ? 'Earlier changes saved. ' : ''}Your latest edits are unsaved.`, tone: 'warn' }
+            : saveWords(outcome));
+        if (settled) await read();
     };
     const onShown = (event) => { if (event.detail?.path === path) void read(); };
     // Leaving DeepSeek drops only the key spelling written for it; the Key select spells the chosen one.

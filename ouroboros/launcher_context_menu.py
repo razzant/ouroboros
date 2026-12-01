@@ -203,6 +203,18 @@ def ouroReplyToQuote_(view: Any, sender: Any) -> None:  # noqa: N802 (AppKit act
         view.evaluateJavaScript_completionHandler_(_quote_script("activate", ticket), None)
 
 
+def adopt_quote_view(window: Any, view: Any, url: str) -> None:
+    """macOS main thread (``launcher_webview_renewal``): the main window's chat document moved to a fresh ``view`` at
+    ``url``, whose port may differ; a menu the old view opened offers nothing any more."""
+    global _quote_view, _quote_origin, _quote_ticket
+    if _quote_view is None:
+        return  # this window never offered the action
+    enable_quote_menu(window, url)
+    origin = getattr(window, "_quote_menu_origin", "")
+    if origin:
+        _quote_view, _quote_origin, _quote_ticket = view, origin, ""
+
+
 def _restore_cocoa(guilib: Any, window: Any) -> None:
     global _quote_view, _quote_origin
     if getattr(window, "_quote_menu_origin", None):

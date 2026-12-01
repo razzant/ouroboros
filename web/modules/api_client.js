@@ -1,12 +1,23 @@
 import './api_types.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { clearChatPreviews, documentScope, provenScope } from './chat_preview.js';
+import { writesHeld } from './tab_state.js';
+
+const READS = new Set(['GET', 'HEAD']);
 
 /**
  * Single browser-side gateway client. Keep backend calls here so UI modules
- * depend on named boundary helpers rather than raw transport details.
+ * depend on named boundary helpers rather than raw transport details. A write
+ * is not sent while the macOS shell confirms no generation of this
+ * installation at this page's address (tab_state.serverAway): it fails as a
+ * write the server refused (`saved: false`), so every editor keeps its words
+ * and says why.
  */
 export async function apiFetch(url, init = {}) {
+    if (writesHeld() && !READS.has(String(init.method || 'GET').toUpperCase())) {
+        throw Object.assign(new Error('Ouroboros is restarting, or now answers at another address, so this window did not send it. Your changes are still here.'),
+            { body: { saved: false, code: 'server_moved' } });
+    }
     return fetch(url, init);
 }
 

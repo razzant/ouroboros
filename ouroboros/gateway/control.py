@@ -867,6 +867,7 @@ def _stash_local_work_fenced(
     tx BEFORE the stash mutation (boot recovery restores a crash in between) and
     fails closed on an unexplained still-dirty tree. Returns ``(tx, None)`` on
     success or ``(None, error_response)``."""
+    import os
     import uuid as _uuid
 
     from supervisor.git_ops import git_capture
@@ -886,6 +887,7 @@ def _stash_local_work_fenced(
         "target_ref": str(plan.get("target_ref") or ""),
         "update_channel": str(plan.get("update_channel") or ""),
         "attempt_id": attempt_id,
+        "supervisor_pid": os.getpid(),  # the server generation that began this attempt (launcher_webview_renewal)
         "stash_sha": "",
         "local_work_carrier": "none",
         "requested_at": utc_now_iso(),
@@ -1366,6 +1368,7 @@ def _apply_replace_recovery_fenced(
     expected_base_sha: str,
     expected_target_sha: str,
 ) -> JSONResponse:
+    import os
     import uuid
 
     from ouroboros.store_switch import HistoryHandoff, switch_or_reset
@@ -1443,6 +1446,7 @@ def _apply_replace_recovery_fenced(
             "pre_restart_smoke": "pending",
             "pre_update_dirty_count": int(plan2.get("local_dirty_count") or 0),
             "attempt_id": uuid.uuid4().hex[:12],
+            "supervisor_pid": os.getpid(),
             "strategy": "replace",
         }
         update_progress.link(tx, keep_branch=str(payload.get("keep_branch") or ""))

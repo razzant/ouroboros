@@ -62,9 +62,14 @@ import { initOnboardingOverlay } from './modules/onboarding_overlay.js';
 import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from './modules/ui_helpers.js';
 import { bindDocumentSelectionDismissal, ordinaryPress } from './modules/selection_lifecycle.js';
 import { watchSegmentFills } from './modules/segment_fill.js';
+import { adoptWindowHandover, keepWindowHandover, reopenWindowHandover } from './modules/window_handover.js';
+import { tabChanged } from './modules/tab_state.js';
 
 // A view opened with `?observer=1` reads nothing for the owner (read_ahead.js; DESIGN "Unread"): taken before any read.
 captureObserverMode();
+// A macOS window renewed by the owner's Restart or Update takes back its tab, and a reload of that tab its room, before
+// any room reads them (#2791).
+const carriedTab = adoptWindowHandover();
 
 const state = {
     messages: [],
@@ -492,6 +497,7 @@ function syncNavigationState() {
     // Main's count and ☰'s dot follow whether Main is the room on screen, which an open or a close just changed; a
     // room's composer mounted since the last paint carries its ☰ too.
     updateUnreadBadge();
+    tabChanged();  // the room on screen is part of the tab a renewed macOS window takes back
 }
 
 // Only a lost row focus or a closing panel control without its row needs the list's keyboard home. Body focus alone
@@ -1477,6 +1483,12 @@ window.addEventListener('pagehide', (event) => {
 loadVersion();
 syncNavigationState();
 openInitialPage(showPage, state.activePage);
+// A renewed macOS window, or a reload of its own tab, opens the room it showed (#2791); until that open settles the tab's
+// record keeps naming it. The macOS shell keeps the record; nothing listens anywhere else (window_handover.js).
+let reopening = carriedTab?.room || null;
+void reopenWindowHandover(carriedTab, { openProject: openProjectPanel }).finally(() => { reopening = null; tabChanged(); });
+keepWindowHandover({ room: () => (state.activePage === 'chat' && navState.activeProjectId
+    ? { id: navState.activeProjectId, name: projectPanelTitle.textContent || '' } : reopening) });
 // A new, unconfigured profile keeps the tab's About handback through the setup reload.
 initOnboardingOverlay({ onReady: () => { void settingsControls.returnResetAbout(); } });
 

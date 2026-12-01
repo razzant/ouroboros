@@ -241,5 +241,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
 
     return { levels, top, open, closeLevels, arrive, showTop, layer, revealRow, announce, onScreen, capture, destroy,
-        indexOf: (path) => levels.findIndex((level) => level.path === path) };
+        indexOf: (path) => levels.findIndex((level) => level.path === path),
+        // Whether a level on screen or put aside keeps unsaved words (its page's own `unsaved()`).
+        unsaved: () => [...levels, ...aside.values()].some((level) => { try { return level.handle?.unsaved?.() === true; } catch { return false; } }) };
 }

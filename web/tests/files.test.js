@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { jsonPost } from '../modules/api_client.js';
 import { createLayerStack } from '../modules/layers.js';
 import { filesPageTemplate } from '../modules/files.js';
+import { editsChanged, readUnsaved, reloadWhenSaved, serverAway } from '../modules/tab_state.js';
+import { keepWindowHandover } from '../modules/window_handover.js';
+import { memoryStorage, PREVIEW_SCOPE } from './chat_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
 import { toneOf } from './helpers/button_html.js';
 
@@ -149,4 +153,88 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
     await context.deleteSelectedEntry();
     assert.deepEqual(asked.map((options) => options.danger), [true, false, true]);
     assert.doesNotMatch(source, /danger:\s*\/[^/]+\/i?\.test\(/, 'no tone guessed from a label');
+});
+
+test('a Save the server has not answered leaves the editor unsaved: typed back, refused or unanswered, no edit is lost and none is written twice', async () => {
+    // The page's own editor, its Save and its marker (files.js), over the real write gateway and the renewed window's
+    // question and reload (tab_state.js, window_handover.js). Synthetic text only; no server, page or window runs.
+    const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
+    const state = { path: '.', selectedPath: 'notes.md', selectedType: 'file', editorPath: 'notes.md', editorFilename: 'notes.md',
+        editorOriginalFilename: 'notes.md', editorOriginal: 'A', editorValue: 'A', editorDirty: false, editorWritable: true,
+        editorIsNew: false, editorSaving: false };
+    const element = () => ({ listeners: {}, children: [], value: '', setAttribute() {}, focus() {},
+        appendChild(child) { this.children.push(child); return child; }, addEventListener(type, fn) { this.listeners[type] = fn; } });
+    let editor = null;
+    const statuses = [];
+    const context = vm.createContext({
+        state, draftRevision: 0, document: { createElement: element, activeElement: {} }, release: null,
+        previewContentEl: { querySelector: (selector) => (selector === '.files-editor' ? editor : null) },
+        previewPathEl: {}, previewMetaEl: {}, saveBtn: {}, discardBtn: {}, downloadBtn: {}, openExternalBtn: {},
+        markUnsaved() {}, editsChanged, readUnsaved, jsonPost, showStatus: (text) => { statuses.push(text); },
+        metaLine: (...parts) => parts.filter(Boolean).join(' · '), formatBytes: (size) => `${size} B`, loadDirectory: async () => {},
+    });
+    for (const head of [/    function renderEditor\(content, options = \{\}\) \{[\s\S]+?\n    \}/,
+        /    function updateEditorActions\(\) \{[\s\S]+?\n    \}/, /    async function saveCurrentFile\(\) \{[\s\S]+?\n    \}/]) {
+        vm.runInContext(source.match(head)[0], context);
+    }
+    vm.runInContext(`release = ${source.match(/^    readUnsaved\(.*$/m)[0].trim()}`, context);
+    editor = context.renderEditor('A', { isNew: false }).children[0];
+    const type = (text) => { editor.value = text; editor.listeners.input(); };
+    // The write as the server's gateway answers it: held until the test lets it answer, or fail with no answer at all.
+    const posts = [], prior = globalThis.fetch;
+    let answer = null;
+    globalThis.fetch = async (_url, init = {}) => {
+        posts.push(JSON.parse(init.body).content);
+        return new Promise((resolve, reject) => { answer = { resolve, reject }; });
+    };
+    const written = { ok: true, status: 200, json: async () => ({ path: 'notes.md', name: 'notes.md', display_path: 'notes.md', size: 1 }) };
+    // The macOS shell: its port, its question once the page takes no more input, and a reload for new code.
+    const listeners = new Map();
+    const win = { webkit: { messageHandlers: { ouroborosWindowTab: { postMessage() {} } } },
+        addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener: (type) => listeners.delete(type) };
+    const doc = { querySelector: (selector) => (selector === 'meta[name="ouroboros-chat-preview-scope"]' ? { content: PREVIEW_SCOPE } : null) };
+    const stop = keepWindowHandover({ win, doc, storage: () => memoryStorage(), notify: () => null });
+    const ask = () => { const detail = { answer: '' }; listeners.get('ouro:window-unsaved')({ detail }); return detail.answer.split('\n')[0]; };
+    let reloads = 0;
+    const reload = () => { reloads += 1; };
+    try {
+        type('B');
+        assert.deepEqual([ask(), reloadWhenSaved(reload, win)], ['unsaved', true], 'an edit: the sheet asks, the reload waits');
+        // Refused before it was sent (a restart under way): the file is as it was, so typing back to it is no change.
+        serverAway(true);
+        await assert.rejects(context.saveCurrentFile(), (error) => error.body?.saved === false);
+        serverAway(false);
+        assert.deepEqual([posts, state.editorOriginal, state.editorDirty], [[], 'A', true]);
+        type('A');
+        assert.deepEqual([state.editorDirty, ask(), reloads], [false, 'clear', 1], 'clean again: the reload that waited goes');
+        // A write in flight, and the text typed back (or undone) before it answers: the file may yet hold B.
+        type('B');
+        assert.equal(reloadWhenSaved(reload, win), true);
+        const saving = context.saveCurrentFile();
+        type('A');
+        assert.deepEqual([posts, state.editorDirty, ask(), reloads], [['B'], true, 'unsaved', 1], 'never "clear" while the write may land');
+        answer.resolve(written);
+        await saving;
+        assert.deepEqual([state.editorOriginal, state.editorValue, state.editorDirty, ask(), reloads], ['B', 'A', true, 'unsaved', 1]);
+        assert.equal(statuses.at(-1), 'Saved. Newer edits are still unsaved.');
+        // The owner's Save of A gets no answer (the server restarted): either text may be the file's until a Save is confirmed.
+        const unanswered = context.saveCurrentFile();
+        answer.reject(new TypeError('Load failed'));
+        await assert.rejects(unanswered, TypeError);
+        type('B');
+        type('A');
+        assert.deepEqual([posts, state.editorOriginal, state.editorDirty, ask(), reloads], [['B', 'A'], null, true, 'unsaved', 1],
+            'nothing is written again by itself, and typing back proves nothing');
+        const confirmed = context.saveCurrentFile();
+        answer.resolve(written);
+        await confirmed;
+        assert.deepEqual([posts, state.editorOriginal, state.editorDirty, ask(), reloads, statuses.at(-1)],
+            [['B', 'A', 'A'], 'A', false, 'clear', 2, 'Saved.'], 'only the owner\'s own confirmed Save settles it');
+    } finally {
+        stop();
+        context.release();
+        serverAway(false);
+        editsChanged();
+        globalThis.fetch = prior;
+    }
 });

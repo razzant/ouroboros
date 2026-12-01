@@ -27,6 +27,7 @@ import { bindVoiceControls } from './voice_controls.js';
 import { bindConversationControls } from './conversation_controls.js';
 import { draftPlace, flySent } from './send_flight.js';
 import { createSavedDraft } from './composer_draft.js';
+import { broughtTabValue, readTabKey, tabChanged } from './tab_state.js';
 
 const CHAT_DRAFT_VERSION_KEY = 'ouro_chat_draft_version';
 const CHAT_INPUT_HISTORY_KEY = 'ouro_chat_input_history';
@@ -204,24 +205,33 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     const savedDraft = createSavedDraft({ storeKey, durable: durableDraft });
     let draftVersion = newVersion();
     let textEdits = 0;
-    let savedUploads;
-    try {
-        const kept = sessionStorage.getItem(versionKey);
+    let savedUploads, savedMissing = [];
+    try {  // or what a renewed window brought for it that this tab's storage refused (tab_state.js)
+        const kept = sessionStorage.getItem(versionKey) ?? broughtTabValue(versionKey);
         if (kept?.startsWith('{')) {
-            const { version, uploads } = JSON.parse(kept);
+            const { version, uploads, missing } = JSON.parse(kept);
             if (typeof version === 'string' && version && Array.isArray(uploads)) {
                 draftVersion = version;
                 savedUploads = uploads;
+                savedMissing = (Array.isArray(missing) ? missing : []).filter((name) => typeof name === 'string' && name);
             }
         }
     } catch {}
     function keepDraftVersion(sent = false) {
         try {
-            const uploads = attachments.uploads;
-            if (sent || uploads.length) sessionStorage.setItem(versionKey, JSON.stringify({ version: draftVersion, uploads }));
+            const { uploads, missing } = attachments;
+            if (sent || uploads.length || missing.length) sessionStorage.setItem(versionKey, JSON.stringify({ version: draftVersion,
+                uploads, ...(missing.length ? { missing } : {}) }));
             else sessionStorage.removeItem(versionKey);
         } catch {}
+        tabChanged(versionKey);
     }
+    // A renewed window brings no file bytes: what it carries of this version names the files only this page holds.
+    const releaseTab = readTabKey(versionKey, () => {
+        const { uploads, unsaved } = attachments;
+        return unsaved.length ? JSON.stringify({ version: draftVersion, uploads, missing: unsaved })
+            : sessionStorage.getItem(versionKey) ?? broughtTabValue(versionKey);
+    });
     function invalidateDraft() {
         draftVersion = newVersion();
         keepDraftVersion();
@@ -517,13 +527,13 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
 
     // Only mount reads; no other window can paint into this field.
     const restored = !input.value && !ws.foreignProfile?.() && savedDraft.restore({
-        ordinary: !replies.echoRow() && !savedUploads?.length,
+        ordinary: !replies.echoRow() && !savedUploads?.length && !savedMissing.length,
     });
     if (restored) {
         input.value = inputDraft = restored;
         resizeChatInput();
     }
-    attachments.restoreUploads(savedUploads);
+    attachments.restoreUploads(savedUploads, savedMissing);
 
     // Typing, and every change this module makes on another's behalf, keeps the recall's draft, the height and the
     // room's draft current.
@@ -618,6 +628,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         hasPendingWork: () => attachments.count > 0 || attachments.busy,
         destroy() {
             destroyed = true;
+            releaseTab();
+            savedDraft.dispose();
             handedBack?.disconnect();
             globalThis.removeEventListener?.('ouro:panic', onPanicStop);
             for (const dispose of contributed) dispose();

@@ -729,7 +729,18 @@ the words grow from a capsule to a card. "+", mic and Send ride on the last line
 The reply panel is concentric (sheet radius less 8 px), without a hairline; the text
 row has no surface. Float and focus shadows add no height (owner 20.10, 1C).
 After Quit, the same room, profile and origin restore saved draft text only;
-refused writes keep the field. Restoring never sends.
+refused writes keep the field. Restoring never sends. A macOS window renewed by the
+owner's Restart or a completed Update keeps its tab: the room on screen, its words,
+reply and passage (at a new port too, when the old page proved them unsent), and
+unsaved sends with Send again. A new port takes copies: the old port's saved text stays,
+and a later window there may show again, unsent, words sent or changed since. Files
+staged without upload return as badges to attach again, and Send asks for them. An
+unsaved Files or Settings change it can save here, asked about once the window takes
+no more input, gets one macOS sheet, after any other open one: Stay (default, Esc) or a
+fresh window without it; Quit does not wait for it. A tab too large for a fresh window to
+keep leaves the window as it is. Its own reload for new code takes the same along in the
+tab, keeping the page while the tab refuses any of it until that is taken, sent, cleared
+or confirmed. What may have stayed behind is said once.
 
 **A Send rises into the feed.** An accepted Send lifts a copy of the new bubble from
 where the draft stood, its words on the draft's, to the bubble's place in 340 ms on the
