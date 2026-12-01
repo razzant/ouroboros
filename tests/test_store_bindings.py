@@ -200,9 +200,26 @@ def test_a_scope_remembers_a_current_read_and_its_failure_never_a_display_fallba
             sb.projection(root)  # the fallback was not remembered: a strict read reads, and cannot answer
         with pytest.raises(store.StoreBusy):
             sb.projection(root)
-        assert len(waits) == 2 and waits[1] > 0, "the remembered failure is raised again without a second wait"
+        assert len(waits) == 3 and waits[1] > 0 and waits[2] > 0, "contention is transient: never remembered"
         assert sb.display(root) is held
+    waits.clear()
+    with sb.one_read(), sb.read_before(root, 0):  # read before a lock, inside a pass: contention is its answer
+        for _ in range(2):
+            with pytest.raises(store.StoreBusy):
+                sb.projection(root)  # under the lock: raised again with no store wait
+    assert waits == [0.0], waits
     monkeypatch.setattr(store, "open_store", real)
+    from tests._bindings import break_bindings, heal_bindings
+
+    break_bindings(root)  # a typed unavailability (a failed import) is definitive for the operation
+    with sb.one_read():
+        with pytest.raises(StoreMigrating):
+            sb.projection(root)
+        monkeypatch.setattr(store, "open_store", busy)
+        with pytest.raises(StoreMigrating):
+            sb.projection(root)  # remembered: raised again with no second read
+        monkeypatch.setattr(store, "open_store", real)
+    heal_bindings(root)
     with sb.one_read():
         current = sb.projection(root)
         monkeypatch.setattr(store, "open_store", busy)

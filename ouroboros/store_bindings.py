@@ -314,9 +314,9 @@ def rooms_since(root: Any, seq: Optional[int]) -> Tuple[set, list]:
 def one_read():
     """One operation over many roots or rows (a roster, the roots one message may address, one events pass) reads
     each data root's bindings once: the first current read inside is remembered with its outcome (the map, or the
-    typed error a later strict read raises again without a second wait); a display's fallback is never
-    remembered, and this context's own bind forgets the root. Nested inside another, it is that operation's (one
-    read still). Nothing outlives the outermost operation."""
+    typed unavailability a later strict read raises again without a second wait; a busy store is read again, its
+    contention transient); a display's fallback is never remembered, and this context's own bind forgets the root.
+    Nested inside another, it is that operation's (one read still). Nothing outlives the outermost operation."""
     if _ONE_READ.get() is not None:
         yield
         return
@@ -345,7 +345,7 @@ def read_before(root: Any, wait_sec: Optional[float] = None):
                 with store.acquisition_budget(wait_sec) if wait_sec is not None else contextlib.nullcontext():
                     projection(root)
             except store.StoreError:
-                pass  # remembered by the scope: the read under the lock raises it again
+                pass  # remembered, contention too: the read under the lock raises it again with no store wait
             yield
     finally:
         if token is not None:
@@ -370,8 +370,8 @@ def projection(root: Any) -> Dict[str, Any]:
     try:
         rows = _current(root, key)
     except store.StoreError as exc:
-        if scope is not None:
-            scope[key] = exc
+        if scope is not None and (None in scope or not isinstance(exc, store.StoreBusy)):
+            scope[key] = exc  # contention is transient in a pass; read before a lock it is that operation's answer
         raise
     if scope is not None:
         scope[key] = rows

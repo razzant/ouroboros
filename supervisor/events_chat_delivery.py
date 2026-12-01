@@ -619,8 +619,14 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 return False
         emit_finalization_timing(evt, getattr(ctx, "DRIVE_ROOT", None))
     except Exception as e:
+        from ouroboros.store import StoreBusy
         from supervisor.message_bus import MessageTransportError
 
+        retried = int(evt.get("_room_retries") or 0)
+        if (isinstance(e, StoreBusy) and not evt.get("delivery_id") and retried < 50
+                and getattr(ctx, "EVENT_Q", None) is not None):  # a busy room read: a later pass sends it, never a drop
+            ctx.EVENT_Q.put({**evt, "_room_retries": retried + 1})
+            return False
         failed_transport = isinstance(e, MessageTransportError)
         _defer_delivery(ctx, {**evt, "transport_failed": failed_transport})
         ctx.append_jsonl(

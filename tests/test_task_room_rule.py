@@ -222,6 +222,42 @@ def test_every_task_addressed_send_takes_its_room_now_or_is_held_never_the_produ
     assert [args[0] for args, _kwargs in sent] == [rooms["a"], 1]
 
 
+def test_a_task_addressed_send_reads_its_room_within_one_slice_and_names_contention_typed(tmp_path, monkeypatch):
+    """R2-7: the send's address read is bounded by one acquisition slice, a producer-owned required row included (it
+    used to wait the store's full wait); R2-3: contention reaches the producer as StoreBusy (it retries), a typed
+    unavailability as StoreError, and the events handler puts a row without a delivery id back for a later pass."""
+    from ouroboros import store, store_bindings
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from supervisor.events_chat_delivery import _send_message
+    from tests._bindings import break_bindings, heal_bindings
+
+    _world(tmp_path)
+    bus, sent = _bus(monkeypatch, tmp_path)
+    real, waits = store_bindings._current, []
+
+    def busy(*args, **kwargs):
+        waits.append(store.bounded_wait(store.STORE_WAIT_SEC))
+        raise store.StoreBusy("database is locked", reason="contention")
+
+    monkeypatch.setattr(store_bindings, "_current", busy)
+    with pytest.raises(store.StoreBusy):
+        bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice", require_write=True)
+    assert waits == [ACQUISITION_SLICE_SEC] and sent == []
+    requeued = []
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, send_with_budget=bus.send_with_budget,
+                          EVENT_Q=SimpleNamespace(put=requeued.append), append_jsonl=lambda *a, **k: None)
+    event = {"type": "send_message", "chat_id": 1, "task_id": "root-1", "text": "Words", "role": "system",
+             "system_type": "host_notice"}
+    assert _send_message(event, ctx) is False
+    assert [row["_room_retries"] for row in requeued] == [1] and sent == [], "put back for a later pass, never dropped"
+    monkeypatch.setattr(store_bindings, "_current", real)
+    break_bindings(tmp_path)
+    with pytest.raises(store.StoreError) as unavailable:
+        bus.send_with_budget(1, "Answer", task_id="root-1", role="system", system_type="host_notice")
+    assert not isinstance(unavailable.value, store.StoreBusy), "a definitive unavailability is no contention"
+    heal_bindings(tmp_path)
+
+
 def _busy_store(monkeypatch, busy):
     """``open_store`` raises StoreBusy while ``busy["on"]``: the store under contention."""
     from ouroboros import store
