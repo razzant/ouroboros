@@ -577,27 +577,47 @@ def _archive(root: pathlib.Path, source: pathlib.Path, sha: str) -> str:
     return target.name
 
 
-def import_legacy(root: Any) -> Dict[str, Any]:
+def boot_state(txn: Any) -> Optional[Dict[str, Any]]:
+    """The bindings' state read in the boot's own transaction (``store_import``), so a steady boot reads nothing more."""
+    return _state(txn) if _present(txn) else None
+
+
+def _no_file(path: pathlib.Path) -> bool:
+    """Proven absence only: any error but ENOENT is the import's failure (recorded), never "no file"."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def import_legacy(root: Any, *, state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The boot import (also run by the first write that creates the table): the legacy file merged in one
     transaction, then archived byte-identical, or removed when its bytes are this store's own unchanged export;
-    the older writer's ``.lock`` name removed. Before its first read of anything it records ``owed`` (pending), so
-    readers are unavailable, never empty, until it records its outcome; any failure records ``failed`` with the
-    error (readers unavailable, the file stays); a completed export this root expects back whose file is gone
-    records ``owed`` and tells the owner once. Idempotent: a death after the commit finds the receipt and only
-    finishes the move."""
+    the older writer's ``.lock`` name removed. A steady boot (receipt settled, no export, no legacy file, no return
+    expected) reads and writes nothing more (``state``: the boot transaction's own read, ``boot_state``). Otherwise,
+    before it reads the legacy file it records ``owed`` (pending), so readers are unavailable, never empty, until it
+    records its outcome; any failure records ``failed`` with the error (readers unavailable, the file stays); a
+    completed export this root expects back whose file is gone records ``owed`` and tells the owner once.
+    Idempotent: a death after the commit finds the receipt and only finishes the move."""
     from ouroboros import store
 
     root = pathlib.Path(root)
-    with store.open_store(root, write=True) as txn:
-        if not _present(txn):
-            return {"state": "unavailable", "reason": "the store predates the bindings table"}
-        state = _state(txn)
-        prior = state["import"] if isinstance(state["import"], dict) else {}
-        kept = {key: prior[key] for key in ("legacy", "merged_exports") if key in prior}
-        if prior.get("state") not in ("failed", "owed"):  # a recorded failure or debt already reads as unavailable
-            txn.set_meta(IMPORT, {**kept, "state": "owed", "reason": "import_pending", "at": utc_now_iso()})
+    if state is None:
+        with store.open_store(root, write=False) as txn:
+            if not _present(txn):
+                return {"state": "unavailable", "reason": "the store predates the bindings table"}
+            state = _state(txn)
+    prior = state["import"] if isinstance(state["import"], dict) else {}
+    kept = {key: prior[key] for key in ("legacy", "merged_exports") if key in prior}
     try:
-        return _import(root, legacy_path(root), state, prior, kept)
+        source = legacy_path(root)
+        if (prior.get("state") in ("none", "done") and state["export"] is None and _no_file(source)
+                and _expected_export(root, state) is None):
+            return dict(prior)  # steady: nothing to read, nothing to record
+        if prior.get("state") not in ("failed", "owed"):  # a recorded failure or debt already reads as unavailable
+            _record(root, {**kept, "state": "owed", "reason": "import_pending", "at": utc_now_iso()}, clear_export=False)
+        return _import(root, source, state, prior, kept)
     except Exception as exc:
         outcome = {**kept, "state": "failed", "error": f"{type(exc).__name__}: {exc}", "at": utc_now_iso()}
         _record(root, outcome, clear_export=False)

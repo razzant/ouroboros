@@ -342,7 +342,8 @@ def _prepare_startup_state(root, *, rebuild, repo_dir=None, initialize_journal=F
         from ouroboros import store_bindings
 
         try:  # before any reader: a failure is recorded in the store (bindings unavailable, never empty), the file stays
-            report["task_bindings"] = store_bindings.import_legacy(root)
+            state = report.pop("_bindings", None)  # read in the boot's own transaction when nothing changed there
+            report["task_bindings"] = store_bindings.import_legacy(root, state=state if report["status"] == "unchanged" else None)
         except Exception as exc:
             log.warning("Task bindings import did not run; it reruns at the next start", exc_info=True)
             store_bindings.record_failure(root, exc)
