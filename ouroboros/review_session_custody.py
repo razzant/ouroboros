@@ -673,12 +673,14 @@ def _refuse_past(end: Optional[float]) -> None:
                                      "never re-posted", code="continuation_window_ended")
 
 
-def full_session_text(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None) -> str:
-    return full_session_answer(gateway, run_id, detail, checkpoint=checkpoint)[0]
+def full_session_text(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None,
+                      origin: Optional[Dict[str, str]] = None) -> str:
+    return full_session_answer(gateway, run_id, detail, checkpoint=checkpoint, origin=origin)[0]
 
 
 def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None,
-                        timeout_sec: Optional[float] = None, earlier_on_record: Optional[dict] = None) -> tuple:
+                        timeout_sec: Optional[float] = None, earlier_on_record: Optional[dict] = None,
+                        origin: Optional[Dict[str, str]] = None) -> tuple:
     """``(text, earlier)``: the session's final answer from the verified FULL primary output (D7), and the earlier
     assistant output beside it as evidence, never as the answer (``session_earlier_evidence``).
 
@@ -692,7 +694,9 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
     whole, the pair returns without text for every contract, a plan's or a report's too: the earlier answer stays
     readable evidence and never becomes the reply. ``timeout_sec`` is what the caller has left; each optional read
     asks the transport for ``delegate_progress.poll_bound`` of it. If A was already observed, a reader collecting B
-    again preserves that observation, including a gap, without retrying A."""
+    again preserves that observation, including a gap, without retrying A. ``origin``, when given, is told which
+    output a returned text is (``session_transcript_source``: ``primary_output`` or ``final_summary``), as a receipt
+    that keeps the text records it."""
     from ouroboros.delegate_output import _resolve_full_primary_output, _without_earlier_output, resolve_terminal_primary
     from ouroboros.delegate_progress import poll_bound
     from ouroboros.review_verdict_extraction import pairs_with_final
@@ -728,9 +732,12 @@ def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, ch
     text = answer if paired else (
         str(primary.get("text") or "") if isinstance(primary, dict) else "" if primary is None else str(primary)
     )
+    source = "primary_output"
     if not text.strip() and not earlier:
         final_summary = detail.get("finalSummary")
-        text = final_summary if isinstance(final_summary, str) else ""
+        text, source = (final_summary if isinstance(final_summary, str) else ""), "final_summary"
+    if origin is not None and text.strip():
+        origin["session_transcript_source"] = source
     return text, earlier
 
 
@@ -896,7 +903,9 @@ def read_session_answer_checkpoint(root: Any, binding: dict) -> Optional[dict]:
     """Read the original-answer CAS, independently of parser settlement, with what its words are (``words``:
     ``answer_words`` over the delivery the manifest bound before masking and the masks it recorded; the earlier
     answer's the same way, ``earlier_answer_words``). A final kept only as its gap reads ``unavailable``. Missing is
-    None; a foreign binding, an unbound delivery, or a change no masking records raise."""
+    None; a foreign binding, an unbound delivery, or a change no masking records raise. A final ``answer_words``
+    accepted carries that delivery (``verified_answer``), which a cold receipt of this masked copy keeps to know the
+    same final again (``review_seat_outcome.owed_cold_receipt``), never as the words' identity."""
     from ouroboros.observability import read_call_payload
 
     try:
@@ -916,7 +925,9 @@ def read_session_answer_checkpoint(root: Any, binding: dict) -> Optional[dict]:
         earlier = earlier_answer_words(earlier, manifest.get("verified_earlier"), rules)
     words = answer_words(manifest.get("verified_answer"), answer["text"], _text_masks(rules)) if answer["text"].strip() else {
         "provenance": "unavailable", "reason": f"the final answer could not be read whole ({gap}), so none of its words are shown"}
-    return {**answer, **({"earlier_assistant_output": earlier} if earlier is not None else {}), "words": words}
+    bound = manifest["verified_answer"] if answer["text"].strip() else None  # accepted by ``answer_words`` above
+    return {**answer, **({"earlier_assistant_output": earlier} if earlier is not None else {}), "words": words,
+            **({"verified_answer": {k: bound.get(k) for k in ("sha256", "chars", "checked_by")}} if bound else {})}
 
 
 def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], summary: Dict[str, Any]) -> Any:
@@ -924,7 +935,8 @@ def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], su
 
     ``failure_details`` keeps the engine's own failure plus ``resumable`` and ``outcomeFacts`` (what an
     explicit continuation is offered from); ``review_partial_output`` is the run's complete primary
-    output when it is readable: retained evidence, never parsed into a verdict."""
+    output when it is readable: retained evidence, never parsed into a verdict, with which output it is
+    (``review_partial_output_source``, ``full_session_text``)."""
     from ouroboros.gateways.claudexor import run_failure_error
     from ouroboros.observability import redact_projection
 
@@ -936,7 +948,9 @@ def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], su
     if stop:
         failure.failure_details = {**dict(failure.failure_details or {}), **redact_projection(stop).value}
     try:
-        failure.review_partial_output = full_session_text(gateway, run_id, detail)
+        origin: Dict[str, str] = {}
+        failure.review_partial_output = full_session_text(gateway, run_id, detail, origin=origin)
+        failure.review_partial_output_source = origin.get("session_transcript_source", "")
     except Exception as exc:  # an unreadable output is a named gap beside the typed failure
         failure.review_partial_output_gap = f"{type(exc).__name__}: {exc}"
     return failure
