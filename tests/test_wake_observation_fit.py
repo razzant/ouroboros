@@ -726,7 +726,7 @@ def test_after_a_projected_start_the_round_boundary_keeps_or_returns_the_whole_i
         assert loop_llm_call._record_llm_call_error(error, loop_llm_call._LlmErrorContext(
             task_id=ctx.task_id, task_type="task", execution_id="wake-exec", round_id="wake-round-1",
             llm_call_id="wake-send-1", round_idx=1, attempt=0, model=ctx.active_model, request_ref=None,
-            drive_logs=ctx.drive_logs, event_queue=None, accumulated_usage=usage, transport_death_retries=0))
+            drive_logs=ctx.drive_logs, event_queue=None, accumulated_usage=usage))
         assert usage["_last_llm_retry_same_request"] is False and start_unread(registry._ctx, usage)
         previous = usage["_pending_transport_outcome"]
         assert previous["physical_attempt_id"] == "first-attempt" and not previous["attempt_end_known"]

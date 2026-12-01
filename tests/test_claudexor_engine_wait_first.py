@@ -26,7 +26,7 @@ from ouroboros import model_wait, owner_model, route_choice
 from ouroboros import usage_accounting as ua
 from ouroboros.llm import LLMClient
 from ouroboros.loop import run_llm_loop
-from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_transport import (
     TransportWaitEpisode,
     _provider_terminal_text,
@@ -297,7 +297,7 @@ def test_post_create_unknown_and_its_rejoin_keep_their_own_rails():
             usage = {"_last_llm_error_kind": "provider_outcome_unknown",
                      **({"_last_llm_failure": row} if row else {}),
                      **({"_pending_transport_outcome": pending} if pending else {}),
-                     **({TRANSPORT_DEATHS_KEY: {"round_id": "r", "count": 1}} if held else {})}
+                     **({RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"}} if held else {})}
             ctx = _ctx(usage)
             assert engine_unanswered(usage) is False
             verdicts.append((fallback_chain_allowed(ctx, "provider_outcome_unknown", None, usage),

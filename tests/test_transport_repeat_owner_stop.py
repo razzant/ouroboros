@@ -1,7 +1,6 @@
 """Cooperative Stop preserves physical custody during paced unknown recovery."""
 
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -15,8 +14,7 @@ from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 from ouroboros.task_results import write_task_result
 from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
 from tests.test_transport_death_retry import (
-    EMPTY_RESPONSE, _LedgerLLM, _ScriptedLLM, _events, _ledger, _loop_kwargs,
-    _no_chain, _primary_call, _status_failure,
+    _LedgerLLM, _events, _ledger, _loop_kwargs, _no_chain,
 )
 
 
@@ -76,7 +74,7 @@ def test_stop_arriving_in_real_backoff_keeps_only_actual_physical_attempts(
     assert [(row["state"], row["revision"]) for row in rows] == [("unresolved", 4)] * after_attempt
     assert all(row["physical_failure"] for row in rows)
     assert accounting.usage_projection(canonical)["unresolved_upper_bound_usd"] == float(after_attempt)
-    assert loop_llm_call.TRANSPORT_DEATHS_KEY not in usage
+    assert loop_llm_call.RESTORED_UNKNOWN_ROUND_KEY not in usage
     assert usage["_last_llm_retry_same_request"] is False
     assert usage["_last_llm_error_kind"] == "provider_outcome_unknown"
     assert trace["forced_finalization"]["source"] == (
@@ -127,50 +125,12 @@ def test_stale_owner_grace_control_cannot_cancel_a_repeat(tmp_path):
     assert not loop_transport.transport_repeat_stop_requested(ctx)
 
 
-def test_deadline_refusal_is_not_misattributed_to_an_unchecked_control(tmp_path):
-    def forbidden():
-        raise AssertionError("deadline already refused this wait")
-    usage = {"_last_llm_error_kind": "provider_outcome_unknown", "_last_llm_retry_same_request": True,
-             loop_llm_call.TRANSPORT_DEATHS_KEY: {"round_id": "r", "count": 1, "backoff_sec": 4.0}}
-    ctx = loop_llm_call._LlmErrorContext(task_id="t-death", task_type="task", execution_id="e",
-        round_id="r", llm_call_id="old-call", round_idx=1, attempt=0, model="fixture",
-        request_ref=None, drive_logs=tmp_path, event_queue=None, accumulated_usage=usage,
-        deadline_ts=time.time() + 1, stop_retry_check=forbidden)
-    assert loop_llm_call._stop_after_llm_error(ctx)
-    assert not _events(tmp_path, "llm_not_dispatched")
-    assert len(_events(tmp_path, "llm_retry_deadline_exhausted")) == 1
-    assert usage["_last_llm_error_kind"] == "provider_outcome_unknown"
-    assert loop_llm_call.TRANSPORT_DEATHS_KEY not in usage
-
-
-@pytest.mark.parametrize("empty", [False, True])
-def test_control_callback_does_not_change_other_transient_or_empty_retry_contracts(tmp_path, monkeypatch, empty):
-    def forbidden():
-        raise AssertionError("only a paid transport-death repeat opts into this stop check")
-    def sleep(_seconds, _deadline, **options):
-        assert options == {}
-        return True
-    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", sleep)
-    llm = _ScriptedLLM(EMPTY_RESPONSE if empty else lambda: _status_failure(503))
-    message, _cost = _primary_call(llm, tmp_path, {}, stop_retry_check=forbidden)
-    assert message["content"] == "done" and llm.calls == 2
-
-
-def test_paid_repeat_empty_peek_reuses_existing_wait_proof(tmp_path, monkeypatch):
+def test_wait_stop_check_finds_new_control_without_acknowledging_mail(tmp_path):
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="t-death", task_attempt=1, _loop_mailbox_seen_ids={"old"})
     owner_mailbox.write_owner_message(tmp_path, "seen text", "t-death", msg_id="old")
-    calls = []
-    original = owner_mailbox.drain_owner_entries
-    def read(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(owner_mailbox, "drain_owner_entries", read)
-    peek = owner_mailbox.OwnerMailboxPeek()
-    for _ in range(4):
-        assert not loop_transport.transport_repeat_stop_requested(ctx, mailbox_peek=peek)
-    assert len(calls) == 1
+    assert not loop_transport.transport_repeat_stop_requested(ctx)
     owner_mailbox.write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, "t-death", msg_id="stop", kind=owner_mailbox.KIND_FINALIZE_NOW)
-    assert loop_transport.transport_repeat_stop_requested(ctx, mailbox_peek=peek)
+    assert loop_transport.transport_repeat_stop_requested(ctx)
     assert ctx._transport_repeat_control_reason == REASON_OWNER_STOPPED_DIRECT_TURN
     assert ctx._loop_mailbox_seen_ids == {"old"}
 
