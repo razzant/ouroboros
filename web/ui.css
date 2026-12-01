@@ -697,6 +697,7 @@
     color: var(--text-primary);
     cursor: pointer;
 }
+.ui-icon-button[hidden] { display: none; }
 .ui-icon-button::before,
 .ui-icon-button > svg { grid-area: 1 / 1; }
 .ui-icon-button::before {
