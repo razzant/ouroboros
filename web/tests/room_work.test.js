@@ -1056,6 +1056,60 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
     } finally { delete document.documentElement.dataset.layout; work?.destroy(); restoreDom(prior); }
 });
 
+// A closed list folds away the way it unfolded, and its host keeps the open sheet's layer over the composer
+// (room_work.css) until the list is gone: at once where nothing moves, when its fade ends where it fades, and still
+// while it is open again (review P7; the drawn layer is measured in tests/test_room_work_browser.py, a short room).
+test('a closed list keeps its layer over the composer until its fade ends; with no motion both go at once', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    let work;
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const page = node('div', 'page', mount);
+        const header = node('div', 'chat-page-header', page);
+        const titleRow = node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+        const badge = node('span', 'status-badge online', node('div', 'app-page-actions ui-chrome-group', header));
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
+            works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
+        const surface = header.querySelector('.rw-surface');
+        const layer = () => [header.hasAttribute('data-rw-open'), surface.hidden];
+        // No element animations: closed, the list and its layer go at once.
+        trigger.click();
+        assert.deepEqual(layer(), [true, false]);
+        trigger.click();
+        assert.deepEqual(layer(), [false, true]);
+        // A fade (the stylesheet's token, an element animation that ends when told): the layer stays while the list is
+        // still drawn, and goes with it when the fade ends.
+        window.getComputedStyle = () => ({ getPropertyValue: (name) => (name === '--motion-fade' ? '180ms' : '') });
+        const fade = () => {
+            let end;
+            const fold = { cancelled: false, finished: new Promise((resolve) => { end = resolve; }), cancel() { this.cancelled = true; } };
+            surface.animate = () => fold;
+            return [fold, end];
+        };
+        const settle = () => new Promise((resolve) => setImmediate(resolve));
+        const [fold, end] = fade();
+        trigger.click();
+        trigger.click();
+        assert.deepEqual(layer(), [true, false], 'still drawn: still over the composer');
+        end();
+        await settle();
+        assert.deepEqual([...layer(), fold.cancelled], [false, true, true]);
+        // Opened again while it fades: it stops folding and keeps its layer, whenever that fade would have ended.
+        const [again, endAgain] = fade();
+        trigger.click();
+        trigger.click();
+        trigger.click();
+        assert.deepEqual([...layer(), again.cancelled], [true, false, true]);
+        endAgain();
+        await settle();
+        assert.deepEqual(layer(), [true, false]);
+    } finally { work?.destroy(); restoreDom(prior); }
+});
+
 // DESIGN "Room work status": View question takes its row's end where the row has no ⋯ (its producer says so), and the
 // list's narrow width puts it under the row's words (room_work.css work-list).
 // Which rows have their ⋯; where each View question is drawn (the row's end, or under its words in a narrow list) is

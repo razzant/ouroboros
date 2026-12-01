@@ -997,11 +997,16 @@ export function createRoomWork({
 
     // ---- behaviour
     // The list folds away the way it unfolded: closed at once (its state, its focus), it stays drawn, inert, until its
-    // motion ends; opened again meanwhile, it stops folding where it is.
+    // motion ends; opened again meanwhile, it stops folding where it is. Its host keeps the open sheet's layer over the
+    // composer (room_work.css) until then, so the fading list never slips under it.
     let folding = null;
     function foldAway() {
         const ms = motionMs('--motion-fade');
-        if (!ms || reducedMotion() || typeof surface.animate !== 'function') { surface.hidden = true; return; }
+        if (!ms || reducedMotion() || typeof surface.animate !== 'function') {
+            surface.hidden = true;
+            openHost?.removeAttribute('data-rw-open');
+            return;
+        }
         surface.inert = true;
         const fold = surface.animate(SHADE_FOLDS, { duration: ms, easing: 'ease-in', fill: 'forwards' });
         folding = fold;
@@ -1010,6 +1015,7 @@ export function createRoomWork({
             folding = null;
             surface.inert = false;
             fold.cancel();
+            if (!open) openHost?.removeAttribute('data-rw-open');
         });
     }
 
@@ -1050,7 +1056,6 @@ export function createRoomWork({
         open = false;
         closeTaskControlMenu();
         foldAway();
-        openHost?.removeAttribute('data-rw-open');
         frozen = null;
         order = [];
         expanded.clear();

@@ -1611,6 +1611,20 @@ _HIT_AT = """([x, y]) => { const hit = document.elementFromPoint(x, y);
     const el = hit?.closest('button, textarea, [role="button"], .chat-budget-pill');
     return el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : ''; }"""
 
+# While the closed list still folds: whether it is drawn and folding, whether its host keeps the open sheet's layer, and
+# what a press at this point would meet if the folding list took presses (its inertness lifted for this one look).
+_FADING_AT = """([x, y]) => {
+    const host = document.querySelector('#page-chat .chat-page-header');
+    const surface = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+    const folding = !surface.hidden && (surface.getAnimations?.() || []).some((a) => a.playState === 'running');
+    const inert = surface.inert;
+    surface.inert = false;
+    const el = document.elementFromPoint(x, y)?.closest('button, textarea, [role="button"], .chat-budget-pill');
+    surface.inert = inert;
+    return { folding, inert, layer: host.hasAttribute('data-rw-open'),
+             hit: el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : '' };
+}"""
+
 
 def bar_signs(page, root="#page-chat"):
     return page.evaluate(_BAR_SIGNS, root)
@@ -1726,11 +1740,20 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     evidence(f"room-commands-short-room-{room_ui['engine']}", short)
     assert short["over"] and short["hit"] == short["list"], short
     capture(page, "room-commands-short-room")
+    # Closed, it fades out over the composer, never under it (review P7). Its fade slowed for the look: while the list is
+    # still drawn its host keeps the open sheet's layer and the list is what lies on top at that point; when the fade
+    # has ended the layer is gone and the point is the composer's.
+    page.evaluate("() => document.documentElement.style.setProperty('--motion-fade', '1500ms')")
     page.keyboard.press("Escape")
+    fading = page.evaluate(_FADING_AT, short["point"])
+    page.evaluate("() => document.documentElement.style.removeProperty('--motion-fade')")
+    evidence(f"room-commands-short-room-fading-{room_ui['engine']}", fading)
+    assert fading["folding"] and fading["inert"] and fading["layer"] and fading["hit"] == short["list"], (short, fading)
     wait_facts(page, "main", lambda f: f["surfaceHidden"], "the short room's list closed")
     page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
         return s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
     settle_frames(page)
+    assert not page.evaluate("() => document.querySelector('#page-chat .chat-page-header').hasAttribute('data-rw-open')")
     under = page.evaluate(_HIT_AT, short["point"])
     assert under == short["under"], (short, under)
     page.set_viewport_size({"width": 390, "height": 844})
