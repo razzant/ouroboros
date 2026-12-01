@@ -1614,8 +1614,9 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
 .skills-connection-steps .btn { display: inline-flex; margin-left: var(--space-2); vertical-align: middle; text-decoration: none; }
 .skills-connection-token > label:not(.skills-starter-sr) { display: block; margin-bottom: var(--space-1); }
 .skills-connection-field { display: flex; flex-wrap: wrap; gap: var(--space-2); max-width: 520px; margin-top: var(--space-1); }
-/* Under about 300px the button moves below the field; a token longer than the field ends in an ellipsis, not a cut. */
-.skills-connection-field .ui-control { flex: 1 1 220px; min-width: 0; text-overflow: ellipsis; }
+/* Under about 300px the button moves below the field; a token longer than the field ends in an ellipsis, not a cut
+   (the shared one-line field rule, ui.css). */
+.skills-connection-field .ui-control { flex: 1 1 220px; min-width: 0; }
 .skills-connection-pair { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-3); }
 .skills-connection-qr { flex: none; width: 148px; height: 148px; overflow: hidden; border-radius: 8px; }
 .skills-connection-qr svg { display: block; width: 100%; height: 100%; }

@@ -338,12 +338,16 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         assert "versions since" in count["text"] and dot["text"] == "·" and "Checking" in check["text"], narrow
         assert not dot["shown"] and check["y"] >= count["b"] - 0.5, ("the check starts its own line, no dot ends one", narrow)
         assert overflow(page) == {"page": 0, "panel": 0}
-        # The objective is a one-line field: a cut example ends in an ellipsis; a multiline field wraps instead.
-        fields = page.evaluate("""() => { const input = document.querySelector('#setting-OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE');
-            const area = document.body.appendChild(Object.assign(document.createElement('textarea'), { className: 'ui-control' }));
-            const out = [input.tagName, getComputedStyle(input).textOverflow, getComputedStyle(area).textOverflow];
-            area.remove(); return out; }""")
-        assert fields == ["INPUT", "ellipsis", "clip"], fields
+        # The objective is a one-line field, and so is the model list's search inside its composite capsule (the field
+        # both of its homes build): a cut example or value ends in an ellipsis; a multiline field wraps instead.
+        fields = page.evaluate("""async () => { const { modelSearchField } = await import('/static/modules/model_list.js');
+            const input = document.querySelector('#setting-OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE');
+            const search = modelSearchField(document, 'evo-probe-grid');
+            const area = Object.assign(document.createElement('textarea'), { className: 'ui-control' });
+            document.body.append(search.label, area);
+            const out = [input.tagName, ...[input, search.input, area].map((n) => getComputedStyle(n).textOverflow)];
+            search.label.remove(); area.remove(); return out; }""")
+        assert fields == ["INPUT", "ellipsis", "ellipsis", "clip"], fields
         # A failure keeps the dot that parts it from Try again.
         answers["now"] = history(refresh="failed", error="RuntimeError: git cat-file failed (rc=128)")
         page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', {detail: {tab: 'evolution'}}))")
