@@ -148,16 +148,17 @@ def beyond_window_fact(host):
     unit = ("tokens by the engine's own count" if facts.basis == 'provider'
             else "units of the host's own estimate (it counts no audio)")
     status = getattr(host, '_held_status', 'completed')
-    answer = "last completed answer" if status == 'completed' else f"latest answer receipt ({status})"
+    answer = "a completed answer's receipt" if status == 'completed' else f"an answer receipt ({status})"
     known = (f" This engine's catalogue records an accepted input of {facts.accepted_input_tokens:,} tokens."
              if facts.accepted_input_tokens else "")
     # Only what the host did and what the engine reported: an engine may drop or compress early words past its window
     # (Gemini's own compression starts at its trigger), and the host is not told which.
-    return (f"A host fact for my own planning: this call's connection held {held:,} {unit} on its {answer}, past this "
-            f"engine's declared window of {window:,}. The host has cut none of its history to fit that window; whether "
-            f"the engine still keeps the earliest words past its window, or compresses them, it does not "
-            f"report.{known} This room's record keeps every word and memory_read reads it. Folding my memory into my "
-            "own shorter tellings lets a fresh connection fit.")
+    # It names the receipt it measured: the room records it at once, the wire may carry it after later receipts.
+    return (f"A host fact for my own planning: this call's connection held {held:,} {unit} on {answer} that first "
+            f"crossed this engine's declared window of {window:,}. The host has cut none of its history to fit that "
+            f"window; whether the engine still keeps the earliest words past its window, or compresses them, it does "
+            f"not report.{known} This room's record keeps every word and memory_read reads it. Folding my memory into "
+            "my own shorter tellings lets a fresh connection fit.")
 
 
 def serving_delivery_fits(host, rows, schemas):

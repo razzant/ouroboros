@@ -497,7 +497,8 @@ def test_the_beyond_window_fact_claims_only_what_the_host_did_and_the_engine_rep
     assert "removed nothing" not in fact, fact  # a replaced frame is a real removal the fact must not deny (3.10)
     # Its origin and purpose, in the mind's own voice; nothing about what the person asked (EDGEREV E1 Astra 4, Opus F5).
     assert fact.startswith("A host fact for my own planning: ") and "the person" not in fact, fact
-    assert ("last completed answer" in fact) is (status == "completed"), fact
+    receipt = "a completed answer's receipt" if status == "completed" else "an answer receipt (incomplete)"
+    assert f"{window + 1000:,} tokens by the engine's own count on {receipt} that first crossed" in fact, fact
 
 
 def test_the_retry_latch_opens_for_what_a_fresh_fit_could_use_and_only_for_that(host_world):
