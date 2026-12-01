@@ -223,6 +223,38 @@ def test_several_direct_keys_keep_unauthored_light_and_fallbacks_on_main_across_
     assert save(OPENROUTER_API_KEY="") == (main, "", "")
 
 
+@pytest.mark.parametrize("pinned", [False, True], ids=["inherited-checker", "pinned-checker"])
+@pytest.mark.parametrize("operator_main", [False, True], ids=["saved-main", "operator-main"])
+def test_a_compatible_server_keeps_unauthored_light_and_fallbacks_on_main_across_ordinary_saves(
+        install, monkeypatch, operator_main, pinned):
+    """A compatible server and no router (owner 2026-11-29): Light and Fallbacks stay unauthored and blank through an
+    unrelated Settings save, and the checker it inherits (Light, so Main) is the same one before and after it, whether
+    Main is saved or an operator's variable and whether the owner pinned the checker. Adding OpenRouter brings its
+    shipped ids, as beside several direct keys."""
+    from ouroboros.safety_config import safety_configuration
+
+    main = "openai-compatible::served-model"
+    if operator_main:
+        monkeypatch.setenv("OUROBOROS_MODEL", main)
+    _write(install, {"OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", **({} if operator_main else {"OUROBOROS_MODEL": main})})
+    if pinned:
+        pin_safety_model()
+    client = _settings_client(monkeypatch)
+    checker = lambda: safety_configuration(cfg.load_settings())[:2]  # noqa: E731
+    assert _slots(_task_start()) == (main, "", "") and checker() == (("fixture/checker" if pinned else main), False)
+    before = checker()
+
+    def save(**changes):
+        shown = client.get("/api/settings").json()
+        response = client.post("/api/settings", json={**{slot: shown[slot] for slot in SLOTS}, **changes})
+        assert response.status_code == 200, response.text
+        assert not set(SLOTS[1:]) & set(json.loads(install.read_text(encoding="utf-8")))
+        return _slots(_task_start())
+
+    assert save(TOTAL_BUDGET="25") == (main, "", "") and checker() == before
+    assert save(OPENROUTER_API_KEY="sk-or-present-key") == (main, *SHIPPED[1:])
+
+
 @pytest.mark.parametrize("key, value, runs", [
     ("OUROBOROS_MODEL", "anthropic::claude-operator-main", "anthropic::claude-operator-main"),
     ("OUROBOROS_MODEL_LIGHT", "anthropic::claude-operator-light", "anthropic::claude-operator-light"),

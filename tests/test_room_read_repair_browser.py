@@ -79,8 +79,11 @@ _HOLD_TOAST = """async (text) => {
     const { showToast } = await import('/static/modules/toast.js');
     // The page's one stack stands at the top right; this check needs a notice over the conversation's LAST lines, so the
     // stimulus lowers that stack to the reading band's lower part (its geometry is measured below, not assumed).
+    // The page places the stack itself by its inline --toast-top (toast.js `placeStack`, run on every notice, resize
+    // and motion's end beside a room's sheets), so the stimulus is a rule of its own that outranks that inline value.
     window.__heldToast = showToast(text, 'info', { ttl: 0, haptic: false, dismissLabel: 'Dismiss held notice' });
-    document.getElementById('toast-stack').style.setProperty('--toast-top', `${Math.round(innerHeight * 0.55)}px`);
+    document.head.append(Object.assign(document.createElement('style'), {
+        textContent: `#toast-stack { --toast-top: ${Math.round(innerHeight * 0.55)}px !important; }` }));
     return Boolean(window.__heldToast?.isConnected);
 }"""
 
