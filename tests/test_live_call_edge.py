@@ -78,7 +78,7 @@ def test_a_call_served_past_its_window_delivers_everything_owed_on_one_connectio
             assert [times_written(wire, text) for text in (room, words, 'started showing the screen')] == [1, 1, 1]
             assert list(wire.outputs) == ['edge-lang']
             assert refused_fits(run) == []
-            fact = "past this engine's declared window of 290,666"
+            fact = "crossed this engine's declared window of 290,666"
             assert times_written(wire, fact) == 1, 'told once per serving conversation, however many receipts'
             [told] = [event for event in wire.sent if fact in json.dumps(event)]
             assert told.get('type') == 'conversation.item.create' and '296,494' in json.dumps(told)
@@ -432,7 +432,7 @@ def test_the_beyond_window_fact_never_rides_with_what_the_engine_is_about_to_ans
                 await send(raw)
             monkeypatch.setattr(wire, 'send', recording)
             wire.prompt = run.host.model.facts.conversation_window_tokens + 5000  # the next receipt is past the window
-            fact = "past this engine's declared window"
+            fact = "crossed this engine's declared window"
             if owed:
                 wire.tool('edge-lang', 'set_call_languages', {'languages': ['ru-RU']})
             else:
@@ -461,7 +461,7 @@ def _past_the_window(run, monkeypatch):
 
 
 def _told(rows):
-    return sum("past this engine's declared window" in json.dumps(row, ensure_ascii=False) for row in rows)
+    return sum("crossed this engine's declared window" in json.dumps(row, ensure_ascii=False) for row in rows)
 
 
 @pytest.mark.parametrize('settles_under', [True, False], ids=['chain-ends-under-the-window', 'chain-ends-above'])
@@ -472,7 +472,7 @@ def test_a_crossing_during_a_tool_chain_is_recorded_at_once_and_told_once_when_i
     chain, never with a result whose answer the engine is about to speak."""
     async def scenario():
         async with stack(host_world, monkeypatch, 'openai') as run:
-            _past_the_window(run, monkeypatch)
+            high = _past_the_window(run, monkeypatch)
             wire, final, say = run.wire, 'The three synthetic tool calls have finished.', run.wire.say
 
             def final_say(words, **kwargs):
@@ -491,6 +491,9 @@ def test_a_crossing_during_a_tool_chain_is_recorded_at_once_and_told_once_when_i
             assert (_told(run.host.messages), _told(wire.sent)) == (1, 1)
             last_output = max(n for n, event in enumerate(wire.sent) if event.get('item', {}).get('type') == 'function_call_output')
             assert next(n for n, event in enumerate(wire.sent) if _told([event])) > last_output
+            # Delivered after later receipts (one of them under the window), it still names the receipt it measured.
+            [told] = [json.dumps(event, ensure_ascii=False) for event in wire.sent if _told([event])]
+            assert f"{high:,} tokens by the engine's own count on a completed answer's receipt that first crossed" in told
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
@@ -561,5 +564,30 @@ def test_an_offer_waiting_for_quiet_is_answered_before_the_fact_is_written(host_
             asked = next(n for n, e in enumerate(wire.sent) if n > offered and e.get('type') == 'response.create')
             fact = next(n for n, e in enumerate(wire.sent) if _told([e]))
             assert offered < asked < fact, (offered, asked, fact)
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
+def test_a_look_the_mind_asked_for_that_is_due_is_answered_before_the_fact_is_written(host_world, monkeypatch):
+    """E1 (E1REV2 Astra 2, her schedule): the mind asked attend to offer it a look in two seconds; the look falls due
+    while the answer whose receipt crosses the window still plays. That look is owed an answer before the silent fact:
+    the wire carries the look, its response request, then the fact."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'openai') as run:
+            wire, call = run.wire, run.call
+            cid, look = 'ask-revisit', 'This is the look you asked to be offered'
+            wire.tool(cid, 'attend', {'see': 'asked', 'look': False, 'revisit_after_s': 2})
+            await run.wait(lambda: cid in wire.outputs and not call.issued, 12)
+            _past_the_window(run, monkeypatch)
+            wire.begin()
+            await run.wait(lambda: call.response_open and call.attention.revisit_due(), 12)
+            begin = len(wire.sent)
+            wire.complete()
+            await run.wait(lambda: _told(wire.sent[begin:]) and any(look in json.dumps(e) for e in wire.sent[begin:])
+                           and any(e.get('type') == 'response.create' for e in wire.sent[begin:]), 15)
+            await run.quiet()
+            order = ['look' if look in json.dumps(e) else 'fact' if _told([e]) else 'response.create'
+                     for e in wire.sent[begin:] if look in json.dumps(e) or _told([e]) or e.get('type') == 'response.create']
+            assert order == ['look', 'response.create', 'fact'], order
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())

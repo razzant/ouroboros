@@ -278,7 +278,10 @@ class _Call:
         self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         self.resume_tool_output = None
         self.expiry_announced = False
-        if not self.resume or self.declared_anew(previous, session):
+        # A native resume whose fit selected other tools declares them in its opening (Gemini's resumed setup carries
+        # its selected tools), replacing the catalog last delivered; an unchanged selection keeps that record.
+        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
+        if not self.resume or before is not None and now is not None and before != now:
             self.delivered_catalog = None  # this connection's opening declared the catalog the engine holds now
         if not self.resume:
             self.conversation += 1  # calls an earlier conversation issued can no longer be answered natively
@@ -369,14 +372,6 @@ class _Call:
             self.session_ended.set()
             if not resumed:
                 await joined(self.finalize())
-
-    @staticmethod
-    def declared_anew(previous, session):
-        """A native resume whose fit selected other tools: its opening declares them (Gemini's resumed setup carries
-        its selected tools), so they replace the catalog the conversation was last delivered; an unchanged selection
-        keeps that record."""
-        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
-        return before is not None and now is not None and before != now
 
     @staticmethod
     def owed_calls(output):
@@ -578,11 +573,13 @@ class _Call:
 
     def tell_beyond_window(self):
         """Its one silent wire delivery, while nothing is owed an answer (a requested call, its result, an owed answer,
-        an offer awaiting one or a written ask still open would be spoken with it). Tried after each native batch and
-        from the peers worker, so an obligation that clears locally lets it go."""
+        an offer awaiting one, a look the mind asked for that is now due, or a written ask still open would be spoken
+        with it). Tried after each native batch and from the peers worker, so an obligation that clears locally lets it
+        go."""
         conversation, text = self.recorded_beyond
         if (conversation != self.conversation or self.told_beyond == conversation or self.issued or self.answer_due
-                or self.response_open or self.deferred_tool_outputs or self.room_due or self.pending_offers):
+                or self.response_open or self.deferred_tool_outputs or self.room_due or self.pending_offers
+                or self.attention.revisit_due()):
             return
         self.told_beyond = conversation
         self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
