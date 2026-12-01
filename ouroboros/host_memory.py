@@ -9,16 +9,18 @@ share. A reading carries the host reserve (``config.HOST_MEMORY_RESERVE_FRACTION
 ``reserve_bytes``; each caller keeps its decision. Only macOS's fixed physical total is cached per process.
 
 macOS: ``hw.memsize``, free + inactive + speculative pages from ``vm_stat`` (``available_bytes``), and the
-kernel's pressure level, of which only critical counts (unreadable: unknown). Non-destructive spawn admission
-bounds ``admission_available_bytes`` by ``DarwinVM.file_bounded_upper_bytes`` — ``free + min(inactive +
-speculative, file_backed)`` pages (XNU's printed ``Pages free`` already subtracts ``Pages speculative``, while
-``File-backed pages`` includes ``Pages speculative`` alongside active and inactive file pages), falling back to
-``available_bytes`` if ``File-backed pages`` is absent. This is an upper bound on room reclaimable without
-compressing anonymous pages (equal to ``available_bytes`` when ``file_backed >= inactive + speculative``, and
-including active file pages inside ``file_backed``), tight when anonymous pages fill the inactive queue;
-``process_overload`` keeps reading ``available_bytes`` so healthy multi-worker trees on small Macs are not
-stopped while compressible anonymous pages remain. ``MemorySnapshot.vm`` also carries compressor and paging
-rates for operator diagnostics. Linux: ``/proc/meminfo`` within every memory limit on this process's own cgroup
+kernel's pressure level (unreadable: unknown; critical sets ``pressure = True``). Under kernel ``warn``
+pressure (``level >= 2``), non-destructive spawn admission bounds ``admission_available_bytes`` by
+``DarwinVM.file_bounded_upper_bytes`` — ``free + min(inactive + speculative, file_backed)`` pages (XNU's
+printed ``Pages free`` already subtracts ``Pages speculative``, while ``File-backed pages`` includes ``Pages
+speculative`` alongside active and inactive file pages), falling back to ``available_bytes`` if ``File-backed
+pages`` is absent; at ``normal`` (``level == 1``) or when the level is unreadable (``None``),
+``admission_available_bytes`` stays ``None`` so ``admission_bytes == available_bytes``. ``file_bounded_upper_bytes``
+is an upper bound on room reclaimable without compressing anonymous pages (equal to ``available_bytes`` when
+``file_backed >= inactive + speculative``, and including active file pages inside ``file_backed``), tight when
+anonymous pages fill the inactive queue; ``process_overload`` keeps reading ``available_bytes`` so healthy
+multi-worker trees on small Macs are not stopped while compressible anonymous pages remain. ``MemorySnapshot.vm``
+always carries ``file_bounded_upper_bytes``, compressor occupancy and paging rates for operator diagnostics. Linux: ``/proc/meminfo`` within every memory limit on this process's own cgroup
 path, v2 and v1 alike (inside a container MemTotal and MemAvailable are the host's). Windows: ``psutil``; Job
 object and commit limits are not read. ``None`` means unknown: an unsupported platform, a failed probe, or a
 limit that exists but cannot be read.
@@ -50,7 +52,7 @@ _RATES = {"pageins": "Pageins", "swapins": "Swapins", "swapouts": "Swapouts",
 
 @dataclass(frozen=True)
 class DarwinVM:
-    """macOS ``vm_stat`` and pressure details: ``file_bounded_upper_bytes`` bounds spawn admission; rates are diagnostic."""
+    """macOS ``vm_stat`` and pressure details: ``file_bounded_upper_bytes`` bounds spawn admission at ``level >= 2``; rates are diagnostic."""
 
     page_size: int
     pages: Mapping[str, int]  # every vm_stat line by its label: pages now, or pages counted since boot
@@ -73,10 +75,12 @@ class DarwinVM:
 
         ``file_bounded_upper_bytes`` is ``(free + min(inactive + speculative, file_backed)) * page_size``: an
         upper bound on room reclaimable without compressing anonymous pages ("File-backed pages" counts active
-        file pages and speculative pages too), used for non-destructive spawn admission while ``process_overload``
-        keeps reading ``available_bytes``. Rates are per second of ``rate_interval_sec`` since ``previous``, this
-        process's earlier reading; a counter that went down (a reset or wrap) or is missing on either side has no
-        rate this interval, and no earlier reading, or one stamped later, gives no interval."""
+        file pages and speculative pages too), reported at every pressure level and engaged as
+        ``admission_available_bytes`` under kernel ``warn`` pressure (``level >= 2``) while ``normal``
+        (``level == 1``) and ``process_overload`` keep ``available_bytes``. Rates are per second of
+        ``rate_interval_sec`` since ``previous``, this process's earlier reading; a counter that went down
+        (a reset or wrap) or is missing on either side has no rate this interval, and no earlier reading, or
+        one stamped later, gives no interval."""
         page, pages = self.page_size, self.pages
         elapsed = None if previous is None or self.at <= previous.at else self.at - previous.at
 
@@ -108,7 +112,7 @@ class MemorySnapshot:
     pressure: Optional[bool] = False
     # macOS only (None elsewhere): vm_stat details and rates, outside equality.
     vm: Optional[DarwinVM] = field(default=None, compare=False)
-    # Non-destructive spawn admission's upper bound when tighter than available_bytes (macOS F_tight); None uses available_bytes.
+    # Non-destructive spawn admission's upper bound when tighter than available_bytes (macOS F_tight at level >= 2); None uses available_bytes.
     admission_available_bytes: Optional[int] = None
 
     @property
@@ -143,11 +147,12 @@ def _native_output(argv: Sequence[str]) -> str:
 
 
 def _darwin_level() -> Optional[int]:
-    """The kernel's own pressure level (1 normal, 2 warn, 4 critical), whose critical is the verdict. Free
-    + inactive + speculative barely moves under pressure: XNU keeps refilling the inactive queue with
-    anonymous pages that it then compresses. Warn is routine on a busy 8 GB Mac running a
-    healthy battery, so only critical counts. An unreadable level is None (unknown); the
-    free-memory reading still applies."""
+    """The kernel's own pressure level (1 normal, 2 warn, 4 critical). Free + inactive + speculative
+    barely moves under pressure: XNU keeps refilling the inactive queue with anonymous pages that it
+    then compresses. Only critical (``level >= 4``) sets ``pressure = True`` (warn is routine on a busy
+    8 GB Mac running a healthy battery), while warn (``level >= 2``) engages ``file_bounded_upper_bytes``
+    for non-destructive spawn admission. An unreadable level is None (unknown); ``available_bytes``
+    still applies."""
     try:
         return int(_native_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).strip())
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -243,16 +248,17 @@ def physical_memory() -> Optional[MemorySnapshot]:
             page_size = int(re.search(r"page size of (\d+) bytes", text).group(1))
             pages = {name.strip(): int(value.strip().rstrip("."))
                      for name, value in (line.split(":", 1) for line in text.splitlines()[1:] if ":" in line)}
-            # Overload supervision keeps free + inactive + speculative as available_bytes;
-            # spawn admission bounds inactive + speculative by File-backed pages so anonymous
-            # pages awaiting compression do not masquerade as room. Purgeable is inside active/inactive.
+            # Overload supervision and normal pressure (level 1 or unreadable) keep free + inactive +
+            # speculative as available_bytes; under kernel warn pressure (level >= 2), spawn admission
+            # bounds inactive + speculative by File-backed pages so anonymous pages awaiting compression
+            # do not masquerade as room. Purgeable is inside active/inactive.
             available = page_size * sum(pages[name] for name in
                                         ("Pages free", "Pages inactive", "Pages speculative"))
             level = _darwin_level()
             pressure = None if level is None else level >= 4
             vm = DarwinVM(page_size, pages, level, at)
             bound = vm.file_bounded_upper_bytes()
-            admission_available = min(total, bound) if bound is not None else None
+            admission_available = min(total, bound) if bound is not None and level is not None and level >= 2 else None
         elif sys.platform.startswith("linux"):
             fields = {name: int(value.split()[0]) * 1024 for name, value in (line.split(":", 1) for line in (
                 _LINUX_ROOT / "proc/meminfo").read_text(encoding="utf-8").splitlines())}
