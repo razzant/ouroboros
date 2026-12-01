@@ -543,7 +543,9 @@ disabled, read-only or settled, and once when held; a rejected answer keeps
 its draft. A message field grows with its text or placeholder to one cap, then
 scrolls; touch keyboards are asked for a Send label (support varies). Under a phone
 keyboard the composer caps at a quarter of the visible height, keeps a line and 60 px of
-feed; a shorter room sheds air and the capsule row, then feed. Reading back puts the keyboard
+feed; a shorter room sheds air and the capsule row, then feed. The composer never rises over the
+bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
+reply scrolls with them above the field's line. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.
@@ -724,7 +726,8 @@ reply (Replies) is its first line, and the text row with "+", the words, the mic
 Send its last. Its corner is the sheet radius, half its one-line height, and stays as
 the words grow from a capsule to a card. "+", mic and Send ride on the last line.
 The reply panel is concentric (sheet radius less 8 px), without a hairline; the text
-row has no surface. Float and focus shadows add no height (owner 20.10, 1C).
+row has no surface of its own (where a staged reply scrolls under it, it wears the field's).
+Float and focus shadows add no height (owner 20.10, 1C).
 After Quit, the same room, profile and origin restore saved draft text only;
 refused writes keep the field. Restoring never sends.
 
