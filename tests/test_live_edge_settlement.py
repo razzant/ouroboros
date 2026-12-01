@@ -927,14 +927,16 @@ def test_a_frame_waiting_at_the_write_lock_is_not_written_after_a_failed_answer(
     asyncio.run(exercise())
 
 
-def test_the_beyond_window_fact_is_told_once_and_only_after_it_is_recorded(host_world):
-    """E1 (c): the fact counts as told only once its record is in the room (a record cancelled midway is told again), and
-    a serving conversation hears it once however many batches follow; while something is owed an answer it waits."""
+def test_the_beyond_window_fact_is_recorded_once_and_told_once_on_the_wire(host_world):
+    """E1: two marks. The crossing goes into the room once per serving conversation, at once and whatever is owed (a
+    record cancelled midway is recorded again); its silent wire delivery happens once, only while nothing is owed an
+    answer: a requested call, an owed answer, or an offer waiting for quiet (EDGEREV E1 Opus F2) holds it back."""
     host = host_world.host
+    fact = "A synthetic beyond-window fact."
 
     async def exercise():
         call = _call(host)
-        host.beyond_window_fact = lambda: "A synthetic beyond-window fact."
+        host.beyond_window_fact = lambda: fact
         entered, release = asyncio.Event(), asyncio.Event()
         record = host.record_fact
 
@@ -943,19 +945,26 @@ def test_the_beyond_window_fact_is_told_once_and_only_after_it_is_recorded(host_
             await release.wait()
             await record(text)
         host.record_fact = held
-        telling = asyncio.create_task(call.tell_beyond_window())
+        recording = asyncio.create_task(call.record_beyond())
         await entered.wait()
-        telling.cancel()
-        await asyncio.gather(telling, return_exceptions=True)
-        assert call.told_beyond != call.conversation, "a cancelled record is not told"
+        recording.cancel()
+        await asyncio.gather(recording, return_exceptions=True)
+        assert call.recorded_beyond[0] != call.conversation, "a cancelled record is recorded again"
         host.record_fact = record
-        call.issued["requested-call"] = (call.conversation, 0)
-        await call.tell_beyond_window()
-        assert call.told_beyond != call.conversation, "a requested call is owed an answer: the fact waits"
-        call.issued.clear()
         before = len(host.messages)
+        call.issued["requested-call"] = (call.conversation, 0)
         for _ in range(3):
-            await call.tell_beyond_window()
-        told = [row for row in host.messages[before:] if "synthetic beyond-window fact" in str(row.get("content"))]
-        assert len(told) == 1 and call.told_beyond == call.conversation
+            await call.record_beyond()
+        assert sum(fact in str(row.get("content")) for row in host.messages[before:]) == 1, "recorded at once, once"
+        for owed in ("issued", "pending_offers", None):
+            call.issued.clear()
+            offer = {"role": "user", "content": "an offer waiting for quiet"}
+            call.pending_offers[:] = [offer] if owed == "pending_offers" else []
+            if owed == "issued":
+                call.issued["requested-call"] = (call.conversation, 0)
+            call.tell_beyond_window()
+            told = [row for row in call.pending_context_rows if fact in str(row.get("content"))]
+            assert len(told) == (0 if owed else 1) and (call.told_beyond == call.conversation) is (owed is None), owed
+        call.tell_beyond_window()
+        assert sum(fact in str(row.get("content")) for row in call.pending_context_rows) == 1, "told once on the wire"
     asyncio.run(exercise())

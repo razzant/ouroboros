@@ -65,6 +65,8 @@ async def run(host: LiveHost, *, state_dir=None):
 
 ROOM_POINTER = ("[Host fact; not owner words] New room context is in the fitted history. "
                 "You may answer, act or stay silent.")
+TOOL_POINTER = ("[Host fact; not owner words] The requested tool batch returned; its results are in the fitted "
+                "history. You may continue from them, act or stay silent; completed effects stay done.")
 
 
 class _Owed:
@@ -123,7 +125,7 @@ class _Call:
         # changes, and only after what is owed was released (release_first).
         self.failed_preparation_snapshot = self.preparing_snapshot = None
         self.release_first = False
-        self.told_beyond = None  # the conversation already told it serves past its declared window
+        self.recorded_beyond, self.told_beyond = (None, ""), None  # the crossing in the room (with its text); wire
         self.told_waiting = None  # the conversation and settings already told they wait for a fresh connection
         self.told_refusals = set()  # (conversation, code) of a refused open already told
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
@@ -422,21 +424,11 @@ class _Call:
         self.attention.revisit_at = None
         self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
 
-    @staticmethod
-    def tool_answer_pointer():
-        return {"role": "user", "content":
-            "[Host fact; not owner words] The requested tool batch returned; its results are in the fitted history. "
-            "You may continue from them, act or stay silent; completed effects stay done."}
-
-    @staticmethod
-    def room_answer_pointer():
-        return {"role": "user", "content": ROOM_POINTER}
-
     async def context_update(self, rows, *, request=False):
         # Mailbox and peer rows are already canonical on the host. Check the
         # resulting fit before adding them to this connection; a refit includes
         # them in its selected input instead. A room request stays owed past its write.
-        pointer = self.room_answer_pointer()
+        pointer = {"role": "user", "content": ROOM_POINTER}
         self.pending_offers.append(pointer)  # owns the answer before a write can yield or be cancelled
         if request:
             self.owe_room_answer(rows, pointer)
@@ -575,17 +567,26 @@ class _Call:
             self.deferred_tool_outputs or self.pending_context_rows or self.pending_offers)
         self.delivery_due.set()
 
-    async def tell_beyond_window(self):
-        """Once per serving conversation past its engine's declared window, after a whole native batch: one host fact,
-        written silently while nothing is owed an answer (a requested call, its result or an owed answer would be spoken
-        with it: it waits for the batch that settles them); recording it re-arms no fit."""
-        busy = self.issued or self.deferred_tool_outputs or self.answer_due or self.room_due
+    async def record_beyond(self):
+        """At the receipt that first shows this serving conversation past its engine's declared window: the host fact
+        goes into the room at once, whatever later receipts or the connection do; recording it re-arms no fit."""
         take = getattr(self.host, 'beyond_window_fact', None)
-        text = take() if take is not None and self.told_beyond != self.conversation and not busy else None
-        if text is None:
+        text = take() if take is not None and self.recorded_beyond[0] != self.conversation else None
+        if text is not None:
+            await self.host.record_fact(text)
+            self.recorded_beyond = (self.conversation, text)  # after the record: a cancelled one is recorded again
+
+    def tell_beyond_window(self):
+        """Its one silent wire delivery, while nothing is owed an answer (a requested call, its result, an owed answer,
+        an offer awaiting one or a written ask still open would be spoken with it). Tried after each native batch and
+        from the peers worker, so an obligation that clears locally lets it go."""
+        conversation, text = self.recorded_beyond
+        if (conversation != self.conversation or self.told_beyond == conversation or self.issued or self.answer_due
+                or self.response_open or self.deferred_tool_outputs or self.room_due or self.pending_offers):
             return
-        await self.tell(text)
-        self.told_beyond = self.conversation  # after the record: a cancelled one is told again
+        self.told_beyond = conversation
+        self.pending_context_rows.append({"role": "user", "content": "[Host fact; not owner words]\n" + text,
+                                          "_canonical": True})
         self.delivery_due.set()
 
     async def tell(self, text):
@@ -1190,6 +1191,7 @@ class _Call:
                     if self.receipts.get(response) != receipt:
                         self.host.response_done(response, **receipt)
                         self.receipts[response] = receipt
+                        await self.record_beyond()  # before a close in this batch can end the connection
                     self.active_responses.discard(response)
                     self.response_open = bool(self.active_responses) or bool(data.get("continues"))
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
@@ -1217,7 +1219,7 @@ class _Call:
             await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal
-            await self.tell_beyond_window()  # after the batch: a call it requested counts as owed
+            self.tell_beyond_window()  # after the batch: a call it requested counts as owed
 
     def engine_renewal(self, resuming, within):
         self.expiry_announced = True
@@ -1286,7 +1288,7 @@ class _Call:
         """One pointer, whichever batches owe it. With call ids it carries their answer onto this session: only a
         response begun after the adapter holds that pointer settles it. A look answered "already visible" holds no
         row: its frame was transport state of an earlier socket, so the pointer asks for it again."""
-        pointer = self.tool_answer_pointer()
+        pointer = {"role": "user", "content": TOOL_POINTER}
         offered = next((row for row in self.pending_offers if row.get("content") == pointer["content"]), None)
         if offered is None:
             self.pending_offers.append(offered := pointer)
@@ -1309,7 +1311,7 @@ class _Call:
         if pointer is None and not pending:
             pointer = next((row for row in self.pending_offers if row.get("content") == ROOM_POINTER), None)
             if pointer is None:
-                self.pending_offers.append(pointer := self.room_answer_pointer())
+                self.pending_offers.append(pointer := {"role": "user", "content": ROOM_POINTER})
         pointers = [*pending, *([pointer] if pointer is not None else [])]
         self.room_due = _Owed(self.session or self.last_session, rows=rows, pointers=pointers, room=True)
 
@@ -1323,6 +1325,7 @@ class _Call:
             await self.check_preparation()
             if self.hub.closed or self.hub.ended_by_owner:
                 return
+            self.tell_beyond_window()  # an obligation that cleared here (a retired call, a silent look) lets it go
             if self.provider_closed:
                 # The ended transport owns this resume transition. Keep any
                 # pending refit for the resumed response's quiet boundary.
