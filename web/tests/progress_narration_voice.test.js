@@ -226,7 +226,8 @@ test('the collapsed line states the terminal cause, and a clean ending keeps the
 });
 
 // Display reasoning is the model's own thinking, typed `reasoning` on its narration (owner 01.11 10:53, A): a Details
-// row whose preview tells one thought from the next, Expand holding the whole text; never the title or collapsed line.
+// row whose preview tells one thought from the next, the line's own Details holding the whole text; never the title or
+// collapsed line.
 const THOUGHT = ['I keep weighing whether the edit — a body change on an already merged change — needs a reply.',
     'It does not: **nobody asked**, the note `#42` is linked, and "quiet" means quiet.'].join('\n\n').repeat(40);
 // The flat fixture parses innerHTML without text; read the row markup the renderer built.
@@ -253,10 +254,11 @@ test('display reasoning is a Thinking row holding the whole text, never the titl
     try {
         const item = { ...view, lineKey: 'k', count: 1 };
         const open = buildTimelineItemHtml(item, { expandedLineKeys: new Set(['k']), groupId: TASK });
-        assert.ok(open.includes('quiet') && open.includes('Collapse'), 'Expand shows the reasoning itself');
+        assert.ok(open.includes('quiet') && open.includes('aria-expanded="true"') && open.includes('>Details<'),
+            'Details shows the reasoning itself, the same word open as closed');
         assert.ok(open.length > THOUGHT.length, 'and all of it');
         const closed = buildTimelineItemHtml(item, { expandedLineKeys: new Set(), groupId: TASK });
-        assert.ok(closed.includes('I keep weighing') && closed.includes('Expand'), 'a closed row shows its own opening words');
+        assert.ok(closed.includes('I keep weighing') && closed.includes('>Details<'), 'a closed row shows its own opening words');
         assert.ok(view.body.length <= 240 && closed.length < THOUGHT.length, 'and only those');
     } finally { f.close(); }
 });
