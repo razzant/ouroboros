@@ -1002,7 +1002,8 @@ Two shapes carry a tone, and they are not interchangeable:
   dot + text. Filling it would turn every inline status into a badge and make
   "connected" the loudest thing on the panel. A room's status beside its title is
   its word and status mark (the sentence's own green dot only at rest), with a caret
-  when it opens, never a filled chip.
+  when it opens (the shell's ⋯ where its bar has folded its own controls into the
+  list, §10), never a filled chip.
 - **A status chip** — `.ui-chip[data-tone]`. The full triple, because the chip
   *is* the status and has nothing else to carry it.
 
