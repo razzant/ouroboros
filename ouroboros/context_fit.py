@@ -1412,8 +1412,7 @@ def build_context_fit_plan(
             return _failed_route_evidence({**task, **getattr(route_resolver, "route_fields", {})})
 
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
-        """What the start walk reads of one route answer: reserves, the window record, the density and the request's
-        shape (its provider where it opens the custom ladder, its address where it is a local server's: the estimator)."""
+        """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         if (provider, base_url) not in sized:  # the whole request measured once per send shape, however many answers are framed
