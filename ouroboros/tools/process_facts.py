@@ -27,14 +27,18 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import logging
 import os
 import pathlib
 import shutil
+import tempfile
 import threading
 import time
 from typing import Dict
 
 from ouroboros.platform_layer import posix_signal_name
+
+log = logging.getLogger(__name__)
 
 
 def settings_environment_allowed(ctx) -> bool:
@@ -51,9 +55,10 @@ def settings_environment_allowed(ctx) -> bool:
 
 def redact_process_data(value):
     """Mask selected values at result/receipt egress, retaining typed host facts."""
-    from ouroboros.secret_masking import redact_known_values
+    from ouroboros.secret_masking import redact_known_values, redact_pem_private_keys
 
     secrets = selected_process_secrets()
+    has_pem_secret = any("-----BEGIN " in s for s in secrets)
     if isinstance(value, dict):
         # Host vocabulary/identity is not a child echo. In particular a one-char
         # selected secret must not rewrite PASS/status or receipt identity hashes.
@@ -67,7 +72,8 @@ def redact_process_data(value):
         return {key: item if key in typed else redact_process_data(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact_process_data(item) for item in value]
-    return redact_known_values(value, secrets)
+    out = redact_known_values(value, secrets)
+    return redact_pem_private_keys(out) if (has_pem_secret and isinstance(out, str)) else out
 
 
 def masked_process_text(raw):
@@ -80,15 +86,17 @@ def masked_process_text(raw):
     the final rendering included: any masking failure raises ``MaskingFailed`` and the caller withholds the output
     (``output_source_unavailable: masking_failed``) instead of showing or storing a lossy mask; host-only typed facts
     pass ``redact_process_data`` untouched."""
-    from ouroboros.secret_masking import MaskingFailed, selected_value_walk
+    from ouroboros.secret_masking import MaskingFailed, redact_pem_private_keys, selected_value_walk
     from ouroboros.utils import sanitize_tool_result_for_log
 
     text = str(raw or "")
     try:
-        walk = selected_value_walk(text, selected_process_secrets())
+        secrets = selected_process_secrets()
+        walk = selected_value_walk(text, secrets)
         if walk is None:
             return redact_process_data(sanitize_tool_result_for_log(text, strict=True))
-        return walk.finish(sanitize_tool_result_for_log(text, walk=walk, strict=True))
+        out = walk.finish(sanitize_tool_result_for_log(text, walk=walk, strict=True))
+        return redact_pem_private_keys(out) if any("-----BEGIN " in s for s in secrets) else out
     except MaskingFailed:
         raise
     except Exception as exc:  # noqa: BLE001 - fail closed: no partial text, no other leak of the failure
@@ -279,69 +287,237 @@ def _offered_read(ctx, reader, target, rows, end):
 
 
 @contextlib.contextmanager
-def process_environment_scope(ctx, name, arguments):
+def process_environment_scope(ctx, name, arguments, *, _cleanup_errors=None):
     """One current Settings selection at dispatch, shared by nested launchers."""
     from ouroboros.config import load_settings, selection_settings
     from ouroboros.shell_parse import VERIFY_RUN_KINDS
-    from ouroboros.workspace_executor import resolve_process_env, validate_process_env
+    from ouroboros.workspace_executor import executor_ref_from_ctx, resolve_process_env, validate_process_env
     from ouroboros.tools.tool_result import ToolResult
 
     prior = getattr(_process_facts_tls, "environment", None)
     old_runtime = getattr(_process_facts_tls, "runtime_provenance", None)
-    prepared, error = prior, None
-    if prior is None and name in {"run_command", "run_script", "verify_and_record"}:
-        try:
-            refs = validate_process_env(arguments.get("env_from_settings"))
-            # Settings selection still requires a canonical spelling.
-            if refs and name == "verify_and_record" and arguments.get("contract_kind") not in VERIFY_RUN_KINDS:
-                raise ValueError("env_from_settings applies only to run-kind verification")
-            if refs and not settings_environment_allowed(ctx):
-                error = ToolResult(status="blocked", code="ACCESS_BLOCKED",
-                    text="⚠️ PROCESS_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed process environment.")
-            else:
-                prepared = resolve_process_env(None, refs,
-                    settings=selection_settings(settings_reader=load_settings) if refs else None)
-        except ValueError as exc:
-            error = ToolResult(status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}")
-    _process_facts_tls.environment = prepared
-    if prior is None:
-        _process_facts_tls.runtime_provenance = None
+    prepared, error, sec_dir = prior, None, None
     try:
+        if prior is None and name in {"run_command", "run_script", "verify_and_record"}:
+            try:
+                refs = validate_process_env(arguments.get("env_from_settings"))
+                file_refs = validate_process_env(arguments.get("secret_files_from_settings"))
+                # Settings selection still requires a canonical spelling.
+                if (refs or file_refs) and name == "verify_and_record" and arguments.get("contract_kind") not in VERIFY_RUN_KINDS:
+                    label = "secret_files_from_settings" if (file_refs and not refs) else "env_from_settings"
+                    raise ValueError(f"{label} applies only to run-kind verification")
+                norm_key = (lambda k: k.upper()) if os.name == "nt" else (lambda k: k)
+                if overlap := sorted({norm_key(k) for k in refs} & {norm_key(k) for k in file_refs}):
+                    raise ValueError(f"secret_files_from_settings collides with env_from_settings on {', '.join(overlap)}")
+                if (refs or file_refs) and not settings_environment_allowed(ctx):
+                    error = ToolResult(status="blocked", code="ACCESS_BLOCKED",
+                        text="⚠️ PROCESS_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed process environment.")
+                elif file_refs and (executor := executor_ref_from_ctx(ctx)) is not None and executor.kind != "local":
+                    error = ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE",
+                        text="⚠️ SECRET_FILES_UNAVAILABLE: secret_files_from_settings requires the local executor; use env_from_settings for remote/Docker executors.")
+                elif refs or file_refs:
+                    snap = selection_settings(settings_reader=load_settings)
+                    env_map, env_secrets = resolve_process_env(None, refs, settings=snap) if refs else ({}, ())
+                    file_secrets: list[str] = []
+                    if file_refs:
+                        try:
+                            file_vals, base_file_secrets = resolve_process_env(None, file_refs, settings=snap)
+                        except ValueError as exc:
+                            raise ValueError(str(exc).replace("env_from_settings:", "secret_files_from_settings:", 1)) from None
+                        sec_dir = tempfile.mkdtemp(prefix="ouroboros-secret-")
+                        try:
+                            os.chmod(sec_dir, 0o700)
+                        except OSError:
+                            pass
+                        env_map = dict(env_map)
+                        for idx, (env_name, secret_val) in enumerate(file_vals.items()):
+                            if secret_val.lstrip().startswith("-----BEGIN "):
+                                disk_val = secret_val.replace("\r\n", "\n").replace("\r", "\n")
+                                if not disk_val.endswith("\n"):
+                                    disk_val += "\n"
+                            else:
+                                disk_val = secret_val
+                            fpath = os.path.join(sec_dir, f"secret_{idx}")
+                            fd = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            try:
+                                handle = os.fdopen(fd, "wb")
+                            except BaseException:
+                                os.close(fd)
+                                raise
+                            with handle:
+                                handle.write(disk_val.encode("utf-8"))
+                            env_map[env_name] = fpath
+                        for val in dict.fromkeys((*base_file_secrets, *(v for v in file_vals.values() if "-----BEGIN " in v))):
+                            if val:
+                                file_secrets.append(val)
+                            stripped = val.strip()
+                            if len(stripped) >= 6 and stripped != val:
+                                file_secrets.append(stripped)
+                    prepared = (env_map, tuple(dict.fromkeys((*env_secrets, *file_secrets))))
+                else:
+                    prepared = resolve_process_env(None, {}, settings=None)
+            except ValueError as exc:
+                error = ToolResult(status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc}")
+            except OSError as exc:
+                error = ToolResult(status="error", code="TOOL_ERROR", text=f"⚠️ SECRET_FILE_ERROR: {type(exc).__name__}: {exc}")
+        _process_facts_tls.environment = prepared
+        if prior is None:
+            _process_facts_tls.runtime_provenance = None
         yield error
     finally:
         _process_facts_tls.environment = prior
         _process_facts_tls.runtime_provenance = old_runtime
+        if sec_dir:
+            try:
+                _remove_secret_dir(sec_dir)
+            except (OSError, RecursionError) as exc:
+                log.error(
+                    "Failed to remove temporary secret directory %s (%s)",
+                    os.path.basename(sec_dir), type(exc).__name__,
+                )
+                if isinstance(_cleanup_errors, list):
+                    _cleanup_errors.append(type(exc).__name__)
+
+
+def _open_dir_nofollow(path: str, *, dir_fd: int | None = None) -> int | None:
+    """Open a real directory (recovering mode 000) relative to ``dir_fd`` without ever following symlinks."""
+    import stat
+
+    base_flags = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    open_kw = {"dir_fd": dir_fd} if dir_fd is not None else {}
+    try:
+        return os.open(path, os.O_RDONLY | base_flags, **open_kw)
+    except PermissionError:
+        o_path = getattr(os, "O_PATH", 0)
+        if o_path:
+            try:
+                pfd = os.open(path, o_path | base_flags, **open_kw)
+            except (OSError, NotImplementedError):
+                return None
+            try:
+                os.chmod(f"/proc/self/fd/{pfd}", 0o700)
+            except (OSError, NotImplementedError):
+                return None
+            finally:
+                os.close(pfd)
+            try:
+                return os.open(path, os.O_RDONLY | base_flags, **open_kw)
+            except (OSError, NotImplementedError):
+                return None
+        if os.chmod in os.supports_follow_symlinks:
+            try:
+                if stat.S_ISDIR(os.lstat(path, **open_kw).st_mode):
+                    os.chmod(path, 0o700, follow_symlinks=False, **open_kw)
+                    return os.open(path, os.O_RDONLY | base_flags, **open_kw)
+            except (OSError, NotImplementedError):
+                return None
+        return None
+    except OSError:
+        return None
+
+
+def _unlock_tree_fd(fd: int) -> None:
+    """Recursively restore 0700 on real directories anchored to ``fd`` (no ancestor-symlink race)."""
+    import stat
+
+    with contextlib.suppress(OSError):
+        os.fchmod(fd, 0o700)
+    try:
+        entries = os.listdir(fd)
+    except OSError:
+        return
+    for name in entries:
+        try:
+            st = os.lstat(name, dir_fd=fd)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        child_fd = _open_dir_nofollow(name, dir_fd=fd)
+        if child_fd is None:
+            continue
+        try:
+            _unlock_tree_fd(child_fd)
+        finally:
+            os.close(child_fd)
+
+
+def _remove_secret_dir(sec_dir: str) -> None:
+    """Remove temporary secret directory, recovering read-only/000 permissions via retained dir_fds."""
+    try:
+        shutil.rmtree(sec_dir)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        if os.name == "nt":
+            if not os.path.islink(sec_dir):
+                with contextlib.suppress(OSError):
+                    os.chmod(sec_dir, 0o700)
+            for root, dirs, files in os.walk(sec_dir, followlinks=False):
+                for item in (*dirs, *files):
+                    fpath = os.path.join(root, item)
+                    if not os.path.islink(fpath):
+                        with contextlib.suppress(OSError):
+                            os.chmod(fpath, 0o700)
+        else:
+            root_fd = _open_dir_nofollow(sec_dir)
+            if root_fd is not None:
+                try:
+                    _unlock_tree_fd(root_fd)
+                finally:
+                    os.close(root_fd)
+        try:
+            shutil.rmtree(sec_dir)
+        except FileNotFoundError:
+            return
+
+
+def attach_secret_cleanup_note(outcome, cleanup_errors):
+    """Append a non-secret warning when temporary secret directory deletion failed."""
+    if not cleanup_errors:
+        return outcome
+    from ouroboros.tools.tool_result import ToolResult, _replace_tool_result
+
+    note = f"\n\n⚠️ SECRET_FILE_CLEANUP_FAILED: could not remove temporary secret directory ({cleanup_errors[0]})."
+    return _replace_tool_result(outcome, text=outcome.text + note) if isinstance(outcome, ToolResult) else str(outcome) + note
 
 
 def process_environment_tool(handler):
     """Also support direct helpers; mask before the registry persists results."""
     @functools.wraps(handler)
     def invoke(ctx, *args, **kwargs):
-        from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, _published_tool_result, _replace_tool_result
+        from ouroboros.tools.tool_result import (
+            ToolResult, _publish_tool_result, _published_tool_result, _replace_tool_result, append_published_text,
+        )
 
         name = {"_run_shell": "run_command", "_run_script": "run_script", "_verify_and_record": "verify_and_record"}[handler.__name__]
         arguments = dict(kwargs)
         if name == "verify_and_record" and args:
             arguments.setdefault("contract_kind", args[0])
-        with process_environment_scope(ctx, name, arguments) as error:
+        cleanup_errors: list[str] = []
+        with process_environment_scope(ctx, name, arguments, _cleanup_errors=cleanup_errors) as error:
             if error is not None:
-                return _publish_tool_result(ctx, _replace_tool_result(
+                text = _publish_tool_result(ctx, _replace_tool_result(
                     error, meta_updates={"operation_outcome": "completed_no_effect"}))
-            try:
-                result = handler(ctx, *args, **kwargs)
-            except Exception as exc:
-                if getattr(_process_facts_tls, "environment", (None, ()))[1]:
-                    raise RuntimeError(redact_process_data(str(exc))) from None
-                raise
-            published = _published_tool_result(ctx, None)
-            text = redact_process_data(result)
-            provenance = getattr(_process_facts_tls, "runtime_provenance", None)
-            if provenance and name != "run_script":
-                text += "\n\nRuntime selection: " + json.dumps(provenance, ensure_ascii=False, sort_keys=True)
-            if isinstance(published, ToolResult) and published.text == result:
-                text = _publish_tool_result(ctx, _replace_tool_result(published, text=text,
-                    meta_updates=redact_process_data(dict(published.meta))))
-            return text
+            else:
+                try:
+                    result = handler(ctx, *args, **kwargs)
+                except Exception as exc:
+                    if getattr(_process_facts_tls, "environment", (None, ()))[1]:
+                        raise RuntimeError(redact_process_data(str(exc))) from None
+                    raise
+                published = _published_tool_result(ctx, None)
+                text = redact_process_data(result)
+                provenance = getattr(_process_facts_tls, "runtime_provenance", None)
+                if provenance and name != "run_script":
+                    text += "\n\nRuntime selection: " + json.dumps(provenance, ensure_ascii=False, sort_keys=True)
+                if isinstance(published, ToolResult) and published.text == result:
+                    text = _publish_tool_result(ctx, _replace_tool_result(published, text=text,
+                        meta_updates=redact_process_data(dict(published.meta))))
+        if cleanup_errors:
+            note = f"\n\n⚠️ SECRET_FILE_CLEANUP_FAILED: could not remove temporary secret directory ({cleanup_errors[0]})."
+            text = append_published_text(ctx, text, note)
+        return text
     return invoke
 
 

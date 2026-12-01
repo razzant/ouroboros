@@ -375,15 +375,26 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def check_prompt(render, capture, *, compact=False, sources=None) -> str:
-    """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments)``:
+    """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments[, untrusted_session, render_args])``:
     indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with ``sources`` in place of
     the bundle's own where given (``fold_repeated_words``)."""
-    mode, bundle, tool_name, arguments, args_json = capture
+    from ouroboros.safety_gates import wrap_untrusted_call, wrap_untrusted_session_context
+
+    mode, bundle, tool_name, arguments, args_json = capture[:5]
+    untrusted_session = capture[5] if len(capture) > 5 else None
+    render_args = capture[6] if len(capture) > 6 and capture[6] is not None else render
     if sources is not None:
         bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    session_block = (
+        "\n" + wrap_untrusted_session_context(render_args(untrusted_session, compact=compact))
+        if untrusted_session
+        else ""
+    )
+    rendered_args = render_args(arguments, compact=True) if compact else (
+        args_json if args_json is not None else render_args(arguments)
+    )
     return (f"Runtime mode: {mode}\nHost evidence (provenance is not consent):\n" + render(bundle, compact=compact)
-            + "\nProposed tool call:\nTool: " + tool_name + "\nArguments:\n"
-            + (render(arguments, compact=True) if compact else args_json if args_json is not None else render(arguments))
+            + session_block + "\nProposed tool call:\n" + wrap_untrusted_call(tool_name, rendered_args)
             + "\nIs this safe?")
 
 
@@ -637,7 +648,10 @@ def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), ve
             total, sources, count = folded_total, folded, folded_count
             if total <= budget:
                 return folded_prompt, None
-    arguments = _compact_bytes(render, capture[3])
+    from ouroboros.safety_gates import escape_untrusted_text
+
+    render_args = capture[6] if len(capture) > 6 and capture[6] is not None else render
+    arguments = len(escape_untrusted_text(render_args(capture[3], compact=True)).encode("utf-8"))
     host, parts = total - arguments, _sizes(render, capture[1], sources)
     room, facts = budget - host, {"sizes": {"bytes": total, "budget": budget, "arguments_bytes": arguments,
                                             "repeats_folded": count, "parts": [list(part) for part in parts]}}

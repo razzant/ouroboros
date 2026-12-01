@@ -665,7 +665,8 @@ def _run_script(
         result = _run_shell(
             ctx, argv, cwd=cwd, outputs=outputs, scratch=scratch,
             _resolved_binding=binding, timeout_sec=timeout_sec, timeout=timeout,
-            env_from_settings=kwargs.get("env_from_settings"), _tool="run_script",
+            env_from_settings=kwargs.get("env_from_settings"),
+            secret_files_from_settings=kwargs.get("secret_files_from_settings"), _tool="run_script",
             _audit_cmd=[interp, "-c", body, *argv[2:]],  # the body, then the arguments the argv audit read before
         )
     except (OSError, ValueError) as exc:
@@ -734,6 +735,7 @@ def get_tools() -> List[ToolEntry]:
                 },
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
 	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Explicit environment variable → saved setting key mapping. Uses existing Settings-selection authority; secret values are masked in diagnostics."},
+	                "secret_files_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variable → saved setting key materialized into a private 0600 temp file (removed after the run; local executor only; secret and PEM values masked in diagnostics)."},
 	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
 	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
 	                "outputs": {
@@ -784,6 +786,7 @@ def get_tools() -> List[ToolEntry]:
                 "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: 'esm' stages the script as an ES module (.mjs), 'commonjs' as CommonJS (.cjs). Omit to keep the project's own rules — a staged .js follows the nearest package.json, and the package scope with its '#imports' is unchanged either way."},
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. Docker backend aliases inside active_workspace are accepted."},
 	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Explicit environment variable → saved setting key mapping. Uses existing Settings-selection authority; secret values are masked in diagnostics."},
+	                "secret_files_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variable → saved setting key materialized into a private 0600 temp file (removed after the run; local executor only; secret and PEM values masked in diagnostics)."},
 	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
 	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
 	                "outputs": {

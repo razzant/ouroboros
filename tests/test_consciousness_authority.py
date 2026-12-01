@@ -255,7 +255,10 @@ def test_a_repo_path_reached_through_user_files_is_still_light_blocked(tmp_path,
     assert expected in result, (level, result[:300])
     assert not target.exists()
     if level == "act":
-        # The same root still writes a genuine user file outside the repo.
+        from tests._safety_fixtures import disable_safety
+
+        # The same root still writes a genuine user file outside the repo (offline test: no safety LLM).
+        disable_safety(monkeypatch)
         assert "OK: wrote" in reg.execute(
             "write_file", {"root": "user_files", "path": "notes.txt", "content": "kept\n"})
 

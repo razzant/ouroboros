@@ -880,6 +880,9 @@ def test_pro_mode_protected_edit_announces_itself(tmp_path, monkeypatch, tool):
     git._repo_write and _str_replace_editor both append it, so a repo-write tool
     that stays silent makes a protected edit look like an ordinary one.
     """
+    from tests._safety_fixtures import disable_safety
+
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
 
     reg, repo = _guard_registry(tmp_path)

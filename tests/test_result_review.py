@@ -2486,6 +2486,7 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
         return copy_file_to_task_artifacts(call_ctx, target, kind=kind)
 
     with monkeypatch.context() as mp:
+        mp.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
         mp.setattr(core_tools, "copy_file_to_task_artifacts", flaky_capture)
         capture_partial = _native_write(ctx, "write_file", {
             "root": "user_files",

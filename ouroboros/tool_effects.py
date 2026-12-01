@@ -9,7 +9,7 @@ uses, never from the mutable skill folder; the loader's descriptor carries it
 from its handler's own registry read (``bound_declaration``), and the call's
 result keeps it (``retained_declaration``), so a later publication never
 redescribes a bound or executed call. An MCP tool is a declared read
-when the configured server's catalog marks it ``readOnlyHint: true``;
+when the configured server's catalog marks it ``readOnlyHint: true`` without ``destructiveHint: true``;
 otherwise it is ``write`` with ``declared=False``. Two widenings follow and
 are disclosed: a server that lies about a write runs it unchecked, and
 Advises may call such tools. A mixed tool (one tool that reads or writes
@@ -114,7 +114,8 @@ _MCP_LOCK = threading.Lock()
 
 
 def record_mcp_annotations(server_id: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Replace one server's discovery hints; ``readOnlyHint: true`` makes its tool a declared read.
+    """Replace one server's discovery hints; ``readOnlyHint: true`` makes its tool a declared read
+    only when ``destructiveHint`` is not ``true`` (contradictory hints stay ``write``).
 
     One small entry per tool, replaced on catalog adoption; process exit removes
     the cache. Only the four protocol booleans are retained. The adopter ignores
@@ -325,7 +326,7 @@ def effect_of(name: str, *, ext_tool: Any = None, is_mcp: bool = False, ctx: Any
     if is_mcp or name.startswith("mcp_"):
         with _MCP_LOCK:
             hints = next((dict(rows[name]) for rows in _MCP_ANNOTATIONS.values() if name in rows), {})
-        read = hints.get("readOnlyHint") is True
+        read = hints.get("readOnlyHint") is True and hints.get("destructiveHint") is not True
         return ToolEffect(effect=EFFECT_READ if read else EFFECT_WRITE, declared=read, source="mcp", annotations=hints)
     if ext_tool is None and not parse_extension_surface_name(name):
         return BUILTIN

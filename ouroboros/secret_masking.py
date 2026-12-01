@@ -9,6 +9,7 @@ diagnostic projections; file-tool results preserve their source content.
 
 from __future__ import annotations
 
+import base64
 import bisect
 import json
 import re
@@ -62,16 +63,15 @@ def is_custom_secret_setting_key(key: Any, *, known_setting_keys: Collection[str
     )
 
 
-def installation_secret_bytes():
-    """Each configured secret beside its own setting name, as the settings file writes it (``"NAME": "value"``,
-    also compact, ASCII-escaped, or quoted inside a JSON string): a copy of that file, or of its connection or MCP
-    section, carries these bytes, while a report that only mentions a value (a local server's key may be
-    ``ollama``) does not. Other forms (an env line, a printed bare value) are not a copy of the file."""
+def _configured_secret_pairs(*, strict: bool) -> set[Tuple[str, str]]:
+    """Collect configured ``(name, value)`` secret pairs from Settings, typed connections, and MCP servers."""
     from ouroboros.config import SETTINGS_DEFAULTS, load_settings
     from ouroboros.gateway.secret_rows import typed_connection_secret_fields
     from ouroboros.utils import is_credential_header_name
 
-    settings = load_settings(strict=True)
+    settings = load_settings(strict=strict)
+    if not isinstance(settings, dict):
+        return set()
     pairs = {(k, v) for k, v in settings.items() if isinstance(v, str) and (
         k in MASKED_SECRET_SETTING_KEYS or is_custom_secret_setting_key(k, known_setting_keys=SETTINGS_DEFAULTS))}
     pairs.update(typed_connection_secret_fields(settings.get("OUROBOROS_CONNECTIONS")))
@@ -88,6 +88,76 @@ def installation_secret_bytes():
         url = str(server.get("url") or "")
         if url != mask_mcp_url(url):
             pairs.add(("url", url))
+    return pairs
+
+
+_NON_SECRET_LOCAL_PLACEHOLDERS = frozenset({
+    "ollama", "lmstudio", "lm-studio", "vllm", "local", "localhost",
+    "not-needed", "none", "empty", "dummy", "default", "placeholder", "changeme",
+})
+_PAT_USERNAME_SENTINEL_PASSWORDS = frozenset({
+    "x-oauth-basic", "x-access-token", "oauth2", "token", "blank",
+})
+
+
+def configured_secret_values(*, min_len: int = 6) -> Tuple[str, ...]:
+    """Best-effort snapshot of configured secret values for checker/diagnostic redaction.
+
+    Shares the exact secret inventory with ``installation_secret_bytes`` (top-level secrets,
+    ``OUROBOROS_CONNECTIONS`` typed fields, MCP ``auth_token``/credential headers, and MCP URL
+    credentials including percent-decoded forms), while skipping local stub tokens like
+    ``ollama`` so bare substring masking never blinds the Supervisor.
+    """
+    from urllib.parse import unquote
+
+    try:
+        pairs = _configured_secret_pairs(strict=False)
+    except Exception:
+        return ()
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        stripped = raw.strip()
+        if len(stripped) < min_len or stripped == CONFIGURED_SECRET_PLACEHOLDER:
+            return
+        if stripped.lower() in _NON_SECRET_LOCAL_PLACEHOLDERS:
+            return
+        values.add(raw)
+
+    values: set[str] = set()
+    for key, val in pairs:
+        if not isinstance(val, str):
+            continue
+        stripped = val.strip()
+        if not stripped or stripped == CONFIGURED_SECRET_PLACEHOLDER:
+            continue
+        if key == "url":
+            try:
+                parsed = urlsplit(val)
+                # Redact password; also redact username when password is absent or a PAT sentinel (e.g. x-oauth-basic).
+                creds = []
+                if parsed.password:
+                    creds.append(parsed.password)
+                if parsed.username and (not parsed.password or parsed.password.lower() in _PAT_USERNAME_SENTINEL_PASSWORDS):
+                    creds.append(parsed.username)
+                for cred in creds:
+                    _add(cred)
+                    _add(unquote(cred))
+            except ValueError:
+                pass
+            _add(val)
+        else:
+            _add(val)
+    return tuple(sorted(values))
+
+
+def installation_secret_bytes():
+    """Each configured secret beside its own setting name, as the settings file writes it (``"NAME": "value"``,
+    also compact, ASCII-escaped, or quoted inside a JSON string): a copy of that file, or of its connection or MCP
+    section, carries these bytes, while a report that only mentions a value (a local server's key may be
+    ``ollama``) does not. Other forms (an env line, a printed bare value) are not a copy of the file."""
+    pairs = _configured_secret_pairs(strict=True)
     written = {json.dumps(k, ensure_ascii=ascii_only) + separator + json.dumps(v, ensure_ascii=ascii_only)
                for k, v in pairs if v.strip() and v != CONFIGURED_SECRET_PLACEHOLDER
                for ascii_only in (False, True) for separator in (": ", ":")}
@@ -392,7 +462,7 @@ SECRET_TOKEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("ouroboros_invite", re.compile(OUROBOROS_INVITE_PATTERN)),
     (
         "url_credentials",
-        re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/@\s:]+):([^/@\s]+)@"),
+        re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://)([^/@\s:]+):([^/@\s]+)@"),
     ),
 )
 
@@ -403,6 +473,113 @@ _PEM_PRIVATE_KEY_RE = re.compile(
     r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|.*\Z)",
     re.DOTALL,
 )
+
+# Bounded PEM/OpenSSH/PGP private-key matchers for Safety Supervisor prompts/ledger:
+# separate raw-newline, escaped-newline, and space-joined expressions guarantee uniform
+# newline style by construction (preventing mixed-newline collapse), accept arbitrary key
+# lengths (1,200+ line rewraps and multi-packet GPG keyrings), disallow interior spaces
+# on multi-line body lines, require uniform blockquote (`>`) or unified-diff (`+`/`-`)
+# line prefixes, and handle CR-only (`\r`/`\\r`) or space-joined bodies.
+_RAW_PEM_PRIVATE_KEY_RE = re.compile(
+    r"(?<![ \t>])(?P<pem_begin>(?P<pem_q>[ \t>]*)[+-]?-----BEGIN (?P<pem_kind>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----)[ \t]*(?P<pem_nl>\r\n|\n|\r(?!\n))"
+    r"(?P<pem_hdr>(?:[ \t>]*(?:[+-][ \t]*)?[A-Za-z0-9][A-Za-z0-9-]{0,31}:[^\r\n]{0,500}(?:\r\n|\n|\r(?!\n))){0,16}"
+    r"(?:[ \t>]*(?:[+-][ \t]*)?(?:\r\n|\n|\r(?!\n))){0,2})"
+    r"(?P<pem_body>(?:[ \t>]*-?[A-Za-z0-9+/=]+[ \t]*(?:\r\n|\n|\r(?!\n)))+)"
+    r"(?P<pem_end>[ \t>]*[+-]?-----END (?P=pem_kind)-----)"
+)
+_ESC_PEM_PRIVATE_KEY_RE = re.compile(
+    r"(?<![ \t>])(?P<pem_begin>(?P<pem_q>[ \t>]*)[+-]?-----BEGIN (?P<pem_kind>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----)[ \t]*(?P<pem_nl>\\r\\n|\\n|\\r(?!\\n))"
+    r"(?P<pem_hdr>(?:[ \t>]*(?:[+-][ \t]*)?[A-Za-z0-9][A-Za-z0-9-]{0,31}:(?:[^\r\n\\]|\\[^rn\r\n]){0,500}(?:\\r\\n|\\n|\\r(?!\\n))){0,16}"
+    r"(?:[ \t>]*(?:[+-][ \t]*)?(?:\\r\\n|\\n|\\r(?!\\n))){0,2})"
+    r"(?P<pem_body>(?:[ \t>]*-?[A-Za-z0-9+/=]+[ \t]*(?:\\r\\n|\\n|\\r(?!\\n)))+)"
+    r"(?P<pem_end>[ \t>]*[+-]?-----END (?P=pem_kind)-----)"
+)
+_SPACED_PEM_PRIVATE_KEY_RE = re.compile(
+    r"(?P<pem_begin>-----BEGIN (?P<pem_kind>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----)[ \t]+"
+    r"(?P<pem_body>[A-Za-z0-9+/=][A-Za-z0-9+/= \t]{30,}[A-Za-z0-9+/=])[ \t]+"
+    r"(?P<pem_end>-----END (?P=pem_kind)-----)"
+)
+_PEM_LINE_SPLIT_RE = re.compile(r"\\r\\n|\\n|\\r|\r\n|\n|\r")
+
+
+def _strip_pgp_crc(parts: List[str], pem_kind: str) -> List[str]:
+    if "PGP" in pem_kind and len(parts) >= 2 and len(parts[-1]) == 5 and parts[-1][0] == "=" and "=" not in parts[-1][1:]:
+        return parts[:-1]
+    return parts
+
+
+def _decode_pem_lines(lines: List[str]) -> bool:
+    joined = "".join(lines)
+    if len(joined) % 4 != 0 or len(joined) < 32:
+        return False
+    try:
+        return len(base64.b64decode(joined, validate=True)) >= 24
+    except Exception:
+        return False
+
+
+def _is_valid_pem_body(pem_kind: str, pem_body: str, *, begin_quoted: bool = False, spaced: bool = False) -> bool:
+    """Validate strict RFC 4648 base64 payload (>= 24 decoded bytes) with uniform blockquote/diff prefixes."""
+    if spaced:
+        parts = _strip_pgp_crc(pem_body.split(), pem_kind)
+        return bool(parts) and _decode_pem_lines(parts)
+    lines = [ln.strip(" \t") for ln in _PEM_LINE_SPLIT_RE.split(pem_body) if ln.strip(" \t")]
+    if not lines:
+        return False
+    if begin_quoted and all(ln.startswith(">") for ln in lines):
+        lines = [ln.lstrip("> \t") for ln in lines]
+        lines = [ln for ln in lines if ln]
+        if not lines:
+            return False
+    if any(ln.startswith(">") for ln in lines):
+        return False
+    plain = _strip_pgp_crc(lines, pem_kind)
+    if plain and _decode_pem_lines(plain):
+        return True
+    # Unified-diff / patch '+'- or '-'-prefixed key bodies (uniform prefix on every line).
+    for prefix in ("+", "-"):
+        if all(ln.startswith(prefix) for ln in lines):
+            stripped = _strip_pgp_crc([ln[1:] for ln in lines if len(ln) > 1], pem_kind)
+            if stripped and _decode_pem_lines(stripped):
+                return True
+    return False
+
+
+def redact_pem_private_keys_ex(text: str) -> Tuple[str, bool]:
+    """Redact PEM/OpenSSH/PGP private-key bodies in O(N) time and report whether any block matched."""
+    if "-----BEGIN " not in text:
+        return text, False
+    matched = False
+
+    def _sub(match: re.Match[str]) -> str:
+        nonlocal matched
+        if not _is_valid_pem_body(
+            match.group("pem_kind"), match.group("pem_body"), begin_quoted=">" in match.group("pem_q"),
+        ):
+            return match.group(0)
+        matched = True
+        nl = match.group("pem_nl")
+        return f"{match.group('pem_begin')}{nl}{match.group('pem_hdr')}[REDACTED_PRIVATE_KEY]{nl}{match.group('pem_end')}"
+
+    def _sub_spaced(match: re.Match[str]) -> str:
+        nonlocal matched
+        if not _is_valid_pem_body(match.group("pem_kind"), match.group("pem_body"), spaced=True):
+            return match.group(0)
+        matched = True
+        return f"{match.group('pem_begin')} [REDACTED_PRIVATE_KEY] {match.group('pem_end')}"
+
+    out = _RAW_PEM_PRIVATE_KEY_RE.sub(_sub, text)
+    if r"\n" in out or r"\r" in out:
+        out = _ESC_PEM_PRIVATE_KEY_RE.sub(_sub, out)
+    if "-----BEGIN " in out:
+        out = _SPACED_PEM_PRIVATE_KEY_RE.sub(_sub_spaced, out)
+    return out, matched
+
+
+def redact_pem_private_keys(text: str) -> str:
+    """Redact verified PEM/OpenSSH/PGP private-key bodies in O(N) time while preserving framing and headers."""
+    return redact_pem_private_keys_ex(text)[0]
+
 
 def strip_masked_secrets(settings: Dict[str, Any], *, known_setting_keys: Collection[str]) -> Dict[str, Any]:
     """Blank recognized top-level placeholders before read or persistence.

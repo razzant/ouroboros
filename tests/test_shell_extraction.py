@@ -136,13 +136,15 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # outputs the command created or changed. Service-teardown=keep adds the clause that background children of
     # completed service_teardown=keep tasks also outlive the task. This pin covers both contributions' composed descriptions.
     # Rolled for #4798: run_script gains the Node-only module_format choice ('esm' -> .mjs, 'commonjs' -> .cjs) and
-    # three description sentences; removing exactly those restores 316712582f….
+    # three description sentences; removing exactly those restores 316712582f…. Safety hardening adds additive
+    # `secret_files_from_settings` alongside `env_from_settings` for private local 0600 secret files.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "469aa0b1541fcb57bfb90dad302d61b3cdb5b63eede5f83cfc7fc37b2201fce1"
+        "45fc052d0e31f678441c1918805c573ec803fbf813af91f6dc3964a8ee9369e3"
     )
     original = json.loads(schema_bytes)
     for schema in original:
         schema["parameters"]["properties"].pop("env_from_settings")
+        schema["parameters"]["properties"].pop("secret_files_from_settings")
         schema["parameters"]["properties"]["outputs"]["description"] = (
             "Generated file paths to copy/register into the task artifact store after success."
         )

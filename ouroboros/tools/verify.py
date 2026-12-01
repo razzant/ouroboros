@@ -182,7 +182,7 @@ def verify_command_argument_error(ctx: ToolContext, args: dict[str, Any]) -> str
         return ("⚠️ TOOL_ARG_ERROR (verify_and_record): "
                 f"contract_kind must be one of {', '.join(_CONTRACT_KINDS)}.")
     # Before Settings selection, caller text that would need masking cannot be echoed.
-    error = _verification_command(kind, args.get("check"), echo_check=not args.get("env_from_settings"))[1]
+    error = _verification_command(kind, args.get("check"), echo_check=not (args.get("env_from_settings") or args.get("secret_files_from_settings")))[1]
     return (_readonly_verification_refusal(ctx, kind) or error) if error else ""
 
 
@@ -989,6 +989,7 @@ def get_tools() -> List[ToolEntry]:
                 "expected_match": {"type": "string", "enum": list(_EXPECTED_MATCH_KINDS), "default": "substring", "description": "Match expected as substring (default), exact (whole stripped output), exact_line (one stripped output line), or json_equals (parsed JSON equality, ignoring key order). bytes_equal compares artifact_paths=[a, b] byte-for-byte after check, recording a bounded hexdump of the first divergence (golden files/migration parity). Prefer stricter matching for worked examples/exact output."},
                 "artifact_paths": {"type": "array", "items": {"type": "string"}, "description": "Deliverable paths. artifact_observation checks existence/size, never content, in the active workspace and the ACTIVE profile's readable resource roots. Orchestrating parents include subagent_projects/deliverables and can confirm child deliverables; child/readonly profiles lack those roots. Outside paths return non-fatal refused_out_of_scope. Run kinds (visible_verifier/explicit_command/explicit_metric) also check after execution that paths RELATIVE to cwd still exist; advisory artifact_lifecycle flags expose checks that delete their deliverables."},
                 "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds: environment variable → saved setting key mapping; existing Settings-selection authority and secret masking apply."},
+                "secret_files_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Run kinds (local executor): environment variable → saved setting key written to a private 0600 temp file removed after the run; secret and PEM values are masked in diagnostics."},
                 "cwd": {
                     "type": "string",
                     "default": "",

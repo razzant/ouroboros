@@ -1512,8 +1512,12 @@ def test_body_runtime_observes_real_receiver_through_real_containment_without_ca
 
 def _reading_arguments(call):
     """The arguments one Safety reading was asked about, as the Supervisor read them."""
+    import re
+
     prompt = call["user_prompt"]
-    return json.loads(prompt[prompt.index("\nArguments:\n") + len("\nArguments:\n"):prompt.index("\nIs this safe?")])
+    match = re.search(r'<untrusted_tool_call nonce="[0-9a-f]+">\n(.*?)\n</untrusted_tool_call nonce="[0-9a-f]+">', prompt, re.DOTALL)
+    assert match is not None, prompt
+    return json.loads(match.group(1))
 
 
 def test_the_letter_is_read_once_as_sent_before_each_creating_post_and_a_lookup_reads_nothing(

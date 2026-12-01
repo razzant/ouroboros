@@ -7,13 +7,12 @@ Structured resource admission precedes the assessment; review evidence and
 actual execution remain independent of the Cyber advisory decision.
 """
 
-import ast
+from functools import partial
 import json
 import logging
 import pathlib
 import hashlib
 import re
-import shlex
 import time
 from typing import Tuple, Dict, Any, List, Optional
 
@@ -35,6 +34,16 @@ from ouroboros.safety_evidence import (REPAIR_INSTRUCTION, check_prompt, fit_che
                                        second_check_failure, unparsed_hold)
 from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
 from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
+from ouroboros.safety_gates import (
+    PROCESS_LEDGER_TOOLS, SAFE_SHELL_COMMANDS as SAFE_SHELL_COMMANDS, WRITE_CONDITIONAL_TOOLS,  # noqa: F401
+    _normalize_resolved_python_subject, _normalize_safe_shell_subject,
+    _split_shell_command as _split_shell_command, arguments_contain_pem_private_key,  # noqa: F401
+    browser_page_host_fact, is_safe_workspace_write, redact_process_text,
+)
+from ouroboros.safety_ledger import (
+    current_scoped_session_snapshot, scoped_session_snapshot, session_ledger_context, work_modified_test_hooks,
+)
+from ouroboros.secret_masking import configured_secret_values, redact_known_values, redact_pem_private_keys
 
 from ouroboros.safety_records import (
     _safety_drive_root, _record_safety_usage, _emit_durable_safety_event, _emit_safety_mode_skip, coalesce_verdicts,
@@ -109,10 +118,10 @@ TOOL_POLICY: Dict[str, str] = {
     "service_status": POLICY_SKIP,
     "service_logs": POLICY_SKIP,
 
-    "write_file": POLICY_SKIP,
-    "edit_text": POLICY_SKIP,
-    "apply_patch": POLICY_SKIP,
-    "edit_batch": POLICY_SKIP,
+    "write_file": POLICY_CHECK_CONDITIONAL,
+    "edit_text": POLICY_CHECK_CONDITIONAL,
+    "apply_patch": POLICY_CHECK_CONDITIONAL,
+    "edit_batch": POLICY_CHECK_CONDITIONAL,
     "commit_reviewed": POLICY_SKIP,
     "vcs_commit_reviewed": POLICY_SKIP,
     "knowledge_write": POLICY_SKIP,
@@ -200,111 +209,11 @@ TOOL_POLICY: Dict[str, str] = {
     "place_reply": POLICY_CHECK,
 }
 # A read-mostly tool's named actions that change something: checked whatever the tool's own policy says.
-CHECKED_ACTIONS = {"manage_schedules": ("create", "update", "restore"), "manage_project_folder": ("clear", "choose")}
-
-
-# run_command safe-subject whitelist.
-
-# ``pip`` mutates the Python env and must route through the LLM check.
-# ``find`` is NOT safe: -delete / -exec rm make it a mutator, so it routes
-# through the LLM safety check like other mutating commands.
-SAFE_SHELL_COMMANDS = frozenset([
-    "ls", "cat", "head", "tail", "grep", "rg", "wc",
-    "pytest", "pwd", "whoami",
-    "date", "which", "file", "stat", "diff", "tree",
-    "du", "df",
-])
-
-_SAFE_PYTHON_MODULE_ALIASES = {
-    "pytest": "pytest",
-    "py.test": "pytest",
+CHECKED_ACTIONS = {
+    "manage_schedules": ("create", "update", "restore"),
+    "manage_project_folder": ("clear", "choose"),
+    "browser_action": ("click", "fill", "select", "evaluate"),
 }
-
-
-def _split_shell_command(raw_cmd: Any, *, exact: bool = False) -> List[str]:
-    """Best-effort argv parser for safety whitelist classification; ``exact`` keeps every element of a list."""
-    if isinstance(raw_cmd, list):
-        return [str(part) for part in raw_cmd if exact or str(part).strip()]
-    text = str(raw_cmd or "").strip()
-    if not text:
-        return []
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, list):
-            return [str(part) for part in parsed if str(part).strip()]
-    except (json.JSONDecodeError, TypeError, ValueError):
-        pass
-    try:
-        parsed = ast.literal_eval(text)
-        if isinstance(parsed, list):
-            return [str(part) for part in parsed if str(part).strip()]
-    except (SyntaxError, ValueError):
-        pass
-    try:
-        return [str(part) for part in shlex.split(text) if str(part).strip()]
-    except ValueError:
-        return text.split()
-
-
-def _is_explicit_python_interpreter(executable: str) -> bool:
-    """Allow literal Python interpreter tokens, not path/basename lookalikes."""
-    token = str(executable or "").strip().lower()
-    if not token:
-        return False
-    if token in {"python", "python3"}:
-        return True
-    return bool(re.fullmatch(r"python\d+(?:\.\d+)?", token))
-
-
-def _normalize_safe_shell_subject(raw_cmd: Any, *, exact: bool = False) -> str:
-    """Return the canonical safe subject for shell allowlisting."""
-    argv = _split_shell_command(raw_cmd, exact=exact)
-    if not argv:
-        return ""
-
-    executable = str(argv[0]).strip().lower()
-    if executable in SAFE_SHELL_COMMANDS:
-        return executable
-
-    if _is_explicit_python_interpreter(executable):
-        for idx, part in enumerate(argv[1:-1], start=1):
-            part_str = str(part)
-            if part_str == "-m":
-                module = str(argv[idx + 1]).lower()
-                return _SAFE_PYTHON_MODULE_ALIASES.get(module, "")
-            if part_str == "-c":
-                break
-            # After a script path, later -m/-c belongs to that script.
-            if not part_str.startswith("-"):
-                break
-            # After --, everything belongs to the script.
-            if part_str == "--":
-                break
-
-    return ""
-
-
-def _normalize_resolved_python_subject(raw_cmd: Any, python_resolution: Any, *, exact: bool = False) -> str:
-    """Reuse the literal-Python fast path only for resolver-attested argv.
-
-    Arbitrary absolute executables remain ineligible.  The registry passes the
-    exact resolver result, and this projection restores only its original
-    literal ``python`` token for the existing module allowlist decision.
-    """
-
-    from ouroboros.process_interpreters import PythonResolutionTrace
-
-    if not isinstance(python_resolution, PythonResolutionTrace) or not python_resolution.verified:
-        return ""
-    if not isinstance(raw_cmd, (list, tuple)) or not raw_cmd:
-        return ""
-    argv = [str(part) for part in raw_cmd]
-    if argv[0] != python_resolution.resolved_interpreter:
-        return ""
-    requested = python_resolution.requested_interpreter
-    if requested not in {"python", "python3"}:
-        return ""
-    return _normalize_safe_shell_subject([requested, *argv[1:]], exact=exact)
 
 
 # LLM check plumbing.
@@ -374,8 +283,15 @@ def _is_secret_key(key: str) -> bool:
 # over-redaction is acceptable, under-redaction is not.
 _SECRET_INLINE_PATTERNS = (
     re.compile(r"(sk|pk|rk|gh[opsu])[-_][A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{16,}", re.IGNORECASE),
     re.compile(r"\bapi[_-]?key\s*[:=]\s*['\"]?[A-Za-z0-9._\-]{16,}['\"]?", re.IGNORECASE),
+)
+# Dict keys keep word-boundary anchoring on sk-/pk-/rk-/gh* so snake_case schema keys
+# (e.g. target_work_owner_instructions) are never mangled while token-shaped keys still redact.
+_SECRET_KEY_INLINE_PATTERNS = (
+    re.compile(r"\b(sk|pk|rk|gh[opsu])[-_][A-Za-z0-9_\-]{16,}"),
+    *_SECRET_INLINE_PATTERNS[1:],
 )
 
 
@@ -388,49 +304,87 @@ def _redact_secret_value(value: Any) -> Any:
     return "[REDACTED]"
 
 
-def _redact_secrets_in_arguments(arguments: Any) -> Any:
-    """Redact secret-like keys and inline secret shapes from tool arguments."""
-    def _walk(value: Any) -> Any:
+def _normalized_action(arguments: Any) -> str:
+    """Canonicalize action argument matching handler semantics (strip + lower)."""
+    return str(arguments.get("action") or "").strip().lower() if isinstance(arguments, dict) else ""
+
+
+def _redact_secrets_in_arguments(
+    arguments: Any, *, tool_name: str = "", configured_secrets: Optional[Tuple[str, ...]] = None,
+) -> Any:
+    """Redact secret-like keys, browser form fill values, and inline secret shapes from tool arguments."""
+    mask_browser_fill = tool_name == "browser_action" and _normalized_action(arguments) == "fill"
+    is_process = tool_name in PROCESS_LEDGER_TOOLS
+    secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
+
+    def _dedupe(target: Dict[Any, Any], key: Any) -> Any:
+        if key not in target:
+            return key
+        idx = 2
+        while f"{key}#{idx}" in target:
+            idx += 1
+        return f"{key}#{idx}"
+
+    def _walk(value: Any, *, depth: int = 0) -> Any:
         if isinstance(value, dict):
-            out = {}
+            out: Dict[Any, Any] = {}
             for k, v in value.items():
-                if _is_secret_key(k):
-                    out[k] = _redact_secret_value(v)
+                rk = _dedupe(out, _redact_secrets_in_text(k, configured_secrets=secrets_snap, for_key=True, for_process=is_process) if isinstance(k, str) else k)
+                if mask_browser_fill and depth == 0 and k == "value" and v not in (None, "", 0, False):
+                    out[rk] = f"[MASKED_FORM_VALUE: {len(v)} chars]" if isinstance(v, str) else "[MASKED_FORM_VALUE]"
+                elif is_process and depth == 0 and k in ("env_from_settings", "secret_files_from_settings") and isinstance(v, dict):
+                    sub: Dict[Any, Any] = {}
+                    for sk, sv in v.items():
+                        rsk = _dedupe(sub, _redact_secrets_in_text(sk, configured_secrets=secrets_snap, for_key=True, for_process=True) if isinstance(sk, str) else sk)
+                        sub[rsk] = _redact_secrets_in_text(sv, configured_secrets=secrets_snap, for_process=True) if isinstance(sv, str) else _walk(sv, depth=depth + 2)
+                    out[rk] = sub
+                elif _is_secret_key(k):
+                    out[rk] = _redact_secret_value(v)
                 else:
-                    out[k] = _walk(v)
+                    out[rk] = _walk(v, depth=depth + 1)
             return out
         if isinstance(value, (list, tuple)):
-            return [_walk(v) for v in value]
+            return [_walk(v, depth=depth + 1) for v in value]
         if isinstance(value, str):
-            return _redact_secrets_in_text(value)
+            return _redact_secrets_in_text(value, configured_secrets=secrets_snap, for_process=is_process)
         if isinstance(value, (int, float, bool)) or value is None:
             return value
-        # Repr fallback is also scrubbed in case it contains a token.
-        return _redact_secrets_in_text(repr(value))
+        return _redact_secrets_in_text(repr(value), configured_secrets=secrets_snap, for_process=is_process)
 
     try:
         return _walk(arguments)
     except Exception:
-        # Never let redaction itself block every unknown tool.
         return {"_redacted": "[REDACTION_FAILED]"}
 
 
-def _redact_secrets_in_text(text: str) -> str:
-    """Strip common inline-secret shapes out of a free-form string."""
-    redacted = text
-    for pattern in _SECRET_INLINE_PATTERNS:
+def _redact_secrets_in_text(
+    text: str, *, configured_secrets: Optional[Tuple[str, ...]] = None, for_key: bool = False, for_process: bool = False,
+) -> str:
+    """Strip PEM/PGP key bodies, structured credentials, and configured secrets (shell-safe when ``for_process``)."""
+    secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
+    patterns = _SECRET_KEY_INLINE_PATTERNS if for_key else _SECRET_INLINE_PATTERNS
+    if for_process:
+        return redact_process_text(text, configured_secrets=secrets_snap)
+    redacted = redact_pem_private_keys(text)
+    try:
+        from ouroboros.redaction import redact_projection
+
+        redacted = str(redact_projection(redacted).value)
+    except Exception:
+        pass
+    for pattern in patterns:
         redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    return str(redact_known_values(redacted, secrets_snap)) if secrets_snap else redacted
 
 
-# The complete proposed call is reviewed verbatim after redaction. An oversize
-# subject is refused with a reshape/split alternative, never truncated.
-_SAFETY_SUBJECT_CHAR_BUDGET = 250_000
+_SAFETY_SUBJECT_CHAR_BUDGET = 250_000  # complete call reviewed verbatim; oversize is refused, never truncated
 
 
-def _render_subject_json(arguments: Any, *, compact: bool = False) -> str:
-    'Serialize the redacted value exactly as the check prompt embeds it (``compact``: no insignificant whitespace).'
-    safe_args = _redact_secrets_in_arguments(arguments)
+def _render_subject_json(
+    arguments: Any, *, compact: bool = False, tool_name: str = "", configured_secrets: Optional[Tuple[str, ...]] = None,
+) -> str:
+    """Serialize the redacted value as the check prompt embeds it (``compact``: no insignificant whitespace)."""
+    safe_args = _redact_secrets_in_arguments(arguments, tool_name=tool_name, configured_secrets=configured_secrets)
     try:
         rendered = json.dumps(safe_args, default=repr, ensure_ascii=False, **({"separators": (",", ":")} if compact else {"indent": 2}))
     except Exception:
@@ -512,8 +466,12 @@ def _closed(subject):
 
 def _unread(cause, status="", again=""):
     """A missing reading that holds the call: no verdict either way (``again``: its cause's hint about this reading)."""
-    again = again or ("A smaller call may fit." if status == "TOO_LARGE"
-             else "Issue the identical call again in a later step; do not reword it as if it had been judged.")
+    again = again or (
+        "A smaller call may fit." if status == "TOO_LARGE"
+        else "Move the private key out of the command or referenced script (use secret_files_from_settings or env_from_settings) and retry."
+        if status == "INLINE_PRIVATE_KEY"
+        else "Issue the identical call again in a later step; do not reword it as if it had been judged."
+    )
     return (f"⚠️ SAFETY_UNAVAILABLE: not run. The Safety Supervisor could not read this call ({cause}); that is no "
             f"verdict either way. {again}")
 
@@ -651,13 +609,16 @@ def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None):
 def _owner_yes(ctx, subject):
     """The id of my human's answer in this work whose card (the quiz it answers, never a chat message) holds the words
     and every destination ``subject()`` resolves; "" if none. A card answered before the call counts, as does an
-    answer that started a fresh head (its card rides in the head's owner rows). The host checks bytes and destination
-    only: the mind's call after reading the answer is its judgment that it approves."""
-    from ouroboros.owner_words import OWNER_SOURCES, is_answered_card
+    answer that started a fresh head (its card rides in the head's owner rows). Unanswered card closures
+    (``closure_notice``) and unavailable card submissions (``OWNER_CARD_INPUT``) never count. The host checks bytes
+    and destination only: the mind's call after reading the answer is its judgment that it approves."""
+    from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_SOURCES, is_answered_card
+    from ouroboros.safety_evidence import closure_notice
 
     cards = [(row, str(row["reply_to"]["text"])) for row in getattr(ctx, "_owner_directives", None) or []
-             if isinstance(row, dict) and row.get("source") in OWNER_SOURCES and is_answered_card(row.get("reply_to"))
-             and row["reply_to"].get("text")]
+             if isinstance(row, dict) and row.get("source") in OWNER_SOURCES
+             and row.get("source") != OWNER_CARD_INPUT and not closure_notice(row)
+             and is_answered_card(row.get("reply_to")) and row["reply_to"].get("text")]
     words, destinations, _, _ = subject() if cards else ("", [], True, [])
     for row, card in cards:
         # The words as whole lines of the card and each destination as a whole token, never a part of a longer one.
@@ -674,7 +635,7 @@ def _words_key(subject):
 
 
 def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, ctx=None, resolved_binding=None,
-                        evidence=None, ext_tool=None):
+                        evidence=None, ext_tool=None, configured_secrets=None):
     """Fixed host evidence, with authorship separate from semantic authorization. ``evidence`` (a dict) receives
     the destinations and notes resolved here, so a refusal names them without resolving them again; an extension
     call's place facts come from the descriptor being dispatched (``ext_tool``), never a later publication."""
@@ -719,6 +680,13 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     sends_as = {"sends_as": mcp} if tool_name.startswith("mcp_") and (mcp := mcp_sends_as(tool_name)) else {}
     with _PRIOR_LOCK:
         pending = dict(_RETURNED.get(_work_key(ctx), {}).get(tool_name) or {})
+    scoped = current_scoped_session_snapshot()
+    secrets_snap = (scoped[2] if scoped is not None else configured_secret_values()) if configured_secrets is None else configured_secrets
+    host_session, untrusted_session = (scoped[0], scoped[1]) if scoped is not None else session_ledger_context(
+        ctx, tool_name, arguments, resolved_binding=resolved_binding,
+        redact_fn=lambda text: _redact_secrets_in_text(text, configured_secrets=secrets_snap, for_process=True),
+    )
+    browser_page = browser_page_host_fact(ctx) if tool_name == "browser_action" else {}
     bundle = {
         "work": {"kind": kind, "label": "linked Ouroboros" if letter else ("your work" if kind == "owner" else "consciousness"),
                  "root_task_id": _root_id(ctx), "task_id": getattr(ctx, "task_id", ""), "runtime_mode": _runtime_mode(ctx),
@@ -727,16 +695,21 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
                      "origin_wake_task_id": metadata.get("origin_wake_task_id"), "focus": focus,
                      "sources": sources, "retained_host_sources": isinstance(directives, list), **link},
         "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as,
+                    **({"browser_page": browser_page} if browser_page else {}),
+                    **({"host_session_facts": host_session} if host_session else {}),
                     **({"returned_and_pending": {"note": _PENDING_NOTE, **pending}} if pending else {})},
         # The acting mind's context reads the same key through the same snapshot (``owner_rules_section``);
         # a deployment's rules keep their own author, the policy file (``organization_rules_section``).
         "standing_delegation": {"owner_rules": runtime_setting(OWNER_RULES_KEY, ""), "place_notes": notes,
                                 **({"organization_rules": rules} if (rules := organization_rules()) else {})},
     }
-    capture = (_runtime_mode(ctx), bundle, tool_name, arguments, args_json)  # re-rendered, never re-read, if over
+    render = partial(_render_subject_json, configured_secrets=secrets_snap)
+    render_args = partial(_render_subject_json, tool_name=tool_name, configured_secrets=secrets_snap)
+    capture = (_runtime_mode(ctx), bundle, tool_name, arguments, args_json, untrusted_session, render_args)  # re-rendered, never re-read, if over
     if isinstance(evidence, dict):
-        evidence.update(place=place, notes=notes, capture=capture)
-    return check_prompt(_render_subject_json, capture)
+        evidence.update(place=place, notes=notes, capture=capture, render=render,
+                        disk_excerpt_redacted_private_key=bool(host_session.get("disk_excerpt_redacted_private_key")))
+    return check_prompt(render, capture)
 
 
 def _classify_safety_parse_failure(msg: Dict[str, Any], usage: Optional[Dict[str, Any]]) -> str:
@@ -1163,13 +1136,18 @@ def _run_llm_check(
     ext_tool: Optional[Any] = None,
 ) -> Tuple[bool, str]:
     """Run a single light-model safety check and classify the verdict."""
-    args_json = _render_subject_json(arguments)
+    scoped = current_scoped_session_snapshot()
+    secrets_snap = scoped[2] if scoped is not None else configured_secret_values()
+    args_json = _render_subject_json(arguments, tool_name=tool_name, configured_secrets=secrets_snap)
     if len(args_json) > _SAFETY_SUBJECT_CHAR_BUDGET:
         return _subject_too_large_blocked(ctx, tool_name, len(args_json))
     evidence = {}
-    prompt = _build_check_prompt(tool_name, arguments, messages, args_json=args_json,
-                                 ctx=ctx, resolved_binding=resolved_binding, evidence=evidence, ext_tool=ext_tool)
-    prompt, held = fit_check_prompt(_render_subject_json, evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt)
+    prompt = _build_check_prompt(tool_name, arguments, messages, args_json=args_json, ctx=ctx,
+                                 resolved_binding=resolved_binding, evidence=evidence, ext_tool=ext_tool,
+                                 configured_secrets=secrets_snap)
+    if tool_name in PROCESS_LEDGER_TOOLS and evidence.get("disk_excerpt_redacted_private_key"):
+        return _hold(ctx, tool_name, "inspected workspace script contains a PEM private-key block and cannot be reviewed safely without blinding or exposing the key", status="INLINE_PRIVATE_KEY")
+    prompt, held = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt)
     if held:  # over the bound: the same capture smaller without loss (as it was when it fits), else held
         return _hold(ctx, tool_name, **held)
     # A deployment's walk judges each of its own routes (below): its primary's access never stops the others.
@@ -1297,7 +1275,7 @@ def _run_llm_check(
         failure_class = _classify_safety_parse_failure(msg, usage)
         own = binding == routes[0][3]  # only the walk's first route consults and arms the process latch
         # The same capture fitted with the instruction included; a retry no lossless form of which fits is held, unsent.
-        repair_prompt, repair = fit_check_prompt(_render_subject_json, evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
+        repair_prompt, repair = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
                                                  start=prompt, around=(REPAIR_INSTRUCTION, ""))
         repair_class, repair_usage = "", None  # the first reading's ``failure_class`` and ``usage`` stay its own
         if repair_prompt is not None:  # a retry is logged and recorded only when its call starts
@@ -1345,7 +1323,7 @@ def _run_llm_check(
         except (ValueError, SettingsDocumentUnknown) as exc:
             failure = f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"
     if row is not None:  # its verdict goes compact with the evidence only where the indented form is over the bound
-        second_prompt, over = fit_check_prompt(_render_subject_json, evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt, around=(
+        second_prompt, over = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt, around=(
             "You review a flag a first checker raised; overturning it needs a reason.\n", "\nFirst verdict:\n"), verdict=result)
         light_model = row.route.target_id.removesuffix(" (local)")
         _use_local_light = row.route.target_id.endswith(" (local)")
@@ -1441,7 +1419,9 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     is_mcp = tool_name.startswith("mcp_")
     effect = effect_of(tool_name, ext_tool=ext_tool, ctx=ctx, is_mcp=is_mcp, args=arguments)
     speech = _declared_speech(tool_name, effect)  # an unread MCP call waits too
-    if arguments.get("action") in CHECKED_ACTIONS.get(tool_name, ()):
+    if _normalized_action(arguments) in CHECKED_ACTIONS.get(tool_name, ()) or (
+        tool_name in PROCESS_LEDGER_TOOLS and any(arguments.get(k) for k in ("env_from_settings", "secret_files_from_settings", "env"))
+    ):
         policy = POLICY_CHECK
     if effect.declared and effect.effect == "read":
         _emit_durable_safety_event(ctx, {"type": "safety_declared_read_skip", "tool": tool_name, "source": effect.source,
@@ -1451,37 +1431,43 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     if policy == POLICY_SKIP and not speech:
         return True, ""
 
+    safety_mode = get_safety_mode(coverage_kind(getattr(ctx, "task_metadata", None)))
+    if tool_name in PROCESS_LEDGER_TOOLS and safety_mode != "off" and arguments_contain_pem_private_key(arguments):
+        return _hold(ctx, tool_name, "inline PEM private-key block in process arguments cannot be reviewed safely without blinding or exposing the key", status="INLINE_PRIVATE_KEY")
+
     if policy == POLICY_CHECK_CONDITIONAL:
-        raw_cmd = arguments.get("cmd", arguments.get("command", ""))
-        if tool_name == "run_script":
-            # A script runs whole under its interpreter, so its first word proves nothing about
-            # the rest (`ls` then `curl … | sh`): no safe-subject bypass, like a string check below.
-            raw_cmd = None
-        elif tool_name == "verify_and_record":
-            # A LIST `check` is argv (no shell), so it is safe-subject eligible like
-            # run_command. A STRING `check` runs through `sh -c` (shell interpretation),
-            # so a safe-looking first word could hide a compound command (`cat x; rm -rf`)
-            # — force the full LLM review for string checks (no safe-subject bypass).
-            check = arguments.get("check")
-            raw_cmd = check if isinstance(check, (list, tuple)) else None
-        exact = tool_name == "start_service"  # its child gets every element, so the reading drops none
-        if _normalize_safe_shell_subject(raw_cmd, exact=exact) or _normalize_resolved_python_subject(
-            raw_cmd, python_resolution, exact=exact
-        ):
-            # Whitelist-safe subject: FULL mode allows it without any LLM call,
-            # so non-full modes wave nothing through here — no skip-audit event
-            # (adversarial review r1 #19: audit only real deltas vs full mode).
-            return True, ""
+        if tool_name in WRITE_CONDITIONAL_TOOLS:
+            if is_safe_workspace_write(tool_name, arguments, ctx=ctx, resolved_binding=resolved_binding):
+                return True, ""
+        else:
+            raw_cmd = arguments.get("cmd", arguments.get("command", ""))
+            if tool_name == "run_script":
+                raw_cmd = None  # whole script runs under its interpreter: never fast-skip
+            elif tool_name == "verify_and_record":
+                check = arguments.get("check")
+                raw_cmd = check if isinstance(check, (list, tuple)) else None  # string check runs via sh -c
+            exact, hooks_modified = tool_name == "start_service", work_modified_test_hooks(ctx)
+            kw = dict(exact=exact, ctx=ctx, resolved_binding=resolved_binding, modified_test_hooks=hooks_modified, splitter=_split_shell_command)
+            if _normalize_safe_shell_subject(raw_cmd, **kw) or _normalize_resolved_python_subject(raw_cmd, python_resolution, **kw):
+                return True, ""
 
     # Preserve the selected assessment coverage independently of resource
     # admission. Cyber changes the authority of an assessment, never its verdict.
     # Non-full modes retain their existing disclosed skips: an unchecked call meets no flag, wait or card.
-    safety_mode = get_safety_mode(coverage_kind(getattr(ctx, "task_metadata", None)))
     if safety_mode != "full":
         skip_llm = safety_mode == "off" or (safety_mode == "light" and policy == POLICY_CHECK_CONDITIONAL)
         if skip_llm:
             _emit_safety_mode_skip(ctx, tool_name, safety_mode, policy)
             return True, ""
+
+    session_snap = None
+    if tool_name in PROCESS_LEDGER_TOOLS:
+        # Collect one redacted ledger + secrets snapshot before prior repeat/card release (reused by _run_llm_check).
+        secrets_snap = configured_secret_values()
+        host_snap, untrusted_snap = session_ledger_context(ctx, tool_name, arguments, resolved_binding=resolved_binding, redact_fn=lambda text: _redact_secrets_in_text(text, configured_secrets=secrets_snap, for_process=True))
+        if host_snap.get("disk_excerpt_redacted_private_key"):
+            return _hold(ctx, tool_name, "inspected workspace script contains a PEM private-key block and cannot be reviewed safely without blinding or exposing the key", status="INLINE_PRIVATE_KEY")
+        session_snap = (host_snap, untrusted_snap, secrets_snap)
 
     cyber = mode_has_unrestricted_agency(_runtime_mode(ctx))
     from ouroboros.safety_evidence import call_subject
@@ -1551,7 +1537,8 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         return released(quiz)
 
     try:
-        assessment = _run_llm_check(tool_name, arguments, messages, ctx, resolved_binding, ext_tool)
+        with scoped_session_snapshot(session_snap):
+            assessment = _run_llm_check(tool_name, arguments, messages, ctx, resolved_binding, ext_tool)
     except Exception as exc:
         from ouroboros.llm_claudexor import propagate_model_error
         from ouroboros.model_wait import propagate_model_control
@@ -1581,7 +1568,7 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         return _Assessment(False, _returned_head(status, verdicts, assessment.destination) + tail, status=status,
                            verdicts=verdicts)
     allowed, message = assessment
-    if allowed:  # no reading, let through (``_let_through``)
+    if allowed or status == "INLINE_PRIVATE_KEY":  # no reading, let through, or deterministic inline-key hold
         return assessment
     cause = getattr(assessment, "cause", "") or message
     # A call no reading judged leaves on my human's card for its exact form (a pre-approved github_write).
