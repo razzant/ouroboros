@@ -265,14 +265,14 @@ def restore_invalid_depth_admission(
     task_id = str(task.get("id") or "")
     blocked.append(task_id)
     reason = str(admitted.get("_admission_blocked") or "")
-    if reason == "project_routing_fence_lookup_failed":
+    if reason in ("project_routing_fence_lookup_failed", "contention"):  # unknown now (a busy store too): held, retried
         # Same-ID custody: assignment revalidates only the original evidence.
         # Preserve the exact invalid carrier and any pre-existing independent hold.
         if task_id and not any(row.get("id") == task_id for row in pending):
             # Keep the queue-order facts this refused admission already assigned.
             order = {key: admitted[key] for key in ("priority", "_queue_seq", "queued_at") if key in admitted}
             pending.append({**task, **order, "_project_admission_restore_hold": {
-                "reason": reason, "detail": str(admitted.get("_admission_detail") or ""),
+                "reason": "project_routing_fence_lookup_failed", "detail": str(admitted.get("_admission_detail") or reason),
             }})
         return
     if reason in {"project_routing_fence", "project_routing_fence_changed"}:
@@ -758,7 +758,8 @@ def revalidate_project_holds() -> None:
     from supervisor.queue_snapshot import _descends_from, _interrupted_ancestors, _fence_snapshot_running_rows, _exact_pause_row
     from supervisor.schedule_occurrence import first_dispatch_unsent, restore_allowed
     from supervisor.update_merge import assisted_resume_authorizes
-    from ouroboros.projects_registry import _load_bindings, project_binding_for_task
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store_bindings import projection
     from ouroboros.project_placement import pending_placement, refresh_pending_placement
     from ouroboros.owner_wait import restore_owner_wait_allowed
     from ouroboros.delegate_recovery import planned_handoff_resume_allowed
@@ -878,7 +879,7 @@ def revalidate_project_holds() -> None:
                 raise ValueError("Project information is unreadable; recovery will be checked automatically when it is readable.") from read_error
             if bindings is None and bindings_error is None:
                 try:
-                    bindings = _load_bindings(queue.DRIVE_ROOT, strict=True)["bindings"]
+                    bindings = projection(queue.DRIVE_ROOT)
                 except (OSError, ValueError, TypeError, RuntimeError) as exc:
                     bindings_error = exc
             if bindings_error is not None:
@@ -934,7 +935,7 @@ def revalidate_project_holds() -> None:
                 if unsent:  # restore's own correction, read now that the receipt is readable
                     task["admitted_dispatch"] = "none"
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
-            reason = getattr(exc, "reason", "project_routing_fence_lookup_failed")
+            reason = exc.reason if isinstance(exc, ProjectAdmissionError) else "project_routing_fence_lookup_failed"
             if reason in {"project_routing_fence", "project_routing_fence_changed", "deadline"}:
                 task["_terminalization_retry"] = {
                     "status": STATUS_FAILED, "trigger": reason, "reason": str(exc),
@@ -1380,7 +1381,7 @@ def enqueue_subagent_with_scheduled_result(
         )
 
     def put() -> tuple[str, Any]:
-        with queue._queue_lock:
+        with queue.bindings_before_q(queue.DRIVE_ROOT), queue._queue_lock:
             refused = refused_under_q(None, count)
             if refused is not None:
                 return "refused", refused

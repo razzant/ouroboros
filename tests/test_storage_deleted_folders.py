@@ -21,6 +21,7 @@ from ouroboros import storage
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros.platform_layer import subprocess_new_group_kwargs
 from ouroboros.storage import StorageCounter, load_saved, measure, save_count
+from tests._bindings import save_bindings
 from tests.test_storage_dashboard_backend import REPO, _join, _table, _write
 
 UNLISTABLE = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
@@ -454,10 +455,10 @@ def test_a_fresh_installation_has_no_deleted_projects(roots):
 def test_a_binding_without_a_registry_or_its_witness_leaves_the_deleted_project_count_unknown(roots):
     data, projects, _base = roots
     _write(projects / "kept" / "a.bin", 100)
-    path = registry._bindings_path(data)
-    path.parent.mkdir()
-    path.write_text(json.dumps({"bindings": {"example-task": {
-        "project_id": "kept", "project_chat_id": registry.project_chat_id("kept")}}}), encoding="utf-8")
+    save_bindings(data, {"bindings": {}})  # the store and its bindings table alone are no Project history
+    assert _count(roots)["deleted_projects"] == {"state": "counted", "no_folder": 0, "folders": []}
+    save_bindings(data, {"bindings": {"example-task": {
+        "project_id": "kept", "project_chat_id": registry.project_chat_id("kept")}}})
     record = _count(roots)
     assert record["deleted_projects"] == {"state": "unavailable", "no_folder": 0, "folders": []}
     assert _place(record, "project_folders")["bytes"] >= 100

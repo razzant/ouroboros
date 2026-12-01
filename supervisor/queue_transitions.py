@@ -728,7 +728,7 @@ def _live_project_task_ids(
             for meta in q.RUNNING.values()
             if isinstance(meta, dict) and isinstance(meta.get("task"), dict)
         )
-    bindings = project_task_bindings(drive_root)
+    bindings = project_task_bindings(drive_root, strict=True)  # unreadable now: raises, never "nothing bound"
     associated: set[str] = set()
     by_id: dict[str, dict] = {}
     for task in rows:
