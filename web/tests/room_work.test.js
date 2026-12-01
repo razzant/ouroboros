@@ -990,8 +990,8 @@ test('Search this chat heads Room commands in every room: an idle Main opens for
 // DESIGN "Room work status" (owner 27.11.2026, #4371 item 6): a bar that has folded its own controls into the room's list
 // ends its status in the shell's ⋯, and a bar that folds nothing (a Project's) keeps its caret. A narrow bar draws a
 // question waiting for the owner's answer as the question glyph in the owner's dot's place, whether or not it folded
-// anything. Moving work keeps its moving dots, an action only the owner takes and an answer whose delivery is unknown keep
-// the dot, and a wide bar keeps its caret, its dot and its word.
+// anything, and a bar out of sight keeps its last answer. Moving work keeps its moving dots, an action only the owner
+// takes and an answer whose delivery is unknown keep the dot, and a wide bar keeps its caret, its dot and its word.
 test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting question as the question glyph; an action, moving work and a wide bar do not', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work;
@@ -1053,6 +1053,17 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
         delete root.dataset.layout;
         assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', '']);
         assert.deepEqual([Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, '']);
+        // A desk bar measured under a full row is narrow; out of sight (no width, an update in the background) it decides
+        // nothing and keeps its last answer until it has a width again (review P9).
+        let width = 500;
+        Object.defineProperty(header, 'clientWidth', { get: () => width, configurable: true });
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['', 'question']);
+        width = 0;
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['', 'question'], 'out of sight: still narrow');
+        width = 900;
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', '']);
+        width = 0;
+        assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', ''], 'out of sight: still wide');
     } finally { delete document.documentElement.dataset.layout; work?.destroy(); restoreDom(prior); }
 });
 

@@ -1769,6 +1769,40 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     assert transport.posts == [] and transport.decision_posts() == []
 
 
+# Main's status as the room painted it, drawn or not: whether its question glyph is on, and its mark's shape and hue.
+_MAIN_MARK = """() => { const trigger = document.querySelector('#page-chat .rw-trigger');
+    const [glyph, mark] = ['.rw-question', '.status-mark'].map((s) => trigger.querySelector(s));
+    return { glyph: !glyph.hidden, mark: mark.hidden ? '' : `${mark.dataset.shape} ${mark.dataset.hue}`,
+             width: document.querySelector('#page-chat .chat-page-header').clientWidth }; }"""
+
+
+def test_a_room_out_of_sight_keeps_its_bars_last_answer(room_ui):
+    """A bar out of sight has no width and decides nothing (review P9): a desk window's Main, its bar narrower than a
+    full row, draws a waiting question as the question glyph; behind another page its bar has no width, and the room,
+    painted again as its bar leaves the screen (its resize), keeps the bar's last answer, so Main comes back as it
+    left."""
+    transport = Transport(room_ui["page"], history={1: reading(6)})
+    page = open_app(room_ui, transport, viewport={"width": 820, "height": 800})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+    transport.activities = dict(header_states("main"))["answer"]
+    transport.refresh()
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    seen = page.evaluate(_MAIN_MARK)
+    assert seen["glyph"] and 0 < seen["width"] < 640, seen
+    page.locator('[data-nav-page="settings"]').evaluate("el => el.click()")
+    page.locator("#page-settings").wait_for(state="visible")
+    page.wait_for_function("() => document.querySelector('#page-chat .chat-page-header').clientWidth === 0")
+    settle_frames(page)
+    away = page.evaluate(_MAIN_MARK)
+    assert away == {"glyph": True, "mark": "", "width": 0}, away
+    page.locator('[data-nav-page="chat"]').evaluate("el => el.click()")
+    page.locator("#page-chat").wait_for(state="visible")
+    settle_frames(page)
+    back = page.evaluate(_MAIN_MARK)
+    assert back["glyph"] and 0 < back["width"] < 640, back
+    assert transport.posts == [] and transport.decision_posts() == []
+
+
 # The list's question rows as drawn, on a page of their own with the product's stylesheets: a question no listed work
 # holds (no ⋯), a work's question (its ⋯) and a running work; each row's box, its View question's and its ⋯'s, and what
 # a press at the ⋯'s centre hits.

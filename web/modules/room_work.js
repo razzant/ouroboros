@@ -855,7 +855,7 @@ export function createRoomWork({
     // In Telegram's shared row (style.css) Main's title also goes whole or not at all, as Ouroboros's card in the sidebar
     // names it: it wins while it fits whole beside the status's mark; a "Main Chat" that would still be cut gives the
     // capsule to the room's state, whose word may then come back, whole.
-    let fittedWord = null, fittedWidth = null, fitNeeded = false;
+    let fittedWord = null, fittedWidth = null, fitNeeded = false, narrow = false;
     // Whether a box that ellipsizes its line cuts it, to the fraction of a pixel: an ellipsis shows for any overflow,
     // while scrollWidth rounds a word a fraction too wide down to its box (a "Sendi…" measured as fitting on a 393 pt
     // phone). The box's whole width is read by letting it take that width for a moment (room_work.css .rw-measure-whole),
@@ -951,7 +951,9 @@ export function createRoomWork({
             if (folded) caret.dataset.more = '1'; else delete caret.dataset.more;
             caret.innerHTML = folded ? SHELL_ICONS.more : '';
         }
-        const narrow = compactBar(bar);  // the question glyph's own measure (below)
+        // The question glyph's own measure (below). A bar out of sight has no width and decides nothing: it keeps its last
+        // answer until it has one, as its placement keeps its controls (page_header.js).
+        if (bar?.clientWidth !== 0) narrow = compactBar(bar);
         // The work's shape in the word's ink; while something in the room waits for the owner (a question, or an action
         // only the owner takes) the mark takes the owner's hue as status_mark.js markView draws it, and the word keeps
         // its own ink: Working with a question elsewhere stays Working. A pause by the owner or by Ouroboros is not the
