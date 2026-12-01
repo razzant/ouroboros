@@ -70,6 +70,7 @@ def test_code_observation_is_not_local_or_two_sided_consent(paired, monkeypatch,
                 "link_id": lid, "ssh_alias": "box-dev",
                 "remote_code": wrong_code if observation == "different" else local_code,
                 "code_check": "pending" if observation == "different" else "unreported",
+                "ssh_pending_step": "",
             }
         for confirm_remote in (False, True):
             with pytest.raises(peer_links.PeerLinkError) as refused:
@@ -78,6 +79,38 @@ def test_code_observation_is_not_local_or_two_sided_consent(paired, monkeypatch,
         assert peer_links.introduction_view(here, lid)["code_check"] == "pending"
         assert peer_links.introduction_view(here, lid)["ssh_pending_step"] == ""
         assert places.get_place(here, link["place_id"]).state == "paused"
+
+
+@pytest.mark.parametrize("change", ["reserved", "confirmed", "revoked"])
+def test_remote_code_observes_local_changes_during_the_code_read(paired, monkeypatch, change):
+    here, there, link = paired
+    lid = link["link_id"]
+    remote = peer_links.link_view(there, lid)
+    manager = peer_ssh_manager._PeerSshManager(here)
+    calls = []
+
+    def show(link_id, alias, argv, **_kwargs):
+        calls.append((link_id, alias, argv))
+        if change == "reserved":
+            row = peer_links.read_registry(here)["links"][lid]
+            peer_links.reserve_remote_confirmation(here, lid, row)
+        elif change == "confirmed":
+            peer_links.confirm(here, lid)
+        else:
+            peer_links.revoke(here, lid)
+        return PeerSshCommandResult(returncode=0, stdout=json.dumps({"link": remote}), stderr="")
+
+    monkeypatch.setattr(manager, "_run_remote_for_link", show)
+    with acting_as(here):
+        if change == "reserved":
+            response = manager.remote_code(lid)
+            assert response.get("ssh_pending_step") == "confirm"
+            assert response["code_check"] == "pending"  # the local reservation isn't a confirmation there
+        else:
+            with pytest.raises(peer_links.PeerLinkError) as refused:
+                manager.remote_code(lid)
+            assert (refused.value.status, refused.value.code) == (409, "link_not_pending")
+    assert calls == [(lid, "box-dev", ["link", "show", lid, "--json"])], "the read never writes to the peer"
 
 
 @pytest.mark.parametrize("mode,expected_writes", [("both", 1), ("receiver_first", 0), ("here_only", 0)])

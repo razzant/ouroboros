@@ -284,7 +284,7 @@ export function introView(state) {
     const alert = state.error ? `<p class="ui-status" role="alert" data-i18n-skip data-tone="error">${escapeHtml(state.error)}</p>${detail}` : '';
     if (state.step === 'code') {
         const standing = codeStanding(state);
-        const held = state.busy ? ' disabled' : '';
+        const held = state.busy || standing === 'reading' ? ' disabled' : '';  // while it reads, nothing is confirmed or removed
         const actions = standing === 'withdrawn'
             ? button(`data-intro-remove${held}`, tr('peer.link.remove', 'Remove link')) + button(`data-intro-again${held}`, tr('peer.link.again', 'Introduce again'), true)
             : button(`data-intro-differ${held}`, removeHereOnly(state, standing) ? tr('peer.link.remove_here', 'Remove here') : tr('peer.code.differ', 'They differ')) + button(`data-intro-match${state.busy || state.removalUnconfirmed || matchHeld(standing) ? ' disabled' : ''}`,
@@ -384,6 +384,10 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         disposeFade();
         backdrop.remove();
     }
+    function closeChangedLink(link) {
+        onChanged(link.placeId);
+        close();
+    }
     const say = (selector, text, tone = 'muted') => setResult(backdrop.querySelector(selector), { text, tone });
 
     function retell() {  // the rule's suggestion and its consequence follow the name
@@ -420,6 +424,11 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     // compared. Focus stays on the control the owner holds; a failed read gives it to Retry.
     const heldKey = () => ['[data-intro-differ]', '[data-intro-match]', '[data-intro-retry]']
         .find((selector) => document.activeElement?.matches?.(selector)) || '';
+    function recordPendingStep(link, step) {
+        link.sshPendingStep = step;
+        if (step === null) state.confirmationUncertain = true;
+        else if (step !== 'confirm') state.confirmationUncertain = false;
+    }
     async function readThere(priorRefusal = null) {
         const link = state.link;
         if (closed || !link?.autoSsh) return;
@@ -430,10 +439,12 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         try {
             const there = await api.readRemoteCode(link.linkId);
             if (closed || ask !== thereAsk) return;
+            if (there && Object.hasOwn(there, 'sshPendingStep')) recordPendingStep(link, there.sshPendingStep);
             applyRemoteRead(link, there, !there?.remoteReadRefusal && !isPeerCode(there?.remoteCode) && !there?.remoteWithdrawn
                 ? priorRefusal : undefined);
         } catch (error) {
             if (closed || ask !== thereAsk) return;
+            if (error?.status === 409 && refusalCode(error) === 'link_not_pending') { closeChangedLink(link); return; }
             applyRemoteRead(link, null, refusalCode(error) ? error : priorRefusal || error);
         }
         if (state.remoteRead === 'withdrawn') onChanged(link.placeId);
@@ -505,9 +516,9 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     }
     async function resumeEarlier(earlier) {
         if (!earlier || closed) return;
-        state.step = 'code'; state.link = earlier; state.earlier = null;
+        state.link = earlier; state.earlier = null;
         onChanged(earlier.placeId);
-        await readThere();
+        await observe(earlier);
     }
     const pendingFor = (link, alias) => link?.linkId && link.placeId && link.sshAuto && link.transport === 'channel'
         && link.sshAlias === alias && link.codeCheck === 'pending' && !link.revokedAt && isPeerCode(link.code);
@@ -550,7 +561,9 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         state.step = 'connect-unconfirmed';
         state.errorDetail = introFailureDetail(error);
         await checkConnect();
-        void refresh();
+        // The sheet can close (Escape) while checkConnect's observation still reads this link: its late
+        // completion must not catch up the page for a sheet nobody holds.
+        if (!closed) void refresh();
     }
     async function go() {
         const form = state.form, inviting = form.mode === 'invite', invite = form.invite.trim();
@@ -626,10 +639,10 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     // Its record here comes first (a Circles row may be older): a link that started or was removed closes the sheet; one
     // that cannot be read, or is not the link, place, peer and code shown, offers only Check again. Local pending is not
     // evidence of a refusal there.
-    async function settleConfirm(link, refusal = state.confirmRefusal || null) {
+    async function settleConfirm(link, refusal = state.confirmRefusal || null, observed = undefined) {
         state.confirmRefusal = refusal;
         const ask = ++thereAsk, from = state.step;  // a newer read, or a step left meanwhile (a removal), owns the sheet
-        const here = api.readLink ? await api.readLink(link.linkId, watching.signal).catch(() => null) : null;
+        const here = observed !== undefined ? observed : api.readLink ? await api.readLink(link.linkId, watching.signal).catch(() => null) : null;
         if (closed || ask !== thereAsk || state.step !== from) return;
         if (here?.linkId !== link.linkId || here.placeId !== link.placeId || here.code !== link.code
             || (link.peerInstallId && here.peerInstallId !== link.peerInstallId)) {
@@ -640,17 +653,13 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
             }
             void refresh();
         } else if (here.codeCheck === 'confirmed' || here.revokedAt) {
-            onChanged(link.placeId);
-            close();
+            closeChangedLink(link);
         } else {
             const uncertain = state.confirmationUncertain;
             // The host records a confirmation before sending it, and only this read says what stands now: `confirm` holds,
             // another reported step proves none is in flight, and a read that reports no step holds as an unanswered
             // confirmation does. A step an earlier Circles row drew is never used.
-            const step = typeof here.sshPendingStep === 'string' ? here.sshPendingStep : null;
-            state.link.sshPendingStep = step;
-            if (step === null) state.confirmationUncertain = true;
-            else if (step !== 'confirm') state.confirmationUncertain = false;
+            recordPendingStep(link, here.sshPendingStep ?? null);
             if (link.autoSsh) {
                 state.step = 'code';
                 if (refusal && !uncertain) applyRemoteRead(link, null, refusal);
@@ -666,30 +675,46 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     }
 
     async function checkAgain() {
+        if (state.step === 'confirm-unconfirmed' && state.link.autoSsh) return observe(state.link);
         begin();
         try {
             if (state.step === 'connect-unconfirmed') await checkConnect();
             else if (state.step === 'confirm-unconfirmed') await settleConfirm(state.link);
         } finally { end(); }
     }
-    // Retry, and Check again on a held confirmation, make the observation the check opened with (this exact link here, then
-    // the code there) and send nothing: a step the host has set or cleared since shows here as it would in a reopened sheet.
-    async function recheck() {
-        begin();
-        try { await settleConfirm(state.link, null); } finally {
-            end(state.step === 'code' && matchHeld(codeStanding(state)) ? '[data-intro-retry]' : '');
-        }
+    // The one observation of an automatic check: when it opens, on Resume of an earlier introduction, on Retry and on Check
+    // again of a held confirmation. This exact link here, then the code there, sending nothing, so each offers the same choice
+    // from what stands now. While it reads nothing can be confirmed or removed, and the sheet is not held busy: Escape closes it.
+    async function observe(link, observed) {
+        if (closed) return;
+        state.step = 'code'; state.remoteRead = 'reading'; state.remoteError = ''; state.remoteDetail = '';
+        state.error = ''; state.errorDetail = '';
+        end(heldKey());  // release any completed Connect before the read-only state takes over
+        await settleConfirm(link, null, observed);
+        if (!closed && state.step !== 'code') paint();
     }
 
-    // Remove this side's link, and the other computer's when `remote`. After a lost acknowledgement the same local link is
-    // read: a removal that landed is the answer, and no new mutation is sent.
+    // Every sheet removal asks the owner door to check the pending introduction and the chosen scope.
+    // A settled refusal ends a stale sheet, but after our own lost acknowledgement the local read can recover its outcome.
     async function revokeHere(link, remote) {
         let removed;
         try {
-            removed = await api.revokeLink(link.linkId, { revokeRemote: remote });
+            removed = await api.revokeLink(link.linkId, { revokeRemote: remote, expectPending: true });
         } catch (error) {
+            const code = error?.status === 409 ? refusalCode(error) : '';
+            const retrying = state.removalUnconfirmed;
+            if (code === 'link_not_pending' && !retrying) { closeChangedLink(link); return null; }
             removed = api.readLink ? await api.readLink(link.linkId, watching.signal).catch(() => null) : null;
-            if (removed?.linkId !== link.linkId || !removed.revokedAt) throw error;
+            if (closed) return null;
+            const sameLink = removed?.linkId === link.linkId;
+            const conflict = code === 'link_not_pending' || code === 'revoke_scope_changed';
+            if (sameLink && removed.revokedAt && (!conflict || retrying)) return removed;
+            if (code === 'revoke_scope_changed' || (code === 'link_not_pending' && sameLink)) {
+                state.removalUnconfirmed = false;
+                await observe(link, removed);  // reuse the fresh local read, then read the code there if still pending
+                return null;
+            }
+            throw error;
         }
         if (!removed?.revokedAt) throw new Error('Removal not confirmed');
         return removed;
@@ -709,6 +734,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
             backdrop.hidden = false;
             begin();
             const removed = await revokeHere(link, remote);
+            if (!removed || closed) return;
             onChanged(link.placeId);
             if (remote && removed.remoteRevoked !== true) {
                 state.step = 'removed'; state.removedCode = removed.remoteRefusalCode || '';
@@ -743,11 +769,13 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         ++thereAsk;
         begin();
         try {
-            await revokeHere(link, false);
+            const removed = await revokeHere(link, false);
+            if (!removed || closed) return;
             onChanged(link.placeId);
             Object.assign(state, { step: 'compose', link: null, remoteRead: '', remoteError: '', remoteDetail: '', error: '', errorDetail: '',
                 confirmationUncertain: false, confirmRefusal: null, removalUnconfirmed: false, form: freshForm(link.name, link.sshAlias || '') });
         } catch {
+            state.removalUnconfirmed = true;
             state.error = tr('peer.link.remove.unconfirmed.again', 'Removal was not confirmed. Choose Remove link to check or try again.');
         } finally {
             end(state.step === 'compose' ? '[data-intro-name]' : '[data-intro-again]');
@@ -782,7 +810,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         else if (target.matches('[data-intro-resume]')) void resumeEarlier(state.earlier?.link);
         else if (target.matches('[data-intro-back]')) backToForm();
         else if (target.matches('[data-intro-check]')) void checkAgain();
-        else if (target.matches('[data-intro-retry]')) void recheck();
+        else if (target.matches('[data-intro-retry]')) void observe(state.link);
         else if (target.matches('[data-intro-copy]')) {
             copyTextToClipboard(state.invitation.invite, { anchor: target })
                 .then(() => say('[data-intro-copied]', tr('peer.copied', 'Copied'), 'ok'))
@@ -864,7 +892,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     paint();
     disposeFocus = bindDialogFocus(dialog, { initialFocus: dialog.querySelector('[data-primary]:not([disabled])') || dialog.querySelector('[data-intro-name]') || body, returnFocus, onEscape: () => { if (!state.busy) close(); } });
     // An automatic check opens with that same observation; a link unreadable here says so and offers Check again.
-    if (state.step === 'code' && link?.autoSsh) void settleConfirm(link, null).then(() => { if (!closed && state.step !== 'code') paint(); });
+    if (state.step === 'code' && link?.autoSsh) void observe(link);
     return { close, get closed() { return closed; } };
 }
 

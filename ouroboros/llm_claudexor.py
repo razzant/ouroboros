@@ -495,11 +495,22 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
         slot.identity = issued
     opted_in, turn_state = _requested_turn_state(slot, str(target.get("connection") or ""))
     return {"source": target["source"], "model": target["resolved_model"], "account": account,
-            "messages": prepared, "tools": copy.deepcopy(tools or []),
+            "messages": prepared, "tools": _wire_ordered_tools(tools),
             # Absent is the legacy stateless shape; explicit null opts into an
             # active turn that has no captured state yet.
             **({"nativeContinuation": turn_state} if opted_in else {}),
             "toolChoice": copy.deepcopy(parameters.get("tool_choice", "auto")), "options": options}
+
+
+def _wire_ordered_tools(tools: list | None) -> list:
+    """Copies of the schemas in name order, as the OpenAI-shaped transports send them (#3898).
+
+    The registry's order moves when a skill reloads, an MCP server lists again or an extension is
+    enabled; sorted, the same set always sends the same bytes. Nothing else of a schema changes,
+    and the caller's list and objects are left as they were."""
+    ordered = copy.deepcopy(tools or [])
+    ordered.sort(key=lambda item: str(((item or {}).get("function") or {}).get("name") or ""))
+    return ordered
 
 
 class _ModelInvocation:

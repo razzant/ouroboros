@@ -184,6 +184,7 @@ def test_forked_task_captures_canonical_memory_and_exact_api_context():
 
 
 def test_forked_context_uses_canonical_global_cognition_not_child_noise(monkeypatch):
+    import ast
     import json
 
     from ouroboros.agent import Env
@@ -229,12 +230,15 @@ def test_forked_context_uses_canonical_global_cognition_not_child_noise(monkeypa
     # body, with an absolute canonical read address; actual dispatch of that call opens it.
     assert f"{len('CANONICAL_DEEP_REVIEW')} chars" in rendered
     assert "CANONICAL_DEEP_REVIEW" not in rendered and "CHILD_DEEP_NOISE" not in rendered
-    call = {"root": "runtime_data", "path": str((canonical / "memory" / "deep_review.md").resolve())}
-    pointer = f"Read: read_file(root='runtime_data', path={call['path']!r})"  # as the product spells it (repr)
-    assert json.dumps(pointer, ensure_ascii=False)[1:-1] in rendered
+    assert "Read: `canonical_readers.deep_review` in the Runtime context." in rendered  # the shared block's form
+    changing = messages[0]["content"][-1]["text"]  # this actor's reader, in its Runtime context
+    runtime = json.JSONDecoder().raw_decode(changing.split("## Runtime context\n\n", 1)[1])[0]
+    shown = ast.parse(runtime["canonical_readers"]["deep_review"].split(" (reader address,", 1)[0], mode="eval").body
+    call = {kw.arg: ast.literal_eval(kw.value) for kw in shown.keywords}
+    assert call == {"root": "runtime_data", "path": str((canonical / "memory" / "deep_review.md").resolve())}
     registry = ToolRegistry(repo_dir=env.repo_dir, drive_root=child)
     registry.set_context(ctx)
-    read = registry.execute("read_file", call)
+    read = registry.execute(shown.func.id, call)
     assert "CANONICAL_DEEP_REVIEW" in read and "CHILD_DEEP_NOISE" not in read
 
 
@@ -264,7 +268,9 @@ def test_deep_review_is_a_historical_pointer_dated_only_by_its_header(tmp_path):
         assert provenance in rendered and f"{len(original)} chars" in rendered
         assert "retained historical reasoning" not in rendered  # the report stays at its source
         assert "not a verdict on the current tree" in rendered
-        assert "Read: read_file(root='runtime_data', path='memory/deep_review.md')" in rendered
+        # The shared block names the reader by role; this actor's spelling of it rides the Runtime context.
+        assert "Read: `canonical_readers.deep_review` in the Runtime context." in rendered
+        assert "read_file(root='runtime_data', path='memory/deep_review.md') (reader address" in rendered
         assert "retained historical reasoning" in registry.execute(
             "read_file", {"root": "runtime_data", "path": "memory/deep_review.md"})  # the call shown opens it
         assert path.read_text(encoding="utf-8") == original
