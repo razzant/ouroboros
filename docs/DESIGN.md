@@ -549,7 +549,8 @@ and one line of its field stays as tall as the window and leaves the typed line 
 bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
 reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
 reply and staged files with a line and those 60 px is short for them while they stay, and keeps the
-60 px, so what floats above the composer stays clear. Reading back puts the keyboard
+60 px, so what floats above the composer stays clear. A short room whose bar and composer leave no band
+for what floats above the composer shows none of it until the band returns or the keyboard goes down. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.
