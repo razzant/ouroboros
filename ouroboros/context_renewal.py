@@ -552,10 +552,11 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     (the lists when they let fewer leave, and then the fewest of them). A cheaper
     fitting prefix is never passed over. Publish one exact cut.
 
-    ``fine`` is the unrounded size of the same request (the estimator's characters), ``None`` the rounded ``measure``
-    itself. It decides which lists stay, as a rounded price can tie two sets a character apart: characters add up row
-    by row and position by position (the record names each listed position on its own), so the one pass keeps exactly
-    the lists that save at least one character, the smallest of all list sets whenever any list saves one.
+    ``fine`` is the unrounded size of the same request (the estimator's characters; for a call, its measured input
+    before rounding, at the density admission takes for that size), ``None`` the rounded ``measure`` itself. It decides
+    which lists stay, as a rounded price can tie two sets a character apart: characters add up row by row and position
+    by position (the record names each listed position on its own), so the one pass keeps exactly the lists that save
+    at least one character, the smallest of all list sets whenever any list saves one.
     """
     from ouroboros.artifacts import actor_source_reference, store_actor_source_bytes
     from ouroboros.review_resident_rows import decision_list_row

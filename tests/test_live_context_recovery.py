@@ -108,8 +108,9 @@ def test_address_facts_keep_invocation_and_reader_but_not_trace_blob():
 
 @pytest.mark.parametrize('engine', ['gemini', 'openai', 'grok'])
 def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(host_world, packages, engine, monkeypatch):
-    """The call's cut also gets ``fine``, its own measure unrounded (RQ1F): the sealed request's estimate is that size
-    rounded to tokens at the session's density."""
+    """The call's cut also gets ``fine``, its own measure unrounded (RQ1F, RQ1G): the sealed request's characters over
+    four at the density admission takes for that candidate's own size, so its ceiling is the admitted estimate within a
+    token (a density above one can carry the token the characters round up by)."""
     import math
     from ouroboros import context_renewal
     from ouroboros.realtime_setup import loaded_provider, session_candidate
@@ -118,7 +119,7 @@ def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(hos
     sizes, cut = [], context_renewal.physical_window_cut
 
     def spy(rows, **kw):
-        sizes.append((kw['measure'](rows), math.ceil(math.ceil(kw['fine'](rows) / 4) * kw['density'])))
+        sizes.append((kw['measure'](rows), math.ceil(kw['fine'](rows))))
         return cut(rows, **kw)
     monkeypatch.setattr(context_renewal, 'physical_window_cut', spy)
     host = host_world.host
@@ -135,7 +136,7 @@ def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(hos
     _, request, evidence = session_candidate(host, provider['session'], LiveOptions())
     assert request.prompt_tokens_estimate + request.working_reserve_tokens <= window, evidence
     assert any(r['rung'] == 'physical_cut' for r in evidence['recovery'])
-    assert sizes and all(measured == rounded for measured, rounded in sizes), sizes
+    assert sizes and all(0 <= measured - rounded <= 1 for measured, rounded in sizes), sizes
     record = next(row for row in host.messages if row.get('_host_context_kind') == 'context_physical_cut')
     source = json.loads(record['content'].split('checkpoint JSON array: ')[1].rstrip('.'))
     checkpoint = json.loads(read_actor_source_bytes(host.ctx.drive_root, host.ctx.task_id, source))
@@ -147,6 +148,90 @@ def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(hos
     # The untouched newer suffix remains exactly the delivered bytes, not a host retelling.
     remaining = [row for row in host.messages if row in original]
     assert remaining == original[len(original)-len(remaining):]
+
+
+def test_a_call_lists_the_review_that_fits_at_the_density_its_own_size_is_priced_at(host_world, packages, monkeypatch):
+    """Astra RQ1G G1, at the session entry point (the offline native OpenAI Realtime factory, no socket): two concluded
+    reviews with one in work between them, and a recent usage observation, recorded through the product API, that
+    prices a request the size of both lists listed at a higher density. Both lists listed is the smallest in
+    characters but costs more measured tokens than the second list alone, which fits. The call's walk weighs each set
+    at the density admission takes for its own size, so it keeps the second list: the admitted session lists it and
+    the owner's earlier instruction stays (weighed on characters alone, both stayed, did not fit, and it left)."""
+    from ouroboros import capability_evidence as evidence_store, context_renewal, review_history_view as view
+    from ouroboros import review_ledger as ledger
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.realtime_setup import loaded_provider, session_candidate
+    from ouroboros.review_resident_rows import _review_index_identity, concluded_parts
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.review_change import _handle_review_change
+    from ouroboros.tools.review_collection import reference_for
+    from tests.test_context_physical_cut import _priced_cut
+    from tests.test_review_ledger import CHANGE, _answer, _facts, _raw
+
+    host, real = host_world.host, context_renewal.physical_window_cut
+    provider = loaded_provider('openai_realtime:openai')
+    factory, model = provider['session'], provider['catalog'].models[0]
+    host.turn.native_model, host._session_opened = model.id, True
+    root = host.ctx.drive_root
+    ctx = ToolContext(repo_dir=host.ctx.repo_dir, drive_root=root, budget_drive_root=root, task_id=host.ctx.task_id)
+    records = []
+    for i, length in enumerate((3300, 350, 6000)):  # the first and the last concluded by their author, the middle not
+        finding = {'item': 'code_quality', 'verdict': 'FAIL', 'severity': 'critical',
+                   'reason': ('The reviewer checked the callers. ' * 200)[:length]}
+        answer = {'change': _answer('change', 'FAIL', [finding])}
+        record = ledger.write_record(root, ledger.build_commit_gate_record(_facts(
+            [_raw('reviewer', 'model', parts=CHANGE, answers=answer, raw_text=json.dumps(answer))], task_id=ctx.task_id,
+            repo_dir=str(ctx.repo_dir), review_wave_id=f'wave-{i}'), drive_root=root))
+        records.append(record['record_id'])
+        if i != 1:
+            _handle_review_change(ctx, review_reference=reference_for(record), author_conclusion={
+                'state': 'abandoned', 'rationale': 'I am ending this reviewed variant.'})
+    parts = {_review_index_identity(row)[1]: row for row in view.review_context_updates(
+        ctx, families={'commit': ''}, messages=[]) if _review_index_identity(row)}
+    earlier = bound_host_row('owner_words', 'My earlier recorded instruction. ' * 1800)
+    inputs = [*host.messages, earlier, *(parts['record:' + rid] for rid in records), parts['accounts'],
+              bound_host_row('owner_words', 'Newest owner instruction.'),
+              {'role': 'assistant', 'content': 'Current tail.'}]
+    seen = {}
+
+    class Priced(Exception):
+        pass
+
+    def spy(rows, **kw):  # the measured price of each list set beside the units before the lists, as the cut builds it
+        first, second = sorted(concluded_parts(rows))
+        groups = context_renewal._cut_units(rows, usable_input=kw['usable'], density=kw['density'])[0]
+        head = [i for group in groups[:groups.index((first,))] for i in group]
+        seen.update(usable=kw['usable'], first=first, second=second, prices={
+            listed: kw['measure'](_priced_cut(rows, head, listed))
+            for listed in ((first,), (second,), (first, second))})
+        if 'cut' not in seen:
+            raise Priced
+        seen['cut'] = real(rows, **kw)
+        return seen['cut']
+    monkeypatch.setattr(context_renewal, 'physical_window_cut', spy)
+
+    def session(window):
+        host.messages[:] = inputs
+        host.model = replace(model, facts=replace(model.facts, conversation_window_tokens=window, basis='provider'))
+        return session_candidate(host, factory, LiveOptions())
+    with pytest.raises(Priced):  # cold: no usage observed yet, every set at density one
+        session(12000)
+    first, second, cold, reserve = seen['first'], seen['second'], seen['prices'], 12000 - seen['usable']
+    pair, alone = cold[(first, second)], cold[(second,)]
+    assert pair < alone < cold[(first,)], 'the fixture: both lists listed is smallest, then the second list alone'
+    witness = (pair + alone) // 4  # comparable (within 2x) to the pair's size, not to the second list's alone
+    evidence_store.record_token_density(root, host.plan.model, prompt_chars=4 * witness,
+                                        prompt_tokens=round(witness * 1.45),
+                                        route_fp=host.turn.observation_fingerprint(),
+                                        basis=evidence_store.MAIN_DENSITY_BASIS, view_kind=host.plan.view_kind)
+    seen['cut'] = None
+    window = alone + reserve + 80
+    _, request, evidence = session(window)
+    priced, (kept, receipt) = seen['prices'], seen['cut']
+    assert priced[(second,)] <= seen['usable'] < min(priced[(first,)], priced[(first, second)]), (
+        'the fixture: only the second list alone fits once both lists are priced at the observed density', priced)
+    assert receipt and receipt.get('listed_positions') == [second] and earlier in kept, receipt
+    assert earlier in host.messages and request.prompt_tokens_estimate + request.working_reserve_tokens <= window
 
 
 @pytest.mark.parametrize('shape,ratio,stays', [('plain', 0.75, True), ('interleaved', 1.6, False)])
