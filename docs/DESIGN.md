@@ -541,8 +541,9 @@ breaks the line; Ctrl, Cmd or Alt with Enter send like Enter. Enter sends
 nothing when it commits an input-method composition or the field is empty,
 disabled, read-only or settled, and once when held; a rejected answer keeps
 its draft. A message field grows with its text or placeholder to one cap, then
-scrolls; touch keyboards are asked for a Send label (support varies). Under a phone
-keyboard the composer caps at a quarter of the visible height, keeps a line and 60 px of
+scrolls; touch keyboards are asked for a Send label (support varies). Under a touch
+keyboard the room gets shorter in either layout, and docked the sidebar stays beside it: the
+composer caps at a quarter of the visible height, keeps a line and 60 px of
 feed; a shorter room sheds air and the capsule row, then feed. The composer never rises over the
 bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
 reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
