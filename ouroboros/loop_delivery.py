@@ -50,12 +50,9 @@ log = logging.getLogger("ouroboros.loop")
 
 
 def _loop():
-    """The parent loop module, read at call time.
+    """Return the loop facade for call-time lookup.
 
-    The loop's members stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there), so this leaf
-    resolves every cross-reference through the module at each call instead
-    of freezing whatever object a from-import saw at import time.
+    This keeps shared names patchable at their ``ouroboros.loop`` bindings.
     """
     from ouroboros import loop
 
@@ -261,7 +258,7 @@ def apply_delivery_subject_decision(
         # Main may keep the complete answer while nominating a new review subject.
         if candidate.finalization_control == "owner_revision_required" or candidate.finalization_control.startswith("effect_revision_required"):
             candidate.finalization_control = "awaiting_control"
-        _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
+        _publish_delivery_candidate(tools, candidate, llm_trace)
     return True, ""
 
 
@@ -434,19 +431,19 @@ def _replace_delivery_candidate(
         tools._ctx._delivery_effective_criteria = json.loads(json.dumps(
             _effective_delivery_criteria(tools._ctx), ensure_ascii=False, default=str,
         ))
-    if (isinstance(previous_candidate, _loop().DeliveryCandidate) and previous_candidate.full_text == full_text
+    if (isinstance(previous_candidate, DeliveryCandidate) and previous_candidate.full_text == full_text
             # An unchanged repeat under the same (known or UNKNOWN) evidence stays that candidate.
-            and _loop()._current_delivery_candidate(ctx, llm_trace) is previous_candidate):
+            and _current_delivery_candidate(ctx, llm_trace) is previous_candidate):
         previous_candidate.finalization_control = control
         tools._ctx._delivery_control_required = False
-        _loop()._publish_delivery_candidate(tools, previous_candidate, llm_trace)
+        _publish_delivery_candidate(tools, previous_candidate, llm_trace)
         return previous_candidate
     # Retention never waits on the evidence read (#1224): unknown evidence keeps the answer.
     evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, ctx, llm_trace)
     content_hash = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
     revision = int(getattr(tools._ctx, "_delivery_candidate_revision", 0) or 0) + 1
     tools._ctx._delivery_candidate_revision = revision
-    candidate = _loop().DeliveryCandidate(
+    candidate = DeliveryCandidate(
         full_text=full_text,
         content_sha256=content_hash,
         revision=revision,
@@ -469,7 +466,7 @@ def _replace_delivery_candidate(
     from ouroboros.tools.review_result import supersede_result_runs
 
     supersede_result_runs(llm_trace, f"candidate-{revision}")  # forced rails replace here too
-    _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
+    _publish_delivery_candidate(tools, candidate, llm_trace)
     return candidate
 
 
@@ -505,10 +502,10 @@ def _live_delivery_candidate(ctx: _RoundLimitContext) -> Optional[DeliveryCandid
     tools = getattr(ctx, "tools", None)
     if tools is not None:
         candidate = getattr(tools._ctx, "_delivery_candidate", None)
-        if isinstance(candidate, _loop().DeliveryCandidate):
+        if isinstance(candidate, DeliveryCandidate):
             return candidate
     candidate = getattr(ctx, "delivery_candidate", None)
-    return candidate if isinstance(candidate, _loop().DeliveryCandidate) else None
+    return candidate if isinstance(candidate, DeliveryCandidate) else None
 
 
 def _current_delivery_candidate(
@@ -519,7 +516,7 @@ def _current_delivery_candidate(
 
     if ctx is None or getattr(ctx, "tools", None) is None:
         return None
-    candidate = _loop()._live_delivery_candidate(ctx)
+    candidate = _live_delivery_candidate(ctx)
     if candidate is None:
         return None
     if _loop()._owner_generation_changed(ctx.tools._ctx):
@@ -546,7 +543,7 @@ def _degrade_retained_delivery_candidate(
     _ensure_explicit_acceptance_binding(candidate)
     tools = getattr(ctx, "tools", None)
     if tools is not None:
-        _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
+        _publish_delivery_candidate(tools, candidate, llm_trace)
     ctx.delivery_candidate = candidate
     return candidate
 
@@ -609,7 +606,7 @@ def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace:
     if candidate is not None:
         candidate.control_episode_seen = True
         tools._ctx._delivery_control_required = True
-        _loop()._publish_delivery_candidate(tools, candidate, trace)
+        _publish_delivery_candidate(tools, candidate, trace)
 
 
 def observe_completion_hold(tools: ToolRegistry, ctx: Any, origin: str, reason: str, subreason: str = "") -> None:
@@ -623,7 +620,7 @@ def observe_completion_hold(tools: ToolRegistry, ctx: Any, origin: str, reason: 
         from ouroboros.preflight_receipts import canonical_data_root
 
         candidate = getattr(tools._ctx, "_delivery_candidate", None)
-        retained = isinstance(candidate, _loop().DeliveryCandidate)
+        retained = isinstance(candidate, DeliveryCandidate)
         root = canonical_data_root(tools._ctx)
         _loop()._emit_checkpoint_event(
             getattr(ctx, "event_queue", None), str(getattr(ctx, "task_id", "") or ""),
@@ -834,7 +831,7 @@ def _arm_delivery_control(
     skip_if_unchanged: bool = False,
 ) -> None:
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
-    if not isinstance(candidate, _loop().DeliveryCandidate):
+    if not isinstance(candidate, DeliveryCandidate):
         return
     _loop()._delivery_evidence_state(tools, ctx, llm_trace)
     candidate.finalization_control = control
@@ -861,7 +858,7 @@ def _arm_delivery_control(
     observed = capture_acceptance_observation(tools._ctx, llm_trace, getattr(ctx, "incoming_messages", None))
     if prompt := acceptance_observation_prompt(tools._ctx, observed):
         _loop()._append_or_merge_user_message(ctx.messages, prompt, slot=tools._ctx)
-    _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
+    _publish_delivery_candidate(tools, candidate, llm_trace)
 
 
 def _hold_delivery_for_skill_action(
@@ -877,12 +874,12 @@ def _hold_delivery_for_skill_action(
     """
 
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
-    if not isinstance(candidate, _loop().DeliveryCandidate):
+    if not isinstance(candidate, DeliveryCandidate):
         return
     candidate.finalization_control = control
     tools._ctx._delivery_control_required = True
     candidate.control_episode_seen = True
-    _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
+    _publish_delivery_candidate(tools, candidate, llm_trace)
 
 
 class _ParsedObject(dict):
@@ -997,7 +994,7 @@ def _resolve_forced_delivery_control_body(
     the ``relay_replies`` envelope (the offered relay return: refused without its action, never prose).
     With ``tool_ctx`` the request's verdict is left on ``tool_ctx._forced_completion``."""
 
-    if not isinstance(candidate, _loop().DeliveryCandidate):
+    if not isinstance(candidate, DeliveryCandidate):
         candidate = None
     parsed, duplicate_protocol_key, embedded_protocol = _parse_delivery_control_body(raw if isinstance(raw, str) else "")
     if native or isinstance(parsed, dict) and ("action" in parsed or "relay_replies" in envelope_keys):
@@ -1219,7 +1216,7 @@ def _prepare_delivery_candidate(content: Any, tools: ToolRegistry, limit_ctx: An
     if resumed and quiet_held:
         return False, content  # a quiet selection lost with its execution id is chosen again
     fresh = control == "fresh" and (explicit or str(content or "").strip() or quiet_held)
-    candidate = held if not fresh or (explicit and held is not None) else _loop()._replace_delivery_candidate(
+    candidate = held if not fresh or (explicit and held is not None) else _replace_delivery_candidate(
         tools, limit_ctx, llm_trace, str(content or ""), control="candidate")
     if isinstance(candidate, DeliveryCandidate):
         if fresh:
@@ -1349,7 +1346,7 @@ def _no_tool_final_answer(
         if services_finalized and not stopping:
             evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, limit_ctx, llm_trace)
             candidate = getattr(tools._ctx, "_delivery_candidate", None)
-            if (isinstance(candidate, _loop().DeliveryCandidate)
+            if (isinstance(candidate, DeliveryCandidate)
                     and candidate.stale(evidence_revision, evidence_fingerprint)):
                 if content and str(content).strip():
                     messages.append({"role": "assistant", "content": str(content)})
@@ -1370,7 +1367,7 @@ def _no_tool_final_answer(
         orphan_suffix = _loop()._forced_orphan_note(limit_ctx, include_terminal=False)
         set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan_suffix)
         candidate = getattr(tools._ctx, "_delivery_candidate", None)
-        if isinstance(candidate, _loop().DeliveryCandidate):
+        if isinstance(candidate, DeliveryCandidate):
             mark = ("host_child_status_suffix" if orphan_suffix else
                     "plan_review_advisory" if plan_suffix and not _plan_review_only_awaited(llm_trace) else "")
             # Each mark states a suffix of THIS exit: a held answer kept for a later exit drops one whose cause has
@@ -1378,7 +1375,7 @@ def _no_tool_final_answer(
             own = not candidate.degraded or candidate.degraded_reason in _SUFFIX_MARKS
             if own and (mark or candidate.degraded):
                 candidate.degraded, candidate.degraded_reason = bool(mark), mark
-                _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
+                _publish_delivery_candidate(tools, candidate, llm_trace)
             content = candidate.full_text
 
     shown_review: list = []  # what was put before the mind: a hold that only waits is told from an outcome shown
@@ -1420,7 +1417,7 @@ def _no_tool_final_answer(
                     follow_loop_admission(tools._ctx, True)
 
     def mark_owner_revision(sealed: bool = False) -> None:  # the retained answer needs a revision round
-        if isinstance(candidate, _loop().DeliveryCandidate):
+        if isinstance(candidate, DeliveryCandidate):
             candidate.finalization_control = "owner_revision_required"
             tools._ctx._delivery_control_required = bool(candidate.control_episode_seen or sealed)
             if candidate.control_episode_seen or sealed:
@@ -1480,7 +1477,7 @@ def _no_tool_final_answer(
     # Fresh after projection too: a child can finish between these synchronous calls on another worker.
     evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, limit_ctx, llm_trace)
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
-    if (not stopping and isinstance(candidate, _loop().DeliveryCandidate)
+    if (not stopping and isinstance(candidate, DeliveryCandidate)
             and candidate.stale(evidence_revision, evidence_fingerprint)):
         if candidate.full_text:
             messages.append({"role": "assistant", "content": candidate.full_text})
@@ -1494,8 +1491,8 @@ def _no_tool_final_answer(
                                       control=evidence_notice_control(evidence_revision, evidence_fingerprint))
         solving_again()
         return held("evidence_changed", "" if evidence_fingerprint else "unverifiable")
-    if isinstance(candidate, _loop().DeliveryCandidate):
-        _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
+    if isinstance(candidate, DeliveryCandidate):
+        _publish_delivery_candidate(tools, candidate, llm_trace)
         content = candidate.full_text
     from ouroboros.place_reply import accept_focus_completion, prepare_focus_reply, refusal_facts
     if stopping:
