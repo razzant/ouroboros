@@ -1,0 +1,258 @@
+# TEMPORARY verification for the macOS cold-start admission fix (#3397 family). This workflow lives
+# only on the uniquely named branch verify/macos-worker-size-39fb, which carries the reviewed product
+# commit B plus exactly this one file, and is never merged; delete the branch after reading the run.
+# Tests the exact product commit and separately proves the previous cold-start decision on its parent.
+name: macOS worker size verify (temporary)
+
+on:
+  push:
+    branches: ["verify/macos-worker-size-39fb"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-macos-worker-size-39fb
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Cold-start admission, nine modules plus the presence named case, doc contracts, base negative control, size gate
+    if: ${{ github.ref == 'refs/heads/verify/macos-worker-size-39fb' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # REPLACE the three placeholders before pushing the scaffold branch, from the final commit:
+      # the base commit B was cut from (the negative-control tree), the reviewed product commit B,
+      # and B's exact tree. VERIFY_WORKFLOW is this file's path on the branch; update it if renamed.
+      VERIFY_BASE_COMMIT: "f1e511b9d36f8e59c87a2db03dbe5aef37716032"
+      VERIFY_B_COMMIT: "e60be08bb80711823bd74478a0f77df0c9c87bc7"
+      VERIFY_B_TREE: "ecdf3d9908ddd39c09697cd3c321ea426b9fdd94"
+      VERIFY_WORKFLOW: .github/workflows/verify.yml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind this branch to B plus exactly this workflow
+        run: |
+          set -euo pipefail
+          for name in VERIFY_BASE_COMMIT VERIFY_B_COMMIT VERIFY_B_TREE; do
+            if ! [[ "${!name}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::$name must be a full 40-hex object name; replace the placeholder (got '${!name}')"
+              exit 1
+            fi
+          done
+          [ "$(git cat-file -t "$VERIFY_BASE_COMMIT")" = commit ] || { echo "::error::the base is not a commit here"; exit 1; }
+          [ "$(git cat-file -t "$VERIFY_B_COMMIT")" = commit ] || { echo "::error::B is not a commit here"; exit 1; }
+          [ "$(git rev-parse "$VERIFY_B_COMMIT^{tree}")" = "$VERIFY_B_TREE" ] || { echo "::error::B's tree is not VERIFY_B_TREE"; exit 1; }
+          [ "$(git rev-parse "$VERIFY_B_COMMIT^")" = "$VERIFY_BASE_COMMIT" ] || { echo "::error::the base is not in B's history"; exit 1; }
+          git merge-base --is-ancestor "$VERIFY_B_COMMIT" HEAD || { echo "::error::B is not in this branch's history"; exit 1; }
+          [ "$(git rev-parse HEAD^)" = "$VERIFY_B_COMMIT" ] || { echo "::error::the scaffold tip's immediate parent is not B"; exit 1; }
+          changed="$(git diff --no-renames --name-status "$VERIFY_B_COMMIT" HEAD)"
+          expected="$(printf 'A\t%s' "$VERIFY_WORKFLOW")"
+          if [ "$changed" != "$expected" ]; then
+            echo "::error::this branch must be B plus exactly the one added workflow file"
+            printf '%s\n' "$changed"
+            exit 1
+          fi
+          {
+            echo "### Inputs"
+            echo "- branch tip $(git rev-parse HEAD) = B + $VERIFY_WORKFLOW"
+            echo "- base $VERIFY_BASE_COMMIT"
+            echo "- B $VERIFY_B_COMMIT, tree $VERIFY_B_TREE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test exactly B (detached checkout)
+        run: |
+          set -euo pipefail
+          git checkout --quiet --detach "$VERIFY_B_COMMIT"
+          [ "$(git rev-parse HEAD)" = "$VERIFY_B_COMMIT" ]
+          [ "$(git rev-parse "HEAD^{tree}")" = "$VERIFY_B_TREE" ]
+
+      # The ordinary CI's own setup action (profile test; install-project 'false' is its supported
+      # exact-tree mode, so no editable install leaks into the negative control's base checkout).
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          profile: test
+          install-project: 'false'
+
+      # The ordinary CI's lint form (python -m ruff check . --select F), narrowed to the nine Python
+      # paths this patch touches; docs/architecture/05-supervisor-loop.md is not Python.
+      - name: Lint the touched paths (ruff F)
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: >-
+          python -m ruff check --select F
+          ouroboros/engine_facts.py
+          supervisor/conversation_lane.py
+          supervisor/events_worker_reports.py
+          supervisor/log_addressing.py
+          supervisor/pool_admission.py
+          supervisor/worker_chat_lane.py
+          tests/test_pool_admission.py
+          tests/test_conversation_lane_vitals.py
+          tests/test_presence_moved_lifecycle.py
+
+      # Targeted modules, plain pytest as the ordinary CI runs them: these modules isolate state under
+      # pytest tmp_path fixtures, so scripts/safe_test.py ($HOME isolation for the store lane) is not
+      # needed here. Hermetic dirs come from the fixtures themselves.
+      - name: The nine confirmed pool and memory modules
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python -m pytest \
+            tests/test_pool_admission.py \
+            tests/test_host_memory.py \
+            tests/test_queue_context_observation.py \
+            tests/test_conversation_lane_vitals.py \
+            tests/test_engine_facts.py \
+            tests/test_dispatch_choice.py \
+            tests/test_owner_wait_pool.py \
+            tests/test_conversation_lane_pool.py \
+            tests/test_worker_demand.py \
+            -q --tb=short -rs --junitxml="$RUNNER_TEMP/pool-modules.xml"
+          python - "$RUNNER_TEMP/pool-modules.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          # Each named behaviour must have executed on the selected product tree.
+          required = [
+              "test_a_macos_fresh_process_size_admits_no_cold_burst",
+              "test_a_tasks_loaded_context_sizes_its_process_once_before_any_beat_and_the_next_task_keeps_it",
+              "test_a_beat_is_never_a_loaded_size_and_a_frame_of_another_process_or_generation_moves_neither_size",
+              "test_other_platforms_measure_nothing_new_and_keep_their_heartbeat_admission",
+              "test_an_acting_unsized_process_is_charged_its_growth_to_the_loaded_mean_until_it_waits",
+              "test_loaded_process_growth_and_smaller_loads_across_handoffs_in_either_delivery_order",
+              "test_a_late_read_or_a_wall_clock_set_back_never_reorders_the_sizes_of_one_process",
+              "test_a_workers_beat_and_call_read_their_sizes_one_at_a_time_in_the_order_they_are_marked",
+              "test_the_machine_is_read_once_a_pass_outside_q_and_the_serializer_and_never_beside_an_idle_process",
+              "test_byte_noise_keeps_the_census_and_a_changed_verdict_moves_it",
+              "test_a_lifetime_peak_preserves_resident_growth_before_and_after_resume[load resident peak]",
+              "test_a_lifetime_peak_preserves_resident_growth_before_and_after_resume[resident peak load]",
+              "test_a_lifetime_peak_preserves_resident_growth_before_and_after_resume[load peak resident]",
+              "test_a_carried_turn_on_macos_sizes_its_carrier_once_its_context_is_in_it_and_its_beats_stay_heartbeat_sizes",
+              "test_a_macos_measurement_rides_the_dated_facts_and_darwin_admission_uses_f_tight",
+          ]
+          for name in required:
+              cases = [tc for tc in root.iter("testcase") if tc.get("name") == name]
+              assert len(cases) == 1, f"{name}: missing from the passing selection ({len(cases)})"
+              bad = [child.tag for child in cases[0] if child.tag in ("failure", "error", "skipped")]
+              assert not bad, f"{name}: not clean on B: {bad}"
+              print(f"green on B: {name}")
+          PY
+
+      # The one changed case of tests/test_presence_moved_lifecycle.py: it pins IS_MACOS off inside the
+      # test, so its exact start-phase frames hold on any host (Ubuntu here) with no size measured.
+      - name: The changed presence named case
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python -m pytest \
+            "tests/test_presence_moved_lifecycle.py::test_a_readmitted_saved_turn_reports_its_own_start_phases_to_its_row_and_work_line" \
+            -q --tb=short -rs --junitxml="$RUNNER_TEMP/presence-named-case.xml"
+          python - "$RUNNER_TEMP/presence-named-case.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          name = "test_a_readmitted_saved_turn_reports_its_own_start_phases_to_its_row_and_work_line"
+          cases = [tc for tc in root.iter("testcase") if tc.get("name") == name]
+          assert len(cases) == 1, f"the named case is missing from the run ({len(cases)})"
+          bad = [child.tag for child in cases[0] if child.tag in ("failure", "error", "skipped")]
+          assert not bad, f"the named case is not clean on B: {bad}"
+          print(f"green on B: {name}")
+          PY
+
+      # The patch edits one book (architecture 05, the supervisor-loop chapter): docs_sync holds the
+      # reference books' executable contracts, and that chapter's paragraph names the PERSISTENCE
+      # lifecycles whose rows persistence_inventory pins.
+      - name: Document contracts (the edited supervisor-loop book and the PERSISTENCE rows it names)
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: python -m pytest tests/test_docs_sync.py tests/test_persistence_inventory.py -q --tb=short -rs
+
+      - name: Materialize the base tree and place the final test on it
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/base-tree"
+          git worktree add --quiet --detach "$root" "$VERIFY_BASE_COMMIT"
+          [ "$(git -C "$root" rev-parse HEAD)" = "$VERIFY_BASE_COMMIT" ]
+          # Only the final test file is placed on the base; no candidate code is copied onto it.
+          cp "$GITHUB_WORKSPACE/tests/test_pool_admission.py" "$root/tests/test_pool_admission.py"
+          git -C "$root" status --porcelain -- tests/test_pool_admission.py
+          echo "BASE_ROOT=$root" >> "$GITHUB_ENV"
+
+      # The negative control: the reviewed test, run ONLY by its node id on the base code, must fail
+      # at the behavioural starts() == 0 assertion — exit exactly 1 and a JUnit XML with exactly one
+      # testcase, one failure carrying "assert 64 == 0" and the reviewed message; no error or skip
+      # counts (an import or collection problem exits with another code and shows as error/skip).
+      - name: The cold-burst test is red on the base at the behavioural assertion alone
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        env:
+          BASE_ROOT: ${{ env.BASE_ROOT }}
+        run: |
+          set -euo pipefail
+          cd "$BASE_ROOT"
+          python -c "import os, supervisor.pool_admission as pa; assert pa.__file__.startswith(os.environ['BASE_ROOT']), pa.__file__"
+          set +e
+          PYTHONPATH="$BASE_ROOT" python -m pytest \
+            "tests/test_pool_admission.py::test_a_macos_fresh_process_size_admits_no_cold_burst" \
+            -q --tb=short -rs --junitxml="$RUNNER_TEMP/base-cold-start.xml" > "$RUNNER_TEMP/base-cold-start.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/base-cold-start.txt"
+          if [ "$code" -ne 1 ]; then
+            echo "::error::expected exactly pytest exit 1 (one failed assertion) on the base, got $code"
+            exit 1
+          fi
+          python - "$RUNNER_TEMP/base-cold-start.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          name = "test_a_macos_fresh_process_size_admits_no_cold_burst"
+          cases = [tc for tc in root.iter("testcase") if tc.get("name") == name]
+          assert len(cases) == 1, f"expected exactly the named testcase, got {len(cases)}"
+          bad = [c.tag for c in cases[0] if c.tag in ("error", "skipped")]
+          assert not bad, f"collection error or skip is not the behavioural red: {bad}"
+          failures = [c for c in cases[0] if c.tag == "failure"]
+          assert len(failures) == 1, f"expected exactly one failure, got {len(failures)}"
+          text = (failures[0].get("message") or "") + "\n" + (failures[0].text or "")
+          assert "assert 64 == 0" in text, f"not the expected behavioural red (assert 64 == 0): {text[:200]}"
+          assert "a size before any load sizes no burst" in text, f"not the reviewed assert's message: {text[:200]}"
+          print("base red verified: one failure, assert 64 == 0, 'a size before any load sizes no burst'")
+          PY
+          {
+            echo "### The base is red at the cold-burst assertion (expected)"
+            echo "- pytest exit $code: exactly one failure, assert 64 == 0 with the reviewed message"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Compare the product with its own parent, after collecting the behavioural results above.
+      - name: Decide the reference-book growth mode
+        id: book_mode
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          EVENT: ${{ github.event_name }}
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+        run: python scripts/book_growth_mode.py
+
+      - name: Size ratchet against the base
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.VERIFY_BASE_COMMIT }}
+          OURO_BOOK_GROWTH_MODE: ${{ steps.book_mode.outputs.mode }}
+        run: python -m pytest tests/ -m size_ratchet -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/size"
