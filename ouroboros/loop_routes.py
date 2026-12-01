@@ -97,19 +97,22 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
             ctx._pending_handover_reason = "settings_change"
     model, use_local, effort = _loop()._apply_runtime_overrides(ctx, *route)
     role, ctx.active_role_override = getattr(ctx, "active_role_override", None), None
+    # An ordinary switch to a server engine sends in the role it was judged in (``control_runtime``), never a held
+    # fallback's; unlike a return it records no request and keeps the route's own account.
+    switched, ctx._switch_role = (None if role else getattr(ctx, "_switch_role", None)), None
     if role and getattr(ctx, "primary_route", None) and not getattr(ctx, "_owner_model_primary_changed", False):
         from ouroboros.primary_route_observation import record_primary_return_request
         record_primary_return_request(ctx, model, use_local, role)
     if model != previous[0]:
         # Price the destination's sanitized wire, not reasoning it cannot replay.
         messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, previous[0], model)
-    if ((model, use_local) != previous or role  # a view that still fits is never rewritten for an effort alone
+    if ((model, use_local) != previous or role or switched  # a view that still fits is never rewritten for an effort alone
             or effort_lengthens_request(str(getattr(context_fit_plan, "provider", "") or ""),
                 getattr(context_fit_plan, "start_reasoning_effort", route[2]), effort)):
         context_fit_plan, active_context_mode = _loop()._rebind_context_fit_plan(
             context_fit_plan, tools, messages, model=model, use_local=use_local, preferred_mode=preferred_mode,
             start_mode=active_context_mode, tool_schemas=tool_schemas, reasoning_effort=effort,
-            **({"model_role": role, "model_route": {}} if role else {}))
+            **({"model_role": role, "model_route": {}} if role else {"model_role": switched} if switched else {}))
     if request_id := getattr(ctx, "_owner_model_request_id", None):
         ctx._owner_model_applied_id, ctx._owner_model_request_id = request_id, None
         ctx._owner_model_primary_changed = False

@@ -77,8 +77,15 @@ _SPAWN_ALLOWLIST = {
     # under the executor's foreground record (execution_domain.attached_launch), waited and settled before return.
     "ouroboros/work_domain.py",
     "ouroboros/local_model.py",           # custody record added at spawn
+    # ControlMaster uses spawn_supervised; short-lived mux/oneshot ssh helpers use new process group + _ACTIVE_SUBPROCS panic/stop sweep.
+    "ouroboros/peer_ssh.py",
+    "ouroboros/peer_ssh_exec.py",
     "ouroboros/extension_companion.py",   # custody write-through added at spawn
     "ouroboros/tools/services.py",        # routed through spawn_supervised
+    # A remote engine's short SSH commands: each ONE waited child published through
+    # shell_process.tracked_start (Panic and the generation's stop reach it), killed at its
+    # transport bound; its long-lived forward goes through spawn_supervised.
+    "ouroboros/remote_engines.py",
     "supervisor/update_merge.py",        # bounded pre-restart import/compile smoke
     "supervisor/git_ops.py",             # shared bounded Git/dependency helpers (waited + panic-tracked)
     # v7 G1 split: sync_runtime_dependencies (the waited + panic-tracked pip
@@ -180,6 +187,8 @@ _PROCESS_KINDS = {
     "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap
     "ouroboros/maintenance.py::MaintenanceChild._recover_dialogue": "maintenance child",
     "ouroboros/maintenance.py::MaintenanceChild._run": "maintenance child",
+    "ouroboros/peer_ssh.py::PeerSshHolder._spawn_master": "peer ssh",
+    "ouroboros/peer_ssh_exec.py::_run_ssh_subproc": "peer ssh",
     "ouroboros/storage.py::StorageCounter._run": "storage count",
     "ouroboros/storage_free.py::FreeSpace._size": "free space sizing",
     "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
@@ -196,6 +205,8 @@ _PROCESS_KINDS = {
     "ouroboros/skill_publish_scanner.py::_run_detect": "publish scanner",
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
     "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
+    "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
+    "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run.spawn": "tracked command",  # the memory-gated start
     "ouroboros/tools/skill_exec.py::_run_skill_subprocess": "tracked command",
@@ -250,6 +261,12 @@ _STOPPERS = {
         "restart": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
         "panic": ("panic: maintenance_child.stop",),
         "fault": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
+    },
+    "peer ssh": {
+        "quit": ("teardown: stop_owned_work",),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
+        "panic": ("panic: panic_stop_peer_ssh",),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "room history reader": {
         "quit": ("teardown: history_reader.stop",),
@@ -341,6 +358,9 @@ _STOPPERS = {
                   "worker exit: ouroboros.tools.shell_process.kill_all_tracked_subprocesses"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
+    "remote SSH master": {"quit": ("survives: daemon scope; its retire (Disconnect, a removed row) or Panic ends it",),
+                          "restart": ("survives: as at Quit; a next body without remote engines retires it first",),
+                          "fault": ("survives: as at Quit",), "panic": ("panic: panic_scope_census", "panic: _remote_panic_step")},
     "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
     "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
                            "pipe ends it",),

@@ -838,12 +838,12 @@ def edit_place(drive_root: Any, place_id: str, action: str, *, author: str,
         raise PlaceError("place_owner_confirmation_required", "owner_accounts",
                          "Confirm this account from the owner's door or the place sheet.")
 
-    was: list[str] = []
+    was: list[tuple[str, str, str]] = []
 
     def change(old: Place | None) -> Place | None:
         if old is None:
             raise PlaceError("place_not_found", "place_id")
-        was[:] = [old.state]
+        was[:] = [(old.state, old.connector, old.conversation_id)]
         for name, args in changes:
             if name not in _CHOICE_ACTIONS:
                 old = _change_place(old, name, author, args)
@@ -862,10 +862,17 @@ def edit_place(drive_root: Any, place_id: str, action: str, *, author: str,
         return choice
     place = _write(drive_root, place_id, change, expected_revision, choose, author, by)
     if (author == AUTHOR_OWNER and place is not None and place.connector == "ouroboros" and was
-            and was[0] != STATE_ACTIVE and place.state == STATE_ACTIVE):  # my human made a link's place Active again
+            and was[0][0] != STATE_ACTIVE and place.state == STATE_ACTIVE):  # my human made a link's place Active again
         from ouroboros.peer_replies import resume_returned
 
         resume_returned(drive_root, link_id=place.conversation_id)  # what that link is still owed goes now
+    if was and was[0][1] == "ouroboros" and (place is None or place.state != was[0][0]):
+        try:
+            from ouroboros import peer_ssh_manager
+
+            peer_ssh_manager.sync_place(drive_root, place_id, link_id=was[0][2])
+        except Exception:  # noqa: BLE001 - place edit already landed; holder reconciles on next sync
+            pass
     return place
 
 
@@ -922,10 +929,20 @@ def _circle_string(value: Any, field: str) -> str:
     return value.strip()
 
 
+def _validate_place_model(model: str) -> None:
+    if not model:
+        return
+    from ouroboros.remote_recipients import place_model_refusal
+    code, message = place_model_refusal(model)
+    if code:
+        raise PlaceError(code, "model", message)
+
+
 def create_circle(drive_root: Any, *, name: str, text: str = "", model: str = "", author: str) -> dict:
     """A new circle at the end of the order; its words, when given, are ``author``'s."""
     _author(author)
     words, model, made = _circle_string(text, "text"), _circle_string(model, "model"), {}
+    _validate_place_model(model)
 
     def mutate(current: dict) -> dict:
         circles, revision = list(current.get("circles", ())), current["revision"] + 1
@@ -960,6 +977,7 @@ def edit_circle(drive_root: Any, circle_id: str, *, author: str, expected_revisi
             raise PlaceError("circle_revision_conflict", "revision", f"Current revision: {old['revision']}")
         row = {**old, **({"name": _circle_name(name, circles, circle_id)} if name is not None else {})}
         if model is not None:
+            _validate_place_model(model)
             row["model"] = model
         if words is not None and (words != old["text"] or (words and old["text_author"] not in (*OWNER_VOICE, author))):
             row.update(text=words, text_author=author if words else "", text_at=utc_now_iso() if words else "")
@@ -1025,6 +1043,8 @@ def _change_place(old: Place | None, action: str, author: str, values: dict) -> 
             raise PlaceError("place_invalid_string", field)
         if field == "state" and value.strip() == STATE_ACTIVE and author != AUTHOR_OWNER:
             raise PlaceError("place_activation_owner_only", "state")
+        if field == "model":
+            _validate_place_model(value.strip())
         return replace(old, **{field: value.strip()})
     if action == "set_wakes":
         facts = values.get("wakes")

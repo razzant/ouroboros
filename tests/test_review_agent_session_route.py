@@ -273,7 +273,9 @@ def test_narrative_clean_verdict_survives_via_light_extraction(tmp_path, fake_ro
     # Exactly one session launch and exactly one extraction call.
     assert len(fake_route.instances[0].start_requests) == 1
     assert len(llm.calls) == 1
-    assert llm.calls[0]["reasoning_effort"] == "low"
+    from ouroboros.llm_openai_compatible import SERVICE_EFFORT
+
+    assert llm.calls[0]["reasoning_effort"] == SERVICE_EFFORT  # the client resolves it on the route it sends on
     # The delta is disclosed on the actor record AND durably.
     deltas = actor["usage"]["capability_delta"]
     assert any(d["reason"] == "extraction_instead_of_schema" for d in deltas)

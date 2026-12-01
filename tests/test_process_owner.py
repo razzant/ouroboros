@@ -413,10 +413,12 @@ def test_overload_stops_growth_only_under_machine_pressure(monkeypatch, slots, t
     reason = process_overload.stop_reason(int(tree * gib), memory, floor=watch.floor_bytes)
     assert bool(reason) is stops, reason
     assert not process_overload.stop_reason(int(tree * gib), None, floor=watch.floor_bytes)
-    # macOS's measurement-only figures stop nothing, however alarming (issue #3397: an upper estimate of 0, warn).
+    # OverloadWatch keeps reading available_bytes, never admission_available_bytes: a 2-worker tree on a 7-8 GB Mac
+    # whose file cache dipped below reserve while compressible inactive pages keep available_bytes above reserve runs on.
     alarming = host_memory.DarwinVM(16384, dict.fromkeys(("Pages free", "Pages speculative", "Pages inactive",
                                                           "File-backed pages"), 0), 2, 0.0)
-    measured = host_memory.MemorySnapshot(memory.total_bytes, memory.available_bytes, pressure, alarming)
+    measured = host_memory.MemorySnapshot(memory.total_bytes, memory.available_bytes, pressure, alarming, 0)
+    assert measured.admission_room_bytes == 0
     assert process_overload.stop_reason(int(tree * gib), measured, floor=watch.floor_bytes) == reason
 
 

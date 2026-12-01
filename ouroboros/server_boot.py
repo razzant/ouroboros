@@ -28,6 +28,24 @@ from ouroboros.server_liveness import BOOT, BootDocument
 from ouroboros.server_process import _embedded_uvicorn_server, log
 
 
+def prepare_process_scope(root: pathlib.Path) -> None:
+    """Finish the local Panic fallback before any new connection can be opened by this server."""
+    from ouroboros import process_scope
+    from ouroboros.installation_stop import installation_panic
+
+    process_scope.initialize_installation_scope(root)
+    try:
+        if installation_panic(root, strict=True):
+            from ouroboros.remote_stops import close_forwards
+
+            result = close_forwards(root)
+            if result.get("error") or any(row["unconfirmed"] or row.get("publication_cleanup")
+                                          for row in result.get("tunnels", {}).values()):
+                log.warning("Local remote-engine cleanup after Panic is not confirmed: %s", result)
+    except Exception:
+        log.warning("Local remote-engine cleanup after Panic is not confirmed", exc_info=True)
+
+
 def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> None:
     """The skills part of startup: the built-in source's work on this data root, then the starter
     installer for a new install that skips onboarding (``skill_starter.skills_startup``)."""
@@ -65,6 +83,12 @@ def resume_peer_replies(root: pathlib.Path) -> None:
         announce_existing_channels_at_start(root)
     except Exception:  # noqa: BLE001
         log.warning("peer channels were not announced at startup", exc_info=True)
+    try:
+        from ouroboros.peer_ssh_manager import sync_all as sync_peer_ssh
+
+        sync_peer_ssh(root)
+    except Exception:  # noqa: BLE001
+        log.warning("peer SSH channel holders did not start at boot", exc_info=True)
 
 
 def remember_log_listings(root: pathlib.Path) -> threading.Thread:
@@ -222,8 +246,13 @@ async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_eve
 
 
 async def stop_embedded_services(boot: Any) -> None:
-    """Shut down embedded ASGI listeners (Host Service and peer letters door) and close their bound sockets."""
+    """Shut down SSH channel holders, embedded ASGI listeners (Host Service and peer letters door) and sockets."""
     from contextlib import suppress
+
+    with suppress(Exception):
+        from ouroboros.peer_ssh_manager import stop_all_for_shutdown
+
+        await asyncio.to_thread(stop_all_for_shutdown, 3.0)
 
     for prefix in ("peer_door", "host_service"):
         server = getattr(boot, f"{prefix}_server", None)

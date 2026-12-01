@@ -88,7 +88,6 @@ from ouroboros.server_liveness import (  # noqa: F401
 from ouroboros.server_liveness import BOOT, start_boot_coordinator, wait_event
 from ouroboros.server_maintenance import (  # noqa: F401
     bind_body_lifespan,
-    _migrate_startup_cancel_latches,
     _startup_worker_pids,
     _installed_skill_names,
     _periodic_supervisor_maintenance,
@@ -1101,7 +1100,7 @@ async def lifespan(app):
     live = not pytest_default_real_data_dir  # a bare pytest run must not initialize the real data root
     if live:  # an imported ASGI app is admitted here; main() already was
         admit_data_root(lifespan_drive_root)
-        process_scope.initialize_installation_scope(lifespan_drive_root)  # idempotent after main(); first for an imported app
+        server_boot.prepare_process_scope(lifespan_drive_root)  # local Panic recovery before any owner endpoint opens
     held_reset = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
     if held_reset:
         settings, _, _ = apply_runtime_provider_defaults(load_settings())

@@ -550,7 +550,8 @@ def _provision_snapshot(ctx: ToolContext, drive: pathlib.Path, target_root: str,
             target_root=target_root, definitely_unrun=True)
     _record_baseline_manifest(drive, task_id, invocation_id, handle,
                               **({"start_folder": folder.as_posix()} if folder.parts else {}))
-    return (replace(handle, path=str(pathlib.Path(handle.path) / folder)) if folder.parts else handle), None
+    return (replace(handle, path=str(pathlib.Path(handle.path) / folder), copy_root=handle.path)
+            if folder.parts else handle), None
 
 
 _NESTED_REPOSITORIES_SHOWN = 20
@@ -622,6 +623,7 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
         ARTIFACT_STATUS_READY_NO_CHANGES,
         ARTIFACT_STATUS_READY_WITH_CHANGES,
     )
+    from ouroboros.remote_returns import returned_outputs
     from ouroboros.subagent_worktrees import UNSAVED_REASONS
 
     status = str(manifest.get("status") or "")
@@ -663,7 +665,7 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
             "Read manifest_read, its file artifacts, and patch_read when present."
         ),
         **({"unsaved_paths": unsaved} if unsaved else {}),
-    }
+    } | returned_outputs(cap_dir, read_prefix, getattr(entry, "invocation_id", ""))  # its kept ignored outputs
     if manifest.get("result_commit"):
         block["result_commit"] = str(manifest["result_commit"])
     if status not in {ARTIFACT_STATUS_READY_WITH_CHANGES, ARTIFACT_STATUS_READY_NO_CHANGES}:
@@ -917,12 +919,9 @@ def capture_terminal_patch_for_drive(drive: Any, entry: _RunCustody, *, gateway=
 
     if entry is None or entry.review_owned:
         return None  # the review owner compares against its frozen subject, never a product baseline
-    from ouroboros.delegate_directory import in_place_block, is_in_place_run
-    if is_in_place_run(entry):
-        from ouroboros.headless import refresh_in_place_native_capture
-        note = refresh_in_place_native_capture(drive, entry)
-        block = in_place_block(entry)  # no run patch, disposition or fictitious apply
-        return {**block, "native_capture": note} if note else block
+    from ouroboros.delegate_directory import worked_in_place_block
+    if (kept := worked_in_place_block(drive, entry, gateway)) is not None:  # its edits stay where it made them
+        return kept
 
     def finish(block, transport=None, *, record=False):
         if publish and record:
@@ -1001,6 +1000,9 @@ def capture_terminal_patch_for_drive(drive: Any, entry: _RunCustody, *, gateway=
             return {**_capture_block(entry, cap_dir, manifest), "status": "failed", "retry": retry,
                     "note": f"A saved ready capture exists, but {gap}, so it is neither published nor captured "
                             "over. Its files, the private copy and the pins are kept; nothing was applied."}
+    from ouroboros.remote_workspace import staged_result_unreturned
+    if (unreturned := staged_result_unreturned(entry, cap_dir)) is not None:  # the host's staged copy comes home first
+        return unreturned
     from ouroboros.subagent_worktrees import find_execution_snapshot
     snapshot = find_execution_snapshot(entry.snapshot_id) or {}
     from ouroboros import work_domain  # a work copy's presence through the confined descent

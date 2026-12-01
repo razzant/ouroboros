@@ -21,7 +21,7 @@ from ouroboros.contracts.realtime import RealtimeSetupError, canonical_json
 from ouroboros.realtime_session import joined
 
 CURRENT = ContextVar('live_connection', default=None)
-FIELDS = ('plan', '_physical_context', '_renewal_window', '_renewal_facts', '_held_input', '_growth',
+FIELDS = ('plan', '_physical_context', '_renewal_window', '_renewal_facts', '_held_input', '_held_status', '_growth',
           '_history_at_receipt', '_serving_history_at_receipt', '_selected_text_estimate', '_selected_raw_estimate', '_session_instructions',
           '_density_input', '_engine_input_tokens', '_connection_quote', '_connection_accounting', '_meter_watermark', 'connection_number',
           '_view_session_factory', '_view_session_options', '_prepared_view', '_schemas_mode',
@@ -103,7 +103,7 @@ class PreparedConnection:
         self.ready, self.activate, self.result = (loop.create_future() for _ in range(3))
         for future in (self.ready, self.result):
             future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
-        self.caught_up = False
+        self.caught_up, self._catchup = False, None
         self.task = asyncio.create_task(self._lifetime())
         self.task.add_done_callback(self._cleanup_result)
         host._connection_tasks.append(self.task)
@@ -116,8 +116,11 @@ class PreparedConnection:
             error = self.host._connection_ledger.failures.get(str(self.view.connection_number))
         if error is not None and hasattr(self, 'connection'):
             self.connection['cleanup_failure'] = type(error).__name__
+            # A settled candidate's only record: the host's own code, or the engine's numeric close code, never its text.
+            code = error.code if isinstance(error, RealtimeSetupError) else getattr(getattr(error, 'rcvd', None), 'code', None)
             (getattr(self, 'view', None) or self._fit_source).observe('host', canonical_json({
-                'type': 'call.connection_cleanup_failed', 'error_class': type(error).__name__}))
+                'type': 'call.connection_cleanup_failed', 'error_class': type(error).__name__,
+                **({'code': str(code)} if code is not None else {})}))
 
     async def run(self, consume):
         # The adopted consumer polls before this connection declares its rates. Capture stays in the hub from
@@ -130,6 +133,42 @@ class PreparedConnection:
         except asyncio.CancelledError:
             await self.close()
             raise
+
+    def stale(self):
+        """Everything adoption would refuse, read while the serving connection still owns its socket (its last check
+        runs after it is gone): the fitted prefix or tools changed, a tool batch completed, the account changed, or the
+        measured append-only tail does not fit (``catch_up`` False). The consumer compares its promised options."""
+        if not hasattr(self, 'source'):
+            return False
+        if self.reader is not None and self.reader.task.done():
+            return True  # its transport closed, or its engine refused it, while it waited for the handoff
+        from ouroboros.realtime_credentials import capture_session_credentials
+        messages = self.host.messages
+        return (messages[:len(self.source)] != self.source or self.host.schemas != self.source_schemas
+                or any(row.get('tool_calls') or row.get('role') == 'tool' for row in messages[len(self.source):])
+                or self.catch_up() is False or self.ahead
+                and capture_session_credentials(self.host.turn, self.provider).scope != self.credentials.scope)
+
+    def catch_up(self):
+        """The current append-only tail's measured verdict: True fits (or nothing to catch up), False refused, None
+        not yet measured. Adoption reuses the measurement while the tail is unchanged."""
+        tail = self.host.messages[len(self.source):]
+        return True if not tail else None if self._catchup is None or self._catchup[0] != tail else bool(self._catchup[1])
+
+    async def measure_catch_up(self):
+        tail = copy.deepcopy(self.host.messages[len(self.source):])
+        self._catchup = (tail, await self._measure_tail(tail) if tail else None)
+
+    async def _measure_tail(self, tail):
+        from ouroboros.llm_attempt import main_context_fit_refusal
+        from ouroboros.realtime_setup import measure_session_wire, rows_for_engine
+        view = self.view
+        _, request, evidence, _ = await joined(asyncio.to_thread(measure_session_wire,
+            view, view.plan, [*rows_for_engine(view.messages, vision=self.host.model.vision,
+                fresh=not self.options.resume_handle, owner_mode=view.plan.preferred_mode, schemas=view.schemas), *tail],
+            view.schemas, self.provider['session'], self.options, _room_fact=False, fresh=False, opening_allowance_tokens=(
+                self.session.output_bound_tokens or self.session.selected.output_allowance_tokens)))
+        return None if main_context_fit_refusal(request) is not None else (request, evidence)
 
     async def close(self):
         if not self.task.done():
@@ -193,8 +232,7 @@ class PreparedConnection:
     async def _adopt(self):
         from ouroboros.capability_breakage import adopt_told
         from ouroboros.live_context_view import record_session_view
-        from ouroboros.realtime_setup import measure_session_wire, text_input_estimate, rows_for_engine
-        from ouroboros.llm_attempt import main_context_fit_refusal
+        from ouroboros.realtime_setup import text_input_estimate, rows_for_engine
         host, view = self.host, self.view
         async with host._tools_lock:
             if self.ahead:
@@ -212,13 +250,10 @@ class PreparedConnection:
                 raise RealtimeSetupError('prepared_stale', 'a tool batch completed while preparing')
             evidence, manifest = view._prepared_view
             if tail:
-                _, request, evidence, _ = await joined(asyncio.to_thread(measure_session_wire,
-                    view, view.plan, [*rows_for_engine(view.messages, vision=host.model.vision,
-                        fresh=not self.options.resume_handle, owner_mode=view.plan.preferred_mode, schemas=view.schemas), *tail], view.schemas, self.provider['session'], self.options,
-                    _room_fact=False, fresh=False, opening_allowance_tokens=(
-                        self.session.output_bound_tokens or self.session.selected.output_allowance_tokens)))
-                if main_context_fit_refusal(request) is not None:
+                measured = self._catchup[1] if self.catch_up() is not None else await self._measure_tail(tail)
+                if measured is None:
                     raise RealtimeSetupError('prepared_stale', 'new canonical rows need the ordinary ladder again')
+                request, evidence = measured
                 measured = evidence['fit']['measurement']
                 capacity = measured['capacity_total_tokens']
                 remaining = (capacity - measured['estimated_input_tokens'] - measured['response_reserve_tokens']
@@ -285,6 +320,8 @@ class PreparedConnection:
             await drain_exposure(host)
             async with host._tools_lock:
                 self.source_revision = host._history_version
+                take = getattr(host, 'refit_snapshot', None)  # the structure this candidate is fitted from
+                self.source_snapshot = take() if take is not None else None
                 self.source, self.source_schemas = copy.deepcopy(host.messages), copy.deepcopy(host.schemas)
                 source = self._fit_source = copy.copy(host)
                 source._connection_owner, source._connection_view = host, None
@@ -376,6 +413,7 @@ class PreparedConnection:
                 exc.refused_fit = self.sealed_fit  # bound once, by the lease whose connection refused
             if isinstance(exc, RealtimeSetupError) and exc.code == 'context_capacity':
                 exc.source_revision = getattr(self, 'source_revision', None)
+                exc.source_snapshot = getattr(self, 'source_snapshot', None)
                 exc.proposed_schemas = getattr(self, 'source_schemas', None)  # the refused proposal, compared by value
             for future in (self.ready, self.result):
                 if not future.done():

@@ -855,6 +855,12 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             legacy_model_lane_supplied="model_lane" in params,
             legacy_executor_supplied="executor" in params,
         )
+        from ouroboros.delegate_start_claims import computer_candidate, confirm_computer
+
+        try:
+            configured_subagent, computer_label = computer_candidate(ctx, configured_subagent, params)
+        except ValueError as exc:
+            return _computer_schedule_refusal(ctx, exc)
         parent_cognitive_route = capture_cognitive_route(
             ctx, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
     except SubagentSelectionError as exc:
@@ -894,6 +900,12 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     workspace_root, workspace_mode, parent_workspace, folder_error = _child_workspace(ctx, metadata, params)
     if folder_error:
         return folder_error
+    try:
+        write_root = str(params.get("write_root") or "").strip() if computer_label else ""
+        choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent", args=params,
+                                  geometry=(workspace_root, workspace_mode, str(Path(write_root).resolve()) if write_root else ""))
+    except ValueError as exc:
+        return _computer_schedule_refusal(ctx, exc)
     tid = new_task_id()
     parent_project_id = str(getattr(ctx, "project_id", "") or "").strip()
     requested_surface = str(params.get("write_surface") or "").strip().lower()
@@ -1048,6 +1060,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         workspace_root=workspace_root, workspace_mode=workspace_mode,
         executor_ref=executor_ref, context=context, parent_task_id=parent_task_id,
     )
+    if choice and (refusal := _consume_child_computer(ctx, choice, tid, child_drive)):
+        return refusal
     try:
         write_task_result(
             status_drive_root,
@@ -1103,6 +1117,23 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "write_root": (task_constraint.get("write_root") or "", "caller" if str(params.get("write_root") or "").strip()
                        else "host-minted coop tree" if str(effective_write_root or "").strip() else "parent workspace"),
     })
+
+
+def _computer_schedule_refusal(ctx, exc):
+    code = getattr(exc, "code", "computer_invalid")
+    return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {code}: {exc}", reason=code)
+
+
+def _consume_child_computer(ctx, choice, tid, child_drive):
+    from ouroboros.delegate_start_claims import ComputerRefusal
+
+    try:
+        choice.consume(tid)
+    except ComputerRefusal as exc:
+        if child_drive is not None:  # only this provisional child; no requested status or event was written
+            shutil.rmtree(child_drive, ignore_errors=True)
+        return _computer_schedule_refusal(ctx, exc)
+    return ""
 
 
 def _child_constraint(ctx, params, requested_surface, workspace, metadata, named):
