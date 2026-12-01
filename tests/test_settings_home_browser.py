@@ -107,6 +107,9 @@ def test_search_opens_a_row_where_it_lives_and_the_ask_line_leaves_a_draft(subsc
     page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=width < 720)
     page.goto(ui["url"] + "/#settings")
     page.locator(HOME).wait_for(state="visible")
+    # The search is a one-line field inside its capsule: words longer than the field end in an ellipsis, as in every
+    # one-line field (the shared rule names the capsule's `[type="search"]` entry itself).
+    assert page.locator("#settings-search").evaluate("n => getComputedStyle(n).textOverflow") == "ellipsis"
 
     # A tab Settings had still leads somewhere; an old label finds the row that replaced it.
     assert "home:permissions" in search_settings(page, "behavior")
