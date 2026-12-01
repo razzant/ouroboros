@@ -1734,6 +1734,86 @@ def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_ques
     assert transport.posts == [] and transport.decision_posts() == []
 
 
+# The list's question rows as drawn, on a page of their own with the product's stylesheets: a question no listed work
+# holds (no ⋯), a work's question (its ⋯) and a running work; each row's box, its View question's and its ⋯'s, and what
+# a press at the ⋯'s centre hits.
+_QUESTION_ROWS = """async (width) => {
+    const { createRoomWork } = await import('/static/modules/room_work.js');
+    const { emptyWorkState, reconcileWorkState } = await import('/static/modules/work_status.js');
+    const work = (id, extra) => ({ work_id: id, room: 1, name: '', kind: 'task', project_id: '', episode: { task_id: id, live: true },
+        activity: 'working', transition: 'none', call: '', because: [], tails: [], turn: [], release: 'self',
+        members: { ids: [id] }, controls: [], since: 0, confirmed: true, mark: 'moving', live: true, ...extra });
+    const asking = work('t-ask', { activity: 'waiting', live: false, mark: 'still', release: 'owner',
+        because: [{ code: 'owner_answer', text: 'Waiting for your answer' }], turn: [{ kind: 'question', task_id: 't-ask', quiz_id: 'q-ask' }],
+        controls: [{ action: 'stop', target: 't-ask' }] });
+    const running = work('t-run', { controls: [{ action: 'pause', target: 't-run' }, { action: 'stop', target: 't-run', scope: 'cascade' }] });
+    const room = { activity: 'waiting', transition: 'none', call: '', amber: true, mark: 'still', confirmed: true,
+        turn: [{ kind: 'open_question', task_id: 't-old', quiz_id: 'q-old' }], works: ['t-ask', 't-run'] };
+    const state = reconcileWorkState(emptyWorkState(), { supervisor_ready: true, works: [asking, running], works_complete: true,
+        works_gaps: [], work_summary: { counts: {}, turn: 0, confirmed: true }, rooms: { 1: room } }, 1);
+    const page = document.querySelector('.page'), header = document.querySelector('.chat-page-header');
+    const badge = document.querySelector('.status-badge');
+    Object.assign(badge.dataset, { tone: 'wait', mark: 'still', owner: '1', amber: 'question' });
+    window.rooms = createRoomWork({ page, statusBadge: badge, messagesDiv: document.querySelector('.chat-messages'),
+        ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, works: () => state,
+        stateSnapshots: { latest: () => ({ supervisor_ready: true, works: [], works_complete: true }) },
+        liveCardRecords: new Map(), pendingSubmissions: new Map() });
+    header.querySelector('.rw-trigger').click();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return true;
+}"""
+_QUESTION_GEOMETRY = """(size) => {
+    const list = document.querySelector('.chat-page-header .rw-list');
+    list.style.inlineSize = size;
+    const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom }; };
+    return [...list.querySelectorAll('.rw-row')].map((row) => {
+        const more = row.querySelector('.rw-more'), view = row.querySelector('.rw-pill-question');
+        const centre = more ? (() => { const r = more.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })() : null;
+        return { id: row.dataset.id, more: row.dataset.more, row: box(row), main: box(row.querySelector('.rw-main')), view: box(view),
+            end: parseFloat(getComputedStyle(row).paddingInlineEnd), moreHit: centre ? more.contains(document.elementFromPoint(...centre)) : null };
+    });
+}"""
+
+
+def test_a_question_row_without_its_more_gives_view_question_the_rows_end(room_ui):
+    """A question's row with no ⋯ gives View question the row's end; a row with its ⋯ keeps that ⋯ whole and pressable;
+    in a narrow list each View question goes under its row's words, and back beside them when the list widens (DESIGN
+    "Room work status", review P5, owner 27.11.2026)."""
+    page = room_ui["page"]
+    page.set_viewport_size({"width": 1240, "height": 800})
+    page.route("**/question-rows", lambda route: route.fulfill(content_type="text/html", body="""
+        <!doctype html><html data-theme="dark" data-layout="docked"><head><meta charset="UTF-8">
+        <link rel="stylesheet" href="/static/ui.css"><link rel="stylesheet" href="/static/style.css">
+        <link rel="stylesheet" href="/static/room_work.css">
+        <style>body{display:block;margin:0}.page{position:relative;width:560px;height:760px}</style></head>
+        <body><div class="page active"><header class="chat-page-header app-page-header"><div class="app-page-title-block">
+        <div class="app-page-title-row"><span class="app-page-title">Main</span></div></div>
+        <div class="app-page-actions ui-chrome-group"><span class="status-badge">Waiting for your answer</span></div>
+        </header><div class="chat-messages"></div></div></body></html>"""))
+    page.goto(room_ui["url"] + "/question-rows")
+    page.evaluate(_QUESTION_ROWS, 560)
+    page.wait_for_selector(".chat-page-header .rw-row", state="attached")
+    wide = {row["id"]: row for row in page.evaluate(_QUESTION_GEOMETRY, "")}
+    assert [(key, wide[key]["more"]) for key in ("question:t-old:q-old", "t-ask", "t-run")] == [
+        ("question:t-old:q-old", "0"), ("t-ask", "1"), ("t-run", "1")], wide
+    bare = wide["question:t-old:q-old"]
+    assert abs(bare["row"]["r"] - bare["end"] - bare["view"]["r"]) <= 1, ("View question at the row's end", bare)
+    for key in ("t-ask", "t-run"):
+        assert wide[key]["moreHit"] is True, ("the row's ⋯ whole and pressable", wide[key])
+    asked = wide["t-ask"]
+    assert asked["view"]["r"] <= asked["row"]["r"] - asked["end"] - 20, ("its ⋯ keeps the row's end", asked)
+    for key in ("question:t-old:q-old", "t-ask"):
+        assert abs(wide[key]["view"]["t"] - wide[key]["main"]["t"]) < wide[key]["main"]["b"] - wide[key]["main"]["t"], (
+            "beside the row's words in a wide list", wide[key])
+    narrow = {row["id"]: row for row in page.evaluate(_QUESTION_GEOMETRY, "300px")}
+    for key in ("question:t-old:q-old", "t-ask"):
+        assert narrow[key]["view"]["t"] >= narrow[key]["main"]["b"] - 0.5, ("under the row's words in a narrow list", narrow[key])
+    assert narrow["t-ask"]["moreHit"] is True, narrow["t-ask"]
+    again = {row["id"]: row for row in page.evaluate(_QUESTION_GEOMETRY, "")}
+    assert again["question:t-old:q-old"]["view"]["t"] < again["question:t-old:q-old"]["main"]["b"], again
+    page.evaluate("rooms.destroy()")
+
+
 def test_search_taken_from_the_status_returns_there_also_when_already_open(room_ui):
     """Search opened from the draft with the keyboard, then taken again from the room's status while it is open: its
     Escape gives the keyboard back to the status, the door it was last taken from, and the query stays (review P3,

@@ -1048,11 +1048,9 @@ test('a narrow bar ends in ⋯ and draws a waiting question as the question glyp
 
 // DESIGN "Room work status": View question takes its row's end where the row has no ⋯ (its producer says so), and the
 // list's narrow width puts it under the row's words (room_work.css work-list).
+// Which rows have their ⋯; where each View question is drawn (the row's end, or under its words in a narrow list) is
+// measured in the browser (tests/test_room_work_browser.py, a question row without its ⋯).
 test('a question row without ⋯ gives View question its end; a work row keeps its ⋯ slot', () => {
-    const css = readFileSync(new URL('../room_work.css', import.meta.url), 'utf8');
-    assert.ok(css.includes('.rw-list { container: work-list / inline-size;'), 'the list is the narrow width\'s container');
-    assert.ok(/@container work-list \(max-width: 20rem\) \{\s*\.rw-row\[data-verb="question"\] \{ grid-template-areas: "main main more" "verb verb verb"/
-        .test(css), 'a narrow list puts View question under the row\'s words');
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work;
     try {
