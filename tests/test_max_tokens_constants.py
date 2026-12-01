@@ -282,7 +282,7 @@ def test_measured_density_never_loosens_a_models_own_review_pack_cap(tmp_path, m
     from ouroboros.capability_evidence import (
         _DENSITY_MEMO,
         record_token_density,
-        resolve_token_density,
+        resolve_review_token_density,
     )
     from ouroboros.tools.review_helpers import calibrated_input_token_limit
 
@@ -303,7 +303,7 @@ def test_measured_density_never_loosens_a_models_own_review_pack_cap(tmp_path, m
         tmp_path, "anthropic/claude-fable-5",
         prompt_chars=chars, prompt_tokens=int(1.58 * chars / 4),
     )
-    density, source = resolve_token_density(tmp_path, "anthropic/claude-fable-5")
+    density, source = resolve_review_token_density(tmp_path, "anthropic/claude-fable-5")
     assert source == "measured"
     tightened = limit("anthropic/claude-fable-5")
     assert tightened <= cold
@@ -315,7 +315,7 @@ def test_measured_density_never_loosens_a_models_own_review_pack_cap(tmp_path, m
         tmp_path, "anthropic/claude-fable-5",
         prompt_chars=chars, prompt_tokens=int(1.1 * chars / 4),
     )
-    assert resolve_token_density(tmp_path, "anthropic/claude-fable-5")[0] == density
+    assert resolve_review_token_density(tmp_path, "anthropic/claude-fable-5")[0] == density
     assert limit("anthropic/claude-fable-5") == tightened
 
     # A measured DENSER value still tightens further (the direction that prevents 400s).

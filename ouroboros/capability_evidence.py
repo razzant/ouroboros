@@ -857,11 +857,6 @@ def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float,
     return COLD_START_TOKEN_DENSITY, "cold_conservative"
 
 
-def resolve_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
-    """Compatibility alias for the conservative review reducer."""
-    return resolve_review_token_density(drive_root, model_id)
-
-
 # --- Owner acknowledgement (asserted) -----------------------------------------
 
 
