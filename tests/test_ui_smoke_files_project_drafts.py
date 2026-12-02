@@ -1012,6 +1012,43 @@ def test_the_filter_example_is_whole_at_either_type_size(files_ui):
         page.close()
 
 
+# A local file dragged to a point and dropped there, dispatched at what lies under the point as a desktop's drag reaches
+# it: where that is, whether the enter, the move and the drop were taken (their defaults prevented), and whether the
+# drop overlay showed meanwhile and left after the drop.
+DROP_AT = """([x, y]) => { const target = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    transfer.items.add(new File(['upload body'], 'upload.txt', {type: 'text/plain'}));
+    const layout = document.querySelector('.files-layout');
+    const fire = (type) => { const event = new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: transfer});
+        target.dispatchEvent(event); return event.defaultPrevented; };
+    const taken = ['dragenter', 'dragover'].map(fire), on = layout.classList.contains('drag-active');
+    taken.push(fire('drop'));
+    return {target: target.id || target.getAttribute('class') || target.tagName, on, taken,
+            off: !layout.classList.contains('drag-active'),
+            where: target.closest('.files-band') ? 'band' : layout.contains(target) ? 'list' : 'elsewhere'}; }"""
+
+
+def test_a_file_dropped_over_the_band_uploads(files_ui):
+    """A file dragged from the desktop onto Files uploads into the folder (C-6 review, Astra A2, a capability the band had
+    lost): in the stack layout the filter and the location stand in the band, outside the list's layout, and the page
+    takes the drag (files.js), so a drop on either uploads as one on the list's head did; docked, the list's head still
+    takes it. Each drop is dispatched at what lies under the point, never at the layout itself."""
+    ui = files_ui
+    for width, height, touch, places in ((600, 838, False, {"#files-search": "band", "#files-breadcrumb .files-crumb": "band"}),
+                                         (390, 844, True, {"#files-search": "band", "#files-breadcrumb .files-crumb": "band"}),
+                                         (1280, 800, False, {"#files-search": "list"})):
+        page, fixture = _files_at(ui, width, height, touch)
+        for selector, where in places.items():
+            box, before = page.locator(selector).last.bounding_box(), fixture["uploads"]
+            seen = page.evaluate(DROP_AT, [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2])
+            assert seen["where"] == where and seen["taken"] == [True, True, True] and seen["on"] and seen["off"], (width, seen)
+            for _ in range(200):
+                if fixture["uploads"] > before:
+                    break
+                page.wait_for_timeout(25)
+            assert fixture["uploads"] == before + 1, ("the drop asks for the upload", width, selector, fixture["uploads"])
+        page.close()
+
+
 SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"
 
 

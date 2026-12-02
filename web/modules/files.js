@@ -885,20 +885,21 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         downloadFile(state.selectedPath, { openExternal: true }).catch(showError);
     });
 
-    layoutEl.addEventListener('dragenter', (event) => {
+    // A file dragged over the page, its band included (filter, location), uploads here; the overlay stays the layout's.
+    page.addEventListener('dragenter', (event) => {
         event.preventDefault();
         state.dragDepth += 1;
         layoutEl.classList.add('drag-active');
     });
 
-    layoutEl.addEventListener('dragover', (event) => {
+    page.addEventListener('dragover', (event) => {
         event.preventDefault();
         if (event.dataTransfer) {
             event.dataTransfer.dropEffect = 'copy';
         }
     });
 
-    layoutEl.addEventListener('dragleave', (event) => {
+    page.addEventListener('dragleave', (event) => {
         event.preventDefault();
         state.dragDepth = Math.max(0, state.dragDepth - 1);
         if (state.dragDepth === 0) {
@@ -906,7 +907,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         }
     });
 
-    layoutEl.addEventListener('drop', async (event) => {
+    page.addEventListener('drop', async (event) => {
         event.preventDefault();
         state.dragDepth = 0;
         layoutEl.classList.remove('drag-active');
