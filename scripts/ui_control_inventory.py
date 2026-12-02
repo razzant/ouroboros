@@ -30,6 +30,9 @@ _BUTTON = re.compile(r"<(?:button|summary)\b((?:\$\{[^}]*\}|[^>])*)>(.*?)</(?:bu
 _ATTR = {name: re.compile(name + r'="([^"]*)"') for name in ("class", "aria-label", "title")}
 # Literal tr fallbacks are fixed host words even though the language is selected at runtime.
 _TRANSLATED = re.compile(r"\$\{(?:escapeHtml\()?tr\((['\"])[^'\"]+\1,\s*(['\"])([^'\"]+)\2\)\)?\}")
+# One of the shell's shared glyphs (page_icons.js SHELL_ICONS: the ×, the plus and minus, …) is a picture, not words: a
+# control that holds one alone is icon-only, named by its fixed accessible name as an inline SVG control is.
+_SHARED_GLYPH = re.compile(r"\$\{SHELL_ICONS\.\w+\}")
 _TAG = re.compile(r"<[^>]+>", re.S)
 _CREATED = re.compile(r"(?<![\w.])(\w+)\s*=\s*(?:document|doc)\.createElement\('button'\)")
 _TR_LABEL = r"""tr\(['"][\w.-]+['"],\s*(?P<quote>['"])(?P<label>[^'"\n]+)(?P=quote)\)"""
@@ -116,9 +119,9 @@ def scan_controls(text: str) -> tuple[list[tuple[str, str]], int]:
             continue  # a factory's template: its calls are the controls
         attrs, inner = match.group(1), match.group(2)
         found = {name: (rx.search(attrs) or [None, ""])[1] for name, rx in _ATTR.items()}
-        label = _clean(_TRANSLATED.sub(lambda match: match[3], inner))
-        if not label:  # an icon-only control is named by its fixed accessible name
-            spoken = found["aria-label"] or found["title"]
+        label = "" if _SHARED_GLYPH.fullmatch(inner.strip()) else _clean(_TRANSLATED.sub(lambda match: match[3], inner))
+        if not label:  # an icon-only control is named by its fixed accessible name (a translated one's English)
+            spoken = _TRANSLATED.sub(lambda match: match[3], found["aria-label"] or found["title"])
             label = f"[icon] {spoken}" if spoken else ""
         if not label or "${" in label:
             interpolated += 1

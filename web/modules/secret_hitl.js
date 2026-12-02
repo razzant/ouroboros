@@ -28,6 +28,7 @@ import { apiClient } from './api_client.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindSecretReveal } from './settings_secrets.js';
 import { fmt, tr } from './i18n.js';
+import { SHELL_ICONS } from './page_icons.js';
 
 const OPEN_STATES = ['open', 'expired_terminal'];
 const SAVED_EVENTS = ['secret_filled', 'secret_replaced'];
@@ -394,8 +395,10 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         const head = el('div', 'ui-modal-head');
         const title = el('h3', 'secret-request-title', fmt('{plugin}: secret needed', { plugin: form.request.pluginName }));
         title.id = titleId;
-        const close = button('btn btn-default btn-sm secret-request-close', tr('secret.close', 'Close'));
+        const close = button('btn btn-default btn-sm btn-glyph secret-request-close', '');
+        close.innerHTML = SHELL_ICONS.close;  // the one ×; its name says the request stays open
         close.setAttribute('aria-label', tr('secret.close_form', 'Close the form; the request stays open'));
+        close.title = close.getAttribute('aria-label');
         head.append(title, close);
         const body = el('div', 'ui-modal-body secret-request-body');
         body.append(el('p', 'secret-request-intro', tr('secret.intro', 'The value is saved to Settings. It is not sent in this conversation.')));
