@@ -1,8 +1,8 @@
 /* Consciousness, places and the owner's safety choices: Dashboard › Consciousness, Circles, the place sheet and the
-   Add flow, Settings › Behavior › Consciousness and Safety Supervisor, the Agents second-check mark and a connector's
-   icon on Skills cards. Composition over ui.css tokens and the existing recipes (the Dashboard tab body, the §6 account
-   row, the Settings segmented tray, the document-reader dialog, .ui-chip, .ui-status, .btn tones, the status mark);
-   no value of its own. Narrow layouts follow their own container, never the viewport (DESIGN §10). */
+   Add flow, Settings › Behavior › Consciousness and Safety Supervisor, and a connector's icon on Skills cards.
+   Composition over ui.css tokens and the existing recipes (the Dashboard tab body, the §6 account row, the Settings
+   segmented tray, the document-reader dialog, .ui-chip, .ui-status, .btn tones, the status mark); no value of its
+   own. Narrow layouts follow their own container, never the viewport (DESIGN §10). */
 
 /* ---- shared pieces ------------------------------------------------------------------------------------------------ */
 .place-glyph { display: inline-flex; flex: 0 0 auto; color: var(--text-primary); }
