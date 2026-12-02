@@ -33,7 +33,7 @@ export function filesPageTemplate() {
                 <button class="btn btn-default" id="files-refresh">Refresh</button>`,
         })}
         <div class="app-page-tabs files-band">
-                <div class="files-browser-header"><div id="files-breadcrumb" class="files-breadcrumb scroll-fade-x" data-scroll-x></div></div>
+                <div class="files-browser-header"><div id="files-breadcrumb" class="files-breadcrumb scroll-fade-x"></div></div>
         </div>
         <div class="files-layout" data-files-view="list">
             <section class="files-sidebar scroll-fade-y">
@@ -107,19 +107,18 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     const previewEl = page.querySelector('.files-preview');
     const header = page.querySelector('.app-page-header'), band = page.querySelector('.files-band');
     const toolbar = header.querySelector('.app-page-toolbar');
-    toolbar.toggleAttribute('data-scroll-x', true);  // sideways strips (as the location): a drawer's swipe leaves them theirs
     const folderFilters = [searchEl.closest('.ui-search'), page.querySelector('#files-hidden').closest('.ui-switch-field')];
     // A desk's bar starts with the location and ends with the actions; the filter and Hidden files head the list. On a
     // phone the actions and the switch end the header's row (scrolling sideways), the location and the filter share the
     // band (owner decision 27.11.2026). The same nodes move, keeping listeners, words and focus; a location shows its end.
     bindPageHeader(header, { lead: breadcrumbEl, stack: [[folderFilters[0], breadcrumbEl.parentElement], [folderFilters[1], toolbar]] });
-    bindScrollFade(toolbar, { axis: 'x' });
+    bindScrollFade(toolbar, { axis: 'x', sideways: true });  // a drawer's drag leaves it only while it scrolls
     const revealFolder = (crumb) => revealStripChoice(breadcrumbEl, crumb);
     const revealCurrentFolder = () => {
         page.style.setProperty('--files-band-h', `${header.offsetHeight + band.offsetHeight}px`);
         revealFolder(breadcrumbEl.lastElementChild);
     };
-    bindScrollFade(breadcrumbEl, { axis: 'x' });
+    bindScrollFade(breadcrumbEl, { axis: 'x', sideways: true });
     if (typeof ResizeObserver === 'function') {
         const bandSize = new ResizeObserver(revealCurrentFolder);
         for (const node of [breadcrumbEl, header, band]) bandSize.observe(node);

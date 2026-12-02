@@ -851,12 +851,13 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     assert seen["focus"] == "files-hidden" and seen["whole"], seen
     page.evaluate("() => { document.activeElement.blur(); document.querySelector('#page-files .app-page-toolbar').scrollLeft = 0; }")
 
-    # A sideways swipe on either strip is the strip's own: the drawer's swipe leaves what declares it
-    # (drawer_drag.js SIDEWAYS_SELECTOR). With a real finger (CDP touch, Chromium) dragging the row back towards its
-    # start scrolls it and never opens the drawer.
+    # A sideways swipe on a strip that travels is the strip's own: Files marks its strips for the drawer exactly while
+    # they travel (scroll_fade.js `sideways`, drawer_drag.js SIDEWAYS_SELECTOR), so the row that scrolls is marked and
+    # the location that fits is not (test_a_fitting_location_leaves_the_drawer_its_drag). With a real finger (CDP touch,
+    # Chromium) dragging the row back towards its start scrolls it and never opens the drawer.
     sideways = page.evaluate("""async () => { const { SIDEWAYS_SELECTOR } = await import('/static/modules/drawer_drag.js');
         return ['#page-files .app-page-toolbar', '#files-breadcrumb'].map((s) => document.querySelector(s).matches(SIDEWAYS_SELECTOR)); }""")
-    assert sideways == [True, True], sideways
+    assert sideways == [True, False], sideways
     if engine == "chromium":
         bar = page.locator("#page-files .app-page-toolbar")
         rest = bar.evaluate("el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; }")
@@ -1046,6 +1047,54 @@ def test_a_file_dropped_over_the_band_uploads(files_ui):
                     break
                 page.wait_for_timeout(25)
             assert fixture["uploads"] == before + 1, ("the drop asks for the upload", width, selector, fixture["uploads"])
+        page.close()
+
+
+# Files' two sideways strips (the header's command row, the band's location): each one's travel, whether the drawer's
+# drag reads it as its own (drawer_drag.js SIDEWAYS_SELECTOR) and its offset; whether the point is on the location and
+# a drag starting there is the strip's; and whether the drawer is open.
+STRIPS = """async ([x, y]) => { const { SIDEWAYS_SELECTOR } = await import('/static/modules/drawer_drag.js');
+    const strip = (el) => ({travel: el.scrollWidth - el.clientWidth, marked: el.matches(SIDEWAYS_SELECTOR), at: Math.abs(el.scrollLeft)});
+    const start = document.elementFromPoint(x, y);
+    return {row: strip(document.querySelector('#page-files .app-page-toolbar')), location: strip(document.querySelector('#files-breadcrumb')),
+            onLocation: Boolean(start?.closest('#files-breadcrumb')), startKept: Boolean(start?.closest(SIDEWAYS_SELECTOR)),
+            drawer: document.querySelector('#primary-sidebar').classList.contains('open')}; }"""
+
+
+def _long_drag(page, x, y):
+    """A finger's long drag to the right from (x, y), the way a person opens the drawer (CDP touch, Chromium)."""
+    finger = page.context.new_cdp_session(page)
+    for kind, dx in [("touchStart", 0), *(("touchMove", 15 * step) for step in range(1, 16)), ("touchEnd", 225)]:
+        finger.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [] if kind == "touchEnd" else [{"x": x + dx, "y": y, "id": 1}]})
+        page.wait_for_timeout(12)
+    finger.detach()
+    page.wait_for_timeout(500)
+
+
+def test_a_fitting_location_leaves_the_drawer_its_drag(files_ui):
+    """A phone's drawer opens with a finger's drag from anywhere on the room, the band's location included, while that
+    strip fits (C-6 review, Astra A4; DESIGN "Shell": only what scrolls sideways keeps its own finger). Files marks each
+    of its strips for the drawer exactly while it travels (scroll_fade.js `sideways`), so at 600 px a location that fits
+    and a command row that fits leave the drag to the drawer, and a location wider than its strip keeps it: the same drag
+    scrolls it back towards its start and the drawer stays shut. A phone's command row that scrolls is the same case
+    (test_files_on_a_phone_stands_two_rows_above_its_list). The marks in both engines, the drags with a real finger in
+    Chromium (CDP touch)."""
+    ui, engine = files_ui, files_ui["engine"]
+    for names in (None, ["Workspace", "notes", "quarterly-planning", "drafts", "2026", "plan"]):
+        page, _ = _files_at(ui, 600, 838, True, names)
+        box = page.locator("#files-breadcrumb").bounding_box()
+        point = [box["x"] + 4, box["y"] + box["height"] / 2]
+        rest, travels = page.evaluate(STRIPS, point), bool(names)
+        assert rest["onLocation"] and (rest["location"]["travel"] > 1) is travels, (names, rest)
+        assert rest["location"]["marked"] is travels and rest["startKept"] is travels, ("marked exactly while it travels", rest)
+        assert rest["row"]["marked"] is (rest["row"]["travel"] > 1), ("the command row too", rest)
+        if engine == "chromium":
+            _long_drag(page, *point)
+            after = page.evaluate(STRIPS, point)
+            if travels:
+                assert after["location"]["at"] < rest["location"]["at"] and not after["drawer"], ("the strip's own", rest, after)
+            else:
+                assert after["drawer"], ("a fitting location leaves the drawer its drag", after)
         page.close()
 
 

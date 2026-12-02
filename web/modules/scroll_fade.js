@@ -78,8 +78,10 @@ const edgeAttrs = { x: ['data-scroll-start', 'data-scroll-end', 'data-scroll-rtl
 const regionAttrs = ['tabindex', 'role', 'aria-label'];
 
 /** Follow actual scroll travel on the named axis (x, y or both), never a settled edge. An optional `region` names
- * an otherwise-unlabelled body while it scrolls: WebKit gives no keyboard entry to a short or non-focusable box. */
-export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
+ * an otherwise-unlabelled body while it scrolls: WebKit gives no keyboard entry to a short or non-focusable box.
+ * `sideways` marks a strip [data-scroll-x] exactly while it travels sideways: the drawer's drag leaves it its own
+ * finger then (drawer_drag.js), and passes over it while it fits. */
+export function bindScrollFade(scroller, { axis = 'y', region = '', sideways = false } = {}) {
     if (!scroller) return () => {};
     const existing = activeBindings.get(scroller);
     if (existing) return existing;
@@ -101,6 +103,7 @@ export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
             scroller.toggleAttribute(edgeAttrs.x[0], x.start);
             scroller.toggleAttribute(edgeAttrs.x[1], x.end);
             scroller.toggleAttribute(edgeAttrs.x[2], x.scrolls && x.rtl);
+            if (sideways) scroller.toggleAttribute('data-scroll-x', x.scrolls);
         }
         if (y) {
             scroller.toggleAttribute(edgeAttrs.y[0], y.start);
@@ -193,6 +196,7 @@ export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
         scroller.removeEventListener('focusin', onFocus);
         scroller.removeEventListener('focusout', onBlur);
         if (horizontal) for (const attr of edgeAttrs.x) scroller.toggleAttribute(attr, false);
+        if (sideways) scroller.toggleAttribute('data-scroll-x', false);
         if (vertical) for (const attr of edgeAttrs.y) scroller.toggleAttribute(attr, false);
         if (ownsRegion) markRegion(scroller, '');
         left = null;

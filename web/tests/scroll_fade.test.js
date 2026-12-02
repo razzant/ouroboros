@@ -157,6 +157,26 @@ for (const axis of ['x', 'y']) {
     });
 }
 
+// Files marks its strips sideways (drawer_drag.js SIDEWAYS_SELECTOR) only while they scroll: a location that fits leaves
+// the drawer's drag its own, a longer one keeps its finger (C-6 review, Astra A4).
+test('a sideways strip is marked [data-scroll-x] exactly while it travels, and the mark leaves with the binding', () => {
+    const f = fixture();
+    readStyle(f.scroller, {}, { overflowX: 'auto' });
+    Object.assign(f.scroller, { scrollWidth: 300, clientWidth: 300 });
+    const dispose = bindScrollFade(f.scroller, { axis: 'x', sideways: true });
+    f.flush();
+    assert.equal(f.attrs.has('data-scroll-x'), false, 'a strip that fits is not marked');
+    f.scroller.scrollWidth = 420;
+    f.observers[0].callback(); f.flush();
+    assert.equal(f.attrs.has('data-scroll-x'), true, 'a strip that travels keeps its own finger');
+    dispose();
+    assert.equal(f.attrs.has('data-scroll-x'), false, 'the mark leaves with the binding');
+    const plain = fixture();
+    bindScrollFade(plain.scroller, { axis: 'x' });
+    plain.flush();
+    assert.equal(plain.attrs.has('data-scroll-x'), false, 'without the option the binder marks nothing, though it travels');
+});
+
 test('both axes are independent; overflow hidden and an RTL rubber band do not invent edge travel', () => {
     const f = fixture();
     const computed = { direction: 'rtl', overflowX: 'auto', overflowY: 'auto' };
