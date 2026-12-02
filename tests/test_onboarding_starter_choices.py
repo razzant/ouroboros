@@ -32,6 +32,40 @@ def test_cleared_ticks_are_an_explicit_empty_choice_and_no_choice_keeps_the_defa
     assert [ids for _drive, ids in onboarding.calls["starter"]] == [handed]
 
 
+@pytest.mark.parametrize("choice", [["builtin/telegram"], [], None], ids=["selected", "cleared", "no-choice"])
+def test_reset_recovers_the_first_committed_selection_even_without_the_handoff(onboarding, monkeypatch, choice):  # noqa: F811
+    from ouroboros import skill_starter
+    from ouroboros.gateway import onboarding as routes
+    from tests._shared import _finish_reset
+
+    drive = onboarding.settings_path.parent
+    reset_id = _finish_reset(drive)
+    handed = []
+    # Use the real settings writer; suppress the effect that would follow it in the old process.
+    monkeypatch.setattr(routes, "after_onboarding", lambda *_a, **_k: None)
+    monkeypatch.setattr(skill_starter, "schedule_starter", lambda _d, ids, *, origin, **_k: handed.append((ids, origin)))
+    assert skill_starter.starter_choice_open(drive, {})
+    body = {} if choice is None else {"starter_skills": choice}
+    completed = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **body})
+    assert completed.status_code == 200, completed.text
+    saved = onboarding.saved()
+    expected = {"reset_id": reset_id, "ids": choice}
+    if choice:  # an explicit tick keeps the exact source view it was made in
+        expected["sources"] = {"builtin": {"key": "builtin", "part": ""}}
+    assert json.loads(saved[skill_starter.RESET_SELECTION_SETTING]) == expected
+    assert not skill_starter.starter_choice_open(drive, saved)
+    assert skill_starter.read_marker(drive)["state"] == "fresh" and not handed
+    # A second settings save still cannot replace the already committed list.
+    repeated = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, "starter_skills": ["builtin/ui_design"]})
+    assert repeated.status_code == 200, repeated.text
+    assert json.loads(onboarding.saved()[skill_starter.RESET_SELECTION_SETTING]) == expected
+    outcome = skill_starter.at_startup(drive, onboarding.saved(), provider_ready=True)
+    assert outcome == ("done" if choice == [] else "scheduled")
+    assert handed == ([] if choice == [] else [(choice, "onboarding")])
+    recorded = skill_starter.read_marker(drive)
+    assert recorded["requested"] == (choice or []) and recorded["resolve_default"] is (choice is None)
+
+
 @pytest.mark.parametrize("source", ["cleared", "projection-only", "operator"])
 def test_start_uses_current_endpoint_metadata_like_the_bootstrap(onboarding, monkeypatch, source):  # noqa: F811
     """The legacy address affects the voice default; the keyless address exercises first-run eligibility too."""
@@ -145,3 +179,189 @@ def test_the_skills_step_is_offered_only_where_completion_honors_the_ticks(monke
         assert bootstrap["stepOrder"].index("skills") == bootstrap["stepOrder"].index("budget") - 1
     assert page.status_code == 200 and ('"skills"' in page.text.split('"stepOrder"', 1)[1].split("]", 1)[0]) is offered
     assert _tree(tmp_path) == seeded, "serving the step classified the root or wrote a marker"
+
+
+@pytest.mark.parametrize("job", [None, "this", "other"])
+def test_a_reset_landing_is_done_only_once_its_review_is_recorded(tmp_path, monkeypatch, job):
+    """F8 (installer): the review owner's durable job for this exact release completes the item; else it stays pending."""
+    from ouroboros import skill_starter
+
+    landed = {"name": "notes", "basis": "review", "needs_review": True, "digest": "sha256:this",
+              "starter_reset_id": "reset-a"}
+    monkeypatch.setattr(skill_starter, "_install_ticked", lambda *a, **k: dict(landed))
+    monkeypatch.setattr("ouroboros.skill_source_install.run_in_lane", lambda _d, _kind, _item, run, **_k: run())
+    started = []
+
+    def review(drive, name, **_k):
+        import threading
+
+        started.append(name)
+
+        if job:
+            from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
+
+            _write_review_job(review_job_state_path(drive, name), {"status": "running", "skill": name,
+                                                                   "job_id": "fixture", "content_hash": f"sha256:{job}"})
+        return threading.Thread()  # finished worker, including one that left no matching job
+
+    monkeypatch.setattr("ouroboros.skill_source_install.start_review", review)
+    outcome = skill_starter._install_one(tmp_path, "ouroboros-community/notes", [], None)
+    assert started == ["notes"]
+    if job == "this":
+        assert outcome == {"status": "installed", "name": "notes", "basis": "review"}
+    else:
+        assert (outcome["status"], outcome["code"]) == ("pending", "review_handoff")
+
+
+def test_handoff_checks_the_record_once_more_when_the_worker_finishes(tmp_path):
+    from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
+    from ouroboros.skill_starter import _review_recorded
+
+    class FinishingWorker:
+        finished = False
+
+        def is_alive(self):
+            return not self.finished
+
+        def join(self, timeout):
+            assert 0 < timeout <= 0.25
+            _write_review_job(review_job_state_path(tmp_path, "notes"), {"job_id": "fixture", "content_hash": "hash"})
+            self.finished = True
+
+    assert _review_recorded(tmp_path, "notes", "hash", FinishingWorker())
+
+
+@pytest.mark.parametrize("switch, kind, turned", [
+    ("none", "grant", "granted"), ("off-before-consent", "grant", "granted"), ("off-after-consent", "grant", ""),
+    ("off-while-queued", "grant", ""), ("off-while-queued", "enable", ""), ("load-error-revert", "enable", "granted"),
+])
+def test_a_deferred_card_turn_on_respects_a_newer_off(tmp_path, monkeypatch, switch, kind, turned):
+    """F7: an Off chosen after Finish stands at a later start, also one that lands while the card's job waits in the
+    lifecycle lane (checked inside the job, before any grant or switch); an older Off or no switch is as before."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import onboarding_connections, skill_lifecycle_actions
+    from ouroboros.skill_loader import save_enabled, skill_state_dir_path
+    from ouroboros.utils import utc_now_iso
+
+    def off(actor="owner_ui"):
+        time.sleep(0.01)  # distinct timestamps around the consent
+        save_enabled(tmp_path, "telegram", False, actor=actor)
+
+    skill = SimpleNamespace(name="telegram", load_error="", content_hash="fixture-hash", skill_dir=str(tmp_path))
+    monkeypatch.setattr("ouroboros.config.get_auto_grant_enabled", lambda: True)
+    monkeypatch.setattr("ouroboros.skill_loader.find_skill", lambda *a, **k: skill)
+    monkeypatch.setattr(skill_lifecycle_actions, "find_skill", lambda *a, **k: skill)
+    monkeypatch.setattr("ouroboros.skill_loader.grant_status_for_skill", lambda *a, **k: {
+        "all_granted": False, "requested_keys": ["FIXTURE_TOKEN"] if kind == "grant" else [],
+        "requested_permissions": []})
+    applied, queued = [], []
+    monkeypatch.setattr(skill_lifecycle_actions, "_grant", lambda *a, **k: applied.append("grant") or {
+        "ok": True, "enabled": True})
+    monkeypatch.setattr(skill_lifecycle_actions, "_toggle", lambda *a, **k: applied.append("enable") or {
+        "ok": True, "enabled": True})
+
+    def lane(*, runner, **_k):  # the lifecycle lane, inline; an owner's Off may land while the job waits
+        queued.append(True)
+        if switch == "off-while-queued":
+            off()
+        return runner()
+
+    monkeypatch.setattr(skill_lifecycle_actions, "run_lifecycle_job_blocking", lane)
+    monkeypatch.setattr("ouroboros.skill_grant_follow.allow_installation", lambda *_: "fixture-installation")
+    chosen = {"skill": "telegram", "release": "fixture-hash", "installation": "fixture-installation",
+              "skill_dir": str(tmp_path.resolve())}
+    if switch == "off-before-consent":
+        off()
+    consent = utc_now_iso()
+    if switch in {"off-after-consent", "load-error-revert"}:
+        off("load_error_revert" if switch == "load-error-revert" else "owner_ui")
+    assert onboarding_connections._turn_on(tmp_path, "telegram", consent, chosen) == turned
+    assert applied == ([kind] if turned else [])
+    assert queued == ([] if switch == "off-after-consent" else [True])  # an Off already recorded queues nothing
+    if not turned:  # the newer Off is exactly as the owner left it, and nothing was granted
+        choice = json.loads((skill_state_dir_path(tmp_path, "telegram") / "enabled.json").read_text(encoding="utf-8"))
+        assert (choice["enabled"], choice["actor"]) == (False, "owner_ui")
+
+
+@pytest.mark.parametrize("changed", ["release", "installation", "folder"])
+def test_a_card_turn_on_acts_only_on_the_installation_it_was_bound_to(tmp_path, monkeypatch, changed):
+    """W3-4: the chosen installation is checked again inside the lifecycle job that grants: a job that finds another
+    release, installation or folder there grants and switches nothing, and the card waits for the next event."""
+    from types import SimpleNamespace
+
+    from ouroboros import onboarding_connections, skill_lifecycle_actions
+    from ouroboros.utils import utc_now_iso
+
+    skill = SimpleNamespace(name="telegram", load_error="", content_hash="fixture-hash", skill_dir=str(tmp_path))
+    monkeypatch.setattr("ouroboros.config.get_auto_grant_enabled", lambda: True)
+    monkeypatch.setattr("ouroboros.skill_loader.find_skill", lambda *a, **k: skill)
+    monkeypatch.setattr(skill_lifecycle_actions, "find_skill", lambda *a, **k: skill)
+    monkeypatch.setattr("ouroboros.skill_loader.grant_status_for_skill", lambda *a, **k: {
+        "all_granted": False, "requested_keys": ["FIXTURE_TOKEN"], "requested_permissions": []})
+    applied = []
+    monkeypatch.setattr(skill_lifecycle_actions, "_grant", lambda *a, **k: applied.append("grant") or {
+        "ok": True, "enabled": True})
+    monkeypatch.setattr(skill_lifecycle_actions, "run_lifecycle_job_blocking", lambda *, runner, **_k: runner())
+    monkeypatch.setattr("ouroboros.skill_grant_follow.allow_installation", lambda *_: "fixture-installation")
+    chosen = {"skill": "telegram", "release": "fixture-hash", "installation": "fixture-installation",
+              "skill_dir": str(tmp_path.resolve())}
+    if changed == "release":
+        skill.content_hash = "another-hash"
+    elif changed == "installation":
+        monkeypatch.setattr("ouroboros.skill_grant_follow.allow_installation", lambda *_: "another-installation")
+    else:
+        skill.skill_dir = str(tmp_path / "elsewhere")
+    assert onboarding_connections._turn_on(tmp_path, "telegram", utc_now_iso(), chosen) == "wait"
+    assert applied == []
+    assert not skill_lifecycle_actions._is_installation(tmp_path, skill, chosen)
+    assert not skill_lifecycle_actions._is_installation(tmp_path, skill, {**chosen, "installation": ""})
+
+
+@pytest.mark.parametrize("kind", ["builtin", "registry"])
+def test_a_retry_resumes_its_own_review_landing_for_every_kind(tmp_path, monkeypatch, kind):
+    """F8 (built-in with review trust, a configured registry id): a retry of this Reset's choice finds the landing
+    that choice wrote and resumes its review handoff; it lands nothing again, and another landing is not its own."""
+    from ouroboros.skill_install_record import read_install_record, write_install_record
+    from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
+    from ouroboros.skill_source_catalog import tree_release_digest
+    from ouroboros.skill_source_install import install_item, plan_install
+    from tests._skill_source_fixtures import builtin_repo, write_skill
+
+    drive = tmp_path / "data"
+    (drive / "skills").mkdir(parents=True)
+    repo = builtin_repo(tmp_path)
+    if kind == "builtin":
+        rows = [{"id": "builtin", "name": "Built in", "kind": "builtin", "trust": "review", "confirmed": True}]
+        item_id, name = "builtin/telegram", "telegram"
+        first = install_item(drive, item_id, rows=rows, repo_dir=repo, starter_reset_id="reset-a")
+        assert first["needs_review"] and read_install_record(drive, name)["starter_reset_id"] == "reset-a"
+        ordinary = install_item(drive, item_id, rows=rows, repo_dir=repo)  # outside this choice: as before
+        assert ordinary["already_installed"]
+    else:  # a registry landing as this choice wrote it; a registry is never read here
+        from ouroboros.marketplace.provenance import write_provenance
+
+        rows = [{"id": "clawhub", "name": "ClawHub", "kind": "registry", "url": "http://127.0.0.1/first",
+                 "trust": "review", "confirmed": True}]
+        item_id, name = "clawhub/fixture-slug", "fixture_slug"
+        folder = write_skill(drive / "skills" / "clawhub", name, "1.0.0", description="Fixture")
+        write_install_record(drive, name, {
+            "source": {"id": "clawhub", "kind": "registry", "name": "ClawHub"}, "entry": "fixture-slug",
+            "release": {"version": "1.0.0", "digest": tree_release_digest(folder, bucket="clawhub")},
+            "basis": "review", "installed_by": "owner", "turn_on_when_ready": True, "starter_reset_id": "reset-a"})
+        write_provenance(drive, name, {"registry_url": rows[0]["url"]})
+        retargeted = [{**rows[0], "url": "http://127.0.0.1/second"}]
+        assert plan_install(drive, item_id, rows=retargeted, starter_reset_id="reset-a").get("own_landing") is None
+        assert plan_install(drive, item_id, rows=rows, starter_reset_id="reset-b").get("own_landing") is None
+    record = read_install_record(drive, name)
+    monkeypatch.setattr("ouroboros.skill_source_install._land_release",
+                        lambda *a, **k: pytest.fail("a resumed landing lands nothing"))
+    monkeypatch.setattr("ouroboros.skill_source_install._install_registry",
+                        lambda *a, **k: pytest.fail("a resumed landing lands nothing"))
+    resumed = install_item(drive, item_id, rows=rows, repo_dir=repo, starter_reset_id="reset-a")
+    assert (resumed["name"], resumed["needs_review"], resumed["digest"]) == (name, True, record["release"]["digest"])
+    _write_review_job(review_job_state_path(drive, name), {"status": "running", "skill": name, "job_id": "fixture",
+                                                           "content_hash": record["release"]["digest"]})
+    again = install_item(drive, item_id, rows=rows, repo_dir=repo, starter_reset_id="reset-a")
+    assert not again["needs_review"] and read_install_record(drive, name) == record

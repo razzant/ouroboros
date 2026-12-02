@@ -257,6 +257,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_ONBOARDING_COMPLETED_AT": "",
     "OUROBOROS_ONBOARDING_ATTEMPT_ID": "",
     "OUROBOROS_ONBOARDING_CONSCIOUSNESS": "",
+    "OUROBOROS_ONBOARDING_RESET_STARTERS": "",  # the first completed setup's choice, bound to its Reset
     # Auto-grant manifest requests when recording acceptance through a grant-issuing lifecycle action.
     "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": "true",
     # Trust of the built-in source while no source list is saved (its derived row): true installs the bundled
@@ -558,7 +559,7 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
 # disk-authored yet DO project once the file carries them; these never leave disk in EITHER direction — an env timestamp alone closed the onboarding window on a fresh install, and an env marker was then persisted by a save.
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
                                         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
-                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
+                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_RESET_STARTERS",
                                         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
 # ENDPOINT-WRITTEN, PROJECTED: one endpoint owns the write (the generic save skips the key and names the writer in
 # `ignored_keys`, so a language change always creates the memory header, fires the hooks and broadcasts), yet the value

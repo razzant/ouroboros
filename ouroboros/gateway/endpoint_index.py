@@ -559,7 +559,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/extensions/{skill}/settings_section": Shape("200:ExtensionSettingsSectionResponse 400:ErrorResponse"),
     "GET /api/extensions/{skill}/ui/{revision}/{path:path}": Shape("200:any 404:empty", note="captured live ui assets; stale revisions are unavailable"),
     "ANY /api/extensions/{skill}/{rest:path}": Shape(
-        "200:any 404,405,409,413,502:ErrorResponse", "any", note="the skill's own route, inside its own prefix"),
+        "200:any 404,405,409,413,502:ErrorResponse", "any", headers="X-Ouroboros-Extension-Generation",
+        note="the skill's own route, inside its own prefix; a named publication generation that is not the route's is 409"),
     "POST /api/skills/{skill}/toggle": Shape(f"200:SkillToggleResponse {_SKILL_REFUSAL}", "SkillToggleRequest",
                                              note=f"broadcasts extension_lifecycle when an extension changed; {_IN_LANE}"),
     "POST /api/skills/{skill}/delete": Shape("200:SkillDeleteResponse 400,403,404,409,500:SkillActionRefusal",

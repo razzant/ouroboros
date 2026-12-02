@@ -162,6 +162,67 @@ def test_a_link_posted_after_the_owner_is_bound_arms_nothing(tmp_path):
     assert "TELEGRAM_PAIRING_DIGEST" not in stored and stored["TELEGRAM_NOTIFY_TASKS"] == "on"
 
 
+def test_a_binding_spends_the_setup_link_so_it_never_waits_again_beside_a_later_choice():
+    """W4-9, pure functions over synthetic settings: a waiting link alone binds (fail-closed); the binding's own write
+    spends it, so after a later unbind the core's record of a previous version's card (its digest kept for good) is
+    no second way in, while a new setup's link is the owner's new choice. Token-only or first-writer bindings spend
+    nothing."""
+    pairing = _pairing_module()
+    assert pairing.waiting_links(DIGEST, {}) == {DIGEST}
+    spent = pairing.spent_by_binding(DIGEST)
+    assert spent == {"TELEGRAM_PAIRING_DIGEST": "", "TELEGRAM_PAIRING_SPENT": DIGEST}
+    unbound_later = {**spent, "TELEGRAM_CHAT_ID": ""}
+    assert pairing.waiting_links(DIGEST, unbound_later) == set()
+    assert pairing.waiting_links(None, {**unbound_later, "TELEGRAM_PAIRING_DIGEST": DIGEST}) == set()
+    assert pairing.waiting_links("f" * 64, unbound_later) == {"f" * 64}
+    assert pairing.spent_by_binding(None) == {"TELEGRAM_PAIRING_DIGEST": ""}
+
+
+def test_a_binding_is_decided_inside_the_settings_lock_and_never_replaces_a_bound_owner(tmp_path):
+    """W5-2, pure decisions over synthetic settings and a temporary folder (no poller, no update, no network): the
+    binding write reads the settings inside their lock; an owner chat already saved there stays as it is, a link still
+    waiting there binds only with its own code, and an unbound chat with no link keeps the first-writer rule."""
+    pairing = _pairing_module()
+    from skills.telegram.scripts.telegram_settings import merge_settings_if
+
+    assert pairing.binding_patch({"TELEGRAM_CHAT_ID": "42"}, "hello", None, 99) is None
+    assert pairing.binding_patch({"TELEGRAM_CHAT_ID": "42"}, f"/start {CODE}", DIGEST, 99) is None
+    assert pairing.binding_patch({"TELEGRAM_PAIRING_DIGEST": DIGEST}, "hello", None, 99) is None
+    assert pairing.binding_patch({}, "hello", DIGEST, 99) is None
+    assert pairing.binding_patch({}, f"/start {CODE}", DIGEST, 42) == {
+        "TELEGRAM_CHAT_ID": "42", "TELEGRAM_PAIRING_DIGEST": "", "TELEGRAM_PAIRING_SPENT": DIGEST}
+    assert pairing.binding_patch({"TELEGRAM_CHAT_ID": " "}, "hello", None, 7)["TELEGRAM_CHAT_ID"] == "7"
+
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"TELEGRAM_CHAT_ID": "42", "TELEGRAM_PAIRING_SPENT": DIGEST}), encoding="utf-8")
+    before = path.read_bytes()
+    applied, current = merge_settings_if(tmp_path, lambda settings: pairing.binding_patch(settings, "hi", None, 99))
+    assert applied is None and current["TELEGRAM_CHAT_ID"] == "42" and path.read_bytes() == before
+    path.write_text(json.dumps({}), encoding="utf-8")
+    applied, current = merge_settings_if(tmp_path, lambda settings: pairing.binding_patch(settings, "hi", None, 7))
+    assert applied == {"TELEGRAM_CHAT_ID": "7", "TELEGRAM_PAIRING_DIGEST": ""}
+    assert json.loads(path.read_text(encoding="utf-8"))["TELEGRAM_CHAT_ID"] == "7"
+
+
+def test_the_owners_own_save_of_an_owner_chat_spends_the_waiting_link_and_its_late_post(tmp_path):
+    """W4-9: naming the owner chat in the local settings is a binding too: the posted code and the wizard's waiting
+    link are spent in that write, and the same link's post arriving after a later unbind arms nothing."""
+    plugin = _load_plugin(tmp_path)
+    (tmp_path / "settings.json").write_text(json.dumps({"TELEGRAM_PAIRING_DIGEST": DIGEST}), encoding="utf-8")
+    route = plugin._make_settings_save(FakeApi(tmp_path), setup_link=lambda: DIGEST)
+
+    def stored():
+        return json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+
+    assert json.loads(asyncio.run(route(_Request({"TELEGRAM_CHAT_ID": "42"}))).body)["ok"] is True
+    assert stored()["TELEGRAM_CHAT_ID"] == "42" and stored()["TELEGRAM_PAIRING_DIGEST"] == ""
+    assert stored()["TELEGRAM_PAIRING_SPENT"] == DIGEST
+    asyncio.run(route(_Request({"TELEGRAM_CHAT_ID": ""})))  # the owner clears the owner chat
+    asyncio.run(route(_Request({"TELEGRAM_PAIRING_CODE": CODE})))  # that link's post lands late
+    assert not stored()["TELEGRAM_CHAT_ID"] and not stored()["TELEGRAM_PAIRING_DIGEST"]
+    assert _pairing_module().waiting_links(DIGEST, stored()) == set()
+
+
 class _Answer(io.BytesIO):
     def __enter__(self):
         return self

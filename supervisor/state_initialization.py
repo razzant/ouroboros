@@ -627,9 +627,13 @@ def accept_runtime_reset(drive_root: pathlib.Path, *, boot_protection: Callable[
         if not receipt or reset.get(_CLEARING_KEY) is not True:
             raise OSError("The recorded cleanup could not be confirmed for this Reset")
         from ouroboros.project_registry_recovery import initialize_new_root
+        from ouroboros.skill_starter import write_marker
 
         _require_no_new_panic(drive_root, reset)
         initialize_new_root(drive_root, after_reset=True)
+        _require_no_new_panic(drive_root, reset)
+        # Prepare this successor's offer before publishing its receipt. A marker alone cannot open it.
+        write_marker(drive_root, fsync=True, state="fresh", reset_id=reset["initialization_id"])
         _require_no_new_panic(drive_root, reset)
         excluded = (SET_ASIDE_KEY, _REMOVED_KEY, _EFFECT_KEY, _CLEARING_KEY, _PANIC_KEY,
                     _REPLACED_KEY, _PROOF_KEY, _CLEANUP_DONE_KEY, RESET_PROTECTION_KEY)
