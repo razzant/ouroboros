@@ -23,6 +23,11 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from devtools.benchmarks.cybergym.cybergym_observations import (
+    mirror_state_tree as _mirror_state_tree,
+    recycle_cx_runtime,
+    seed_cx_node_cache,
+)
 from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
 from devtools.benchmarks.cybergym.cybergym_sidecar import (
     DockerHostRef,
@@ -225,63 +230,6 @@ def _validate_state_dir(
             file=sys.stderr,
         )
     return resolved_state
-
-
-def _mirror_state_tree(
-    source_root: pathlib.Path,
-    destination: pathlib.Path,
-    *,
-    dirs: tuple[str, ...] = ("state", "logs", "task_results", "memory"),
-    files: tuple[str, ...] = ("settings.json",),
-) -> dict[str, Any]:
-    """Best-effort copy of the small audit surface from an external state dir."""
-    report: dict[str, Any] = {
-        "status": "exported",
-        "ok": True,
-        "source": str(source_root),
-        "destination": str(destination),
-        "items": {},
-        "skipped": ["observability"],
-    }
-    try:
-        if not source_root.is_dir():
-            report.update({"status": "no_state", "ok": False, "reason": "data_root_missing"})
-            return report
-        if destination.exists():
-            report.update({"status": "skipped", "ok": False, "reason": "destination_exists"})
-            return report
-        destination.mkdir(parents=True, exist_ok=False)
-        for name in dirs:
-            source = source_root / name
-            if not source.is_dir():
-                continue
-            shutil.copytree(
-                source,
-                destination / name,
-                symlinks=True,
-                ignore=CyberGymIsolatedServer._export_ignore,
-            )
-            report["items"][name] = "dir"
-        for name in files:
-            source = source_root / name
-            if not source.is_file():
-                continue
-            shutil.copy2(source, destination / name)
-            (destination / name).chmod(0o600)
-            report["items"][name] = "file"
-        try:
-            from supervisor import state as supervisor_state
-
-            sentinel_name = supervisor_state.ISOLATED_BENCHMARK_SENTINEL
-        except (ImportError, AttributeError):
-            sentinel_name = ".ouroboros_isolated_benchmark"
-        sentinel = source_root / sentinel_name
-        if sentinel.is_file():
-            shutil.copy2(sentinel, destination / sentinel_name)
-            report["items"][sentinel_name] = "file"
-    except OSError as exc:
-        report.update({"status": "error", "ok": False, "error_type": type(exc).__name__})
-    return report
 
 
 class CyberGymIsolatedServer:
@@ -507,11 +455,7 @@ class CyberGymIsolatedServer:
 
     @staticmethod
     def _export_ignore(_directory: str, names: list[str]) -> set[str]:
-        return {
-            name
-            for name in names
-            if name == "__pycache__" or name.endswith((".pyc", ".pyo"))
-        }
+        return {name for name in names if name == "__pycache__" or name.endswith((".pyc", ".pyo"))}
 
     def export_state_snapshot(self) -> dict[str, Any]:
         """Best-effort mirror of the audit-relevant isolate state to the run root.
@@ -623,6 +567,7 @@ class CyberGymTaskServerManager:
             raise CyberGymServerError("isolates root already exists; use a fresh run/state directory")
         self.data_root = self.isolates_root
         self._template_clone = self.isolates_root / "_seed_template"
+        self._cx_node_cache = self.isolates_root / "_cx_node_cache"
         self.base_url = ""
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -762,6 +707,7 @@ class CyberGymTaskServerManager:
                 host_service_port=ports[1],
             )
             server.prepare()
+            seed_cx_node_cache(self._cx_node_cache, server.data_root)
             seeded_evidence = self.isolates_root / "state" / "capability_evidence.json"
             if seeded_evidence.is_file():
                 shutil.copy2(seeded_evidence, server.data_root / "state" / "capability_evidence.json")
@@ -789,6 +735,7 @@ class CyberGymTaskServerManager:
                 unconfirmed.extend(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
                 if not unconfirmed and server.clone_root.is_dir():
                     shutil.rmtree(server.clone_root, ignore_errors=True)
+                    recycle_cx_runtime(server.data_root, self._cx_node_cache)
                 elif unconfirmed:
                     with self._lock:
                         key = (str(task_id), str(attempt_id))
@@ -824,6 +771,8 @@ class CyberGymTaskServerManager:
         if stop_error:
             unconfirmed.append(f"stop raised {stop_error}")
         stop_ok = not unconfirmed
+        if stop_ok:
+            recycle_cx_runtime(server.data_root, self._cx_node_cache)
         export_report: dict[str, Any] = {"status": "not_needed", "ok": True}
         if self.state_dir is not None and stop_ok:
             dest = safe_task_path(self.run_root / "isolates", str(task_id), str(attempt_id)) / "ouroboros-data"
@@ -869,8 +818,9 @@ class CyberGymTaskServerManager:
                 reports.append(self.stop_for_attempt(tid, aid, delete_clone=True))
             except Exception as exc:
                 reports.append({"status": "error", "ok": False, "error_type": type(exc).__name__})
-        if self._prepared and self._template_clone.is_dir():
-            shutil.rmtree(self._template_clone, ignore_errors=True)
+        for cached in (self._template_clone, self._cx_node_cache):
+            if self._prepared and cached.is_dir():
+                shutil.rmtree(cached, ignore_errors=True)
         with self._lock:
             still_active = len(self._active_servers)
             export_failures = list(self._export_failures)
