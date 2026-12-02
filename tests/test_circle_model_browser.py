@@ -623,3 +623,47 @@ def test_a_long_name_never_takes_the_height_of_what_disconnect_does(spa_ui, view
     page.click(".confirm-dialog [data-confirm-cancel]")
     page.wait_for_selector(".confirm-dialog", state="detached", timeout=10_000)
     assert page.evaluate("() => window.__deletes") == []
+
+
+# The sheet over a place whose first Disconnect the server refuses as changed elsewhere (its 409 with the place as it
+# stands), the next one answered.
+_OPEN_REFUSED = """async (raw) => {
+    const [{ openPlaceSheet }, { normalizePlace }] = await Promise.all([import('/static/modules/place_sheet.js'), import('/static/modules/consciousness_api.js')]);
+    window.__deletes = [];
+    window.__sheet = openPlaceSheet(normalizePlace(raw), { circles: [], readRooms: async () => ({ rooms: [] }),
+        disconnect: async (id, revision) => {
+            window.__deletes.push([id, revision]);
+            if (window.__deletes.length > 1) return true;
+            const error = new Error('Changed elsewhere');
+            error.status = 409;
+            error.body = { code: 'place_revision_conflict', place: { ...raw, revision: revision + 1, state: 'paused' } };
+            throw error;
+        } });
+    return document.querySelectorAll('dialog[open]').length;
+}"""
+
+
+def test_disconnect_refused_as_changed_asks_again_saying_why(spa_ui):
+    """The server refuses a Disconnect because the place changed elsewhere (owner decision 27.11.2026, #4373 item 2;
+    review A4, N2): the question asked again about the place as it stands says, in its own words, that it changed and
+    nothing was disconnected, before what Disconnect does; Keep it has the first focus. On a phone the sheet's own
+    warning lies far above, under the question."""
+    page = _open_circles(spa_ui, [], {"width": 390, "height": 844})
+    raw = _place("design", "Design room", "team", "", {"value": "", "layer": "consciousness"}, revision=4)
+    assert page.evaluate(_OPEN_REFUSED, raw) == 1
+    page.click('dialog[open].place-sheet [data-place-act="disconnect"]')
+    page.wait_for_selector(".confirm-dialog", timeout=10_000)
+    first = page.inner_text(".confirm-dialog [data-confirm-body]")
+    assert "changed" not in first and first.startswith("It stops hearing and acting here."), first
+    page.click(".confirm-dialog [data-confirm-ok]")
+    page.wait_for_function("() => window.__deletes.length === 1 && Boolean(document.querySelector('.confirm-dialog'))", timeout=10_000)
+    again = page.evaluate("""() => ({ words: document.querySelector('.confirm-dialog [data-confirm-body]').innerText,
+        focus: document.activeElement?.closest('.confirm-dialog') ? document.activeElement.textContent.trim() : null })""")
+    facts(f"again-{spa_ui['engine']}", again)
+    shot(page, f"again-{spa_ui['engine']}")
+    assert again["words"].startswith("This place changed elsewhere while you were deciding; nothing was disconnected."), again
+    assert "It stops hearing and acting here." in again["words"] and again["focus"] == "Keep it", again
+    page.click(".confirm-dialog [data-confirm-cancel]")
+    page.wait_for_selector(".confirm-dialog", state="detached", timeout=10_000)
+    assert page.evaluate("() => window.__deletes") == [["design", 4]]
+    assert "Changed elsewhere; your text is kept." in page.inner_text("dialog[open].place-sheet [data-place-body]")

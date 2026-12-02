@@ -669,11 +669,13 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
 
     // Disconnect asks in the shared confirmation over this sheet, in the sheet's own top layer, Keep it first. The answer
     // is about the place it named, at the revision shown, while this sheet is open: a cancel writes nothing, and a place
-    // changed meanwhile (here, or on the server: its conflict) is asked about again as it now stands.
+    // changed meanwhile (here, or on the server: its conflict) is asked about again as it now stands. That question says
+    // why it asks again in its own words: what changed is under it, in the inert sheet.
     async function askDisconnect() {
-        for (let asked = current; asked && !sheet.closed; asked = current) {
+        for (let asked = current, again = false; asked && !sheet.closed; asked = current, again = true) {
+            const does = tr('places.disconnect.body', "It stops hearing and acting here. The room's history stays.");
             const yes = await askConfirm({ title: 'Disconnect {place}?', titleParams: { place: titleOf(asked) },
-                body: tr('places.disconnect.body', "It stops hearing and acting here. The room's history stays."),
+                body: again ? `${tr('places.disconnect.again', 'This place changed elsewhere while you were deciding; nothing was disconnected.')}\n${does}` : does,
                 confirmLabel: tr('places.disconnect', 'Disconnect'), cancelLabel: tr('places.keep', 'Keep it'), danger: true,
                 focusCancel: true, host: dialog, layers, signal: abort.signal, returnFocus: () => body.querySelector('[data-place-act="disconnect"]') });
             if (!yes || sheet.closed) return;

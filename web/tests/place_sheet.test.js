@@ -612,6 +612,43 @@ test('the answer acts on the place it asked about: a change while it asked, or t
     assert.equal(asked[2].note, 'Still here', 'drafts are kept');
 });
 
+// The question asked again (a change while it asked, or the server's conflict) says why in its own words, which are what
+// the person reads: the warning the sheet repaints lies under it, inert, maybe scrolled away (review A4, N2). Keep it keeps
+// the first focus.
+test('a question asked again says in its own words that the place changed and nothing was disconnected', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        return { ok: false, status: 409, json: async () => ({ code: 'place_revision_conflict', place: { ...FIXTURE.places.places[0], revision: 12 } }) };
+    });
+    const sheet = openPlaceSheet(slack);
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    const words = () => dialog.querySelector('[role="dialog"]')?.querySelector('[data-confirm-body]')?.textContent ?? null;
+    const answer = async (selector) => {
+        const question = dialog.querySelector('[role="dialog"]');
+        await question.parentElement.fire('click', { target: question.querySelector(selector) });
+        for (let round = 0; round < 6; round += 1) await settled();
+    };
+    const why = /^This place changed elsewhere while you were deciding; nothing was disconnected\.\nIt stops hearing and acting here\. The room(&#39;|')s history stays\.$/;
+    await click(body, '[data-place-act="disconnect"]');
+    assert.match(words(), /^It stops hearing and acting here\./, 'the first question says what Disconnect does');
+    assert.doesNotMatch(words(), /changed/);
+    window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: { place: { ...slack, revision: 7 } } }));  // a change while it asks
+    await answer('[data-confirm-ok]');
+    assert.deepEqual(requests, [], 'nothing is written on an answer about another revision');
+    assert.match(words(), why, 'asked again about the place as it stands, the question says why');
+    assert.equal(document.activeElement, dialog.querySelector('[data-confirm-cancel]'), 'Keep it keeps the first focus');
+    await answer('[data-confirm-ok]');
+    assert.deepEqual(requests, [{ expected_revision: 7 }]);
+    assert.match(words(), why, 'the server refused it as changed: asked again, saying why');
+    assert.equal(document.activeElement, dialog.querySelector('[data-confirm-cancel]'));
+    await answer('[data-confirm-cancel]');
+    assert.deepEqual([dialog.querySelector('[role="dialog"]'), sheet.closed, requests.length], [null, false, 1]);
+});
+
 // The real shared confirmation (confirm_dialog.js) on this bookkeeping DOM: where it mounts, what it holds inert, where focus
 // goes. Real stacking under a native modal is the browser test's (tests/test_circle_model_browser.py).
 test('the question is the shared confirmation inside the sheet: the sheet inert meanwhile, Keep it back to Disconnect, a closed sheet ends it', async (t) => {
