@@ -2018,7 +2018,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-popup [role^="menuitem"][aria-disabled="true"] { color: var(--text-disabled); background: transparent; cursor: default; }
 .ui-popup [role^="menuitem"]:is(.danger, .files-context-item-danger) { color: var(--status-error-fg); }
 /* A menu's note: its words widen the menu as a row's do (a voice menu with no voice to list is mostly its note); a menu
-   whose rows give its width keeps the note to them (style.css, a skill's ⋮). */
+   whose rows give its width keeps the note to them (style.css, a skill's ⋯). */
 .ui-menu-note { margin: 0; padding: 0 var(--space-3) var(--space-2); color: var(--text-meta); font-size: var(--type-meta);
     line-height: var(--line-meta); overflow-wrap: anywhere; }
 

@@ -10,6 +10,7 @@ import {
     reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 
 const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_v4.json', import.meta.url), 'utf8'));
 const row = (name) => structuredClone(LISTING.skills.find((skill) => skill.name === name));
@@ -38,7 +39,10 @@ test('one head: the name opens the detail sheet, marks stay beside it, the who l
     assert.match(installedWhoHtml(row('telegram')), /^Built in · v1\.3\.0 · came with Ouroboros /);
     assert.match(installedWhoHtml(row('zoom_meeting')), /^Made here · v0\.1\.0 · made here /);
     assert.equal((renderInstalledSkillCard(row('telegram')).match(/data-official-mark/g) || []).length, 1, 'built-in release carries one Official mark');
-    assert.doesNotMatch(html, / title="/, 'no explanation lives in a hover title');
+    // No explanation lives in a hover title: a tooltip only repeats a control's own name (its More's, owner decision
+    // 27.11.2026), so an explanation in a title still fails here.
+    const titles = [...html.matchAll(/<[^>]*\btitle="([^"]*)"[^>]*>/g)].filter(([tag, title]) => !tag.includes(`aria-label="${title}"`));
+    assert.deepEqual(titles.map(([, title]) => title), [], 'no explanation lives in a hover title');
 });
 
 test('Details lists each placed control in the Details row layout with a polarity-true Hide/Show', () => {
@@ -334,12 +338,14 @@ test('Publish follows the host verdict: task_start_allowed decides, a missing to
     assert.doesNotMatch(renderInstalledSkillCard(skill({ source: 'native' })), /skills-submit-hub/);
 });
 
-test('the head\'s first line holds the name, the chip and then the switch and ⋮; purpose and who run under it', () => {
+test('the head\'s first line holds the name, the chip and then the switch and ⋯; purpose and who run under it', () => {
     const html = renderInstalledSkillCard(skill({ enabled: true, description: 'Reads the forecast.', lifecycle_pending: true, lifecycle_kind: 'disable' }));
     const row = /<div class="skills-card-head-row">(.*?)<\/div>\s*<p class="skills-card-purpose">/s.exec(html)?.[1] || '';
     assert.ok(row, 'the purpose follows the first line, outside it');
     const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
+    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026).
+    assert.ok(row.includes(`aria-label="More actions for demo" title="More actions for demo" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>${SHELL_ICONS.more}</button>`));
     assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
     // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
     assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);

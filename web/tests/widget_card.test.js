@@ -16,6 +16,7 @@ import {
     withWidgetStartMode,
 } from '../modules/widget_card.js';
 import { WIDGET_WIDTH_STEPS } from '../modules/widget_size.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 
 function tab(render, overrides = {}) {
     return { key: 'demo:main', skill: 'demo', tab_id: 'main', title: 'Demo', render, ...overrides };
@@ -147,7 +148,9 @@ test('framed cards carry Start/Stop and the launch policy; every card carries th
     assert.match(controls, /class="ui-status" data-tone="neutral" data-widget-status hidden/);
     for (const markup of [controls, declarative]) {
         assert.match(markup, /<dialog class="skills-card-menu-dialog ui-popup" role="menu" aria-label="Widget options"/);
-        assert.match(markup, /class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="Widget options" aria-haspopup="menu" aria-expanded="false" data-widget-menu-trigger>⋮</);
+        // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026).
+        assert.ok(markup.includes('class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="Widget options" title="Widget options" '
+            + `aria-haspopup="menu" aria-expanded="false" data-widget-menu-trigger>${SHELL_ICONS.more}</button>`));
         // The width steps are one radio group; Reset is a plain item, never checked.
         assert.match(markup, /<div role="group" aria-label="Size">/);
         for (const { w, label } of WIDGET_WIDTH_STEPS) {

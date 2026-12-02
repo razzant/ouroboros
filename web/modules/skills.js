@@ -1188,7 +1188,7 @@ export function initSkills(ctx = {}) {
         }
         if (action === 'open_secrets') {
             // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
-            // returns to the pressed control, or for a menu's item to that menu's ⋮ (WebKit focuses no pressed button).
+            // returns to the pressed control, or for a menu's item to that menu's ⋯ (WebKit focuses no pressed button).
             const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
             void ctx.openSettings?.('accounts', { row: String(options.keys || '').split(',')[0].trim(), opener });
             return false;

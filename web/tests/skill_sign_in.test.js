@@ -10,6 +10,7 @@ import {
 } from '../modules/skill_sign_in.js';
 import { renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { shortDate } from '../modules/skill_presentation.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 
 const EVENTS = 'https://www.googleapis.com/auth/calendar.events';
 const GMAIL = 'https://www.googleapis.com/auth/gmail.settings.basic';
@@ -62,7 +63,8 @@ test('a row names the account, its client and what it allows; Sign in again and 
     assert.match(first, /data-sign-in-result="a-1"[^>]*data-tone="ok">Signed in as personal@example\.test via Personal\.<\/span>/);
     assert.doesNotMatch(first, /data-sign-in-act="begin"/, 'a row that needs nothing offers no Sign in again of its own');
     assert.match(second, /data-sign-in-act="begin" data-sign-in-account="a-2">Sign in again</);
-    assert.match(second, /aria-label="More for work@example\.test" data-sign-in-act="menu"/);
+    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026).
+    assert.ok(second.includes(`title="More for work@example.test" aria-label="More for work@example.test" data-sign-in-act="menu" data-sign-in-account="a-2">${SHELL_ICONS.more}</button>`));
     assert.equal(text(signInRowsHtml(service())), 'No account is signed in.');
 });
 

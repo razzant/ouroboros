@@ -532,3 +532,48 @@ test('a switch, Back and a search field are drawn only as their own part (S4)', 
     assert.deepEqual(rawFormFaults({ 'skills.js': '<p>no field</p>' }, {}, owed),
         ['skills.js: SEARCH_OWED names id="skills-installed-search", which no search field here carries']);
 });
+
+// A menu's More is the shell's one ⋯ (SHELL_ICONS.more; DESIGN "Close and More use the shared glyphs"): a mark typed as
+// a control's whole text (⋮, ⋯, ︙) takes the font's size and weight instead. A card's More (Skills, Sources, a sign-in
+// row, Widgets) holds that glyph alone, and its name is also its tooltip: a reader hears it, a pointer that hovers reads
+// it (owner decision 27.11.2026).
+const TYPED_MORE = /(?:>|(?:textContent|innerText|innerHTML)\s*=\s*['"`])\s*[⋮⋯︙]\s*(?=<|['"`])/g;
+
+/** Where a module types a More mark, or draws a card's More without the shell's ⋯ or its name as its tooltip. */
+function moreFaults(modules) {
+    const faults = [];
+    for (const [name, source] of Object.entries(modules)) {
+        faults.push(...[...source.matchAll(TYPED_MORE)].map(() => `${name}: a More typed as text, not SHELL_ICONS.more`));
+        for (const match of source.matchAll(/<button\b/g)) {
+            const tag = tagFrom(source, match.index);
+            if (!tag?.text.includes('skills-card-menu-trigger')) continue;
+            const said = (attribute) => tag.text.match(new RegExp(`\\b${attribute}="([^"]*)"`))?.[1];
+            if (!said('aria-label') || said('title') !== said('aria-label')) faults.push(`${name}: a card's More whose name is not its tooltip`);
+            if (!source.startsWith('${SHELL_ICONS.more}</button>', tag.end)) faults.push(`${name}: a card's More without the shell's ⋯`);
+        }
+    }
+    return faults;
+}
+
+test('a More is the shell\'s ⋯, never a typed mark, and a card\'s More is named by its tooltip', () => {
+    assert.deepEqual(moreFaults(moduleSources), []);
+    // Caught where it stands: a typed mark (written into markup or set as text), a card's More without the glyph, one
+    // whose tooltip is missing or says something else.
+    assert.deepEqual(moreFaults({
+        'a.js': '`<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More" title="More">⋮</button>`',
+        'b.js': "more.textContent = '⋯';",
+        'c.js': '`<button class="skills-card-menu-trigger" aria-label="More for ${x}">${SHELL_ICONS.more}</button>`',
+        'd.js': '`<button class="skills-card-menu-trigger" aria-label="More for ${x}" title="Options">${SHELL_ICONS.more}</button>`',
+    }), ['a.js: a More typed as text, not SHELL_ICONS.more', 'a.js: a card\'s More without the shell\'s ⋯',
+        'b.js: a More typed as text, not SHELL_ICONS.more', 'c.js: a card\'s More whose name is not its tooltip',
+        'd.js: a card\'s More whose name is not its tooltip']);
+    // ...and what keeps working: the glyph in a card's More named by its tooltip, the glyph set by a DOM call, words
+    // that mention the mark, and a command whose words end in an ellipsis.
+    assert.deepEqual(moreFaults({
+        'a.js': '`<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More for ${x}" '
+            + 'title="More for ${x}" aria-haspopup="menu" data-hook="${y => y > 1}">${SHELL_ICONS.more}</button>`',
+        'b.js': 'kebab.innerHTML = SHELL_ICONS.more;  // the shell\'s one ⋯',
+        'c.js': '// the switch and ⋯ at its end\n`<button role="menuitem">Rename…</button>`',
+    }), []);
+});
+

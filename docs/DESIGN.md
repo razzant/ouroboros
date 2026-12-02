@@ -372,7 +372,7 @@ card names its own wake stopped by that budget, read again when the budget is sa
 since raising the budget alone resumes nothing and Resume and Stop now stay on its card and block. Activity names a
 work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes or hours; a
 missing one is absent, never `0s`. A narrow temporary-space tray puts a qualified size under its group's name. A widget
-card's ⋮ menu and move handle are one quiet pair at its head's end; lifecycle controls wrap below. Costs shows a
+card's ⋯ menu and move handle are one quiet pair at its head's end; lifecycle controls wrap below. Costs shows a
 placed widget whole and a chosen room's daily spend (owner 2026-11-22), the pair a door to Widgets, content the
 author's, order the owner's.
 
@@ -2345,7 +2345,7 @@ leads), each chip is listed in "+" under its skill's name. A skill's trusted pag
 only through its small context (its provider, a notice, words into the draft)
 and never draws into the composer or the feed. A module that fails is off for
 this page with one notice naming it; the rest of the page keeps working.
-The owner hides or shows each placed control (chip, "+" item, reply action) in the skill's Details or its card's ⋮ menu, one saved choice for all windows; skill and card stay, and Stop / Start is separate.
+The owner hides or shows each placed control (chip, "+" item, reply action) in the skill's Details or its card's ⋯ menu, one saved choice for all windows; skill and card stay, and Stop / Start is separate.
 
 **A start the page did not outlive is not repeated by itself.** A page
 module, a skill's module or route frame and an app card are code the core did
@@ -2374,7 +2374,7 @@ the skill's sheet at Sign-ins; one tray, within the card's two, shows only while
 owner (a refused refresh, a permission withheld or newly asked for, a required service with no account). On the sheet
 each service is a group whose head holds `Add account` (`Sign in` for a one-account service) and `Clients…` above a §6
 row per account: the account, `via` its client, a status word, what is and is not allowed, `Sign in again` when
-needed and a ⋮ menu with Sign in again, Disconnect here and Revoke at the provider. The sign-in and clients editors
+needed and a ⋯ menu with Sign in again, Disconnect here and Revoke at the provider. The sign-in and clients editors
 open in place under the head, never as a modal: choose among clients with a known return address before opening the provider. Prefer the account's own client,
 then one a sibling skill used for that address, then the sole eligible client. Show the literal scope words with each permission before the sign-in page opens; the press answers for exactly what was shown (those words and the saved client's registration, or the provider's address for a client the host registers), so a client, provider or permission changed meanwhile says so and starts nothing. A skill whose current bytes may not act now (off, no review that lets them run, not run here) starts no sign-in: its sheet says why in place of Sign in, and Disconnect and Revoke stay. The loopback note (the sign-in comes back to the computer where Ouroboros runs) shows exactly when the page is not
 on a loopback host and the client returns to loopback, by its rule or by an exact loopback address; a client secret is a password field sent once, never shown
@@ -2941,7 +2941,7 @@ widget's content belongs to its author. The board scrolls with crisp edges: its
 cards keep their edges rather than taking the shared fade.
 
 - **One surface per card.** A card is its head (title; a framed card's status and
-  Start; the ⋮ menu and the move grip) over its content: a frame lies on the card
+  Start; the ⋯ menu and the move grip) over its content: a frame lies on the card
   itself, with no second box around it, and a stopped frame's facade is a tray in
   its place. A narrow page (a phone, the mini app) keeps nearly its whole width.
 - **A masonry in the owner's order.** Cards are packed into columns like a
@@ -2991,10 +2991,10 @@ cards keep their edges rather than taking the shared fade.
   (natural again within a few pixels of it, where the board sees it), the corner
   both, each previewed live, Escape cancelling; the edges lie mostly in the gap
   beside the card, leaving its edge content to the widget. On touch screens,
-  Resize in ⋮ opens only that card's touch-tall foot: Done and a grip (vertical:
+  Resize in ⋯ opens only that card's touch-tall foot: Done and a grip (vertical:
   height, sideways: width). Done, Escape, leaving or an outside tap the board
   hears closes it; scrolling keeps it. Opening and closing save nothing. Edge
-  arrow keys step widths and heights. Every ⋮ menu offers Move, Size (1, 2, 3
+  arrow keys step widths and heights. Every ⋯ menu offers Move, Size (1, 2, 3
   columns, Full width, Reset size: author's width, natural height) and Height
   (Natural height and three heights), plus framed cards' launch policy and
   Shown in chat (one checked item per chat control the skill supplies). In narrow
@@ -3008,7 +3008,7 @@ cards keep their edges rather than taking the shared fade.
   holds back the others. Leaving Widgets stops the cards that do not keep running;
   one that starts again on return keeps its last height meanwhile (its frame is a
   new document).
-- **Stop holds until Start.** A running card's Stop is in its ⋮ menu. A card the
+- **Stop holds until Start.** A running card's Stop is in its ⋯ menu. A card the
   owner stopped rests as its facade with Start on this device across reloads,
   until Start or a launch policy of Auto or Keep running starts it. A card whose
   start the page did not outlive, or whose files went away, rests the same way
@@ -3093,7 +3093,7 @@ a server entry):
    capsule's name and an unchosen option take the secondary ink, bible principle 4).
 
 An installed skill's card keeps this anatomy at every width: its name and marks share the first line with the switch
-and ⋮ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
+and ⋯ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
 skill's sheet) and provenance run the card's width below.
 
 **A row's words follow bible principle 7.** Its primary choices and owner actions stay
