@@ -472,11 +472,13 @@ class LLMClient(
         msg: Dict[str, Any],
         allowed_tool_names: Optional[Set[str]] = None,
         tool_schemas: Optional[Dict[str, Any]] = None,
+        *,
+        thought_open: bool = False,
     ) -> Dict[str, Any]:
         """The built-in model's calls read from its reply's text (``local_reply_grammar.read_tool_calls``): the one
         entry for its lane and for Setup's Test. ``tool_schemas`` (tool name -> its JSON parameters schema) types the
-        values of Qwen's XML form."""
-        return read_tool_calls(msg, allowed_tool_names, tool_schemas)
+        values of Qwen's XML form; ``thought_open`` says the prompt ended inside a Gemma 4 thought."""
+        return read_tool_calls(msg, allowed_tool_names, tool_schemas, thought_open=thought_open)
 
     @staticmethod
     def _stringify_tool_description(value: Any) -> str:

@@ -14,11 +14,16 @@ P5: a wire protocol is read in code):
 - Gemma 4: ``<|tool_call>call:NAME{key:value,…}<tool_call|>`` in its own value notation, reasoning in a thought
   channel ``<|channel>thought…<channel|>``.
 
+Reasoning is read only where the grammar puts it: at the head of the reply, or where the prompt opened it (the lane
+says so: ``thought_open``). A marker named later, in prose, in code or in an argument, is the reply's text.
+
 One admission rule for both, as llama.cpp's parsers have it (b12421 ``common/parsers/gemma4.cpp``,
-``qwen3-coder.cpp``): leading reasoning, then words, then whole call blocks of one grammar from the reply's first call
-marker to its end; every name declared in this request; arguments an object. Anything else stays the reply's text: a
-marker quoted in prose, two grammars in one reply, a broken or cut call, an undeclared name. One residual: a reply that
-ends in a whole, declared call quoted without code formatting is that call.
+``qwen3-coder.cpp``): leading reasoning, then words, then whole call blocks of one grammar from the first call marker
+after the reasoning to the reply's end; every name declared in this request; arguments an object. Anything else stays
+the reply's text: calls standing in Markdown that quotes them (a blockquote, an indented or fenced code block), a whole
+call of the other grammar before them, a broken or cut call, an undeclared name. The other grammar's marker merely
+named in the words is words. One residual: a reply that ends in a whole, declared call quoted without any Markdown is
+that call.
 
 History keeps the calls function-shaped (``tool_calls``; reasoning in the portable ``reasoning`` no send carries), and
 the template renders them again (``local_model_server.served_formatter_call``). Words before the calls go where the
@@ -29,19 +34,23 @@ projection (``DISPLAY_KEY``) alone.
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import math
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from ouroboros.llm_local import _split_leading_reasoning
+from ouroboros.llm_local import _code_spans, _split_leading_reasoning
 from ouroboros.llm_messages import DISPLAY_KEY
 
 # The moved warnings keep the logger identity they were emitted under.
 log = logging.getLogger("ouroboros.llm")
 
 Calls = List[Tuple[str, Any]]
+# A reader's finding: reasoning, words, calls, the raw text right before the first call (its Markdown context) and
+# the text before the calls that no reasoning the reply itself opened holds (where a call of the other grammar shows).
+Reply = Tuple[str, str, Calls, str, str]
 
 
 # --- Qwen -------------------------------------------------------------------------------------------------------------
@@ -138,48 +147,65 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]]) ->
                   for key, value in parameter.findall(function.group(2))}
 
 
+_WRAPPER = re.compile(r"\s*<(think|reasoning)>(.*?)</\1>", re.DOTALL | re.IGNORECASE)
+
+
 def strip_reasoning_wrappers(text: str) -> Tuple[str, str]:
-    """Strip leading think/reasoning wrappers before the first <tool_call> only."""
-    reasoning_parts: list = []
-    # The same leading split the plain-answer path uses (``llm_local``): reasoning the template opened in the
-    # prompt arrives only closed (Qwen3.5 and later), and may itself mention a <tool_call>.
+    """``(rest, reasoning)``: the reasoning that leads a Qwen reply. First the leading split the plain-answer path uses
+    (``llm_local._split_leading_reasoning``: reasoning the template opened in the prompt arrives only closed, Qwen3.5
+    and later, and may itself mention a <tool_call>), then the chain of whole ``<think>``/``<reasoning>`` blocks right
+    after it (Qwen3 and earlier may write several). A wrapper after the first word is the reply's own text, as an
+    example of the tags is; the chain is read once from the head, never searched for further on."""
     text, leading = _split_leading_reasoning(text)
-    if leading:
-        reasoning_parts.append(leading)
-    # Split at first <tool_call> so we never touch JSON inside tool payloads.
-    tool_call_start = re.search(r"<tool_call\b", text, re.IGNORECASE)
-    if tool_call_start:
-        prefix = text[: tool_call_start.start()]
-        suffix = text[tool_call_start.start():]
-    else:
-        prefix = text
-        suffix = ""
-
-    def _extract(tag: str, s: str) -> str:
-        pattern = re.compile(
-            r"<" + re.escape(tag) + r">(.*?)</" + re.escape(tag) + r">",
-            re.DOTALL | re.IGNORECASE,
-        )
-        inner_texts = pattern.findall(s)
-        reasoning_parts.extend(p.strip() for p in inner_texts if p.strip())
-        return pattern.sub("", s)
-
-    cleaned_prefix = _extract("think", prefix)
-    cleaned_prefix = _extract("reasoning", cleaned_prefix)
-
-    combined = (cleaned_prefix.strip() + ("\n" if cleaned_prefix.strip() and suffix else "") + suffix).strip()
-    return combined, "\n\n".join(reasoning_parts)
+    parts, pos = ([leading] if leading else []), 0
+    while (wrapper := _WRAPPER.match(text, pos)) is not None:
+        if wrapper.group(2).strip():
+            parts.append(wrapper.group(2).strip())
+        pos = wrapper.end()
+    return text[pos:].strip(), "\n\n".join(parts)
 
 
-def _qwen_reply(content: str, tool_schemas: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str, Calls]]:
-    """``(reasoning, words, calls)`` of a reply whose ``<tool_call>`` blocks run from its first one to its end, else
-    None; a run whose body is malformed raises."""
-    cleaned, reasoning = strip_reasoning_wrappers(content.strip())
-    start = cleaned.find("<tool_call>")
-    bodies = _tool_call_bodies(cleaned[start:]) if start >= 0 else None
+def _joined(*parts: str) -> str:
+    return "\n\n".join(part.strip() for part in parts if part.strip())
+
+
+def _qwen_reply(content: str, tool_schemas: Optional[Dict[str, Any]], _thought_open: bool) -> Optional[Reply]:
+    """The finding (``Reply``) of a reply whose ``<tool_call>`` blocks run from the first one after its reasoning to
+    its end, else None; a run whose body is malformed raises. Reasoning a call cut short is reasoning too: an opener at
+    the head that never closed, or a closer right before the calls (the template opened it, and
+    ``_split_leading_reasoning`` reads only a closer on a line of its own)."""
+    rest, reasoning = strip_reasoning_wrappers(content)
+    start = rest.find("<tool_call>")
+    bodies = _tool_call_bodies(rest[start:]) if start >= 0 else None
     if not bodies:
         return None
-    return reasoning, cleaned[:start].strip(), [_parse_tool_call_block(body, tool_schemas) for body in bodies]
+    before = rest[:start]
+    words = before.strip()
+    if words[:7].lower() == "<think>":
+        reasoning, words = _joined(reasoning, words[7:]), ""
+    elif words[-8:].lower() == "</think>" and "<think>" not in words.lower():
+        reasoning, words = _joined(reasoning, words[:-8]), ""
+    # Reasoning the reply opened itself is its own channel; reasoning only closed may hold anything.
+    unopened = "" if content.lstrip()[:7].lower() in ("<think>", "<reason") else reasoning
+    return (reasoning, words, [_parse_tool_call_block(body, tool_schemas) for body in bodies], before,
+            unopened + "\n" + before)
+
+
+def _holds_qwen_call(text: str) -> bool:
+    """Whether ``text`` holds a whole ``<tool_call>`` block, not a mere mention of its marker."""
+    at = text.find("<tool_call>")
+    while at >= 0:
+        close = text.find("</tool_call>", at)
+        if close < 0:
+            return False
+        bodies = _tool_call_bodies(text[at:close + len("</tool_call>")])
+        try:
+            if bodies and _parse_tool_call_block(bodies[0], None)[0]:
+                return True
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            pass
+        at = text.find("<tool_call>", at + 1)
+    return False
 
 
 # --- Gemma 4 ----------------------------------------------------------------------------------------------------------
@@ -232,8 +258,8 @@ def _skip_head(text: str, pos: int, end: int) -> int:
 
 
 def _skip_tail(text: str, start: int, end: int) -> int:
-    """``end`` before the whitespace and the empty channels Gemma 4 may write after its words: an empty thought, a
-    bare opener, a lone closer (llama.cpp test-chat.cpp's edge cases)."""
+    """``end`` before the whitespace and the empty channels Gemma 4 may write after its words or its calls: an empty
+    thought, a bare opener, a lone closer (llama.cpp test-chat.cpp's edge cases)."""
     while end > start:
         if text[end - 1].isspace():
             end -= 1
@@ -250,34 +276,55 @@ def _skip_tail(text: str, start: int, end: int) -> int:
     return end
 
 
-def _gemma4_reasoning(text: str, end: int, call_follows: bool) -> Optional[Tuple[str, str]]:
-    """``(reasoning, words)`` of ``text[:end]``, the part of a Gemma 4 reply before its calls (all of a reply without
-    them), or None when a thought it opens never closes and no call follows (the reply then stays whole).
+def _outside_code(text: str, marker: str, pos: int, end: int, spans: List[Tuple[int, int]], ends: List[int]) -> int:
+    """The index of the first ``marker`` in ``text[pos:end]`` outside a closed code span (``spans`` in order, ``ends``
+    their ends; ``llm_local._code_spans``), or -1. A search goes forward only, past each span it meets."""
+    at = text.find(marker, pos, end)
+    while at >= 0:
+        k = bisect.bisect_right(ends, at)
+        if not (k < len(spans) and spans[k][0] <= at):
+            return at
+        at = text.find(marker, spans[k][1], end)
+    return -1
 
-    A thought comes three ways (gemma4.cpp:306-345): opened by the reply, opened by the prompt, or left open before a
-    call (llama.cpp #32231). After a tool response with reasoning on, the template ends the prompt inside a thought,
-    so the reply's first channel marker is the closer that ends it; a lone closer with no words after it is instead
-    the stray token Gemma 4 writes after an answer. Residual: an answer that names the closer before any opener gives
-    its words before it to that thought (shown as reasoning, kept whole)."""
-    thoughts, pos = [], 0
-    close, opened = text.find(GEMMA4_CLOSE, 0, end), text.find(GEMMA4_OPEN, 0, end)
-    if close >= 0 and (opened < 0 or close < opened):
-        after = close + len(GEMMA4_CLOSE)
-        tail = _skip_tail(text, after, end)
-        if call_follows or _skip_head(text, after, tail) < tail:
-            thoughts, pos = [text[:close]], after
+
+def _gemma4_thoughts(text: str, end: int, thought_open: bool) -> Optional[Tuple[str, int]]:
+    """``(reasoning, pos)``: the thought channels that lead ``text[:end]``, a Gemma 4 reply, and the index after them,
+    or None when one never ends there. A thought leads where the grammar puts one: opened by the prompt
+    (``thought_open``: after a tool response with reasoning on the template ends the prompt inside one, so the reply
+    starts within it, :386-388) or opened by the reply at its head (bare openers and empty channels before it are
+    noise Gemma writes). It ends at its closer, or where a call starts (llama.cpp #32231); a marker inside code is the
+    thought's own words. Nothing later is a thought."""
+    spans = _code_spans(text[:end])
+    ends = [stop for _start, stop in spans]
+    call = _outside_code(text, GEMMA4_CALL, 0, end, spans, ends)
+    thoughts: List[str] = []
+
+    def ended(body: int) -> Optional[int]:  # where the thought whose words start at ``body`` ends, else None
+        close = _outside_code(text, GEMMA4_CLOSE, body, end if call < 0 else call, spans, ends)
+        return close if close >= 0 else (call if call >= body else None)
+
+    pos = 0
+    if thought_open:
+        pos = ended(0)
+        if pos is None:
+            return None
+        thoughts.append(text[:pos])
+        if pos == call:
+            return _joined(*thoughts), pos
+        pos += len(GEMMA4_CLOSE)
     while True:
         pos = _skip_head(text, pos, end)
         if not text.startswith(_GEMMA4_THOUGHT, pos, end):
-            break
+            return _joined(*thoughts), pos
         body = pos + len(_GEMMA4_THOUGHT)
-        close = text.find(GEMMA4_CLOSE, body, end)
-        if close < 0 and not call_follows:
+        pos = ended(body)
+        if pos is None:
             return None
-        thoughts.append(text[body:close if close >= 0 else end])
-        pos = close + len(GEMMA4_CLOSE) if close >= 0 else end
-    reasoning = "\n\n".join(part for part in (thought.strip() for thought in thoughts) if part)
-    return reasoning, text[pos:_skip_tail(text, pos, end)]
+        thoughts.append(text[body:pos])
+        if pos == call:
+            return _joined(*thoughts), pos
+        pos += len(GEMMA4_CLOSE)
 
 
 def _gemma4_value(text: str, i: int) -> Tuple[Any, int]:
@@ -344,45 +391,90 @@ def _gemma4_object(text: str, i: int) -> Tuple[Dict[str, Any], int]:
         i = _SPACE.match(text, i + 1).end()
 
 
-def _gemma4_reply(content: str, _tool_schemas: Any) -> Optional[Tuple[str, str, Calls]]:
-    """``(reasoning, words, calls)`` of a reply with a Gemma 4 call marker, its calls running from the first marker to
-    the reply's end, else None; a run that is not whole calls raises. The notation types its own values."""
-    i = start = content.find(GEMMA4_CALL)
+def _gemma4_call_at(text: str, i: int) -> Tuple[str, Dict[str, Any], int]:
+    """``(name, arguments, end)`` of the whole call ``<|tool_call>call:NAME{…}<tool_call|>`` at ``i``; raises if there
+    is none."""
+    if not text.startswith(GEMMA4_CALL + "call:", i):
+        raise ValueError(f"no call at {i}")
+    name = _NAME.match(text, i + len(GEMMA4_CALL + "call:"))
+    if not name or not text.startswith("{", name.end()):
+        raise ValueError(f"no call name and arguments at {i}")
+    arguments, i = _gemma4_object(text, name.end())
+    if not text.startswith(GEMMA4_CALL_END, i):
+        raise ValueError(f"call not closed at {i}")
+    return name.group(0), arguments, i + len(GEMMA4_CALL_END)
+
+
+def _gemma4_reply(content: str, _tool_schemas: Any, thought_open: bool) -> Optional[Reply]:
+    """The finding (``Reply``) of a reply whose calls run from the first Gemma 4 call marker after its leading thought
+    to its end (empty channels after them are noise), else None; a run that is not whole calls raises. The notation
+    types its own values."""
+    read = _gemma4_thoughts(content, len(content), thought_open) if GEMMA4_CALL in content else None
+    start = content.find(GEMMA4_CALL, read[1]) if read is not None else -1
     if start < 0:
         return None
-    calls: Calls = []
-    while i < len(content):
-        if not content.startswith(GEMMA4_CALL + "call:", i):
-            raise ValueError(f"no call at {i}")
-        name = _NAME.match(content, i + len(GEMMA4_CALL + "call:"))
-        if not name or not content.startswith("{", name.end()):
-            raise ValueError(f"no call name and arguments at {i}")
-        arguments, i = _gemma4_object(content, name.end())
-        if not content.startswith(GEMMA4_CALL_END, i):
-            raise ValueError(f"call not closed at {i}")
-        calls.append((name.group(0), arguments))
-        i = _SPACE.match(content, i + len(GEMMA4_CALL_END)).end()
-    reasoning, words = _gemma4_reasoning(content, start, call_follows=True)
-    return reasoning, words, calls
+    reasoning, pos = read
+    calls, i, end = [], start, _skip_tail(content, start, len(content))
+    while i < end:
+        name, arguments, i = _gemma4_call_at(content, i)
+        calls.append((name, arguments))
+        i = _SPACE.match(content, i, end).end()
+    before = content[pos:start]
+    words = content[_skip_head(content, pos, start):_skip_tail(content, pos, start)].strip()
+    return reasoning, words, calls, before, before
+
+
+def _holds_gemma4_call(text: str) -> bool:
+    """Whether ``text`` holds a whole Gemma 4 call, not a mere mention of its marker."""
+    at = text.find(GEMMA4_CALL)
+    while at >= 0:
+        try:
+            _gemma4_call_at(text, at)
+            return True
+        except (ValueError, RecursionError):
+            at = text.find(GEMMA4_CALL, at + 1)
+    return False
 
 
 # --- The entry --------------------------------------------------------------------------------------------------------
 
-# Each grammar's reader, and whether its template renders an assistant's words before its calls.
-_GRAMMARS = ((_qwen_reply, True), (_gemma4_reply, False))
-_CALL_MARKERS = ("<tool_call>", GEMMA4_CALL)  # words before a call run hold no grammar's call opener
+_FENCE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")
+
+
+def _quoted(before: str) -> bool:
+    """Whether a call marker right after ``before`` (the words, as written) stands in Markdown that quotes it: on a
+    blockquote line, an indented code line, or inside a fence still open."""
+    line = before[before.rfind("\n") + 1:]
+    if re.fullmatch(r"[ \t]*(?:>[ \t]*)+", line) or re.fullmatch(r"(?: {4}|\t)[ \t]*", line):
+        return True
+    fence = ""
+    for row in before.split("\n"):
+        opener = _FENCE.match(row)
+        if not fence:
+            fence = opener.group(1) if opener else ""
+        elif opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence) \
+                and not row[opener.end():].strip():
+            fence = ""
+    return bool(fence)
+
+
+# Each grammar's reader, whether its template renders an assistant's words before its calls, and how a whole call of
+# the other grammar is known.
+_GRAMMARS: Tuple[Tuple[Callable[[str, Any, bool], Optional[Reply]], bool, Callable[[str], bool]], ...] = (
+    (_qwen_reply, True, _holds_gemma4_call), (_gemma4_reply, False, _holds_qwen_call))
 
 
 def read_tool_calls(msg: Dict[str, Any], allowed_tool_names: Optional[Set[str]] = None,
-                    tool_schemas: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    tool_schemas: Optional[Dict[str, Any]] = None, *, thought_open: bool = False) -> Dict[str, Any]:
     """``msg`` with the calls its text holds as ``tool_calls``, or ``msg`` itself when the admission rule (module
-    docstring) admits none. ``tool_schemas`` (tool name -> its JSON parameters schema) types Qwen's XML values."""
+    docstring) admits none. ``tool_schemas`` (tool name -> its JSON parameters schema) types Qwen's XML values;
+    ``thought_open`` says the prompt ended inside a Gemma 4 thought."""
     content = str(msg.get("content", "") or "")
     if not content.strip():
         return msg
     try:
-        for read, words_in_content in _GRAMMARS:
-            reply = read(content, tool_schemas)
+        for read, words_in_content, holds_other_call in _GRAMMARS:
+            reply = read(content, tool_schemas, thought_open)
             if reply is not None:
                 break
         else:
@@ -390,10 +482,11 @@ def read_tool_calls(msg: Dict[str, Any], allowed_tool_names: Optional[Set[str]] 
     except (ValueError, TypeError, AttributeError, RecursionError) as exc:
         log.warning("Rejected a local tool call: %s (%s)", content[:200], exc)
         return msg
-    reasoning, words, calls = reply
+    reasoning, words, calls, before, unopened = reply
     allowed = {name for name in (allowed_tool_names or ()) if name}
     refusal = next((reason for reason, refused in (
-        ("another grammar's call marker before the calls", any(marker in words for marker in _CALL_MARKERS)),
+        ("the calls stand in Markdown that quotes them", bool(words) and _quoted(before)),
+        ("a whole call of the other grammar before the calls", holds_other_call(unopened)),
         ("a tool this request did not declare", any(name not in allowed for name, _ in calls)),
         ("tool_call arguments must be an object", any(not isinstance(args, dict) for _, args in calls)),
     ) if refused), "")
@@ -415,15 +508,23 @@ def read_tool_calls(msg: Dict[str, Any], allowed_tool_names: Optional[Set[str]] 
     return msg
 
 
-def read_answer(text: str) -> Tuple[str, str]:
-    """``(answer, reasoning)`` of a plain reply on the built-in lane: the leading reasoning of the grammar its first
-    reasoning marker names, Gemma 4's thought channel (with the empty channels it writes beside its words) or Qwen's
-    ``<think>`` (``llm_local._split_leading_reasoning``). A reply with neither is returned whole."""
-    qwen = re.search(r"</?think>", text, re.IGNORECASE)
-    gemma = min((at for at in (text.find(GEMMA4_OPEN), text.find(GEMMA4_CLOSE)) if at >= 0), default=-1)
-    if gemma < 0 or (qwen is not None and qwen.start() < gemma):
-        return _split_leading_reasoning(text)
-    read = _gemma4_reasoning(text, len(text), call_follows=False)
-    if read is None or (not read[0] and read[1] == text.strip()):
+def read_answer(text: str, *, thought_open: bool = False) -> Tuple[str, str]:
+    """``(answer, reasoning)`` of a plain reply on the built-in lane, its reasoning read only where the grammar puts it.
+    A reply that opens a Gemma 4 thought at its head, or one the prompt opened (``thought_open``) when Qwen's
+    ``</think>`` does not end its reasoning first, is read as Gemma 4's (the empty channels it writes beside its words
+    go too); any other is Qwen's (``llm_local._split_leading_reasoning``), whose trailing stray Gemma 4 channel closer
+    goes as llama.cpp drops it. A reply with no reasoning there is returned whole."""
+    opened = text.lstrip().startswith(GEMMA4_OPEN)
+    if not opened:
+        answer, reasoning = _split_leading_reasoning(text)
+        if answer != text or not thought_open:
+            if answer != text:
+                return answer, reasoning
+            trimmed = text[:_skip_tail(text, 0, len(text))]
+            return (text, "") if trimmed == text.rstrip() else (trimmed.strip(), "")
+    read = _gemma4_thoughts(text, len(text), thought_open and not opened)
+    if read is None:
         return text, ""
-    return read[1], read[0]
+    reasoning, pos = read
+    answer = text[pos:_skip_tail(text, pos, len(text))].strip()
+    return (text, "") if not reasoning and answer == text.strip() else (answer, reasoning)

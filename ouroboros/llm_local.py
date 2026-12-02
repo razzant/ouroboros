@@ -396,11 +396,16 @@ class _LocalLaneMixin:
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
 
+        # Gemma 4's template ends the prompt inside a thought only after a tool response with reasoning on (its
+        # generation prompt); the reply then starts within it. Every loop round ends in a user row, so there it is not.
+        rows = candidate.get("messages") or [{}]
+        switch = ((candidate.get("extra_body") or {}).get("chat_template_kwargs") or {}).get("enable_thinking")
+        thought_open = isinstance(rows[-1], dict) and rows[-1].get("role") == "tool" and switch is True
         if not msg.get("tool_calls") and msg.get("content") and clean_tools:
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
             allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
-            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas)
+            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas, thought_open=thought_open)
         msg = stamp_display(dict(msg))
         if not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty
@@ -409,7 +414,7 @@ class _LocalLaneMixin:
             from ouroboros.local_reply_grammar import read_answer
 
             content = str(msg["content"])
-            answer, reasoning = read_answer(content)
+            answer, reasoning = read_answer(content, thought_open=thought_open)
             if answer != content:
                 msg = {**msg, "content": answer, **({"reasoning_content": reasoning} if reasoning else {})}
 

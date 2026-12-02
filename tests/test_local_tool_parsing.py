@@ -868,20 +868,33 @@ LLAMA_CPP_GEMMA4 = [
     (3378, "<|channel><|channel>thought\n<channel|>Hello, world!\nWhat's up?", [], ("Hello, world!\nWhat's up?", "", [])),
 ]
 
-# Shapes llama.cpp reads with the generation prompt in front, which this lane never sees: after a tool response with
+# Shapes llama.cpp reads with the generation prompt in front (b12421 common/chat.cpp:1812): after a tool response with
 # reasoning on, Gemma 4's template ends the prompt with "<|channel>thought\n", so the reply starts inside the thought
-# and its first channel marker closes it; a lone closer after an answer is the stray token llama.cpp drops. Then two
-# calls with whitespace between and inside them and keys quoted every way llama.cpp accepts.
+# and closes it, or goes straight into a call. These run after a tool result (``after_tool``); the same text after a
+# user turn is the reply's words. A lone closer after an answer is the stray token llama.cpp drops. Then two calls with
+# whitespace between and inside them and keys quoted every way llama.cpp accepts.
 OWN_GEMMA4 = [
     ("Checking the clock.<channel|><|tool_call>call:get_time{}<tool_call|>", ["get_time"],
-     ("", "Checking the clock.", [("get_time", {})])),
-    ("It was noon there.<channel|>It is noon.", [], ("It is noon.", "It was noon there.", [])),
-    ("<channel|>It is noon.", [], ("It is noon.", "", [])),
-    ("It is noon.<channel|>", [], ("It is noon.", "", [])),
+     ("", "Checking the clock.", [("get_time", {})]), True),
+    ("Checking the clock.<|tool_call>call:get_time{}<tool_call|>", ["get_time"],
+     ("", "Checking the clock.", [("get_time", {})]), True),
+    ("It was noon there.<channel|>It is noon.", [], ("It is noon.", "It was noon there.", []), True),
+    ("Reading the clock.<channel|>", [], ("", "Reading the clock.", []), True),
+    ("<channel|>It is noon.", [], ("It is noon.", "", []), True),
+    ("It was noon there.<channel|>It is noon.", [], ("It was noon there.<channel|>It is noon.", "", []), False),
+    ("Checking the clock.<|tool_call>call:get_time{}<tool_call|>", ["get_time"],
+     ("Checking the clock.", "", [("get_time", {})]), False),
+    ("It is noon.<channel|>", [], ("It is noon.", "", []), False),
+    ("<|channel><channel|>Answer.", [], ("Answer.", "", []), False),
+    ("<|channel>thought\nT<channel|><channel|>Answer.", [], ("Answer.", "T", []), False),
+    ("<|tool_call>call:get_time{}<tool_call|><channel|>", ["get_time"], ("", "", [("get_time", {})]), False),
+    ("<|tool_call>call:get_time{}<tool_call|><|channel>thought\n<channel|>", ["get_time"],
+     ("", "", [("get_time", {})]), False),
     (f"<|tool_call>call:get_time{{{Q}city{Q}:{Q}Paris{Q}}}<tool_call|>\n<|tool_call>call:get_weather{{\"city\":{Q}Oslo"
      f"{Q}, 'days': [1, 2.5, -3e2], opts : {{deep:{{a:null,b:true}}}}}}<tool_call|>", ["get_time", "get_weather"],
      ("", "", [("get_time", {"city": "Paris"}),
-               ("get_weather", {"city": "Oslo", "days": [1, 2.5, -300.0], "opts": {"deep": {"a": None, "b": True}}})])),
+               ("get_weather", {"city": "Oslo", "days": [1, 2.5, -300.0], "opts": {"deep": {"a": None, "b": True}}})]),
+     False),
 ]
 
 
@@ -931,14 +944,24 @@ def _shown(message):
     return message.get("content"), message.get("reasoning_content", ""), []
 
 
-@pytest.mark.parametrize("reply,declared,expected", [vector[1:] for vector in LLAMA_CPP_GEMMA4] + OWN_GEMMA4,
+_AFTER_A_TOOL_RESULT = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [
+    {"id": "c0", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "c0", "content": "12:00"}]
+
+
+@pytest.mark.parametrize("reply,declared,expected,after_tool",
+                         [(*vector[1:], False) for vector in LLAMA_CPP_GEMMA4] + OWN_GEMMA4,
                          ids=[f"test-chat.cpp:{vector[0]}" for vector in LLAMA_CPP_GEMMA4]
                          + [f"own-{i}" for i in range(len(OWN_GEMMA4))])
-def test_the_built_in_lane_reads_gemma4_replies_as_llama_cpp_does(tmp_path, monkeypatch, reply, declared, expected):
+def test_the_built_in_lane_reads_gemma4_replies_as_llama_cpp_does(tmp_path, monkeypatch, reply, declared, expected,
+                                                                  after_tool):
+    """Each reply through the lane as Main's own work at effort medium: after a user turn, and for the shapes only a
+    prompt left open can make, after a tool result (the lane tells the reader the template opened the thought)."""
     from ouroboros.llm_messages import DISPLAY_KEY
 
     ask = _local_lane(tmp_path, monkeypatch, [reply])
-    message, _payload = ask([{"role": "user", "content": "go"}], [_tool(name) for name in declared] or None)
+    rows = _AFTER_A_TOOL_RESULT if after_tool else [{"role": "user", "content": "go"}]
+    message, _payload = ask(rows, [_tool(name) for name in {*declared, "get_time"}] if after_tool or declared else None)
     assert _shown(message) == expected
     if message.get("tool_calls"):  # nothing of the reply's markup goes back: its template renders the calls
         assert message["content"] is None and (DISPLAY_KEY in message) is bool(expected[0])
@@ -1087,26 +1110,133 @@ def test_setups_test_reads_a_gemma4_call(monkeypatch, tmp_path):
         assert (result["tool_call_ok"], result["success"], result["details"]) == (True, True, "All tests passed")
 
 
+# --- Reasoning only where the grammar puts it; calls only outside quotations (review gtc-r1, 2026-12-02) ------------
+
+GCALL = "<|tool_call>call:get_time{}<tool_call|>"
+QCALL = '<tool_call>{"name": "get_time", "arguments": {}}</tool_call>'
+
+
+@pytest.mark.parametrize("reply,effort,expected", [
+    # Qwen 3.5 reasoning the template opened, which names a Gemma 4 marker before its own closing line.
+    ("Gemma closes a thought with <channel|> after its reasoning.\n</think>\n\nThe closer is `<channel|>`.", "medium",
+     ("The closer is `<channel|>`.", "Gemma closes a thought with <channel|> after its reasoning.")),
+    ("Gemma writes <|channel>thought before its answer.\n</think>\n\nAnswer: it opens a channel.", "medium",
+     ("Answer: it opens a channel.", "Gemma writes <|channel>thought before its answer.")),
+    ("I am checking the spelling `<|channel>`.\n</think>\nFinal answer.", "medium",
+     ("Final answer.", "I am checking the spelling `<|channel>`.")),
+    # Answers without reasoning that name a marker, in prose, in code or inside JSON.
+    ("Gemma 4 ends a thought with `<channel|>`; that is all.", "none",
+     ("Gemma 4 ends a thought with `<channel|>`; that is all.", "")),
+    ("Gemma ends a thought with <channel|> and then answers.", "none",
+     ("Gemma ends a thought with <channel|> and then answers.", "")),
+    ('{"summary": "The reader ends a thought at <channel|> and reads on.", "files": ["a.py"]}', "none",
+     ('{"summary": "The reader ends a thought at <channel|> and reads on.", "files": ["a.py"]}', "")),
+    ("```\nanswer = text.split('<channel|>')[1]\n```", "none", ("```\nanswer = text.split('<channel|>')[1]\n```", "")),
+], ids=["qwen-names-closer", "qwen-names-opener", "qwen-names-opener-in-code", "code", "prose", "json", "fence"])
+def test_a_plain_answer_that_names_a_gemma4_marker_reads_as_it_did_before(tmp_path, monkeypatch, reply, effort,
+                                                                         expected):
+    """On every shipped (Qwen) preset an answer that merely names Gemma 4's channel markers is read as before this
+    reader existed (``_split_leading_reasoning``): reasoning only where its grammar puts it, never cut at a mention."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply])
+    message, _payload = ask([{"role": "user", "content": "go"}], effort=effort)
+    assert (message["content"], message.get("reasoning_content", "")) == expected
+    if expected[0].startswith("{"):
+        json.loads(message["content"])
+
+
+@pytest.mark.parametrize("raw", [
+    '<|tool_call>call:unlisted{note:<|"|>before<channel|>after<|"|>}<tool_call|>',
+    '<tool_call>' + json.dumps({"name": "unlisted", "arguments": {"note": "before<channel|>after"}}) + '</tool_call>',
+], ids=["gemma", "qwen"])
+def test_a_refused_call_keeps_its_whole_text(tmp_path, monkeypatch, raw):
+    ask = _local_lane(tmp_path, monkeypatch, [raw])
+    message, _payload = ask([{"role": "user", "content": "Describe this notation."}], [_tool("get_time")])
+    assert (_calls(message), message["content"], message.get("reasoning_content")) == ([], raw, None)
+
+
+@pytest.mark.parametrize("layout", ["> ", "    ", "```\n", "> Note:\n> "],
+                         ids=["blockquote", "indented-code", "open-fence", "quoted-paragraph"])
+@pytest.mark.parametrize("call", [GCALL, QCALL], ids=["gemma", "qwen"])
+def test_a_call_that_markdown_quotes_stays_text(call, layout):
+    from ouroboros.llm import LLMClient
+
+    msg = {"role": "assistant", "content": "Example from the manual.\n\n" + layout + call}
+    assert LLMClient._parse_tool_calls_from_content(msg, {"get_time"}) is msg
+    plain = {"role": "assistant", "content": "Let me check.\n" + call}  # words then a call: a call
+    assert _calls(LLMClient._parse_tool_calls_from_content(plain, {"get_time"})) == [("get_time", {})]
+
+
+@pytest.mark.parametrize("reply", [QCALL + "<channel|>" + GCALL, GCALL + "\n</think>\n" + QCALL],
+                         ids=["qwen-then-gemma", "gemma-then-qwen"])
+def test_a_whole_call_of_the_other_grammar_before_the_calls_keeps_the_text(tmp_path, monkeypatch, reply):
+    """No closer turns the first of two grammars' calls into reasoning so that the second runs alone."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply])
+    message, _payload = ask([{"role": "user", "content": "test"}], [_tool("get_time")])
+    assert (_calls(message), message.get("reasoning")) == ([], None)
+
+
+@pytest.mark.parametrize("reply,declared,words", [
+    ("Use <|tool_call> no.\n" + QCALL, "get_time", "Use <|tool_call> no."),
+    ('Replace `<tool_call>` here.<|tool_call>call:edit_file{path:<|"|>a.py<|"|>}<tool_call|>', "edit_file",
+     "Replace `<tool_call>` here."),
+], ids=["qwen-call", "gemma-call"])
+def test_the_other_grammars_marker_named_in_the_words_is_words(reply, declared, words):
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import DISPLAY_KEY
+
+    parsed = LLMClient._parse_tool_calls_from_content({"role": "assistant", "content": reply}, {declared})
+    assert [name for name, _ in _calls(parsed)] == [declared]
+    assert (parsed["content"] or parsed[DISPLAY_KEY]["text"]) == words
+
+
+def test_a_marker_quoted_inside_a_closed_thought_is_the_thoughts_own_words(tmp_path, monkeypatch):
+    thought = "The manual spells it `<|tool_call>`."
+    ask = _local_lane(tmp_path, monkeypatch, ["<|channel>thought\n" + thought + "\n<channel|>" + GCALL])
+    message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
+    assert (_calls(message), message["reasoning"]) == ([("get_time", {})], thought)
+
+
+def test_qwen_words_keep_a_literal_think_example_and_a_call_cut_short_reasoning_is_reasoning():
+    from ouroboros.llm import LLMClient
+
+    prose = "In XML, `<think>sample</think>` is literal."
+    parsed = LLMClient._parse_tool_calls_from_content({"content": prose + "\n" + QCALL}, {"get_time"})
+    assert (_calls(parsed), parsed["content"], parsed.get("reasoning")) == ([("get_time", {})], prose, None)
+    for reply in ("plan it</think>" + QCALL, "<think>plan it\n" + QCALL):  # closed on its line; never closed
+        parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, {"get_time"})
+        assert (_calls(parsed), parsed["content"], parsed["reasoning"]) == ([("get_time", {})], None, "plan it")
+
+
 @pytest.mark.parametrize("reply", [
     "<channel|> " * 32000,  # a looping small model's stray closers
     "Answer" + "<channel|>" * 32000,
     "<|channel>thought x<channel|>" * 32000 + "Answer",
+    "<|channel>thought x<channel|>" * 32000 + "<|tool_call>call:get_time{}<tool_call|>",
     "x" + "<|channel>thought\n<channel|>" * 32000,
     "<|channel>thought" + " " * 300000 + "x",
+    "`<channel|>` " * 32000 + "<channel|>Answer",
     "Use <|tool_call> now. " * 32000,
+    "<|tool_call>call: x " * 20000 + "<|tool_call>call:get_time{}<tool_call|>",
+    "<tool_call> x " * 20000 + '<tool_call>{"name": "get_time", "arguments": {}}</tool_call>',
     "<|tool_call>call:get_time{}<tool_call|>" * 20000,
     "<|tool_call>call:get_time{a:" + "[" * 5000 + "]" * 5000 + "}<tool_call|>",  # past the recursion limit: text
-], ids=["stray-closers", "answer-then-closers", "thoughts", "empty-thoughts", "open-thought-then-spaces",
-        "quoted-openers", "calls", "deep-array"])  # a whole parameter as the id outgrows Windows' environment value
-def test_gemma4_replies_are_read_in_linear_time(reply):
-    """The reader peels channels and parses values by index, never by repeated slicing or backtracking, so a looping
-    small model's output costs one pass. The budget is this process's CPU time."""
+    "<think>" * 8000,  # Qwen: an opener looping unclosed (the wrapper chain is read from the head once)
+    "<reasoning>" * 8000,
+], ids=["stray-closers", "answer-then-closers", "thoughts", "thoughts-then-call", "empty-thoughts",
+        "open-thought-then-spaces", "closers-in-code", "quoted-openers", "named-gemma-calls", "named-qwen-calls", "calls",
+        "deep-array", "unclosed-think", "unclosed-reasoning"])  # a whole parameter as the id outgrows Windows' limit
+@pytest.mark.parametrize("thought_open", [False, True], ids=["after-user", "after-tool"])
+def test_local_replies_are_read_in_linear_time(reply, thought_open):
+    """The reader peels channels, finds markers and parses values by index, never by repeated slicing, searching or
+    backtracking, so a looping small model's output costs one pass. The budget is this process's CPU time."""
     import time
 
     from ouroboros.llm import LLMClient
     from ouroboros.local_reply_grammar import read_answer
 
-    for read in (read_answer, lambda text: LLMClient._parse_tool_calls_from_content({"content": text}, {"get_time"})):
+    for read in (lambda text: read_answer(text, thought_open=thought_open),
+                 lambda text: LLMClient._parse_tool_calls_from_content({"content": text}, {"get_time"},
+                                                                       thought_open=thought_open)):
         began = time.process_time()
         read(reply)
         assert time.process_time() - began < 0.5
