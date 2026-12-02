@@ -23,6 +23,7 @@ import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { CODECS, GUARDED_WRITERS, WRITERS, commitSetting } from './settings_controls.js';
 import { rowById } from './settings_rows.js';
 import { mountTabSettings } from './dashboard.js';
+import { fluentIcon } from './page_icons.js';
 
 // ---- The campaign and consciousness --------------------------------------------------------------------------------
 
@@ -439,8 +440,8 @@ export function tipHtml(model, version, key) {
         + `<span>${esc(version.version)} · ${esc(fullDate(version.t))}</span><span class="evo-tip-head"${authoredIf(words)}>${esc(words.title)}</span>`;
 }
 
-const ICON_BACK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>';
-const ICON_NEXT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>';
+const ICON_BACK = fluentIcon('chevron-left', 16, 'regular');
+const ICON_NEXT = fluentIcon('chevron-right', 16, 'regular');
 
 function neighbourMilestone(model, version, step) {
     const list = model.milestones;

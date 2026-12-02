@@ -39,9 +39,12 @@ import { closingLine } from './settled_card.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { closeModelSheet } from './model_sheet.js';
 import { createRemoteSessions } from './remote_sessions.js';
+import { fluentIcon } from './page_icons.js';
 
 // The closed list rises back as it fades (room_work.css rw-unfold, reversed).
 const SHADE_FOLDS = [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-6px)' }];
+// A work row's More: the shell's one More at the row's size (page_icons.js).
+const MORE_GLYPH = fluentIcon('more-horizontal', 16, 'regular');
 const NAME_CHARS = 160;
 const REPLY_CHARS = 60;
 const GROUP_RANK = { needs: 0, progress: 1, waiting: 2, unconfirmed: 3, latest: 4 };
@@ -707,7 +710,7 @@ export function createRoomWork({
         if (wantMore && !view.more) {
             const button = element('button', 'rw-more');
             button.type = 'button';
-            button.innerHTML = '<svg class="rw-more-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></svg>';
+            button.innerHTML = MORE_GLYPH;
             button.setAttribute('aria-haspopup', 'menu');
             button.setAttribute('aria-expanded', 'false');
             button.addEventListener('click', (event) => {

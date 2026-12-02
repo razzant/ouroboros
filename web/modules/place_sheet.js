@@ -304,7 +304,7 @@ function moreHtml(place, ui) {
     const value = ui.drafts.model ?? place.model;
     const words = inheritedModelWords(place, ui.circles);
     return `<details class="consciousness-more place-more"${ui.moreOpen ? ' open' : ''}>
-            <summary><span class="consciousness-marker" aria-hidden="true">▸</span>More</summary>
+            <summary><span class="ui-caret consciousness-marker" aria-hidden="true"></span>More</summary>
             <div class="consciousness-more-body">
                 <label class="ui-field">Model
                     <div class="place-field-row">

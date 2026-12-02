@@ -11,6 +11,7 @@ import { bindMenu } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml, setResult } from './ui_primitives.js';
 import { copyTextToClipboard, openExternalViaHostBridge, revealNewRow } from './ui_helpers.js';
 import { safeExternalUrl } from './utils.js';
+import { EXTERNAL_LINK_MARK } from './page_icons.js';
 import { buttonHtml, relativeAge, shortDate, statusHtml, trayHtml } from './skill_presentation.js';
 
 export const SIGN_IN_STATUS_EVENT = 'ouro:sign-in-status';
@@ -301,7 +302,7 @@ export function signInEditorHtml(service, editor, pageHost = '') {
     if (editor.kind === 'waiting') {
         const link = safeExternalUrl(editor.url);
         return `<div class="skills-tray" data-sign-in-editor="waiting"><div class="settings-rows">
-            <p class="skills-tray-text">${html('waiting', 'Waiting for you to finish at {provider}…', values)}${link === '#' ? '' : ` <a class="skills-link" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" data-sign-in-link>${html('open_link', 'Open the sign-in page')} ↗</a>`}</p>
+            <p class="skills-tray-text">${html('waiting', 'Waiting for you to finish at {provider}…', values)}${link === '#' ? '' : ` <a class="skills-link" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" data-sign-in-link>${html('open_link', 'Open the sign-in page')} ${EXTERNAL_LINK_MARK}</a>`}</p>
             <p class="skills-tray-note">${html('if_error', 'If {provider} showed an error instead of coming back here, this client or a permission isn’t allowed for that account: choose another client or clear an optional permission, and start again.', values)}</p>
             ${service.notes?.refused ? `<p class="skills-tray-note">${authored(service.notes.refused)}</p>` : ''}
             <details class="ui-disclosure"${floorShown(pageHost, editor.clientReturn) ? ' open' : ''}><summary>${html('details', 'Details')}</summary>

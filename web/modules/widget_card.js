@@ -9,7 +9,7 @@
    WHEN a card mounts or stops; this module only renders and reads the controls.
    Declarative cards are host-drawn and get only the menu's arrangement. */
 
-import { PAGE_ICONS } from './page_icons.js';
+import { PAGE_ICONS, fluentIcon } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { widgetKey } from './widget_list.js';
 import { frameHeight, setFrameHeight } from './widget_module.js';
@@ -102,8 +102,10 @@ export function withWidgetStartMode(current, key, mode) {
 // opens (`bindWidgetCardMenus`). The head draws the two parts apart
 // (`renderWidgetCardParts`): the lifecycle controls may drop under the title's
 // row, the menu stays with the move handle in one pair that never splits.
+// A checked item's mark is the set's check (DESIGN §10 "Icons"), shown by its aria-checked (style.css).
+const CHECK = fluentIcon('checkmark', 14, 'regular');
 const menuItem = (attrs, label, role = 'menuitemradio') => (
-    `<button type="button" role="${role}" class="skills-menu-item widgets-menu-item" ${attrs}><span class="widgets-menu-check" aria-hidden="true">${role === 'menuitemradio' || role === 'menuitemcheckbox' ? '✓' : ''}</span>${escapeHtml(label)}</button>`
+    `<button type="button" role="${role}" class="skills-menu-item widgets-menu-item" ${attrs}><span class="widgets-menu-check" aria-hidden="true">${role === 'menuitemradio' || role === 'menuitemcheckbox' ? CHECK : ''}</span>${escapeHtml(label)}</button>`
 );
 const menuGroup = (label, items, attrs = '') => `<div role="group" aria-label="${label}"${attrs ? ` ${attrs}` : ''}><div class="widgets-menu-heading" aria-hidden="true">${label}</div>${items}</div>`;
 
@@ -135,7 +137,7 @@ export function renderWidgetCardParts(tab, { contributionVisibility = [] } = {})
     // Natural height, the menu's heights, and the card's own height when the owner dragged one the menu does not list.
     const heights = group('Height', `${item('data-widget-height="0" aria-checked="false"', 'Natural height')}${
         WIDGET_HEIGHT_PRESETS.map((h) => item(`data-widget-height="${h}" aria-checked="false"`, heightName(h))).join('')
-    }<button type="button" role="menuitemradio" class="skills-menu-item widgets-menu-item" data-widget-height="" data-widget-height-own aria-checked="false" hidden><span class="widgets-menu-check" aria-hidden="true">✓</span><span data-widget-height-label></span></button>`);
+    }<button type="button" role="menuitemradio" class="skills-menu-item widgets-menu-item" data-widget-height="" data-widget-height-own aria-checked="false" hidden><span class="widgets-menu-check" aria-hidden="true">${CHECK}</span><span data-widget-height-label></span></button>`);
     // A card kept from the chat (`pinned_card`) is the owner's data: Remove takes it off the board.
     const remove = tab?.pinned_card ? `<div role="group" aria-label="Card">${item('data-widget-unpin', 'Remove', 'menuitem')}</div>` : '';
     const power = framed ? `<span class="ui-status" data-tone="neutral" data-widget-status hidden>Stopped</span>

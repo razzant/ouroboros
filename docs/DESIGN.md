@@ -1355,7 +1355,7 @@ preference when it opens and on every reconnect; there is no file watcher.
   (List editors, below). A heading that floats equidistant between two groups
   belongs to neither.
 - **A disclosure shows that it opens.** Its trigger carries a visible open/closed
-  marker — the native triangle, the `▸`/`▾` pair, a caret or button/card chrome —
+  marker — the native triangle, the shared caret (§10 "Icons") or button/card chrome —
   and reads as a control: a summary beside a help line at the same size takes
   control ink (`--text-primary`) and its own line; one that already reads as a
   control may stay in meta ink. Overriding `display` on a summary drops the

@@ -1008,7 +1008,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .chat-live-project-icon { display: inline-flex; flex: none; line-height: 1; }
 .chat-live-project-icon > svg { width: 1em; height: 1em; }
 .chat-live-project-name { min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-live-project-status { flex: none; }
+.chat-live-project-status { flex: none; display: inline-flex; }
 
 /* Inline, it is ONE capsule wherever content points at a Project: under a System row or a mirrored answer
    (`createSystemMessageActions`), at the end of a routed message's receipt line, in a mirrored question's voice line
@@ -1458,6 +1458,8 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
 .files-entry-chevron { color: var(--text-muted); }
 .files-entry-icon svg { width: 16px; height: 16px; }
 .files-entry-chevron svg { width: 14px; height: 14px; }
+/* A folder's chevron says "in", toward the line's end: mirrored right to left, as Back is (.shell-back). */
+:root[dir="rtl"] .files-entry-chevron > svg { scale: -1 1; }
 
 .files-entry-name {
     min-width: 0;
@@ -3853,6 +3855,9 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
+/* Read goes on to the reader: its chevron points to the line's end, mirrored right to left. The panel's own chevron
+   (.review-chevron) turns up and down, which no direction changes. */
+:root[dir="rtl"] .review-read > .review-chevron-right { scale: -1 1; }
 
 .review-check-foot,
 .review-history,
@@ -3892,8 +3897,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 .review-facts-summary::-webkit-details-marker { display: none; }
-.review-facts-summary > svg { transition: transform 0.18s ease; }
-.review-facts[open] > .review-facts-summary > svg { transform: rotate(90deg); }
 
 .review-facts-summary:focus-visible,
 .review-facts-body:focus-visible {
@@ -3952,8 +3955,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 @media (prefers-reduced-motion: reduce) {
     .chat-live-chevron,
-    .review-check-head > .review-chevron,
-    .review-facts-summary > svg { transition: none; }
+    .review-check-head > .review-chevron { transition: none; }
 }
 
 .chat-live-timeline {
@@ -6257,8 +6259,9 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 }
 .chat-model-row[aria-selected="true"] :is(.chat-model-row-facts, .chat-model-row-tag) { color: inherit; }  /* full ink: AA on the fill */
 :is(.chat-model-typed, .chat-model-door) .chat-model-row-id { color: var(--text-secondary); }
-.chat-model-fold { display: inline-flex; flex: 0 0 auto; color: var(--text-meta); transition: transform 0.18s; }
-.chat-model-sources[aria-expanded="true"] .chat-model-fold { transform: rotate(90deg); }
+/* All sources' caret is the shared one (ui.css .ui-caret: its turn by the row's aria-expanded, its mirroring, motion and
+   forced colours); here it takes the meta ink beside the words. */
+.chat-model-fold { color: var(--text-meta); }
 /* A row's Pin: the Project rows' pin glyph in a target of its own beside the facts. Under a mouse an unpinned row's
    Pin shows on the row's hover or keyboard focus; a pinned row's always shows, stronger; under a finger every row's
    shows, a finger's width. */
@@ -6738,7 +6741,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-measures-sep { position: absolute; inset-block: 0; inset-inline-start: calc(-1px - var(--measure-gap));
     width: 1px; background: rgba(var(--neutral-rgb), 0.12); }
 .evo-quiet { --control-pad-x: var(--space-2); }
-.evo-quiet svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.evo-quiet svg { width: 16px; height: 16px; }
 .evo-link { padding: 0; border: 0; background: none; color: var(--text-primary); font-family: inherit; font-size: var(--type-meta);
     line-height: var(--line-meta); text-decoration: underline; text-decoration-color: rgba(var(--neutral-rgb), 0.3);
     text-underline-offset: 3px; cursor: pointer; }
@@ -7102,22 +7105,16 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 /* A group folds under its head and one line; the caret is drawn because the row's own layout drops the native marker. */
 .storage-group-fold > summary { position: relative; display: block; padding-inline-end: 20px; list-style: none; cursor: pointer; }
 .storage-group-fold > summary::-webkit-details-marker { display: none; }
-/* A caret drawn on a summary's ::after sets all four sides: under a finger ui.css gives every summary's ::after the
-   touch reach's inset, and a side left unset would pull the caret onto the row's first column. */
-.storage-group-fold > summary::after {
-    content: '';
+.storage-group-fold > summary > .ui-caret {
     position: absolute;
-    inset-inline-end: 4px;
-    inset-inline-start: auto;
-    top: 7px;
-    bottom: auto;
-    width: 6px;
-    height: 6px;
-    border-right: 1.5px solid var(--text-meta);
-    border-bottom: 1.5px solid var(--text-meta);
-    transform: rotate(-45deg);
+    inset-inline-end: 1px;
+    top: 4px;
+    color: var(--text-meta);
+    pointer-events: none;
 }
-.storage-group-fold[open] > summary::after { transform: rotate(45deg); }
+@media (pointer: coarse) {
+    .storage-group-fold > summary { min-height: var(--touch-target-min); }
+}
 .storage-group-fold > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
 .storage-group-said { display: block; margin: 2px 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .storage-group-open { margin-top: var(--space-2); }
@@ -7704,8 +7701,9 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     display: none !important;
 }
 
-/* Activity's retained schedules (a fired one-shot, a withdrawn row) and Storage's folds; a Skills card's Details is
-   the shared details.ui-disclosure (ui.css). */
+/* Storage's folds (largest parts and items, the paths a Free goes over): their own quiet line, with the shared caret
+   (.ui-caret, ui.css) as the summary's first child, which draws, turns, mirrors and meets reduced motion and forced
+   colours in one place. A Skills card's Details and Activity's retained schedules are details.ui-disclosure. */
 .activity-history {
     margin-top: 4px;
     border-top: 1px solid rgba(var(--neutral-rgb), 0.06);
@@ -7730,17 +7728,6 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 /* Under a finger the fold's words are the touch minimum tall, like a shared disclosure's (ui.css "Touch reach"). */
 @media (pointer: coarse) {
     .activity-history > summary { min-height: var(--touch-target-min); }
-}
-
-.activity-history > summary::before {
-    content: '\25B8';
-    display: inline-block;
-    transition: transform 120ms ease;
-    font-size: var(--type-meta);
-}
-
-.activity-history[open] > summary::before {
-    transform: rotate(90deg);
 }
 
 .skills-card-menu {
@@ -7981,6 +7968,8 @@ button.skills-card-name { cursor: pointer; }
    on one line keeps it. */
 .skills-card-name-end { white-space: nowrap; }
 .skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
+/* External addresses sit inline: their decorative glyph scales and aligns with the surrounding words. */
+.external-link-mark > svg { width: 1em; height: 1em; vertical-align: -0.125em; }
 .skills-mark {
     display: inline-flex;
     align-items: center;
@@ -8760,8 +8749,9 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     white-space: nowrap;
 }
 
-/* One check column, so a plain item (Reset size) lines up with the radios. */
+/* One check column, so a plain item (Reset size) lines up with the radios; the set's check centred in the row. */
 .widgets-menu-check {
+    display: flex;
     flex: 0 0 auto;
     width: 1em;
 }
@@ -10562,9 +10552,6 @@ html[data-layout="stack"] .project-panel {
 @media (hover: hover) {
     .settings-disclosure:hover { background: var(--tone-quiet-hover); }
 }
-.settings-disclosure-caret { flex: none; transition: transform 0.18s ease; }
-.settings-disclosure[aria-expanded="true"] .settings-disclosure-caret { transform: rotate(90deg); }
-@media (prefers-reduced-motion: reduce) { .settings-disclosure-caret { transition: none; } }
 /* A quiet fact of the family head, not a second status: who an unpinned run takes next, or that Connect waits for the program. */
 .agent-family-next { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 /* Accounts are grouped by FAMILY, one card each (owner: "все акки клод кода
@@ -12627,7 +12614,7 @@ html[data-layout="stack"] .project-panel {
 .chat-quote-when { flex: none; color: var(--text-meta); }
 /* A quoted row in another room: its room's name (a long one shortens before the time does) and, at the head's end, ↗. */
 .chat-quote-room { min-width: 0; overflow: hidden; color: var(--text-meta); text-overflow: ellipsis; }
-.chat-quote-away { flex: none; margin-inline-start: auto; padding-inline-start: var(--space-2); color: var(--text-meta); }
+.chat-quote-away { flex: none; display: inline-flex; margin-inline-start: auto; padding-inline-start: var(--space-2); color: var(--text-meta); }
 .chat-quote-author {
     min-width: 0;
     overflow: hidden;

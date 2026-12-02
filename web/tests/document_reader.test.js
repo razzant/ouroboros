@@ -15,6 +15,7 @@ import { createChatMedia } from '../modules/chat_media.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
 import { uploadView } from './helpers/attachment_views.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 const encoder = new TextEncoder();
 const URL_SOURCE = { url: '/api/tasks/task-1/artifacts/report.md' };
@@ -287,7 +288,8 @@ class FakeElement {
             const node = this.ownerDocument.createElement(tag);
             for (const [, name, value = ''] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) node.setAttribute(name, value);
             stack.at(-1).append(node);
-            if (!['br', 'input', 'img'].includes(tag.toLowerCase())) stack.push(node);
+            // A self-closing tag (the set's `<path d="…"/>`) holds nothing, as in chat_dom_fixture.js.
+            if (!/\/\s*$/.test(attrs) && !['br', 'input', 'img'].includes(tag.toLowerCase())) stack.push(node);
         }
     }
     get tabIndex() { return this.attrs.has('tabindex') ? Number(this.attrs.get('tabindex')) : this.tagName === 'BUTTON' ? 0 : -1; }
@@ -609,9 +611,32 @@ test("owner uploads read beside the delivered reader, other files keep the dialo
             .find((node) => node.querySelector('.chat-file-name').textContent === name);
         const dialog = () => fx.doc.body.querySelector('.chat-file-dialog');
         const title = () => (dialog()?.open ? dialog().querySelector('.chat-file-dialog-title').textContent : null);
-        assert.deepEqual(['notes.md', 'log.txt', 'plan.pdf'].map((name) => card(own, name).querySelector('.chat-file-more').textContent),
-            ['Read', 'Read', '•••']);
+        // Read where the reader opens it; exactly the shell's More (no text) where the file opens the dialog, and
+        // the set's document as the file's own glyph, in the owner's cards (chat_attachments.js) and the delivered
+        // ones (chat_media.js) alike. A path is compared whole: an empty svg or another glyph is named, not passed.
+        const pathOf = (key) => FLUENT[key].match(/ d="([^"]+)"/)[1];
+        const [MORE, DOCUMENT] = [pathOf('more-horizontal-20-regular'), pathOf('document-20-filled')];
+        // The small DOM has no combinators: the svg children of the holder, then their path children, by tag.
+        const tagged = (node, tag) => (node?.children || []).filter((child) => child.tagName?.toLowerCase() === tag);
+        const drawn = (root, selector) => tagged(root.querySelector(selector), 'svg')
+            .flatMap((svg) => tagged(svg, 'path').map((path) => path.getAttribute('d')));
+        const end = (root, name) => {
+            const node = card(root, name);
+            assert.deepEqual(drawn(node, '.chat-file-glyph'), [DOCUMENT], `${name} wears the set's document`);
+            const more = node.querySelector('.chat-file-more');
+            if (!more) return '';
+            const words = more.textContent.trim();
+            const paths = drawn(node, '.chat-file-more');
+            if (words) return paths.length ? `words and a glyph: ${words}` : words;
+            return paths.length === 1 && paths[0] === MORE ? 'more' : `drawn ${JSON.stringify(paths)}`;
+        };
+        assert.deepEqual(['notes.md', 'log.txt', 'plan.pdf'].map((name) => end(own, name)), ['Read', 'Read', 'more']);
+        assert.deepEqual(['report.md', 'report.pdf'].map((name) => end(report.wrapper, name)), ['Read', 'more']);
         assert.deepEqual(['report.md', 'report.pdf'].map((name) => Boolean(card(report.wrapper, name).querySelector('.is-read'))), [true, false]);
+        // A file nothing can open (its download failed) has no end at all, yet wears the same document.
+        const lost = owner('Lost', [uploadView('lost.pdf', 'file', { available: false, unavailable: 'download_failed' })]);
+        assert.equal(end(lost, 'lost.pdf'), '');
+        assert.equal(card(lost, 'lost.pdf').querySelector('.chat-file-meta').textContent.includes('could not be downloaded'), true);
 
         // The owner's own Markdown and text read in the same reader, from the upload the card names.
         for (const name of ['notes.md', 'log.txt']) {

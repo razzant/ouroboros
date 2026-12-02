@@ -130,7 +130,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
    its caret (a state change never moves a neighbour). */
 .rw-trigger .status-mark { min-width: calc(3 * var(--mark-dot) + 2 * var(--mark-gap)); }
 .rw-caret, .rw-chev { flex: none; display: inline-flex; width: 10px; height: 10px; align-items: center; justify-content: center; }
-.rw-caret::before, .rw-chev::before {
+.rw-caret::before {
     content: '';
     width: 5px;
     height: 5px;
@@ -140,8 +140,21 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     transform: rotate(45deg);
     transition: transform 140ms ease;
 }
-.rw-trigger[data-open="1"] .rw-caret::before,
-.rw-row[data-open="1"] .rw-chev::before { margin-top: 2px; transform: rotate(-135deg); }
+.rw-trigger[data-open="1"] .rw-caret::before { margin-top: 2px; transform: rotate(-135deg); }
+/* A work row's chevron is the set's (ui.css --ui-caret, the shared caret's path): down while the row is closed, up while
+   its details are open below it; up and down do not mirror right to left. */
+.rw-chev::before {
+    content: '';
+    width: 10px;
+    height: 10px;
+    background: currentColor;
+    -webkit-mask: var(--ui-caret) center / contain no-repeat;
+    mask: var(--ui-caret) center / contain no-repeat;
+    rotate: 90deg;
+    transition: rotate 140ms ease;
+}
+.rw-row[data-open="1"] .rw-chev::before { rotate: -90deg; }
+@media (forced-colors: active) { .rw-chev::before { forced-color-adjust: none; background: CanvasText; } }
 .rw-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .rw-sr[hidden] { display: none; }
 
@@ -380,7 +393,6 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     color: var(--text-primary);
     cursor: pointer;
 }
-.rw-more-glyph { fill: currentColor; }
 .rw-more:hover { background: rgba(var(--neutral-rgb), 0.1); }
 .rw-more[aria-expanded="true"] { background: rgba(var(--neutral-rgb), 0.14); }
 .rw-more:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
