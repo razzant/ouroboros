@@ -10,6 +10,7 @@ import { buildModelIndex, describeRoute, sameRoute } from '../modules/chat_model
 import { GENERIC_HARNESS_MARK } from '../modules/harness_presentation.js';
 import { applyPayload } from '../modules/i18n.js';
 import { createModelList, modelSearchField, routeFacts } from '../modules/model_list.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 import { modelSheetOutline, modelSheetRows } from './composer_controls_fixture.js';
 import { domDouble } from './dom_double.js';
 
@@ -80,9 +81,12 @@ test('the field is a combobox over the grid; the grid names itself and every cel
     const { doc } = domDouble({ parseHtml: true });
     const { label, input } = modelSearchField(doc, 'models-list');
     assert.ok(label.classList.contains('chat-model-search') && label.contains(input));
-    // The one search capsule (ui.css .ui-search) with the shared magnifier before the field (owner decision 27.11.2026).
+    // The one search capsule (ui.css .ui-search) with the shared magnifier before the field (owner decision 27.11.2026):
+    // the glyph drawn is the search glyph itself, not merely one of the same set.
     assert.ok(label.classList.contains('ui-search'));
-    assert.deepEqual([label.children.length, label.children[0].getAttribute('data-glyph'), label.children[1] === input], [2, 'fluent', true]);
+    const [glyph, field] = label.children;
+    assert.deepEqual([label.children.length, field === input], [2, true]);
+    assert.equal(glyph.querySelector('path')?.getAttribute('d'), / d="([^"]+)"/.exec(SHELL_ICONS.search)[1], 'the shared magnifier');
     assert.ok(input.classList.contains('chat-model-query'));
     assert.deepEqual(['role', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-autocomplete', 'aria-label', 'autocomplete', 'spellcheck']
         .map((name) => input.getAttribute(name)), ['combobox', 'grid', 'models-list', 'true', 'list', 'Search models', 'off', 'false']);
