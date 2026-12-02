@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import DATA_DIR
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
+from ouroboros.launch_roots import data_dir, same_location
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso, write_bytes_atomic  # noqa: F401 -- assert_test_data_path re-exported: the guard moved to the utils leaf so append_jsonl shares it; state.assert_test_data_path callers keep working
 
@@ -29,10 +30,16 @@ _ROTATION_ERROR_AT: dict[pathlib.Path, float] = {}
 STATE_SCHEMA_VERSION = 1
 
 
-DRIVE_ROOT: pathlib.Path = pathlib.Path(DATA_DIR)
-STATE_PATH: pathlib.Path = DRIVE_ROOT / "state" / "state.json"
-STATE_LAST_GOOD_PATH: pathlib.Path = DRIVE_ROOT / "state" / "state.last_good.json"
-STATE_LOCK_PATH: pathlib.Path = DRIVE_ROOT / "locks" / "state.lock"
+def _files(root=None) -> Tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+    """``(root, primary, backup, lock)`` of the bound installation (``init``), or of the one ``root`` names: a caller
+    writes another installation's state through this same owner and its lock (``update_state``), never a rebinding."""
+    if root is None:
+        return DRIVE_ROOT, STATE_PATH, STATE_LAST_GOOD_PATH, STATE_LOCK_PATH
+    root = pathlib.Path(root)
+    return root, root / "state" / "state.json", root / "state" / "state.last_good.json", root / "locks" / "state.lock"
+
+
+DRIVE_ROOT, STATE_PATH, STATE_LAST_GOOD_PATH, STATE_LOCK_PATH = _files(DATA_DIR)
 
 # Explicit marker a benchmark/evolution driver writes into its THROWAWAY data root. A live
 # data root (the default ~/Ouroboros/data OR a custom/Drive-backed OUROBOROS_DATA_DIR) never
@@ -45,10 +52,7 @@ def init(drive_root: pathlib.Path, total_budget_limit: float = 0.0, *,
          stop_requested: Optional[Callable[[], bool]] = None) -> None:
     global DRIVE_ROOT, STATE_PATH, STATE_LAST_GOOD_PATH, STATE_LOCK_PATH, _OPENROUTER_DIAGNOSTIC
     _OPENROUTER_DIAGNOSTIC = _OpenRouterDiagnostic(stop_requested)
-    DRIVE_ROOT = drive_root
-    STATE_PATH = drive_root / "state" / "state.json"
-    STATE_LAST_GOOD_PATH = drive_root / "state" / "state.last_good.json"
-    STATE_LOCK_PATH = drive_root / "locks" / "state.lock"
+    DRIVE_ROOT, STATE_PATH, STATE_LAST_GOOD_PATH, STATE_LOCK_PATH = _files(drive_root)
     set_budget_limit(total_budget_limit)
 
 
@@ -304,12 +308,12 @@ def read_state(drive_root=None) -> StateRead:
     return StateRead(quality, "none", {}, CONTROL_KEYS, reason + (f" ({b_detail})" if b_detail else ""))
 
 
-def _preserve_corrupt_primary(raw: bytes) -> str:
+def _preserve_corrupt_primary(raw: bytes, primary: pathlib.Path) -> str:
     """Keep the damaged primary's bytes under an exclusive new name before any
     recovery write replaces them; refusal is typed, never a silent overwrite."""
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     for suffix in range(100):
-        target = STATE_PATH.with_name(f"state.corrupt-{stamp}{f'-{suffix}' if suffix else ''}.json")
+        target = primary.with_name(f"state.corrupt-{stamp}{f'-{suffix}' if suffix else ''}.json")
         try:
             fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         except FileExistsError:
@@ -334,18 +338,19 @@ def _preserve_corrupt_primary(raw: bytes) -> str:
     raise StateUnavailable("corrupt_primary_unpreserved", "no free name")
 
 
-def _state_for_write(*, initializing: bool = False) -> Dict[str, Any]:
-    """The CURRENT dict a locked writer may mutate (caller holds STATE_LOCK).
+def _state_for_write(*, initializing: bool = False, root=None) -> Dict[str, Any]:
+    """The CURRENT dict a locked writer may mutate (caller holds that root's lock, ``_files``).
 
     A readable primary is returned as is. A missing/invalid primary with a readable
     backup is durably RECOVERED first: the invalid bytes are preserved, the backup's
     values become the primary with its unprovable controls ``unconfirmed`` (#1144: the ledger
     freshness marker is dropped so money re-derives). Anything else raises."""
-    p_status, primary, raw, p_detail = _read_json_file(STATE_PATH)
+    drive, primary_path, backup_path, _lock = _files(root)
+    p_status, primary, raw, p_detail = _read_json_file(primary_path)
     if p_status == "ok":
         from supervisor.state_initialization import authority_reason
 
-        reason = authority_reason(DRIVE_ROOT, str(primary.get("initialization_id") or ""))
+        reason = authority_reason(drive, str(primary.get("initialization_id") or ""))
         if reason and not initializing:
             # Ordinary bookkeeping may retain legacy data; it cannot adopt or grant.
             if reason == "initialization_witness_missing" and not primary.get("initialization_id"):
@@ -358,24 +363,23 @@ def _state_for_write(*, initializing: bool = False) -> Dict[str, Any]:
         return primary
     if p_status == "unreadable":
         raise StateUnavailable("primary_unreadable", p_detail)
-    b_status, backup, _braw, b_detail = _read_json_file(STATE_LAST_GOOD_PATH)
+    b_status, backup, _braw, b_detail = _read_json_file(backup_path)
     if b_status != "ok":
         raise StateUnavailable("uninitialized" if p_status == b_status == "missing" else "no_readable_copy",
                                f"primary {p_status}; backup {b_status} {b_detail}".strip())
-    unconfirmed = list(_backup_unconfirmed(backup))
+    unconfirmed = list(_backup_unconfirmed(backup, drive))
+    corrupt = {"corrupt_copy": _preserve_corrupt_primary(raw, primary_path)} if p_status == "invalid" else {}
     recovery: Dict[str, Any] = {"source": "backup", "primary": p_status, "recovered_at": utc_now_iso(),
-                                "unconfirmed": unconfirmed}
-    if p_status == "invalid":
-        recovery["corrupt_copy"] = _preserve_corrupt_primary(raw)
+                                "unconfirmed": unconfirmed, **corrupt}
     recovered = {key: value for key, value in backup.items() if key != "usage_ledger_high_water_seq"}
     recovered[RECOVERY_KEY] = recovery
     log.error("state.json %s; recovered values from state.last_good.json with %s unconfirmed",
               p_status, ", ".join(unconfirmed))
-    _save_state_unlocked(recovered)
-    append_jsonl(DRIVE_ROOT / "logs" / "events.jsonl", {
+    _save_state_unlocked(recovered, root)
+    append_jsonl(drive / "logs" / "events.jsonl", {
         "ts": utc_now_iso(), "type": "state_recovered_from_backup", "primary": p_status,
-        "unconfirmed": unconfirmed, **({"corrupt_copy": recovery["corrupt_copy"]}
-                                              if "corrupt_copy" in recovery else {})})
+        "unconfirmed": unconfirmed, **corrupt,
+    }, live=same_location(drive, data_dir()))
     return recovered
 
 
@@ -384,18 +388,19 @@ def _load_state_unlocked() -> Dict[str, Any]:
     return ensure_state_defaults(_state_for_write())
 
 
-def _save_state_unlocked(st: Dict[str, Any]) -> None:
-    """Save state; caller must hold STATE_LOCK."""
+def _save_state_unlocked(st: Dict[str, Any], root=None) -> None:
+    """Save state; caller must hold the same root's lock (``_files``)."""
+    _drive, primary_path, backup_path, _lock = _files(root)
     st.pop(STATE_READ_KEY, None)
     st = ensure_state_defaults(st)
     st[SCHEMA_VERSION_KEY] = STATE_SCHEMA_VERSION
     payload = json.dumps(st, ensure_ascii=False, indent=2)
     primary_written = False
     try:
-        if atomic_write_text(STATE_PATH, payload) is False:
+        if atomic_write_text(primary_path, payload) is False:
             raise OSError("primary writer returned False")
         primary_written = True
-        if atomic_write_text(STATE_LAST_GOOD_PATH, payload) is False:
+        if atomic_write_text(backup_path, payload) is False:
             raise OSError("backup writer returned False")
     except OSError as exc:
         raise StateUnavailable("backup_write_failed" if primary_written else "primary_write_failed",
@@ -404,20 +409,21 @@ def _save_state_unlocked(st: Dict[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def _state_lock(op: str, timeout_sec: float = 4.0):
-    """STATE_LOCK or a typed refusal: a writer never proceeds unlocked (#1307)."""
-    assert_test_data_path(STATE_PATH)
+def _state_lock(op: str, timeout_sec: float = 4.0, root=None):
+    """STATE_LOCK (``root``'s, ``_files``) or a typed refusal: a writer never proceeds unlocked (#1307)."""
+    _drive, primary_path, _backup, lock_path = _files(root)
+    assert_test_data_path(primary_path)
     try:
-        lock_fd = acquire_file_lock(STATE_LOCK_PATH, timeout_sec=timeout_sec)
+        lock_fd = acquire_file_lock(lock_path, timeout_sec=timeout_sec)
     except OSError as exc:
         raise StateUnavailable("lock_unavailable", f"{type(exc).__name__} errno={exc.errno}") from exc
     if lock_fd is None:
-        log.error("state.json %s refused: lock timeout on %s", op, STATE_LOCK_PATH)
+        log.error("state.json %s refused: lock timeout on %s", op, lock_path)
         raise StateUnavailable("lock_timeout", op)
     try:
         yield
     finally:
-        release_file_lock(STATE_LOCK_PATH, lock_fd)
+        release_file_lock(lock_path, lock_fd)
 
 
 def load_state() -> Dict[str, Any]:
@@ -467,7 +473,8 @@ def save_state(st: Dict[str, Any]) -> None:
             raise StateUnavailable("initialization_incomplete", "the witness could not be completed")
 
 
-def update_state(mutator, *, confirm: Tuple[str, ...] = (), lock_timeout_sec: float = 4.0) -> Dict[str, Any]:
+def update_state(mutator, *, confirm: Tuple[str, ...] = (), lock_timeout_sec: float = 4.0,
+                 drive_root=None) -> Dict[str, Any]:
     """Atomically read-modify-write state under a single held lock.
 
     Rereads CURRENT under STATE_LOCK, applies ``mutator(st)`` in place, and persists
@@ -482,9 +489,10 @@ def update_state(mutator, *, confirm: Tuple[str, ...] = (), lock_timeout_sec: fl
 
     ``mutator`` must NOT call ``load_state``/``save_state``/``update_state`` itself:
     STATE_LOCK is not re-entrant within a process, so re-entering would block.
+    ``drive_root`` addresses another installation's state the same way, under its own lock.
     """
-    with _state_lock("update", lock_timeout_sec):
-        st = ensure_state_defaults(_state_for_write())
+    with _state_lock("update", lock_timeout_sec, drive_root):
+        st = ensure_state_defaults(_state_for_write(root=drive_root))
         before = _recovery_unconfirmed(st)
         recovery = st.get(RECOVERY_KEY)
         mutator(st)
@@ -495,7 +503,7 @@ def update_state(mutator, *, confirm: Tuple[str, ...] = (), lock_timeout_sec: fl
             st[RECOVERY_KEY] = {**(recovery if isinstance(recovery, dict) else {}), "unconfirmed": unconfirmed}
         else:
             st.pop(RECOVERY_KEY, None)
-        _save_state_unlocked(st)
+        _save_state_unlocked(st, drive_root)
         return st
 
 

@@ -829,7 +829,15 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
     serving push follows only an adoption that full evidence qualified.
     """
     try:
+        from ouroboros.launch_roots import configured_roots, same_location
+        from supervisor.git_ops import current_drive_root, current_repo_dir
         from supervisor.update_merge import external_host_restart_smoke
+
+        # Finalization uses the explicit pair. Its fact writer and push use the process's Git binding.
+        launch = configured_roots()
+        if not (same_location(repo_dir, launch.repo_dir) and same_location(data_dir, launch.data_dir)
+                and same_location(repo_dir, current_repo_dir()) and same_location(data_dir, current_drive_root())):
+            return {}
 
         result = finalize_on_boot(data_dir, repo_dir, supervisor_ready=supervisor_ready,
                                   native_smoke=external_host_restart_smoke)

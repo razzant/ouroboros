@@ -12,7 +12,7 @@ import pytest
 
 from ouroboros import body_adoption, body_candidate, body_switch
 from tests.body_candidate_support import (
-    candidate_commit, git, host_restart_ack, isolate, make_ctx, make_serving, restart_receipt, rich_commit,
+    bind_boot_checkout, candidate_commit, git, host_restart_ack, isolate, make_ctx, make_serving, restart_receipt, rich_commit,
 )
 
 EXITED = {"doomed": [4001], "dead": [4001], "unconfirmed": [], "cleanup_ok": True, "snapshot_ok": True}
@@ -22,6 +22,7 @@ EXITED = {"doomed": [4001], "dead": [4001], "unconfirmed": [], "cleanup_ok": Tru
 def scene(tmp_path, monkeypatch):
     serving = make_serving(tmp_path)
     data = isolate(monkeypatch, tmp_path)
+    bind_boot_checkout(monkeypatch, serving, data)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
     ctx = make_ctx(serving, data, "root-consumer")
     body_candidate.prepare(ctx)

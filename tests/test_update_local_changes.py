@@ -55,6 +55,8 @@ def managed(tmp_path, monkeypatch):
     state = {}
     import supervisor.state as supervisor_state
 
+    for module in (git_ops, supervisor_state):  # the checkout's own data root (#1137), not the launch's
+        monkeypatch.setattr(module, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "load_state", lambda: state)
     monkeypatch.setattr(supervisor_state, "update_state", lambda fn: fn(state))
     return SimpleNamespace(official=official, local=local, base=base, state=state, tmp=tmp_path)

@@ -14,6 +14,7 @@ saw at import time.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import functools
 import logging
@@ -27,6 +28,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.deployment_policy import BODY_STATUS, body_replacement_refusal
+from ouroboros.launch_roots import data_dir, foreign_checkout, same_location
 
 
 def _go():
@@ -197,7 +199,7 @@ def _tree_step(done: List[str], cmd: List[str]) -> None:
 
 
 def _admission_gate_for_unsynced_tree(
-    branch: str, reason: str, policy: str, update_intent_target: str,
+    branch: str, reason: str, policy: str, update_intent_target: str, *, link_evolution: bool = True,
 ) -> Optional[Tuple[bool, str]]:
     """Apply unsynced_policy's block/rescue rules for checkout_and_reset.
 
@@ -259,7 +261,7 @@ def _admission_gate_for_unsynced_tree(
         if policy in {"rescue_and_block", "rescue_and_reset"}:
             try:
                 rescue_info = _go()._create_rescue_snapshot(
-                    branch=branch, reason=reason, repo_state=repo_state)
+                    branch=branch, reason=reason, repo_state=repo_state, link_evolution=link_evolution)
             except Exception as e:
                 rescue_info = {"error": repr(e)}
             if policy == "rescue_and_reset" and rescue_info.get("error"):
@@ -387,6 +389,9 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
 
     if refusal := body_replacement_refusal():  # the administrator's tree: no fetch, checkout, reset, clean or record
         return UnappliedCheckout(False, refusal)
+    # Whose data this checkout acts for, decided once (``_fact_root``): a tree the launch does not bind to it moves,
+    # its edits are rescued, but neither that root's Evolution transaction nor its history reader answers for it.
+    owned = _fact_root() is not None
     receipt = _bootstrap_receipt()
     if reason == "bootstrap" and receipt and receipt.get("branch") == branch:
         if receipt == _bootstrap_snapshot():
@@ -481,7 +486,7 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
 
     if policy != "ignore":
         admission_result = _go()._admission_gate_for_unsynced_tree(
-            branch, reason, policy, update_intent_target)
+            branch, reason, policy, update_intent_target, link_evolution=owned)
         if admission_result is not None:
             return UnappliedCheckout(*admission_result)  # the pre-tree gate returns only refusals
 
@@ -492,7 +497,7 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
     # A clean same-tree bootstrap may bind a branch but cannot replace the reader's imports.
     same_boot_tree = (reason == "bootstrap" and not rc_head and not rc_target and before_head == resolved
                       and bool(before_head) and _go().git_capture(["git", "status", "--porcelain"])[:2] == (0, ""))
-    if not same_boot_tree and (blocked := reader.retire_for_checkout(_go().current_drive_root())):
+    if not same_boot_tree and owned and (blocked := reader.retire_for_checkout(_go().current_drive_root())):
         return UnappliedCheckout(False, blocked)
     done: List[str] = []  # tree-mutating commands completed by this call (`_tree_step`)
     if remote_ref_exists:
@@ -599,12 +604,14 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
         log.info("Dependency sync installs nothing (%s; %s).", skipped, reason)
         return True, skipped
 
+    if (drive := _fact_root(refused="dependency sync")) is None:  # never this interpreter's tree (#1137)
+        return True, "foreign_checkout"
     cmd, source, req_path = _dependency_install_plan(_go().REPO_DIR)
     try:
         from ouroboros.startup_migrations import watermarks, stamp
         fingerprint = _dependency_fingerprint(req_path, cmd)
         try:
-            synced = watermarks(_go().DRIVE_ROOT).get("dependencies")
+            synced = watermarks(drive).get("dependencies")
         except ValueError:
             synced = None  # an unreadable watermark file means "not known synced": sync
         if synced == fingerprint:
@@ -631,25 +638,25 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
         if returncode != 0:
             raise subprocess.CalledProcessError(returncode, cmd)
         try:
-            stamp(_go().DRIVE_ROOT, dependencies=fingerprint)
+            stamp(drive, dependencies=fingerprint)
         except Exception:
             log.warning("Dependency fingerprint not recorded; the next sync runs pip again", exc_info=True)
         _go().append_jsonl(
-            _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
+            drive / "logs" / "supervisor.jsonl",
             {
                 "ts": _go().utc_now_iso(),
                 "type": "deps_sync_ok", "reason": reason, "source": source,
-            },
+            }, live=same_location(drive, data_dir()),
         )
         return True, source
     except Exception as e:
         msg = repr(e)
         _go().append_jsonl(
-            _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
+            drive / "logs" / "supervisor.jsonl",
             {
                 "ts": _go().utc_now_iso(),
                 "type": "deps_sync_error", "reason": reason, "source": source, "error": msg,
-            },
+            }, live=same_location(drive, data_dir()),
         )
         return False, msg
 
@@ -675,10 +682,10 @@ def import_test() -> Dict[str, Any]:
         _SMOKED["head"] = head
     if r.returncode != 0:
         _forget_dependency_fingerprint()  # a broken environment is re-synced next time, never skipped
-    elif before and before == _bootstrap_snapshot():
+    elif before and before == _bootstrap_snapshot() and (drive := _fact_root(refused="bootstrap receipt")):
         from ouroboros.utils import atomic_write_json
         try:
-            atomic_write_json(_bootstrap_receipt_path(), before)
+            atomic_write_json(_bootstrap_receipt_path(drive), before)
         except OSError:
             log.warning("Bootstrap receipt not recorded; the next boot verifies again", exc_info=True)
     return {"ok": (r.returncode == 0), "stdout": r.stdout, "stderr": r.stderr,
@@ -735,9 +742,11 @@ def _recovery_checkout(reason: str, handoff) -> Tuple[bool, str]:
 
 
 def _forget_dependency_fingerprint() -> None:
+    if (drive := _fact_root()) is None:  # a foreign tree's failure says nothing of this root's interpreter
+        return
     try:
         from ouroboros.startup_migrations import stamp
-        stamp(_go().DRIVE_ROOT, dependencies=None)
+        stamp(drive, dependencies=None)
     except Exception:
         log.warning("Dependency fingerprint not cleared after a failed import test", exc_info=True)
 
@@ -850,24 +859,49 @@ def safe_restart(
             handoff.resume_inline()
 
 
-def _record_checkout_facts(facts: dict, *, invalidate_bootstrap: bool = True, stamp_observed: bool = True) -> None:
-    """Field-update the checkout projection (#1307): never a stale whole-state write."""
-    from supervisor.state import StateUnavailable
+def _fact_root(refused: str = "") -> Optional[pathlib.Path]:
+    """Where git_ops' checkout publishes its facts: its own pair's data root, or ``None`` where the launch binds that
+    root to another repository (#1137); ``refused`` names the write in one row there."""
+    repo, drive = pathlib.Path(_go().current_repo_dir()), pathlib.Path(_go().current_drive_root())
+    if not (why := foreign_checkout(repo, drive)):
+        return drive
+    if refused:  # who tried, for whoever meets a repeat; the refusal itself is the protection
+        log.warning("%s of %s not published into %s: %s", refused, repo, drive, why)
+        with contextlib.suppress(Exception):
+            _go().append_jsonl(drive / "logs" / "supervisor.jsonl", {
+                "ts": _go().utc_now_iso(), "type": "checkout_facts_refused", "refused": refused, "repo": str(repo),
+                "drive": str(drive), "reason": why, "pid": os.getpid()}, live=False)
+    return None
 
+
+def _state_address(drive: pathlib.Path) -> Dict[str, Any]:
+    """``update_state``'s address for ``drive``: none for the bound root (as before), else that root's own."""
+    from supervisor import state
+
+    return {} if same_location(drive, state.DRIVE_ROOT) else {"drive_root": drive}
+
+
+def _record_checkout_facts(facts: dict, *, invalidate_bootstrap: bool = True, stamp_observed: bool = True) -> None:
+    """Field-update the checkout projection (#1307) of git_ops' pair: its data root's state (that root's owner and
+    lock), receipt and observed SHA, never another root's (``_fact_root``)."""
+    from supervisor import state
+
+    if (drive := _fact_root(refused="checkout facts")) is None:
+        return
     if invalidate_bootstrap:
         # Restore and managed rollback also reach this seam, including a reset
         # back to the same HEAD. They must never inherit an earlier smoke receipt.
-        _forget_bootstrap_receipt()
+        _forget_bootstrap_receipt(drive)
     try:
-        _go().update_state(lambda live: live.update(facts))
-    except StateUnavailable:
+        _go().update_state(lambda live: live.update(facts), **_state_address(drive))
+    except state.StateUnavailable:
         log.warning("Checkout facts not recorded in state: runtime state unavailable", exc_info=True)
         return
     if not stamp_observed:
         return
     try:
         from ouroboros.startup_migrations import stamp
-        stamp(_go().DRIVE_ROOT, observed_state_sha=facts.get("current_sha"))
+        stamp(drive, observed_state_sha=facts.get("current_sha"))
     except Exception:
         # Bookkeeping never fails a checkout: without the stamp the next start re-imports.
         log.warning("Observed checkout SHA not stamped; the next start re-imports the obligation sets", exc_info=True)
@@ -936,8 +970,8 @@ def _packaged_host(bundle, purelib):
             "distributions": sorted("==".join(name.rsplit("-", 1)) for name in names)}
 
 
-def _bootstrap_receipt_path() -> pathlib.Path:
-    return _go().DRIVE_ROOT / "state" / "git_bootstrap.json"
+def _bootstrap_receipt_path(drive=None) -> pathlib.Path:
+    return pathlib.Path(drive or _go().DRIVE_ROOT) / "state" / "git_bootstrap.json"
 
 
 def _bootstrap_receipt() -> dict:
@@ -945,9 +979,11 @@ def _bootstrap_receipt() -> dict:
     return read_json_dict(_bootstrap_receipt_path()) or {}
 
 
-def _forget_bootstrap_receipt() -> None:
-    # Invalidation must finish before a tree mutation can reuse the same HEAD.
-    _bootstrap_receipt_path().unlink(missing_ok=True)
+def _forget_bootstrap_receipt(drive=None) -> None:
+    # Invalidation must finish before a tree mutation can reuse the same HEAD; a checkout the launch does not bind
+    # to this data root forgets nothing there (``_fact_root``).
+    if (drive := drive or _fact_root()) is not None:
+        _bootstrap_receipt_path(drive).unlink(missing_ok=True)
 
 
 def _bootstrap_snapshot() -> Optional[dict]:

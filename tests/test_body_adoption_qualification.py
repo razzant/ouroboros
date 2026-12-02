@@ -18,7 +18,7 @@ import pytest
 from ouroboros import body_adoption, body_candidate, preflight_qualification, preflight_receipts, test_selection
 from ouroboros import preflight_runner as pr
 from ouroboros.tools import git as git_tools
-from tests.body_candidate_support import REPO, candidate_commit, git, isolate, make_ctx, make_serving
+from tests.body_candidate_support import REPO, bind_boot_checkout, candidate_commit, git, isolate, make_ctx, make_serving
 from tests.test_preflight_receipts import receipt_python  # noqa: F401 -- dependency-only lane fixture
 
 
@@ -345,7 +345,7 @@ def test_a_selected_adoption_switches_and_settles_but_publishes_neither_branch_n
     scene.cand, error = scene.commit(A_GOOD, real=True)
     assert error is None
     git(scene.serving, "tag", "-a", "v1.0.1", scene.cand, "-m", "v1.0.1: reachable once adopted")
-    monkeypatch.setattr(git_ops, "REPO_DIR", scene.serving)
+    bind_boot_checkout(monkeypatch, scene.serving, scene.data)
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
     monkeypatch.setattr(git_ops_reset, "_record_checkout_facts", lambda value: None)
     monkeypatch.setattr(state, "load_state", lambda: {})

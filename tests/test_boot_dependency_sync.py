@@ -71,7 +71,7 @@ def test_checkout_wipes_bytecode_only_when_head_moved(tmp_path, monkeypatch, cha
     monkeypatch.setattr(git_ops, "_read_update_intent", lambda: {})
     monkeypatch.setattr(git_ops, "_has_remote", lambda *a: False)
     monkeypatch.setattr(git_ops, "_run_git_resilient", lambda *a, **kw: None)
-    monkeypatch.setattr(git_ops, "update_state", lambda fn: fn({}))
+    monkeypatch.setattr(git_ops, "update_state", lambda fn, **_kw: fn({}))  # its own data root: addressed
     monkeypatch.setattr(git_ops_reset.subprocess, "run", lambda cmd, **kw:
         subprocess.CompletedProcess(cmd, 0, stdout="after" if changed else "before", stderr=""))
     assert git_ops_reset.checkout_and_reset("ouroboros")[0]
@@ -98,7 +98,7 @@ def test_torn_watermarks_never_fail_a_checkout_or_a_sync(tmp_path, monkeypatch):
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     (tmp_path / "data" / "state").mkdir(parents=True)
     (tmp_path / "data" / "state" / "migrations.json").write_bytes(b"")  # torn
-    monkeypatch.setattr(git_ops, "update_state", lambda mutator: None)
+    monkeypatch.setattr(git_ops, "update_state", lambda mutator, **_kw: None)
     git_ops_reset._record_checkout_facts({"current_sha": "abc"})  # logs; never raises into the checkout
     req = tmp_path / "requirements-runtime.lock"
     req.write_text("example==1\n", encoding="utf-8")

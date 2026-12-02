@@ -295,7 +295,7 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
             state["target_ref"] = cached_target_ref
         state["warnings"].append("official_status_requires_check")
         try:
-            cache = (_go().load_state() or {}).get("managed_update_cache") or {}
+            cache = _cache_root_state().get("managed_update_cache") or {}
             identity_matches = all(
                 str(cache.get(key) or "") == str(state.get(key) or "")
                 for key in ("remote", "remote_branch", "target_ref", "update_channel")
@@ -426,10 +426,24 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         snapshot["checked_head_sha"] = state["current_sha"]
         snapshot["checked_at"] = _go().utc_now_iso()
         state["checked_at"] = snapshot["checked_at"]
-        update_state(lambda saved: saved.__setitem__("managed_update_cache", snapshot))
+        from supervisor.git_ops_reset import _fact_root, _state_address
+
+        if (drive := _fact_root()) is not None:  # this checkout's own root's cache (#1137)
+            update_state(lambda saved: saved.__setitem__("managed_update_cache", snapshot), **_state_address(drive))
     except Exception:
         log.debug("managed update status cache save failed", exc_info=True)
     return state
+
+
+def _cache_root_state() -> Dict[str, Any]:
+    """The state holding this checkout's update cache: its own data root's (the bound one as before), none where the
+    launch binds that root to another repository (``git_ops_reset._fact_root``)."""
+    from supervisor.git_ops_reset import _fact_root, _state_address
+    from supervisor.state import read_state
+
+    if (drive := _fact_root()) is None:
+        return {}
+    return (read_state(drive).projection() if _state_address(drive) else _go().load_state()) or {}
 
 
 def prepare_managed_update(

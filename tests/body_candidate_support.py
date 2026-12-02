@@ -123,6 +123,20 @@ def isolate(monkeypatch, root: pathlib.Path) -> pathlib.Path:
     return data
 
 
+def bind_git_checkout(monkeypatch, repo, data):
+    from supervisor import git_ops
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", data)
+
+
+def bind_boot_checkout(monkeypatch, repo, data):
+    """Bind the launch and the Git writer as the server does at boot."""
+    monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo))
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    bind_git_checkout(monkeypatch, repo, data)
+
+
 def make_ctx(serving: pathlib.Path, data: pathlib.Path, task_id: str, **overrides):
     from ouroboros.tools.registry import ToolContext
 

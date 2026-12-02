@@ -17,7 +17,7 @@ def bootstrap(tmp_path, monkeypatch):
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", drive)
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
     monkeypatch.setattr(git_ops, "_has_remote", lambda *_: False)
-    monkeypatch.setattr(git_ops, "update_state", lambda fn: fn({}))
+    monkeypatch.setattr(git_ops, "update_state", lambda fn, **_kw: fn({}))  # its own data root: addressed
     monkeypatch.setattr(git_ops_reset.sys, "frozen", False, raising=False)
     monkeypatch.delenv("OUROBOROS_DISABLE_MANAGED_UPDATES", raising=False)
     monkeypatch.setenv("OUROBOROS_MANAGED_BY_LAUNCHER", "1")
