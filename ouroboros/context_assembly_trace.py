@@ -241,6 +241,17 @@ def _span(spans, index, text):
     return None
 
 
+def _stable_in_joined(row, notice):
+    """Whether ``row``'s block may lie whole at its own index of a system string whose sender moved C into ``notice``:
+    a stable block before the stable blocks that notice counts (``stable_blocks``), never C, whose head
+    ``_local_carriers`` places. So a witness of an earlier view takes no range this send's own layout gives another
+    block: no stable block at C's head, no C at a stable block. Where nothing moved, every block may."""
+    if not isinstance(notice, dict):
+        return True
+    stable = notice.get('stable_blocks')
+    return not row['changing'] and type(stable) is int and row['block'] < stable
+
+
 def _layout_carriers(candidate, row, notice=None, spans=None):
     """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
     ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end)``) when C's
@@ -261,7 +272,7 @@ def _layout_carriers(candidate, row, notice=None, spans=None):
         if messages[0].get('role') in role:
             content = messages[0].get('content')
             if isinstance(content, str) and spans is not None:
-                if (span := _span(spans, index, content)) is not None:
+                if _stable_in_joined(row, notice) and (span := _span(spans, index, content)) is not None:
                     yield (f'$.{key}[0].content', content, *span, None)
             else:
                 for path, text in _text_block(content, index, f'$.{key}[0].content'):

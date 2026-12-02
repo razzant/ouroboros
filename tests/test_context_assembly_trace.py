@@ -548,6 +548,26 @@ def test_c_is_located_only_at_this_sends_own_c(case):
     assert layout['notice']['stable_blocks'] == 2
 
 
+def test_a_block_of_an_earlier_view_is_never_located_in_another_blocks_range():
+    """In the one string, a stable block lies only before the stable blocks this send's notice counts, never at C's
+    head, and C never whole at a stable block's range: an earlier view's stable block reading like this send's head,
+    and an earlier C reading like this send's stable block, are located nowhere (sys-r3, the class Astra's case
+    belongs to). The current view locates every block."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    found = {}
+    for name, (now, before) in {'stable at the head': (('', 'H'), ('H', 'Q')),
+                                'C at a stable block': (('X\n\nR', 'Q'), ('', 'X'))}.items():
+        rows, current = _boundary_view(*now)
+        _earlier_rows, earlier = _boundary_view(*before)
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        sent = project_route_system(routed, rows)
+        found[name] = [[block['status'] for block in _layout_of(sent, witnesses, routed['wire_layout'])]
+                       for witnesses in (current, earlier)]
+    assert found == {'stable at the head': [['located'] * 2, ['located', 'position_unverified', 'position_unverified']],
+                     'C at a stable block': [['located'] * 3, ['located', 'position_unverified']]}, found
+
+
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
     core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
