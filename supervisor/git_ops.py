@@ -683,25 +683,25 @@ def _detached_repair_blocked() -> bool:
 
 
 def _attach_detached_head(branch: str, head: str) -> Tuple[bool, str]:
+    from supervisor import state
+    drive = current_drive_root()
+    lock_path = state._state_paths(drive)[3]
     state_fd = None
     try:
         # Evolution campaign writes take state.lock before the bootstrap lock;
         # take the same short admission lock here so the campaign cannot appear
         # between the guard and Git's prepared ref commit.
-        from supervisor import state
-
-        state_fd = state.acquire_file_lock(state.STATE_LOCK_PATH, timeout_sec=0.0)
+        state_fd = state.acquire_file_lock(lock_path, timeout_sec=0.0)
         if state_fd is None:
             return False, "state transition lock unavailable"
-        with bootstrap_transition_lock():
+        with bootstrap_transition_lock(data_dir=drive):
             return _attach_detached_head_locked(branch, head)
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
     finally:
         if state_fd is not None:
             try:
-                from supervisor import state
-                state.release_file_lock(state.STATE_LOCK_PATH, state_fd)
+                state.release_file_lock(lock_path, state_fd)
             except Exception:
                 log.warning("Detached-HEAD state-lock cleanup is unconfirmed", exc_info=True)
 

@@ -3,6 +3,7 @@
 // circle's words read in the voice of whoever wrote them; the places in no circle stay visible; every write goes
 // through the circle and place clients with the revision the page read, and keeps the owner's draft on a refusal.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -31,6 +32,8 @@ const RESPONSE = {
 const VIEW = normalizePlacesResponse(RESPONSE);
 const [alpha, beta, gamma] = VIEW.places;
 const [team, home] = VIEW.circles;
+// The opening tag of the circle words' paragraph in a piece of markup, its attributes in whatever order they come.
+const paragraph = (html) => html.match(/<p [^>]*data-circle-words=[^>]*>/)?.[0] ?? '';
 
 test('a place row: its own name, the service, the state word, readiness only when not simply on, the last event, its description', () => {
     const row = placeRowHtml(alpha, { title: 'alpha', source: 'Chat' });
@@ -106,11 +109,213 @@ test('rows drop the service and the circle\'s own name from titles; the instance
 });
 
 test('a circle\'s words read in the voice of whoever wrote them; empty words say what Edit is for', () => {
-    assert.match(circleWordsHtml(team), /<div class="place-note circle-words-text is-owner"><p data-i18n-authored>Help the team by the facts\.\nKeep money out\.<\/p><\/div>/);
+    // The words' paragraph: its own attributes in any order, the author's text whole, the owner's foot hidden.
+    const owners = circleWordsHtml(team);
+    assert.match(owners, /^<div class="place-note circle-words-text is-owner"><p [^>]*>Help the team by the facts\.\nKeep money out\.<\/p><div class="place-note-foot" hidden>/);
+    for (const attribute of ['id="circle-words-team"', 'data-circle-words="team"', 'data-i18n-authored'])
+        assert.ok(paragraph(owners).includes(` ${attribute}`), attribute);
     const mine = circleWordsHtml({ ...team, textAuthor: 'ouroboros' });
     assert.match(mine, /<div class="place-note circle-words-text"><p/, 'Ouroboros\'s words are never painted in the owner\'s tint');
     assert.match(strip(mine), /written by Ouroboros/);
+    assert.match(mine, /<div class="place-note-foot"><button/, 'its author stays named under its words');
     assert.match(circleWordsHtml(home), /No words yet\. Edit says who is here and what Ouroboros is here for\./);
+});
+
+// Owner decision 27.11.2026: an open circle's words fold to three lines on the shared edge, with a quiet More beside
+// them, so its places start on the first screen; the words stay one press away and whole in Edit.
+test('words measured past three lines fold on the shared edge with More beside them; opened, they read whole with Less', () => {
+    const more = (html) => html.match(/<button[^>]*data-circles-act="more"[^>]*>[^<]*<\/button>/)[0];
+    // Within three lines (or not yet measured): no fold and no door; the owner's short words have no foot at all.
+    const short = circleWordsHtml(team);
+    assert.doesNotMatch(short, /data-fold-clipped|data-unfolded/);
+    assert.match(more(short), / hidden[ >]/);
+    assert.match(more(short), /^<button[^>]*>More<\/button>$/);
+    const long = circleWordsHtml(team, { long: true });
+    assert.match(paragraph(long), / data-fold-clipped[ >]/, 'the words themselves wear the shared fold, never the note');
+    assert.ok(paragraph(long).includes(' data-circle-words="team"') && !/ data-unfolded[ >]/.test(paragraph(long)));
+    assert.doesNotMatch(long, /<div [^>]*data-fold-clipped/, 'never the note');
+    assert.match(long, /<div class="place-note-foot"><button/);
+    // The door is the module's quiet button, named More, pointing at the words it opens (attributes in any order).
+    const door = more(long);
+    for (const attribute of ['type="button"', 'data-circle="team"', 'aria-controls="circle-words-team"', 'aria-expanded="false"'])
+        assert.ok(door.includes(` ${attribute}`), attribute);
+    assert.deepEqual(door.match(/ class="([^"]*)"/)[1].split(' ').sort(), ['btn', 'btn-ghost', 'btn-sm']);
+    assert.match(door, /^<button[^>]*>More<\/button>$/);
+    assert.doesNotMatch(door, / hidden[ >]/);
+    const open = circleWordsHtml(team, { long: true, unfolded: true });
+    assert.match(paragraph(open), / data-unfolded[ >]/);
+    assert.ok(paragraph(open).includes(' data-circle-words="team"'));
+    assert.doesNotMatch(open, /data-fold-clipped/);
+    assert.ok(more(open).includes(' aria-expanded="true"'));
+    assert.match(more(open), /^<button[^>]*>Less<\/button>$/);
+    // Ouroboros's words keep their author's chip beside More.
+    assert.match(strip(circleWordsHtml({ ...team, textAuthor: 'ouroboros' }, { long: true })), /More written by Ouroboros$/);
+    // The fold is a circle's alone: the shared note (an Ouroboros's rule reads whole) has no data-circle-words, and
+    // the sheet folds three lines of the words and fades the last one, one line deep, on the shared edge.
+    // Read for what it says, spacing and order aside (the browser cases measure the fold itself): three lines, a line
+    // being the words' own line box where the engine has the unit, the last fading one line deep on the shared edge.
+    const css = fs.readFileSync(new URL('../consciousness.css', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/ ?([{}:;,>()]) ?/g, '$1');
+    const rule = (selector) => css.match(new RegExp(`(?:^|[{}])${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{([^}]*)\\}`))?.[1] ?? '';
+    assert.match(rule('.circle-words-text>[data-circle-words]'), /(?:^|;)--circle-words-lines:3(?:;|$)/);
+    const fold = rule('.circle-words-text>[data-circle-words]:not([data-unfolded])');
+    assert.match(fold, /(?:^|;)max-height:calc\([^;]*var\(--circle-words-line\)[^;]*\)(?:;|$)/);
+    assert.match(fold, /(?:^|;)max-height:[^;]*var\(--circle-words-lines\)/);
+    assert.match(fold, /(?:^|;)overflow:hidden(?:;|$)/);
+    assert.match(rule('.circle-words-text>[data-fold-clipped]'), /(?:^|;)--scroll-fade-edge:var\(--circle-words-line\)(?:;|$)/);
+    assert.match(css, /@supports\(height:1lh\)\{\.circle-words-text>\[data-circle-words\]\{--circle-words-line:1lh;?\}\}/);
+    assert.doesNotMatch(css, /\.circle-words-text[^{]*\{[^}]*mask-image/, 'the shared edge draws the fade, no private mask');
+});
+
+test('the page measures an open circle\'s words, keeps More or Less per circle across repaints, and Edit shows the words whole', async (t) => {
+    // The measure is the words' own box: a stub observer the test fires, line boxes 21px tall.
+    const observers = [];
+    const priorObserver = globalThis.ResizeObserver, priorStyle = globalThis.getComputedStyle;
+    globalThis.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; this.targets = []; this.disconnected = 0; observers.push(this); }
+        observe(target) { this.targets.push(target); }
+        disconnect() { this.targets = []; this.disconnected += 1; }
+    };
+    globalThis.getComputedStyle = () => ({ lineHeight: '21px', getPropertyValue: (name) => (name === '--circle-words-lines' ? ' 3' : '') });
+    t.after(() => { globalThis.ResizeObserver = priorObserver; globalThis.getComputedStyle = priorStyle; });
+    const long = 'Help the team by the facts. '.repeat(12).trim();
+    const view = page(t, { response: { ...RESPONSE, circles: [
+        { ...RESPONSE.circles[0], text: long },
+        { ...RESPONSE.circles[1], text: 'Home words.', text_author: 'ouroboros' },
+    ] } });
+    await settled();
+    const [observer] = observers;
+    const words = (id) => view.body.querySelector(`[data-circle-words="${id}"]`);
+    const door = (id) => view.body.querySelector(`[data-circles-act="more"][data-circle="${id}"]`);
+    const measure = (id, height) => {
+        const node = words(id);
+        Object.assign(node, { clientHeight: node.hasAttribute('data-unfolded') ? height : Math.min(height, 63), scrollHeight: height });
+        observer.callback(observer.targets.filter((target) => target === node).map((target) => ({ target })));
+    };
+    assert.ok(observer.targets.includes(words('team')), 'every circle\'s words are watched after the paint');
+    measure('team', 147);  // seven lines
+    assert.ok(words('team').hasAttribute('data-fold-clipped'));
+    assert.equal(door('team').hidden, false);
+    assert.equal(door('team').parentElement.hidden, false, 'the owner\'s words get a foot for More');
+    assert.equal(door('team').textContent, 'More');
+    // More: the words whole in place, the press keeps focus on its door, which now says Less.
+    door('team').focus();
+    await view.press('[data-circles-act="more"][data-circle="team"]');
+    assert.ok(words('team').hasAttribute('data-unfolded') && !words('team').hasAttribute('data-fold-clipped'));
+    assert.equal(door('team').textContent, 'Less');
+    assert.equal(door('team').getAttribute('aria-expanded'), 'true');
+    assert.equal(globalThis.document.activeElement, door('team'));
+    assert.equal(door('team').scrolledIntoView, undefined, 'the words read from where they start: nothing scrolls to Less');
+    // A repaint (a fresh read) draws the same: Less, the words whole, before any new measure.
+    await view.controller.refresh();
+    assert.ok(words('team').hasAttribute('data-unfolded'));
+    assert.equal(door('team').textContent, 'Less');
+    assert.equal(door('team').hidden, false);
+    // Another circle keeps its own state: Home's short words have no fold and no More, their author's chip stays.
+    await view.press('[data-circles-act="more"][data-circle="team"]');
+    assert.ok(words('team').hasAttribute('data-fold-clipped'), 'Less folds them again');
+    assert.equal(door('team').scrolledIntoView, true, 'folded, More is brought back in sight');
+    measure('home', 21);
+    assert.equal(words('home').hasAttribute('data-fold-clipped'), false);
+    assert.equal(door('home').hidden, true);
+    assert.equal(door('home').parentElement.hidden, false, 'the chip naming Ouroboros keeps its foot');
+    // A wider box: the same words within three lines lose the fold and More.
+    measure('team', 63);
+    assert.equal(words('team').hasAttribute('data-fold-clipped'), false);
+    assert.equal(door('team').hidden, true);
+    assert.equal(door('team').parentElement.hidden, true, 'the owner\'s short words have no foot');
+    // Edit holds the words whole in its field; no fold there.
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    assert.equal(view.body.querySelector('[data-circles-draft="team:text"]').textContent, long);
+    assert.equal(words('team'), null);
+    view.destroy();
+    assert.ok(observer.disconnected >= 1 && observer.targets.length === 0, 'the page lets go of the words it watched');
+});
+
+// Team's words on the page, as read from `answer(text, revision)`, measured through a stub observer the test fires
+// (line boxes 21px tall): `opened()` measures them long and presses More; `fresh(why)` says they show folded, with More.
+const LONG = 'Help the team by the facts. '.repeat(12).trim();
+const answer = (text, revision) => ({ ...RESPONSE, circles: [{ ...RESPONSE.circles[0], text, revision }, RESPONSE.circles[1]] });
+async function teamWords(t, response, writes = {}) {
+    const observers = [];
+    const priorObserver = globalThis.ResizeObserver, priorStyle = globalThis.getComputedStyle;
+    globalThis.ResizeObserver = class {
+        constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
+        observe(target) { this.targets.push(target); }
+        disconnect() { this.targets = []; }
+    };
+    globalThis.getComputedStyle = () => ({ lineHeight: '21px', getPropertyValue: (name) => (name === '--circle-words-lines' ? ' 3' : '') });
+    t.after(() => { globalThis.ResizeObserver = priorObserver; globalThis.getComputedStyle = priorStyle; });
+    const view = page(t, { response, writes });
+    await settled();
+    const [observer] = observers;
+    const words = () => view.body.querySelector('[data-circle-words="team"]');
+    const door = () => view.body.querySelector('[data-circles-act="more"][data-circle="team"]');
+    const measure = (height) => {
+        const node = words();
+        Object.assign(node, { clientHeight: node.hasAttribute('data-unfolded') ? height : Math.min(height, 63), scrollHeight: height });
+        observer.callback(observer.targets.filter((target) => target === node).map((target) => ({ target })));
+    };
+    const opened = async () => { measure(147); await view.press('[data-circles-act="more"][data-circle="team"]'); assert.equal(door().textContent, 'Less'); };
+    const fresh = (why) => {
+        assert.ok(!words().hasAttribute('data-unfolded'), `${why}: never open by an earlier More`);
+        assert.equal(door().textContent, 'More', why);
+    };
+    const read = async (response) => { view.serve(response); await view.controller.refresh(); };
+    return { view, words, door, measure, opened, fresh, read };
+}
+
+test('new words, saved here or written elsewhere, open folded and are measured again; the same words keep More or Less', async (t) => {
+    const long = LONG;
+    const { view, words, door, measure, opened, fresh } = await teamWords(t, answer(long, 3),
+        { updateCircle: async (id, change, revision) => ({ ...team, ...change, revision: revision + 1 }) });
+    await opened();
+    await view.controller.refresh();  // the same words: still open, with Less (a repaint)
+    assert.ok(words().hasAttribute('data-unfolded') && door().textContent === 'Less');
+    // Written elsewhere (the agent rewrote the rule): the new words open folded, measured again.
+    view.serve(answer(`${long} Keep the books.`, 4));
+    await view.controller.refresh();
+    fresh('words written elsewhere');
+    measure(168);
+    assert.ok(words().hasAttribute('data-fold-clipped') && !door().hidden, 'measured long: folded, with More');
+    // Saved here, shorter: no Less carried over, and measured within three lines no fold, no More, no foot.
+    await opened();
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    await view.type('team:text', 'Help the team.');
+    view.serve(answer('Help the team.', 5));
+    await view.press('[data-circles-act="save"][data-circle="team"]');
+    fresh('shorter words saved here');
+    measure(21);
+    assert.ok(!words().hasAttribute('data-fold-clipped') && door().hidden && door().parentElement.hidden);
+    // Saved long again: folded, as any new words.
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    await view.type('team:text', long);
+    view.serve(answer(long, 6));
+    await view.press('[data-circles-act="save"][data-circle="team"]');
+    fresh('long words saved again');
+});
+
+// The delta review of the circle fold (owner decision 27.11.2026, #4372 item 1): More on rule A, rule B read, rule A
+// restored, and A opened in full without a press.
+test('restored words open folded: a read that shows other words, or no such circle, ends More and Less; the same words keep them', async (t) => {
+    const { words, door, measure, opened, fresh, read } = await teamWords(t, answer(LONG, 3));
+    await opened();
+    await read(answer('Help the team.', 4));
+    fresh('short words read');
+    measure(21);
+    await read(answer(LONG, 5));
+    fresh('the earlier words restored');
+    measure(147);
+    assert.ok(words().hasAttribute('data-fold-clipped') && !door().hidden, 'measured long again: folded, with More');
+    // The same words read again keep what the owner opened.
+    await opened();
+    await read(answer(LONG, 5));
+    assert.ok(words().hasAttribute('data-unfolded') && door().textContent === 'Less');
+    // A read without the circle ends it too: back with the same words, they open folded.
+    await read({ ...RESPONSE, circles: [RESPONSE.circles[1]] });
+    assert.equal(words(), null);
+    await read(answer(LONG, 6));
+    fresh('the same words back after the circle was gone');
 });
 
 test('the directory: places grouped by their circle in the owner\'s order; a lost circle\'s place is in no circle', () => {

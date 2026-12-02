@@ -247,7 +247,7 @@ def test_floor_fact_records_index_runs_against_its_element_order():
     snapshot = syn.snapshot(room_facts=syn.room("1", lane1=replies))
     hole = mf.level_with(snapshot, mv.FULL_VIEW, ["F2:" + replies[1]["address"]])  # authored selection may have a hole
     facts = mf.view_facts(snapshot, hole, window_tokens=200_000, mode="max", allowances={})
-    assert facts["floor"]["runs"] == {"F2": [[1, 1]]} and facts["floor"]["forms_version"] == mf.FORMS_VERSION == 2
+    assert facts["floor"]["runs"] == {"F2": [[1, 1]]} and facts["floor"]["forms_version"] == mf.FORMS_VERSION == 3
     assert "addressed" not in facts["floor"] and mf.kept_level(snapshot, facts) == hole
     unversioned = {key: value for key, value in facts["floor"].items() if key != "forms_version"}
     assert mf.kept_level(snapshot, {"floor": unversioned}) == mv.FULL_VIEW
