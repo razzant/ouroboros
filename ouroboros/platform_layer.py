@@ -806,14 +806,14 @@ def _signal_process_group(pgid: int, signal_name: str, exclude_pids: "set[int] |
         return False
 
 
-def process_group_id(pid: int) -> int:
-    """Return the Unix process group id for ``pid`` or 0 when unavailable."""
+def process_group_id(pid: int, *, gone: Any = 0, denied: Any = 0) -> Any:
+    """Return Unix process group id for ``pid`` or ``gone``/``denied`` when unavailable."""
     if IS_WINDOWS:
-        return 0
+        return gone
     try:
         return int(os.getpgid(int(pid)))
-    except (ProcessLookupError, PermissionError, OSError, ValueError):
-        return 0
+    except (OSError, ValueError) as exc:
+        return denied if isinstance(exc, PermissionError) else gone
 
 
 def process_group_is_alive(pgid: int) -> bool:

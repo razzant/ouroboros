@@ -167,30 +167,49 @@ def process_group_has_live_members(pgid: int) -> bool:
     return _pl.process_group_is_alive(pgid)
 
 
-def _linux_group_members(pgids: "set[int]") -> "tuple[dict[int, dict[str, bytes]], bool]":
-    """One /proc listing; a vanished row makes negative membership incomplete."""
+_PGID_GONE = object()
+_PGID_DENIED = object()
+
+
+def _linux_group_members(pgids: "set[int]") -> "tuple[dict[int, dict[str, bytes]], set[int], bool]":
+    """One /proc listing filtered by kernel ``getpgid``; open ``stat`` only for members.
+
+    Unrelated PIDs that exit before ``getpgid`` are skipped so host-wide churn
+    cannot stall command retirement; a denied ``getpgid`` (``EPERM``), a member
+    that vanishes before ``stat``, or a PGID mismatch marks the negative read
+    incomplete. A zombie thread-group leader with ``num_threads > 1`` counts as
+    live because non-leader threads are not listed at top-level ``/proc``.
+    """
     members = {pgid: {} for pgid in pgids}
     live = set()
     complete = True
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
+        pgid = _pl.process_group_id(int(name), gone=_PGID_GONE, denied=_PGID_DENIED)
+        if pgid is _PGID_DENIED:
+            complete = False
+            continue
+        if pgid is _PGID_GONE or pgid not in members:
+            continue
         try:
-            with open(f"/proc/{name}/stat", "rb") as handle:
-                fields = handle.read().rpartition(b")")[2].split()
+            with open(f"/proc/{name}/stat", "rb", buffering=0) as handle:
+                fields = handle.read(4096).rpartition(b")")[2].split()
         except (FileNotFoundError, ProcessLookupError):
-            complete = False  # it may have forked a member absent from this listing
+            complete = False  # confirmed member exited mid-read: may have forked an unlisted child
             continue
         if len(fields) < 5:
             raise ValueError("unreadable /proc stat row")
-        pgid = int(fields[2])
-        if pgid in members:
-            members[pgid][name] = fields[0]
-            if fields[0] != b"Z":
-                live.add(pgid)
-                if live == pgids:
-                    break  # positive witnesses need no further enumeration
-    return members, complete
+        if int(fields[2]) != pgid:
+            complete = False  # process moved groups between getpgid and stat
+            continue
+        members[pgid][name] = fields[0]
+        multi_thread = len(fields) > 17 and int(fields[17]) > 1
+        if fields[0] != b"Z" or multi_thread:
+            live.add(pgid)
+            if live == pgids:
+                break  # positive witnesses need no further enumeration
+    return members, live, complete
 
 
 _QUIET_REREADS = 4  # bounded confirming reads; churn past them stays unknown
@@ -199,11 +218,12 @@ _QUIET_REREADS = 4  # bounded confirming reads; churn past them stays unknown
 def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bool]]:
     """Read Linux groups without spawning; confirm only apparent-quiet groups.
 
-    A single listing can miss a child forked before its parent's stat becomes Z.
-    Quiet requires the same zombie membership in two consecutive reads, the
-    later with no vanished row. A reaped orphan or an unrelated exit gets a few
-    bounded rereads; still unsettled stays unknown and defers retirement to a
-    later spawn, never command admission. No result survives this call.
+    Already-absent groups short-circuit via ``killpg(pgid, 0)``. For present
+    groups, quiet requires the same nonempty single-thread zombie membership in
+    two fresh consecutive reads, the later complete (no denied lookup and no
+    vanished or group-changed member). Residual: a background member that forks
+    and is reaped before ``getpgid`` on both consecutive reads can escape this
+    census and remains covered by task-scope env-marker cleanup at task end.
     macOS and Windows keep their owner/idle/stop retirement paths.
     """
     wanted = {int(pgid) for pgid in pgids if int(pgid) > 0}
@@ -211,20 +231,35 @@ def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bo
         return {}
     if _pl.IS_WINDOWS or not os.path.isdir("/proc"):
         return None
+    result: dict[int, bool] = {}
+    alive: set[int] = set()
+    for pgid in wanted:
+        if _pl.process_group_is_alive(pgid):
+            alive.add(pgid)
+        else:
+            result[pgid] = False
+    if not alive:
+        return result
     try:
-        previous, _ = _linux_group_members(wanted)
-        result = {pgid: True for pgid, rows in previous.items()
-                  if any(state != b"Z" for state in rows.values())}
+        previous, prev_live, _ = _linux_group_members(alive)
+        for pgid in prev_live:
+            result[pgid] = True
+        for pgid, rows in previous.items():
+            if not rows and pgid not in result and not _pl.process_group_is_alive(pgid):
+                result[pgid] = False
         quiet = {pgid for pgid, rows in previous.items() if rows and pgid not in result}
         for reread in range(_QUIET_REREADS):
             if not quiet:
                 break
             if reread:
                 time.sleep(0.002)  # a just-killed tree's orphans are still being reaped
-            current, complete = _linux_group_members(quiet)
+            current, cur_live, complete = _linux_group_members(quiet)
             for pgid, rows in current.items():
-                if any(state != b"Z" for state in rows.values()):
+                if pgid in cur_live:
                     result[pgid] = True
+                elif not rows:
+                    if not _pl.process_group_is_alive(pgid):
+                        result[pgid] = False  # reaped during reread; still-present stays unknown
                 elif complete and rows == previous[pgid]:
                     result[pgid] = False
             quiet = {pgid for pgid in quiet if pgid not in result}

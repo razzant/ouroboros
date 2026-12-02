@@ -624,9 +624,9 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None) -> bo
     remains = _tree_remains(proc) if live_groups is None else _tree_remains(proc, live_groups=live_groups)
     if remains is not False:
         return False
-    held["_ouroboros_tree_settled"] = True
     if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True):
         return False
+    held["_ouroboros_tree_settled"] = True
     _active_subprocesses.discard(proc)
     return True
 
@@ -695,8 +695,26 @@ def _exit_observed(proc, deadline) -> bool:
 def unsettled_tracked_children() -> Optional[dict]:
     """What a joined stop must still disclose, without a wait: tracked children whose root or contained
     tree may still run, and starts still in flight (a publication after the stop ran is stopped by its
-    starter, not confirmed)."""
-    alive = sorted(proc.pid for proc in _active_subprocesses.copy() if not retire_tracked(proc))
+    starter, not confirmed). Linux batches exited held groups into one census; macOS/Windows keep per-handle paths."""
+    from ouroboros.process_containment import process_groups_have_live_members
+
+    procs = list(_active_subprocesses.copy())
+    batched = [proc for proc in procs
+               if _held(proc).get("_ouroboros_pgid") and _held(proc).get("_ouroboros_group_held")
+               and not _held(proc).get("_ouroboros_tree_settled") and proc.poll() is not None]
+    census = (process_groups_have_live_members({int(_held(p)["_ouroboros_pgid"]) for p in batched})
+              if batched else None)
+    batched_ids = {id(proc) for proc in batched} if census is not None else set()
+    alive = []
+    for proc in procs:
+        if id(proc) in batched_ids:
+            _held(proc)["_ouroboros_retirement_pending"] = True
+            retired = retire_tracked(proc, live_groups=census)
+        else:
+            retired = retire_tracked(proc)
+        if not retired:
+            alive.append(proc.pid)
+    alive.sort()
     with _start_settled:
         unpublished = _spawning_subprocesses
     return {"state": "unconfirmed", "pids": alive, "unpublished": unpublished} if alive or unpublished else None
