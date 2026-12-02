@@ -2312,6 +2312,93 @@ def test_a_notice_waits_while_an_open_sheet_owns_a_short_screen(toast_ui, tmp_pa
     _whole_on_screen(facts['closed_down'])
 
 
+# The column scrolled so that its last notice ends at the column's end: where a reader finds it.
+TO_LAST = """() => { const stack = document.getElementById('toast-stack'), last = stack.querySelector('.toast:last-child');
+    stack.scrollTop = last.offsetTop + last.offsetHeight - stack.clientHeight; }"""
+
+
+def test_a_column_below_an_open_search_ends_at_its_composer(toast_ui, tmp_path):
+    """Page notices below an open search on a phone with its keyboard down stand in one column that ends at the room's
+    composer (owner 30.11.2026: a notice leaves other available controls reachable): the first stands whole below the
+    sheet, the later ones scroll in the column, a region once cut, the last of them reached whole there with its Open
+    and close, and the field and Send take their presses throughout (toast.js placeStack, style.css --toast-lift)."""
+    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
+    name = f'toast-column-ends-at-composer-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        _search(page, 'reeds')
+        for i in range(5):
+            _notice(page, f'{NEWS["plain"][0]} ({i + 1} of 5)', action=True)
+        page.evaluate(FRAMES)
+        facts['shown'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS), 'column': page.evaluate(COLUMN),
+                          'composer': page.evaluate(COMPOSER_REACH), 'composer_top': page.evaluate(COMPOSER_TOP)}
+        setup_browser.capture(page, name)
+        page.evaluate(TO_LAST)
+        page.evaluate(FRAMES)
+        facts['last'] = {**page.evaluate(PLACED), 'composer': page.evaluate(COMPOSER_REACH),
+                         'composer_top': page.evaluate(COMPOSER_TOP)}
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    shown, last = facts['shown'], facts['last']
+    assert not shown['waits'] and shown['stack']['top'] >= shown['sheet']['bottom'], ('the case: below the search', facts)
+    assert shown['notices'][0]['box']['bottom'] <= shown['composer_top'] + 0.5, ('the first notice whole above it', facts)
+    assert shown['stack']['bottom'] <= shown['composer_top'] + 0.5, ('the column ends at the composer', facts)
+    assert shown['column']['region'] == 'region', ('the notices that do not fit scroll in the column', facts)
+    assert all(part['reached'] for part in shown['composer']), ('the field and Send take their presses', facts)
+    end = last['notices'][-1]
+    assert last['stack']['top'] - 0.5 <= end['box']['top'] and end['box']['bottom'] <= last['composer_top'] + 0.5, (
+        'the last notice is read whole in the column', facts)
+    assert all(part['hit'] for part in end['parts']), ('its Open and close take their presses', facts)
+    assert all(part['reached'] for part in last['composer']), ('and the field and Send still do', facts)
+
+
+DRAFT = '\n'.join(f'Line {i + 1} of a draft that grows' for i in range(6))
+
+
+def test_a_notice_below_an_open_search_waits_while_a_draft_raises_the_composer(toast_ui, tmp_path):
+    """With a phone's keyboard down a notice stands below an open search, above the composer. A draft of several lines
+    raises the composer into its place, and the notice waits there, held as under a modal, the field and Send taking
+    their presses; as the draft shrinks back it shows again, whole above the composer, though no box but the
+    composer's changed (toast.js watches the composer of a room whose sheet the stack stands below). Reduced motion:
+    no motion's end places the stack by chance."""
+    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
+    page.emulate_media(reduced_motion='reduce')
+    name = f'toast-draft-raises-composer-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        _search(page, 'reeds')
+        field = page.locator('#chat-input')
+        field.focus()
+        settle(page)
+        _notice(page, NEWS['plain'][0], action=True)
+        page.evaluate(FRAMES)
+        facts['shown'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS), 'composer_top': page.evaluate(COMPOSER_TOP)}
+        field.fill(DRAFT)
+        page.evaluate(FRAMES)
+        facts['grown'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS), 'composer': page.evaluate(COMPOSER_REACH),
+                          'composer_top': page.evaluate(COMPOSER_TOP)}
+        setup_browser.capture(page, f'{name}-grown')
+        field.fill('x')
+        page.evaluate(FRAMES)
+        facts['shrunk'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS), 'composer': page.evaluate(COMPOSER_REACH),
+                           'composer_top': page.evaluate(COMPOSER_TOP)}
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    shown, grown, shrunk = facts['shown'], facts['grown'], facts['shrunk']
+    assert not shown['waits'] and shown['notices'][0]['box']['bottom'] <= shown['composer_top'] + 0.5, (
+        'the case: whole between the search and the composer', facts)
+    assert grown['composer_top'] < shown['notices'][0]['box']['bottom'], ('the case: the draft raises the composer into it', facts)
+    assert grown['sheet']['bottom'] == pytest.approx(shown['sheet']['bottom'], abs=0.5), ('the case: the search stays', facts)
+    assert grown['waits'], ('no whole place left above the composer: the notice waits', facts)
+    assert all(part['reached'] for part in grown['composer']), ('the field and Send take their presses', facts)
+    assert not shrunk['waits'], ('the draft shrinks back: the notice shows again', facts)
+    assert shrunk['notices'][0]['box']['bottom'] <= shrunk['composer_top'] + 0.5, ('whole above the composer', facts)
+    assert all(part['hit'] for part in shrunk['notices'][0]['parts']), ('its Open and close take their presses', facts)
+    assert all(part['reached'] for part in shrunk['composer']), ('the field and Send still do', facts)
+
+
 # A search with older matches still to read ends in its "Search older messages" footer.
 REEDS_PAGED = {**REEDS, 'has_more': True, 'next_cursor': 'next-page',
                'searched': {'reached_ts': '2026-11-01T09:59:00+00:00', 'beginning': False}}
@@ -2419,8 +2506,7 @@ def test_one_whole_notice_in_a_tight_column_is_no_scroll_region(toast_ui, tmp_pa
     """A column whose notices all stand whole on the screen is no scroll region: no Tab stop, and its empty shadow room
     takes no press, also where the screen leaves the column only a little more than its one notice, as a phone held
     sideways with its keyboard up does (toast.js `markCut`: the padding below the last notice is its shadow's room, not
-    words to scroll to). Below an open sheet a notice is never that tight: the room's composer ends its place there
-    first (toast.js `placeStack`)."""
+    words to scroll to). The notice stands at its own place here, no sheet open, so the screen alone ends its column."""
     page = _room(toast_ui, 667, 375, VIEWPORT, touch=True)  # a phone held sideways
     name = f'toast-no-region-{toast_ui["engine"]}'
     facts = {}
