@@ -10,6 +10,7 @@
 import { applyMasonry } from './masonry.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { doorSignHtml } from './page_icons.js';
 import { skillSourcesApi } from './api_client.js';
 import { installedSkillModel } from './skill_card_renderer.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
@@ -252,7 +253,7 @@ export function renderBrowseCard(item, { state, categoryLabels = new Map(), show
     return `<article class="ui-card marketplace-card skills-head-card" data-item="${id}" data-source="${escapeHtml(item.source_id)}">
         <div class="skills-head-title">${icon}<button type="button" class="skills-card-name ui-hit-area" data-browse-action="open" data-item="${id}">${skillDoorNameHtml(item)}</button>${marks}</div>
         <p class="skills-card-purpose"${long ? ' data-browse-purpose-preview' : ''} data-i18n-authored>${escapeHtml(item.description || '')}</p>
-        ${long ? `<button type="button" class="skills-read-more ui-hit-area" data-browse-action="open" data-item="${id}">Read more ›</button>` : ''}
+        ${long ? `<button type="button" class="skills-read-more ui-hit-area" data-browse-action="open" data-item="${id}">Read more${doorSignHtml()}</button>` : ''}
         <div class="skills-card-meta-lines">
             <div class="skills-card-who"><span data-i18n-authored>${escapeHtml(item.name)}</span> · ${catalogWhoHtml(item)}</div>
             ${facts ? `<div class="skills-card-facts">${facts}</div>` : ''}

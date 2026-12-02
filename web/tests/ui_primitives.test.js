@@ -379,6 +379,39 @@ test('ui.css lists every shared part once, and the list and the sheet agree both
         ['ui-y']);
 });
 
+// A door's sign is the shared drawn one after its words (ui.css .ui-door-sign; DESIGN "A navigation row"; #4373 item 8,
+// owner decision 27.11.2026): a typed › never ends a door's words, its translation's English or its markup, where a
+// screen reader would say it and every translation would carry it. A breadcrumb's ` › ` between two names is a path.
+const TYPED_DOOR = /(?<=[\s>])›(?=['"`<])/g;
+
+function typedDoorFaults(modules) {
+    const faults = [];
+    for (const [name, source] of Object.entries(modules)) {
+        const code = source.split('\n').filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line)).join('\n');
+        for (const match of code.matchAll(TYPED_DOOR)) faults.push(`${name}: ${code.slice(Math.max(0, match.index - 24), match.index + 2).trim()}`);
+    }
+    return faults;
+}
+
+test("a door's sign is the shared drawn sign, never a › typed into its words (#4373 item 8)", () => {
+    assert.deepEqual(typedDoorFaults(moduleSources), []);
+    // Each typed form is caught: in a label, a translation's English, a composed string, markup and a sign of its own.
+    assert.deepEqual(typedDoorFaults({
+        'a.js': "door('Costs ›', 'costs');",
+        'b.js': "tr('places.circle.edit', 'Edit in circle ›')",
+        'c.js': 'mind.textContent = `${text} ›`;',
+        'd.js': '`<button type="button">Read more ›</button>`',
+        'e.js': '`<span class="sign" aria-hidden="true">›</span>`',
+    }).map((fault) => fault.split(':')[0]), ['a.js', 'b.js', 'c.js', 'd.js', 'e.js']);
+    // ...and what stays: the shared sign after the words, a breadcrumb's path, and the mark named in a comment.
+    assert.deepEqual(typedDoorFaults({
+        'a.js': "door('Costs', 'costs'); button.append(doorSignNode(doc, true));",
+        'b.js': "`${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml(true)}`",
+        'c.js': "title: ['Settings', ...origin.map((level) => level.name)].join(' › '),",
+        'd.js': "// `Costs ›` stood here before the sign was drawn\n * a door's › once typed",
+    }), []);
+});
+
 test('a hidden or closed shared dialog, and a hidden round button, stay hidden where ui.css is the only sheet (an author frame)', () => {
     // The product's style.css hides [hidden] everywhere; an author frame gets ui.css alone, and a part that sets its own
     // display would otherwise show a hidden veil over the page, a closed native dialog, or a hidden round button.

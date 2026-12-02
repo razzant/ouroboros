@@ -20,6 +20,10 @@ const { places } = normalizePlacesResponse(FIXTURE.places);
 const [slack, community, mail] = places;
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
+// A door's sign after its words (the shared ui-door-sign): the chevron for a move inside the sheet, ↗ out of it.
+const IN = '<span class="ui-door-sign" aria-hidden="true"><svg ';
+const OUT = '<span class="ui-door-sign" data-out aria-hidden="true"><svg ';
+
 test('the subtitle says only what the title does not: the service and the state, never the label again or a raw id', () => {
     assert.equal(placeSheetMetaText(slack, 'Acme'), 'Slack · active');
     assert.equal(placeSheetMetaText(slack, 'Slack'), 'active', 'a title that is the service is not said twice');
@@ -665,7 +669,7 @@ test('a cause that keeps the place quiet is said under the strip with its door; 
     const note = 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.';
     const off = (place) => ({ ...place, quiet: { cause: 'off', word: 'Hears only · consciousness off', note, door: 'consciousness' } });
     const active = placeSheetBodyHtml(off(slack));
-    assert.match(active, new RegExp(`<p class="place-state-note">${note.replace(/\./g, '\\.')} <button[^>]*data-place-act="open-consciousness"[^>]*>Consciousness ›</button></p>`));
+    assert.match(active, new RegExp(`<p class="place-state-note">${note.replace(/\./g, '\\.')} <button[^>]*data-place-act="open-consciousness"[^>]*>Consciousness${OUT}[^]*?</button></p>`));
     assert.doesNotMatch(active, /Lives here: listens/);
     // «A checked kind calls it here at once» stays the rule; the exception under it says Off suspends it, as Paused does.
     assert.match(active, /While consciousness is off, nothing here wakes it\./);
@@ -675,7 +679,7 @@ test('a cause that keeps the place quiet is said under the strip with its door; 
     assert.doesNotMatch(active, /data-place-act="start"|>Start<|>Turn on</);
     assert.doesNotMatch(placeSheetBodyHtml(slack), /open-consciousness/);
     const spent = placeSheetBodyHtml({ ...slack, quiet: { cause: 'allowance', word: 'Waits · allowance spent', note: 'Its allowance…', door: 'costs' } });
-    assert.match(spent, /data-place-act="open-costs"[^>]*>Costs ›</);
+    assert.match(spent, new RegExp(`data-place-act="open-costs"[^>]*>Costs${OUT}`));
     assert.doesNotMatch(spent, /While consciousness is off/, 'only the switch and Panic suspend the wakes here');
     const silent = placeSheetBodyHtml(off(community));
     assert.match(silent, /While consciousness is off, nothing here wakes it\./);
@@ -930,7 +934,7 @@ test('the context section: the circle as a choice, its words with both origins, 
     assert.match(first, /<p class="place-circle-text" data-i18n-authored>Help the team by the facts\.\nKeep money out\.<\/p>/, 'the words whole in the DOM; CSS clamps them');
     assert.match(strip(first), /written by you · placed here by you/);
     assert.doesNotMatch(first, /keep-circle/, 'my human\'s own placement needs no keeping');
-    assert.match(first, /data-place-act="edit-circle">Edit in circle ›</);
+    assert.match(first, new RegExp(`data-place-act="edit-circle">Edit in circle${OUT}`), 'Circles is another section: ↗');
     // Ouroboros placed it: both origins named, and my human may make the placement theirs without a pending state.
     const placed = placeSheetBodyHtml(inCircle('team', 'ouroboros'), { circles: CIRCLES });
     assert.match(strip(placed), /written by you · placed here by Ouroboros · Keep it in Team/);
@@ -950,9 +954,12 @@ test('the place\'s own notes in brief keep each author\'s voice; the full Notes 
     assert.match(brief, /<div class="place-note place-note-preview is-owner"><p data-i18n-authored>Owner words<\/p><\/div>/);
     assert.match(brief, /<div class="place-note place-note-preview"><p data-i18n-authored>My own record<\/p><div class="place-note-foot">/,
         'Ouroboros\'s note is never painted in my human\'s voice');
-    assert.match(strip(brief), /2 notes of its own · All notes ›/);
+    assert.match(strip(brief), /2 notes of its own · All notes/);
+    assert.doesNotMatch(html, /›/, 'no door\'s words carry a typed mark');
+    assert.match(brief, new RegExp(`data-place-act="show-notes">All notes${IN}`), 'its Notes are in this sheet: the chevron');
     assert.match(html, /data-place-section="notes"/);
-    assert.match(strip(placeSheetBodyHtml({ ...slack, notes: [] }, { circles: CIRCLES })), /No notes of its own yet\. Add a note ›/);
+    const none = placeSheetBodyHtml({ ...slack, notes: [] }, { circles: CIRCLES });
+    assert.match(none, new RegExp(`No notes of its own yet\\. <button[^>]*data-place-act="show-notes">Add a note${IN}`));
 });
 
 test('the description is its own optional line: empty until written, never a note\'s first line, saved and cleared alone', () => {
@@ -982,7 +989,7 @@ test('conversations: one door to the newest, three recent rows, the rest on requ
     const html = placeSheetBodyHtml(slack, { circles: CIRCLES, roomIndex: { rooms, coverage } });
     const section = html.slice(html.indexOf('data-place-section="conversations"'), html.indexOf('data-place-section="readiness"'));
     assert.match(section, /data-primary data-place-act="open-latest">Open conversation</);
-    assert.match(section, /data-place-act="all-rooms">All 4 ›</);
+    assert.match(section, new RegExp(`data-place-act="all-rooms">All 4${IN}`), 'the rest of the list opens here: the chevron');
     assert.equal((section.match(/data-place-room=/g) || []).length, 3);
     const all = placeSheetBodyHtml(slack, { circles: CIRCLES, roomIndex: { rooms, coverage }, allRooms: true });
     assert.equal((all.match(/data-place-room=/g) || []).length, 4);

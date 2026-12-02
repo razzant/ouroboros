@@ -617,7 +617,7 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
             return Object.fromEntries(ids.map((id) => {
                 const row = document.querySelector(`#page-dashboard [data-setting-row="${id}"]`);
                 const r = row.getBoundingClientRect();
-                const [title, meta, actions, value, chevron] = ['.ui-row-title', '.ui-row-meta', '.ui-row-actions', '[data-row-value]', '.settings-row-chevron']
+                const [title, meta, actions, value, chevron] = ['.ui-row-title', '.ui-row-meta', '.ui-row-actions', '[data-row-value]', '.ui-door-sign']
                     .map((s) => row.querySelector(s));
                 const [t, m, a, c] = [title, meta, actions, chevron].map((el) => el.getBoundingClientRect());
                 const v = value && value.getClientRects().length ? value.getBoundingClientRect() : null;
@@ -650,3 +650,13 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
     assert model["titleLines"] == 1 and model["valueAlign"] == "end", model
     assert model["valueWidth"] > model["rowWidth"] * 0.55 and model["valueLines"] <= 3, model
     assert _sideways(page) == []
+
+    # The shared sign, a chevron or ↗ (Circles leaves), is drawn for left to right and turns with the reading direction.
+    turns = """() => [...document.querySelectorAll('#page-dashboard [data-setting-row] .ui-door-sign > svg')]
+        .map((glyph) => [glyph.parentElement.hasAttribute('data-out'), getComputedStyle(glyph).scale])"""
+    ltr = page.evaluate(turns)
+    page.evaluate("document.documentElement.dir = 'rtl'")
+    rtl = page.evaluate(turns)
+    page.evaluate("document.documentElement.removeAttribute('dir')")
+    assert {out for out, _ in ltr} == {True, False}, ltr
+    assert {scale for _, scale in ltr} == {"none"} and {scale for _, scale in rtl} == {"-1 1"}, (ltr, rtl)

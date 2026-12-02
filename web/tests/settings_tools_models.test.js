@@ -1176,7 +1176,7 @@ test('a lone fallback keeps its chevron and Remove; the order arrows come with a
     await page.press(remove('fallback/2'));
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'anthropic::claude-a');
     assert.equal(moves('fallback/1').length, 0);
-    assert.ok(inside(head(page.container, 'fallback/1'), '.settings-row-chevron'), 'its door stays');
+    assert.ok(inside(inside(head(page.container, 'fallback/1'), '.ui-row-actions'), '.ui-door-sign'), 'its door stays, at the end: it has no switch');
     assert.equal(toneOf(remove('fallback/1')), 'btn-danger');
     // A second saved elsewhere (its own page, another device): the arrows return.
     page.server.values.OUROBOROS_MODEL_FALLBACKS = 'anthropic::claude-a, openai::gpt-b';

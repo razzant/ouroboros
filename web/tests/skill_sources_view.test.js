@@ -140,9 +140,9 @@ test('a row a build supplied says so; it keeps its trust value and ⋮ like any 
 
 test('trust is a setting on the right, marked suggested until the owner confirms the hub rows', () => {
     const suggested = renderSourceRow(source('ouroboros'), {});
-    assert.match(suggested, /class="[^"]*skills-trust-value is-suggested[^"]*" data-source-action="trust" data-source-id="ouroboros"[^>]*>Installs without review \(suggested\) ›</);
+    assert.match(suggested, /class="[^"]*skills-trust-value is-suggested[^"]*" data-source-action="trust" data-source-id="ouroboros"[^>]*>Installs without review \(suggested\)<span class="ui-door-sign" aria-hidden="true"><svg /);
     const confirmed = renderSourceRow(source('clawhub'), {});
-    assert.match(confirmed, /class="[^"]*skills-trust-value[^"]*" data-source-action="trust"[^>]*>Reviews each skill ›</);
+    assert.match(confirmed, /class="[^"]*skills-trust-value[^"]*" data-source-action="trust"[^>]*>Reviews each skill<span class="ui-door-sign" aria-hidden="true"><svg /);
     assert.deepEqual(unconfirmedHubRows(SOURCES).map((row) => row.id), ['ouroboros', 'ouroboros-community']);
     assert.deepEqual(unconfirmedHubRows(SOURCES.map((row) => ({ ...row, confirmed: true }))), []);
 });
