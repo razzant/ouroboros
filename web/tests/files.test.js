@@ -62,6 +62,87 @@ test('Files keeps location and actions in the band, with the filter first in its
     assert.doesNotMatch(css, /minmax\(14rem, 1fr\)/, 'a fixed 14rem pushed Refresh past a 768px window\'s edge');
 });
 
+// Owner decision 27.11.2026: Files opens on the folder's own entries, the hidden (dot) ones after them in the meta ink,
+// with a quiet Hidden files switch; the names read in the body face; nothing chosen, the preview's sentence stands in
+// the middle of its pane.
+test('Files lists a folder\'s own entries first and its hidden ones after them; Hidden files off leaves those out and says so', () => {
+    const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
+    const listEl = new Stub('div');
+    const entry = (name, type = 'file') => ({ name, path: name, type, size: 1 });
+    // The host's order: an older host, or the frozen read of a home, sends the dot folders first.
+    const state = { entries: [entry('.cache', 'dir'), entry('Desktop', 'dir'), entry('.zshrc'), entry('notes.txt')],
+        filter: '', showHidden: true, path: '.', parentPath: '.', selectedPath: '', editorIsNew: false, listing: { filter: '', cut: false } };
+    const context = vm.createContext({ state, listEl, document: { createElement: (tag) => new Stub(tag) },
+        escapeHtml: String, formatBytes: String, entryIcon: () => '', SHELL_ICONS: { chevron: '' }, unsavedPath: () => '' });
+    vm.runInContext(source.match(/^const hiddenEntry = .+$/m)[0], context);
+    for (const name of ['filteredEntries', 'renderList']) vm.runInContext(source.match(new RegExp(`    function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
+    const shown = () => {
+        context.renderList();
+        return listEl.children.map((row) => row.dataset.path ?? (row.classList.contains('parent-link') ? '..' : row.textContent));
+    };
+    assert.deepEqual(shown(), ['Desktop', 'notes.txt', '.cache', '.zshrc'], 'the folder\'s own first, each group in the host\'s order');
+    assert.deepEqual(listEl.children.map((row) => row.hasAttribute('data-hidden-entry')), [false, false, true, true]);
+    state.filter = 'e';
+    assert.deepEqual(shown(), ['Desktop', 'notes.txt', '.cache'], 'the filter keeps that order');
+    Object.assign(state, { filter: '', showHidden: false });
+    assert.deepEqual(shown(), ['Desktop', 'notes.txt'], 'Hidden files off leaves the hidden ones out');
+    state.entries = [entry('.cache', 'dir'), entry('.zshrc')];
+    assert.deepEqual(shown(), ['Only hidden files here.'], 'a folder of hidden files never reads as empty');
+    state.filter = 'zsh';
+    assert.deepEqual(shown(), ['Only hidden files match.']);
+    state.showHidden = true;
+    assert.deepEqual(shown(), ['.zshrc']);
+    state.filter = 'nothing';
+    assert.deepEqual(shown(), ['No matches in this folder.']);
+    Object.assign(state, { filter: '', entries: [] });
+    assert.deepEqual(shown(), ['Folder is empty.']);
+    // Never listed (the first read failed, as the status says): the list concludes nothing, whatever the switch or filter.
+    state.listing = null;
+    for (const change of [{}, { showHidden: false }, { filter: 'zsh' }]) {
+        Object.assign(state, change);
+        assert.deepEqual(shown(), [], JSON.stringify(change));
+    }
+    Object.assign(state, { listing: { filter: '', cut: false }, showHidden: true, filter: '' });
+    // Below the root the way up stays first and is never a hidden entry; what the list says stands under it.
+    Object.assign(state, { path: 'docs', showHidden: false, entries: [entry('.git', 'dir')] });
+    assert.deepEqual(shown(), ['..', 'Only hidden files here.']);
+    assert.equal(listEl.children[0].hasAttribute('data-hidden-entry'), false);
+});
+
+test('the Hidden files switch, on, stands beside the filter as the one switch with its words; rows read in the body face', () => {
+    const page = new Stub('div');
+    page.innerHTML = filesPageTemplate();
+    const toolbar = page.querySelector('.files-toolbar');
+    assert.deepEqual(toolbar.children.map((node) => node.id || node.className), ['files-search', 'ui-switch-field']);
+    const hidden = page.querySelector('#files-hidden');
+    assert.equal(hidden.getAttribute('role'), 'switch');
+    assert.ok(hidden.hasAttribute('checked'), 'on by default: the hidden entries are listed, after the folder\'s own');
+    assert.equal(toolbar.children[1].textContent, 'Hidden files');
+    assert.ok(page.querySelector('#files-preview-content').querySelector('.files-choose'), 'nothing chosen: the centred note');
+    // The sheet read for what it says, spacing aside (the Files browser case measures the rows, the row and the centre).
+    const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    const read = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/ ?([{}:;,>()]) ?/g, '$1');
+    const sheet = read(css);
+    const rule = (selector, from = sheet) => from.match(new RegExp(`(?:^|[{}])${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\{([^}]*)\\}`))?.[1] ?? '';
+    // `font` resets the size, so the body size follows it: their order is the meaning here.
+    assert.match(rule('.files-entry'), /(?:^|;)font:inherit;(?:[^;]*;)*?font-size:var\(--type-body\)(?:;|$)/, 'a row is a button in the reading face, not the browser\'s 13.33px');
+    assert.match(rule('.files-entry'), /(?:^|;)text-align:start(?:;|$)/);
+    assert.match(rule('.files-entry[data-hidden-entry]'), /(?:^|;)color:var\(--text-meta\)(?:;|$)/);
+    // A row too narrow for the filter's words beside the switch puts the switch on the next line: the filter is never cut.
+    assert.match(rule('.files-toolbar'), /(?:^|;)flex-wrap:wrap(?:;|$)/);
+    assert.match(rule('.files-toolbar>input'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
+    const centre = rule('.files-preview-content:has(>.files-choose)');
+    assert.match(centre, /(?:^|;)display:grid(?:;|$)/);
+    assert.match(centre, /(?:^|;)place-items:center(?:;|$)/);
+    // The order is the list's own, in the DOM: never a CSS order or a selector reading a path's first letter.
+    assert.doesNotMatch(css, /\.files-entry[^{]*\{[^}]*\border:/);
+    assert.doesNotMatch(css, /data-path\^=/);
+    // One recipe for a switch with its words: ui.css draws it, for Skills' Official only and Files' Hidden files alike.
+    const ui = read(readFileSync(new URL('../ui.css', import.meta.url), 'utf8'));
+    assert.match(rule('.ui-switch-field', ui), /(?:^|;)display:inline-flex(?:;|$)/);
+    assert.doesNotMatch(css, /skills-official-toggle/);
+});
+
 test('a file shown alone names its folder in the shell layer; beside the list it owes no level Back', () => {
     const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
     const layers = createLayerStack({ win: null, doc: null });

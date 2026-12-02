@@ -2489,8 +2489,9 @@ last check failed. Channel reports transport, not permission or a Stop receipt; 
 says its letters door is listening. Pause holds letters and new work; a confirmed channel stays, opening at
 launch or by Reconnect unless Panic holds, for Stop of accepted work and its state-only read-back. Then one
 card: circles in the owner's order, one open, then “Not in a circle” (open while
-no circle exists). An open circle shows its words whole in their author's voice (owner tint for
-the owner's only), Edit (name, words, model, Delete), Add a place and its rows; Delete names how many
+no circle exists). An open circle shows its words in their author's voice (owner tint for
+the owner's only), three lines fading on the shared edge while they run longer, with More beside them to read them
+whole in place; then Edit (name, the whole words, model, Delete), Add a place and its rows; Delete names how many
 places keep their connection and lose its words. No feed, summary or wake list: Main holds attention.
 A circle may have a model, in the place sheet's own chooser: its places think with it unless one has
 its own, and without one they use the consciousness model; the head names it only when it has one
@@ -3947,8 +3948,9 @@ column) a name still cut leaves the consciousness chip its brain and mark, its a
 state; a desk's panel beside Main keeps the chip's word. Panic and ×
 never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
-Files keeps location and actions in the band, its divider at the window top; the filter heads the list, which
-scrolls under the shared fade. Circles ends the band with New circle; Widgets' band holds its name alone, as low as the name needs without the macOS band.
+Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
+head the list, which scrolls under the shared fade. The list gives the folder's own entries first and its hidden (dot)
+ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle; Widgets' band holds its name alone, as low as the name needs without the macOS band.
 Files shows the folder's list and the chosen file side by side while its own width holds both (the `files`
 container, 700 px); narrower, the list comes first and a chosen file replaces it with a round Back to its folder, which
 keeps an unsaved draft: the file's row says `unsaved` (a new file's draft has its own row at the top) and reopens

@@ -636,6 +636,432 @@ def test_a_page_really_going_releases_the_preview_binding_the_last_file_left(fil
     assert fixture["writes"] == []
 
 
+# The rows as listed, their marks and ink against the theme's own two inks, the type size, the switch, the list's note,
+# and the empty preview's sentence against its pane's centre.
+FILES_ORDER = """() => {
+    const ink = (token) => { const probe = document.createElement('span'); probe.style.color = `var(${token})`;
+        document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value; };
+    const rows = [...document.querySelectorAll('#files-list .files-entry')];
+    const pane = document.querySelector('#files-preview-content').getBoundingClientRect();
+    const note = document.querySelector('#files-preview-content > .files-choose')?.getBoundingClientRect();
+    const hidden = document.querySelector('#files-hidden'), field = hidden.closest('label').getBoundingClientRect();
+    return {names: rows.map((row) => row.querySelector('.files-entry-name').textContent),
+            marked: rows.map((row) => row.hasAttribute('data-hidden-entry')),
+            ink: rows.map((row) => getComputedStyle(row).color), meta: ink('--text-meta'), primary: ink('--text-primary'),
+            size: rows.length ? getComputedStyle(rows[0]).fontSize : null,
+            note: document.querySelector('#files-list .files-empty')?.textContent || null,
+            centre: note ? [note.left + note.width / 2 - (pane.left + pane.width / 2), note.top + note.height / 2 - (pane.top + pane.height / 2)] : null,
+            on: hidden.checked, words: hidden.closest('label').textContent.trim(),
+            fieldRight: field.right, wide: document.documentElement.scrollWidth - window.innerWidth};
+}"""
+
+
+def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(files_ui):
+    """Owner decision 27.11.2026: Files opens on the folder's own entries and its hidden (dot) ones follow in the meta
+    ink, with a quiet Hidden files switch (on) that leaves them out; names read in the body face; nothing chosen, the
+    preview's sentence stands in the middle of its pane. The read here sends the dot folders first, as an older host
+    did: the order is the list's own."""
+    ui, engine = files_ui, files_ui["engine"]
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    folders = {".": [".cache/", ".config/", "Desktop/", "Documents/", "Projects/", ".zshrc", "notes.txt"],
+               "Projects": [".git/", ".env"]}
+
+    def listing(route):
+        path = parse_qs(urlparse(route.request.url).query).get("path", ["."])[0]
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in folders.get(path, [])]
+        route.fulfill(json={"path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    seen = page.evaluate(FILES_ORDER)
+    print(f"FILES_ORDER {engine} open {json.dumps(seen)}")
+    assert seen["names"] == ["Desktop", "Documents", "Projects", "notes.txt", ".cache", ".config", ".zshrc"], seen
+    assert seen["marked"] == [False] * 4 + [True] * 3, seen
+    assert seen["ink"] == [seen["primary"]] * 4 + [seen["meta"]] * 3 and seen["meta"] != seen["primary"], seen
+    assert seen["size"] == "14px", ("the body face, not the browser's button font", seen)
+    assert seen["on"] and seen["words"] == "Hidden files", seen
+    assert seen["centre"] and all(abs(delta) <= 1.5 for delta in seen["centre"]), ("the empty pane's sentence in its middle", seen)
+    _capture(page, f"files-{engine}-own-entries-first")
+
+    # Off: the hidden ones leave the list; a folder of hidden files says so under its way up, never "empty".
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    seen = page.evaluate(FILES_ORDER)
+    assert not seen["on"] and seen["names"] == ["Desktop", "Documents", "Projects", "notes.txt"], seen
+    page.locator(".files-entry").filter(has_text="Projects").click()
+    page.wait_for_selector("#files-list .files-entry.parent-link")
+    seen = page.evaluate(FILES_ORDER)
+    assert seen["names"] == [".."] and seen["note"] == "Only hidden files here.", seen
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    seen = page.evaluate(FILES_ORDER)
+    assert seen["names"] == ["..", ".git", ".env"] and seen["marked"] == [False, True, True] and seen["note"] is None, seen
+
+    # A phone's width: the filter and the switch share their row, nothing wider than the screen.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate(FRAMES)
+    seen = page.evaluate(FILES_ORDER)
+    assert seen["fieldRight"] <= 390 and seen["wide"] <= 0, seen
+    _capture(page, f"files-{engine}-hidden-switch-phone")
+
+
+# The filter's row: whether Hidden files wrapped under the filter, the field's height against the touch minimum, the
+# switch's reach (its input) against the filter's box, a point just inside the filter's bottom edge above the switch,
+# the words' centre and the switch's state.
+TOOLBAR_REACH = """() => {
+    const filter = document.querySelector('#files-search'), input = document.querySelector('#files-hidden');
+    const field = input.closest('.ui-switch-field'), words = field.lastElementChild.getBoundingClientRect();
+    const [f, l, r] = [filter, field, input].map((node) => node.getBoundingClientRect());
+    return {coarse: matchMedia('(pointer: coarse)').matches, wrapped: l.top >= f.bottom, field: l.height,
+            minimum: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
+            reachTop: r.top, filterBottom: f.bottom, filterEdge: [r.left + r.width / 2, f.bottom - 2],
+            words: [words.left + words.width / 2, words.top + words.height / 2], on: input.checked,
+            focus: document.activeElement?.id || null};
+}"""
+
+
+def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filter_whole(files_ui):
+    """Hidden files (owner decision 27.11.2026, #4372 item 2) under a finger: where the filter's row wraps (a tablet's
+    list column beside the preview), the switch's row is the touch minimum tall and its reach stays inside it, so a tap
+    just inside the filter's bottom edge is the filter's and a tap on the words turns the switch (DESIGN "Touch and
+    containment": a row that wraps gives its controls the minimum as their own height). A mouse keeps one row."""
+    ui, engine = files_ui, files_ui["engine"]
+    tablet = ui["new_page"](viewport={"width": 1180, "height": 820}, has_touch=True)
+    _files_gateway(tablet)
+    tablet.goto(ui["url"] + "/")
+    tablet.wait_for_selector("#page-chat")
+    tablet.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    tablet.wait_for_selector("#page-files.active .files-entry")
+    # The band's height reaches the filter's row through its own observer (files.js): measured once it has.
+    tablet.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    tablet.evaluate(FRAMES)
+    seen = tablet.evaluate(TOOLBAR_REACH)
+    assert seen["coarse"] and seen["wrapped"], ("the list column beside the preview puts Hidden files on the next line", seen)
+    assert seen["field"] >= seen["minimum"], ("the wrapped row is a finger's target of its own", seen)
+    assert seen["reachTop"] >= seen["filterBottom"], ("the switch's reach starts below the filter", seen)
+    tablet.touchscreen.tap(*seen["filterEdge"])
+    edge = tablet.evaluate(TOOLBAR_REACH)
+    assert edge["on"] is seen["on"] and edge["focus"] == "files-search", ("the filter's own bottom edge is the filter's", edge)
+    tablet.touchscreen.tap(*seen["words"])
+    assert tablet.evaluate(TOOLBAR_REACH)["on"] is not seen["on"], "a tap on the words turns the switch"
+    _capture(tablet, f"files-{engine}-hidden-switch-tablet")
+
+    desk = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(desk)
+    desk.goto(ui["url"] + "/")
+    desk.wait_for_selector("#page-chat")
+    desk.click('[data-nav-page="files"]')
+    desk.wait_for_selector("#page-files.active .files-entry")
+    desk.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    desk.evaluate(FRAMES)
+    seen = desk.evaluate(TOOLBAR_REACH)
+    assert not seen["coarse"] and not seen["wrapped"], ("a mouse keeps the filter and the switch in one row", seen)
+
+
+# The list's own sentence: its words, its ink beside the theme's meta ink, and its contrast on what is painted under it
+# (the backgrounds of its ancestors laid over the page's).
+LIST_NOTE = """() => {
+    const rgba = (value) => { const [r, g, b, a = 1] = value.match(/[\\d.]+/g).map(Number); return {r, g, b, a}; };
+    const over = (top, under) => ({r: top.r * top.a + under.r * (1 - top.a), g: top.g * top.a + under.g * (1 - top.a),
+                                   b: top.b * top.a + under.b * (1 - top.a), a: 1});
+    const lum = ({r, g, b}) => [r, g, b].map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const probe = document.createElement('span'); probe.style.color = 'var(--text-meta)'; document.body.append(probe);
+    const meta = getComputedStyle(probe).color; probe.remove();
+    const note = document.querySelector('#files-list .files-empty');
+    if (!note) return {theme: document.documentElement.dataset.theme, text: null};
+    const layers = [];
+    for (let node = note; node; node = node.parentElement) layers.unshift(rgba(getComputedStyle(node).backgroundColor));
+    const light = document.documentElement.dataset.theme === 'light';
+    const under = layers.reduce((base, layer) => over(layer, base), light ? {r: 255, g: 255, b: 255, a: 1} : {r: 0, g: 0, b: 0, a: 1});
+    const text = over(rgba(getComputedStyle(note).color), under);
+    const [high, low] = [lum(text), lum(under)].sort((x, y) => y - x);
+    return {theme: document.documentElement.dataset.theme, text: note.textContent, ink: getComputedStyle(note).color, meta,
+            contrast: Math.round(((high + 0.05) / (low + 0.05)) * 100) / 100};
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["dark", "light"])
+def test_what_the_list_says_in_place_of_rows_reads_in_the_meta_ink(files_ui, scheme):
+    """The list's own sentences (what Hidden files leaves out, owner decision 27.11.2026, #4372 item 2, and an empty
+    folder) read in the meta ink of either theme, at the reading contrast of 4.5:1 or more (DESIGN principle 5: air is
+    spacing, never paleness); the review measured the disabled ink there at 3.1:1 on the light theme."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800}, color_scheme=scheme)
+    _files_gateway(page)
+    folders = {".": [".cache/", ".zshrc", "Dots/", "Empty/"], "Dots": [".git/", ".env"], "Empty": []}
+
+    def listing(route):
+        path = parse_qs(urlparse(route.request.url).query).get("path", ["."])[0]
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in folders.get(path, [])]
+        route.fulfill(json={"path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    page.fill("#files-search", "zsh")
+    seen = [page.evaluate(LIST_NOTE)]
+    page.fill("#files-search", "")
+    for folder in ("Dots", "Empty"):
+        page.locator(".files-entry").filter(has_text=folder).click()
+        page.wait_for_selector("#files-list .files-entry.parent-link")
+        seen.append(page.evaluate(LIST_NOTE))
+        page.locator(".files-entry.parent-link").click()
+        page.wait_for_selector("#files-list .files-entry.parent-link", state="detached")
+    assert [note["text"] for note in seen] == ["Only hidden files match.", "Only hidden files here.", "Folder is empty."], seen
+    assert all(note["theme"] == scheme and note["ink"] == note["meta"] and note["contrast"] >= 4.5 for note in seen), seen
+
+
+FAILED_READ = """() => ({status: document.querySelector('#files-preview-status').textContent,
+    list: document.querySelector('#files-list').innerText.trim(), on: document.querySelector('#files-hidden').checked})"""
+
+
+def test_a_folder_whose_first_read_failed_is_never_called_empty(files_ui):
+    """A first read that fails says so in the status and the list concludes nothing: Hidden files (owner decision
+    27.11.2026, #4372 item 2) or the filter changed then never makes it read "Folder is empty." or "No matches in this
+    folder."; once a read answers, an empty folder says so."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
+    _files_gateway(page)
+    failing = {"on": True}
+
+    def listing(route):
+        if failing["on"]:
+            route.fulfill(status=503, json={"error": "Files are unavailable."})
+            return
+        route.fulfill(json={"path": ".", "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": []})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    page.wait_for_function("() => document.querySelector('#files-preview-status').textContent.includes('Files are unavailable.')")
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).click()
+    off = page.evaluate(FAILED_READ)
+    page.fill("#files-search", "zsh")
+    filtered = page.evaluate(FAILED_READ)
+    assert not off["on"] and off["list"] == "" and filtered["list"] == "", (off, filtered)
+    page.fill("#files-search", "")
+    failing["on"] = False
+    page.click("#files-refresh")
+    page.wait_for_function("() => document.querySelector('#files-list').innerText.trim() === 'Folder is empty.'", timeout=5000)
+
+
+LISTED = """() => [...document.querySelectorAll('#files-list .files-entry:not(.parent-link) .files-entry-name')].map((name) => name.textContent)"""
+
+
+def test_a_hidden_folder_past_the_lists_cap_is_found_by_the_filter(files_ui):
+    """Hidden entries come last (owner decision 27.11.2026, #4372 item 2: not lost, at the end), so where a folder is
+    longer than the host's list its cap cuts them: the filter of such a list asks the host, which matches names before
+    the cap, and finds the hidden folder past it (and says "No matches" only when the whole folder has none). A list that
+    holds the whole folder is filtered in the page, with no request. The answers here keep the host's order and a cap of 3."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    folders = {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"], "Projects": ["app.py", "readme.md"]}
+    asked = []
+
+    def listing(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        path, needle = query.get("path", ["."])[0], query.get("filter", [""])[0].strip().lower()
+        asked.append((path, needle))
+        names = sorted((name for name in folders.get(path, []) if needle in name.rstrip("/").lower()),
+                       key=lambda name: (name.startswith("."), not name.endswith("/"), name.lower()))
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in names[:3]]
+        route.fulfill(json={"path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+                            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries,
+                            "truncated": len(names) > 3, "filter": needle})
+
+    page.route("**/api/files/list*", listing)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    assert page.evaluate(LISTED) == ["Desktop", "Documents", "Projects"], "the cap cuts the hidden folder first"
+    page.fill("#files-search", ".ass")
+    page.wait_for_selector('#files-list .files-entry[data-path=".assets"]', timeout=5000)
+    assert page.evaluate(LISTED) == [".assets"] and asked[-1] == (".", ".ass"), asked
+    page.fill("#files-search", "zzz")
+    page.wait_for_function("() => document.querySelector('#files-list .files-empty')?.textContent === 'No matches in this folder.'",
+                           timeout=5000)
+    page.fill("#files-search", "")
+    page.wait_for_function("() => document.querySelectorAll('#files-list .files-entry').length === 3", timeout=5000)
+    assert asked[-1] == (".", ""), asked
+
+    # A folder its list holds whole: the filter narrows the rows in the page and asks the host nothing.
+    page.locator(".files-entry").filter(has_text="Projects").click()
+    page.wait_for_selector("#files-list .files-entry.parent-link")
+    reads = len(asked)
+    page.fill("#files-search", "app")
+    assert page.evaluate(LISTED) == ["app.py"] and len(asked) == reads, asked[reads:]
+
+
+def _held_folders(page, folders, cap=3):
+    """The host for these cases: the host's order, the filter matched before a cap, every answer held until released."""
+    asked, held = [], []
+
+    def listing(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        path, needle = query.get("path", ["."])[0], query.get("filter", [""])[0].strip().lower()
+        names = sorted((name for name in folders.get(path, []) if needle in name.rstrip("/").lower()),
+                       key=lambda name: (name.startswith("."), not name.endswith("/"), name.lower()))
+        entries = [{"name": name.rstrip("/"), "path": name.rstrip("/") if path == "." else f"{path}/{name.rstrip('/')}",
+                    "type": "dir" if name.endswith("/") else "file", "size": 3} for name in names[:cap]]
+        asked.append((path, needle))
+        held.append(lambda: route.fulfill(json={
+            "path": path, "parent_path": ".", "root_path": "/home/me", "display_path": "/home/me",
+            "breadcrumb": [{"name": "/home/me", "path": "."}], "entries": entries, "truncated": len(names) > cap, "filter": needle}))
+
+    page.route("**/api/files/list*", listing)
+
+    def answer(count=1):  # the next answers asked for, in the order asked, once each has been asked
+        for _ in range(count):
+            for _ in range(200):
+                if held:
+                    break
+                page.wait_for_timeout(25)
+            held.pop(0)()
+        page.evaluate(FRAMES)
+    return asked, held, answer
+
+
+LIST_STATE = """() => ({names: [...document.querySelectorAll('#files-list .files-entry:not(.parent-link) .files-entry-name')]
+    .map((name) => name.textContent), note: document.querySelector('#files-list .files-empty')?.textContent || null,
+    status: document.querySelector('#files-preview-status').textContent})"""
+
+
+def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_over_it(files_ui):
+    """The Files filter (owner decision 27.11.2026, #4372 item 2, and the delta review of its fixes): an answer that holds
+    part of a folder answers only the filter it was asked with. In a whole folder, `notes` typed and Refresh pressed,
+    then `plan` typed while that read is out: plan.txt shows at once, the answer for `notes` comes back and paints nothing
+    over it, and the folder is read again with `plan`. An answer whose filter is still the typed one paints, once. In a
+    folder longer than its list, a filter typed before the first answer is read after it, and finds the hidden folder."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    asked, held, answer = _held_folders(page, {".": ["notes.txt", "plan.txt"]})
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    answer()
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.fill("#files-search", "notes")
+    assert page.evaluate(LIST_STATE)["names"] == ["notes.txt"]
+    page.click("#files-refresh")
+    page.fill("#files-search", "plan")
+    assert page.evaluate(LIST_STATE)["names"] == ["plan.txt"], "a whole folder's list is filtered at once"
+    answer()  # the read asked with `notes` comes back
+    late = page.evaluate(LIST_STATE)
+    assert late["names"] == ["plan.txt"] and late["note"] is None, ("the late answer paints nothing", late)
+    assert asked[-2:] == [(".", "notes"), (".", "plan")], asked
+    answer()  # the folder read again with `plan`
+    assert page.evaluate(LIST_STATE) == {"names": ["plan.txt"], "note": None, "status": ""}
+    # An answer for the filter as it is now paints at once, read once.
+    reads = len(asked)
+    page.click("#files-refresh")
+    answer()
+    assert page.evaluate(LIST_STATE)["names"] == ["plan.txt"] and asked[reads:] == [(".", "plan")], asked[reads:]
+
+    first = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(first)
+    asked, held, answer = _held_folders(first, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"]})
+    first.goto(ui["url"] + "/")
+    first.wait_for_selector("#page-chat")
+    first.click('[data-nav-page="files"]')
+    for _ in range(200):
+        if held:
+            break
+        first.wait_for_timeout(25)
+    first.fill("#files-search", ".ass")  # typed before the folder's first answer
+    answer()  # the first answer, asked with no filter and cut at the cap: not painted, the folder read again with `.ass`
+    assert first.evaluate(LIST_STATE)["names"] == [] and asked == [(".", ""), (".", ".ass")], asked
+    answer()
+    assert first.evaluate(LIST_STATE)["names"] == [".assets"], asked
+
+    # A folder being opened stays the one opened: in a filtered list, Projects pressed, the filter cleared while that read is
+    # out. Its answer (asked with `pro`) paints nothing and Projects is read again with no filter; the folder left is not.
+    opening = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(opening)
+    asked, held, answer = _held_folders(opening, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"],
+                                                  "Projects": ["app.py", "plan.txt", "readme.md", "zeta.md"]})
+    opening.goto(ui["url"] + "/")
+    opening.wait_for_selector("#page-chat")
+    opening.click('[data-nav-page="files"]')
+    answer()
+    opening.wait_for_selector("#page-files.active .files-entry")
+    opening.fill("#files-search", "pro")
+    answer()
+    opening.click('#files-list .files-entry[data-path="Projects"]')
+    opening.fill("#files-search", "")
+    answer(2)
+    seen = opening.evaluate(LIST_STATE)
+    assert asked[-2:] == [("Projects", "pro"), ("Projects", "")], asked
+    assert seen["names"] == ["app.py", "plan.txt", "readme.md"] and opening.is_visible("#files-list .files-entry.parent-link"), seen
+
+    # The other way round: a read that a file's opening superseded holds nothing back. In a folder longer than its list,
+    # Refresh pressed, aa.txt opened while that read is out, `zz` typed once its preview shows: the filter is read at once,
+    # the dropped read's answer paints nothing, zz.txt is listed and aa.txt stays open (the second review pass found the
+    # filter never sent and aa, bb, cc kept for good).
+    superseded = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(superseded)
+    asked, held, answer = _held_folders(superseded, {".": ["aa.txt", "bb.txt", "cc.txt", "zz.txt"]})
+    superseded.goto(ui["url"] + "/")
+    superseded.wait_for_selector("#page-chat")
+    superseded.click('[data-nav-page="files"]')
+    answer()
+    superseded.wait_for_selector("#page-files.active .files-entry")
+    superseded.click("#files-refresh")
+    superseded.click('#files-list .files-entry[data-path="aa.txt"]')
+    superseded.wait_for_function("() => document.querySelector('#files-preview-path').textContent.includes('aa.txt')")
+    superseded.fill("#files-search", "zz")
+    answer()  # the Refresh read, dropped since the file opened
+    for _ in range(200):
+        if (".", "zz") in asked:
+            break
+        superseded.wait_for_timeout(25)
+    assert asked[-2:] == [(".", ""), (".", "zz")], ("the filter is read, not held back by the dropped read", asked)
+    answer()
+    seen = superseded.evaluate(LIST_STATE)
+    assert seen["names"] == ["zz.txt"] and seen["note"] is None, seen
+    assert "aa.txt" in superseded.inner_text("#files-preview-path"), "the file opened stays open"
+
+
+def test_a_filter_typed_in_a_folder_longer_than_its_list_keeps_the_status(files_ui):
+    """A filter asks the host again in a folder longer than its list (the Files order, owner decision 27.11.2026, #4372
+    item 2); with nothing chosen that read redraws the preview's note, and it keeps the folder's status as the filter
+    did before (a copy waiting for Paste still says so). Opening another folder still clears it."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    asked, held, answer = _held_folders(page, {".": ["Desktop/", "Documents/", "Projects/", "notes.txt", ".assets/"]})
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    answer()
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.click('#files-list .files-entry[data-path="Projects"]', button="right")
+    page.click('#files-context-menu [data-action="copy"]')
+    waiting = page.evaluate(LIST_STATE)["status"]
+    assert waiting.startswith("Copy ready: Projects"), waiting
+    page.fill("#files-search", "pro")
+    answer()
+    assert page.evaluate(LIST_STATE) == {"names": ["Projects"], "note": None, "status": waiting}, asked
+    page.click('#files-list .files-entry[data-path="Projects"]')
+    answer()
+    assert page.evaluate(LIST_STATE)["status"] == "", "opening a folder clears it, as before"
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_sources_keep_selected_target(direct_server_with_data, engine):  # noqa: F811
     pytest.importorskip("playwright.sync_api")
