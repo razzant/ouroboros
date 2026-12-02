@@ -239,6 +239,44 @@ def test_every_n_tasks_shows_its_count_and_saves_both_keys_in_one_body(ui):
     assert field.bounding_box()["width"] > solo.bounding_box()["width"] * 0.8
 
 
+def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_while_a_field_is_in_use(ui):
+    """Owner decision 27.11.2026: the stored 300 to 7200 s read 5 to 120 min; 1.5 minutes goes out as 90 s and, the range
+    left, a pair no longer in whole minutes reads in seconds; a read while a field of the range has the focus keeps the
+    unit that field reads in, so its number goes out as it read; Undo puts the exact seconds back. Real typing, Tab and
+    focus in both engines (a row is disabled while it saves, so Tab from a field leaves the range)."""
+    page, saves = _open(ui, tab="consciousness")
+    row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
+    shortest, longest = f"{row} input >> nth=0", f"{row} input >> nth=1"
+    shown = lambda: page.locator(row).evaluate(
+        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)")
+    said = lambda words: page.wait_for_function(
+        "([id, words]) => document.getElementById(id)?.textContent === words", arg=["setting-OUROBOROS_BG_WAKEUP-result", words])
+    page.wait_for_function("(s) => document.querySelector(s)?.querySelector('input')?.value === '5'", arg=row)
+    assert shown() == ["5", "to", "120", "min"]
+    page.fill(shortest, "1.5")
+    page.keyboard.press("Tab")
+    said("Saved · applies from the next wake · was 5 to 120 min · Undo")
+    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert shown() == ["90", "to", "7200", "s"], "left, 90 s is not a whole minute: the range reads in seconds"
+    # The longest has the focus when another device makes the pair whole minutes: the read keeps seconds.
+    page.focus(longest)
+    ui["settings"]["OUROBOROS_BG_WAKEUP_MIN"] = 120
+    with page.expect_response(_answers("/api/settings")) as reread:
+        page.evaluate(NOW)
+    _applied(page, reread)
+    assert shown() == ["120", "to", "7200", "s"], "a read keeps the unit of the field in use"
+    page.fill(longest, "600")
+    page.keyboard.press("Tab")
+    said("Saved · applies from the next wake · was 2 to 120 min · Undo")
+    assert saves[-1] == {"OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 600}, "its 600 went out as the seconds it read"
+    assert shown() == ["2", "to", "10", "min"]
+    page.click(f"{row} [data-setting-undo]")
+    said("Saved · applies from the next wake · was 2 to 10 min · Undo")
+    assert {key: value for key, value in saves[-1].items() if key != "if_unchanged"} == {
+        "OUROBOROS_BG_WAKEUP_MIN": 120, "OUROBOROS_BG_WAKEUP_MAX": 7200}, saves[-1]
+    assert shown() == ["2", "to", "120", "min"], "Undo put the exact seconds back"
+
+
 def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(ui):
     # The Model door says the route the server publishes (an empty slot follows Main), never a guess from the slot.
     page, _ = _open(ui, tab="consciousness", consciousness={
@@ -250,8 +288,9 @@ def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(
     assert page.locator("#page-dashboard [data-cx-summary] :is([data-cx-act='settings'], [data-cx-act='costs'], [data-cx-act='circles'])").count() == 0
     assert page.locator(row("OUROBOROS_CONSCIOUSNESS_AUTONOMY") + " [data-row-caption]").inner_text().startswith("Also acts on its own")
     assert page.locator(row("OUROBOROS_BG_WAKEUP") + " [data-row-caption]").inner_text() == "It picks a moment between 5 minutes and 2 hours."
+    # Both bounds are whole minutes, so the range reads and is typed in minutes (owner decision 27.11.2026).
     assert page.locator(row("OUROBOROS_BG_WAKEUP")).evaluate(
-        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)") == ["300", "to", "7200", "s"]
+        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)") == ["5", "to", "120", "min"]
     # The model door opens its role in Models, whose Back names this tab and returns to it.
     _serve(page, "models")
     _serve(page, "permissions")
