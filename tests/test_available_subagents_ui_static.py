@@ -187,8 +187,9 @@ def test_the_per_row_switch_is_a_draft_in_setup_and_one_roster_write_in_settings
     adapter = _read(MODULES / "agent_computer_field.js")
     assert "export function saveAgentSettings(" in adapter and "return saveCheckerSettings(settings," in adapter
     assert editor.count("writeEntry(") == 1, "every roster write of Settings takes the one path"
+    # The card's switch is drawn once, in the sheet both documents load first, and never dimmed.
+    shared = _read(ROOT / "web" / "ui.css")
+    assert shared.count(".available-subagent-enable {") == 1
+    assert "opacity" not in shared[shared.index(".available-subagent-enable {"):shared.index(".available-subagent-enable {") + 240]
     for shell in ("settings.css", "onboarding.css"):
-        sheet = _read(ROOT / "web" / shell)
-        assert ".available-subagent-enable {" in sheet, shell
-        assert "opacity" not in sheet[sheet.index(".available-subagent-enable {"):
-                                      sheet.index(".available-subagent-enable {") + 240], shell
+        assert ".available-subagent-enable" not in _read(ROOT / "web" / shell), shell

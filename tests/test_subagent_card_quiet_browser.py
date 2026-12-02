@@ -336,6 +336,44 @@ def test_narrow_consumers_lay_the_form_out_by_their_own_width(role_ui, long_labe
     roles.capture(page, f"quiet-{width}-{consumer}-{'long-labels' if long_labels else 'english'}")
 
 
+FORM_LOOK = """card => {
+    const look = (el) => { const s = el && getComputedStyle(el); return s ? [s.fontSize, s.lineHeight, s.fontWeight, s.color] : null; };
+    const route = card.querySelector('.available-subagent-route'), style = getComputedStyle(card);
+    return {fields: {route: getComputedStyle(route).gap, label: look(route.querySelector('.available-subagent-field')),
+                     source: route.querySelector('.ui-source-picker')?.getBoundingClientRect().height,
+                     purpose: look(card.querySelector('.available-subagent-purpose')),
+                     purposeGap: getComputedStyle(card.querySelector('.available-subagent-purpose')).gap},
+            card: [style.paddingTop, style.paddingInlineStart, style.rowGap],
+            heading: look(card.querySelector('.available-subagent-heading'))};
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_setup_and_settings_draw_the_one_form_and_the_setup_card_its_chosen_rhythm(role_ui, scheme):
+    """#4374 item 2.1 (owner 27.11.2026): setup's card and an agent's page in Settings draw one form from one recipe, so
+    its fields look the same on both, whatever the host lays out around them; the setup card has one padding, one
+    heading and the gap the owner chose between its parts."""
+    ui = role_ui
+    rows = _roster(ui)
+    page = _open(ui, (1095, 858), scheme)
+    settings = settings_page(page, "agents/grok").locator("[data-subagent-row]").evaluate(FORM_LOOK)
+    ui["fixture"]["preview"]["available_subagents"] = {"enabled": True, "items": rows}
+    page.goto(ui["url"] + "/onboarding")
+    page.wait_for_selector("#quick-start-btn:not([hidden])")
+    page.click("#next-btn")
+    page.locator("details:has(#onboarding-available-subagents) > summary").click()
+    card = page.locator("#onboarding-available-subagents [data-subagent-row]").first
+    card.wait_for()
+    setup = card.evaluate(FORM_LOOK)
+    text = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--text-primary')")
+    assert setup["fields"] == settings["fields"], (setup, settings)
+    assert setup["card"] == ["12px", "12px", "12px"], setup  # --space-3 inside and between the parts
+    assert (setup["heading"][0], setup["heading"][2]) == ("14px", "600"), setup
+    assert page.evaluate("color => { const probe = document.body.appendChild(document.createElement('i')); probe.style.color = color;"
+                         " const value = getComputedStyle(probe).color; probe.remove(); return value; }", text) == setup["heading"][3]
+    roles.capture(page, f"one-form-wizard-{scheme}")
+
+
 def test_wizard_consumer_keeps_the_reviewer_box_in_place(role_ui):
     ui = role_ui
     page = ui["page"]

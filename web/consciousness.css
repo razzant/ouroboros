@@ -160,17 +160,6 @@ textarea.ui-control.consciousness-owner-words {
 .consciousness-place-name { min-width: 0; font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; overflow-wrap: anywhere; }
 .consciousness-place-facts { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); text-align: end; }
 
-/* ---- Agents: the second-check mark beside Reviewer ------------------------------------------------------------- */
-.available-subagent-recheck {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--checkbox-gap);
-    min-height: 34px;
-    color: var(--text-primary);
-    font-size: var(--type-body);
-    cursor: pointer;
-}
-
 /* ---- Dashboard › Consciousness (consciousness_dashboard.js) on the Dashboard tab body ------------------------------- */
 /* The headline card is the shared .dashboard-hero: the state in the host's words with its one status mark, the money of
    the last 24 hours and the own-task count as its meta, Start/Stop beside them; the rest is that card's Details. */
