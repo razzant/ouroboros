@@ -332,7 +332,7 @@ TEXT_COMMANDS = """() => [...document.querySelectorAll('[data-starter-all], [dat
     })"""
 ROOM = """() => { const probe = document.body.appendChild(document.createElement('i'));
     probe.style.background = 'var(--bg-primary)'; const room = getComputedStyle(probe).backgroundColor; probe.remove();
-    return [getComputedStyle(document.body).backgroundColor, room]; }"""
+    return [getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector('.wizard-footer')).backgroundColor, room]; }"""
 
 
 @pytest.mark.parametrize('touch,theme', [(True, 'dark'), (True, 'light'), (False, 'dark')])
@@ -351,8 +351,8 @@ def test_setup_stands_on_the_room_and_a_finger_reaches_every_text_command(starte
     page.wait_for_selector('[data-starter-skill]')
     _settled(page)
     assert page.evaluate("matchMedia('(pointer: coarse)').matches") is touch
-    body, room = page.evaluate(ROOM)
-    assert body == room, (theme, body, room)
+    body, footer, room = page.evaluate(ROOM)  # the page, and the pinned footer laid over the card on the same room
+    assert body == footer == room, (theme, body, footer, room)
     minimum = page.evaluate("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'))")
     page.locator('[data-starter-trust-toggle]').click()
     commands = page.evaluate(TEXT_COMMANDS)
