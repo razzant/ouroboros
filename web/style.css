@@ -11374,7 +11374,7 @@ html[data-layout="stack"] .project-panel {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "title close" "actions actions";
     align-items: center;
-    gap: 16px var(--space-2);
+    gap: var(--space-4) var(--space-2);
     padding: 18px;
 }
 
