@@ -184,12 +184,13 @@ export function draftedComputerSettings({ subagent_id: id, _uiComputer: choice }
 }
 
 /** The roster editor's adapter to the owner's checker transaction, including both of the shared questions. */
-export function saveAgentSettings({ key, body, answer, fresh }, edit, dependencies = []) {
+export function saveAgentSettings({ body, answer, fresh }, bulk = false, dependencies = []) {
     const { if_unchanged: ifUnchanged, allow_empty_review_pool: allowEmpty, ...settings } = body;
-    if (edit) settings[key] = edit(settings[key], fresh);
-    // A bulk edit can depend on values it does not write. Use the same fresh read's conditions.
+    // A bulk edit can depend on values it does not write: it is guarded by those its caller names, with the same fresh
+    // read's tokens. The roster editor names the Engines' map unless an edit names its own: choosing who reviews reads the
+    // roster alone; Keep one per model reads the map, the default Engine and the processing preference.
     const tokens = fresh?._meta?.tokens || {};
-    const guards = edit ? Object.fromEntries([AGENT_COMPUTERS_KEY, ...dependencies].filter((name) => tokens[name])
+    const guards = bulk ? Object.fromEntries(dependencies.filter((name) => tokens[name])
         .map((name) => [name, tokens[name]])) : {};
     return saveCheckerSettings(settings, { allowEmptyReviewPool: allowEmpty === true,
         ifUnchanged: Object.keys(guards).length ? { ...ifUnchanged, ...guards } : ifUnchanged,

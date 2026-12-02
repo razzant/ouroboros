@@ -1,11 +1,16 @@
-// Pure projection, markup, and minimal in-place patching for the Settings › Agents list view.
+// Pure projection, markup, and minimal in-place patching for the Settings › Agents list view, and
+// the one choice it holds: who reviews (createReviewersChoice), with the stored roster a write goes into (storedRoster).
 // One projection drives both full list markup and discovery-only patching so the cached HTML
 // never claims untouched chrome changed, surviving controls/disclosures keep their elements and
-// focus, filtered rows stay in roster order, and inactive zero-count filter chips stay omitted.
+// focus, filtered rows stay in roster order, and inactive zero-count filter chips stay omitted
+// (Reviewers stays while there are agents: it is where the first one is chosen).
 
 import { harnessIdentityMarkup, identityPartsHtml, META_PART_SEPARATOR } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route_editor_primitives.js';
+import { doorSign, setButtonBusy } from './settings_controls.js';
 import { modelTariffText, rowIdentity, rowStatus } from './subagent_status_primitives.js';
+import { revealNewRow } from './ui_helpers.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 export const FILTERS = [
@@ -24,6 +29,13 @@ export function inFilter(row, state, key) {
 
 const chip = (text, tone = 'neutral') =>
     `<span class="ui-chip settings-chip agent-chip" data-tone="${tone}">${escapeHtml(text)}</span>`;
+
+// An on/off that writes at once is the shared switch; one that is a field of a form with its own Save is a checkbox.
+export function toggleHtml(field, label, checked, live, recheckId = '') {
+    const attrs = `type="checkbox" data-subagent-field="${field}"${recheckId ? ` data-recheck-mark="${escapeHtml(recheckId)}"` : ''} aria-label="${escapeHtml(label)}"${checked ? ' checked' : ''}`;
+    return live ? `<label class="ui-switch"><input ${attrs} role="switch" aria-checked="${checked}"${field === 'enabled' ? ' data-entry-switch' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>`
+        : `<input class="ui-checkbox" ${attrs}>`;
+}
 
 /**
  * A list head's published rate (docs/DESIGN.md §6): an OpenRouter key's full figures or `free`,
@@ -44,19 +56,22 @@ export function listRate(row, state) {
 /**
  * A list head's facts a read can change: its name and its marks, the mark of its source, and the
  * identity line with the rate. The list draws them and patches them from here, so the two never
- * disagree.
+ * disagree. Where no switch says it (the reviewers, at rest and while they are chosen) an agent that
+ * is off says Off, and the Reviewer mark, which the view itself is about, is not repeated.
  */
-export function listHeadFacts(row, state, name) {
+export function listHeadFacts(row, state, name, view = 'agents') {
     const identity = rowIdentity(row, state);
     const rate = listRate(row, state);
     const status = rowStatus(row, state);
+    const reviewer = row.review_eligible === true ? chip('Reviewer') : '';
+    const off = row.enabled === false ? ` ${chip('Off')}` : '';
     const rateHtml = rate
         ? `<span class="harness-identity-sep" data-i18n-skip>${escapeHtml(META_PART_SEPARATOR)}</span>`
             + `<span data-subagent-rate data-i18n-fmt="model price">${escapeHtml(rate)}</span>`
         : '';
     return {
         name,
-        title: `${escapeHtml(name)}${row.review_eligible === true ? chip('Reviewer') : ''}`
+        title: `${escapeHtml(name)}${view === 'agents' ? reviewer : off}`
             + `${status.tone === 'warn' ? chip(status.label, 'warn') : ''}`,
         mark: harnessIdentityMarkup(identity.harnessId, {
             label: identity.label,
@@ -101,24 +116,70 @@ function filterChipHtml(filter) {
     return `<button type="button" class="filter-chip${filter.active ? ' active' : ''}" data-agents-filter="${escapeHtml(filter.key)}" aria-pressed="${filter.active}">${filterChipWords(filter)}</button>`;
 }
 
-function listHeadHtml(item, renderRowActions) {
-    const { facts, use } = item;
-    return `<div class="ui-row settings-head" data-subagent-row="${escapeHtml(item.key)}" data-entry-id="${escapeHtml(item.id)}"><span class="settings-head-glyph" aria-hidden="true" data-i18n-skip>${facts.mark}</span>
-            <button type="button" class="settings-head-open ui-hit-area" data-subagent-field="open">
-                <span class="ui-row-title">${facts.title}</span>
-                <span class="ui-row-meta" data-subagent-identity>${facts.line}</span>
-                ${use ? `<span class="ui-row-meta agents-head-use" data-i18n-authored>${escapeHtml(use)}</span>` : ''}
-            </button>
-            <div class="ui-row-actions">${renderRowActions(item)}</div></div>`;
+// A head opens its agent's page and ends in its switch; a reviewer's, whose view has no switch, in the sign alone. While
+// who reviews is chosen it is the label of its check instead: a press anywhere on it presses the check once and opens nothing.
+// Its check is named by the agent's name and described by its source and what it is for, which tell apart two agents of
+// one model.
+function listHeadHtml(item) {
+    const { facts, use, view } = item;
+    const choice = view === 'choice';
+    const attrs = `class="ui-row settings-head" data-subagent-row="${escapeHtml(item.key)}" data-entry-id="${escapeHtml(item.id)}"`;
+    const glyph = `<span class="settings-head-glyph" aria-hidden="true" data-i18n-skip>${facts.mark}</span>`;
+    const named = `agents-choice-${escapeHtml(item.key)}`;
+    const id = (part) => (choice ? ` id="${named}${part}"` : '');
+    const words = `<span class="ui-row-title"${id('')}>${facts.title}</span>
+                <span class="ui-row-meta" data-subagent-identity${id('-source')}>${facts.line}</span>
+                ${use ? `<span class="ui-row-meta agents-head-use" data-i18n-authored${id('-use')}>${escapeHtml(use)}</span>` : ''}`;
+    if (choice) {
+        return `<label ${attrs}>${glyph}
+            <span class="settings-head-open">${words}</span>
+            <span class="ui-row-actions"><input class="ui-checkbox" type="checkbox" data-subagent-field="reviews" aria-labelledby="${named}" aria-describedby="${named}-source${use ? ` ${named}-use` : ''}"${item.chosen ? ' checked' : ''}${item.held ? ' disabled' : ''}></span></label>`;
+    }
+    const available = view === 'reviewers' ? '' : toggleHtml('enabled', `Available: ${facts.name}`, item.enabled, true);
+    return `<div ${attrs}>${glyph}
+            <button type="button" class="settings-head-open ui-hit-area" data-subagent-field="open">${words}</button>
+            <div class="ui-row-actions">${available}${doorSign()}</div></div>`;
 }
 
-/** One canonical desired projection of the Settings › Agents list view. */
+// The owner's setting, said once over the reviewers: the mark and the agent's own switch are two facts, and a review asks
+// the agents that have both. The count says how many have both, never that each will answer: whether one can (its
+// credentials in this install) is the pool's note. Where none has both, this line is the view's one warning that the main
+// model reviews alone. A list that is only suggested (`proposed`: nothing is saved) has nobody reviewing yet: its marks
+// are what Save starts.
+function reviewersNow(items, proposed) {
+    const marked = items.filter((row) => row.review_eligible === true);
+    const off = marked.filter((row) => row.enabled === false).length;
+    const active = marked.length - off;
+    if (!marked.length) return fmt('No agent reviews now, so the main model reviews alone: one model, no second opinion');
+    if (proposed) return fmt('{n} suggested, not saved yet: until then the main model reviews alone', { n: marked.length });
+    const skipped = active ? (off === 1 ? '{n} is Off, so reviews skip it' : '{n} are Off, so reviews skip them')
+        : off === 1 ? '{n} is Off, so the main model reviews alone: one model, no second opinion'
+            : '{n} are Off, so the main model reviews alone: one model, no second opinion';
+    return [fmt('{active} of {n} enabled for review', { active, n: marked.length }),
+        off ? fmt(skipped, { n: off }) : ''].filter(Boolean).join(META_PART_SEPARATOR);
+}
+
+// What Save would leave: how many, and what follows where none of them is on.
+function chosenNow(rows) {
+    const chosen = rows.filter((item) => item.chosen);
+    if (!chosen.length) return fmt('None chosen: the main model will review alone');
+    return fmt(chosen.some((item) => item.enabled) ? '{n} chosen' : '{n} chosen, none on: the main model will review alone',
+        { n: chosen.length });
+}
+
+/**
+ * One canonical desired projection of the Settings › Agents list view. Its `view` is `choice` while who
+ * reviews is chosen (every agent: those that stand on top, then from `restKey` the others), `reviewers`
+ * at rest in that filter, `agents` in any other.
+ */
 export function projectAgentsList(state, {
     readProblem = '', diagnostics = [], pool = {}, errors = [], atLimit = false,
     said = (text) => text, agentName, unloadedHtml = '', footerText = '',
 } = {}) {
     const items = state.setting?.items || [];
     const loaded = Boolean(state.loaded);
+    const choice = loaded && state.choice?.open ? state.choice : null;
+    const view = choice ? 'choice' : state.filter === 'reviewers' ? 'reviewers' : 'agents';
     const filters = FILTERS
         .map(([key, label]) => ({
             key,
@@ -126,28 +187,35 @@ export function projectAgentsList(state, {
             count: items.filter((row) => inFilter(row, state, key)).length,
             active: key === state.filter,
         }))
-        .filter((f) => f.key === 'all' || f.active || f.count > 0);
-    const rows = loaded
-        ? items
-            .filter((row) => inFilter(row, state, state.filter))
-            .map((row) => ({
-                key: row._uiKey || row.subagent_id,
-                id: row.subagent_id,
-                enabled: row.enabled !== false,
-                use: String(row.recommended_use || '').trim(),
-                facts: listHeadFacts(row, state, agentName(row, state)),
-            }))
-        : [];
+        .filter((f) => f.key === 'all' || f.active || f.count > 0 || (f.key === 'reviewers' && items.length > 0));
+    const onTop = (row) => choice.first.has(row.subagent_id);
+    const shown = !loaded ? [] : choice ? [...items.filter(onTop), ...items.filter((row) => !onTop(row))]
+        : items.filter((row) => inFilter(row, state, state.filter));
+    const rows = shown.map((row) => ({
+        view,
+        key: row._uiKey || row.subagent_id,
+        id: row.subagent_id,
+        enabled: row.enabled !== false,
+        chosen: choice ? isChosen(row, choice) : null,
+        held: Boolean(choice?.saving),  // a check is not pressed while what it chose is on its way
+        use: String(row.recommended_use || '').trim(),
+        facts: listHeadFacts(row, state, agentName(row, state), view),
+    }));
+    const restAt = choice ? shown.findIndex((row) => !onTop(row)) : -1;
     return {
         loaded,
+        view,
         title: `${items.length} agent${items.length === 1 ? '' : 's'}`,
         addHeld: Boolean(atLimit),
         automatic: state.source === 'undecided' || state.automatic === true,
-        filters,
+        filters: choice ? [] : filters,
+        reviewers: choice ? chosenNow(rows) : loaded && items.length && view === 'reviewers' ? reviewersNow(items, state.proposed) : '',
+        alone: view === 'reviewers' && (Boolean(pool.empty) || Boolean(state.proposed)),  // that line is then the warning (below)
+        saving: Boolean(choice?.saving),  // a bar drawn while its Save is on its way draws it so
+        restKey: restAt > 0 ? rows[restAt].key : '',
         rows,
-        emptyText: items.length
-            ? 'No agent here.'
-            : 'No agents yet, so the main model is the one agent. Add one to choose others.',
+        emptyText: !items.length ? 'No agents yet, so the main model is the one agent. Add one to choose others.'
+            : view === 'reviewers' ? '' : 'No agent here.',  // the reviewers' line already says that nobody reviews
         unloadedHtml,
         above: {
             stays: pool.stays || '',
@@ -157,7 +225,9 @@ export function projectAgentsList(state, {
             diagnostics: diagnostics.join(' · '),
         },
         below: {
-            empty: pool.empty || '',
+            // Who reviews is said once in its own view: by the reviewers' line over what is saved, by the choice's bar
+            // over what Save would leave, never also by the saved list's warning under the rows.
+            empty: view === 'agents' ? pool.empty || '' : '',
             confirm: Boolean(pool.confirm),
             allowEmpty: Boolean(state.allowEmptyReviewPool),
             copies: pool.copies ? said(pool.copies) : '',
@@ -168,17 +238,41 @@ export function projectAgentsList(state, {
     };
 }
 
-export function renderAgentsListHtml(projection, { renderRowActions }) {
-    const heads = projection.rows.map((item) => listHeadHtml(item, renderRowActions)).join('');
-    const empty = `<p class="available-subagents-empty">${escapeHtml(projection.emptyText)}</p>`;
+// The one result slot stands by the controls that write: in the choice's bar, in the reviewers' line, else in the head.
+const RESULT = '<span class="ui-result" data-entry-result role="status" aria-live="polite"></span>';
+
+// What stands over the rows: the filters, and under them in Reviewers who reviews now with the action that changes it;
+// while that is chosen, the bar of the choice in their place.
+function listTopHtml(projection) {
+    const said = (live) => `<span class="agents-reviewers-said" data-reviewers-said data-i18n-fmt=""${live}>${escapeHtml(projection.reviewers)}</span>`;
+    if (projection.view === 'choice') {
+        const held = projection.saving ? ' disabled' : '';
+        return `<div class="agents-choice" role="group" aria-label="Choose who reviews">
+                    <span class="agents-choice-words"><span class="agents-choice-title">Choose who reviews</span>${said(' aria-live="polite"')}</span>
+                    <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-subagent-field="reviewers-cancel"${held}>Cancel</button>
+                        <button type="button" class="btn btn-sm" data-primary data-subagent-field="reviewers-save"${held}${held && ' aria-busy="true"'}>Save</button></div>
+                    ${RESULT}</div>`;
+    }
+    const filters = `<div class="agents-filters">${projection.filters.map(filterChipHtml).join('')}</div>`;
+    if (!projection.reviewers) return filters;
+    return `${filters}
+                <div class="agents-reviewers" data-reviewers>${said(projection.alone ? ' data-tone="warn"' : '')}<button type="button" class="btn btn-default btn-sm" data-subagent-field="reviewers-edit">Edit reviewers</button>${RESULT}</div>`;
+}
+
+const emptyHtml = (text) => (text ? `<p class="available-subagents-empty">${escapeHtml(text)}</p>` : '');
+
+export function renderAgentsListHtml(projection) {
+    const choice = projection.view === 'choice';
+    const rest = '<p class="agents-choice-rest">Other agents</p>';
+    const heads = projection.rows.map((item) => `${item.key === projection.restKey ? rest : ''}${listHeadHtml(item)}`).join('');
     return `<section class="ui-card settings-card">
                 <div class="settings-card-head"><h3 class="settings-card-title agents-card-title">${escapeHtml(projection.title)}</h3>
-                    <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
+                    ${choice || projection.reviewers ? '' : RESULT}
                     <div class="ui-section-actions"><span class="ui-hint-host" data-full-hint><button type="button" class="btn btn-default btn-sm" data-subagent-add ${projection.loaded ? '' : 'disabled'}${projection.addHeld ? ' aria-disabled="true"' : ''}>Add agent</button></span></div></div>
-                <div class="agents-filters">${projection.filters.map(filterChipHtml).join('')}</div>
+                ${listTopHtml(projection)}
                 ${projection.automatic ? '<p class="available-subagents-source" data-agents-automatic>Automatic: this list follows your Main model and accounts. Your first change here saves it as yours.</p>' : ''}
                 ${renderListAboveHtml(projection.above)}
-                <div class="settings-rows">${!projection.loaded ? projection.unloadedHtml : heads || empty}</div>
+                <div class="settings-rows"${choice ? ' role="group" aria-label="Choose who reviews"' : ''}>${!projection.loaded ? projection.unloadedHtml : heads || emptyHtml(projection.emptyText)}</div>
                 ${renderListBelowHtml(projection.below)}
                 <p class="available-subagents-source">${escapeHtml(projection.footerText)}</p>
             </section>`;
@@ -192,16 +286,21 @@ export function renderAgentsListHtml(projection, { renderRowActions }) {
  * text when their canonical source field did not change.
  */
 export function patchAgentsList(container, projection, {
-    previous = null, doc, renderRowActions, onSelectFilter, bindNewRows,
+    previous = null, doc, onSelectFilter, bindNewRows,
 } = {}) {
-    if (!projection.loaded || !previous?.loaded) return false;
+    if (!projection.loaded || !previous?.loaded || previous.view !== projection.view) return false;
+    const choice = projection.view === 'choice';
     const filterRow = container.querySelector('.agents-filters');
     const list = container.querySelector('.settings-rows');
     const addBtn = container.querySelector('[data-subagent-add]');
-    if (!filterRow || !list || !addBtn || addBtn.disabled) return false;
+    if ((!filterRow && !choice) || !list || !addBtn || addBtn.disabled) return false;
+    // While who reviews is chosen every agent has its place: one that came or went draws the list again.
+    const places = ({ rows, restKey }) => JSON.stringify([restKey, rows.map((item) => item.key)]);
+    if (choice && places(previous) !== places(projection)) return false;
     if (previous.title !== projection.title) return false;
     if (previous.addHeld !== projection.addHeld) return false;
     if (previous.automatic !== projection.automatic) return false;
+    if (previous.alone !== projection.alone) return false;
     if (previous.below.allowEmpty !== projection.below.allowEmpty) return false;
 
     const prevRows = new Map(previous.rows.map((item) => [item.key, item]));
@@ -219,10 +318,10 @@ export function patchAgentsList(container, projection, {
     // Reconcile filter chips in canonical order: omit inactive zero-count chips, preserve survivors.
     const prevFilters = new Map(previous.filters.map((filter) => [filter.key, filter]));
     const wantedFilters = new Set(projection.filters.map((f) => f.key));
-    for (const child of [...filterRow.children]) {
+    for (const child of [...(filterRow?.children || [])]) {
         if (!wantedFilters.has(child.dataset?.agentsFilter)) child.remove();
     }
-    let filterCursor = filterRow.firstElementChild;
+    let filterCursor = filterRow?.firstElementChild;
     for (const filter of projection.filters) {
         let btn = filterRow.querySelector(`[data-agents-filter="${filter.key}"]`);
         if (!btn) {
@@ -251,6 +350,7 @@ export function patchAgentsList(container, projection, {
         if (text !== null && text !== prevText) node.textContent = text;
         if (visible !== prevVisible) node.hidden = !visible;
     };
+    patchLine('[data-reviewers-said]', projection.reviewers, previous.reviewers, true, true);
     patchLine('[data-review-pool-stays]', projection.above.stays, previous.above.stays);
     patchLine('[data-review-pool-note]', projection.above.note, previous.above.note);
     patchLine('[data-review-pool-history]', null, null, Boolean(projection.above.history), Boolean(previous.above.history));
@@ -273,11 +373,11 @@ export function patchAgentsList(container, projection, {
                 empty.textContent = projection.emptyText;
             }
         } else {
-            list.innerHTML = `<p class="available-subagents-empty">${escapeHtml(projection.emptyText)}</p>`;
+            list.innerHTML = emptyHtml(projection.emptyText);
         }
     } else {
         const wantedRows = new Set(projection.rows.map((item) => item.key));
-        for (const child of [...list.children]) {
+        for (const child of choice ? [] : [...list.children]) {
             if (!wantedRows.has(child.dataset?.subagentRow)) child.remove();
         }
         let rowCursor = list.firstElementChild;
@@ -285,12 +385,12 @@ export function patchAgentsList(container, projection, {
             let node = existingRows.get(item.key);
             if (!node) {
                 const tpl = doc.createElement('template');
-                tpl.innerHTML = listHeadHtml(item, renderRowActions);
+                tpl.innerHTML = listHeadHtml(item);
                 node = tpl.content.firstElementChild;
                 list.insertBefore(node, rowCursor || null);
             } else {
                 const prev = prevRows.get(item.key);
-                if (node !== rowCursor) list.insertBefore(node, rowCursor || null);
+                if (!choice && node !== rowCursor) list.insertBefore(node, rowCursor || null);
                 else rowCursor = node.nextElementSibling;
                 for (const [selector, field] of [
                     ['.settings-head-glyph', 'mark'],
@@ -306,9 +406,141 @@ export function patchAgentsList(container, projection, {
                     const sw = node.querySelector('[data-entry-switch]');
                     if (sw) sw.setAttribute('aria-label', `Available: ${item.facts.name}`);
                 }
+                if (choice && prev?.chosen !== item.chosen) node.querySelector('[data-subagent-field="reviews"]').checked = item.chosen;
             }
         }
         bindNewRows(list);
     }
     return true;
+}
+
+// Whether an agent is chosen: the owner's own press, else the mark it is read with.
+const isChosen = (row, choice) => choice.marks.get(row.subagent_id) ?? row.review_eligible === true;
+
+// An agent of the stored roster is found by its id as the server reads it, spaces around it trimmed, and keeps it as written.
+export const rosterId = (row) => String(row?.subagent_id ?? '').trim();
+
+/** The stored roster as a write goes into it (writeEntry's `list`), once its parser has accepted it: its agents as
+ *  written, each found by `rosterId`, and every other field of the list kept. */
+export function storedRoster(value) {
+    const stored = typeof value === 'string' ? JSON.parse(value) : value;
+    return { list: stored.items, id: rosterId, wrap: (items) => ({ ...stored, items }) };
+}
+
+/** The roster with these agents' Reviewer marks changed (`marks`: agent id → mark) and nothing else: every other field,
+ *  entry and place stays as it was read, and an agent that is gone is not put back. An entry is found by `rosterId` and
+ *  keeps the id as written. A roster that already holds every mark, or holds none of their agents, is returned itself:
+ *  there is nothing to write. */
+export function markReviewers(roster, marks) {
+    let changed = false;
+    const items = roster.items.map((row) => {
+        const on = marks.get(rosterId(row));
+        if (on === undefined || on === (row.review_eligible === true)) return row;
+        changed = true;
+        const { review_eligible: _mark, ...rest } = row;
+        return on ? { ...rest, review_eligible: true } : rest;
+    });
+    return changed ? { ...roster, items } : roster;
+}
+
+/**
+ * Who reviews, chosen for a moment in the Reviewers view (docs/DESIGN.md "List editors"). The choice, `state.choice`,
+ * holds only what the owner pressed (`marks`): changes to a stored roster show through it, but a new suggestion cannot
+ * replace the unsaved offer being chosen. Save writes those marks alone, once, into the list read afresh (`write`: the checker's
+ * transaction with its own questions); one that does not land leaves them where they are. One that lands shows the list
+ * it wrote, or found already holding them (`write` adopts it), until the next read: never the marks over the list on
+ * screen, which may be older. A list that is only suggested (`state.proposed`) is saved by Save as it is chosen, pressed
+ * or not. `first` holds the agents that reviewed when a choice began in this visit: they stand on top, so one taken out
+ * is at hand to be put back.
+ */
+export function createReviewersChoice({ state, host, paint, write, showResult }) {
+    const choice = state.choice = { open: false, saving: false, marks: new Map(), first: new Set(), changes: 0 };
+    const control = (name) => host()?.querySelector?.(`[data-subagent-field="${name}"]`);
+    const focused = () => host()?.ownerDocument?.activeElement;
+    // The bar's height as drawn, written where its level reads it (settings.css): a check the keyboard reaches stops below
+    // the bar's real edge, however its words wrap.
+    let sized = null;  // [bar, its level, the observer]
+    function observeBar(bar) {
+        if (sized?.[0] === bar) return;
+        if (sized) { sized[2].disconnect(); sized[1].style.removeProperty('--agents-choice-h'); }
+        sized = null;
+        const level = bar?.closest?.('.settings-page'), win = bar?.ownerDocument?.defaultView;
+        if (!level?.style || !win?.ResizeObserver) return;
+        const measure = () => level.style.setProperty('--agents-choice-h', `${bar.getBoundingClientRect().height}px`);
+        sized = [bar, level, new win.ResizeObserver(measure)];
+        measure();
+        sized[2].observe(bar);
+    }
+    const setOpen = (open) => {
+        if (open) state.setting.items.filter((row) => row.review_eligible === true).forEach((row) => choice.first.add(row.subagent_id));
+        choice.marks.clear();
+        Object.assign(choice, { open, changes: choice.changes + 1 });
+    };
+    // A pressed button goes with its line. The keyboard goes on from the control that took its place, and the list, short
+    // again, shows its line however far down the long one the press was made.
+    const atRest = (held) => revealNewRow(host()?.querySelector?.('[data-reviewers]'), held ? control('reviewers-edit') : null);
+    function begin({ currentTarget: button }) {
+        const held = focused() === button;
+        setOpen(true);
+        showResult(null);
+        paint();
+        if (held) control('reviewers-cancel')?.focus({ preventScroll: true });
+    }
+    function end({ currentTarget: button }) {
+        if (choice.saving) return;
+        const held = focused() === button;
+        setOpen(false);
+        showResult(null);
+        paint();
+        atRest(held);
+    }
+    function press(check) {
+        const row = state.setting.items.find((item) => item.subagent_id === check.closest('[data-entry-id]').dataset.entryId);
+        const on = Boolean(check.checked);
+        if (!row || choice.saving) { check.checked = !on; return; }  // what is on its way stays what was chosen
+        if (on === (row.review_eligible === true)) choice.marks.delete(row.subagent_id); else choice.marks.set(row.subagent_id, on);
+        choice.changes += 1;
+        if (state.result) showResult(null);  // an edit in the same subject ends the last result
+        paint({ discoveryOnly: true });
+    }
+    // While a Save is on its way its bar and its checks are held (Save busy, Cancel and the checks off), however often they
+    // are drawn (projectAgentsList `saving`); once the answer is in, the controls standing then take presses again.
+    const hold = (on) => {
+        const cancel = control('reviewers-cancel');
+        if (!on) setButtonBusy(control('reviewers-save'), false);  // write() makes the pressed one busy, after its focus
+        if (cancel) cancel.disabled = on;
+        host()?.querySelectorAll?.('[data-subagent-field="reviews"]')?.forEach((check) => { check.disabled = on; });
+    };
+    async function save(event) {
+        if (choice.saving) return;
+        if (!choice.marks.size && !state.proposed) { end(event); return; }
+        const button = event.currentTarget, body = host()?.ownerDocument?.body;
+        const held = focused() === button;
+        choice.saving = true;
+        hold(true);
+        try {
+            // Who reviews reads the roster alone (`dependencies: []`): another agent's Engine saved meanwhile refuses nothing.
+            await write(null, null, { busy: button, dependencies: [], edit: (roster) => markReviewers(roster, choice.marks), settle: () => setOpen(false) });
+        } finally { choice.saving = false; hold(false); }
+        paint();  // the read after a save draws what it left; one that failed leaves that to this
+        if (host()?.isConnected === false) return;  // a level put aside meanwhile is settled above; it takes no scroll or focus
+        if (!choice.open) atRest(held && [body, button].includes(focused()));
+        else if (held && focused() === body) control('reviewers-save')?.focus({ preventScroll: true });  // drawn anew while held
+    }
+    return {
+        /** Whether the choice holds a change that is not saved. */
+        get changed() { return choice.open && choice.marks.size > 0; },
+        bind(container) {
+            for (const [name, act] of [['edit', begin], ['cancel', end], ['save', save]]) control(`reviewers-${name}`)?.addEventListener('click', act);
+            container.querySelectorAll('[data-subagent-field="reviews"]').forEach((check) => check.addEventListener('change', () => press(check)));
+            const bar = container.querySelector?.('.agents-choice');
+            observeBar(bar);
+            // What the keyboard reaches under the bar comes out from under it to its own margin (settings.css), a check with
+            // its whole head, its name with it (the check's own margin clears the check alone); a pointer's press moves no row.
+            if (bar) bar.closest?.('.settings-card')?.addEventListener('focusin', ({ target }) => {
+                if (target.matches?.(':focus-visible') && !bar.contains?.(target)) (target.closest?.('label.settings-head') || target).scrollIntoView?.({ block: 'nearest' });
+            });
+        },
+        dispose() { observeBar(null); },
+    };
 }

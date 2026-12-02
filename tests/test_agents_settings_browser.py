@@ -6,6 +6,11 @@ through the checker's endpoint like every roster write, and after leaving Settin
 and the unsaved description was published by none of them. Then the look: the list and the page at the owner's
 window and at 320 x 640, both themes, with no sideways scroll.
 
+Reviewers is its own scene: who reviews is read there without a switch, and chosen for a moment by native checks whose
+rows are their labels; far down a long list the bar still takes its presses, pinned on the edge it clears, a check the
+keyboard reaches comes out from under it, and Save is one write of the changed marks. The desk in both engines, the
+phone in WebKit.
+
 The roster's server half is a fake here, answering as PINS section 6 pins it (`_meta.tokens`, `if_unchanged`, a
 receipt in `changes`, the `empty_review_pool` refusal): marked LANE A below, to be run against the real endpoint on
 the integrated tree."""
@@ -17,7 +22,8 @@ import json
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests.settings_browser_helpers import go_back, open_entry, open_settings, press_editor_save, settings_page, top_path
+from tests.settings_browser_helpers import (
+    SETTLED, go_back, open_entry, open_settings, press_editor_save, settings_page, top_path)
 from tests.settings_section_helpers import lead_name
 
 subscription_ui = setup_browser.subscription_ui
@@ -58,6 +64,11 @@ LOOK = [
     _session("a09", "codex=gpt-6-terra", "Balanced Codex agent for everyday tasks in projects."),
     _api("a10", "meta/llama-5-405b", "Open weights, for comparisons only.", enabled=False),
 ]
+
+# The Reviewers scene's roster, longer than a screen: six reviewers, one of them switched off.
+POOL = [{**row, "review_eligible": True} if row["subagent_id"] == "a10" else row for row in LOOK] + [
+    _api(f"b{number:02}", f"vendor/model-{number:02}", f"Neutral agent {number} of a list longer than a screen.")
+    for number in range(1, 15)]
 
 
 class RosterServer:
@@ -308,4 +319,301 @@ def test_the_list_and_an_agents_page_keep_their_shape(subscription_ui, width, he
     editor.locator("[data-editor-remove]").scroll_into_view_if_needed()
     _no_sideways_scroll(page, "agents/a05")
     setup_browser.capture(page, name.format("agent-end"))
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+# The choice's bar as a person meets it: whole in the window, clear of the scroller's fade, its buttons under nothing.
+# It pins on the edge it must clear, measured: the floating band's bottom where a band floats over the level, else the
+# fade's end; `edge` is that line, `top` the bar's, both from the level's top.
+BAR = """level => {
+    const bar = level.querySelector('.agents-choice'), box = bar.getBoundingClientRect(), page = level.getBoundingClientRect();
+    const fade = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--edge-length'));
+    const band = document.querySelector('#page-settings > .app-page-header');
+    const floats = band && getComputedStyle(band).position === 'absolute';
+    const takes = (button) => { const at = button.getBoundingClientRect();
+        return button.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)); };
+    return { scrolled: level.scrollTop > 0, clear: box.top - page.top >= fade - 1, inside: box.bottom <= Math.min(page.bottom, innerHeight),
+        top: box.top - page.top, edge: Math.max(fade, floats ? band.getBoundingClientRect().bottom - page.top : 0),
+        height: box.height, pressed: [...bar.querySelectorAll('button')].map(takes) }; }"""
+
+# Where a check that focus reaches stands against the bar: its top, the bar's bottom and its head's top, from the
+# window's top.
+UNDER = """(level, id) => {
+    const head = level.querySelector(`[data-entry-id="${id}"]`), check = head.querySelector('input').getBoundingClientRect();
+    return [check.top, level.querySelector('.agents-choice').getBoundingClientRect().bottom, head.getBoundingClientRect().top]; }"""
+
+
+class Reviewers:
+    """The Reviewers view on `level`: its own controls, its agents and what it says."""
+
+    def __init__(self, level):
+        self.level = level
+
+    def control(self, name):
+        return self.level.locator(f'[data-subagent-field="reviewers-{name}"]')
+
+    def check(self, agent_id):
+        return self.level.locator(f'[data-entry-id="{agent_id}"] [data-subagent-field="reviews"]')
+
+    def ids(self):
+        return self.level.locator("[data-entry-id]").evaluate_all("rows => rows.map((row) => row.dataset.entryId)")
+
+    def said(self):
+        return self.level.locator("[data-reviewers-said]").inner_text().strip()
+
+    def saved(self):
+        """Wait until the choice is closed over the saved reviewers, in whose line the result stands."""
+        self.level.page.wait_for_function("""() => document.querySelector('#page-settings [data-reviewers] [data-entry-result]')
+            ?.textContent.trim() === 'Saved · applies to new tasks'""")
+
+
+@pytest.mark.parametrize("engine,width,height,theme", [("chromium", 1100, 750, "light"), ("webkit", 1100, 750, "dark"),
+                                                       ("webkit", 390, 844, "dark")])
+def test_who_reviews_is_chosen_in_the_list_and_saved_as_one_write(request, monkeypatch, engine, width, height, theme):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["fixture"]["status"]["harnesses"][2]["models"] = [{"id": "grok-4.7-xhigh"}]
+    page, server, level = _agents(ui, POOL, viewport={"width": width, "height": height})
+    page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+    name = f"agents-reviewers-{{}}-{width}x{height}-{theme}"
+    view = Reviewers(level)
+
+    def press(target):
+        target.tap() if width < 720 else target.click()
+
+    # At rest: the marked agents with who takes part, the one that is off named, no switch, one way to change it.
+    press(level.locator('[data-agents-filter="reviewers"]'))
+    reviewers = ["a01", "a02", "a03", "a05", "a06", "a10"]
+    others = [row["subagent_id"] for row in POOL if row["subagent_id"] not in reviewers]
+    assert view.ids() == reviewers and level.locator("[data-entry-switch]").count() == 0
+    assert view.said() == "5 of 6 enabled for review · 1 is Off, so reviews skip it"
+    assert level.locator('[data-entry-id="a10"] .agent-chip').all_inner_texts() == ["Off"]
+    assert level.locator(".agent-chip", has_text="Reviewer").count() == 0
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("rest"))
+
+    # Chosen: every agent once, the reviewers on top; the bar stands where the filters were.
+    press(view.control("edit"))
+    assert view.ids() == reviewers + others and view.said() == "6 chosen"
+    assert level.locator(".agents-choice-rest").inner_text().strip() == "Other agents"
+    assert level.locator("[data-agents-filter]").count() == 0
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("choice"))
+
+    # A press on a row's words, on its check, on its mark, and the Space key are one press of that check each.
+    ticked = True
+    for target in ('.agents-head-use', '[data-subagent-field="reviews"]', '.settings-head-glyph', "Space"):
+        if target == "Space":
+            view.check("a02").focus()
+            page.keyboard.press("Space")
+        else:
+            press(level.locator(f'[data-entry-id="a02"] {target}'))
+        ticked = not ticked
+        assert view.check("a02").is_checked() is ticked, target
+        assert view.said() == ("6 chosen" if ticked else "5 chosen") and top_path(page) == "agents", target
+    press(level.locator('[data-entry-id="a02"] .ui-row-title'))
+    assert not view.check("a02").is_checked() and view.said() == "5 chosen"
+
+    # Far down the list Save and Cancel are whole and take their presses; the list kept its order under every press.
+    level.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    page.evaluate(SETTLED)
+    press(level.locator('[data-entry-id="b14"] .ui-row-title'))
+    assert view.check("b14").is_checked() and view.said() == "6 chosen" and view.ids() == reviewers + others
+    bar = level.evaluate(BAR)
+    assert bar["scrolled"] and bar["clear"] and bar["inside"] and bar["pressed"] == [True, True], bar
+    assert abs(bar["top"] - bar["edge"]) <= 1, f"the bar pins on the edge it must clear, no row showing between: {bar}"
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("choice-end"))
+    # A check that focus reaches under the bar comes out from under it, just past the bar's real edge; the keyboard's
+    # Shift+Tab does the same (Chromium: WebKit's Tab may pass over a check by the system's setting); focus on the bar
+    # moves nothing.
+    def under_the_bar(agent_id):
+        level.evaluate("""(el, id) => { el.scrollTop += el.querySelector(`[data-entry-id="${id}"] input`).getBoundingClientRect().top
+            - el.querySelector('.agents-choice').getBoundingClientRect().top - 4; }""", agent_id)
+        page.evaluate(SETTLED)
+        top, bottom, _head = level.evaluate(UNDER, agent_id)
+        assert top < bottom, "the check is under the bar before focus reaches it"
+
+    def clear_of_the_bar(agent_id, whole=False):
+        page.evaluate(SETTLED)
+        top, bottom, head = level.evaluate(UNDER, agent_id)
+        assert bottom - 1 <= top <= bottom + 72, f"{agent_id}: check at {top}, bar ends at {bottom}"
+        assert not whole or bottom - 1 <= head <= bottom + 24, f"{agent_id}: its head at {head}, bar ends at {bottom}"
+
+    under_the_bar("b03")
+    view.check("b03").evaluate("node => node.focus()")
+    clear_of_the_bar("b03")
+    if engine == "chromium":
+        under_the_bar("b05")
+        view.check("b06").evaluate("node => node.focus({ preventScroll: true })")
+        page.keyboard.press("Shift+Tab")
+        assert page.evaluate("document.activeElement.closest('[data-entry-id]').dataset.entryId") == "b05"
+        clear_of_the_bar("b05", whole=True)
+    setup_browser.capture(page, name.format("choice-focus"))
+    before = level.evaluate("el => el.scrollTop")
+    view.control("save").evaluate("node => node.focus()")
+    page.evaluate(SETTLED)
+    assert level.evaluate("el => el.scrollTop") == before
+    assert server.posts == [], "nothing is written until Save"
+
+    # Meanwhile another window makes a04 a reviewer and rewrites a06: Save writes the two changed marks over that list.
+    server.agent("a04")["review_eligible"] = True
+    server.agent("a06")["recommended_use"] = "Rewritten in another window."
+    server.version += 1
+    expected = []
+    for row in copy.deepcopy(server.roster["items"]):
+        if row["subagent_id"] == "a02":
+            del row["review_eligible"]
+        elif row["subagent_id"] == "b14":
+            row["review_eligible"] = True
+        expected.append(row)
+    level.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    page.evaluate(SETTLED)
+    press(view.control("save"))
+    view.saved()
+    assert [post["settings"][KEY] for post in server.posts] == [{"enabled": True, "items": expected}]
+    assert server.posts[0]["if_unchanged"] == {KEY: "roster@1"} and "allow_empty_review_pool" not in server.posts[0]
+    assert not any(path == "/api/settings" for path, _body in ui["posts"]), "no roster write takes the generic save"
+    stored = ["a01", "a03", "a04", "a05", "a06", "a10", "b14"]
+    assert view.ids() == stored and view.said() == "6 of 7 enabled for review · 1 is Off, so reviews skip it"
+    # The long list is gone; what it came to and the way back in are in view, under nothing.
+    assert view.control("edit").evaluate("""node => { const at = node.getBoundingClientRect();
+        return at.top >= 0 && at.bottom <= innerHeight && node.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)); }""")
+    _no_sideways_scroll(page, "agents")
+    setup_browser.capture(page, name.format("saved"))
+
+    # In the same visit the one taken out is still on top; Cancel writes nothing, and the keyboard goes the same way.
+    press(view.control("edit"))
+    assert view.ids()[:8] == ["a01", "a02", "a03", "a04", "a05", "a06", "a10", "b14"] and not view.check("a02").is_checked()
+    press(view.check("a02"))
+    press(view.control("cancel"))
+    assert view.ids() == stored and len(server.posts) == 1
+    view.control("edit").focus()
+    page.keyboard.press("Enter")
+    assert page.evaluate("document.activeElement.dataset.subagentField") == "reviewers-cancel"
+    page.keyboard.press("Enter")
+    assert page.evaluate("document.activeElement.dataset.subagentField") == "reviewers-edit"
+    assert view.ids() == stored and len(server.posts) == 1
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+def test_reviewer_origin_between_the_bar_and_the_rows_comes_out_from_under_the_bar_for_the_keyboard(request, monkeypatch):
+    """While a migration's receipt stands, Reviewer origin's summary sits between the bar and the rows: Shift+Tab from the
+    first check, with the bar pinned far down a long list, brings it out from under the bar like a check."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
+    ui = request.getfixturevalue("subscription_ui")
+    ui["backend"]["review_pool"] = {"pool": [], "excluded": [], "last_executions": {}, "row_costs": {}, "config_error": "",
+                                    "migration": {"outcome": "factory", "source": "document", "snapshot": "state/review_migrations/1.json"}}
+    page, server, level = _agents(ui, POOL, viewport={"width": 1100, "height": 750})
+    view = Reviewers(level)
+    level.locator('[data-agents-filter="reviewers"]').click()
+    view.control("edit").click()
+    summary = level.locator("[data-review-pool-history] > summary")
+    summary.wait_for(state="visible")
+    level.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    page.evaluate(SETTLED)
+    assert level.evaluate(BAR)["scrolled"], "the bar is pinned far down the list"
+    view.check(view.ids()[0]).evaluate("node => node.focus({ preventScroll: true })")
+    page.keyboard.press("Shift+Tab")
+    page.evaluate(SETTLED)
+    assert page.evaluate("document.activeElement.matches('[data-review-pool-history] > summary')")
+    top, bottom = level.evaluate("""level => [level.querySelector('[data-review-pool-history] > summary').getBoundingClientRect().top,
+        level.querySelector('.agents-choice').getBoundingClientRect().bottom]""")
+    assert bottom - 1 <= top <= bottom + 24, f"the summary at {top}, the bar ends at {bottom}"
+    assert server.posts == [] and not ui["errors"].unexpected(), ui["errors"].report()
+
+
+def test_refused_first_reviewer_save_keeps_subscription_offer_for_retry(subscription_ui, monkeypatch):
+    ui = subscription_ui
+    page = ui["page"]
+    row = _session("subscription", "codex=gpt-test", "Independent review by subscription.", access="readonly")
+    server = RosterServer(ui, [], saved=False)  # GET returns no API/local agents
+    server.serve(page)
+    page.route("**/api/onboarding/subagents/preview", lambda route: route.fulfill(
+        json={"available_subagents": {"enabled": True, "items": [row]}}))
+    write = server.write
+
+    def decline_first(body):
+        if server.posts:
+            return write(body)
+        server.posts.append(copy.deepcopy(body))
+        return 503, {"saved": False, "error": "The settings store is busy."}
+
+    monkeypatch.setattr(server, "write", decline_first)
+    page.goto(ui["url"] + "/#settings")
+    level = open_settings(page, "agents")
+    level.locator('[data-agents-filter="reviewers"]').click()  # awaits the synthetic preview's row
+    view = Reviewers(level)
+    view.control("edit").click()
+    view.check("subscription").check()
+    view.control("save").click()
+    page.wait_for_function("""() => document.querySelector('#page-settings [data-entry-result]')
+        ?.textContent.includes('The settings store is busy.')""")
+    assert view.ids() == ["subscription"] and view.check("subscription").is_checked()
+    assert view.control("save").is_enabled() and view.control("cancel").is_enabled()
+    assert not server.saved and len(server.posts) == 1
+    setup_browser.capture(page, "agents-reviewers-first-save-refused")
+    view.control("save").click()
+    view.saved()
+    assert len(server.posts) == 2 and server.posts[0] == server.posts[1]
+    assert server.saved and server.roster["items"] == [{**row, "review_eligible": True}]
+    assert view.ids() == ["subscription"] and view.said() == "1 of 1 enabled for review"
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+def test_leaving_no_reviewer_on_asks_for_that_save_and_permissions_leads_to_the_first_one(subscription_ui):
+    ui = subscription_ui
+    items = [SCENE[0], SCENE[1], {**SCENE[2], "review_eligible": True, "enabled": False}]
+    page, server, level = _agents(ui, items, viewport={"width": 1100, "height": 750})
+    view = Reviewers(level)
+    dialog = page.locator(".confirm-dialog")
+    level.locator('[data-agents-filter="reviewers"]').click()
+    view.control("edit").click()
+    level.locator('[data-entry-id="reviewer"]').click()
+    assert view.said() == "1 chosen, none on: the main model will review alone"
+
+    # No: the refused body alone was sent, and the choice stands as it was made.
+    view.control("save").click()
+    dialog.wait_for(state="visible")
+    assert ASKS in dialog.inner_text()
+    setup_browser.capture(page, "agents-reviewers-asks-1100x750")
+    dialog.locator("[data-confirm-cancel]").click()
+    page.wait_for_function("""() => { const save = document.querySelector('#page-settings [data-subagent-field="reviewers-save"]');
+        return save && !save.disabled && !document.querySelector('.confirm-dialog'); }""")
+    assert len(server.posts) == 1 and server.roster["items"] == items
+    assert not view.check("reviewer").is_checked() and view.check("scout").is_checked() and not view.check("recheck").is_checked()
+    # Yes: the same body again with the flag; nobody's availability moved.
+    view.control("save").click()
+    dialog.wait_for(state="visible")
+    dialog.locator("[data-confirm-ok]").click()
+    view.saved()
+    assert server.posts[1] == server.posts[0] and server.posts[2] == {**server.posts[1], "allow_empty_review_pool": True}
+    unmarked = {key: value for key, value in items[0].items() if key != "review_eligible"}
+    assert server.roster["items"] == [unmarked, items[1], items[2]] and len(server.posts) == 3
+    alone = "so the main model reviews alone: one model, no second opinion"
+    assert view.said() == f"0 of 1 enabled for review · 1 is Off, {alone}"
+    # Said once, as the warning it is: the line under the rows that says it in the other views stays out of this one.
+    assert level.locator("[data-reviewers-said]").get_attribute("data-tone") == "warn"
+    assert level.locator("[data-review-pool-empty]").is_hidden()
+
+    # Nobody marked at all: the filter stays, and Permissions still leads to choosing the first one.
+    view.control("edit").click()
+    level.locator('[data-entry-id="scout"]').click()
+    view.control("save").click()
+    dialog.wait_for(state="visible")
+    dialog.locator("[data-confirm-ok]").click()
+    view.saved()
+    assert view.said() == f"No agent reviews now, {alone}" and level.locator("[data-entry-id]").count() == 0
+    setup_browser.capture(page, "agents-reviewers-alone-1100x750")
+    open_settings(page, "permissions").locator('[data-setting-row="permissions:reviewers"]').click()
+    level = settings_page(page, "agents")
+    level.locator("[data-reviewers]").wait_for(state="visible")
+    view = Reviewers(level)
+    assert level.locator('[data-agents-filter="reviewers"]').get_attribute("aria-pressed") == "true"
+    view.control("edit").click()
+    level.locator('[data-entry-id="recheck"]').click()
+    view.control("save").click()
+    view.saved()
+    assert view.said() == "1 of 1 enabled for review" and dialog.count() == 0
+    assert server.agent("recheck") == {**items[1], "review_eligible": True}
     assert not ui["errors"].unexpected(), ui["errors"].report()

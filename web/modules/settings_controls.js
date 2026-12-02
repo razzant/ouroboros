@@ -582,11 +582,12 @@ const fifo = (key, run) => {
 /** Send only the recipient answer; the caller receives the server's preview refusal unchanged. */
 export const writeConsent = (body) => fifo(CONFIRMATION_FIELD, () => saveAsApp({ [CONFIRMATION_FIELD]: body?.[CONFIRMATION_FIELD] }));
 
+// A list value as a write reads it: an array or an `items` list, each entry known by its id, slug or name.
 function entryList(document) {
     let parsed = document;
     if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed || 'null'); } catch { return null; } }
     const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : null;
-    return list ? { list, wrap: (next) => (Array.isArray(parsed) ? next : { ...parsed, items: next }) } : null;
+    return list ? { list, id: entryId, wrap: (next) => (Array.isArray(parsed) ? next : { ...parsed, items: next }) } : null;
 }
 const entryId = (entry) => String(entry?.id || entry?.subagent_id || entry?.slug || entry?.name || '');
 
@@ -594,27 +595,42 @@ const entryId = (entry) => String(entry?.id || entry?.subagent_id || entry?.slug
  * Change one entry of a list setting (`MCP_SERVERS`, `OUROBOROS_SUBAGENTS`, ...): a fresh read, the one entry
  * changed (`change`: fields to merge, a function of the entry and observed token, or null to remove it), then that key posted with the
  * read's token as `if_unchanged`. A list that changed meanwhile is refused and never retried here. The
- * `empty_review_pool` refusal asks the owner and repeats the same body with the flag. `shown` is the list on screen
- * for a list never saved, written whole; `checker` is the editor's adapter for a roster change that must go through
- * the Safety checker's transaction: given the body, it answers the server's answer, or null to leave it to the
- * generic save. `companions(fresh)` adds settings to that same transaction, guarded by the same read.
+ * `empty_review_pool` refusal asks the owner and repeats the same body with the flag. `list(value)` is the key's own
+ * reading (`{ list, id, wrap }`: entries as stored, an entry's id as matched, the value around them), null for a value
+ * no write goes into; by default an array or an `items` list. `shown` is the list on screen
+ * (or a function that answers it as it stands when the write runs), written whole only where the read says the key
+ * holds no list yet: an empty value under its own token. A read without the list or its token (cut short, malformed)
+ * proves no such thing and is refused, since the screen's list could undo another window's. `edit(document, fresh)`
+ * changes what no single entry holds (the list's own switch, several entries at once; with `id` null no entry is
+ * looked up), so one value is sent, cached and announced, always under the read's token; one that returns the list it
+ * was given, as read, has nothing to write and posts nothing (`no_changes`); `checker` is the editor's adapter for a
+ * roster change that must go through the Safety checker's transaction: given the body, it answers the server's answer,
+ * or null to leave it to the generic save; its endpoint takes a list without a token, so here none goes without one.
+ * `companions(fresh)` adds settings to that same transaction, guarded by the same read. A write that lands, or finds
+ * its edit made, answers the list it leaves (`list`).
  */
-export function writeEntry(key, id, change, { confirmed = false, ask = openConfirmDialog, name = '', shown = null, checker = null, companions = null } = {}) {
+export function writeEntry(key, id, change, { confirmed = false, ask = openConfirmDialog, name = '', shown = null, checker = null, companions = null, edit = null, list = entryList } = {}) {
     const row = { id: key, keys: [key], name };
     const run = async () => {
-        if (change === null && !confirmed && !(await CONFIRMS.removeEntry(row, null, null, ask))) return unchanged(row);
+        if (change === null && id !== null && !confirmed && !(await CONFIRMS.removeEntry(row, null, null, ask))) return unchanged(row);
         let fresh;
         try { fresh = await readSettings(); } catch (error) { return refusal(row, errorWords(error).text, 'settings_unread'); }
-        const stored = entryList(fresh[key]) || entryList(shown);
-        if (!stored) return refusal(row, 'This list could not be read.', 'settings_unread');
-        const index = stored.list.findIndex((entry) => entryId(entry) === String(id));
-        const before = index < 0 ? null : stored.list[index];
-        if (!before && typeof change !== 'function') return { ...unchanged(row), state: 'changed_elsewhere' };
-        const token = fresh._meta?.tokens?.[key];
-        const after = typeof change === 'function' ? await change(before, token) : change === null ? null : { ...before, ...change };
-        const next = after === null || after === undefined ? stored.list.filter((_, i) => i !== index)
-            : index < 0 ? [...stored.list, after] : stored.list.map((entry, i) => (i === index ? after : entry));
-        const values = { ...companions?.(fresh), [key]: stored.wrap(next) };
+        const read = list(fresh?.[key]), token = fresh?._meta?.tokens?.[key];
+        const unsaved = !read && ['', null].includes(fresh?.[key]) && Boolean(token);
+        const stored = read || (unsaved ? list(typeof shown === 'function' ? shown() : shown) : null);
+        if (!stored || ((edit || checker) && !token)) return refusal(row, 'This list could not be read.', 'settings_unread');
+        let next = stored.list;
+        if (id !== null) {
+            const index = stored.list.findIndex((entry) => stored.id(entry) === String(id));
+            const before = index < 0 ? null : stored.list[index];
+            if (!before && typeof change !== 'function') return { ...unchanged(row), state: 'changed_elsewhere' };
+            const after = typeof change === 'function' ? await change(before, token) : change === null ? null : { ...before, ...change };
+            next = after === null || after === undefined ? stored.list.filter((_, i) => i !== index)
+                : index < 0 ? [...stored.list, after] : stored.list.map((entry, i) => (i === index ? after : entry));
+        }
+        const whole = stored.wrap(next), written = edit ? edit(whole, fresh) : whole;
+        if (edit && read && written === whole) return { ...unchanged(row), code: 'no_changes', list: whole };  // the list holds it already
+        const values = { ...companions?.(fresh), [key]: written };
         const keys = [key, ...Object.keys(values).filter((other) => other !== key)];
         const ifUnchanged = Object.fromEntries(keys.flatMap((name) => {
             const observed = fresh._meta?.tokens?.[name];
@@ -634,13 +650,13 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
             if (!(await CONFIRMS.emptyReviewPool(row, outcome, null, ask))) return unchanged(row);
             outcome = await post({ ...body, allow_empty_review_pool: true });  // the same roster, never a newer one
         }
-        if (outcome.state === 'saved' || outcome.state === 'saved_then_failed') {
-            if (keys.length === 1) patchSettings(row, stored.wrap(next), { ...outcome, new: undefined });
+        if (landed(outcome)) {
+            if (keys.length === 1) patchSettings(row, written, { ...outcome, new: undefined });
             else settingsEpoch += 1;  // the page rereads both keys; do not publish a partial or guessed document
             globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:settings-updated',
                 { detail: { reason: 'entry saved', source: 'settings-row', row: key, keys } }));
         }
-        return outcome;
+        return landed(outcome) || outcome.code === 'no_changes' ? { ...outcome, list: written } : outcome;
     };
     return fifo(key, run);
 }

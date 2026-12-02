@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
+import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -527,6 +527,87 @@ test('writeEntry: the empty-pool refusal asks and repeats the same body with the
     assert.equal(server.posts.length, 2, 'the adapter wrote it, not the generic save');
     assert.equal(carried[0].OUROBOROS_SUBAGENTS.items[0].enabled, false);
     assert.ok(carried[0].if_unchanged.OUROBOROS_SUBAGENTS);
+});
+
+test('writeEntry: an edit of the list names no entry and removes none; only a write through the checker needs the token', async (t) => {
+    const servers = [{ name: '', url: 'http://unnamed' }, { name: 'b', url: 'http://b' }];
+    const { server } = await start(t, [], { values: { MCP_SERVERS: JSON.stringify(servers) } });
+    const asked = [];
+    const ask = async (dialog) => { asked.push(dialog.title); return true; };
+    const added = await writeEntry('MCP_SERVERS', null, null, { ask, edit: (list) => [...list, { name: 'c', url: 'http://c' }] });
+    assert.deepEqual([added.state, added.list, asked], ['saved', [...servers, { name: 'c', url: 'http://c' }], []]);
+    assert.deepEqual(server.posts.at(-1).MCP_SERVERS, added.list, 'the entry without an identity stays, and nothing was asked');
+    // A read whole but without the list's token: a plain list's entry is written as it always was; a roster's, whose
+    // checker's endpoint would take it without one, is not sent at all.
+    const read = server.document;
+    server.document = () => { const doc = read(); delete doc._meta.tokens.MCP_SERVERS; return doc; };
+    const plain = await writeEntry('MCP_SERVERS', 'b', { url: 'http://b2' });
+    assert.deepEqual([plain.state, server.posts.at(-1).if_unchanged], ['saved', undefined]);
+    const checked = [];
+    const guarded = await writeEntry('MCP_SERVERS', 'b', { url: 'http://b3' }, { checker: async ({ body }) => { checked.push(body); return { ok: true }; } });
+    assert.deepEqual([guarded.state, guarded.code, checked, server.posts.length], ['refused', 'settings_unread', [], 2]);
+});
+
+test('writeEntry: an edit of the whole list is one value, sent, cached, announced and repeated with the flag', async (t) => {
+    const key = 'OUROBOROS_SUBAGENTS';
+    const roster = { enabled: true, items: [{ subagent_id: 'a', review: true }, { subagent_id: 'b' }] };
+    const { server, document, window } = await start(t, [], { values: { [key]: JSON.stringify(roster) } });
+    const announced = [], updated = [];
+    document.addEventListener('settings-document:applied', (event) => announced.push(structuredClone(event.detail[key])));
+    window.addEventListener('ouro:settings-updated', () => updated.push(structuredClone(settingsSnapshot()[key])));
+    const written = { enabled: false, items: [{ subagent_id: 'a' }, { subagent_id: 'b', review: true }] };
+    const asked = [], edited = [], carried = [];
+    server.answers.push(() => response({ error: 'No row is marked Reviewer.', saved: false, code: 'empty_review_pool' }, 400));
+    const outcome = await writeEntry(key, null, null, { ask: async (dialog) => { asked.push(dialog.title); return true; },
+        edit: (list, fresh) => { edited.push([list, fresh._meta.tokens[key]]); return written; } });
+    assert.equal(outcome.state, 'saved');
+    assert.deepEqual(edited, [[roster, `${key}@0`]], 'made once, of the list read afresh');
+    assert.deepEqual(server.posts, [{ [key]: written, if_unchanged: { [key]: `${key}@0` } },
+        { [key]: written, if_unchanged: { [key]: `${key}@0` }, allow_empty_review_pool: true }]);
+    assert.deepEqual(asked, ['Save without reviewers?']);
+    // Until a page reads again, the last document is the one that was sent, beside the token it was installed with.
+    assert.deepEqual([settingsSnapshot()[key], settingsSnapshot()._meta.tokens[key]], [written, server.tokens[key]]);
+    assert.deepEqual([announced.at(-1), updated], [written, [written]]);
+    // The editor's adapter is handed that value, never the list before the edit.
+    await writeEntry(key, null, null, { edit: () => roster, checker: async ({ body }) => { carried.push(body[key]); return { ok: true }; } });
+    assert.deepEqual(carried, [roster]);
+    assert.equal(server.posts.length, 2);
+});
+
+test('writeEntry writes the list on screen only where the read says the list was never saved, as the screen holds it then', async (t) => {
+    const key = 'OUROBOROS_SUBAGENTS';
+    const [older, newer] = [[{ subagent_id: 'a' }], [{ subagent_id: 'a' }, { subagent_id: 'b' }]].map((items) => ({ enabled: true, items }));
+    const { server } = await start(t, [], { values: { [key]: '' } });
+    const read = server.document;
+    let screen = older, asked = 0;
+    const shown = () => { asked += 1; return screen; };
+    const edit = (list) => ({ ...list, enabled: false });
+    const write = (single) => (single ? writeEntry(key, 'a', { review: true }, { shown }) : writeEntry(key, null, null, { shown, edit }));
+    // A read that failed says why; one cut short, malformed or without the key's token proves no list unsaved, so
+    // neither one entry nor the whole list is written from the screen.
+    for (const [doc, failed] of [[() => { throw new TypeError('offline'); }, true],
+        [() => { const doc = read(); delete doc[key]; return doc; }], [() => ({ ...read(), [key]: '{"enabled": true, "items": [' })],
+        [() => { const doc = read(); delete doc._meta.tokens[key]; return doc; }], [() => { const doc = read(); delete doc._meta; return doc; }]]) {
+        server.document = doc;
+        for (const single of [true, false]) {
+            const outcome = await write(single);
+            assert.deepEqual([outcome.state, outcome.code], ['refused', 'settings_unread'], String(doc));
+            assert.equal(outcome.message === 'This list could not be read.', !failed, outcome.message);
+        }
+    }
+    // A list read whole without its token cannot take a change of the whole list either.
+    server.document = () => { const doc = read(); doc[key] = JSON.stringify(newer); delete doc._meta.tokens[key]; return doc; };
+    assert.equal((await write(false)).code, 'settings_unread');
+    assert.deepEqual([server.posts.length, asked], [0, 0], 'nothing was sent, and the screen was not even asked');
+    // Read whole: empty under its own token. The screen's list as it stands when the write runs is written, under that token.
+    server.document = read;
+    const pending = write(false);
+    screen = newer;
+    assert.equal((await pending).state, 'saved');
+    assert.deepEqual([server.posts, asked], [[{ [key]: { enabled: false, items: newer.items }, if_unchanged: { [key]: `${key}@0` } }], 1]);
+    // Saved now: what is read is written, and the screen is not asked again.
+    assert.equal((await write(true)).state, 'saved');
+    assert.deepEqual([server.posts[1][key], asked], [{ enabled: false, items: [{ subagent_id: 'a', review: true }, { subagent_id: 'b' }] }, 1]);
 });
 
 test('the rows are data: they survive JSON, ids are unique, and every key has exactly one row', () => {

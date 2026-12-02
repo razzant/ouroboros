@@ -370,8 +370,16 @@ def test_twins_saved_earlier_are_hinted_and_a_switch_elsewhere_is_still_sent(rol
     rows = _configure(ui, 2, marked=(1,))
     rows.append({**rows[0], "subagent_id": "fast-scout_copy_legacy"})
     page = roles.open_agents(ui)
-    # A switch on another agent is one write of its entry: the client refuses nothing for a pair it never touched.
-    _level(page).locator('[data-entry-id="fast-scout_copy_1"] .ui-switch').click()
+    # The twins do not block another row's switch. That row is the last active reviewer.
+    checker = "**/api/owner/safety-model"
+    with page.expect_response(checker) as refused:
+        _level(page).locator('[data-entry-id="fast-scout_copy_1"] .ui-switch').click()
+    assert refused.value.status == 400 and refused.value.json()["code"] == "empty_review_pool"
+    assert ui["settings"]["OUROBOROS_SUBAGENTS"]["items"][1].get("enabled", True) is True
+    with page.expect_response(checker) as confirmed:
+        page.locator(".confirm-dialog [data-confirm-ok]").click()
+    assert confirmed.value.status == 200
+    assert confirmed.value.request.post_data_json == {**refused.value.request.post_data_json, "allow_empty_review_pool": True}
     roles.wait_for_switch(page, "fast-scout_copy_1", False)
     assert [row["subagent_id"] for row in _saved(ui)] == ["fast-scout", "fast-scout_copy_1", "fast-scout_copy_legacy"]
     assert _saved(ui)[1]["enabled"] is False
