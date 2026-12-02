@@ -323,6 +323,17 @@ def test_the_reader_stack_is_one_token_the_reader_and_the_editor_read() -> None:
     assert _code_face_faults({"web/x.css": ":root {\n    --font-mono: 'SF Mono', monospace;\n}\n.a { font: 12px var(--font-mono); }"}) == []
 
 
+def test_the_code_face_reaches_the_system_monospace_on_a_mac() -> None:
+    """Owner decision 02.12.2026: code reads in the system's monospace face on a Mac. A page cannot reach SF Mono by
+    its name, and without a face it can reach a Mac draws the generic monospace, Courier (both engines did), so the
+    token names the system face first (SF Mono in WebKit) and Menlo before the cross-platform fallbacks (Chromium on a
+    Mac); other systems fall through to their own faces as before."""
+    stack = [face.strip().strip("'\"") for face in _root_declarations("web/ui.css")["--font-mono"].split(",")]
+    assert stack[0] == "ui-monospace", stack
+    assert "Menlo" in stack and stack.index("Menlo") < stack.index("monospace"), stack
+    assert stack[-1] == "monospace", stack
+
+
 # ---------------------------------------------------------------------------
 # Focus canon: one ring vocabulary across the whole app (docs/DESIGN.md "Focus")
 # ---------------------------------------------------------------------------
