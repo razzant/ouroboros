@@ -292,7 +292,8 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 _add(record, nodes=_drawn_records(snapshot, gone), events=events, messages=keys)
                 if snapshot.spec.room_lanes and room.get("room_id"):
                     here = str(room["room_id"])
-                    order = [item["pos"] for item in room.get("lane1") or ()] + [
+                    order = [pos for item in room.get("lane1") or ()
+                             for pos in (item.get("positions") or (item["pos"],))] + [
                         pos for item in room.get("lane2") or () for pos in (item.get("pos"), item.get("last_pos"))
                         if isinstance(pos, int)]
                     _add(record, here, spans=runs(order, whole_positions(room, gone)))

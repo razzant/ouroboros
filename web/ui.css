@@ -9,7 +9,6 @@
     --menu-rgb: 17, 18, 19;
     --media-rgb: 9, 9, 10;
     --wizard-panel-rgb: 21, 22, 23;
-    --wizard-rgb: 9, 9, 10;
     --code-bg: #0b0b0c;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     --control-disabled-opacity: 0.55;
@@ -394,7 +393,6 @@
     --menu-rgb: 250, 251, 253;
     --media-rgb: 244, 245, 248;
     --wizard-panel-rgb: 255, 255, 255;
-    --wizard-rgb: 255, 255, 255;
     --code-bg: #f2f4f7;
     --bg-primary: #ffffff;
     --bg-secondary: #f5f6f8;
@@ -678,6 +676,11 @@
 .btn-float:not(:disabled):active { filter: var(--press) var(--press); }
 /* A control inside a row is the small capsule: the row height, a tighter inset, the meta text size. */
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
+/* A capsule holding one shared glyph and no words (the ×, a sheet's or a dialog's way out from its head; the reader's
+   zoom, − and +) is round: as wide as it is tall, the glyph at 16px. Its accessible name says what it does and is also
+   its tooltip. */
+.btn-glyph { --control-pad-x: 0; flex: none; width: var(--control-h); }
+.btn-glyph > svg { display: block; width: var(--space-4); height: var(--space-4); }
 /* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
    tone, which reads on the object's surface in both themes (the capsule surface is that same white in the light one),
    with no shadow of its own. Hover and a press take the plate one quiet step deeper (a press also under a finger,
@@ -958,9 +961,12 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    a part no entry covers is added here with its recipe. The home test (web/tests/ui_primitives.test.js) reads this
    list both ways: what an entry names is selected in this sheet, and every class this sheet selects, and every part
    it draws by an attribute alone, is named by an entry, each part by one entry.
-   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm — a command, a capsule on the
-     rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content and
-     .btn-sm the small capsule in a row. Hover and press change its colour, never its height; focus wears the ring;
+   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm .btn-glyph — a command, a capsule
+     on the rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content,
+     .btn-sm the small capsule in a row and .btn-glyph a round one holding one shared glyph alone (page_icons.js
+     SHELL_ICONS: a sheet's or a dialog's head closes it with the ×, never the word; a Close among a dialog's own
+     actions keeps its word), named by its accessible name, which is also its tooltip. Hover and press change its
+     colour, never its height; focus wears the ring;
      disabled lies flat; one held with its reason stands in a .ui-hint-host. A page sizes it only by a --control-*
      token on a scope (the lock above) and adds no tone or outline.
    - .app-tab .app-tab-pill .active .is-active — a view of one page, in the page's own strip: the chosen tab is the
@@ -992,10 +998,11 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      input (a task list's mark, a share part's own) wears the class too, .is-checked or aria-checked its state.
    - .ui-radio — pick one: the same glyph, always a circle, a dot when chosen. No page sizes, recolours or reshapes
      either.
-   - .ui-switch .ui-switch-track .ui-switch-thumb .is-locked — a change that acts at once: a label around an input
-     with role="switch", then its track and thumb. Green when on; locked or disabled, it loses its colour, never its
-     size; a write in flight is disabled and aria-busy, in its value's colour, dimmed. A page never draws a switch of
-     its own or repaints the track and thumb.
+   - .ui-switch .ui-switch-track .ui-switch-thumb .is-locked .ui-switch-field — a change that acts at once: a label
+     around an input with role="switch", then its track and thumb; .ui-switch-field is the label that holds a switch
+     and its own words. Green when on; locked or disabled, it loses its colour, never its size; a write in flight is
+     disabled and aria-busy, in its value's colour, dimmed. A page never draws a switch of its own or repaints the
+     track and thumb.
    - .ui-action-row .ui-result .ui-result-details — the result of an action: its trigger, then a reserved meta line
      that ui_primitives.js setResult writes (errorWords words a failure, the raw text behind Details). An
      acknowledgement ends by itself; a warning or a failure stays until the next result or an edit in its subject. A
@@ -1908,8 +1915,35 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-switch input[aria-busy="true"] { cursor: progress; }
 .ui-switch input[aria-busy="true"] + .ui-switch-track { opacity: var(--control-disabled-opacity); }
 .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: var(--green); }
+/* Forced colours: the track and thumb are drawn, so they take the system's colours as a drawn box does: off, a Canvas
+   track with a CanvasText edge and thumb; on, a Highlight track with a HighlightText thumb (a write in flight keeps its
+   value's colour); one that cannot be used now, a GrayText edge and thumb. Either position shows on any palette, and
+   the focus ring is the system's too. */
+@media (forced-colors: active) {
+    .ui-switch .ui-switch-track { forced-color-adjust: none; background: Canvas; box-shadow: inset 0 0 0 1px CanvasText; }
+    .ui-switch input:disabled + .ui-switch-track { background: Canvas; }
+    .ui-switch .ui-switch-thumb { background: CanvasText; box-shadow: none; }
+    .ui-switch input:checked + .ui-switch-track { background: Highlight; box-shadow: none; }
+    .ui-switch input:checked + .ui-switch-track .ui-switch-thumb { background: HighlightText; }
+    .ui-switch.is-locked input + .ui-switch-track,
+    .ui-switch input:disabled:not([aria-busy="true"]) + .ui-switch-track { background: Canvas; box-shadow: inset 0 0 0 1px GrayText; }
+    .ui-switch.is-locked input + .ui-switch-track .ui-switch-thumb,
+    .ui-switch input:disabled:not([aria-busy="true"]) + .ui-switch-track .ui-switch-thumb { background: GrayText; }
+    .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: Highlight; }
+    .ui-switch input:focus-visible + .ui-switch-track { outline-color: CanvasText; }
+}
+/* A switch that says its own words beside it (a list's own filter: Official only, Hidden files): one label holds both,
+   so a press on the words turns it too; the words stay quiet, in the secondary ink at the body size. Under a finger the
+   label is the touch minimum tall, so the switch's reach is its own and never covers a neighbour (the filter above a
+   wrapped row). */
+.ui-switch-field { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-body); cursor: pointer; }
+@media (pointer: coarse) {
+    .ui-switch-field { min-height: var(--touch-target-min); }
+}
 .ui-status:empty { display: none; }
-@media (max-width: 640px), (pointer: coarse) {
+/* A field's words follow the pointer, never the window's width: the body size under a mouse in any window, and under
+   a finger the 16px a phone does not zoom into on focus. */
+@media (pointer: coarse) {
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {

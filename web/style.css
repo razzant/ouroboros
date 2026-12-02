@@ -1345,14 +1345,18 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-layout .files-sidebar { --scroll-fade-top-clear: var(--files-band-h, 0px); }
 .files-preview { padding-top: var(--files-band-h); }
 
+/* The filter and the Hidden files switch share a row while the filter keeps room for its words (12.5em of its own
+   type: the placeholder with a search field's padding); a narrower row, or a finger's larger type, puts the switch on
+   the next line rather than cutting the filter's words. */
 .files-toolbar {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     padding: calc(var(--files-band-h, 0px) + 12px) var(--page-header-padding-x) 10px;
     flex-shrink: 0;
 }
 
-.files-toolbar input { flex: 1; min-width: 0; }
+.files-toolbar > input { flex: 1 1 12.5em; min-width: 0; }
 
 .files-browser-header {
     display: flex;
@@ -1431,10 +1435,13 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     border: none;
     background: transparent;
     color: var(--text-primary);
+    /* A row is a button that reads in the reading face at the body size, not the browser's button font. */
+    font: inherit;
+    font-size: var(--type-body);
     border-radius: var(--radius-inner);
     padding: 10px 12px;
     cursor: pointer;
-    text-align: left;
+    text-align: start;
     /* A row is a control: pressing or right-clicking it never selects its name (the preview keeps selection). */
     -webkit-user-select: none;
     user-select: none;
@@ -1452,6 +1459,8 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
 
 /* The selected file keeps its own ink on the accent's faint wash, with no ring (DESIGN principle 4). */
 .files-entry.selected { background: var(--accent-10); }
+/* A hidden (dot) entry follows the folder's own ones (files.js) in the meta ink: there, readable, never in the way. */
+.files-entry[data-hidden-entry] { color: var(--text-meta); }
 
 .files-entry-icon,
 .files-entry-chevron { display: inline-flex; align-items: center; justify-content: center; color: var(--text-secondary); }
@@ -1471,9 +1480,11 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     font-size: var(--type-meta);
 }
 
+/* The page's own sentences in the list and the preview (an empty folder, what Hidden files leaves out, nothing chosen)
+   read in the meta ink: quiet beside the names, still reading contrast (DESIGN principle 5). */
 .files-empty {
     padding: 18px 12px;
-    color: var(--text-muted);
+    color: var(--text-meta);
     font-size: var(--type-body);
 }
 
@@ -1535,8 +1546,11 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     white-space: pre-wrap;
     word-break: break-word;
 }
-/* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. */
+/* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. Nothing
+   chosen, it is the empty pane's one sentence and stands in its middle, where no notice covers it. */
 .files-preview-content > .files-empty { padding: 0; font-family: var(--font-sans); white-space: normal; }
+.files-preview-content:has(> .files-choose) { display: grid; place-items: center; }
+.files-preview-content > .files-choose { text-align: center; }
 
 .files-editor-shell {
     display: flex;
@@ -2028,9 +2042,6 @@ html[data-layout="stack"] .chat-find {
 .chat-find-bar > .chat-find-input:focus { box-shadow: none; }
 .chat-find-input::-webkit-search-cancel-button,
 .chat-find-input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
-@media (pointer: coarse) {
-    .chat-find-bar > .chat-find-input { font-size: var(--type-section); }  /* the size a phone does not zoom into */
-}
 .chat-find-count {
     flex: 0 0 auto;
     color: var(--text-meta);
@@ -5332,12 +5343,14 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 }
 .chat-voice-slot[data-voice-state="permission"] .voice-dot { opacity: 0.4; }
 /* Dictated words whose draft changed meanwhile wait above the composer as a float sheet until the owner puts them in,
-   copies or discards them; the draft below stays as it is. */
+   copies or discards them; the draft below stays as it is. The sheet stands at the composer's end, as ↓ does, in either
+   writing direction, and above Back to reading and ↓ (6) where they meet: it exists only while its choice waits
+   (voice_controls.js), so Insert, Copy and Discard take their own press, and those two take theirs again once it closes. */
 .voice-offer {
     position: absolute;
-    right: 0;
+    inset-inline-end: 0;
     bottom: calc(100% + var(--space-2));
-    z-index: 5;
+    z-index: 7;
     box-sizing: border-box;
     width: min(100%, 420px);
     padding: var(--space-3);
@@ -8173,7 +8186,6 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
-.skills-official-toggle { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-body); cursor: pointer; }
 .skills-list-status:empty { display: none; }
 .skills-list-status { margin-bottom: var(--space-2); }
 /* The organization's required extensions that are not running: one tray above the list, a missing one included. */
@@ -9361,12 +9373,14 @@ html[data-layout="stack"] .chat-toolbar-row {
    row's first control and lands beside the field on its last line, beside "+" (--fold-menu-dy), and the field makes
    room for it on its leading side, where ☰ leads the row in either direction (☰ and the row's 6px padding, then the
    row's gap).
-   data-fold holds from the fold until the row is back, so all of it runs back on the same curve. */
-html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-toolbar-row {
+   data-fold holds from the fold until the row is back, so all of it runs back on the same curve. A short keyboard room
+   docked under a finger folds the line and its capsules the same way; there no ☰ waits in the row (the sidebar stands
+   beside the room) and the field keeps its width. */
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold] .chat-toolbar-row {
     max-height: var(--fold-row-h);
     transition: max-height 300ms var(--ease-sheet), margin-bottom 300ms var(--ease-sheet);
 }
-html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row {
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-folded] .chat-toolbar-row {
     max-height: 0;
     margin-bottom: calc(-1 * var(--composer-wrap-gap, var(--space-2)));
 }
@@ -9376,14 +9390,14 @@ html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-toolbar-row > .compo
 html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
     transform: translateY(var(--fold-menu-dy, 0px));
 }
-html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
     transition: opacity 120ms ease, visibility 0s linear 120ms;
 }
 /* Coming back, the capsules show once their line has opened enough to hold them. */
-html[data-layout="stack"] .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
     transition: opacity 160ms ease 140ms, visibility 0s;
 }
 html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-field {
@@ -9394,10 +9408,11 @@ html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-field {
 }
 /* Each as specific as the motion it stops: the line and the field, ☰, the capsules going and coming back. */
 @media (prefers-reduced-motion: reduce) {
-    html[data-layout="stack"] .chat-input-wrap[data-fold] :is(.chat-toolbar-row, .chat-field),
+    :is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold] .chat-toolbar-row,
+    html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-field,
     html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-toolbar-row > .composer-menu,
-    html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu),
-    html[data-layout="stack"] .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
+    :is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu),
+    :is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
         transition: none;
     }
 }
@@ -9452,7 +9467,8 @@ body.keyboard-open {
     overscroll-behavior: none;
 }
 
-body.keyboard-open #content {
+/* In the stack the room is the whole window, fixed at the visible height. */
+html[data-layout="stack"] body.keyboard-open #content {
     position: fixed;
     inset: 0;
     height: var(--vvh);
@@ -9463,7 +9479,7 @@ body.keyboard-open #content {
     overscroll-behavior: none;
 }
 
-body.keyboard-open #page-chat.active {
+html[data-layout="stack"] body.keyboard-open #page-chat.active {
     position: fixed;
     top: 0;
     left: 0;
@@ -9475,6 +9491,17 @@ body.keyboard-open #page-chat.active {
     z-index: 20;
     overflow: hidden;
     overscroll-behavior: none;
+}
+
+/* Docked under a finger the room is the content column (Main's, or a Project's in its place): the shell's one row is
+   the visible height (#app), so the column and a Project placed over it follow the keyboard. While a keyboard is open
+   outside the sidebar, the sidebar keeps the window's height beside them, not moved, its lower part under the keyboard;
+   without one, or with the keyboard its own (Find a project), it takes the visible height too, its foot and list in reach. */
+html[data-layout="docked"][data-pointer="coarse"] #app {
+    grid-template-rows: minmax(0, 1fr);
+}
+html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open #primary-sidebar:not(:focus-within) {
+    --vvh: 100dvh;
 }
 
 body.keyboard-open :is(#chat-messages, .chat-messages) {
@@ -9578,15 +9605,26 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     inset-inline-start: var(--staged-menu-start, auto);
     bottom: var(--staged-menu-bottom, auto);
 }
+/* A short room's capsule row frames nothing, in either layout (the stack's row never does): ↓ stands against the wrap,
+   or against the area where the wrap scrolls a staged reply and files, as the rules below place it. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-toolbar-row {
+    position: static;
+}
+/* Where that place lies in the bar's band (composer_fold.js data-floats-in-bar: the band between the bar and the composer
+   cannot hold ↓), nothing that floats above the composer is shown, ↓, Back to reading or a dictation's offer: a press
+   there would meet the bar's controls. They come back with the band, or once the keyboard goes down. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room][data-floats-in-bar] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+    visibility: hidden;
+}
 /* ↓, Back to reading and a dictation's offer keep their place against the composer's top whichever box frames them, the
    wrap or the area (above): their own rules' offsets, the area's air and gutters taken off. */
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
     bottom: calc(100% + var(--space-2) - var(--staged-frame-block, 0px));
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { left: var(--staged-frame-inline, 0px); }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { inset-inline-start: var(--staged-frame-inline, 0px); }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer {
-    right: var(--staged-frame-inline, 0px);
+    inset-inline-end: var(--staged-frame-inline, 0px);
     width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
 }
 
@@ -9679,10 +9717,6 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 .nav-projects-find > .nav-find-input:focus { box-shadow: none; }
 .nav-find-input::-webkit-search-cancel-button,
 .nav-find-input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
-/* A finger's field keeps the composer's 16px, the size a phone does not zoom into on focus. */
-@media (pointer: coarse) {
-    .nav-projects-find > .nav-find-input { font-size: var(--type-section); }
-}
 
 .nav-projects-find > .nav-find-clear { flex: 0 0 auto; border-radius: var(--pill-radius); }
 .nav-projects-find > .nav-find-clear[hidden] { display: none; }
@@ -11415,7 +11449,7 @@ html[data-layout="stack"] .project-panel {
 .chat-file-more { color: var(--text-meta); }
 
 /* The file dialog and the document reader (below) are one modal surface; the
-   buttons of both are `.btn.btn-default`. */
+   commands of both are `.btn.btn-default`. */
 .chat-file-dialog,
 .document-reader {
     padding: 0;
@@ -11432,19 +11466,31 @@ html[data-layout="stack"] .project-panel {
 .chat-file-dialog::backdrop,
 .document-reader::backdrop { background: var(--scrim, rgba(0, 0, 0, 0.45)); }
 
-.chat-file-dialog-panel { padding: 18px; }
+/* The file's name and the way out share the head, as a dialog's do (ui.css .ui-modal-head), and its own actions follow;
+   the way out comes after them for the keys, as the reader's does, so the dialog opens on the file's first action. */
+.chat-file-dialog-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "title close" "actions actions";
+    align-items: center;
+    gap: var(--space-4) var(--space-2);
+    padding: 18px;
+}
 
 .chat-file-dialog-title {
-    margin-bottom: 16px;
+    grid-area: title;
     overflow-wrap: anywhere;
     font-weight: 600;
 }
 
 .chat-file-dialog-actions {
+    grid-area: actions;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
 }
+
+.chat-file-dialog-close { grid-area: close; }
 
 /* The player's buttons are the shared small capsule (.btn.btn-default.btn-sm); its speed list is a field and keeps the
    field's hairline. */
@@ -11459,7 +11505,8 @@ html[data-layout="stack"] .project-panel {
 
 /* Delivered-document reader (document_reader.js, DESIGN "Document reading"):
    a modal reading surface over the conversation, a full sheet on a phone. Its
-   chrome is the file dialog's above; its buttons are `.btn.btn-default`. */
+   chrome is the file dialog's above; its commands are `.btn.btn-default`, its
+   way out and zoom marks round glyph capsules (`.btn-glyph`). */
 .chat-file-more.is-read {
     color: var(--accent-light);
     font-size: var(--type-meta);
@@ -11500,7 +11547,17 @@ html[data-layout="stack"] .project-panel {
    title bar band (launcher_window_chrome.py) leaves a press on them to selection. */
 .document-reader-identity { grid-area: identity; min-width: 0; cursor: text; }
 .document-reader-actions { grid-area: actions; }
-.document-reader-close { grid-area: close; }
+/* The way out stands on the line of the controls beside it: under a finger the view strip is the touch minimum tall
+   (ui.css .ui-segment-group), so where the actions keep their place beside it the round × takes that line's middle. */
+.document-reader-close {
+    grid-area: close;
+    margin-block-start: calc((var(--reader-line, var(--control-h)) - var(--control-h)) / 2);
+}
+@media (pointer: coarse) and (min-width: 621px) {
+    .document-reader-head.has-lead:has(.document-reader-views:not([hidden])) {
+        --reader-line: var(--touch-target-min);
+    }
+}
 
 .document-reader-title {
     margin: 0;
@@ -11556,22 +11613,15 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
 }
 
-/* Two groups, the view and the file's own actions (Copy, Open, Download); a row too short for both breaks between
-   them, never inside one while it fits. */
+/* Two groups, the view (the shared strip, ui.css .ui-segment-group) and the file's own actions (Copy, Open, Download);
+   a row too short for both breaks between them, never inside one while it fits. */
 .document-reader-actions,
-.document-reader-views,
 .document-reader-zoom,
 .document-reader-file {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-}
-
-/* The chosen view: the primary ink on a faint crimson wash (no edge: the lock keeps every control's border clear). */
-.document-reader-views .btn[aria-pressed="true"] {
-    color: var(--text-primary);
-    background: var(--accent-12);
 }
 
 /* Opened by a pointer, the focused reading region shows its ring from the first
@@ -11696,16 +11746,24 @@ html[data-layout="stack"] .project-panel {
     inset: 0 0 auto;
     border-bottom: 0;
 }
-/* Its controls stand on the room's colour, which fades into the picture on the shared edge curve. */
+/* Its words and controls stand on the room's colour, whole under the head whatever its height (one row of controls or
+   three), and the colour fades into the picture below it over the one edge: the curve over its length beside a solid
+   part that overlaps it by a pixel, so no seam shows. */
 .document-reader.is-image-scene .document-reader-head::before {
     content: "";
     position: absolute;
-    inset: 0;
+    inset: 0 0 calc(-1 * var(--edge-length));
     z-index: -1;
     pointer-events: none;
     background: var(--bg-primary);
-    -webkit-mask-image: linear-gradient(var(--edge-curve));
-    mask-image: linear-gradient(var(--edge-curve));
+    -webkit-mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    -webkit-mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    -webkit-mask-position: bottom, top;
+    mask-position: bottom, top;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
 }
 
 .document-reader.is-image-scene .document-reader-body.is-image {
@@ -11740,10 +11798,6 @@ html[data-layout="stack"] .project-panel {
 }
 
 .document-reader-image-stage.is-image-panned .document-reader-image { cursor: grabbing; }
-
-.document-reader-zoom .btn {
-    min-width: var(--control-h);
-}
 
 /* [hidden] also removes the scene controls from the dialog focus cycle. */
 .document-reader.is-image-scene.is-scene-chrome-hidden .document-reader-head { display: none; }
@@ -13083,7 +13137,7 @@ html[data-telegram-fullscreen][data-layout="stack"] .nav-drawer-backdrop[hidden]
 html[data-telegram-fullscreen][data-layout="stack"] .nav-drawer-backdrop { left: calc(var(--inset-left) + var(--drawer-w)); }
 /* No shadow falls into that inset: the docked panel's at its left edge (the open drawer's card shadow still applies). */
 html[data-telegram-fullscreen][data-layout="stack"] .project-panel,
-html[data-telegram-fullscreen] body.keyboard-open :is(#content, #page-chat.active) {
+html[data-telegram-fullscreen][data-layout="stack"] body.keyboard-open :is(#content, #page-chat.active) {
     left: var(--inset-left);
     right: var(--inset-right);
     width: auto;

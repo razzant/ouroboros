@@ -14,9 +14,13 @@ const FILE_ICON = strokeIcon('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12
 const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : FILE_ICON}</span>`;
 const metaLine = (...parts) => parts.filter(Boolean).join(' · ');
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
+// A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
+const hiddenEntry = (entry) => entry.name.startsWith('.');
 
-// The preview's own sentences are prose in the reading face; a file's text keeps the code face (style.css).
+// The preview's own sentences are prose in the reading face; a file's text keeps the code face (style.css). Nothing
+// chosen, the empty pane's one sentence stands in its middle, where no notice covers it.
 const previewNote = (text) => Object.assign(document.createElement('p'), { className: 'files-empty', textContent: text });
+const chooseNote = () => Object.assign(previewNote(CHOOSE_A_FILE), { className: 'files-empty files-choose' });
 
 export function filesPageTemplate() {
     return `
@@ -38,6 +42,7 @@ export function filesPageTemplate() {
             <section class="files-sidebar scroll-fade-y">
                 <div class="files-toolbar">
                     <input id="files-search" class="ui-control" name="files-filter" type="search" aria-label="Filter current folder" placeholder="Filter current folder...">
+                    <label class="ui-switch-field"><span class="ui-switch"><input type="checkbox" role="switch" id="files-hidden" checked><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></span><span>Hidden files</span></label>
                 </div>
                 <div id="files-list" class="files-list" tabindex="0" aria-label="Files in current folder"></div>
             </section>
@@ -55,7 +60,7 @@ export function filesPageTemplate() {
                     </div>
                 </div>
                 <div id="files-preview-status" class="ui-status files-preview-status" role="status" aria-live="polite" hidden></div>
-                <div id="files-preview-content" class="files-preview-content scroll-fade-y"><p class="files-empty">${CHOOSE_A_FILE}</p></div>
+                <div id="files-preview-content" class="files-preview-content scroll-fade-y"><p class="files-empty files-choose">${CHOOSE_A_FILE}</p></div>
             </section>
             <div class="files-drop-overlay" aria-hidden="true">
                 <div class="files-drop-card">Drop files to upload into the current folder</div>
@@ -127,6 +132,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         selectedPath: '',
         selectedType: '',
         filter: '',
+        showHidden: true,
+        listing: null,  // the host's last answer: the filter it matched and whether its cap cut the list
         rootPath: '',
         dragDepth: 0,
         contextPath: '',
@@ -145,6 +152,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     };
     let viewRequest = 0;
     let draftRevision = 0;
+    let reading = 0;  // the folder read out now (its request): while still the current one, its answer meets a filter typed
 
     // A page too narrow for both (style.css, the `files` container) shows the folder's list first and the chosen file
     // once one is chosen, never both: `data-files-view` says which. Back to folder returns to the list and keeps an
@@ -241,10 +249,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             : 'Paste';
     }
 
-    function setPreview({ path, meta, html, node, readOnly = false }) {
+    function setPreview({ path, meta, html, node, readOnly = false, keepStatus = false }) {
         previewFade();
         previewFade = bindScrollFade(previewContentEl, readOnly ? { region: 'File contents' } : undefined);
-        showStatus('');
+        if (!keepStatus) showStatus('');
         previewPathEl.textContent = path || '';
         previewMetaEl.textContent = meta || '';
         // Nothing chosen: the header has nothing to say and takes no room.
@@ -363,10 +371,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         contextMenuBinding?.close(options);
     }
 
-    function filteredEntries() {
+    // The entries the filter matches: the folder's own first, then the hidden ones, each in the host's order.
+    function filteredEntries(withHidden = state.showHidden) {
         const needle = state.filter.trim().toLowerCase();
-        if (!needle) return state.entries;
-        return state.entries.filter((entry) => entry.name.toLowerCase().includes(needle));
+        const matching = needle ? state.entries.filter((entry) => entry.name.toLowerCase().includes(needle)) : state.entries;
+        return [...matching.filter((entry) => !hiddenEntry(entry)), ...(withHidden ? matching.filter(hiddenEntry) : [])];
     }
 
     function renderBreadcrumb(items) {
@@ -407,24 +416,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (state.editorIsNew) listEl.appendChild(draftRow());
         unsavedMark = unsavedPath();
         const entries = filteredEntries();
-        const listEntries = [];
-        if (state.parentPath && state.path !== '.') {
-            listEntries.push({
-                name: '..',
-                path: state.parentPath,
-                type: 'dir',
-                isParentLink: true,
-            });
-        }
-        listEntries.push(...entries);
-
-        if (!listEntries.length) {
-            const empty = document.createElement('div');
-            empty.className = 'files-empty';
-            empty.textContent = state.filter ? 'No matches in this folder.' : 'Folder is empty.';
-            listEl.appendChild(empty);
-            return;
-        }
+        const parent = state.parentPath && state.path !== '.' ? [{ name: '..', path: state.parentPath, type: 'dir', isParentLink: true }] : [];
+        const listEntries = [...parent, ...entries];
 
         listEntries.forEach((entry) => {
             const button = document.createElement('button');
@@ -437,6 +430,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             button.className = `files-entry ${entry.isParentLink ? 'parent-link' : ''} ${selected ? 'selected' : ''}`;
             if (!entry.isParentLink) button.dataset.path = entry.path;
             button.toggleAttribute('data-unsaved', Boolean(unsavedMark) && entry.path === unsavedMark);
+            button.toggleAttribute('data-hidden-entry', !entry.isParentLink && hiddenEntry(entry));
             const file = entry.type === 'file';
             const chevron = entry.type === 'dir' && !entry.isParentLink
                 ? `<span class="files-entry-chevron" aria-hidden="true">${SHELL_ICONS.chevron}</span>` : '';
@@ -473,6 +467,15 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             });
             listEl.appendChild(button);
         });
+        // Nothing to list, under the way up when there is one: what Hidden files leaves out is said, never an empty folder.
+        // Before any folder was listed (its first read failed, which the status says) the list concludes nothing.
+        if (entries.length || !state.listing) return;
+        const hidden = !state.showHidden && filteredEntries(true).length > 0;
+        const empty = document.createElement('div');
+        empty.className = 'files-empty';
+        empty.textContent = hidden ? (state.filter ? 'Only hidden files match.' : 'Only hidden files here.')
+            : state.filter ? 'No matches in this folder.' : 'Folder is empty.';
+        listEl.appendChild(empty);
     }
 
     // The list's place survives the file shown in front of it: a list out of sight forgets its scroll.
@@ -544,17 +547,18 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (request !== viewRequest) return;
         const revision = draftRevision;
         hideContextMenu();
-        const params = new URLSearchParams();
-        if (options.useBackendDefault !== true) {
-            params.set('path', path);
-        }
-        const query = params.toString();
-        const data = await fetchJson(`/api/files/list${query ? `?${query}` : ''}`);
+        const filter = state.filter.trim();  // matched by the host before its cap: a folder longer than its list is searched whole
+        const query = String(new URLSearchParams({ ...(options.useBackendDefault === true ? {} : { path }), ...(filter ? { filter } : {}) }));
+        reading = request;
+        const data = await fetchJson(`/api/files/list${query && `?${query}`}`).finally(() => { if (reading === request) reading = 0; });
         if (request !== viewRequest) return;
         if (!preserveEditor && revision !== draftRevision) {
             showStatus('New edits kept. Choose the folder again when ready to leave.');
             return;
         }
+        // An answer holding part of the folder answers only the filter it was asked with: typed on meanwhile, it never
+        // paints the list or its sentence, and the same folder is read again with the filter as it is now.
+        if (filter !== state.filter.trim() && (filter || data.truncated)) return loadDirectory(path, { ...options, skipLeaveCheck: true });
 
         if (!options.keepStatus) showStatus('');
         if (!preserveEditor) {
@@ -568,6 +572,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         state.path = data.path || '.';
         state.parentPath = data.parent_path || '.';
         state.entries = Array.isArray(data.entries) ? data.entries : [];
+        state.listing = { filter: data.filter || '', cut: Boolean(data.truncated) };
         renderBreadcrumb(Array.isArray(data.breadcrumb) ? data.breadcrumb : []);
         renderList();
 
@@ -575,7 +580,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             setPreview({
                 path: '',
                 meta: data.truncated ? 'Only part of this folder is listed.' : '',
-                node: previewNote(CHOOSE_A_FILE),
+                node: chooseNote(), keepStatus: options.keepStatus,
             });
         }
     }
@@ -647,20 +652,12 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('file', previewEl);
     }
 
-    function filenameFromPath(path) {
-        return String(path || '').split('/').filter(Boolean).pop() || 'download';
-    }
-
     async function downloadFile(path, { openExternal = false } = {}) {
         if (!path) return;
-        const params = new URLSearchParams({ path });
-        const url = `/api/files/download?${params.toString()}`;
-        const filename = filenameFromPath(path);
+        const url = `/api/files/download?${new URLSearchParams({ path })}`;
+        const filename = path.split('/').filter(Boolean).pop() || 'download';
         const result = await downloadViaHostBridge(url, filename, { openExternal });
-        if (result.native) {
-            showStatus(openExternal ? `Opened ${filename} externally.` : `${filename} saved to ${result.path || 'Downloads'}.`, 'success');
-            return;
-        }
+        if (result.native) showStatus(openExternal ? `Opened ${filename} externally.` : `${filename} saved to ${result.path || 'Downloads'}.`, 'success');
     }
 
     async function createDirectory() {
@@ -827,16 +824,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (state.editorDirty && !options.force) return;
         hideContextMenu();
         viewRequest += 1;
-        state.selectedPath = '';
-        state.selectedType = 'file';
-        state.editorPath = '';
-        state.editorOriginalFilename = '';
-        state.editorOriginal = '';
-        state.editorValue = '';
-        state.editorDirty = true;
-        state.editorWritable = true;
-        state.editorIsNew = true;
-        state.editorFilename = '';
+        resetEditorState();  // an empty editor, then what makes it a new file's draft
+        Object.assign(state, { selectedPath: '', selectedType: 'file', editorDirty: true, editorWritable: true, editorIsNew: true });
         renderList();
         updateEditorActions();
         setPreview({
@@ -847,8 +836,16 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showPane('file', previewContentEl.querySelector('.files-editor-name'));
     }
 
+    // A list the host cut at its cap or filtered itself holds part of the folder: the host filters it again (the current read,
+    // if out, does so when it answers, so a folder being opened stays the one opened; one a file opened since was dropped,
+    // so the filter is read now); a whole list is filtered here.
     searchEl.addEventListener('input', () => {
         state.filter = searchEl.value || '';
+        if (!state.listing?.cut && !state.listing?.filter) renderList();
+        else if (reading !== viewRequest) loadDirectory(state.path, { keepStatus: true }).catch(showError);
+    });
+    page.querySelector('#files-hidden').addEventListener('change', (event) => {
+        state.showHidden = event.target.checked;
         renderList();
     });
 
@@ -868,7 +865,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         state.selectedType = 'dir';
         resetEditorState();
         renderList();
-        setPreview({ path: '', meta: '', node: previewNote(CHOOSE_A_FILE) });
+        setPreview({ path: '', meta: '', node: chooseNote() });
         showPane('list', listEl);
     });
 

@@ -1,7 +1,7 @@
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { tr, fmt } from './i18n.js';
 import { hostRowDisplayText } from './host_notice_text.js';
-import { strokeIcon } from './page_icons.js';
+import { SHELL_ICONS, strokeIcon } from './page_icons.js';
 import { disposeNotices, showToast } from './toast.js';
 import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, normalizeTone, openViaHostBridge, openWithNotice, shellBridgeApi } from './ui_helpers.js';
 import { MAX_LINK_ACTIONS } from './api_types.js';
@@ -543,8 +543,8 @@ export function createChatMedia({
                 <div class="chat-file-dialog-actions">
                     <button type="button" class="btn btn-default" data-file-action="open">Open</button>
                     <button type="button" class="btn btn-default" data-file-action="download">Download</button>
-                    <button type="button" class="btn btn-default" data-file-action="close">Close</button>
                 </div>
+                <button type="button" class="btn btn-default btn-glyph chat-file-dialog-close" data-file-action="close" aria-label="Close" title="Close">${SHELL_ICONS.close}</button>
             </form>`;
         document.body.appendChild(fileDialog);
         listen(fileDialog.querySelector('[data-file-action="close"]'), 'click', closeFileDialog);

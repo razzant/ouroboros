@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests.ui_way_out import assert_shared_close
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -209,6 +210,7 @@ def test_share_shows_exactly_what_leaves_and_passes_it_on_by_the_ways_this_devic
     share.click()
     sheet = page.locator(".message-share[open]")
     sheet.wait_for()
+    assert_shared_close(sheet, "[data-share-action='close']", "Close sharing")  # its way out (#4373 item 7)
     assert sheet.locator("[data-share-format='text']").get_attribute("aria-pressed") == "true"
     assert sheet_text(page) == TEXT
     assert "Which way" not in sheet.inner_text(), "the question stays in the chat"
