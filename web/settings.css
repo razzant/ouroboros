@@ -1132,6 +1132,9 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
    empty third line under them (the narrow rules below keep its minimum on its two lines). */
 .settings-row[data-no-actions] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "words" "meta"; }
 .settings-row[data-no-actions] > .ui-row-actions { display: none; }
+/* There the row's fact is its only way to change the size, said as the owner chose (27.11.2026): body type in the
+   secondary ink, a little under the caption. Beside a slider the screen's range stays the quiet status of the row's line. */
+.settings-row[data-no-actions] > .ui-row-meta > .settings-row-fact { margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--type-body); line-height: var(--line-body); }
 @container (max-width: 36rem) {
     .settings-row[data-wide]:not([data-no-actions])::before { grid-row: 1 / 4; }
     .settings-row[data-wide] > :is(.ui-row-title, .ui-row-meta, .ui-row-actions) { grid-column: 1 / -1; }

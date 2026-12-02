@@ -58,6 +58,19 @@ FACTS = """() => {
 }"""
 
 
+# The note's type and ink beside the caption's and the owner's chosen variant's (body size, its line height, the
+# secondary ink), each resolved inside the Size row's own line.
+LOOKS = """() => {
+    const row = document.querySelector('[data-setting-row="appearance:size"]'), meta = row.querySelector('.ui-row-meta');
+    const look = (el) => { const style = getComputedStyle(el); return [style.fontSize, style.lineHeight, style.color]; };
+    const probe = meta.appendChild(document.createElement('span'));
+    probe.style.cssText = 'font-size: var(--type-body); line-height: var(--line-body); color: var(--text-secondary)';
+    const body = look(probe);
+    probe.remove();
+    return {note: look(row.querySelector('[data-interface-size-note]')), caption: look(row.querySelector('[data-setting-meta]')), body};
+}"""
+
+
 def _appearance(page):
     open_nav(page, 'settings')
     open_settings(page, 'appearance')
@@ -99,6 +112,9 @@ def test_a_browser_keeps_its_own_zoom_and_the_control_names_its_keys(size_ui):
         assert facts['notes'] == 1 and facts['noteInRow'] and facts['wordsShort'] <= 1, facts
         assert facts['tracks'] == 2 and abs(facts['insets'][0] - facts['insets'][1]) <= 1, facts
         assert (facts['noteBelow'], facts['languageBelow']) == (True, True), facts
+        # With no slider the keys are the row's only way to change the size: the owner's chosen body type and ink.
+        looks = page.evaluate(LOOKS)
+        assert looks['note'] == looks['body'] != looks['caption'], looks
         setup_browser.capture(page, f"size-row-browser-{size_ui['engine']}")
         page.set_viewport_size({'width': 1700, 'height': 860})
         rest(page)
@@ -120,8 +136,11 @@ def test_the_desktop_app_slider_and_keys_set_the_windows_own_size(size_ui):
         facts = page.evaluate(FACTS)
         assert facts['min'] == '50' and facts['max'] == '200' and facts['value'] == '100', facts
         assert 'For this window' in facts['note'], facts
-        # The window's own slider stays in the Size row, and the note stands in the same row (once) after its line.
+        # The window's own slider stays in the Size row, and the note stands in the same row (once) after its line,
+        # the quiet status of that line.
         assert facts['notes'] == 1 and facts['noteInRow'] and facts['sliderInRow'], facts
+        looks = page.evaluate(LOOKS)
+        assert looks['note'] == looks['caption'] != looks['body'], looks
         setup_browser.capture(page, f"size-row-app-{size_ui['engine']}")
         _slide_to(page, 80)
         page.wait_for_function("window.__sizes.length === 1")
@@ -222,6 +241,9 @@ def test_window_capability_facts_survive_the_real_settings_flow(subscription_ui,
         facts = page.evaluate(FACTS)
         assert facts['note'].startswith(expected[mode]), facts
         assert facts['rowHidden'] == (mode != 'supported'), facts
+        # Without the slider the note says how size works here in the owner's chosen body type; beside it, quietly.
+        looks = page.evaluate(LOOKS)
+        assert looks['note'] == looks['caption' if mode == 'supported' else 'body'], (mode, looks)
         assert not any(word in facts['note'].lower() for word in ('update', 'restart', 'reinstall')), facts
         assert page.locator('[data-interface-size] a').count() == 0
         setup_browser.capture(page, f'window-facts-{mode}-{theme}')
