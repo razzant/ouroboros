@@ -1,7 +1,7 @@
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { tr, fmt } from './i18n.js';
 import { hostRowDisplayText } from './host_notice_text.js';
-import { strokeIcon } from './page_icons.js';
+import { AWAY_ICON, SHELL_ICONS, fileIcon, fluentIcon } from './page_icons.js';
 import { disposeNotices, showToast } from './toast.js';
 import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, normalizeTone, openViaHostBridge, openWithNotice, shellBridgeApi } from './ui_helpers.js';
 import { MAX_LINK_ACTIONS } from './api_types.js';
@@ -15,16 +15,15 @@ import { createChatCards } from './chat_cards.js';
 import { recordCardSource } from './message_actions.js';
 import { artifactNameText } from './result_files.js';
 
-// Player controls draw the house stroke vectors; each button's aria-label names its
+// Player controls draw the set's Regular action glyphs; each button's aria-label names its
 // current action and is rewritten with the icon whenever the state flips.
-const SPEAKER_PATH = '<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"></path>';
-const MEDIA_ICONS = {
-    play: strokeIcon('<polygon points="6 3 20 12 6 21 6 3"></polygon>', 16),
-    pause: strokeIcon('<rect x="14" y="4" width="4" height="16" rx="1"></rect><rect x="6" y="4" width="4" height="16" rx="1"></rect>', 16),
-    volume: strokeIcon(`${SPEAKER_PATH}<path d="M16 9a5 5 0 0 1 0 6"></path><path d="M19.364 18.364a9 9 0 0 0 0-12.728"></path>`, 16),
-    muted: strokeIcon(`${SPEAKER_PATH}<line x1="22" x2="16" y1="9" y2="15"></line><line x1="16" x2="22" y1="9" y2="15"></line>`, 16),
-    fullscreen: strokeIcon('<path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path>', 16),
-};
+const MEDIA_ICONS = Object.fromEntries(Object.entries({
+    play: 'play', pause: 'pause', volume: 'speaker-2', muted: 'speaker-mute', fullscreen: 'full-screen-maximize',
+    // Repeat plays this clip once more from its start (requestPlay(true)): the one turn back, never a looping mark.
+    repeat: 'arrow-clockwise', download: 'arrow-download',
+}).map(([action, name]) => [action, fluentIcon(name, 16, 'regular')]));
+// A file card's "more" mark and the photo's actions: the shell's More at their size.
+const MORE_MARK = fluentIcon('more-horizontal', 16, 'regular');
 
 const MIME_RE = /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/;
 const BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
@@ -144,7 +143,7 @@ export function linksMessageHtml(msg) {
         const place = signInPlace(item?.place);  // a place inside Ouroboros: the skill's sign-in, never an address
         if (label && !url && place) return `<a class="chat-link-button" href="#skills" data-sign-in-place="${escapeHtmlAttr(place.skill)}" data-sign-in-service="${escapeHtmlAttr(place.service)}">${escapeHtml(label)}</a>`;
         return url && label
-            ? `<a class="chat-link-button" href="${escapeHtmlAttr(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}<span aria-hidden="true">↗</span></a>`
+            ? `<a class="chat-link-button" href="${escapeHtmlAttr(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}<span aria-hidden="true">${AWAY_ICON}</span></a>`
             : '';
     }).filter(Boolean).slice(0, MAX_LINK_ACTIONS);
     if (!rows.length) return '';
@@ -717,7 +716,7 @@ export function createChatMedia({
             <select class="chat-media-rate-menu" aria-label="${escapeHtmlAttr(tr('media.playback_speed', 'Playback speed'))}">
                 ${SPEEDS.map((rate) => `<option value="${rate}">×${rate}</option>`).join('')}
             </select>
-            <button type="button" class="btn btn-default btn-sm" data-media-action="repeat" aria-label="${escapeHtmlAttr(tr('media.repeat', 'Repeat'))}">↻</button>
+            <button type="button" class="btn btn-default btn-sm" data-media-action="repeat" aria-label="${escapeHtmlAttr(tr('media.repeat', 'Repeat'))}">${MEDIA_ICONS.repeat}</button>
             <button type="button" class="btn btn-default btn-sm" data-media-action="mute" aria-label="${escapeHtmlAttr(tr('media.mute', 'Mute'))}">${MEDIA_ICONS.volume}</button>
             <button type="button" class="btn btn-default btn-sm" data-media-action="fullscreen" aria-label="${escapeHtmlAttr(tr('media.enter_fullscreen', 'Enter fullscreen'))}">${MEDIA_ICONS.fullscreen}</button>`;
         return `<div class="chat-media-player${audio ? ' is-audio' : ''}">
@@ -728,14 +727,14 @@ export function createChatMedia({
                 <input class="chat-media-progress" type="range" min="0" max="100" value="0" step="0.1" aria-label="${escapeHtmlAttr(tr('media.progress', 'Media progress'))}">
                 <span class="chat-media-time">0:00 / 0:00</span>
                 ${videoControls}
-                <button type="button" class="btn btn-default btn-sm" data-media-action="download" aria-label="${escapeHtmlAttr(tr('media.download_media', 'Download media'))}">↓</button>
+                <button type="button" class="btn btn-default btn-sm" data-media-action="download" aria-label="${escapeHtmlAttr(tr('media.download_media', 'Download media'))}">${MEDIA_ICONS.download}</button>
             </div>
         </div>`;
     }
 
     function photoActionsHtml() {
         return `<details class="chat-photo-actions">
-            <summary class="btn btn-float btn-sm" aria-label="${escapeHtmlAttr(tr('media.photo_actions', 'Photo actions'))}" aria-haspopup="menu" aria-expanded="false">•••</summary>
+            <summary class="btn btn-float btn-sm" aria-label="${escapeHtmlAttr(tr('media.photo_actions', 'Photo actions'))}" aria-haspopup="menu" aria-expanded="false">${MORE_MARK}</summary>
             <div class="chat-photo-menu ui-popup" role="menu" aria-label="${escapeHtmlAttr(tr('media.photo_actions', 'Photo actions'))}" hidden>
                 <button type="button" role="menuitem" data-photo-action="view">${escapeHtml(tr('media.view', 'View'))}</button>
                 <button type="button" role="menuitem" data-photo-action="open">${escapeHtml(tr('media.open_in_new_tab', 'Open in new tab'))}</button>
@@ -858,14 +857,14 @@ export function createChatMedia({
         const meta = [fileExtension(fullName), humanSize(size)].filter(Boolean).join(' · ');
         // Only the delivered copy opens in the reader (a raster image too); any other address keeps the file dialog.
         const readable = source.reader ? documentReaderKind(fullName, mime) : '';
-        const more = readable ? readLabelHtml(readable) : '<span class="chat-file-more" aria-hidden="true">•••</span>';
+        const more = readable ? readLabelHtml(readable) : `<span class="chat-file-more" aria-hidden="true">${MORE_MARK}</span>`;
         let content;
         if (mime.startsWith('audio/') && source.src) {
             content = playerHtml({ audio: true, src: source.src, title: filename });
         } else {
             const preview = mime.startsWith('image/') && source.src
                 ? `<img class="chat-file-thumb" src="${escapeHtmlAttr(source.src)}" alt="">`
-                : '<span class="chat-file-glyph" aria-hidden="true">▤</span>';
+                : `<span class="chat-file-glyph" aria-hidden="true">${fileIcon(24)}</span>`;
             content = `<button type="button" class="btn btn-default chat-file-card" aria-haspopup="dialog" ${source.src ? '' : 'disabled'}>
                 ${preview}
                 <span class="chat-file-copy">
@@ -998,21 +997,13 @@ export function createChatMedia({
         return true;
     }
 
-    // D12: the standard "two squares" copy icon, always visible on the bubble.
-    // Explicit closing tags (no self-closing) keep lightweight DOM stubs happy.
-    const COPY_ICON_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none"'
-        + ' stroke="currentColor" stroke-width="1.5" stroke-linecap="round"'
-        + ' stroke-linejoin="round" aria-hidden="true">'
-        + '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"></rect>'
-        + '<path d="M10.5 2.5h-6a2 2 0 0 0-2 2v6"></path></svg>';
-
     function attachCopyControl(bubble, rawText) {
         const words = () => String((typeof rawText === 'function' ? rawText() : rawText) || '');
         if (!bubble || !words()) return null;
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'chat-message-copy ui-hit-area';
-        button.innerHTML = COPY_ICON_SVG;
+        button.innerHTML = SHELL_ICONS.copy;
         button.title = tr('code.copy', 'Copy');
         button.setAttribute('aria-label', tr('media.copy_message', 'Copy message'));
         listen(button, 'click', async () => {
@@ -1023,11 +1014,12 @@ export function createChatMedia({
             } catch {
                 ok = false;
             }
-            button.textContent = ok ? '✓' : '✗';
+            // The brief outcome keeps Copy's size and set: a tick for copied, the cross for failed, then Copy again.
+            button.innerHTML = fluentIcon(ok ? 'checkmark' : 'dismiss', 14, 'regular');
             button.title = ok ? tr('media.message_copied', 'Message copied') : tr('media.copy_failed', 'Copy failed');
             button.setAttribute('aria-label', ok ? tr('media.message_copied', 'Message copied') : tr('media.copy_failed', 'Copy failed'));
             later(() => {
-                button.innerHTML = COPY_ICON_SVG;
+                button.innerHTML = SHELL_ICONS.copy;
                 button.title = tr('code.copy', 'Copy');
                 button.setAttribute('aria-label', tr('media.copy_message', 'Copy message'));
             }, 1500, button);

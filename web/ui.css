@@ -95,10 +95,10 @@
     --chart-series-2: #60a5fa;
     --chart-series-3: #3fdca3;
     --chart-series-4: #fbbf24;
-    /* The native select arrow is a data-URI, so its stroke cannot read a token
-       at paint time; the whole image is the token instead. Painting a near-white
+    /* The native select arrow is a data-URI (the set's chevron-down, fluent_glyphs.js), so its fill cannot read a
+       token at paint time; the whole image is the token instead. Painting a near-white
        arrow on the light surface is what made the arrows look washed out. */
-    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Cpath d='M3 5l4 4 4-4' fill='none' stroke='%23efeff2' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 20 20'%3E%3Cpath d='M15.854 7.646a.5.5 0 0 1 .001.707l-5.465 5.484a.55.55 0 0 1-.78 0L4.147 8.353a.5.5 0 1 1 .708-.706L10 12.812l5.147-5.165a.5.5 0 0 1 .707-.001' fill='%23efeff2'/%3E%3C/svg%3E");
     --diagram-font: Inter, system-ui, sans-serif;
     --diagram-bg: #131415;
     --diagram-primary: #212223;
@@ -421,7 +421,7 @@
     --chart-series-2: #2c68d0;
     --chart-series-3: #1e9c76;
     --chart-series-4: #bd6a00;
-    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Cpath d='M3 5l4 4 4-4' fill='none' stroke='%2320232b' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 20 20'%3E%3Cpath d='M15.854 7.646a.5.5 0 0 1 .001.707l-5.465 5.484a.55.55 0 0 1-.78 0L4.147 8.353a.5.5 0 1 1 .708-.706L10 12.812l5.147-5.165a.5.5 0 0 1 .707-.001' fill='%2320232b'/%3E%3C/svg%3E");
     --diagram-bg: #ffffff;
     --diagram-primary: #f3e8ec;
     --diagram-primary-text: #20232b;
@@ -1003,6 +1003,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      page never hides the reserved line or words a result by hand.
    - .ui-disclosure — main vs Details, on a details element: a quiet summary with one caret. A page draws no marker
      of its own.
+   - .ui-caret — that caret on any other fold (a button or a grid row saying aria-expanded, a summary with its own
+     layout): the set's chevron from --ui-caret at --ui-caret-size, to the line's end while closed, down when open;
+     one rule for its turn, reduced motion and forced colours. A page gives it its place, never its drawing.
    - .ui-row .ui-row-title .ui-row-meta .ui-row-actions — one fact as a tray in its object: a title clamped to two
      lines, one meta line, the actions at the end, under the words when the row itself is narrow. The caller gives the
      words; a page never re-lays it by the viewport.
@@ -1204,24 +1207,38 @@ details.ui-disclosure > summary {
     font-weight: 500;
 }
 details.ui-disclosure > summary::-webkit-details-marker { display: none; }
-details.ui-disclosure > summary::before {
+/* The one caret (DESIGN §10 "Icons"): the set's chevron-right-20-regular (fluent_glyphs.js) as a mask in the text
+   colour, so a page with ui.css alone (provider-return.html, the author kit) draws it too;
+   web/tests/skill_icons.test.js keeps the path the set's. Closed it points to the line's end (mirrored right to left);
+   open it turns down, said by its open details, by the aria-expanded of the control holding it or of the grid row
+   whose cell holds it. A layout that lines words up past it reads --ui-caret-size. Forced colours would paint its
+   fill in the canvas colour, so there it takes the text's system colour. */
+:root {
+    --ui-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M7.646 4.147a.5.5 0 0 1 .707-.001l5.484 5.465a.55.55 0 0 1 0 .779l-5.484 5.465a.5.5 0 0 1-.706-.708L12.812 10L7.647 4.854a.5.5 0 0 1-.001-.707'/%3E%3C/svg%3E");
+    --ui-caret-size: 12px;
+}
+details.ui-disclosure > summary::before,
+.ui-caret {
     content: "";
     flex: none;
-    width: 6px;
-    height: 6px;
-    margin-inline: 2px var(--space-1);
-    border-right: 1.5px solid currentColor;
-    border-bottom: 1.5px solid currentColor;
-    transform: rotate(-45deg);
-    transition: transform var(--motion-fade) var(--ease-sheet);
+    display: inline-block;
+    width: var(--ui-caret-size);
+    height: var(--ui-caret-size);
+    background: currentColor;
+    -webkit-mask: var(--ui-caret) center / contain no-repeat;
+    mask: var(--ui-caret) center / contain no-repeat;
+    transition: rotate var(--motion-fade) var(--ease-sheet);
 }
-details.ui-disclosure[open] > summary::before { transform: rotate(45deg); }
+:root[dir="rtl"] details.ui-disclosure > summary::before,
+:root[dir="rtl"] .ui-caret { rotate: 180deg; }
+:root details.ui-disclosure[open] > summary::before,
+:root :is(details[open] > summary, [aria-expanded="true"]) > .ui-caret,
+:root [aria-expanded="true"] > [role="gridcell"] > .ui-caret { rotate: 90deg; }
+@media (prefers-reduced-motion: reduce) { details.ui-disclosure > summary::before, .ui-caret { transition: none; } }
+@media (forced-colors: active) { details.ui-disclosure > summary::before, .ui-caret { forced-color-adjust: none; background: CanvasText; } }
 details.ui-disclosure > summary:hover { color: var(--text-primary); }
 details.ui-disclosure > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
 details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
-@media (prefers-reduced-motion: reduce) {
-    details.ui-disclosure > summary::before { transition: none; }
-}
 
 /* The row: one fact as a tray inside its object — a title the CSS clamps to two lines, one meta line under it, and
    its actions at the end; in a narrow row the actions move under the words (a container query, never a viewport
@@ -1676,7 +1693,30 @@ select.ui-control, .ui-source-picker {
     background-repeat: no-repeat;
     background-position: right var(--space-3) center;
 }
+/* The arrow stands in the room kept for it at the field's end: on the left right to left. */
+:root[dir="rtl"] :is(select.ui-control, .ui-source-picker) { background-position: left var(--space-3) center; }
 .ui-source-picker { text-align: start; white-space: nowrap; cursor: pointer; }
+/* Forced colours keep the drawn arrow's fixed theme ink, which can vanish on the system's own field. There a select
+   is the system's own control again, its arrow included; the source picker, a button, takes the shared caret turned
+   down in the button's system ink. */
+@media (forced-colors: active) {
+    select.ui-control { -webkit-appearance: auto; appearance: auto; background-image: none; }
+    .ui-source-picker { position: relative; background-image: none; }
+    .ui-source-picker::after {
+        content: "";
+        position: absolute;
+        inset-inline-end: var(--space-3);
+        top: calc(50% - var(--ui-caret-size) / 2);
+        width: var(--ui-caret-size);
+        height: var(--ui-caret-size);
+        forced-color-adjust: none;
+        background: ButtonText;
+        -webkit-mask: var(--ui-caret) center / contain no-repeat;
+        mask: var(--ui-caret) center / contain no-repeat;
+        rotate: 90deg;
+        pointer-events: none;
+    }
+}
 .ui-source-field { position: relative; }
 select.ui-source-backing {
     position: absolute;

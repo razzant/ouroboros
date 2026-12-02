@@ -35,7 +35,8 @@ textarea.ui-control.consciousness-owner-words {
     color: var(--user-text);
     resize: vertical;
 }
-/* "More": a disclosure with the house ▸/▾ marker, drawn because the summary's display drops the native one. */
+/* "More": a disclosure with the shared caret (ui.css .ui-caret), drawn because the summary's display drops the native
+   one; its words are the body size, so its caret is the meta ink beside them. */
 .consciousness-more > summary {
     display: inline-flex;
     align-items: center;
@@ -48,8 +49,7 @@ textarea.ui-control.consciousness-owner-words {
     list-style: none;
 }
 .consciousness-more > summary::-webkit-details-marker { display: none; }
-.consciousness-marker { display: inline-block; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-body); }
-.consciousness-more[open] > summary .consciousness-marker { transform: rotate(90deg); }
+.consciousness-marker { color: var(--text-meta); }
 .consciousness-more-body { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-3); }
 
 /* ---- the bar's chip and its Shade (consciousness_status.js; DESIGN "Page header") ------------------------------- */
@@ -236,14 +236,14 @@ textarea.ui-control.consciousness-owner-words {
    name (a long model name, a long circle name) goes under it, still at the line's end, and wraps there: nothing in
    the head is ever wider than the head. */
 .circle-fold.ui-disclosure > summary.circle-head { align-items: flex-start; flex-wrap: wrap; }
-.circle-fold.ui-disclosure > summary.circle-head::before { margin-block-start: calc((var(--type-section) * var(--line-title) - 7.5px) / 2); }
+.circle-fold.ui-disclosure > summary.circle-head::before { margin-block-start: calc((var(--type-section) * var(--line-title) - var(--ui-caret-size)) / 2); }
 .circle-head-main { flex: 1 1 8em; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .circle-head-name { overflow-wrap: anywhere; }
 .circle-head-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 400; }
 .circle-fold[open] > summary .circle-head-line { display: none; }
 .circle-head-count { flex: 0 1 auto; max-width: 100%; margin-inline-start: auto; overflow-wrap: anywhere; line-height: calc(var(--type-section) * var(--line-title)); }
-/* The body starts where the head's name starts: past the caret (6px and its 1.5px border), its margins and the gap. */
-.circle-body { display: flex; flex-direction: column; gap: var(--space-3); padding-inline-start: calc(7.5px + 2px + var(--space-1) + var(--space-2)); }
+/* The body starts where the head's name starts: past the shared caret and the summary's gap. */
+.circle-body { display: flex; flex-direction: column; gap: var(--space-3); padding-inline-start: calc(var(--ui-caret-size) + var(--space-2)); }
 .circle-words { display: flex; flex-direction: column; gap: var(--space-2); }
 /* A circle's words, their lines kept, in their author's voice (a note's material, .place-note). An open circle folds
    them to three lines while they run longer: the last fades on the shared edge, one line deep (circles.js marks the

@@ -7,6 +7,8 @@ import {
     catalogNeedsText, catalogWhoHtml, chipHtml, declaredPermissionWords, factsText, officialMarkHtml, officialPromise, permissionWords, popularityText, relativeAge,
     routeExternalLink, skillDoorNameHtml, sourceAboutText, statusHtml, trayHtml, trustSentence, trustValueText, versionText,
 } from '../modules/skill_presentation.js';
+import { fluentIcon } from '../modules/page_icons.js';
+import { renderSubmissionHistory } from '../modules/utils.js';
 
 const NOW = Date.parse('2026-10-17T15:00:00Z');
 
@@ -66,12 +68,22 @@ test('the who line names source, author, the author repository and the update ag
     // A pointer entry's `author_repo` is the author's repository; `repo_url` is the source's own and stays out of the line.
     const html = catalogWhoHtml({ source_name: 'Ouroboros Community', owner: 'l1nkberry', repo_url: 'https://github.com/razzant/OuroborosHub',
         author_repo: 'https://github.com/CrossRead/scholion', updated_at: new Date(Date.now() - 2 * 86400_000).toISOString() });
-    assert.match(html, /^Ouroboros Community · by l1nkberry · <a class="skills-link" href="https:\/\/github\.com\/CrossRead\/scholion" target="_blank" rel="noopener noreferrer" data-skill-external>CrossRead\/scholion ↗<\/a> · updated 2 days ago$/);
+    assert.equal(html, 'Ouroboros Community · by l1nkberry · <a class="skills-link" href="https://github.com/CrossRead/scholion" target="_blank" rel="noopener noreferrer" data-skill-external>CrossRead/scholion '
+        + `<span class="external-link-mark" aria-hidden="true">${fluentIcon('arrow-up-right', 14, 'regular')}</span></a> · updated 2 days ago`);
     assert.equal(catalogWhoHtml({ source_name: 'Ouroboros', owner: 'razzant', repo_url: 'https://github.com/razzant/OuroborosHub' }), 'Ouroboros · by razzant',
         'a hosted entry has no author repository; no date is said when the host gives none');
     assert.equal(catalogWhoHtml({ source_name: 'Ouroboros', owner: '' }), 'Ouroboros', 'an unknown author is omitted, never «by unknown»');
     assert.equal(catalogWhoHtml({ source_id: 'builtin' }), 'Comes with the app · updates with Ouroboros');
     assert.doesNotMatch(catalogWhoHtml({ source_name: 'X', author_repo: 'javascript:alert(1)' }), /href/);
+});
+
+test('publication history marks only valid external receipt links and keeps the other facts', () => {
+    const receipt = { version: '1.0', pr_number: 123, pr_url: 'https://example.com/pull/123', local_differs: true };
+    const mark = `<span class="external-link-mark" aria-hidden="true">${fluentIcon('arrow-up-right', 14, 'regular')}</span>`;
+    assert.equal(renderSubmissionHistory(receipt), 'Submitted v1.0 · <a href="https://example.com/pull/123" target="_blank" rel="noopener noreferrer" data-skill-external>PR #123 '
+        + `${mark}</a> · Local files differ from the submitted copy`);
+    assert.equal(renderSubmissionHistory({ ...receipt, pr_url: 'javascript:alert(1)' }),
+        'Submitted v1.0 · PR #123 · Local files differ from the submitted copy');
 });
 
 test('the consequence of Install is the source\'s setting as it was read, said only while it holds; an unconfirmed one is the suggested one', () => {

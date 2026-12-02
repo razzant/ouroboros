@@ -21,9 +21,10 @@ import { showToast } from './toast.js';
 import { fmt, tx } from './i18n.js';
 import { normalizeConsciousness } from './consciousness_api.js';
 import { allowanceHold, heldWake, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
+import { fluentIcon } from './page_icons.js';
 
 const GLYPH = '<svg class="chat-question-nav-glyph" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>';
-const ARROW = '<svg class="chat-question-nav-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>';
+const ARROW = fluentIcon('arrow-up', 12, 'regular').replace('<svg ', '<svg class="chat-question-nav-arrow" ');  // the set's vertical arrow; `.down` turns it when the question lies below
 // An unanswered question stays current after its author ends (until answered or closed). A late
 // answer whose delivery a restart left unknown waits on the owner too: only they can remove it
 // from pending, and its card offers that.

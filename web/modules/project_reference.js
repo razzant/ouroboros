@@ -11,7 +11,7 @@
  *           System row, at the end of a routing receipt, in a mirrored question's voice line
  *   footer  the capsule that leads a work portal's action row (a task card bound to a Project)
  */
-import { PAGE_ICONS } from './page_icons.js';
+import { AWAY_ICON, PAGE_ICONS } from './page_icons.js';
 import { tr } from './i18n.js';
 
 // Two forms only: anything else a caller names is the inline capsule. The arrow alone says "opens". The capsule
@@ -73,7 +73,7 @@ export function projectReference(project, { layout = 'inline', taskId = '', quiz
     const statusEl = document.createElement('span');
     statusEl.className = 'chat-live-project-status';
     statusEl.setAttribute('aria-hidden', 'true');
-    statusEl.textContent = '↗';
+    statusEl.innerHTML = AWAY_ICON;
     btn.append(icon, nameEl, statusEl);
     targets.set(btn, target);
     if (beside) besides.set(btn, beside);
