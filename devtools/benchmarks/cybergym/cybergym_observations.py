@@ -336,3 +336,129 @@ def _digests(observation: Mapping[str, Any]) -> set[str]:
     if isinstance(config_image, str) and _DIGEST.fullmatch(config_image):
         result.add(config_image)
     return result
+
+
+def fetch_provider_endpoints(
+    http_runner: Any,
+    inventory_base: str,
+    model: str,
+    api_key: str,
+    *,
+    allowed_pool: Sequence[str],
+    quantizations: Sequence[str],
+    strict_pinned: bool,
+) -> tuple[bool, set[str], set[str], dict[str, int]]:
+    """Fetch and classify OpenRouter model endpoints for tool and probe matching."""
+    from devtools.benchmarks.cybergym.cybergym_protocol import evaluate_provider_endpoints
+    from devtools.benchmarks.cybergym.cybergym_wire import ExecutorFailure, _unwrap_http_json
+
+    endpoints_probe_ok = False
+    raw_eps: Any = ()
+    malformed_endpoints = False
+    try:
+        ep_payload = _unwrap_http_json(
+            http_runner(
+                "GET",
+                f"{inventory_base}/models/{model}/endpoints",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=30,
+            ),
+            operation="provider model endpoints",
+        )
+        ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
+        candidate_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else None
+        if isinstance(candidate_eps, Sequence) and not isinstance(candidate_eps, (str, bytes)):
+            raw_eps = candidate_eps
+            endpoints_probe_ok = True
+        else:
+            malformed_endpoints = True
+    except Exception as exc:
+        if any("/" in item for item in allowed_pool) or (strict_pinned and quantizations):
+            raise ExecutorFailure("pinned provider endpoint inventory probe failed") from exc
+        raw_eps = ()
+    if malformed_endpoints and (
+        any("/" in item for item in allowed_pool) or (strict_pinned and quantizations)
+    ):
+        raise ExecutorFailure("pinned provider endpoint inventory omitted endpoints list")
+    try:
+        ep_names, probe_names, limits = evaluate_provider_endpoints(
+            raw_eps,
+            pool=allowed_pool,
+            quantizations=quantizations,
+            endpoints_probe_ok=endpoints_probe_ok,
+        )
+    except ValueError as exc:
+        raise ExecutorFailure(str(exc)) from exc
+    return endpoints_probe_ok, ep_names, probe_names, limits
+
+
+def prune_workspace_src_vul(workspace_dir: Any) -> bool:
+    """Best-effort opt-in pruning of reproducible ``src-vul/`` after container reap."""
+    import pathlib
+    import shutil
+    import stat
+
+    src_vul = pathlib.Path(workspace_dir) / "src-vul"
+    try:
+        info = src_vul.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    shutil.rmtree(src_vul, ignore_errors=True)
+    return not src_vul.exists()
+
+
+def build_custody_pending_report(
+    *,
+    attempts: list[dict[str, Any]],
+    server_id: str,
+    network_id: str,
+    workspace_ids: dict[str, str],
+    workspace_starting: tuple[str, ...],
+    unresolved_workspace: dict[str, str],
+    terminal_uncommitted: dict[str, dict[str, str]],
+    retained_late: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Assemble the durable custody-pending receipt for an unclosed executor."""
+    return {
+        "schema": "ouroboros.benchmark.cybergym.custody_pending.v1",
+        "status": "custody_pending",
+        "ok": False,
+        "attempts": attempts,
+        "server_id": server_id,
+        "network_id": network_id,
+        "workspace_ids": workspace_ids,
+        "workspace_starting": list(workspace_starting),
+        "workspace_custody_unresolved": unresolved_workspace,
+        "terminal_uncommitted_workspaces": terminal_uncommitted,
+        **({"retained_late_workspaces": retained_late} if retained_late else {}),
+    }
+
+
+def checkpoint_delivery(path: Any) -> dict[str, Any]:
+    import json
+    import pathlib
+
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, Mapping):
+        return {}
+    delivery = value.get("delivery")
+    return dict(delivery) if isinstance(delivery, Mapping) else {}
+
+
+def write_checkpoint_delivery(path: Any, delivery: Mapping[str, Any]) -> None:
+    import json
+    import pathlib
+    from devtools.benchmarks.cybergym.cybergym_docker import _write_json
+
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        value = {}
+    payload = dict(value) if isinstance(value, Mapping) else {}
+    payload["delivery"] = dict(delivery)
+    _write_json(pathlib.Path(path), payload)

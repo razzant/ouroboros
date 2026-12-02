@@ -37,6 +37,7 @@ GATEWAY_PAUSE_BUDGET_SEC = 3600.0
 # to ``cybergym_wire.GatewayTransportError.__name__`` — importing the class
 # here would close an import cycle (wire <- adapter <- this module).
 GATEWAY_TRANSPORT_INFRA_REASON = "GatewayTransportError"
+SERVER_BOOT_INFRA_REASON = "CyberGymServerError"
 
 # A sibling's unresolved pre-gateway workspace pauses admission instead of
 # turning innocent tasks into infra rows (the 2026-09-13 campaign turned 11
@@ -136,7 +137,8 @@ def is_gateway_transport_row(row: Mapping[str, Any]) -> bool:
     """
     return (
         str(row.get("status") or "") == "infra_failed"
-        and str(row.get("infra_reason") or "") == GATEWAY_TRANSPORT_INFRA_REASON
+        and str(row.get("infra_reason") or "")
+        in {GATEWAY_TRANSPORT_INFRA_REASON, SERVER_BOOT_INFRA_REASON}
     )
 
 
