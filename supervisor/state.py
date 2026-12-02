@@ -457,9 +457,8 @@ def save_state(st: Dict[str, Any], *, drive_root: Optional[pathlib.Path] = None)
         if p_status == "ok":
             for key in (set(CONTROL_KEYS) - primary.keys() - OPTIONAL_CONTROL_KEYS) | (set(CONTROL_KEYS) - st.keys() - OPTIONAL_CONTROL_KEYS):
                 mark_unconfirmed(primary, key)
-        if p_status == "ok" and isinstance(primary.get(RECOVERY_KEY), dict):
-            st[RECOVERY_KEY] = primary[RECOVERY_KEY]
-        if p_status == "ok":
+            if isinstance(primary.get(RECOVERY_KEY), dict):
+                st[RECOVERY_KEY] = primary[RECOVERY_KEY]
             try:
                 st["initialization_id"] = witness.prepare_adoption(root, primary)
             except ValueError as exc:
@@ -485,16 +484,19 @@ def update_state(mutator, *, confirm: Tuple[str, ...] = (), lock_timeout_sec: fl
         return st
 
 
+_REAL_LOAD_STATE, _REAL_UPDATE_STATE = load_state, update_state
+
+
 def load_state_for(drive_root: Optional[pathlib.Path], *, fallback: Optional[Callable[[], Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Read ``drive_root``'s state, delegating to ``fallback``/``load_state()`` when bound to the same root."""
-    return (fallback or load_state)() if (drive_root is None or pathlib.Path(drive_root) == DRIVE_ROOT) else load_state(drive_root=drive_root)
+    """Read ``drive_root``'s state, preserving test doubles on ``fallback`` or ``load_state``."""
+    target = load_state if fallback is None else fallback
+    return target() if (target is not _REAL_LOAD_STATE or drive_root is None or pathlib.Path(drive_root) == DRIVE_ROOT) else _REAL_LOAD_STATE(drive_root=drive_root)
 
 
 def update_state_for(drive_root: Optional[pathlib.Path], mutator, *, fallback: Optional[Callable[..., Dict[str, Any]]] = None, **kwargs: Any) -> Dict[str, Any]:
-    """Update ``drive_root``'s state, delegating to ``fallback``/``update_state()`` when bound to the same root."""
-    if drive_root is None or pathlib.Path(drive_root) == DRIVE_ROOT:
-        return (fallback or update_state)(mutator, **kwargs)
-    return update_state(mutator, drive_root=drive_root, **kwargs)
+    """Update ``drive_root``'s state, preserving test doubles on ``fallback`` or ``update_state``."""
+    target = update_state if fallback is None else fallback
+    return target(mutator, **kwargs) if (target is not _REAL_UPDATE_STATE or drive_root is None or pathlib.Path(drive_root) == DRIVE_ROOT) else _REAL_UPDATE_STATE(mutator, drive_root=drive_root, **kwargs)
 
 
 def _set_aside_copies_older_than_a_reset(witness: Any) -> None:
