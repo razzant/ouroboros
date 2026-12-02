@@ -9,11 +9,10 @@ import { costPresentationMeta } from './chat_activity.js';
 import { SURFACE_LABELS } from './review_opinions.js';
 import { escapeHtmlText, formatCompactNumber } from './utils.js';
 
-// A task's own work and its helpers, the commit gate's review waves (`review_price.REVIEW_USAGE_CATEGORY`) and
-// the older advisory category; another review surface's category (`<surface>_review`) takes the word its
-// Reviews door uses; the rest reads as its own key.
+// Older multi-model rows did not distinguish code reviews from result reviews.
 const PURPOSE_WORDS = Object.freeze({
-    task: 'Work', subagent: 'Subagents', multi_model_review_review: 'Code review', advisory_review: 'Pre-review',
+    task: 'Work', subagent: 'Subagents', multi_model_review_review: 'Review', advisory_review: 'Pre-review',
+    commit_review_review: SURFACE_LABELS.commit_gate, result_review_review: SURFACE_LABELS.result,
 });
 
 const plural = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;

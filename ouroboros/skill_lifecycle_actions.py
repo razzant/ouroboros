@@ -58,6 +58,50 @@ def _strict_review(skill: Any) -> bool:
     return bool((getattr(skill.review, "acceptance", None) or {}).get("strict_review"))
 
 
+def _review_gate_sentence(skill: Any, drive_root: Path, gate: dict[str, Any]) -> str:
+    """Explain a refused switch using the same current job the installed card reads."""
+    from ouroboros.skill_review_runner import skill_review_ui_projection
+
+    review = skill_review_ui_projection(drive_root, skill.name)
+    job = review.get("current") or {}
+    if job.get("content_hash") != skill.content_hash:
+        job = {}
+    if job.get("stale") and job.get("lifecycle_status") == "running":
+        from ouroboros.skill_lifecycle_queue import lifecycle_job_reserved
+
+        if lifecycle_job_reserved(job.get("job_id")):
+            return "The reviewer stopped sending progress. Try again when the current review ends or its process stops."
+        seconds = job["heartbeat_timeout_seconds"]
+        for factor, unit in ((3600, "hour"), (60, "minute"), (1, "second")):
+            if seconds % factor == 0:
+                count = seconds // factor
+                break
+        interval = f"{count} {unit}{'' if count == 1 else 's'}"
+        return f"The reviewer stopped sending progress. Try again when its process stops or after {interval} without progress."
+    if job.get("lifecycle_status") in {"queued", "running"}:
+        progress = job.get("progress") or {}
+        rounds, tokens = progress.get("rounds"), progress.get("total_tokens")
+        counts = [f"{rounds:,} round{'s' if rounds != 1 else ''}"] if isinstance(rounds, int) else []
+        if isinstance(tokens, int):
+            counts.append(f"{tokens:,} tokens")
+        return ("Review in progress" + (f" ({', '.join(counts)})" if counts else "")
+                + ". The result will appear in the skill’s Details.")
+    if gate.get("preflight_failed"):
+        return "The file check failed. Open the findings and fix the files before reviewing again."
+    if gate.get("blocking_reason") == "blocker_findings_need_owner":
+        return "Blocking findings keep this skill off. Read the findings, then fix the skill or choose Skip review."
+    if job.get("dispatch_refusal_code") == "missing_credential":
+        return "Add the reviewer’s API key or sign in under Settings › Accounts and keys, then retry the review."
+    if job.get("dispatch_refusal_code") == "connection_unavailable":
+        page = "Claudexor engines" if job.get("dispatch_refusal_settings") == "engines" else "Accounts and keys"
+        return f"Check the reviewer’s connection under Settings › {page}, then retry the review."
+    if gate.get("reviewed_content_hash") and gate.get("stale"):
+        return "Its files changed since the last review. Review the current files before turning it on."
+    if not gate.get("reviewed_content_hash") and not review.get("current") and not review.get("history"):
+        return "This skill has never been reviewed. Run its first review before turning it on."
+    return "The review has no verdict for these files. Open the review details, then try again."
+
+
 _OWNER_ACTIONS = frozenset({"grant", "attest", "delete", "connect_mcp"})
 
 
@@ -145,7 +189,8 @@ def _toggle(skill: Any, drive_root: Path, repo_path: str, enabled: bool, actor: 
                             code="conflict", conflict=conflict, **facts)
         if not facts["executable_review"]:
             need = executable_review_requirement(facts["review_gate"], strict_review=_strict_review(skill))
-            return _refusal("It turns on after a review passes.", code="acceptance", detail=need, **facts)
+            return _refusal(_review_gate_sentence(skill, drive_root, facts["review_gate"]),
+                            code="acceptance", detail=need, **facts)
         if facts["grants"].get("blocked"):  # pending custom keys alone do not block
             return _refusal("Grant it the keys and permissions it asks for first.", code="grants",
                             detail=grant_gap_sentence(facts["grants"]), **facts)
@@ -155,8 +200,9 @@ def _toggle(skill: Any, drive_root: Path, repo_path: str, enabled: bool, actor: 
                                else ensure_skill_dependencies(drive_root, skill, progress=progress))
         if deps_status not in {"installed", "not_required"}:
             code = "dependencies_failed" if deps_status == "failed" else "acceptance"
-            return _refusal(dependency_sentence(code) if code == "dependencies_failed" else "It turns on after a review passes.",
-                            code=code, detail=detail, deps_status=deps_status, **facts)
+            message = (dependency_sentence(code) if code == "dependencies_failed" else
+                       _review_gate_sentence(skill, drive_root, skill.review.gate_for(skill.content_hash)))
+            return _refusal(message, code=code, detail=detail, deps_status=deps_status, **facts)
     elif collision:
         from ouroboros import extension_loader
 
@@ -649,18 +695,18 @@ def run_skill_action(
 
     if action == "attest":
         from ouroboros.skill_owner_attestation import review_skill_owner_attest
-        from ouroboros.skill_review import SkillReviewOutcome
+        from ouroboros.skill_review import unsent_review_outcome
         from ouroboros.skill_review_runner import run_skill_review_lifecycle_blocking
 
         def attest(review_ctx, name):
             _loaded, refusal = selected()
             if refusal:
-                return SkillReviewOutcome(skill_name=name, status="pending", error=refusal["error"])
+                return unsent_review_outcome(name, refusal["error"])
             return review_skill_owner_attest(review_ctx, name)
 
         result = run_skill_review_lifecycle_blocking(ctx, skill_name, source="skills" if _owner_actor else "tool",
                                                     review_impl=attest, repo_path=repo_path,
-                                                    owner_attestation=True, progress=_progress)
+                                                    owner_attestation=True, expected_content_hash=expected_content_hash, progress=_progress)
         result["ok"] = result.get("status") == "clean"
         if not result["ok"]:
             result["status_code"] = 409

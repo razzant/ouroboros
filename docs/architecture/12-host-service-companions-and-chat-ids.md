@@ -1,6 +1,6 @@
 # 12. Host Service, Companion Processes, and Chat IDs
 
-I reach outside via Host Service, companions, connector places, linked Ouroboros and meeting peers. Typed chat IDs target Main, Projects, the hidden chat or an agent. Connectors supply facts and identity; I judge. Focus voice, owner match, Safety and delivery use the event snapshot; other Safety/own wakes take the first valid identity among the newest 50 arrivals (`place_arrivals.py`). Browser status is account-scoped (§3). `onboarding_connections` invokes the connector only for one approved built-in setup-card POST with code and options. `places.json` leaves identity out to preserve wire and labels; account-scoped owner confirmation matches only `kind: user`. Silent can wake.
+I reach outside via Host Service, companions, connector places, linked Ouroboros and meeting peers. Typed chat IDs target Main, Projects, the hidden chat or an agent. Connectors supply facts and identity; I judge. Focus voice, owner match, Safety and delivery use the event snapshot; other Safety/own wakes take the first valid identity in a bounded recent-arrival window. Browser status is account-scoped (§3). `onboarding_connections` invokes the connector only for one approved built-in setup-card POST with code and options. `places.json` leaves identity out to preserve wire and labels; account-scoped owner confirmation matches only `kind: user`. Silent can wake.
 
 ### Host Service boundary
 
@@ -47,6 +47,8 @@ Reviewed companions reconcile on lifecycle/restart and stop on disable/unload/Pa
 ### Chat-id delivery
 
 Every message targets one destination or `None` (§11.1 `chat_id_policy`): `HIDDEN_CHAT_ID=0` isolates Skill Review/unbound headless work (`message_bus.notification_chat_route`; chat-0 history queries coerce to Main excluding chat-0 rows; exhausted outboxes skip chat 0 keeping incidents), Project lineage routes to its Project, negative A2A ids stay out of human streams, and `terminal_delivery` suppresses notice only on positive same-id/destination evidence, never bare ids or missing ACKs. Memory/consolidation bind Main/Projects by stable ids in per-window snapshots (missing/ambiguous ids stay explicit, never default Main); Presence labels require transport facts re-deriving the chat id and stay read-only attribution.
+
+Outside the focus event, Safety and own wakes select the first valid identity among the newest 50 arrivals (`place_arrivals.py`).
 
 `place_intake.py` governs attention, `place_arrivals.py` heard/imported facts and deferred/room indexes, `presence_history.py` imports past platform messages (including the connected account's own messages, keeping send order/time in `source_order`, with authorship labelled as a participant or connected account—never owner or Ouroboros) without starting work (CREATING_SKILLS), `loop_completion_schema.py` completions/`presence_finish`, and `tool_effects.py`/`place_guard.py` effects/targets (§13). Heard-only events copy no task/context (room rows keep identity/reason) and later On never reconsiders them; focus and heard settlement share the intake lock, immutable source rows keep `chat_chain.source_row_id`, and `dialogue_store` derives deferred pointers from dedup rows; typed reactions (`/identity.presence_reaction_context: 1`) stay context without focus, wait interruption, final reopening or reply anchoring.
 

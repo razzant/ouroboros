@@ -848,19 +848,21 @@ def test_review_wait_wrong_wave_never_offers_a_guessed_reference(tmp_path, no_re
     assert "not-exact" not in json.dumps(response)
 
 
-def test_review_wait_skill_offers_exact_free_reader_not_a_skill_review_reissue(tmp_path, no_review_wait_effects):
+def test_review_wait_skill_offers_exact_free_reader_not_a_skill_review_reissue(tmp_path, no_review_wait_effects, monkeypatch):
     from ouroboros.review_ledger import ReviewLedgerRecord, write_record
 
     ctx, _ = _nanny(tmp_path)
-    review = _review_run(tmp_path, surface="skill_review")
+    review = _review_run(tmp_path, surface="skill_review", wave="skill-exact")
+    ctx._left_review_wait = {"record_id": "skill-exact", "retry_key": "content-key", "task_id": _NANNY}
+    monkeypatch.setattr("ouroboros.review_ledger.task_record_page", lambda *_a, **_kw: pytest.fail("archived wait lost"))
     write_record(tmp_path, ReviewLedgerRecord(record_id="skill-exact", task_id=_NANNY, surface="skill",
-        verdict={"aggregate": "FAIL"}, review_wave_id="review-wave",
+        verdict={"aggregate": "FAIL"}, review_wave_id="skill-exact", subject={"skill": "weather", "tree_sha": "digest"},
         rows=[{"seat_id": "seat", "operation_id": "review-operation"}]))
     response = json.loads(_ordinary_wait(ctx, "delegate_wait", [review]))
     action = response["review_runs"][0]["collection"]
     assert action["status"] == "read_existing" and action["surface"] == "skill"
-    assert action["tool"] == "query_data" and action["arguments"] == {
-        "op": "json", "kind": "review_ledger", "ids": ["skill-exact"]}
+    assert action["tool"] == "skill_review" and action["arguments"] == {
+        "skill": "weather", "review_reference": {"record_id": "skill-exact", "content_hash": "digest"}}
 
 
 def test_review_wait_plan_offers_free_plan_read_without_an_ask(tmp_path, no_review_wait_effects):

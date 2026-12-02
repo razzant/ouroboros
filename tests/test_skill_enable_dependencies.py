@@ -113,8 +113,49 @@ def test_enable_installs_for_every_admitting_gate_reason_and_refuses_before_any_
         assert result["ok"] is True and installs == [["wheel"]] and load_enabled(drive, "demo") is True, result
     else:
         assert result["ok"] is False and result["code"] == "acceptance" and installs == [], result
-        assert result["error"] == "It turns on after a review passes." and result["detail"]
+        assert result["error"] and result["detail"]
         assert not (skill_state_dir(drive, "demo") / "enabled.json").exists()
+
+
+@pytest.mark.parametrize("case,words", [
+    ("new", "never been reviewed"),
+    ("stale", "files changed since the last review"),
+    ("strict", "Blocking findings"),
+    ("running", "Review in progress (23 rounds, 123,456 tokens)"),
+    ("missed", "stopped sending progress"),
+    ("key", "Add the reviewer’s API key or sign in"),
+])
+def test_review_gate_explains_the_next_step(drive, case, words, monkeypatch):
+    make_skill(drive)
+    skill = find_skill(drive, "demo", repo_path="")
+    if case == "stale":
+        skill.review = SkillReviewState(status="clean", content_hash="older")
+    if case == "strict":
+        skill.review = SkillReviewState(status="blockers", content_hash=skill.content_hash, acceptance={"strict_review": True})
+    if case in {"running", "missed", "key"}:
+        from ouroboros.skill_review_runner import review_job_state_path
+        from ouroboros.utils import utc_now_iso
+
+        import os
+        from datetime import datetime, timedelta, timezone
+
+        heartbeat = utc_now_iso()
+        if case == "missed":
+            monkeypatch.setattr("ouroboros.skill_review_runner._STALE_REVIEW_JOB_SEC", 5400)
+            heartbeat = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        status = "failed" if case == "key" else "running"
+        review_job_state_path(drive, "demo").write_text(json.dumps({
+            "job_id": "job", "content_hash": skill.content_hash, "status": status, "lifecycle_status": status,
+            "pid": os.getpid(), "last_heartbeat_at": heartbeat, "dispatch_refusal_code": "missing_credential" if case == "key" else "",
+            "progress": {"rounds": 23, "total_tokens": 123456},
+        }))
+
+    response = enable(drive, skill)
+    assert not response["ok"] and response["code"] == "acceptance" and words in response["error"], response
+    if case == "missed":
+        assert "process stops" in response["error"] and "90 minutes without progress" in response["error"]
+    if case == "running":
+        assert "skill’s Details" in response["error"]
 
 
 def test_a_failed_install_is_a_typed_refusal_that_keeps_the_switch_off_and_the_next_enable_retries(drive, installs, monkeypatch):

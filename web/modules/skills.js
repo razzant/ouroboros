@@ -12,7 +12,7 @@ import { showToast } from './toast.js';
 import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
 import {
     continuableReview, fillFindingsOnOpen, foldInstalledPurposes, installedSkillModel, installedSkillRowKey, installedSourceLabel, isMadeHere, observePurposeFolds, patchInstalledSkillEnrichment,
-    renderInstalledSkillCard,
+    renderInstalledSkillCard, skillReviewRequestKey,
     renderRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
 import { createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
@@ -219,6 +219,7 @@ export function mergeLifecycleEvents(skills, events, { answered = null, supersed
             existing.lifecycle_message = event.message || '';
             existing.lifecycle_job_id = typeof event.id === 'string' ? event.id : '';
             existing.lifecycle_pending = event.status !== 'failed';
+            existing.lifecycle_stale = event.stale === true;
             if (event.status === 'failed' && event.error) existing.lifecycle_error = event.error;
             continue;
         }
@@ -839,7 +840,10 @@ export function initSkills(ctx = {}) {
         const listingTools = snapshot?.rawSkills?.some((skill) => (skill.mcp_servers || [])
             .some((server) => server.configured && !server.listed && !server.error));
         const rows = projected();
-        const reviewing = reviewingSkills.size > 0 || rows.some((skill) => installedSkillModel(skill).reviewing);
+        const reviewing = reviewingSkills.size > 0 || rows.some((skill) => {
+            const model = installedSkillModel(skill);
+            return model.reviewing || model.reviewingEarlier;
+        });
         const exiting = snapshot?.rawSkills?.some((skill) => Object.keys(skill.retained_companions || {}).length);
         const listed = new Map((snapshot?.rawSkills || []).map((skill) => [skill.name, skill]));
         const facts = pageModuleFacts();
@@ -948,11 +952,12 @@ export function initSkills(ctx = {}) {
 
     /** A new review of the current bytes, or (`body`: `SkillReviewRequest`) the continuation of a stopped one. */
     async function reviewInBackground(name, body = {}) {
-        if (reviewingSkills.has(name)) return null;
-        reviewingSkills.add(name);
+        const key = skillReviewRequestKey(name, body.review_reference?.content_hash || shownSkill(name)?.content_hash);
+        if (reviewingSkills.has(key)) return null;
+        reviewingSkills.add(key);
         paintInstalled();
         try {
-            showToast(`${name}: review ${body.continue_seats ? 'continuing' : 'started'}. It can take a while; you can leave this page.`, 'muted');
+            showToast(`Requesting a review of ${name}…`, 'muted');
             const result = await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/review`, body);
             const findings = result.findings?.length ?? 0;
             showToast(`${name}: review ${result.status}${findings ? ` (${plural(findings, 'finding')})` : ''}${result.error ? ` — ${result.error}` : ''}`,
@@ -960,7 +965,7 @@ export function initSkills(ctx = {}) {
             emitSkillLifecycle('review', name, result);
             return result;
         } finally {
-            reviewingSkills.delete(name);
+            reviewingSkills.delete(key);
         }
     }
 
@@ -1186,11 +1191,12 @@ export function initSkills(ctx = {}) {
             else void ctx.showPage?.('widgets');
             return false;
         }
-        if (action === 'open_secrets') {
+        if (action === 'open_secrets' || action === 'open_engines') {
             // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
             // returns to the pressed control, or for a menu's item to that menu's ⋮ (WebKit focuses no pressed button).
             const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
-            void ctx.openSettings?.('accounts', { row: String(options.keys || '').split(',')[0].trim(), opener });
+            const page = action === 'open_engines' ? 'engines' : 'accounts';
+            void ctx.openSettings?.(page, { row: String(options.keys || '').split(',')[0].trim(), opener });
             return false;
         }
         // The skill's own form stays with the skill: a level over Skills; Back returns to its card, to the pressed control

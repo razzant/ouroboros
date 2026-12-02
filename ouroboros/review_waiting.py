@@ -528,6 +528,15 @@ def _call(tool, **arguments):
     return {"tool": tool, "arguments": arguments}
 
 
+def skill_review_read_args(record):
+    """Only a named skill and its recorded bytes can enter the reference-only tool."""
+    subject = record.get("subject") or {}
+    if record.get("record_id") and subject.get("skill") and subject.get("tree_sha"):
+        return {"skill": subject["skill"], "review_reference": {
+            "record_id": record["record_id"], "content_hash": subject["tree_sha"]}}
+    return {}
+
+
 def _reference_gap(reason, *, reader=None):
     return {"status": "reference_unavailable", "reason": reason, **({"reader": reader} if reader else {}),
             "note": "Read the original review's tool result or settlement notice if retained; do not start a replacement review."}
@@ -563,7 +572,6 @@ def _recorded_wait_wave(ctx, drive, entry, operation):
 
     left = getattr(ctx, "_left_review_wait", None) or {}
     if (isinstance(left, dict) and (left.get("attempt_task_id") or left.get("task_id")) == entry.task_id
-            and left.get("retry_key") == entry.review_wave_id
             and left.get("record_id") and (found := matching(left["record_id"]))):
         return found  # exact checkpoint address, even after rotation
     # Reuse the task-card's bounded hot projection; never search the archival index or attempt history.
@@ -606,9 +614,9 @@ def _review_wait_redirect(ctx, entry):
     stored = _call("query_data", op="json", kind="review_ledger", ids=[record["record_id"]])
     kind = record.get("surface")
     if kind == "skill":
-        # skill_review(reference-only) currently enters normal review, NOT the continuation collector.
-        return {"status": "read_existing", "surface": "skill", **stored,
-                "note": "This reads the saved skill review; it does not collect a still-running seat."}
+        # Older ledger entries can lack the digest the skill reader requires.
+        args = skill_review_read_args(record)
+        return {"status": "read_existing", "surface": "skill", **(_call("skill_review", **args) if args else stored)}
     if kind not in {"commit_gate", "change", "preflight", "result"}:
         return _reference_gap("review_surface_has_no_reference_collector", reader=stored)
     reference = reference_for(record)

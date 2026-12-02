@@ -1059,7 +1059,8 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 530 -> 531: ``archive/*.json``, the legacy bindings file the boot import archived by its digest
 # (``store_bindings._archive``, the ``archive/**`` row).
 # 531 -> 532: the published review price hint ``state/review_price_table.*.json`` (``review_price``), its own row.
-EXPECTED_SCAN_PATHS = 532
+# 532 -> 533: a skill review tool job's receipt ``state/review_ledger/skill_jobs/*`` (``skill_review_history``), its own row.
+EXPECTED_SCAN_PATHS = 533
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

@@ -978,7 +978,8 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
     pending_models = [_review_actor_label(r) for r in pending_rows if (
         r.get("late_result_pending") or str(r.get("operation_state") or "")
         in {"in_flight", "custody_lost"})]
-    rows = rows_from_plan(prepared.get("row_plan") or {}, prepared.get("routes") or [], triad_raw)
+    assigned = prepared.get("assigned_plan") or prepared.get("row_plan") or {}
+    rows = rows_from_plan(assigned, assigned.get("routes") or prepared.get("routes") or [], triad_raw)
     # The decision is over the ASSIGNED seats; a seat the author added beside the
     # pool is heard (its Part-2 findings below) but never counted in the quorum.
     verdict = reduce_verdict(rows, pending=bool(pending_models))

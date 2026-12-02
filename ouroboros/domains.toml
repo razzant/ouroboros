@@ -1088,6 +1088,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/shell_outputs.py" = "D05"
 "ouroboros/tools/shell_process.py" = "D05"
 "ouroboros/tools/skill_exec.py" = "D14"
+"ouroboros/tools/skill_owner_actions.py" = "D14"
 "ouroboros/tools/skill_preflight.py" = "D14"
 "ouroboros/tools/skill_publish.py" = "D14"
 "ouroboros/tools/skill_source_tools.py" = "D14"

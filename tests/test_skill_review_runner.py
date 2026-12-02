@@ -98,8 +98,18 @@ def test_review_lifecycle_rejects_identity_collision_before_state_write(tmp_path
     assert payload["status"] == "pending"
     assert payload["executable_review"] is False
     assert "collision" in payload["error"].lower()
+    assert (payload["total_tokens"], payload["cost_usd"]) == (0, 0.0)
     assert payload["deps_status"] == "not_run"
     assert not (drive_root / "state" / "skills" / "alpha").exists()
+
+
+def test_missing_skill_review_shows_zero_usage(tmp_path):
+    from ouroboros.skill_review import render_skill_review_block
+
+    ctx = SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path, messages=[])
+    payload = run_skill_review_lifecycle_blocking(ctx, "missing", repo_path=str(tmp_path / "checkout"))
+    assert "not found" in payload["error"]
+    assert "0 tokens, $0.00" in render_skill_review_block(payload)
 
 
 def test_blocking_review_lifecycle_uses_single_progress_card(tmp_path, monkeypatch):
@@ -1244,3 +1254,85 @@ def test_duplicate_review_points_at_the_live_job_and_persists_nothing(tmp_path, 
     assert [row["job_id"] for row in chat] == [live["job_id"]]
     assert events == ["skill_review_started", "skill_review_completed"]
     assert json.loads(job_path.read_text(encoding="utf-8"))["status"] == "completed"
+
+
+def test_busy_revision_does_not_report_its_progress_for_changed_files(tmp_path, monkeypatch):
+    from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
+    from ouroboros.utils import utc_now_iso
+
+    root, repo, skills, outcome = _passing_review_fixture(tmp_path, monkeypatch)
+    digest = outcome("alpha").content_hash
+    path = review_job_state_path(root, "alpha")
+    _write_review_job(path, {"status": "running", "pid": 421, "job_id": "earlier",
+                             "content_hash": "old-digest", "last_heartbeat_at": utc_now_iso(),
+                             "task_id": "author", "progress": {"total_tokens": 120}})
+    monkeypatch.setattr("ouroboros.skill_review_runner._pid_alive", lambda pid: pid == 421)
+    result = run_skill_review_lifecycle_blocking(
+        SimpleNamespace(drive_root=root, repo_dir=repo, task_id="author", messages=[]), "alpha",
+        repo_path=str(skills), review_impl=lambda *_: pytest.fail("another panel started"))
+    assert result["content_hash"] == digest and result["busy_content_hash"] == "old-digest"
+    assert not result.get("progress") and not result.get("record_id") and not result.get("job_id")
+    assert result["code"] == "skill_review_busy"
+    assert result["error"] == "Review these files after the current review ends."
+
+
+def test_detached_auth_failure_keeps_sign_in_action_in_card(tmp_path, monkeypatch):
+    from ouroboros import skill_review_runner as runner
+    from ouroboros.utils import atomic_write_json
+
+    root = tmp_path / "drive"
+    atomic_write_json(runner.review_job_state_path(root, "alpha"), {
+        "status": "completed", "wave_pending": True, "job_id": "j", "record_id": "r", "content_hash": "digest"})
+    record = {"surface": "skill", "state": "settled", "record_id": "r", "subject": {"skill": "alpha", "tree_sha": "digest"},
+              "verdict": {"aggregate": "QUORUM_FAILED"}, "rows": [{"slot_id": "s1", "failure_code": "auth_required"}]}
+    monkeypatch.setattr("ouroboros.tools.review_skill.skill_record_rows", lambda *a, **k: [record])
+    monkeypatch.setattr("ouroboros.review_ledger.load_record", lambda *a: record)
+    current = runner.skill_review_ui_projection(root, "alpha")["current"]
+    assert current["dispatch_refusal_code"] == "missing_credential"
+    assert current["content_hash"] == "digest"
+
+
+@pytest.mark.parametrize("heartbeat_lag,awake_lag", [(360, None), (10800, 15)])
+def test_maintenance_preserves_a_live_review_after_sleep(tmp_path, monkeypatch, heartbeat_lag, awake_lag):
+    from datetime import datetime, timedelta, timezone
+    from ouroboros import skill_review_runner as runner
+
+    now = datetime.now(timezone.utc)
+    path = runner.review_job_state_path(tmp_path, "weather")
+    checkpoint = {"skill": "weather", "job_id": "job-1", "status": "running", "pid": 123,
+                  "started_at": (now - timedelta(days=1)).isoformat(),
+                  "last_heartbeat_at": (now - timedelta(seconds=heartbeat_lag)).isoformat()}
+    if awake_lag is not None:
+        checkpoint["heartbeat_monotonic"] = runner.time.monotonic() - awake_lag
+    runner._write_review_job(path, checkpoint)
+    original = path.read_bytes()
+    monkeypatch.setattr(runner, "_pid_alive", lambda pid: pid == 123)
+
+    assert runner.reconcile_stale_review_jobs(tmp_path, repo_path="") == 0
+    assert path.read_bytes() == original
+    runner._beat_review_job(tmp_path, "weather", tmp_path, "job-1")
+    resumed = runner.read_review_job(tmp_path, "weather")
+    assert resumed["status"] == "running" and resumed["last_heartbeat_at"] > checkpoint["last_heartbeat_at"]
+
+
+@pytest.mark.parametrize(("alive", "age", "status", "reason"), [
+    (True, 360, "running", "heartbeat_stale"), (True, 7300, "interrupted", "heartbeat_stale"),
+    (False, 10, "interrupted", "owner_process_exited"), (None, 360, "interrupted", "heartbeat_stale"),
+])
+def test_card_projects_missed_heartbeat_until_job_can_be_retried(tmp_path, monkeypatch, alive, age, status, reason):
+    from datetime import datetime, timedelta, timezone
+    from ouroboros import skill_review_runner as runner
+
+    path = runner.review_job_state_path(tmp_path, "alpha")
+    runner._write_review_job(path, {"status": "running", "job_id": "job", "pid": 12 if alive is not None else None,
+                                    "last_heartbeat_at": (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat()})
+    monkeypatch.setattr(runner, "_pid_alive", lambda pid: alive)
+    original = path.read_bytes()
+    row = runner.skill_review_ui_projection(tmp_path, "alpha")["current"]
+    assert row["status"] == row["lifecycle_status"] == status
+    if status == "running":
+        assert row["stale"] and row["stale_reason"] == reason and not row.get("terminal_reason")
+        assert row["heartbeat_timeout_seconds"] == runner._STALE_REVIEW_JOB_SEC
+    else:
+        assert row["terminal_reason"] == reason
+    assert path.read_bytes() == original

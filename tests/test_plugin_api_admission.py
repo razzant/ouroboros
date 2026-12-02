@@ -192,6 +192,7 @@ def test_owner_attestation_refuses_a_fieldless_extension(tmp_path, monkeypatch):
     outcome = run_owner_attestation(ctx, drive_root, skill, skill.content_hash)
     assert outcome.status == "pending"
     assert "PluginAPI 2.0 admission" in outcome.error
+    assert (outcome.total_tokens, outcome.cost_usd) == (0, 0.0)
     # Nothing persisted: no attestation marker, no verdict.
     from ouroboros.skill_loader import skill_state_dir
 

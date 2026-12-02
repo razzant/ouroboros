@@ -163,9 +163,8 @@ def capture_commit_review_evidence(ctx: Any) -> dict:
             "original_refs": copy.deepcopy(refs)}
 
 
-def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dict:
-    """Read the frozen request's evidence on reconciliation, never current trace (``key``:
-    this browser/vision exhibit, or ``preflight_execution``, the test execution fact)."""
+def _pending_review_facts(ctx: Any, key: str):
+    """The requested exhibit and billing identity from each retained original seat request."""
     from ouroboros.tools.review_change_custody import recorded_commit_assignment
 
     attempt = getattr(ctx, "_pending_review_attempt", None)
@@ -179,18 +178,38 @@ def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dic
                 # The write-ahead roster survives a crash before result prompt_refs.
                 # Validate its original request against this operation's full custody.
                 request, _slot = recorded_commit_assignment(ctx, surface, row)
-                evidence = (request.evidence or {}).get(key)
+                original = vars(request)
             else:  # Older rows retain only their exact selected prompt source.
                 payload = _commit_source_payload(ctx, (row.get("prompt_ref") or {}).get("redacted_projection_ref") or {})
-                request = payload.get("request") or {}
-                if request.get("task_id") != ctx.task_id:
+                original = payload.get("request") or {}
+                if original.get("task_id") != ctx.task_id:
                     continue
-                evidence = (request.get("evidence") or {}).get(key)
-            if isinstance(evidence, dict) and evidence:
-                return evidence
+            evidence = original.get("evidence")
+            exhibit = evidence.get(key) if isinstance(evidence, dict) else None
+            wave_id = original.get("resolved_wave_id")
+            yield exhibit if isinstance(exhibit, dict) else {}, wave_id if isinstance(wave_id, str) else ""
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
-    return {}  # Legacy/pending-without-source is not permission to make a new one.
+
+
+def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dict:
+    """Read the frozen request's evidence on reconciliation, never current trace (``key``:
+    this browser/vision exhibit, or ``preflight_execution``, the test execution fact)."""
+    for evidence, _ in _pending_review_facts(ctx, key):
+        if evidence:
+            return evidence
+    return {}
+
+
+def pending_skill_review_origin(ctx: Any) -> tuple[dict, str]:
+    """Recover the original preflight exhibit and billing identity before the first ledger write."""
+    execution, wave_id = {}, ""
+    for exhibit, original_wave_id in _pending_review_facts(ctx, "preflight_execution"):
+        execution = execution or exhibit
+        wave_id = wave_id or original_wave_id
+        if wave_id and execution:
+            break
+    return execution, wave_id
 
 
 def materialize_commit_review_session_view(evidence: dict, repo_dir: Any) -> dict:

@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from ouroboros.review_continuation import ContinuationRefused
 from ouroboros.review_ledger import ledger_root, load_record
 from ouroboros.skill_loader import compute_content_hash, load_review_state
@@ -36,7 +38,8 @@ def _collected(monkeypatch, calls):
     from ouroboros.tools import review_collection
     from ouroboros.tools.review_change import review_result
 
-    def collect(ctx, reference, continue_seats=None):
+    def collect(ctx, reference, continue_seats=None, *, skill_lifecycle):
+        assert skill_lifecycle
         calls.append((reference, continue_seats))
         return {**review_result(load_record(ledger_root(ctx), reference["record_id"]), reused=False),
                 "continuation": {"continued": [{"seat_id": "s", "operation_id": "review_continue_x", "rejoined": False}]}}
@@ -51,6 +54,7 @@ def test_the_recorded_bytes_are_projected_and_a_wrong_reference_gains_nothing(tm
     wrong = continue_skill_review(ctx, "alpha", reference={"record_id": outcome.record_id, "content_hash": "other"},
                                   continue_seats=seats)
     assert wrong.status == "pending" and wrong.dispatch_refusal_code == "TOOL_ARG_ERROR" and not calls
+    assert (wrong.total_tokens, wrong.cost_usd) == (0, 0.0)
     continued = continue_skill_review(ctx, "alpha", reference={"record_id": outcome.record_id,
                                                                "content_hash": outcome.content_hash}, continue_seats=seats)
     assert calls == [({"record_id": outcome.record_id, "task_id": "skill-author", "surface": "skill"}, seats)]
@@ -76,7 +80,8 @@ def test_a_refused_choice_names_the_current_offer(tmp_path, monkeypatch):
     ctx, _skill_dir, _drive_root, outcome = _reviewed(tmp_path, monkeypatch)
     from ouroboros.tools import review_collection
 
-    def refuse(ctx, reference, continue_seats=None):
+    def refuse(ctx, reference, continue_seats=None, *, skill_lifecycle):
+        assert skill_lifecycle
         raise ContinuationRefused("not_continuable", "answered", [{"seat_id": "s", "operation_id": "op-now"}])
     monkeypatch.setattr(review_collection, "collect_change", refuse)
     refused = continue_skill_review(ctx, "alpha", reference={"record_id": outcome.record_id,
@@ -93,7 +98,7 @@ def test_the_tool_and_the_skills_api_route_an_exact_choice_into_the_exact_path(t
 
     seen = []
     monkeypatch.setattr(skill_review, "continue_skill_review", lambda ctx, name, **kw: seen.append((ctx.task_id, name, kw)) or
-                        skill_review._pending(name, "collected"))
+                        skill_review.SkillReviewOutcome(skill_name=name, status="pending", error="collected"))
 
     async def lifecycle(ctx, skill_name, *, source, review_impl, **_kw):
         review_impl(ctx, skill_name)
@@ -113,3 +118,61 @@ def test_the_tool_and_the_skills_api_route_an_exact_choice_into_the_exact_path(t
     assert seen == [("api_skill_review", "alpha", {"reference": {"record_id": "rl-1", "content_hash": "h"},
                                                    "continue_seats": [{"seat_id": "s", "operation_id": "o"}]})]
     assert "continue_seats" in _REVIEW_SCHEMA["parameters"]["properties"]
+
+
+@pytest.mark.parametrize(("failure", "expected_code"), [
+    ("auth_required", "SKILL_REVIEW_AUTH_REQUIRED"),
+    ("connection_unavailable", "SKILL_REVIEW_CONNECTION_UNAVAILABLE"),
+])
+def test_rejoined_access_failure_keeps_its_typed_result_and_delivery(tmp_path, monkeypatch, failure, expected_code):
+    import os
+
+    from ouroboros import review_ledger, skill_review_runner
+    from ouroboros.skill_review import read_skill_review
+    from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tools import review_collection, tool_result
+    from ouroboros.tools.review_change import review_result
+
+    ctx, _, drive, outcome = _reviewed(tmp_path, monkeypatch)
+    ref = {"record_id": outcome.record_id, "content_hash": outcome.content_hash, "job_id": "job"}
+    record = load_record(ledger_root(ctx), outcome.record_id)
+    record["state"] = "pending"
+    record["brief"]["skill"]["job_id"] = "job"
+    monkeypatch.setattr(review_ledger, "load_record", lambda *_: record)
+    monkeypatch.setattr(skill_review_runner, "read_review_job", lambda *a, **kw: {
+        **ref, "pid": os.getpid(), "task_id": ctx.task_id, "skill": "alpha"})
+    monkeypatch.setattr(review_collection, "resolve_reference", lambda *_: (drive, None, record))
+
+    def finish(*args, **kwargs):
+        assert kwargs["read_only"]
+        record.update(state="settled", verdict={"aggregate": "QUORUM_FAILED"})
+        record["rows"][0].update(status="error", failure_code=failure)
+        return review_result(record, reused=True)
+    monkeypatch.setattr(review_collection, "collect_wave", finish)
+    binding = build_resolved_resource_binding(ctx, root="skill_payload", operation="review", path=".", skill_name="alpha")
+    monkeypatch.setattr(ctx, tool_result._TOOL_RESULT_ATTR, None, raising=False)
+    text = read_skill_review(ctx, "alpha", ref, binding=binding, rejoin=True)
+    typed = tool_result._published_tool_result(ctx, None)
+    assert typed.text == text and typed.meta["review_delivery"]["record_id"] == outcome.record_id
+    assert (typed.status, typed.code) == ("unavailable", expected_code)
+    assert "Accounts and keys" in text
+
+
+@pytest.mark.parametrize("notified", [False, True])
+def test_a_detached_job_spaces_expensive_custody_reads_while_the_wave_is_open(tmp_path, monkeypatch, notified):
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import review_ledger, review_pause
+    from ouroboros.skill_review import await_skill_review_record
+
+    records = iter([{"state": "pending"}, {"state": "settled"}])
+    monkeypatch.setattr(review_ledger, "ledger_root", lambda ctx: tmp_path)
+    monkeypatch.setattr(review_ledger, "load_record", lambda *_: next(records))
+    monkeypatch.setattr(review_pause, "_left_roster_settled", lambda duty: False)
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    event = SimpleNamespace(wait=lambda timeout: True) if notified else None
+    outcome = SimpleNamespace(record_id="record", settlement=({"retry_key": "wave"}, event))
+    assert await_skill_review_record(None, outcome, lambda: True)["state"] == "settled"
+    assert sleeps == [15]

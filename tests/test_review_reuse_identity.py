@@ -830,20 +830,39 @@ def test_inline_source_reading_guidance_changes_skill_identity(harness):
 # --- recorded identity, paid history and the material axes ---------------------------------------------------
 
 
-def test_a_running_wave_is_collected_under_its_recorded_contract_after_the_instructions_changed(leaving):
-    """The author left a running wave; the brief's instructions then changed. Re-issuing the call rejoins the
-    open operation at $0 and settles it under the identity its dispatch recorded."""
+@pytest.mark.parametrize("separate_worker", [False, True], ids=["local", "other-process"])
+def test_a_running_wave_is_collected_under_its_recorded_contract_after_the_instructions_changed(leaving, separate_worker):
+    """Changing the brief while a seat runs leaves the reference and its dispatch identity intact."""
     L, h = leaving, leaving.h
     reference = _leave(L)
+    if separate_worker:
+        import os
+        from ouroboros import skill_review_runner
+
+        read_job = skill_review_runner.read_review_job
+
+        def remote_job(*args, **kwargs):
+            job = read_job(*args, **kwargs)
+            if job.get("pid"):
+                job["pid"] = os.getppid()
+            return job
+
+        h.monkeypatch.setattr(skill_review_runner, "read_review_job", remote_job)
+        h.monkeypatch.setattr("ouroboros.tools.review_collection.collect_wave",
+                              lambda *a, **kw: pytest.fail("only the owning process can join a local seat"))
     recorded = dict(review_ledger.load_record(h.drive, reference["record_id"])["fingerprints"])
     _revise(h.monkeypatch, "_PREAMBLE")
     _read_mail(L)
+    pending = L.join(*L.call(review_reference=reference))
+    assert json.loads(pending.split("\n", 1)[1])["state"] == "pending"
     thread, box = L.call()
-    thread.join(1.0)
-    assert thread.is_alive(), "the re-issue rejoins the running wave"
+    thread.join(1)
+    assert thread.is_alive(), "reissuing the call joins the original paid wave"
     L.gate.set()
-    text = L.join(thread, box)
-    assert len(_physical_sends(h)) == 1 and "The review is still running" not in text, text
+    assert "The review is still running" not in L.join(thread, box)
+    _until(lambda: _settled_record(h, reference["record_id"]))
+    text = L.join(*L.call(review_reference=reference))
+    assert len(_physical_sends(h)) == 1 and "Recorded skill review read at $0" in text, text
     record = review_ledger.load_record(h.drive, reference["record_id"])
     assert record["state"] == "settled" and record["fingerprints"] == recorded
     from ouroboros.review_state import load_state
@@ -851,7 +870,7 @@ def test_a_running_wave_is_collected_under_its_recorded_contract_after_the_instr
 
     attempts = [row for row in load_state(review_state_root(h.ctx)).filter_attempts(tool_name="review_skill") if row.paid]
     assert {row.review_contract_fingerprint for row in attempts} == {recorded["review_contract"]}
-    assert _state(h).record_id == reference["record_id"]
+    _until(lambda: _state(h).record_id == reference["record_id"])
 
 
 def test_a_left_wave_settled_before_the_change_stays_collectable_by_its_reference(leaving):

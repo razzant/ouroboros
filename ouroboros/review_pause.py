@@ -60,6 +60,7 @@ ADDRESSED_EVENT = "addressed_event"
 HELPER_EVENT = "helper_result"
 REVIEW_EVENT = "review_result"
 TIME_EVENT = "wake_at"
+PROGRESS_EVENT = "review_in_progress"
 # The author never waits at all (a Presence completion: its speech is never held): its drain leaves at once,
 # no mailbox notice follows, and the wave settles as an unwaited one (``owe_unwaited_review``).
 DEPARTED_EVENT = "author_departed"
@@ -73,10 +74,10 @@ PROCESS_TOKEN = uuid.uuid4().hex
 _RECEPTIVE: contextvars.ContextVar = contextvars.ContextVar("ouroboros_receptive_review_author", default=None)
 
 
-def receptive_binding(ctx: Any, wake_on: Any = None, *, state: Any = None) -> Optional[Dict[str, Any]]:
+def receptive_binding(ctx: Any, wake_on: Any = None, *, state: Any = None, report_running: bool = False) -> Optional[Dict[str, Any]]:
     """An author with a continuation owner hears mail while it waits; a script or a
     caller without that owner keeps its synchronous wait (``None``)."""
-    if not (callable(getattr(ctx, "owner_wait_callback", None)) or callable(getattr(ctx, "review_wait_callback", None))):
+    if not (report_running or callable(getattr(ctx, "owner_wait_callback", None)) or callable(getattr(ctx, "review_wait_callback", None))):
         return None
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if not drive_root or not task_id:
@@ -84,7 +85,8 @@ def receptive_binding(ctx: Any, wake_on: Any = None, *, state: Any = None) -> Op
     from ouroboros.owner_mailbox import OwnerMailboxPeek
     from ouroboros.review_waiting import select_helpers
 
-    return {"drive_root": pathlib.Path(drive_root), "task_id": task_id, "attempt": getattr(ctx, "task_attempt", None) or 1,
+    return {**({"report_running_after": time.monotonic() + DETACH_POLL_SEC} if report_running else {}),
+            "drive_root": pathlib.Path(drive_root), "task_id": task_id, "attempt": getattr(ctx, "task_attempt", None) or 1,
             "task_attempt": getattr(ctx, "task_attempt", None) or 1, "repo_dir": getattr(ctx, "repo_dir", None),
             "task_metadata": copy.deepcopy(getattr(ctx, "task_metadata", None) or {}),
             "_loop_mailbox_seen_ids": frozenset(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
@@ -242,7 +244,8 @@ def author_detaches(operation: Any, pending_entries: Iterable[Any]) -> bool:
         observed = wake_reason(SimpleNamespace(**binding), binding, entries=pending_entries) if binding and not departed else ""
         reason = (DEPARTED_EVENT if departed else HELPER_EVENT if observed.startswith(("task:", "run:"))
                   else TIME_EVENT if observed == "timeout" else REVIEW_EVENT if observed == REVIEW_EVENT
-                  else ADDRESSED_EVENT if observed else "")
+                  else ADDRESSED_EVENT if observed else
+                  PROGRESS_EVENT if time.monotonic() >= binding.get("report_running_after", float("inf")) else "")
         if not reason:
             return False
         binding["_swarm_wait_outcome"] = observed or reason
@@ -278,7 +281,7 @@ def left_wait_only(entry: Any) -> bool:
     The one definition the drain's PENDING row (``detached_actor``) and the seat's own start checkpoint
     (``review_state_custody``) read."""
     return (not getattr(entry, "pause_before_launch", False) and getattr(entry, "author_left_for", "")
-            in {ADDRESSED_EVENT, HELPER_EVENT, REVIEW_EVENT, TIME_EVENT, DEPARTED_EVENT})
+            in {ADDRESSED_EVENT, HELPER_EVENT, REVIEW_EVENT, TIME_EVENT, PROGRESS_EVENT, DEPARTED_EVENT})
 
 
 def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, usage_ctx: Any,
@@ -311,6 +314,8 @@ def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, us
         "separately and its outcome settles into the record and a late mark in the author's room. No verdict "
         "yet; nothing was committed or applied."
         if yielded and left_for == DEPARTED_EVENT else
+        "The skill review is still running. Its result will be available from the review reference."
+        if yielded and left_for == PROGRESS_EVENT else
         ("A selected outcome or wake time was ready while this reviewer was " if left_for in {HELPER_EVENT, REVIEW_EVENT, TIME_EVENT} else
          "An addressed message reached the author while this reviewer was ")
         + ("preparing its first launch, which still sends" if unsent else "running")
@@ -458,22 +463,36 @@ def notify_when_settled(rows: List[Dict[str, Any]], notify: Callable[[int], None
     return True
 
 
+def _skill_read_instruction(args: dict) -> str:
+    if not args:
+        return "The review ledger keeps its outcome."
+    return ("The author can read it at $0 with "
+            f"skill_review(skill={json.dumps(args['skill'])}, review_reference={json.dumps(args['review_reference'])}).")
+
+
+_SKILL_SETUP = ("If the originating job still owns the reviewed files, it applies the verdict "
+                "and finishes requested setup automatically.")
+
+
 def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, attempt: int = 0,
-                      record_id: str = "", attempt_root=None, attempt_task_id: str = "") -> Optional[Dict[str, Any]]:
+                      record_id: str = "", attempt_root=None, attempt_task_id: str = "",
+                      on_settlement: Optional[Callable] = None) -> Optional[Dict[str, Any]]:
     """The author left this wave for mail, a selected outcome or a wake time: keep the wait on ``ctx._left_review_wait``
     (the serializer carries it; a new turn resets it), persist the room duty before process-local state can be lost
     (``_owe_left_review``); once the whole roster settles, send ONE notice per continuation made current to this listener
     (a verified successor included), or with no live drain hand the bound record to ``ended_left_review``. ``None``: no wait."""
     # Every seat THIS call left (a seat Pause latched earlier included), once one has a wait-only reason.
     rows = [row for row in (getattr(ctx, "_review_detached_operations", None) or []) if row.get("retry_key") == retry_key]
-    if not retry_key or not any(row.get("reason") in {ADDRESSED_EVENT, HELPER_EVENT, REVIEW_EVENT, TIME_EVENT} for row in rows):
+    if not retry_key or not any(row.get("reason") in {ADDRESSED_EVENT, HELPER_EVENT, REVIEW_EVENT, TIME_EVENT, PROGRESS_EVENT} for row in rows):
         return None
     from ouroboros.review_continuation import continued_operations
-    from ouroboros.review_waiting import save_wait
+    from ouroboros.review_waiting import save_wait, skill_review_read_args
     from ouroboros.tool_access_paths import canonical_data_root
 
     task_id, drive_root = str(getattr(ctx, "task_id", "") or ""), pathlib.Path(ctx.drive_root)
-    continued = continued_operations(_left_record({"canonical_root": canonical_data_root(ctx), "record_id": record_id}))
+    wave = _left_record({"canonical_root": canonical_data_root(ctx), "record_id": record_id})
+    continued = continued_operations(wave)
+    skill_args = skill_review_read_args(wave) if surface == "skill" else {}
     identity = (f"{surface}\0{task_id}\0{retry_key}\0{int(attempt or 0)}\0{record_id}"
                 + "".join(f"\0{op}" for op in continued))  # each continuation made current is its own notice
     wait = {"surface": surface, "binding": f"{surface}-review:{retry_key}", "retry_key": retry_key,
@@ -487,6 +506,8 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
     if (wait.get("selection") or {}).get("reviewers"):
         wait["selection"]["record_id"] = str(record_id or "")
     wait["review_reference"] = {"record_id": str(record_id), "surface": surface, "task_id": _left_task_id(wait)}
+    if skill_args:
+        wait.update(skill=skill_args["skill"], review_reference=skill_args["review_reference"])
     wait["continued"] = continued
     wait["duty_id"] = _left_mark_id(wait)
     if record_id:
@@ -497,7 +518,7 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
     named = f"attempt #{wait['attempt']}" if wait["attempt"] else f"record {wait['record_id'] or retry_key[-12:]}"
     named += f" of task {attempt_task_id}" if attempt_task_id not in ("", task_id) else ""
     record = {key: wait[key] for key in ("surface", "task_id", "attempt", "record_id", "retry_key", "msg_id",
-              "selection", "seen_helpers", "seen_outcomes", "review_reference", "continued", "attempt_root", "attempt_task_id") if key in wait}
+              "selection", "seen_helpers", "seen_outcomes", "review_reference", "skill", "continued", "attempt_root", "attempt_task_id") if key in wait}
     # The late mark's root and the author's drive, bound by value; the duty lands before this call returns.
     record.update(unknown_seats=0, drive_root=str(drive_root), canonical_root=str(canonical_data_root(ctx)))
     _owe_left_review(record)
@@ -510,10 +531,15 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
         unknown = record["unknown_seats"] if verdict else max(1, unknown)
         record["unknown_seats"] = unknown
         status = "[Review custody] The local wait ended for" if unknown else "[Review settled] The reviewers finished"
-        text = (f"{status} the paid {surface} review ({named}) you left while a chosen event was ready"
-                + (f"; durable revision {record.get('revision')} reads {verdict}" if verdict else "") + ". "
-                f"That review call committed or applied nothing. Re-issue {reissue} to collect its outcome at $0 "
-                "(no second dispatch), or choose another course.")
+        subject = (f"the skill review ({named})" if surface == "skill"
+                   else f"the paid {surface} review ({named}) you left while a chosen event was ready")
+        text = (f"{status} {subject}"
+                + (f"; durable revision {record.get('revision')} reads {verdict}" if verdict else "") + ". ")
+        if surface == "skill":
+            text += f"{_SKILL_SETUP} {_skill_read_instruction(skill_args)}"
+        else:
+            text += (f"That review call committed or applied nothing. Re-issue {reissue} to collect its outcome at $0 "
+                     "(no second dispatch), or choose another course.")
         if unknown:
             text += (f" {unknown} seat(s) have no confirmed outcome and stay unknown; "
                      "the same call reads what was recorded.")
@@ -533,13 +559,44 @@ def watch_left_review(ctx: Any, *, surface: str, retry_key: str, reissue: str, a
         # no release: the owed duty keeps the outcome for the room once the author's task ended (#1738).
         wait.update(done=True, noticed=bool(written), unknown_seats=int(unknown), notice=text, msg_id=msg_id if written else record["msg_id"])
 
-    notify_when_settled(rows, notify, settled_keys=(getattr(ctx, "_review_settled_attempts", None) or {}).keys())
+    if on_settlement is not None:
+        # The originating job still owns setup. Wake it after the listener's durable write,
+        # including an inconclusive settlement: its collector can then read known custody.
+        done = threading.Event()
+
+        def notify_job(unknown: int) -> None:
+            try:
+                notify(unknown)
+            finally:
+                done.set()
+
+        watching = notify_when_settled(rows, notify_job, settled_keys=(getattr(ctx, "_review_settled_attempts", None) or {}).keys())
+        on_settlement((record, done if watching else None))
+    else:
+        notify_when_settled(rows, notify, settled_keys=(getattr(ctx, "_review_settled_attempts", None) or {}).keys())
+    return wait
+
+
+def bind_wave_settlement(ctx, result, *, surface, retry_key, durable, skill_lifecycle=False, continued=()):
+    """A pending skill job receives its local listener along with the result. The ledger stays serializable."""
+    def bind(handle):
+        result["settlement"] = handle
+
+    pending = result.get("state") == "pending"
+    receiver = bind if pending and skill_lifecycle else None
+    record_id = result["record_id"]
+    wait = (watch_left_review(ctx, surface=surface, retry_key=retry_key, record_id=record_id,
+                              reissue="skill_review" if surface == "skill" else "review_change(review_reference=the original reference)",
+                              on_settlement=receiver) if durable else None)
+    if pending and wait is None:
+        owe_unwaited_review(ctx, surface=surface, retry_key=retry_key, record_id=record_id,
+                            continued=continued, on_settlement=receiver)
     return wait
 
 
 def owe_unwaited_review(ctx: Any, *, surface: str, retry_key: str, record_id: str, attempt: int = 0,
                         left: str = "unwaited", attempt_root: Any = None, attempt_task_id: str = "",
-                        continued: Any = (), selected_operations: Any = ()) -> bool:
+                        continued: Any = (), selected_operations: Any = (), on_settlement: Optional[Callable] = None) -> bool:
     """Persist an after-end left-wave duty when no ``watch_left_review`` mail wait owns it (an unwaited wave, an unread
     settled wave, or an explicit continuation selection/reselection); never downgrades an existing mail-left duty."""
     from ouroboros.tool_access_paths import canonical_data_root
@@ -549,13 +606,16 @@ def owe_unwaited_review(ctx: Any, *, surface: str, retry_key: str, record_id: st
     task_id, drive_root, canonical = str(getattr(ctx, "task_id", "") or ""), pathlib.Path(ctx.drive_root), canonical_data_root(ctx)
     cont = [] if left == "unread" else [str(op) for op in (continued or ()) if op]
     identity = f"{surface}\0{task_id}\0{retry_key}\0{int(attempt or 0)}\0{record_id}" + "".join(f"\0{op}" for op in cont)
-    return _owe_left_review({
+    record = {
         "surface": surface, "task_id": task_id, "attempt": int(attempt or 0), "record_id": str(record_id),
         "retry_key": retry_key, "unknown_seats": 0, "left": left, "drive_root": str(drive_root), "canonical_root": str(canonical),
         "msg_id": f"{surface}-review-settled:" + hashlib.sha256(identity.encode()).hexdigest()[:24],
         **({"continued": cont} if cont else {}),
         **({"selected_operations": [str(op) for op in selected_operations if op]} if selected_operations else {}),
-        **({"attempt_root": str(attempt_root), "attempt_task_id": attempt_task_id or task_id} if attempt_root is not None else {})})
+        **({"attempt_root": str(attempt_root), "attempt_task_id": attempt_task_id or task_id} if attempt_root is not None else {})}
+    if on_settlement is not None:
+        on_settlement((record, None))
+    return _owe_left_review(record)
 
 
 def retire_unread_review(ctx: Any, *, surface: str, record_id: str) -> bool:
@@ -594,6 +654,11 @@ def retire_unread_review(ctx: Any, *, surface: str, record_id: str) -> bool:
 
 def left_review_custody_note(wait: Dict[str, Any]) -> str:
     """What an author restored in another process learns of the review it left."""
+    if wait.get("surface") == "skill":
+        args = {"skill": wait["skill"], "review_reference": wait["review_reference"]} if wait.get("skill") else {}
+        return ("[Review custody] This process no longer owns the running skill review. "
+                + _skill_read_instruction(args)
+                + f" Seats without a recorded outcome remain unknown. Selected wake sources: {json.dumps(wait.get('selection') or {})}.")
     return (f"[Review custody] The {wait.get('surface') or 'change'} review you left for an addressed message is "
             "no longer in this process's live custody (a restart or new execution). Nothing was committed or "
             f"applied. Re-issue {wait.get('reissue') or 'the same unchanged call'} to collect what its reviewers "
@@ -949,7 +1014,8 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
         data=json.dumps(source, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"), extension="json")
     named = f"attempt #{attempt_no}" if attempt_no else f"record {record.get('record_id') or retry_key[-12:]}"
     unknown = [seat for seat in seats if _seat_words(seat).startswith("outcome unknown")]
-    how = ("that its author stopped waiting for" if record.get("left") == "unwaited"
+    how = ("that continued after the tool returned" if surface == "skill"
+           else "that its author stopped waiting for" if record.get("left") == "unwaited"
            else "that never reached its author" if record.get("left") == "unread"
            else "that its author left for an addressed message")
     outcome = outcome_facts(settled)  # the same facts the mark keeps, told in the same words as the list
@@ -957,9 +1023,15 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
     # clause speaks of this call alone: what the task merged under another record is not this mark's to deny.
     head = (f"The paid {surface} review ({named}) {how}, kept here because its author's task ended. "
             + (f"Its record now reads {outcome_words(outcome)}" if (outcome or {}).get("verdict") else "No panel verdict was formed for it")
-            + "; the review call itself committed or applied nothing; "
+            + ("; " if surface == "skill" else "; the review call itself committed or applied nothing; ")
             + (f"per-seat attempt details are unavailable ({gap}), and the saved ledger outcome is retained." if gap and (outcome or {}).get("verdict")
                else f"its record could not be read ({gap}), so every seat's outcome stays unknown." if gap else "each seat's recorded state follows."))
+    if surface == "skill":
+        from ouroboros.review_waiting import skill_review_read_args
+
+        args = skill_review_read_args(settled or {}) or (
+            {"skill": record["skill"], "review_reference": record["review_reference"]} if record.get("skill") else {})
+        head += f" {_SKILL_SETUP} {_skill_read_instruction(args)}"
     if unknown:
         head += f" {len(unknown)} seat(s) have no retained outcome and stay unknown; nothing is sent again."
     return {"surface": _LEFT_SURFACES.get(surface, surface), "task_id": task_id, "source_ref": ref,

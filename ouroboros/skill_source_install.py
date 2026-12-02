@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import shutil
-import threading
+import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
@@ -448,9 +448,24 @@ def run_in_lane(drive_root: pathlib.Path, kind: str, target: str, runner: Callab
     )
 
 
+def _await_install_review_slot(drive_root: pathlib.Path, name: str, digest: str, queued: str) -> bool:
+    """Wait outside the lane. Return True if a matching job takes responsibility for setup."""
+    from ouroboros.skill_lifecycle_queue import lifecycle_job_reserved
+    from ouroboros.skill_review_runner import _running_job_interrupt_reason, read_review_job
+
+    while True:
+        time.sleep(1)
+        job = read_review_job(drive_root, name)
+        live = job.get("status") == "running" and not _running_job_interrupt_reason(job)
+        if digest and job.get("content_hash") == digest and (live or (queued and job.get("job_id") == queued)):
+            return True
+        if not live and not (queued and lifecycle_job_reserved(queued)):
+            return False
+
+
 def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[pathlib.Path] = None,
                  reviewers: Optional[List[str]] = None, reason: str = "", chosen_by: str = "owner", panel: Any = None,
-                 ctx: Any = None) -> None:
+                 ctx: Any = None, digest: str = "") -> None:
     """Start the ordinary review job of an install in the background.
 
     The review lends the lifecycle lane out while its panel reads the frozen payload; when it leaves no
@@ -461,7 +476,7 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
     from ouroboros.marketplace.install import _MarketplaceReviewCtx
     from ouroboros.model_wait import TaskModelWait, current_model_wait, operation_wait_scope
     from ouroboros.config import REPO_DIR
-    import contextvars
+    from ouroboros.skill_lifecycle_queue import start_review_delivery
     import copy
 
     panel = panel or compose_review_panel(reviewers or (), reason, surface="skill", chosen_by=chosen_by)
@@ -476,7 +491,6 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
         review_ctx.messages = list(getattr(ctx, "messages", None) or [])
         review_ctx.pending_events = []
         review_ctx.owner_wait_callback = review_ctx.review_wait_callback = None
-    caller_context = contextvars.copy_context()
     # This worker owns no author slot. Give the ordinary review operation a
     # frozen task frame, without the author's live waits/typing or call clocks.
     # Its own operation wait still retains Stop, Pause, custody and billing.
@@ -493,22 +507,40 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
         review_wait.overrides.update(copy.deepcopy(parent.overrides))
         review_ctx.model_wait_context = review_wait
     source = "tool" if ctx is not None else "skills"
-    digest = str(((read_install_record(drive_root, name) or {}).get("release") or {}).get("digest") or "")
+    install = read_install_record(drive_root, name) or {}
+    pending_update = install.get("pending_update")
+    digest = digest or str((install.get("release") or {}).get("digest") or "")
+
     def _run() -> None:
         with operation_wait_scope(review_wait):
+            replaced_update = None
             try:
                 from ouroboros.config import get_skills_repo_path
                 from ouroboros.skill_review_runner import run_skill_review_lifecycle_blocking
 
-                run_skill_review_lifecycle_blocking(review_ctx, name, source=source, repo_path=get_skills_repo_path(), _panel=panel)
+                while True:
+                    result = run_skill_review_lifecycle_blocking(
+                        review_ctx, name, source=source, repo_path=get_skills_repo_path(),
+                        expected_update_digest=digest, _panel=panel)
+                    if result.get("busy_content_hash") or result.get("awaiting_checkpoint"):
+                        queued = result.get("job_id", "") if result.get("awaiting_checkpoint") else ""
+                        if _await_install_review_slot(drive_root, name, digest, queued):
+                            return
+                        continue
+                    if result.get("superseded"):
+                        if not pending_update:
+                            return
+                        replaced_update = pending_update
+                    elif result.get("job_id"):
+                        return
+                    break
             except Exception:
                 log.warning("Review after install failed for %s", name, exc_info=True)
-            finally:
-                if update_backup_path(drive_root, name).exists():
-                    run_in_lane(drive_root, "update_settle", name, lambda: settle_pending_update(
-                        drive_root, name, expected_digest=digest))
+            if update_backup_path(drive_root, name).exists():
+                run_in_lane(drive_root, "update_settle", name, lambda: settle_pending_update(
+                    drive_root, name, expected_digest=digest, replaced_update=replaced_update))
 
-    threading.Thread(target=caller_context.run, args=(_run,), daemon=True, name=f"skill-install-review-{name}").start()
+    start_review_delivery(f"skill-install-review-{name}", _run)
 
 
 def settle_pending_updates_at_startup(drive_root: pathlib.Path) -> None:
@@ -770,6 +802,7 @@ def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     record = read_install_record(pathlib.Path(drive_root), name) or {}
     trusted = record.get("basis") in {"trusted", "self_check", "owner_skip"}
     out = {"ok": True, "name": name, "mode": "replace", "basis": record.get("basis"),
+           "digest": (record.get("release") or {}).get("digest", ""),
             **({"acceptance": accept_and_turn_on(drive_root, name, repo_dir=repo_dir)} if trusted
                else {"needs_review": True})}
     if record.get("basis") == "trusted" and (acceptance_options.get("check") != "review"

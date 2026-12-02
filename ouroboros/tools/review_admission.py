@@ -377,6 +377,66 @@ def triad_not_dispatched_records(
     return records
 
 
+def skill_credential_admission(plan: dict) -> tuple:
+    """Keep the assigned denominator. Only usable connections reach a physical send."""
+    from ouroboros.credential_refusal import CredentialMissing
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_models import provider_for_model
+    from ouroboros.remote_engines import engine_connection
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_model_routes import adaptive_quorum
+
+    refusals = {}
+    engines = plan.get("engines") or []
+    for i, model in enumerate(plan["models"]):
+        seat = plan["slot_ids"][i]
+        try:
+            if plan["routes"][i] == ReviewRouteKind.AGENT_SESSION:
+                if i < len(engines) and engines[i]:
+                    engine_connection(engines[i])
+            elif not plan["use_local"][i]:
+                resolve_target(model, require_configured=True)
+        except ClaudexorUnavailable as exc:
+            refusals[i] = {"kind": exc.code, "seat_id": seat, "message": f"Reviewer {seat}: {exc}"}
+        except CredentialMissing as exc:
+            refusals[i] = {"kind": exc.reason, "seat_id": seat, "message": (
+                f"Reviewer {seat} needs credentials for {exc.connection}. "
+                "Add an API key or sign in under Settings › Accounts and keys, then run Review.")}
+        except ConnectionUnavailable as exc:
+            # A remote engine fails a session seat's engine or a claudexor route; the grammar stays in provider_models.
+            remote = plan["routes"][i] == ReviewRouteKind.AGENT_SESSION or provider_for_model(model) == "claudexor"
+            page = "Claudexor engines" if remote else "Accounts and keys"
+            refusals[i] = {"kind": "remote_engine_connection_unavailable" if remote else exc.code, "seat_id": seat, "message": (
+                f"Reviewer {seat} cannot use the {exc.connection} connection ({exc.reason.replace('_', ' ')}). "
+                f"Check it in Settings › {page}, then run Review.")}
+    if not refusals:
+        return plan, [], None
+    keep = [i for i in range(len(plan["models"])) if i not in refusals]
+    counted = [i for i, additional in enumerate(plan["additional"]) if not additional]
+    quorum_possible = (sum(i not in refusals for i in counted) >= adaptive_quorum(len(counted))
+                       if counted else bool(keep))
+    refusal = None
+    if not quorum_possible:
+        # The full refusal names the counted blockers. A usable adviser cannot replace their votes.
+        blockers = [refusals[i] for i in counted if i in refusals] or list(refusals.values())
+        refusal = {**blockers[0], "message": " ".join(reason["message"] for reason in blockers)}
+        keep = []
+    rows = []
+    for i, row in enumerate(triad_not_dispatched_records(plan, "The selected reviewers cannot meet quorum.")):
+        if i in keep:
+            continue
+        if i in refusals:
+            reason = refusals[i]
+            row.update(failure_code=reason["kind"], raw_text=reason["message"], reported_cause=reason["message"])
+        row.update(route=plan["routes"][i].value, additional=plan["additional"][i],
+                   review_plan={key: plan[key][i] for key in ("additional", "parts", "retrieves")})
+        rows.append(row)
+    # At admission every list in commit_triad_delivery is a vector over the selected seats.
+    return {k: [v[i] for i in keep] if isinstance(v, list) else v for k, v in plan.items()}, rows, refusal
+
+
 def drop_api_rows(row_plan: dict) -> dict:
     """Filter every aligned triad row vector down to the agent-session rows.
 
@@ -973,6 +1033,7 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     and tier (``usage_admission.review_seat_envelope``): priced as ``reserve_attempt`` will."""
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_native_episode import native_first_send_chars
+    from ouroboros.review_records import panel_reporting_surface
     from ouroboros.reviewer_window import reviewer_window_binding
     from ouroboros.reviewer_slot_config import row_plan_retrieves
     from ouroboros.tools.review_multi_model import (
@@ -1016,7 +1077,9 @@ def commit_gate_paid_seats(prepared, exited) -> list:
             chars = packet_chars
         binding = reviewer_window_binding({"slot_id": slot_id, "session_profile": profiles[index] if index < len(profiles) else "",
                                            "use_local": local[index] if index < len(local) else None})
-        seats.append({"surface": "multi_model_review", "slot_id": slot_id, "model": str(model or ""), "prompt_chars": chars,
+        assigned = row_plan.get("parts") or []
+        surface = panel_reporting_surface(assigned[index] if index < len(assigned) else [])
+        seats.append({"surface": surface, "slot_id": slot_id, "model": str(model or ""), "prompt_chars": chars,
                       "max_completion_tokens": review_output_allowance(str(model or ""), **binding),
                       **review_seat_envelope(slot_id, str(model or ""), use_local=local[index] if index < len(local) else None,
                                              processing_preference=tiers[index] if index < len(tiers) else None)})
@@ -1102,7 +1165,7 @@ def managed_update_wave_inputs() -> dict:
     from ouroboros.usage_admission import review_slot_wave_fields
 
     return {**review_slot_wave_fields(review_pool_slots()), "root_task_id": "managed-update-admission",
-            "categories": review_usage_category("multi_model_review"), "prompt_chars": REVIEW_PROMPT_TOKEN_BUDGET * 4,
+            "categories": review_usage_category("commit_review"), "prompt_chars": REVIEW_PROMPT_TOKEN_BUDGET * 4,
             "max_completion_tokens": _review_output_budget()}
 
 

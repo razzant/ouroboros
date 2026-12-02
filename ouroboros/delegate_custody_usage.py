@@ -252,7 +252,7 @@ def session_attempt_id(session_id: str) -> str:
     return "session-" + hashlib.sha256(str(session_id or "").strip().encode("utf-8")).hexdigest()[:24]
 
 
-def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False):
+def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False, review_wave_id=""):
     """Observe custody BEFORE money, over addressed indexes; never replay history.
 
     Canonical custody and an explicitly bound execution store may differ. A
@@ -271,6 +271,7 @@ def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow
     for address in sorted(roots):
         try:
             view = task_snapshot(address, task_id, root_task_id=root_task_id,
+                                 **({"review_wave_id": review_wave_id} if review_wave_id else {}),
                                  wait_sec=max(0.0, deadline - time.monotonic()) if deadline is not None else store.STORE_WAIT_SEC)
             for rid, entry in view["runs"].items():
                 if rid in snapshot["runs"] and vars(entry) != vars(snapshot["runs"][rid]):
@@ -286,7 +287,7 @@ def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow
     return snapshot
 
 
-def cost_coverage(snapshot, txn, root) -> dict:
+def cost_coverage(snapshot, txn, root, *, review_wave=None) -> dict:
     """Join fresh ledger receipts and amounts in the SAME ledger transaction.
 
     Counts/dollars stay ledger-owned. Even SETTLED/LEDGER_RECORDED is only a
@@ -313,7 +314,8 @@ def cost_coverage(snapshot, txn, root) -> dict:
         matching = (receipt is not None and receipt.get("kind") == "subscription_session" and receipt.get("state") == "settled"
                     and receipt.get("task_id") == entry.task_id
                     and receipt.get("root_task_id") == (entry.root_task_id or entry.task_id)
-                    and ledger_roots[address] == root)
+                    and ledger_roots[address] == root
+                    and (review_wave is None or (receipt.get("review_skill"), receipt.get("review_wave_id")) == review_wave))
         if not matching:
             missing.add(rid)
     return {**snapshot, "unrecorded": missing,

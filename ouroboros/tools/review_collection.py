@@ -214,7 +214,7 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key):
     return continue_or_repair(ctx, root, attempt, record, None)
 
 
-def collect_change(ctx, reference, continue_seats=None):
+def collect_change(ctx, reference, continue_seats=None, *, skill_lifecycle=False):
     """Join original operations at $0; never freeze, test, apply or consume a cycle. ``continue_seats`` (or a
     recorded continuation this collection finds unsent) sends the chosen successors first, in the same wave. A code
     result carries the work's allowance as a new wave's answer does (read free, for the wave's own checkout)."""
@@ -222,7 +222,7 @@ def collect_change(ctx, reference, continue_seats=None):
     from ouroboros.tools.commit_gate import resolve_root_task_id
 
     root, attempt, record = resolve_reference(ctx, reference)
-    result = collect_wave(ctx, root, attempt, record, continue_seats,
+    result = collect_wave(ctx, root, attempt, record, continue_seats, skill_lifecycle=skill_lifecycle,
                           reissue="review_change(review_reference=the original reference)")
     return {**_with_run_answers(ctx, attempt, record, result)[1],
             **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
@@ -247,7 +247,7 @@ def _row_deferred(detail, reason="review_state_busy"):
         "a retained, writable attempt row can reconcile without a fresh review.")}
 
 
-def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, read_only=False):
+def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, read_only=False, skill_lifecycle=False):
     """Join one recorded wave's original operations at $0 onto its record and attempt row; ``read_only`` projects and
     dispatches nothing. Already-settled records are read after reconciling any deferred attempt row (#2779)."""
     from ouroboros import review_pause
@@ -273,6 +273,11 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         record = revise_record(ledger_root(ctx), record["record_id"], retain_input) or record
     record, attempt, continuation = (record, attempt, None) if read_only else continue_or_repair(
         ctx, root, attempt, record, continue_seats)
+    if skill_lifecycle and continue_seats is not None:
+        # Only an accepted choice belongs to this lifecycle job. Its physical send follows below.
+        from ouroboros.skill_review_runner import checkpoint_review_wave
+        checkpoint_review_wave(ctx, record["record_id"], record.get("review_wave_id") or "",
+                               skill_name=record["subject"]["skill"])
     ctx._left_review_wait = copy.deepcopy(record.get("waiting") or {})
     from ouroboros.review_waiting import select_helpers
     select_helpers(ctx)  # Synchronous collectors also restore the saved selection.
@@ -324,9 +329,16 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         row_deferred = _row_deferred(exc, "source_attempt_unavailable")
     ctx._review_detached_operations = collector._review_detached_operations
     surface = reference_for(record, attempt)["surface"]
-    wait = review_pause.watch_left_review(ctx, surface=surface, retry_key=attempt.review_retry_key,
-        attempt=int(attempt.attempt or 0) if surface == "commit" else 0, record_id=record["record_id"], reissue=reissue,
-        attempt_root=root if surface == "commit" else None, attempt_task_id=attempt.task_id if surface == "commit" else "")
+    handoff = {"record_id": record["record_id"], "state": settled.get("state")}
+    if skill_lifecycle and surface == "skill":
+        from ouroboros.review_continuation import continued_operations
+
+        wait = review_pause.bind_wave_settlement(ctx, handoff, surface=surface, retry_key=attempt.review_retry_key,
+            durable=True, skill_lifecycle=True, continued=continued_operations(settled))
+    else:
+        wait = review_pause.watch_left_review(ctx, surface=surface, retry_key=attempt.review_retry_key,
+            attempt=int(attempt.attempt or 0) if surface == "commit" else 0, record_id=record["record_id"], reissue=reissue,
+            attempt_root=root if surface == "commit" else None, attempt_task_id=attempt.task_id if surface == "commit" else "")
     if wait is None:
         ctx._left_review_wait = None
     try:  # A concurrent settlement may have advanced the ledger while the attempt row was busy.
@@ -334,6 +346,8 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     except (OSError, StoreError, ValueError):
         latest = None  # this call already has a durable canonical readback
     result = review_result(latest or settled, reused=not continuation)
+    if "settlement" in handoff and result["state"] == "pending":
+        result["settlement"] = handoff["settlement"]
     if row_deferred:
         result["attempt_row"] = row_deferred
     return {**result, "continuation": continuation} if continuation else result

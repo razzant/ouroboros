@@ -15,7 +15,21 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import Literal, NotRequired, TypedDict  # type: ignore[assignment]
 
 __all__ = ["SkillMcpConnectOtherServer", "SkillMcpConnectPending", "SkillMcpConnectPreviewResponse",
-           "SkillMcpConnectRequest", "SkillMcpConnectResponse", "SkillMcpConnectServer"]
+           "SkillMcpConnectRequest", "SkillMcpConnectResponse", "SkillMcpConnectServer", "SkillMcpServerFact"]
+
+
+class SkillMcpServerFact(TypedDict):
+    """One declared server's passive state in an installed skill's ``mcp_servers`` list."""
+
+    id: str
+    title: str
+    conflict: bool
+    bound: bool  # the saved row belongs to this skill, even when off
+    configured: bool  # bound and both the row and MCP are on
+    tool_count: int
+    listed: bool
+    error: str  # skill refusal or failed listing
+    notes: str  # diagnostics from a successful listing
 
 
 class SkillMcpConnectServer(TypedDict):

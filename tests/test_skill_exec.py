@@ -1755,7 +1755,7 @@ def test_toggle_skill_rejects_stale_pass_review(tmp_path, monkeypatch):
     resp = skill_exec_mod._handle_toggle_skill(ctx, skill="alpha", enabled=True)
     assert "SKILL_TOGGLE_ERROR" in resp
     # The stale verdict no longer counts; the typed refusal's detail names both authorities.
-    assert '"error": "It turns on after a review passes."' in resp and ('"detail": "a current executable reviewer '
+    assert 'Its files changed since the last review' in resp and ('"detail": "a current executable reviewer '
             'verdict or a qualified author acceptance of these exact bytes"') in resp
     assert '"blocking_reason": "review_stale"' in resp
 

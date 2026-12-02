@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse
 from ouroboros.gateway.reference_contracts import ReplyExcerpt
+from ouroboros.gateway.skill_mcp_contracts import SkillMcpServerFact
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
 from ouroboros.gateway.contributions import UiContributionsResponse
 
@@ -23,20 +24,6 @@ class ExtensionHealthChangedOutbound(TypedDict):
     """Invalidates the Skills listing; the frame carries no health data."""
 
     type: Literal["extension_health_changed"]
-
-
-class SkillMcpServerFact(TypedDict):
-    """One declared server's passive state in an installed skill's ``mcp_servers`` list."""
-
-    id: str
-    title: str
-    conflict: bool
-    bound: bool  # the saved row belongs to this skill, even when off
-    configured: bool  # bound and both the row and MCP are on
-    tool_count: int
-    listed: bool
-    error: str  # skill refusal or failed listing
-    notes: str  # diagnostics from a successful listing
 
 
 class InstalledSkill(TypedDict, total=False):
@@ -297,12 +284,24 @@ class SkillReviewResponse(TypedDict, total=False):
     """``POST /api/skills/{skill}/review`` (200 once the review ran, which takes minutes) and
     ``POST /api/owner/skills/{skill}/attest-review`` (200 when ``ok``, else 409). A missing skill or
     a review already running for the same revision answers ``status: "pending"`` with ``error``; for
-    a running review ``job_id`` names it. ``GET /api/skills/{skill}/review-history/{job_id}`` reads a
-    finished one."""
+    a running review ``job_id`` names it. A conflicting revision or continuation record returns 409 with
+    ``busy_content_hash``. ``GET /api/skills/{skill}/review-history/{job_id}`` reads a finished review."""
 
     skill: Required[str]
     status: Required[str]  # clean | warnings | blockers | pending
     content_hash: str
+    busy_content_hash: str
+    panel: Dict[str, Any]
+    turn_on_when_ready: str
+    dispatch_refusal_code: str
+    code: str
+    awaiting_checkpoint: bool
+    started_at: str
+    progress: Dict[str, Any]
+    cost_usd: Optional[float]
+    total_tokens: Optional[int]
+    other_author: bool
+    rejoin_record: bool
     error: str
     ok: bool  # attest only
     status_code: int  # attest refusal only

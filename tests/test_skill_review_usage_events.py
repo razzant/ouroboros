@@ -46,7 +46,7 @@ class _PhysicalSend:
             assert self.gate.wait(30), "the test never released the seat"
         held = ua.reserve_attempt(ua.AttemptRequest(model=kwargs["model"], provider="fixture", reservation_usd=0.05))
         ua.mark_dispatched(held)
-        ua.settle_attempt(held, {}, cost_usd=0.02, cost_final=True)
+        ua.settle_attempt(held, {"prompt_tokens": 10, "completion_tokens": 5}, cost_usd=0.02, cost_final=True)
         self.attempts.append(held.attempt_id)
         return {"content": self.content}, {"prompt_tokens": 10, "completion_tokens": 5, "cached_tokens": 0,
                                            "cost": 0.02, "provider": "fixture", "ledger_attempt_ids": [held.attempt_id]}
@@ -307,6 +307,8 @@ def skill_door(tmp_path, monkeypatch, server_bus):
     client, _unused, patches = _make_client(tmp_path, monkeypatch)
     srv.app.app.state.drive_root, srv.app.app.state.repo_dir = drive, system
 
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+
     def pool(*session_rows, api=True):
         api_rows = [pool_seat(f"review-{index}", model) for index, model in enumerate(FACTORY_MODELS[:2], start=1)]
         set_review_pool(monkeypatch, pool_roster(*(api_rows if api else []), *session_rows))
@@ -337,6 +339,8 @@ def test_a_skills_page_review_names_its_skill_on_every_row_and_attempt_of_the_sh
     rows = _usage_rows(door.drive)
     seats = sorted(str(seat.get("seat_id") or "") for seat in record.get("rows") or [])
     assert seats == ["review-1", "review-2"] and len(spent) == len(rows) == 2, (seats, spent, rows)
+    assert payload["total_tokens"] == 30 and payload["cost_usd"] == 0.04
+    assert {attempt["category"] for attempt in spent} == {"skill_review_review"}
     assert sorted(a for row in rows for a in row["ledger_attempt_ids"]) == sorted(door.transport.attempts) == sorted(
         attempt["attempt_id"] for attempt in spent), "one row per physical send, 1:1 with the ledger"
     assert sorted(row["review_slot_id"] for row in rows) == sorted(attempt["review_slot_id"] for attempt in spent) == seats

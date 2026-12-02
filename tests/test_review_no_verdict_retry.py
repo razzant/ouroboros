@@ -38,6 +38,9 @@ class ScriptedReviewer:
     def __call__(self, *_args, **_kwargs):  # stands in for ``LLMClient()``
         return self
 
+    def bill(self, answer):
+        return {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
+
     def chat(self, **kwargs):
         scope = ua.current_usage_scope() or ua.UsageScope()
         task = str(getattr(scope, "task_id", "") or "task")
@@ -51,7 +54,7 @@ class ScriptedReviewer:
             if answer is LOST:
                 raise LOST("the connection reset after the request left")
             return {"choices": [{"message": {"role": "assistant", "content": answer}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}}
+                    "usage": self.bill(answer)}
 
         response = ua.execute_physical_attempt(request, send)
         return response["choices"][0]["message"], dict(response.get("usage") or {})
@@ -88,6 +91,7 @@ def skill(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
     monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "3")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
     _one_packet_seat(monkeypatch)
     system = Path(shared.init_installed_body(tmp_path / "ouroboros")["repo"])
     drive = tmp_path / "ouroboros" / "data"
@@ -109,9 +113,38 @@ def skill(tmp_path, monkeypatch):
     return harness
 
 
-def test_a_plain_skill_review_repeat_after_an_empty_answer_asks_the_reviewer_again(skill):
+def test_missing_key_starts_no_seat_and_preserves_the_only_paid_cycle(skill):
+    from ouroboros import config
+
+    skill.monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "1")
+    skill.monkeypatch.delenv("OPENROUTER_API_KEY")
+    settings = skill.drive / "settings.json"
+    skill.monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+    settings.write_text("{}")
+    refused = skill.review([CLEAN])
+    assert refused.status == "pending" and not refused.paid and skill.reviewer.sends == []
+    assert refused.dispatch_refusal_code == "missing_credential"
+    assert "Settings" in refused.error
+    assert _attempts(skill.drive, "review_skill") == []
+    assert _aggregate(refused.record_id, skill.drive) == "NOT_DISPATCHED"
+
+    settings.write_text('{"OPENROUTER_API_KEY": "fixture-review-key"}')
+    first = skill.review()
+    assert first.status == "clean" and first.paid and len(skill.reviewer.sends) == 1
+    settings.write_text("{}")
+    reused = skill.review()
+    assert reused.reused and not reused.paid and reused.record_id == first.record_id
+    assert _attempts(skill.drive, "review_skill") == [(1, True, "reviewed")]
+
+
+def test_a_plain_skill_review_repeat_after_an_empty_answer_asks_the_reviewer_again(skill, monkeypatch):
     """The incident: the first wave's only seat answers nothing (the API rail's recovery send too).
     The identical call is a new paid attempt that actually sends; its usable verdict then replays free."""
+    from ouroboros.review_price import skill_review_progress
+
+    # Two empty sends cost 120 tokens / $0.10 together. The next purchase costs 250 tokens / $0.20.
+    monkeypatch.setattr(ScriptedReviewer, "bill", lambda self, answer: {
+        "prompt_tokens": 245 if answer else 55, "completion_tokens": 5, "cost": 0.2 if answer else 0.05})
     first = skill.review(["", "", CLEAN])
     assert first.status == "pending" and len(skill.reviewer.sends) == 2
     assert _aggregate(first.record_id, skill.drive) == "QUORUM_FAILED"
@@ -131,6 +164,23 @@ def test_a_plain_skill_review_repeat_after_an_empty_answer_asks_the_reviewer_aga
     third = skill.review()
     assert third.status == "clean" and third.record_id == second.record_id
     assert len(skill.reviewer.sends) == 3 and len(_attempts(skill.drive, "review_skill")) == 2
+    for outcome, tokens, usd in [(first, 120, 0.10), (second, 250, 0.20), (third, 250, 0.20)]:
+        record = review_ledger.load_record(skill.drive, outcome.record_id)
+        measured = skill_review_progress(skill.drive, "weather", record["review_wave_id"], final=True)
+        assert (measured["total_tokens"], measured["cost_usd"]) == (tokens, usd)
+        assert (outcome.total_tokens, outcome.cost_usd) == (tokens, usd)
+
+
+def test_skill_continuation_checks_its_custody_key_after_billing_ids_split(tmp_path, monkeypatch):
+    from ouroboros import review_state_custody as custody
+
+    record = {"surface": "skill", "task_id": "owner", "review_wave_id": "purchase-2",
+              "fingerprints": {"retry_key": "logical-round"}, "rows": [{
+                  "seat_id": "critic", "status": "pending", "operation_id": "op2",
+                  "continuations": [{"operation_id": "op2", "holder_task_id": "owner"}]}]}
+    monkeypatch.setattr(custody, "_local_wave_live", lambda key: key == "logical-round")
+    monkeypatch.setattr(custody, "_holder_ended", lambda *args, **kwargs: True)
+    assert custody.continuation_decision_state(tmp_path, record) == ({"op2"}, set())
 
 
 def test_a_failing_skill_verdict_replays_free_on_the_identical_repeat(skill):
@@ -212,7 +262,8 @@ def test_a_seat_fenced_by_pause_before_launch_is_a_free_refusal(skill):
     refused = skill.review([CLEAN])
     assert skill.reviewer.sends == []
     [(_, _, state, _)] = _seats(refused.record_id, skill.drive)
-    assert state == "not_dispatched"
+    assert state == "not_dispatched" and not refused.paid
+    assert (refused.total_tokens, refused.cost_usd) == (0, 0.0)
     assert [paid for _, paid, _ in _attempts(skill.drive, "review_skill")] == [False]
 
 

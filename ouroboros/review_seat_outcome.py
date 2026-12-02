@@ -120,7 +120,7 @@ def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
     emit = getattr(usage_ctx, "emit_progress_fn", None)
     if callable(emit):
         try:
-            emit(review_actor_progress_text(request.surface, "answer_received", slot))
+            emit(review_actor_progress_text(request.reporting_surface, "answer_received", slot))
         except Exception:
             log.debug("review answer progress failed", exc_info=True)
 

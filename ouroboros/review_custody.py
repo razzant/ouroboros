@@ -875,7 +875,7 @@ def _emit_operation(
         if callable(emit) and phase in {"started", "finished", "failed"}:
             from ouroboros.review_execution_projection import review_actor_progress_text
 
-            emit(review_actor_progress_text(str(getattr(request, "surface", "") or ""), phase, slot, actor))
+            emit(review_actor_progress_text(request.reporting_surface, phase, slot, actor))
     except Exception:
         # Publish custody before best-effort UI disclosure.
         log.debug("review actor progress failed", exc_info=True)

@@ -792,6 +792,7 @@ def build_resolved_resource_binding(
     skill_name: str = "",
     process_cwd: str | None = None,
     literal: bool = False,
+    review_reference_only: bool = False,
     defer_reads=None,
 ) -> ResolvedResourceBinding:
     """Resolve policy, base and target. ``literal`` names a host-bound Git operand. ``defer_reads`` collects
@@ -912,6 +913,7 @@ def build_resolved_resource_binding(
             profile=profile,
             operation=operation,
             location=selected_bucket,
+            review_reference_only=review_reference_only and path == ".",
             skill_name=selected_skill,
             allow_missing=(
                 operation == "write"

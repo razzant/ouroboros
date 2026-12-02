@@ -1004,7 +1004,7 @@ test('an installed skill\'s sheet reads and borrows the entry its catalog_id con
     }
 });
 
-test('a refreshed listing\'s new title rewrites the shown heading, which stays the same focused control', (t) => {
+function enrichmentWorld(t) {
     const { env } = world(t);
     const create = env.document.createElement;  // this DOM double parses a template's markup into the node itself
     env.document.createElement = (tag) => {
@@ -1016,6 +1016,11 @@ test('a refreshed listing\'s new title rewrites the shown heading, which stays t
     Object.defineProperty(Element, 'attributes', { configurable: true,
         get() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); } });
     t.after(() => delete Element.attributes);
+    return env;
+}
+
+test('a refreshed listing\'s new title rewrites the shown heading, which stays the same focused control', (t) => {
+    const env = enrichmentWorld(t);
     const skill = (title) => ({ name: 'claudexor_quotas', description: 'Quotas.', source: 'external', catalog_title: title });
     const template = env.document.createElement('template');
     template.innerHTML = renderInstalledSkillCard(skill('Account limits'));
@@ -1028,18 +1033,35 @@ test('a refreshed listing\'s new title rewrites the shown heading, which stays t
     assert.equal(heading.textContent.replace('›', '').trim(), 'Claudexor Quotas');
 });
 
+test('an open menu follows a review from its first request to a new verdict', (t) => {
+    const env = enrichmentWorld(t);
+    const s = { name: 'demo', source: 'external', content_hash: 'abc', review_status: 'pending' };
+    const template = env.document.createElement('template');
+    template.innerHTML = renderInstalledSkillCard(s);
+    const card = template.content.firstElementChild;
+    const menu = card.querySelector('.skills-card-menu-dialog');
+    const old = menu.querySelector('.skills-review');
+    assert.equal(old.textContent, 'Review');
+    old.focus();
+    const refresh = () => patchInstalledSkillEnrichment(card, s, new Set(), new Set(), {}, {}, menu);
+    s.skill_review = { current: { lifecycle_status: 'running', content_hash: 'abc' } };
+    refresh();
+    assert.equal(menu.querySelector('.skills-review'), null);
+    assert.equal(env.document.activeElement, menu.querySelector('[data-skill-action="open_detail"]'));
+    s.skill_review.current.lifecycle_status = 'succeeded';
+    s.review_status = 'clean';
+    refresh();
+    const again = menu.querySelector('.skills-review');
+    assert.equal(again.textContent, 'Review again');
+    again.focus();
+    s.review_stale = true;
+    refresh();
+    assert.equal(again.dataset.skillAction, 'rereview');
+    assert.equal(env.document.activeElement, again);
+});
+
 test('a verdict that changes under an open menu changes Publish, its reason and Open Settings in place', (t) => {
-    const { env } = world(t);
-    const create = env.document.createElement;  // this DOM double parses a template's markup into the node itself
-    env.document.createElement = (tag) => {
-        const node = create(tag);
-        if (tag === 'template') node.content = node;
-        return node;
-    };
-    const Element = Object.getPrototypeOf(env.document.createElement('div'));
-    Object.defineProperty(Element, 'attributes', { configurable: true,
-        get() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); } });
-    t.after(() => delete Element.attributes);
+    const env = enrichmentWorld(t);
     const locked = { visible: true, task_start_allowed: false, disabled: true, state: 'hard_block',
         reason: 'Configure GITHUB_TOKEN in Settings → Accounts and keys', needs_key: 'GITHUB_TOKEN' };
     const open = { visible: true, task_start_allowed: true, disabled: false, state: 'needs_attention',

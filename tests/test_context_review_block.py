@@ -369,7 +369,7 @@ def test_a_refused_ledger_is_read_once_per_category_per_build_and_the_next_build
     even when the source refuses (the refusal is kept for the rest of the build), a session seat never reads it,
     and the NEXT build — its own reader — may try again at once and publishes both prices."""
     from ouroboros import config, review_price as rp, usage_store
-    from ouroboros.review_price import PLAN_USAGE_CATEGORY, REVIEW_USAGE_CATEGORY
+    from ouroboros.review_price import PLAN_USAGE_CATEGORY, REVIEW_USAGE_CATEGORY, SKILL_USAGE_CATEGORY
 
     monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
     monkeypatch.setattr(config, "resolve_data_dir", lambda: str(tmp_path))
@@ -382,16 +382,16 @@ def test_a_refused_ledger_is_read_once_per_category_per_build_and_the_next_build
 
     monkeypatch.setattr(usage_store, "read", refusing)
     cold = _activity()
-    assert len(reads) == 2, "review and plan categories: one attempted read each, whatever the seat count"
+    assert len(reads) == 3, "commit review, skill review and plan: one attempted read each, whatever the seat count"
     assert cold["session-key"]["cost_hint"] == SESSION_SEAT_COST_HINT
     assert cold["critic-key"]["cost_hint"] == cold["packet-key"]["cost_hint"] == COST_UNKNOWN_HINT
     assert cold["critic-key"]["plan_cost_hint"] == cold["packet-key"]["plan_cost_hint"] == COST_UNKNOWN_HINT
 
     class _Ledger:  # the import lands: both categories answer with priced seats
         def __enter__(self):
-            return types.SimpleNamespace(review_seat_costs=lambda category, limit: [
+            return types.SimpleNamespace(review_seat_costs=lambda _predicate, args, limit: [
                 {"row_id": "critic-key", "models": "openai/gpt-5.6-terra,gpt-5.6-terra", "priced": True,
-                 "usd": 0.0 if category == REVIEW_USAGE_CATEGORY else 1.25},
+                 "usd": 0.0 if args[0] == REVIEW_USAGE_CATEGORY else 1.25},
                 {"row_id": "packet-key", "models": "openai/gpt-5.6-sol,gpt-5.6-sol", "priced": True, "usd": 2.5}])
 
         def __exit__(self, *_exc):
@@ -400,15 +400,15 @@ def test_a_refused_ledger_is_read_once_per_category_per_build_and_the_next_build
     reads.clear()
     monkeypatch.setattr(usage_store, "read", lambda *_a, **_kw: reads.append("read") or _Ledger())
     warm = _activity()
-    assert len(reads) == 2, "the refusal kept nothing: the next build reads each category again, once"
-    # A measured zero shares the local route's wording, but a paid route still has its own plan price.
-    assert warm["critic-key"]["cost_hint"] == "no API cost per review"
+    assert len(reads) == 3, "the refusal kept nothing: the next build reads each category again, once"
+    # A measured zero shares the local route's wording, but a paid route still has its own skill and plan prices.
+    assert warm["critic-key"]["cost_hint"] == "no API cost per commit review · ≈$1.25 per skill review (1 measured)"
     assert warm["critic-key"]["plan_cost_hint"] == "≈$1.25 per plan ask (1 measured)"
-    assert warm["packet-key"]["cost_hint"] == "≈$2.50 per review (1 measured)"
+    assert warm["packet-key"]["cost_hint"] == "≈$2.50 per commit review (1 measured) · ≈$2.50 per skill review (1 measured)"
     assert warm["packet-key"]["plan_cost_hint"] == "≈$2.50 per plan ask (1 measured)"
     assert warm["session-key"]["cost_hint"] == SESSION_SEAT_COST_HINT
     assert "plan_cost_hint" not in warm["session-key"]
-    for category in (REVIEW_USAGE_CATEGORY, PLAN_USAGE_CATEGORY):
+    for category in (REVIEW_USAGE_CATEGORY, SKILL_USAGE_CATEGORY, PLAN_USAGE_CATEGORY):
         path = tmp_path / "state" / f"review_price_table.{category}.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert payload["category"] == category and payload["prices"], category

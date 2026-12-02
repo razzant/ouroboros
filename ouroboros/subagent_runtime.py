@@ -244,11 +244,11 @@ LOCAL_ROUTE_COST_HINT = "no API cost per review"
 
 def _api_review_cost_hint(slot: Any, price_of: Any, category: str = "", unit: str = "review") -> str:
     """A metered seat's measured hint, using the build's reader (one table read per category, including refusals)."""
-    from ouroboros.review_price import REVIEW_USAGE_CATEGORY, review_price_text
+    from ouroboros.review_price import review_row_price_text
 
     model = str(getattr(slot, "model", "") or "")
     row_id = str(getattr(slot, "subagent_id", "") or getattr(slot, "slot_id", "") or "")
-    return review_price_text(price_of(row_id, model, category or REVIEW_USAGE_CATEGORY), unit)
+    return review_row_price_text(price_of, row_id, model, category=category, unit=unit)
 
 
 # The wizard's summary prints the same sentence (``subagents_settings.js`` ``PACKET_ONLY_POOL_WARNING``).
