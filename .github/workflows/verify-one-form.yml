@@ -1,0 +1,96 @@
+name: Card form on Ubuntu WebKit (focused check)
+on:
+  push:
+    branches: ['verify/one-tea-ready-3f7eb6c8be56']
+permissions:
+  contents: read
+jobs:
+  tea-form:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Microsoft's Linux/amd64 Playwright Python v1.62.0-noble image, matching uv.lock.
+    container: mcr.microsoft.com/playwright/python@sha256:51d31fdfacb0cff99a1a724152e34ae408d2bd4e7da310ff157450f49261cc59
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the reviewed product, excluding this runner definition
+        env:
+          PRODUCT: '3f7eb6c8be56eb7a042821338a44128c4274a67f'
+          TREE: 'edddf9b808c8a1734c86a33ef59d35d6e4975adf'
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/verify-one-form.yml'
+          git checkout --detach "$PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          printf 'Product: `%s` · tree: `%s` · runner: `%s`\n' "$PRODUCT" "$TREE" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: Check the shipped browser image and fetch the product's pinned Node driver
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID/$VERSION_ID/$(uname -m)" = ubuntu/24.04/x86_64
+          test -d /ms-playwright
+          python -c "from importlib.metadata import version; assert version('playwright') == '1.62.0'"
+          python -I -S scripts/download_node_standalone.py
+          test -x "$PWD/node-standalone/bin/node"
+      - name: Submit the tea order and read it back
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: webkit
+          PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+        run: |
+          set -euo pipefail
+          export PLAYWRIGHT_NODEJS_PATH="$PWD/node-standalone/bin/node"
+          mkdir -p "$RUNNER_TEMP/form-reports" "$RUNNER_TEMP/form-shots"
+          testname=test_a_form_default_the_owner_keeps_is_data_and_only_their_typing_is_their_words
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/form-evidence" -- python -m pytest \
+            "tests/test_living_card_form_owner_words_browser.py::$testname" -m ui_browser -q --tb=short \
+            --junitxml="$RUNNER_TEMP/form-reports/one.xml"
+          python - "$testname" <<'PY'
+          import hashlib, os, shutil, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          t = Path(os.environ['RUNNER_TEMP'])
+          cases = ET.parse(t/'form-reports/one.xml').findall('.//testcase')
+          assert len(cases) == 1 and cases[0].get('name') == sys.argv[1], 'expected exactly the named test'
+          assert all(cases[0].find(kind) is None for kind in ('failure','skipped','error')), 'test did not pass'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print('Ubuntu WebKit: 1 passed, 0 failed, 0 skipped.', file=summary)
+              for name in ('living-card-form-owner-words.png','living-card-form-readback.png'):
+                  shot, = (t/'form-evidence').rglob(name)
+                  data = shot.read_bytes()
+                  assert data.startswith(b'\x89PNG\r\n\x1a\n')
+                  shutil.copyfile(shot, t/'form-shots'/name)
+                  print(f'{name}: `{hashlib.sha256(data).hexdigest()}`', file=summary)
+          PY
+      - name: Retain any existing form frames on failure
+        if: failure()
+        run: |
+          python - <<'PY'
+          import os, shutil
+          from pathlib import Path
+          t = Path(os.environ['RUNNER_TEMP'])
+          out = t/'form-shots'
+          out.mkdir(exist_ok=True)
+          for name in ('living-card-form-owner-words.png','living-card-form-readback.png'):
+              files = list((t/'form-evidence').rglob(name))
+              if len(files) == 1 and files[0].is_file() and not files[0].is_symlink() and files[0].read_bytes()[:8].hex() == '89504e470d0a1a0a':
+                  shutil.copyfile(files[0], out/name)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: card-form-webkit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/form-shots/living-card-form-owner-words.png
+            ${{ runner.temp }}/form-shots/living-card-form-readback.png
+          if-no-files-found: error
+          retention-days: 7
