@@ -347,8 +347,9 @@ test('the head\'s first line holds the name, the chip and then the switch and â‹
     // Its More is the shell's one â‹¯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
     const card = drawn(html);
     assert.deepEqual(moreTriggerFaults(card), []);
-    assert.deepEqual(card.querySelectorAll('.skills-card-menu-trigger').map((more) => [more.dataset.skillMenuTrigger, more.getAttribute('aria-label')]),
-        [['', 'More actions for demo']]);
+    // It opens a menu and is drawn shut, before any use.
+    assert.deepEqual(card.querySelectorAll('.skills-card-menu-trigger').map((more) => [more.dataset.skillMenuTrigger, more.getAttribute('aria-label'),
+        more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded')]), [['', 'More actions for demo', 'menu', 'false']]);
     assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
     // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
     assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);

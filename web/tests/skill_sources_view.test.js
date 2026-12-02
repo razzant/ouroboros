@@ -139,6 +139,7 @@ test('a row a build supplied says so; it keeps its trust value and ⋯ like any 
     assert.deepEqual(moreTriggerFaults(shown), []);
     const more = shown.querySelector('[data-source-menu="ouroboros"]');
     assert.ok(more.className.includes('skills-card-menu-trigger') && /^More actions for /.test(more.getAttribute('aria-label')));
+    assert.deepEqual([more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded')], ['menu', 'false'], 'it opens a menu, drawn shut');
     assert.ok(SOURCES.every((row) => !row.managed), 'an owner’s own list has no such row');
     assert.doesNotMatch(renderSourceRow(source('ouroboros')), /Set by your organization/);
 });
