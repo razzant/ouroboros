@@ -1221,14 +1221,14 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
         return False  # consumed history, never rewritten
     captured = getattr(tool_ctx, "_wake_input_delivery", None)
     if captured is None:
-        current = ctx.messages[index]
-        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if is_own_clock_wake(meta) else None
+        current, own = ctx.messages[index], is_own_clock_wake(meta)
+        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if own else None
         if exact_start is None and not wake.get("projection_text"):
             return False
         full = whole_wake_input(current, ctx.context_fit_plan, wake, exact_start=exact_start)
-        # At the last Nano rescue the observation's own source may not have verified. Those forms may not
-        # return just because their text is in metadata; the exact-input source remains independent of them.
-        bound = wake if exact_start is None or wake_projection_inputs({"id": ctx.task_id, "metadata": meta}) else {}
+        # An own wake's forms go out only beside a source that still verifies, after a start sent whole too (r17), never
+        # because their text is in metadata; the exact-input source remains independent of them.
+        bound = wake if not own or wake_projection_inputs({"id": ctx.task_id, "metadata": meta}) else {}
         forms = wake_deliveries(bound, full, exact_start=exact_start)
         captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)
     full, forms, exact_start = captured

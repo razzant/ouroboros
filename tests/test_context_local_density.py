@@ -121,9 +121,10 @@ def _cold_plan(tmp_path, route_fp, provider="local"):
     return _start(env, core, task, route_fp, provider=provider)
 
 
-def _seeded(tmp_path, *, mark_lines=0, notes=0, work=2_000):
+def _seeded(tmp_path, *, mark_lines=0, notes=0, work=2_000, shape=None):
     """A captured English start whose memory is mostly an active mark and the room's chronicle notes, gibberish
-    that is two-thirds Cyrillic and JSON; the last line of each, whose presence shows the whole text was sent."""
+    that is two-thirds Cyrillic and JSON; the last line of each, whose presence shows the whole text was sent.
+    ``shape(env, task)`` makes the task another kind of work before its capture (an own wake: ``_own_wake``)."""
     from ouroboros.chronicle_store import ChronicleStore
 
     env, memory, _rooms = world(tmp_path / "world")
@@ -140,6 +141,8 @@ def _seeded(tmp_path, *, mark_lines=0, notes=0, work=2_000):
         note = abracadabra(f"Nano chronicle {i:02d}", 30)
         assert store.write_note(room_id="1", task_id="fixture", text=note, author=author).ok
         lines.append(note.splitlines()[-1])
+    if shape:
+        shape(env, task)
     return env, context._capture_context_core(env, memory, task, None, None), task, lines
 
 
@@ -579,15 +582,15 @@ def _dense_first(counted, first, later):
     return tokens
 
 
-def _refused_by_its_estimate(monkeypatch, tmp_path, tools=()):
+def _refused_by_its_estimate(monkeypatch, tmp_path, tools=(), shape=None):
     """A seeded owner-Nano start whose minimum view the fit refuses by its estimate (a mark of 1 800 gibberish lines),
     every refusal it raises, that view's estimator tokens (a probe's: its cold witness refuses even the pointer) and
-    the usable input."""
+    the usable input. ``shape``: ``_seeded``'s, the task as another kind of work."""
     from ouroboros import context_input_selection as selection
 
     refusals, rescue = [], selection.rescued_start
     monkeypatch.setattr(selection, "rescued_start", lambda *args, **kw: refusals.append(args[3]) or rescue(*args, **kw))
-    env, core, task, _lines = _seeded(tmp_path, mark_lines=1_800)
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=1_800, shape=shape)
     _instance(monkeypatch, _exact(_dense_first([], 3.0, 9.0)))
     try:
         _start(env, core, task, ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL),
@@ -779,13 +782,77 @@ def _first_round(env, task, plan, monkeypatch):
     monkeypatch.setattr(context_health, "_stray_server_note", lambda *_args: "")
     registry = ToolRegistry(env.repo_dir, env.drive_root)
     ctx = ToolContext(repo_dir=env.repo_dir, drive_root=env.drive_root, task_id=task["id"], current_chat_id=1,
-                      current_task_type="task", task_metadata={}, is_direct_chat=False)
+                      current_task_type="task", task_metadata=dict(task.get("metadata") or {}), is_direct_chat=False)
     registry.set_context(ctx)
     call, message, passes = first_round(llm, registry, ctx, plan, [], task, env.drive_root)
     return message, passes, sent, call
 
 
-CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
+INTERRUPTED = ('- Interrupted project work "Fixture work" (fixturework001) in "Fixture project", 1 minute ago: '
+               "provider_unavailable; project room answer unknown; Continue open (provider_unavailable); "
+               "get_task_result(task_id='fixturework001')")
+
+
+def _own_wake(completed=0, binding="bound"):
+    """``_seeded``'s task as an own-clock wake (Astra r17, her probe ``wake_source.py``): the previous work's text and
+    an observation of one interrupted project work line and ``completed`` finished tasks, its source and forms bound
+    by their producer (``consciousness_wake.bind_wake_observation``); ``binding``: ``unbound`` when the source could not
+    be stored, ``missing`` when it was moved aside after binding."""
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    from ouroboros import chat_chain
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.consciousness_wake import WakeObservation, bind_wake_observation, wake_task_metadata
+
+    def shape(env, task):
+        events = (("interrupted_project_turn", None, INTERRUPTED),
+                  *(("task_terminal", None, f"- Completed task small-{i}: synthetic.") for i in range(completed)))
+        observation = WakeObservation(trigger="", outstanding=(), gaps=(), captured_at="2026-11-04T00:00:00+00:00",
+                                      window={"lower": 0, "upper": 1, "basis": "fixture"}, events=events)
+        work = task["text"]
+
+        def render(text):
+            return "[Wake-up · heartbeat] Previous work:\n" + work + "\n\n" + text
+
+        task.update(metadata=wake_task_metadata("act", "heartbeat"), text=render(observation.full_text()))
+        unstored = patch.object(chat_chain, "retain_memory_source", side_effect=OSError("fixture store unavailable"))
+        with unstored if binding == "unbound" else nullcontext():
+            bind_wake_observation(env.drive_root, task, observation, render)
+        if binding == "missing":
+            source = task["metadata"]["wake_observation"]["source"]
+            stored = task_artifact_dir_path(env.drive_root, task["id"]) / source["path"]
+            stored.rename(stored.with_name(stored.name + ".aside"))
+
+    return shape
+
+
+def _pointer_source(env, task, content):
+    """What the exact input pointer's own reader returns: the source its JSON names after the pointer's head (a sent
+    request may open the task with the local notice, #4571)."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    head = content.index("[Exact task input source]")
+    source, _end = json.JSONDecoder().raw_decode(content[content.index("{", head):])
+    return json.loads(read_actor_source_bytes(env.drive_root, task["id"], source))
+
+
+def test_an_own_wakes_form_beside_a_source_gone_after_binding_never_goes_out(routes, monkeypatch, tmp_path):
+    """Astra r17 (2): a start its exact count admitted whole left the observation's forms to the round boundary, which
+    delivered them without asking whether their source still reads: one moved aside after binding went out as a
+    reference nothing could read, the 130 events it folds lost. The boundary verifies an own wake's source the first
+    time it captures its forms (``wake_projection_inputs``); unverified, the whole input stays and the exact pointer of
+    the original task rescues its refused send, readable on its own."""
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(130, "missing"))
+    projection = task["metadata"]["wake_observation"]["projection_text"]
+    assert len(projection) < len(task["text"]) and "Completed task small-129" not in projection  # it folds them
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert passes[0] == "task_input_by_source" and len(sent) == 1 and message["content"] == "Reply."
+    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
+    assert projection not in _flat(sent[0]["messages"]) and _pointer_source(env, task, pointer) == task["text"]
+
+
+CAPSULE ={"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
 @pytest.mark.parametrize("own", [[], [CAPSULE]], ids=["no-own-rows", "review-capsule"])
@@ -861,11 +928,12 @@ def test_only_an_unread_start_input_is_replaced_by_its_pointer(routes, monkeypat
     assert (task_row["content"] == json.loads(core.user_content_json)) is read
 
 
-def _admitted_band_start(routes, monkeypatch, tmp_path):
+def _admitted_band_start(routes, monkeypatch, tmp_path, shape=None):
     """A start whose minimum view its count admitted just under the usable input (``_counted_just_under``): its first
-    send, with the round's own lines, is refused, and the exact input pointer goes out. ``(env, task, plan)``."""
+    send, with the round's own lines, is refused, and the exact input pointer goes out. ``(env, task, plan)``;
+    ``shape``: ``_seeded``'s (an own wake: ``_own_wake``)."""
     local, _remote, _foreign = routes
-    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path, shape=shape)
     _instance(monkeypatch, _exact(_counted_just_under([], (usable + 100) / view, usable), window=80_000), window=80_000)
     plan = _start(env, core, task, local)()
     assert plan.projection("nano").user_content_json is None  # admitted whole by its count
