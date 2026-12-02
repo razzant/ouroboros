@@ -3,7 +3,8 @@ words that draws no box of its own, so it takes no inset. The chosen chip's word
 its two ends in either writing direction, and the five filters of Extensions › Skills stand on one row in the owner's
 window (1230×838, the sidebar at the width the owner keeps) with two-digit counts. While the count kept a padding the
 chosen chip's ink sat 13 px from its start and 17 px from its end, and the fifth filter went to a second row (review of
-02.12.2026).
+02.12.2026). A count not known is an empty mark that takes no room: Settings › Agents with its roster unread says All
+alone, its words at equal insets, under a card titled Agents (it said "All 0" and "0 agents").
 
 The real SPA over the fixture server of tests/test_subscription_setup_browser.py, without a title band. The sidebar is
 read at 426 px, the width the owner's saved preferences hold in the frozen snapshot of 26.11.2026: the Installed strip
@@ -18,7 +19,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._skills_page_harness import fixture
-from tests.settings_browser_helpers import EXTENSIONS, HOME
+from tests.settings_browser_helpers import EXTENSIONS, HOME, open_settings
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -89,3 +90,27 @@ def test_the_five_skills_filters_stand_on_one_row_in_the_owners_window(ui):
     page, chips = _installed(ui, 1230, 838)
     assert len({chip["top"] for chip in chips}) == 1, ("the five filters stand on one row", chips)
     setup_browser.capture(page, "filter-counts-1230x838")
+
+
+# The All chip of an Agents card: its words, its count and the card's title; whether the count is drawn; the insets of the
+# words' ink from the chip's two ends.
+UNREAD = """(chip) => { const range = document.createRange(); range.selectNodeContents(chip.querySelector('.filter-chip-label'));
+    const box = chip.getBoundingClientRect(), words = range.getBoundingClientRect(), count = chip.querySelector('.filter-count');
+    return { said: [chip.querySelector('.filter-chip-label').textContent, count.textContent,
+            chip.closest('.settings-card').querySelector('.agents-card-title').textContent.trim()],
+        shown: getComputedStyle(count).display, chosen: chip.classList.contains('active'),
+        insets: [words.left - box.left, box.right - words.right] }; }"""
+
+
+def test_an_unread_roster_counts_nothing_and_its_one_filter_stands_even(ui):
+    page = ui["new_page"](viewport={"width": 1230, "height": 838})
+    page.route("**/api/settings", lambda route: route.fulfill(status=500, json={"error": "unreadable"})
+               if route.request.method == "GET" else route.fallback())
+    page.goto(ui["url"] + "/#settings")
+    chip = open_settings(page, "agents").locator('[data-agents-filter="all"]')
+    chip.wait_for()
+    facts = chip.evaluate(UNREAD)
+    assert facts["said"] == ["All", "", "Agents"] and facts["chosen"], ("nothing read is nothing counted", facts)
+    assert facts["shown"] == "none", ("the empty count takes no room", facts)
+    assert abs(facts["insets"][0] - facts["insets"][1]) <= 0.5, ("the chosen chip's words stand at equal insets", facts)
+    setup_browser.capture(page, "filter-counts-unread-agents")
