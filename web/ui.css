@@ -1897,7 +1897,9 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-switch input[aria-busy="true"] + .ui-switch-track { opacity: var(--control-disabled-opacity); }
 .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: var(--green); }
 .ui-status:empty { display: none; }
-@media (max-width: 640px), (pointer: coarse) {
+/* A field's words follow the pointer, never the window's width: the body size under a mouse in any window, and under
+   a finger the 16px a phone does not zoom into on focus. */
+@media (pointer: coarse) {
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {

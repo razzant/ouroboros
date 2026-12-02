@@ -2028,9 +2028,6 @@ html[data-layout="stack"] .chat-find {
 .chat-find-bar > .chat-find-input:focus { box-shadow: none; }
 .chat-find-input::-webkit-search-cancel-button,
 .chat-find-input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
-@media (pointer: coarse) {
-    .chat-find-bar > .chat-find-input { font-size: var(--type-section); }  /* the size a phone does not zoom into */
-}
 .chat-find-count {
     flex: 0 0 auto;
     color: var(--text-meta);
@@ -9679,10 +9676,6 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 .nav-projects-find > .nav-find-input:focus { box-shadow: none; }
 .nav-find-input::-webkit-search-cancel-button,
 .nav-find-input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
-/* A finger's field keeps the composer's 16px, the size a phone does not zoom into on focus. */
-@media (pointer: coarse) {
-    .nav-projects-find > .nav-find-input { font-size: var(--type-section); }
-}
 
 .nav-projects-find > .nav-find-clear { flex: 0 0 auto; border-radius: var(--pill-radius); }
 .nav-projects-find > .nav-find-clear[hidden] { display: none; }

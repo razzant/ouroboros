@@ -75,7 +75,6 @@ MAX_WIDTH_DEBT = {
     'web/room_work.css': {'900px': 1},  # existing Shade height recipe (L1)
     'web/settings.css': {'980px': 2, '760px': 1, '640px': 1, '600px': 1},  # existing form/MCP layout debt
     'web/style.css': {'980px': 1, '640px': 2, '620px': 2},
-    'web/ui.css': {'640px': 1},  # native field font-size/zoom recipe
 }
 
 
@@ -107,6 +106,34 @@ def test_width_inventory_sees_multiline_compound_queries_and_repeated_debt():
         @media (max-width: 900px) and (pointer: coarse) { .card { display: grid; } }
         @container card (max-width: 22rem) { .field { display: block; } }
     ''') == {'900px': 2}
+
+
+def media_blocks(css):
+    """Each `@media` query of a sheet, whitespace folded, with its whole body (balanced braces)."""
+    css = without_comments(css)
+    for match in re.finditer(r'@media\b([^{}]+)\{', css):
+        depth, pos = 1, match.end()
+        while depth and pos < len(css):
+            depth += {'{': 1, '}': -1}.get(css[pos], 0)
+            pos += 1
+        yield ' '.join(match.group(1).split()), css[match.end():pos - 1]
+
+
+def field_enlargements(css):
+    """The queries under which a sheet raises the shared field's words to the section size."""
+    return [head for head, body in media_blocks(css)
+            if re.search(r'(?:^|[\s,}])\.ui-control\s*\{[^}]*font-size\s*:\s*var\(--type-section\)', body)]
+
+
+def test_a_fields_words_follow_the_pointer_not_the_window_width():
+    """Under a mouse a field keeps the body size in a window of any width, and under a finger it reads at the 16px a
+    phone does not zoom into (#4371 item 2, owner 27.11.2026): ui.css raises `.ui-control` in one query keyed on the
+    pointer alone (portable: setup and author pages read it too), so resizing a narrow window never resizes a field."""
+    assert field_enlargements((WEB / 'ui.css').read_text(encoding='utf-8')) == ['(pointer: coarse)']
+    assert field_enlargements('@media (max-width: 640px),\n (pointer: coarse) {\n .ui-control { font-size: var(--type-section); }\n}'
+                              ) == ['(max-width: 640px), (pointer: coarse)']
+    assert field_enlargements('@media (pointer: coarse) { .ui-control { min-height: 44px; } .x-control { font-size: var(--type-section); } }'
+                              ) == []
 
 
 # DEVELOPMENT "Design System": `:has()` stays in its rule's subject compound, and no `:is()`/`:where()`/`:not()` in its
