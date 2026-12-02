@@ -1,0 +1,167 @@
+# Put this file alone in .github/workflows/g17-window-notices.yml in a child commit
+# of the final product commit (including the test patch) on the one-off branch below.
+name: G17 request-window and call notices
+on:
+  push:
+    branches: ['qa/g17-window-notices-once']
+permissions:
+  contents: read
+env:
+  G17_PRODUCT_TREE: '06cf430b538bf851055e8d6dfa30296a29ad5918'
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: product
+        name: Select the product commit by its tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$G17_PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+          product=$(git rev-parse HEAD^)
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git diff --name-status --no-renames "$product" HEAD)" = $'A\t.github/workflows/g17-window-notices.yml'
+          test "$(git rev-parse "$product^{tree}")" = "$G17_PRODUCT_TREE"
+          git checkout --detach "$product"
+          printf 'commit=%s\n' "$product" >> "$GITHUB_OUTPUT"
+      - id: setup
+        uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - id: browsers
+        name: Install pinned Node and both Playwright browsers
+        timeout-minutes: 40
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - id: scenarios
+        name: Run the named cases once and collect their evidence
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PRODUCT_COMMIT: ${{ steps.product.outputs.commit }}
+          BROWSER_SETUP: ${{ steps.browsers.outcome }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          from xml.etree import ElementTree as ET
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def product_matches():
+              return (git("rev-parse", "HEAD") == os.environ["PRODUCT_COMMIT"]
+                      and git("rev-parse", "HEAD^{tree}") == os.environ["G17_PRODUCT_TREE"]
+                      and not git("status", "--porcelain", "--untracked-files=normal"))
+
+          work = Path(tempfile.mkdtemp(prefix="g17-", dir=os.environ["RUNNER_TEMP"]))
+          selected = work / "selected"
+          selected.mkdir()
+          main = "tests/test_capacity_notice_browser.py::test_main_says_the_phrase_the_step_and_opens_the_details"
+          call = "tests/test_live_conversation_browser.py::"
+          core_cases = ["tests/test_context_refusal_passes.py::test_first_contact_preference_reaches_the_next_real_chat_request[enough]"]
+          browser_cases = (
+              [f"{main}[{w}]" for w in (1280, 390)]
+              + [f"{call}test_a_call_that_could_not_start_shows_one_line_whose_details_open[{w}]" for w in (282, 581, 1280)]
+              + [f"{call}test_a_call_that_spoke_then_ended_opens_its_notice_details[{w}]" for w in (390, 1280)]
+              + [f"{call}test_call_close_offers_retry_only_for_connection_loss[{ending}]" for ending in ("known-close", "unexpected-loss")]
+          )
+          browser_frames = (
+              [f"{stem}-{w}.png" for stem in ("capacity-refused-start", "capacity-task-one", "capacity-card",
+                                               "capacity-main", "round-limit-card", "ended-call-details") for w in (390, 1280)]
+              + [f"refused-call-{kind}-{w}.png" for kind in ("folded", "details") for w in (282, 581, 1280)]
+              + ["call-known-close.png", "call-unexpected-loss.png"]
+          )
+
+          def run(label, nodes, frames, engine=None):
+              raw = work / label
+              raw.mkdir()
+              shots = raw / "shots"
+              shots.mkdir()
+              xml = raw / "cases.xml"
+              env = os.environ.copy()
+              pytest_args = [sys.executable, "-m", "pytest", "-o", "addopts=", "-o", "junit_family=xunit1",
+                             "-q", "--tb=short", f"--junitxml={xml}"]
+              if engine:
+                  env.update(OUROBOROS_RUN_UI_SMOKE="1", OUROBOROS_UI_BROWSER_ENGINE=engine,
+                             OUROBOROS_EXPECT_BROWSER_ENGINES=engine, OUROBOROS_UI_EVIDENCE_DIR=str(shots))
+                  pytest_args += ["-m", "ui_browser"]
+              code = None
+              if product_matches() and (not engine or env["BROWSER_SETUP"] == "success"):
+                  print(f"Running {len(nodes)} named cases ({label})", flush=True)
+                  command = [sys.executable, "-I", "-S", "scripts/safe_test.py", "--timeout", "900" if engine else "720",
+                             "--evidence-dir", str(raw / "safe-test"), "--", *pytest_args, *nodes]
+                  with (raw / "launcher.log").open("wb") as log:
+                      code = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+
+              cases = {node: {"status": "missing"} for node in nodes}
+              exact = True
+              try:
+                  rows = ET.parse(xml).iter("testcase")
+                  for row in rows:
+                      node = row.get("classname", "").replace(".", "/") + ".py::" + row.get("name", "")
+                      if node not in cases or cases[node]["status"] != "missing":
+                          exact = False
+                          continue
+                      cases[node]["status"] = next((tag for tag in ("error", "failure", "skipped")
+                                                    if row.find(tag) is not None), "passed")
+                      if engine:
+                          observed = [p.get("value") for p in row.findall("properties/property[@name='browser_engine']")]
+                          actual = observed[0] if len(observed) == 1 else None
+                          cases[node]["browser"] = actual if actual in ("chromium", "webkit", "firefox") else None
+              except (OSError, ET.ParseError):
+                  exact = False
+
+              hashes = {}
+              if frames:
+                  target = selected / label
+                  target.mkdir()
+                  for name in frames:
+                      path = shots / name
+                      if path.is_file() and not path.is_symlink():
+                          data = path.read_bytes()
+                          if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                              (target / name).write_bytes(data)
+                              hashes[name] = hashlib.sha256(data).hexdigest()
+              exact = exact and all(c["status"] != "missing" for c in cases.values())
+              passed = all(c["status"] == "passed" and c.get("browser") == engine for c in cases.values())
+              ok = code == 0 and exact and passed and len(hashes) == len(frames) and product_matches()
+              return {"ok": ok, "launcher_exit": code, "cases": cases, "frames": hashes,
+                      "missing_frames": sorted(set(frames) - hashes.keys()), "exact_junit": exact}
+
+          runs = {"core": run("core", core_cases, [])}
+          for engine in ("chromium", "webkit"):
+              runs[engine] = run(engine, browser_cases, browser_frames, engine)
+          result = {"commit": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}"), "runs": runs}
+          (selected / "results.json").write_text(json.dumps(result, indent=2) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+              print(f"artifact_path={selected}", file=outputs)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"Product {result['commit']} (tree {result['tree']})", file=summary)
+              for label, run_result in runs.items():
+                  passed = sum(c["status"] == "passed" for c in run_result["cases"].values())
+                  print(f"- {label}: {passed}/{len(run_result['cases'])} passed, {len(run_result['frames'])} frames, "
+                        f"checks {'passed' if run_result['ok'] else 'failed'}", file=summary)
+          sys.exit(0 if all(report["ok"] for report in runs.values()) else 1)
+          PY
+      - name: Keep only the selected synthetic frames and named outcomes
+        if: ${{ !cancelled() && steps.scenarios.outputs.artifact_path != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: g17-notices-${{ steps.product.outputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.scenarios.outputs.artifact_path }}
+          if-no-files-found: error
+          retention-days: 14
