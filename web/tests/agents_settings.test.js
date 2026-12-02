@@ -418,8 +418,10 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
     assert.match(page.head('s').querySelector('.ui-row-title').textContent, /Unavailable/, 'the head says it');
     const chip = page.container.querySelector('[data-agents-filter="unavailable"]');
     assert.equal(chip.textContent, 'Unavailable 2', 'the filter says how many');
-    // Its words are its label and the count stands beside them, through a repaint too (forced colours underline the words).
+    // Its words are its label and the count is the shared small mark beside them, through a repaint too (forced colours
+    // underline the words).
     assert.equal(chip.querySelector('.filter-chip-label').textContent, 'Unavailable');
+    assert.equal(chip.querySelector('.filter-count').textContent.trim(), '2');
     assert.equal(chip.getAttribute('aria-pressed'), 'true', 'and it is the one shown');
     page.handle.unmount();
 

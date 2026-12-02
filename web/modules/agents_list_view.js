@@ -94,9 +94,9 @@ export function renderListBelowHtml(below = {}) {
             <div data-subagents-validation class="available-subagents-diagnostics" data-tone="error" ${below.validation ? '' : 'hidden'}>${escapeHtml(below.validation || '')}</div>`;
 }
 
-// A filter's words are its label and its count stands beside them (ui.css .filter-chip-label): under forced colours
-// only the words of the chosen one are underlined.
-const filterChipWords = (filter) => `<span class="filter-chip-label">${escapeHtml(filter.label)}</span><span> ${escapeHtml(String(filter.count))}</span>`;
+// A filter's words are its label and its count is the shared small mark beside them (ui.css .filter-chip-label,
+// .filter-count): under forced colours only the words of the chosen one are underlined.
+const filterChipWords = (filter) => `<span class="filter-chip-label">${escapeHtml(filter.label)}</span><span class="filter-count"> ${escapeHtml(String(filter.count))}</span>`;
 function filterChipHtml(filter) {
     return `<button type="button" class="filter-chip${filter.active ? ' active' : ''}" data-agents-filter="${escapeHtml(filter.key)}" aria-pressed="${filter.active}">${filterChipWords(filter)}</button>`;
 }

@@ -588,7 +588,7 @@ export function initSkills(ctx = {}) {
         filtersEl.innerHTML = INSTALLED_FILTERS.map(([key, label]) => {
             const count = counts ? counts[key] : null;
             const hide = key !== 'all' && count === 0 && filter !== key;
-            return hide ? '' : `<button type="button" class="filter-chip skills-category${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}"><span class="filter-chip-label">${escapeHtml(label)}</span>${count === null ? '' : `<span class="skills-category-count">${count}</span>`}</button>`;
+            return hide ? '' : `<button type="button" class="filter-chip${key === filter ? ' active' : ''}" aria-pressed="${key === filter ? 'true' : 'false'}" data-installed-filter="${key}"><span class="filter-chip-label">${escapeHtml(label)}</span>${count === null ? '' : `<span class="filter-count">${count}</span>`}</button>`;
         }).join('');
     }
 

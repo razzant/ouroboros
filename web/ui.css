@@ -773,11 +773,17 @@
 }
 
 /* Filters are quiet controls: no body, so no shadow; a chosen filter takes the soft crimson. Their words carry the
-   controls' weight (DESIGN type line), as .btn and .app-tab do. */
+   controls' weight (DESIGN type line), as .btn and .app-tab do. A count stands beside the words on their line as a
+   small mark in the meta ink (the chosen filter's ink when chosen): one look on every page that counts its filters,
+   never a second button. A count not known yet is empty and takes no room; a known zero says 0. */
 .filter-chip {
     --control-pad-x: var(--space-3);
     --button-font-size: var(--type-meta);
     box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    white-space: nowrap;
     height: var(--control-h);
     padding: var(--control-pad-y) var(--control-pad-x);
     border-radius: var(--control-radius);
@@ -791,10 +797,15 @@
     cursor: pointer;
     transition: var(--motion-tone);
 }
+.filter-chip[hidden] { display: none; }
 .filter-chip:hover { background: var(--tone-quiet-hover); }
 .filter-chip.active { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
 .filter-chip:not(:disabled):active { filter: var(--press); }
 .filter-chip:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.filter-count { padding-inline: var(--space-1); color: var(--text-meta); font-weight: 500;
+    font-variant-numeric: tabular-nums; }
+.filter-count:empty { display: none; }
+.filter-chip.active > .filter-count { color: inherit; }
 
 /* A segmented choice: one option of a single-select group. Standing alone (the Evolution page's measures) it is the
    one capsule control: neutral options on the rest shadow, the chosen one (.active, or aria-checked) in the soft
@@ -969,8 +980,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      each end --edge-curve over its depth (the one edge: a room's edge and a painted fade read that curve too).
      scroll_fade.js marks live edges; a preview or a folded answer marks its clipped body, not its door. The focus
      frame puts the ring outside the mask; quiet focus omits the fade's ring.
-   - .filter-chip .filter-chip-label — a quiet filter with no body; chosen (.active), the soft crimson. Its words are
-     its label, a count beside them outside it, so under forced colours only the words are underlined.
+   - .filter-chip .filter-chip-label .filter-count — a quiet filter with no body; chosen (.active), the soft crimson.
+     Its words are its label, its count the small mark beside them outside it (empty while unknown, then it takes no
+     room), so under forced colours only the words are underlined. A page sizes it only by a --control-* token.
    - .ui-segment-group .ui-segment .ui-segment-fill — one choice among a few short words (page_header.js
      renderSegmentedField; a lone .ui-segment stands as a capsule); the soft crimson travels to the chosen word
      (segment_fill.js). It wraps and never scrolls sideways; a page never measures or writes its layout.

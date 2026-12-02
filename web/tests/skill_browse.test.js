@@ -405,7 +405,7 @@ test('a category chip says its words as its label and its count beside them (for
         const chips = pane.querySelectorAll('[data-browse-category]');
         assert.ok(chips.length > 1, 'All and the catalog\'s categories');
         assert.deepEqual(chips.map((chip) => chip.querySelector('.filter-chip-label').textContent
-            + chip.querySelector('.skills-category-count').textContent), chips.map((chip) => chip.textContent));
+            + chip.querySelector('.filter-count').textContent), chips.map((chip) => chip.textContent));
     } finally { browse.destroy(); restore(); }
 });
 

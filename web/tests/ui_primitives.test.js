@@ -577,3 +577,46 @@ test('a More is the shell\'s ⋯, never a typed mark, and a card\'s More is name
     }), []);
 });
 
+// A filter's count is the one small mark (ui.css .filter-count) right after its words, on every page that counts its
+// filters: no page borrows another page's own classes for it (Logs once wore Skills' category chip, so a change to
+// Skills' categories restyled Logs) or draws the count as plain words. A count not known yet is empty and takes no
+// room; the chip lays out its words and count itself, so a page sets neither (owner decision 27.11.2026).
+function filterCountFaults(modules, sheets = {}) {
+    const faults = [];
+    for (const [name, source] of Object.entries(modules)) {
+        for (const label of source.matchAll(/class="filter-chip-label"[^>]*>/g)) {
+            const after = source.slice(label.index + label[0].length);
+            const chip = after.slice(after.indexOf('</span>') + '</span>'.length).slice(0, 120).split('</button>')[0];
+            const count = chip.match(/<span\b[^>]*>/)?.[0];
+            if (count && !/^<span class="filter-count"[\s>]/.test(count)) faults.push(`${name}: a filter's count drawn as ${count}, not .filter-count`);
+        }
+    }
+    for (const [name, css] of Object.entries(sheets)) {
+        if (selectedClasses(css).has('filter-count')) faults.push(`${name}: restyles .filter-count, which only ui.css draws`);
+    }
+    return faults;
+}
+
+test('a filter counts with the one small mark beside its words; an unknown count is empty and takes no room', () => {
+    assert.deepEqual(filterCountFaults(moduleSources, pageSheets), []);
+    // The shared part does the layout on the chip itself (no :has()), hides an empty count, and a hidden chip stays
+    // hidden where ui.css is the only sheet.
+    assert.equal(displayOf(sharedCss, '.filter-chip'), 'inline-flex', 'words and count stand on one line');
+    assert.equal(displayOf(sharedCss, '.filter-count:empty'), 'none', 'a count not known yet takes no room');
+    assert.equal(displayOf(sharedCss, '.filter-chip[hidden]'), 'none', 'a hidden filter stays hidden in an author frame');
+    // Caught where it stands: a count in another page's class, a count as plain words, a page sheet repainting it.
+    assert.deepEqual(filterCountFaults({
+        'a.js': '`<button class="filter-chip"><span class="filter-chip-label">${l}</span><span class="skills-category-count">${n}</span></button>`',
+        'b.js': '`<span class="filter-chip-label">${l}</span><span> ${n}</span>`',
+    }, { 'page.css': '.logs-kinds .filter-count { color: red; }' }), [
+        'a.js: a filter\'s count drawn as <span class="skills-category-count">, not .filter-count',
+        'b.js: a filter\'s count drawn as <span>, not .filter-count',
+        'page.css: restyles .filter-count, which only ui.css draws']);
+    // ...and what keeps working: the shared mark (also behind a test for an unknown count), a filter without a count
+    // beside the next one, and a page that only sizes the chips by their control token.
+    assert.deepEqual(filterCountFaults({
+        'a.js': '`<button class="filter-chip"><span class="filter-chip-label">${l}</span>${n === null ? \'\' : `<span class="filter-count">${n}</span>`}</button>`',
+        'b.js': '`<button class="filter-chip"><span class="filter-chip-label">A</span></button><button class="filter-chip"><span class="filter-chip-label">B</span></button>`',
+        'c.js': '`<span class="filter-chip-label">${l}</span><span class="filter-count"> ${n}</span>`',
+    }, { 'page.css': '.agents-filters > .filter-chip { --control-h: var(--control-h-sm); }' }), []);
+});
