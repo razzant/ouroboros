@@ -923,7 +923,8 @@ PAGE_ROW = """(control) => {
     const lead = document.querySelector('#page-dashboard > .app-page-header .section-lead-page'), painted = %s;
     const box = (el) => { const r = painted(el); return r && {left: r.left, right: r.right, cy: r.top + r.height / 2}; };""" % PAINTED + """
     return {layout: document.documentElement.dataset.layout, overflow: lead.scrollWidth - lead.clientWidth,
-        back: box(lead.querySelector('[data-shell-back]')), control: box(lead.querySelector(control))};
+        back: box(lead.querySelector('[data-shell-back]')), name: box(lead.querySelector('[data-dashboard-lead-name]')),
+        control: box(lead.querySelector(control))};
 }"""
 BETA = {**PROJECT, 'id': 'proj-beta', 'name': 'Beta', 'chat_id': 43}
 LONG_TOO = {**PROJECT, 'id': 'proj-long-too', 'name': 'Review the sidebar navigation and keyboard shortcuts for accessibility', 'chat_id': 45}
@@ -1047,6 +1048,11 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             logs = width == 'logs-390'
             assert (logs or row['overflow'] <= 0.5) and row['control']['right'] <= (390 if logs else width) + 0.5, (width, row)
             assert row['control']['left'] >= row['back']['right'] - 0.5 and abs(row['control']['cy'] - row['back']['cy']) < 1, (width, row)
+            # On a phone the page's name is on that row too, painted between Back and the command (review delta of
+            # 02.12.2026); the docked rows of 670 to 760 px leave the name to the page's own title.
+            if width in (390, 'logs-390'):
+                assert row['name'] and row['back']['right'] - 0.5 <= row['name']['left'] and row['name']['right'] <= row['control']['left'] + 0.5 \
+                    and abs(row['name']['cy'] - row['back']['cy']) < 2, (width, 'the page name stands between Back and the command', row)
         for key, room in rooms.items():
             back, title = room['back'], room['title']
             assert back and title, (key, room)
