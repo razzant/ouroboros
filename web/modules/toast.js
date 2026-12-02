@@ -146,19 +146,24 @@ function placeStack() {
     const read = stack.scrollTop;
     stack.style.setProperty('--toast-top', '');
     const at = stack.firstElementChild ? stack.getBoundingClientRect() : null;
-    const below = !at ? [] : [...sheets.keys()].map((sheet) => [sheet, sheet.getBoundingClientRect()])
-        .filter(([sheet, box]) => box.left < at.right && at.left < box.right && box.top < at.bottom && at.top < box.bottom
-            && seen(sheet, box, at, stack))
-        .map(([, box]) => box.bottom);
+    const below = !at ? [] : [...sheets].map(([sheet, room]) => [sheet, room, sheet.getBoundingClientRect()])
+        .filter(([sheet, , box]) => box.left < at.right && at.left < box.right && box.top < at.bottom && at.top < box.bottom
+            && seen(sheet, box, at, stack));
     lowered = below.length > 0;
     roomless = false;
     if (lowered) {
         // A notice never stands on the sheet (owner 30.11.2026: a sheet covers what lies under it while it owns the
-        // interaction). Where the column's own bound (style.css: above the screen's bottom, a phone's keyboard) leaves
-        // its first notice no whole place below the sheet, the stack waits there, held as under a modal, until the room
-        // returns: the keyboard goes down, the sheet shrinks, moves or closes, which resizes the stack or what is watched.
-        const end = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight);
-        stack.style.setProperty('--toast-top', `calc(${Math.ceil(Math.max(...below))}px + var(--space-2))`);
+        // interaction), nor on its room's composer shown below it (a notice leaves other available controls reachable:
+        // the composer's capsules, field and Send; a typing room's search ends right above its composer). Where the
+        // column's own bound (style.css: above the screen's bottom, a phone's keyboard) or that composer leaves its first
+        // notice no whole place below the sheet, the stack waits there, held as under a modal, until the room returns:
+        // the keyboard goes down, the sheet shrinks, moves or closes, which resizes the stack or what is watched.
+        const top = Math.ceil(Math.max(...below.map(([, , box]) => box.bottom)));
+        const composers = below.map(([, room]) => room?.querySelector?.('#chat-input-area, .chat-input-area'))
+            .map((area) => area?.getBoundingClientRect()).filter((box) => box?.height && box.bottom > top)
+            .map((box) => Math.max(box.top, top));
+        const end = Math.min(at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight), ...composers);
+        stack.style.setProperty('--toast-top', `calc(${top}px + var(--space-2))`);
         const first = [...stack.children].find((toast) => !toast.classList.contains('is-hiding'));
         roomless = Boolean(first) && stack.getBoundingClientRect().top + first.offsetTop + first.offsetHeight > end + 0.5;
     }

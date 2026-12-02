@@ -2218,19 +2218,29 @@ def _whole_on_screen(facts):
     assert facts['stack']['bottom'] <= facts['screen'] + 0.5, ('the column ends on the screen', facts)
 
 
-# A grouped notice as host_modules.js words one (the module names are the fixture's), and a one-line one.
+# A grouped notice as host_modules.js words one (the module names are the fixture's), a one-line one with its way on,
+# and a plain one of two lines, short enough for the column below the sheet.
 LONG_NEWS = ('Reading notes, Document index, Meeting summaries, Calendar updates, Workspace search and Project reminders did '
              'not start: the page stopped while they were starting last time.')
-NEWS = {'short': ('The document is ready.', 'Open'), 'long': (LONG_NEWS, 'Start it')}
-# Every control of the open search whose centre lies on the screen the room reads, and whether a press there reaches it.
-SEARCH_REACH = """() => [...document.querySelectorAll('#page-chat .chat-find:not([hidden]) :is(input, button, [data-find-index])')]
+NEWS = {'short': ('The document is ready.', 'Open'), 'long': (LONG_NEWS, 'Start it'),
+        'plain': ('History could not be saved while offline.', None)}
+# Whether the notice fits whole between the open search and the room's composer at 375x667 with the keyboard down: the
+# grouped one is taller than that room.
+FITS_DOWN = {'short': True, 'long': False, 'plain': True}
+COMPOSER_TOP = "() => document.querySelector('#page-chat #chat-input-area').getBoundingClientRect().top"
+# Every control of the open search whose centre is seen (inside the sheet, on the screen the room reads), and whether a
+# press there reaches it.
+SEARCH_REACH = """() => { const sheet = document.querySelector('#page-chat .chat-find:not([hidden])').getBoundingClientRect();
+    return [...document.querySelectorAll('#page-chat .chat-find:not([hidden]) :is(input, button, [data-find-index])')]
     .map((el) => { const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
         const at = document.elementFromPoint(x, y);
         return { name: el.className, x, y, reached: Boolean(at) && el.contains(at), at: at?.closest('.toast, button')?.className || null }; })
-    .filter((control) => control.y > 0 && control.y < visualViewport.height)"""
-# The third match on the screen, its press counted where it lands (its landing is not under test).
-PICK = """() => { const on = [...document.querySelectorAll('#page-chat .chat-find-results [data-find-index]')].filter((option) => {
-        const r = option.getBoundingClientRect(); return r.top + r.height / 2 < visualViewport.height; });
+    .filter((control) => control.y > Math.max(0, sheet.top) && control.y < Math.min(sheet.bottom, visualViewport.height)); }"""
+# The third match seen in the sheet, its press counted where it lands (its landing is not under test).
+PICK = """() => { const sheet = document.querySelector('#page-chat .chat-find:not([hidden])').getBoundingClientRect();
+    const on = [...document.querySelectorAll('#page-chat .chat-find-results [data-find-index]')].filter((option) => {
+        const r = option.getBoundingClientRect(), y = r.top + r.height / 2;
+        return y > sheet.top && y < Math.min(sheet.bottom, visualViewport.height); });
     const option = on[Math.min(2, on.length - 1)];
     window.__picked = 0;
     option.addEventListener('click', (event) => { window.__picked += 1; event.stopPropagation(); }, { once: true });
@@ -2238,13 +2248,16 @@ PICK = """() => { const on = [...document.querySelectorAll('#page-chat .chat-fin
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, index: option.dataset.findIndex }; }"""
 
 
-@pytest.mark.parametrize('length', ['short', 'long'])
+@pytest.mark.parametrize('length', ['short', 'long', 'plain'])
 def test_a_notice_waits_while_an_open_sheet_owns_a_short_screen(toast_ui, tmp_path, length):
     """A page notice never stands on an open room sheet (owner 30.11.2026: a sheet may cover what lies under it while it
-    owns the interaction; a notice leaves other available controls reachable). With a phone's keyboard up beside a
-    search full of matches there is no whole place below the sheet: the notice waits, held as under a modal, and every
-    search control and match takes its own press, a finger's too. It stands whole below the sheet once the keyboard
-    goes down, and at its own corner once the search closes (toast.js)."""
+    owns the interaction; a notice leaves other available controls reachable). With a phone's keyboard up a search full
+    of matches ends right above the typing composer (style.css), so no notice has a whole place between them: it waits,
+    held as under a modal, the field and Send take their press, and every search control and match seen takes its own,
+    a finger's too; a plain two-line notice that the column below the sheet would hold waits as well rather than stand
+    on the composer. Once the keyboard goes down it stands whole below the sheet and above the composer where it fits
+    there (the grouped one, taller than that room, keeps waiting), and at its own corner once the search closes
+    (toast.js)."""
     page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
     text, label = NEWS[length]
     name = f'toast-waits-{length}-{toast_ui["engine"]}'
@@ -2255,10 +2268,12 @@ def test_a_notice_waits_while_an_open_sheet_owns_a_short_screen(toast_ui, tmp_pa
         _screen(page, 295)  # the keyboard up
         _notice(page, text, action=label)
         page.evaluate(FRAMES)
-        facts['held'] = {**page.evaluate(PLACED), 'reach': page.evaluate(SEARCH_REACH), 'waits': page.evaluate(WAITS)}
+        facts['held'] = {**page.evaluate(PLACED), 'reach': page.evaluate(SEARCH_REACH), 'waits': page.evaluate(WAITS),
+                         'composer': page.evaluate(COMPOSER_REACH)}
         setup_browser.capture(page, f'{name}-held')
         _screen(page, 667)
-        facts['room'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS)}
+        facts['room'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS), 'composer': page.evaluate(COMPOSER_REACH),
+                         'composer_top': page.evaluate(COMPOSER_TOP)}
         _screen(page, 295)
         facts['held_again'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS)}
         facts['pick'] = page.evaluate(PICK)
@@ -2276,11 +2291,20 @@ def test_a_notice_waits_while_an_open_sheet_owns_a_short_screen(toast_ui, tmp_pa
         save_evidence(tmp_path, name, facts)
         page.close()
     held, room = facts['held'], facts['room']
-    assert held['sheet']['bottom'] > held['screen'], ('the case: the sheet reaches past the screen', facts)
+    own = facts['own']['stack']
+    assert held['sheet']['top'] < own['bottom'] and held['sheet']['bottom'] > own['top'], ('the case: over its own place', facts)
+    assert all(held['sheet']['bottom'] <= part['y'] < held['screen'] for part in held['composer']), (
+        'the case: the search ends above the typing composer', facts)
     assert held['waits'], ('no whole place below the sheet: the notice waits', facts)
+    assert all(part['reached'] for part in held['composer']), ('the field and Send take their press', facts)
     assert held['reach'] and all(control['reached'] for control in held['reach']), ('every search control answers', facts)
-    assert not room['waits'] and room['stack']['top'] >= room['sheet']['bottom'], ('with room, whole below the sheet', facts)
-    _whole_on_screen(room)
+    assert all(part['reached'] for part in room['composer']), ('the keyboard down: the field and Send take their press', facts)
+    if FITS_DOWN[length]:
+        assert not room['waits'] and room['stack']['top'] >= room['sheet']['bottom'], ('with room, whole below the sheet', facts)
+        assert room['notices'][0]['box']['bottom'] <= room['composer_top'] + 0.5, ('and above the composer', facts)
+        _whole_on_screen(room)
+    else:
+        assert room['waits'], ('no whole place between the sheet and the composer: it keeps waiting', facts)
     assert facts['held_again']['waits'], ('the keyboard up again: it waits again', facts)
     assert facts['tapped'] == {'picked': 1, 'acted': 0}, ('a finger on a match reaches the match, never the notice', facts)
     assert not facts['closed']['waits'], ('the search closed: the notice shows', facts)
@@ -2391,27 +2415,32 @@ REGION = """() => { const stack = document.getElementById('toast-stack'), toast 
         below: t.bottom + 6 < s.bottom ? takes(t.left + t.width / 2, t.bottom + 6) : null, stack: s.toJSON(), toast: t.toJSON() }; }"""
 
 
-def test_one_whole_notice_below_a_sheet_is_no_scroll_region(toast_ui, tmp_path):
+def test_one_whole_notice_in_a_tight_column_is_no_scroll_region(toast_ui, tmp_path):
     """A column whose notices all stand whole on the screen is no scroll region: no Tab stop, and its empty shadow room
-    takes no press, also where the room below an open sheet is only a little taller than its one notice (toast.js
-    `markCut`: the padding below the last notice is its shadow's room, not words to scroll to)."""
-    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
+    takes no press, also where the screen leaves the column only a little more than its one notice, as a phone held
+    sideways with its keyboard up does (toast.js `markCut`: the padding below the last notice is its shadow's room, not
+    words to scroll to). Below an open sheet a notice is never that tight: the room's composer ends its place there
+    first (toast.js `placeStack`)."""
+    page = _room(toast_ui, 667, 375, VIEWPORT, touch=True)  # a phone held sideways
     name = f'toast-no-region-{toast_ui["engine"]}'
     facts = {}
     try:
-        _search(page, 'reeds')
         _notice(page, 'A page notice.')
         page.evaluate(FRAMES)
         facts['room'] = page.evaluate(PLACED)
         top, height = facts['room']['stack']['top'], facts['room']['notices'][0]['box']['height']
-        # A keyboard that leaves the notice 24 px more than its own height below the sheet: less than its shadow's room.
+        # A keyboard (for the field) that leaves the notice 24 px more than its own height below its place: less than its
+        # shadow's room.
+        page.locator('#chat-input').focus()
         _screen(page, int(top + height + 18 + 24))
         facts['tight'] = {**page.evaluate(PLACED), 'region': page.evaluate(REGION), 'waits': page.evaluate(WAITS)}
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
     tight = facts['tight']
-    assert not tight['waits'] and tight['stack']['top'] >= tight['sheet']['bottom'], ('the case: whole below the sheet', facts)
+    assert not tight['waits'] and tight['stack']['top'] == pytest.approx(facts['room']['stack']['top'], abs=0.5), (
+        'the case: whole at its own place', facts)
+    assert tight['stack']['height'] < tight['notices'][0]['box']['height'] + 62, ('the case: tighter than its shadow room', facts)
     _whole_on_screen(tight)
     region = tight['region']
     assert region['tabindex'] is None and region['role'] is None, ('one whole notice is no Tab stop', facts)
