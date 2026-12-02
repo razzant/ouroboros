@@ -1402,6 +1402,10 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     page.fill("#files-search", "plan")
     assert page.evaluate(LIST_STATE)["names"] == ["plan.txt"], "a whole folder's list is filtered at once"
     answer()  # the read asked with `notes` comes back
+    for _ in range(200):  # the page reads the folder again with `plan` once it has read that answer: wait until it asks
+        if asked[-1:] == [(".", "plan")]:
+            break
+        page.wait_for_timeout(25)
     late = page.evaluate(LIST_STATE)
     assert late["names"] == ["plan.txt"] and late["note"] is None, ("the late answer paints nothing", late)
     assert asked[-2:] == [(".", "notes"), (".", "plan")], asked
