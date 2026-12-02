@@ -35,7 +35,7 @@ import { bindRecheckMarks, recheckMarkHtml, syncRecheckState } from './safety_re
 import { CODECS, CONFIRMS, bindSettingRows, landed, outcomeLine, paintWithRow, setButtonBusy, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, legacyPins, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, startSeat, withoutLegacyPin } from './agent_computer_field.js';
-import { NEW_SESSIONS_KEY } from './computers.js';
+import { AGENT_COMPUTERS_KEY, NEW_SESSIONS_KEY } from './computers.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { revealNewRow } from './ui_helpers.js';
 import { createHint } from './ui_hint.js';
@@ -730,7 +730,7 @@ export function createAvailableSubagentsEditor({
     const live = (row) => Boolean(page) && row.subagent_id !== state.unsavedId;
     const said = (text) => (page ? namedRows(text, state) : text);
 
-    const host = () => getDoc()?.getElementById?.(hostId) || null;
+    let root = null; const host = () => (root = getDoc()?.getElementById?.(hostId) || root);  // kept once found: a level put aside (section_levels.js) still settles its write here
 
     function adoptStatus() {
         state.statusError = store?.error || '';
@@ -906,8 +906,8 @@ export function createAvailableSubagentsEditor({
 
     // writeEntry owns the fresh read and checker transaction. An unsaved roster starts from the shown proposal;
     // an agent's page supplies its loaded roster, not its unsaved form. After Save the list shows the receipt or
-    // the observed no-op at once; an agent's page keeps its form and Engine until the full reread.
-    async function write(id, change, { edit = null, name = '', busy = null, settle = null, quiet = false, companions = null, dependencies = [] } = {}) {
+    // the observed no-op at once; an agent's page keeps its form and Engine until the full reread. A whole-list edit is also guarded by what else it reads: the Engines' map, unless it names its own.
+    async function write(id, change, { edit = null, name = '', busy = null, settle = null, quiet = false, companions = null, dependencies = [AGENT_COMPUTERS_KEY] } = {}) {
         const doc = getDoc();
         const held = busy && doc?.activeElement === busy ? focusSnapshot(host(), doc) || busy : null;  // disabling drops its focus
         setButtonBusy(busy, true);
@@ -926,7 +926,7 @@ export function createAvailableSubagentsEditor({
         state.html = ''; state.listProjection = null;  // live switches return to their stored values
         if (!settle || accepted || listView) await page.reload();  // an unaccepted form stays intact; the list reads again
         setButtonBusy(busy, false);
-        if (held && doc.activeElement === doc.body) { if (held === busy) busy.focus?.(); else restoreFocus(host(), held); }
+        if (held && doc.activeElement === doc.body && (held === busy ? busy : host()).isConnected !== false) { if (held === busy) busy.focus?.(); else restoreFocus(host(), held); }
         if (!quiet) showResult(settle && outcome.state === 'changed_elsewhere'
             ? { state: 'refused', message: 'Settings changed elsewhere. Your draft is still here.' } : outcome);
         return outcome;
@@ -1191,7 +1191,7 @@ export function createAvailableSubagentsEditor({
             if (page) {
                 const button = event.target;
                 if (await CONFIRMS.removeEntry({ name: copies.size === 1 ? '1 copy' : `${copies.size} copies` }, null, null, page.ctx.ask)) {
-                    void write(null, null, { busy: button, dependencies: [NEW_SESSIONS_KEY, PROCESSING_PREFERENCE_KEY],
+                    void write(null, null, { busy: button, dependencies: [AGENT_COMPUTERS_KEY, NEW_SESSIONS_KEY, PROCESSING_PREFERENCE_KEY],
                         edit: (roster, fresh) => without(roster, copiesOf(roster, fieldComputers(fresh), String(fresh?.[PROCESSING_PREFERENCE_KEY] || ''))) });
                 }
                 return;

@@ -141,9 +141,11 @@ function listHeadHtml(item) {
             <div class="ui-row-actions">${available}${doorSign()}</div></div>`;
 }
 
-// Who reviews now, said once over the reviewers: the mark and the agent's own switch are two facts, and a review asks
-// the agents that have both. Where none has both, this line is the view's one warning that the main model reviews alone.
-// A list that is only suggested (`proposed`: nothing is saved) has nobody reviewing yet: its marks are what Save starts.
+// The owner's setting, said once over the reviewers: the mark and the agent's own switch are two facts, and a review asks
+// the agents that have both. The count says how many have both, never that each will answer: whether one can (its
+// credentials in this install) is the pool's note. Where none has both, this line is the view's one warning that the main
+// model reviews alone. A list that is only suggested (`proposed`: nothing is saved) has nobody reviewing yet: its marks
+// are what Save starts.
 function reviewersNow(items, proposed) {
     const marked = items.filter((row) => row.review_eligible === true);
     const off = marked.filter((row) => row.enabled === false).length;
@@ -153,7 +155,7 @@ function reviewersNow(items, proposed) {
     const skipped = active ? (off === 1 ? '{n} is Off, so reviews skip it' : '{n} are Off, so reviews skip them')
         : off === 1 ? '{n} is Off, so the main model reviews alone: one model, no second opinion'
             : '{n} are Off, so the main model reviews alone: one model, no second opinion';
-    return [fmt(active === 1 ? '{active} of {n} reviews now' : '{active} of {n} review now', { active, n: marked.length }),
+    return [fmt('{active} of {n} enabled for review', { active, n: marked.length }),
         off ? fmt(skipped, { n: off }) : ''].filter(Boolean).join(META_PART_SEPARATOR);
 }
 
@@ -517,9 +519,11 @@ export function createReviewersChoice({ state, host, paint, write, showResult })
         choice.saving = true;
         hold(true);
         try {
-            await write(null, null, { busy: button, edit: (roster) => markReviewers(roster, choice.marks), settle: () => setOpen(false) });
+            // Who reviews reads the roster alone (`dependencies: []`): another agent's Engine saved meanwhile refuses nothing.
+            await write(null, null, { busy: button, dependencies: [], edit: (roster) => markReviewers(roster, choice.marks), settle: () => setOpen(false) });
         } finally { choice.saving = false; hold(false); }
         paint();  // the read after a save draws what it left; one that failed leaves that to this
+        if (host()?.isConnected === false) return;  // a level put aside meanwhile is settled above; it takes no scroll or focus
         if (!choice.open) atRest(held && [body, button].includes(focused()));
         else if (held && focused() === body) control('reviewers-save')?.focus({ preventScroll: true });  // drawn anew while held
     }

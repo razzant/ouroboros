@@ -386,7 +386,7 @@ def test_who_reviews_is_chosen_in_the_list_and_saved_as_one_write(request, monke
     reviewers = ["a01", "a02", "a03", "a05", "a06", "a10"]
     others = [row["subagent_id"] for row in POOL if row["subagent_id"] not in reviewers]
     assert view.ids() == reviewers and level.locator("[data-entry-switch]").count() == 0
-    assert view.said() == "5 of 6 review now · 1 is Off, so reviews skip it"
+    assert view.said() == "5 of 6 enabled for review · 1 is Off, so reviews skip it"
     assert level.locator('[data-entry-id="a10"] .agent-chip').all_inner_texts() == ["Off"]
     assert level.locator(".agent-chip", has_text="Reviewer").count() == 0
     _no_sideways_scroll(page, "agents")
@@ -475,7 +475,7 @@ def test_who_reviews_is_chosen_in_the_list_and_saved_as_one_write(request, monke
     assert server.posts[0]["if_unchanged"] == {KEY: "roster@1"} and "allow_empty_review_pool" not in server.posts[0]
     assert not any(path == "/api/settings" for path, _body in ui["posts"]), "no roster write takes the generic save"
     stored = ["a01", "a03", "a04", "a05", "a06", "a10", "b14"]
-    assert view.ids() == stored and view.said() == "6 of 7 review now · 1 is Off, so reviews skip it"
+    assert view.ids() == stored and view.said() == "6 of 7 enabled for review · 1 is Off, so reviews skip it"
     # The long list is gone; what it came to and the way back in are in view, under nothing.
     assert view.control("edit").evaluate("""node => { const at = node.getBoundingClientRect();
         return at.top >= 0 && at.bottom <= innerHeight && node.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)); }""")
@@ -557,7 +557,7 @@ def test_refused_first_reviewer_save_keeps_subscription_offer_for_retry(subscrip
     view.saved()
     assert len(server.posts) == 2 and server.posts[0] == server.posts[1]
     assert server.saved and server.roster["items"] == [{**row, "review_eligible": True}]
-    assert view.ids() == ["subscription"] and view.said() == "1 of 1 reviews now"
+    assert view.ids() == ["subscription"] and view.said() == "1 of 1 enabled for review"
     assert not ui["errors"].unexpected(), ui["errors"].report()
 
 
@@ -591,7 +591,7 @@ def test_leaving_no_reviewer_on_asks_for_that_save_and_permissions_leads_to_the_
     unmarked = {key: value for key, value in items[0].items() if key != "review_eligible"}
     assert server.roster["items"] == [unmarked, items[1], items[2]] and len(server.posts) == 3
     alone = "so the main model reviews alone: one model, no second opinion"
-    assert view.said() == f"0 of 1 review now · 1 is Off, {alone}"
+    assert view.said() == f"0 of 1 enabled for review · 1 is Off, {alone}"
     # Said once, as the warning it is: the line under the rows that says it in the other views stays out of this one.
     assert level.locator("[data-reviewers-said]").get_attribute("data-tone") == "warn"
     assert level.locator("[data-review-pool-empty]").is_hidden()
@@ -614,6 +614,6 @@ def test_leaving_no_reviewer_on_asks_for_that_save_and_permissions_leads_to_the_
     level.locator('[data-entry-id="recheck"]').click()
     view.control("save").click()
     view.saved()
-    assert view.said() == "1 of 1 reviews now" and dialog.count() == 0
+    assert view.said() == "1 of 1 enabled for review" and dialog.count() == 0
     assert server.agent("recheck") == {**items[1], "review_eligible": True}
     assert not ui["errors"].unexpected(), ui["errors"].report()
