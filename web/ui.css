@@ -155,6 +155,9 @@
     --control-h: 34px;
     --control-h-sm: 28px;
     --control-h-float: 30px;
+    /* A search field's capsule (.ui-search): a Project row high on a desk; a finger's minimum under a finger and on a
+       phone (below). */
+    --search-h: 32px;
     --page-header-row-h: calc(var(--control-h-float) + 36px);  /* the desktop shell's measured band: style.css */
     --control-pad-x: var(--space-4);
     --control-pad-y: 0px;
@@ -1012,6 +1015,10 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      layout hook, never a second box.
    - .ui-source-field .ui-source-picker .ui-source-backing .ui-source-options — a model source: a live menu standing
      in for a hidden native select.
+   - .ui-search — the one search field: a capsule a row high (--search-h) in the composer field's material, the shared
+     magnifier first, then its input with the engine's own clear; focus rings the capsule, and one holding a control
+     of its own marks its words' focus itself and hides the engine's clear. The owner gives the placeholder, the scope
+     and the capsule's place among its neighbours; a page sizes it only by --search-h on a scope and never repaints it.
    - .ui-model-chooser .ui-model-options .ui-model-option .ui-model-option-name .ui-model-option-meta
      .ui-model-option-priced .ui-model-empty — the editable model chooser (model_chooser.js): its suggestions never
      become an allowlist.
@@ -1799,6 +1806,59 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
         box-shadow: 0 0 0 3px var(--focus-accent-ring);
     }
 }
+/* The one search field (DESIGN §3 "A search field has one look"): a capsule a row high in the composer field's
+   material on the rest shadow, the house magnifier at its start, then the words, whose own row has no surface. Focus is
+   the field's ring drawn as shadows, so no border adds to its height; forced colours keep its edge. The whole capsule is
+   a text target (a label, or its owner's press). A filled field keeps the engine's own clear (×, one press back to the
+   whole list). A capsule that holds a control of its own beside the words (Find a project's ×) hides that clear in its
+   own rules and says when its words have focus ([data-focused]), so that control's ring stands alone. A finger's words
+   keep the composer's 16 px, the size a phone does not zoom into. */
+.ui-search {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
+    height: var(--search-h);
+    padding-inline: calc(var(--space-3) + 1px) var(--space-3);
+    border-radius: var(--pill-radius);
+    background: var(--chip-float);
+    box-shadow: var(--elev-rest);
+    outline: 1px solid transparent;
+    outline-offset: -1px;
+    color: var(--text-secondary);
+    font-size: var(--type-body);
+    cursor: text;
+    transition: var(--motion-tone);
+}
+.ui-search[hidden] { display: none; }
+.ui-search > svg { flex: none; width: 18px; height: 18px; }
+.ui-search > input {
+    flex: 1 1 auto;
+    align-self: stretch;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-primary);
+    font: inherit;
+    -webkit-appearance: none;
+    appearance: none;
+}
+.ui-search > input::placeholder { color: var(--text-meta); opacity: 1; }
+.ui-search > input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
+.ui-search:not(:has(> button)):focus-within, .ui-search[data-focused] {
+    outline-width: 2px;
+    outline-offset: -2px;
+    box-shadow: inset 0 0 0 1px var(--focus-accent-border), 0 0 0 3px var(--focus-accent-ring), var(--elev-rest);
+}
+html[data-layout="stack"] { --search-h: 44px; }
+@media (pointer: coarse) {
+    .ui-search { font-size: var(--type-section); }
+}
 .ui-checkbox, .ui-radio {
     box-sizing: border-box;
     -webkit-appearance: none;
@@ -1976,7 +2036,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {
-    .btn, .ui-control, .ui-switch-thumb, .ui-icon-button::before { transition: none; }
+    .btn, .ui-control, .ui-search, .ui-switch-thumb, .ui-icon-button::before { transition: none; }
 }
 
 /* Measured popup placement and its floating material are shared; menu/listbox interaction stays separate. The paint
@@ -2492,7 +2552,7 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
    never as a box glued to one control or one group. */
 @media (pointer: coarse) {
     /* A coarse pointer (a phone) raises the shared touch minimum to a finger's 44px, and the whole family with it. */
-    :root { --touch-target-min: 44px; --control-h-float: var(--touch-target-min); }
+    :root { --touch-target-min: 44px; --control-h-float: var(--touch-target-min); --search-h: var(--touch-target-min); }
 }
 /* ---- Touch reach --------------------------------------------------------------------------------------------------
    A small control keeps its look and, under a finger, gains an invisible hit area centred on it and at least the

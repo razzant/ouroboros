@@ -176,42 +176,6 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-need:nth-c
 .settings-needs:not([data-all], [data-count="3"]) > .settings-needs-more,
 html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more { display: inline-flex; }
 
-/* Search: the app's one search capsule, the recipe of the sidebar's "Find a project" (style.css): a Project row high
-   (32 on a desk, 44 under a finger) in the header pills' material, the magnifier at the house glyph size on the rows'
-   glyph column, focus as a ring of shadows. */
-.settings-search {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    height: 32px;
-    padding: 0 var(--space-3) 0 calc(var(--space-3) + 1px);
-    border-radius: var(--pill-radius);
-    background: var(--chip-float);
-    box-shadow: var(--elev-rest);
-    color: var(--text-secondary);
-    cursor: text;
-    transition: var(--motion-tone);
-}
-@media (pointer: coarse) { .settings-search { height: 44px; } }
-html[data-layout="stack"] .settings-search { height: 44px; }
-.settings-search > svg { flex: none; width: 18px; height: 18px; }
-.settings-search > input {
-    flex: 1 1 auto;
-    min-width: 0;
-    padding: 0;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    color: var(--text-primary);
-    font: inherit;
-    font-size: var(--type-body);
-    -webkit-appearance: none;
-    appearance: none;
-}
-.settings-search > input::placeholder { color: var(--text-meta); opacity: 1; }
-.settings-search > input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
-.settings-search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-accent-border), 0 0 0 3px var(--focus-accent-ring), var(--elev-rest); }
-
 /* The section (settings_controls.js settingsSection; DESIGN.md principle 7): a .ui-card holding the title row, one
    lead in owner words, the controls, and the former copy behind one Details disclosure. The section is the size
    container its segmented rows measure against (the tray below is one too, for the rows it holds). */
