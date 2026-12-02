@@ -718,10 +718,13 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
 
 
 def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Optional[str]:
-    """Only the exact extra form that ``rescued_start`` installed on the Nano projection, not a text prefix."""
-    start = getattr(plan, "start", ())
-    shown = getattr(getattr(plan, "nano_projection", None), "user_content_json", None)
-    if not shown or shown == getattr(plan, "user_content_json", None) or start[:1] != ("nano",):
+    """Only the exact extra form that ``rescued_start`` installed on the Nano projection, not a text prefix, and never
+    the pointer a refused send put in a view it walked (``SENT_POINTER_KEY``, r17; the round boundary also asks this
+    only of the opening it first saw: ``loop_model_call._project_wake_input``)."""
+    start, view = getattr(plan, "start", ()), getattr(plan, "nano_projection", None)
+    shown = getattr(view, "user_content_json", None)
+    if (not shown or shown == getattr(plan, "user_content_json", None) or start[:1] != ("nano",)
+            or (getattr(view, "memory_facts", None) or {}).get(SENT_POINTER_KEY)):
         return None
     content = message.get("content")
     return content if isinstance(content, str) and content == json.loads(shown) and content not in _wake_forms(wake) else None

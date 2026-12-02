@@ -868,6 +868,33 @@ def test_an_own_wakes_last_form_its_send_refused_steps_to_the_exact_input_pointe
     assert _pointer_source(env, task, pointer) == task["text"]
 
 
+@pytest.mark.parametrize("completed,binding", [(0, "unbound"), (40, "bound")], ids=["no-form", "last-form"])
+def test_a_later_boundary_keeps_the_pointer_a_refused_send_chose(routes, monkeypatch, tmp_path, completed, binding):
+    """Astra r17 (3, case (b)): a refused send put the exact input pointer in place of an own wake's whole input (no form
+    of its own) or of its last form. A later round boundary on a route that holds everything took that pointer for the
+    start's own (``nano_wake_start_pointer``), or re-decided the wake's forms by its estimate, and put the whole input
+    back although the instance had counted it over: refused again, the pointer went out as a size retry with its reply
+    cut to 8 192 instead of 20 000. The boundary remembers the opening it first saw, never takes a view a send walked
+    (``SENT_POINTER_KEY``) for the start's own, and keeps the pointer the send chose; memory folded since, which drops
+    that mark from the view, changes nothing."""
+    from ouroboros.context_input_selection import SENT_POINTER_KEY, nano_wake_start_pointer
+    from ouroboros.loop_model_call import _project_start_input, _project_wake_input
+
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(completed, binding))
+    wake = task["metadata"]["wake_observation"]
+    call = _unsent_round(env, task, plan, monkeypatch)
+    index = next(i for i, row in enumerate(call.messages) if row["role"] == "user")
+    assert _project_wake_input(call) is (binding == "bound")  # its projection, or no form of its own
+    assert _project_start_input(call)  # the refused send's exact input pointer
+    pointer, view = call.messages[index]["content"], call.context_fit_plan.projection("nano")
+    assert view.memory_facts[SENT_POINTER_KEY] and nano_wake_start_pointer(call.messages[index], call.context_fit_plan,
+                                                                           wake) is None
+    folded = {key: value for key, value in view.memory_facts.items() if key != SENT_POINTER_KEY}
+    call.context_fit_plan = replace(call.context_fit_plan, window_tokens=1_000_000, window_record=None,
+                                    nano_projection=replace(view, memory_facts=folded))  # a wide route, memory folded
+    assert _project_wake_input(call) is False and call.messages[index]["content"] == pointer
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 

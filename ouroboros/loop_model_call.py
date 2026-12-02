@@ -1205,7 +1205,7 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     Unknown capacity sends the whole input, as any call does; a real provider
     overflow may apply the delivery (the bare ``pointer_text`` when bound) before consumption,
     as the one retry the strict-shrink predicate admits only when smaller. Once a
-    response followed the input, the transcript is history and stays as sent.
+    response followed the input, or a refused send put its exact pointer there, it stays as sent.
     Only the delivered first user message changes; the task text, the owner
     corpus and the stored source keep the complete observation (``consciousness_wake``).
     """
@@ -1223,14 +1223,12 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     if captured is None:
         current, own = ctx.messages[index], is_own_clock_wake(meta)
         exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if own else None
-        if exact_start is None and not wake.get("projection_text"):
-            return False
         full = whole_wake_input(current, ctx.context_fit_plan, wake, exact_start=exact_start)
         # An own wake's forms go out only beside a source that still verifies, after a start sent whole too (r17), never
         # because their text is in metadata; the exact-input source remains independent of them.
         bound = wake if not own or wake_projection_inputs({"id": ctx.task_id, "metadata": meta}) else {}
         forms = wake_deliveries(bound, full, exact_start=exact_start)
-        captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)
+        captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)  # remembered at first sight (r17)
     full, forms, exact_start = captured
     if exact_start is not None:
         # Before an answer, this work's attempts carry the opening. Unknown custody needs no paid repeat
@@ -1295,6 +1293,7 @@ def _project_start_input(ctx: _RoundModelCallContext) -> bool:
         return False
     content, plan = delivered
     ctx.messages[index] = {"role": "user", "content": content}
+    ctx.tools._ctx._wake_input_delivery = (ctx.messages[index], [], None)  # a wake's boundary keeps it as sent (r17)
     if plan is not ctx.context_fit_plan:  # the view the start walks for the pointer: its system rows and room data
         ctx.messages[:] = plan.reproject_transcript(ctx.messages, ctx.active_context_mode)
         ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
