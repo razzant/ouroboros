@@ -1091,27 +1091,38 @@ def _told_here_line(item: Mapping[str, Any]) -> str:
             "lists each with its words and teller")
 
 
+def _repeat_tag(item: Mapping[str, Any]) -> str:
+    n = int(item.get("occurrences") or 1)
+    if n <= 1:
+        return ""
+    first = item.get("first") or item.get("address") or ""
+    return f", repeated ×{n}, {first}..{item['address']}"
+
+
 def _row_pointer(item: Mapping[str, Any], what: str) -> str:
     if item.get("kind") == "place_fact":  # no words to size
         return f"{item['head']} (reaction — read by address)"
-    return f"{item['head']} ({what}, {item['chars']} chars — read by address)"
+    return f"{item['head']} ({what}, {item['chars']} chars{_repeat_tag(item)} — read by address)"
 
 
 def _row_opening(item: Mapping[str, Any], what: str) -> str:
     if item.get("kind") == "place_fact":
         return _row_pointer(item, what)
     opening = str(item.get("text") or item["line"].removeprefix(item["head"])).strip().splitlines()[0:1]
-    return f"{item['head']} ({what}, {item['chars']} chars; opening, no retelling): " + " ".join(opening)[:160]
+    return f"{item['head']} ({what}, {item['chars']} chars{_repeat_tag(item)}; opening, no retelling): " + " ".join(opening)[:160]
 
 
 def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
     """All a range line reads of its rows (``_rows_line``): how many, how many are my replies, reactions and host
     notices, and the time and address of the first and the last by position; a price of the line is keyed by it."""
-    first, last = min(items, key=lambda i: i['pos']), max(items, key=lambda i: i['pos'])
+    first = min(items, key=lambda i: i.get("first_pos", i["pos"]))
+    last = max(items, key=lambda i: i["pos"])
     total = sum(int(item.get('occurrences', 1)) for item in items)
     hosts = sum(int(item.get('occurrences', 1)) for item in items if item['kind'] == 'host')
+    first_ts = str(first.get("first_ts") or first["ts"])
+    first_addr = str(first.get("first") or first["address"])
     return (total, sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
-            hosts, str(first['ts']), first['address'], str(last['ts']), last['address'])
+            hosts, first_ts, first_addr, str(last['ts']), last['address'])
 
 
 def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:

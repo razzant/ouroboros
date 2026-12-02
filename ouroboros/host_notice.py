@@ -256,6 +256,12 @@ _NON_STANDALONE_HOST_TYPES = frozenset({
 })
 
 
+# Standalone conversation System rows whose ``task_id`` names their subject (never a task card).
+_SUBJECT_TASK_HOST_TYPES = frozenset({
+    "terminal_incident", "task_not_started", "task_start_unconfirmed", "steer_not_delivered",
+})
+
+
 def standalone_host_row(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
     """Whether a chat row is a standalone host System notice shown in the conversation feed.
 
@@ -268,16 +274,16 @@ def standalone_host_row(row: Mapping[str, Any], author: Mapping[str, Any]) -> bo
     kind = str(row.get("type") or row.get("system_type") or "")
     if kind in _NON_STANDALONE_HOST_TYPES or author.get("type") == "call_open" or author.get("via") == "secret_request":
         return False
-    from ouroboros.subagent_messages import is_task_card_message
+    from ouroboros.subagent_messages import is_conversation_card_content
 
-    if is_task_card_message(row):
+    if is_conversation_card_content(row, kind) or row.get("card_row") is True:
         return False
     task = str(row.get("root_task_id") or row.get("task_id") or "").strip()
-    if task and kind != "terminal_incident":
+    if task and kind not in _SUBJECT_TASK_HOST_TYPES:
         return False
     if "text_chars" in row:
-        return bool(int(row.get("text_chars") or 0) or row.get("notice") or kind == "terminal_incident")
-    return bool(str(row.get("text") or row.get("content") or "").strip() or notice_of(row) or kind == "terminal_incident")
+        return bool(int(row.get("text_chars") or 0) or row.get("notice") or kind in _SUBJECT_TASK_HOST_TYPES)
+    return bool(str(row.get("text") or row.get("content") or "").strip() or notice_of(row) or kind in _SUBJECT_TASK_HOST_TYPES)
 
 
 def is_coalescible_machine_notice(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
@@ -341,6 +347,8 @@ def coalesce_room_host_items(
         if idx in anchor_meta:
             members = [pairs[i][1] for i in anchor_meta[idx]]
             first, last = members[0], members[-1]
+            stored_low = min(members, key=lambda m: m["pos"])
+            stored_high = max(members, key=lambda m: m["pos"])
             first_ts = str(first.get("ts") or "time not recorded")
             last_ts = str(last.get("ts") or "time not recorded")
             note = (
@@ -350,6 +358,10 @@ def coalesce_room_host_items(
             item = {
                 **item,
                 "line": item["line"] + note,
+                "first": stored_low["address"],
+                "first_ts": str(stored_low.get("ts") or ""),
+                "first_pos": stored_low["pos"],
+                "stored_bounds": (stored_low["address"], stored_high["address"]),
                 "positions": tuple(m["pos"] for m in members),
                 "occurrences": len(members),
             }

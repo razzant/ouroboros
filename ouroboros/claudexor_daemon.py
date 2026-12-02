@@ -393,6 +393,7 @@ def _daemon_env(
     data_root = pathlib.Path(DATA_DIR)
     explicit_port = str(raw.get("OUROBOROS_PORT_FILE", "") or "").strip()
     port_file = pathlib.Path(explicit_port) if explicit_port else data_root / "state" / "server_port"
+    prior_carried = str(raw.get("OUROBOROS_PINNED_NODE_CARRIED", "") or "").strip()
     without_selected_driver_node(env)
     for key in [k for k in env if k.upper().startswith(("OUROBOROS_", "_PYI_"))]:
         env.pop(key, None)
@@ -404,7 +405,8 @@ def _daemon_env(
     # discovery — never by launch_roots/config/state resolution.
     env["OUROBOROS_OWNER_DATA_ROOT"] = str(data_root)
     env["OUROBOROS_CLIENT_PORT_FILE"] = str(port_file)
-    carry_pinned_node(env, str(data_root))
+    if not carry_pinned_node(env, str(data_root)) and prior_carried:
+        env["OUROBOROS_PINNED_NODE_CARRIED"] = prior_carried
     env["CLAUDEXOR_CONFIG_DIR"] = str(config_dir)
     # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes.
     for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT"):

@@ -559,44 +559,8 @@ def _own_ready_row(slot: Any, rows: Any) -> Optional[Dict[str, Any]]:
 
 
 _DRIFT_NOTICE_LOCK = threading.Lock()
-_ACTIVE_DRIFT_NOTICES: Dict[Tuple[str, str, int], Tuple[str, str, str]] = {}
-
-
-def _read_local_head_sha(repo_dir: Any) -> str:
-    """Read local HEAD commit SHA directly from Git metadata without spawning Git or fetching."""
-    import pathlib
-
-    try:
-        git_path = pathlib.Path(repo_dir) / ".git"
-        if git_path.is_file():
-            raw = git_path.read_text(encoding="utf-8", errors="replace").strip()
-            if raw.startswith("gitdir:"):
-                target = raw.split(":", 1)[1].strip()
-                git_path = (git_path.parent / target).resolve()
-        if not git_path.is_dir():
-            return ""
-        head = (git_path / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
-        if not head.startswith("ref:"):
-            return head if len(head) >= 7 else ""
-        ref = head.split(":", 1)[1].strip()
-        common = git_path
-        if (git_path / "commondir").is_file():
-            common = (git_path / (git_path / "commondir").read_text(encoding="utf-8").strip()).resolve()
-        for base in (git_path, common):
-            ref_file = base / ref
-            if ref_file.is_file():
-                return ref_file.read_text(encoding="utf-8", errors="replace").strip()
-        packed = common / "packed-refs"
-        if packed.is_file():
-            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line or line.startswith(("#", "^")):
-                    continue
-                parts = line.split(" ", 1)
-                if len(parts) == 2 and parts[1].strip() == ref:
-                    return parts[0].strip()
-    except OSError:
-        return ""
-    return ""
+_ACTIVE_DRIFT_NOTICES: Dict[Tuple[str, str, int], set[Tuple[str, str, str]]] = {}
+_DRIFT_NOTICE_RECEIPTS: Dict[Tuple[Tuple[str, str, int], Tuple[str, str, str]], Tuple[str, str]] = {}
 
 
 def _drift_notice_scope(owner_chat_id: int) -> Tuple[str, str, int]:
@@ -672,7 +636,11 @@ def _open_ready_slot(
     wait_sec = round(time.time() - started, 2)
     relation = _worker_sha_relation(expected_sha, observed_sha)
     rel_kind = str(relation.get("relation") or "")
-    server_head = _read_local_head_sha(_pool().REPO_DIR) if rel_kind in {"non_descendant", "unavailable"} else ""
+    server_head = ""
+    if rel_kind in {"non_descendant", "unavailable"}:
+        from ouroboros.server_process import server_source_baseline
+
+        server_head = str(server_source_baseline() or "").strip()
     _supervisor_row({
         "type": "worker_sha_verify",
         "ok": ok,
@@ -687,43 +655,51 @@ def _open_ready_slot(
         **relation,
     })
     if owner_chat_id and rel_kind in {"equal", "descendant"}:
+        scope = _drift_notice_scope(owner_chat_id)
         with _DRIFT_NOTICE_LOCK:
-            _ACTIVE_DRIFT_NOTICES.pop(_drift_notice_scope(owner_chat_id), None)
+            _ACTIVE_DRIFT_NOTICES.pop(scope, None)
+            for key in [k for k in _DRIFT_NOTICE_RECEIPTS if k[0] == scope]:
+                _DRIFT_NOTICE_RECEIPTS.pop(key, None)
     elif owner_chat_id and rel_kind in {"non_descendant", "unavailable"}:
         scope = _drift_notice_scope(owner_chat_id)
         episode = (rel_kind, expected_sha, observed_sha)
         with _DRIFT_NOTICE_LOCK:
-            should_send = _ACTIVE_DRIFT_NOTICES.get(scope) != episode
+            claimed = _ACTIVE_DRIFT_NOTICES.setdefault(scope, set())
+            should_send = episode not in claimed
             if should_send:
-                _ACTIVE_DRIFT_NOTICES[scope] = episode
+                claimed.add(episode)
+                delivery_id, first_ts = _DRIFT_NOTICE_RECEIPTS.setdefault(
+                    (scope, episode), (f"worker_drift:{uuid.uuid4().hex[:12]}", utc_now_iso())
+                )
         if should_send:
             from ouroboros.host_notice import fields
 
             matches_server = bool(server_head and observed_sha and server_head == observed_sha)
             if rel_kind == "non_descendant":
                 phrase = (
-                    "The running checkout is not a descendant of the commit recorded in state, though the worker matches the server."
+                    "The running checkout is not a descendant of the commit recorded in state, though the worker matches the server and continues working."
                     if matches_server else
-                    "A worker's checkout, read after it started, is not a descendant of the commit recorded in state."
+                    "A worker's checkout, read after it started, is not a descendant of the commit recorded in state; work continues."
                 )
             else:
                 phrase = (
-                    "The checkout commit recorded in state could not be compared with the running checkout, though the worker matches the server."
+                    "The checkout commit recorded in state could not be compared with the running checkout, though the worker matches the server and continues working."
                     if matches_server else
-                    "A worker's checkout, read after it started, could not be compared with the commit recorded in state."
+                    "A worker's checkout, read after it started, could not be compared with the commit recorded in state; work continues."
                 )
-            reason_raw = " ".join(str(relation.get("relation_error") or relation.get("relation_error_type") or "").split())[:200]
+            reason_raw = str(relation.get("relation_error") or relation.get("relation_error_type") or "").strip()
             parts = [
-                f"state baseline {expected_sha[:12]}" + (f" ({expected_branch})" if expected_branch else ""),
-                f"observed {(observed_sha or 'unknown')[:12]}",
+                f"state baseline {expected_sha}" + (f" ({expected_branch})" if expected_branch else ""),
+                f"observed {observed_sha or 'unknown'}",
+                f"server baseline {server_head or 'unknown'}",
             ]
-            if server_head:
-                parts.append(f"server HEAD {server_head[:12]}")
             details_text = ", ".join(parts) + (f"; {reason_raw}" if reason_raw else "")
+            meta = {**fields("worker_checkout_drift", step="restart", details=details_text),
+                    "delivery_id": delivery_id, "ts": first_ts}
             try:
-                sent = _pool().send_with_budget(  # static translatable phrase + step; raw operands/Git error in Details (DESIGN principle 7)
+                sent = _pool().send_with_budget(  # static translatable phrase + step; full operands/Git reason in Details (DESIGN principle 7)
                     owner_chat_id, phrase,
-                    progress_meta=fields("worker_checkout_drift", step="restart", details=details_text),
+                    progress_meta=meta, require_write=True,
                     role="system", system_type="worker_readiness_notice",
                 )
             except Exception:
@@ -731,8 +707,7 @@ def _open_ready_slot(
                 log.warning("worker_checkout_drift notice delivery failed", exc_info=True)
             if sent is False:
                 with _DRIFT_NOTICE_LOCK:
-                    if _ACTIVE_DRIFT_NOTICES.get(scope) == episode:
-                        _ACTIVE_DRIFT_NOTICES.pop(scope, None)
+                    (_ACTIVE_DRIFT_NOTICES.get(scope) or set()).discard(episode)
     return True
 
 

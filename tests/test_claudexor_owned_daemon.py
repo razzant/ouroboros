@@ -3282,6 +3282,7 @@ def test_daemon_env_strips_serving_ouroboros_roots_and_preserves_host_and_locato
     monkeypatch.delenv("OUROBOROS_URL", raising=False)
     monkeypatch.delenv("OUROBOROS_PORT_FILE", raising=False)
     monkeypatch.delenv("OUROBOROS_DATA_DIR", raising=False)
+    monkeypatch.delenv("OUROBOROS_APP_ROOT", raising=False)
     monkeypatch.setenv("OUROBOROS_CLIENT_PORT_FILE", str(port_file))
     assert ouro_cli._default_base_url().endswith(":9876")
     # Explicit OUROBOROS_PORT_FILE still outranks OUROBOROS_CLIENT_PORT_FILE:
@@ -3289,13 +3290,39 @@ def test_daemon_env_strips_serving_ouroboros_roots_and_preserves_host_and_locato
     other_port.write_text("9991\n", encoding="utf-8")
     monkeypatch.setenv("OUROBOROS_PORT_FILE", str(other_port))
     assert ouro_cli._default_base_url().endswith(":9991")
+    # Explicit OUROBOROS_APP_ROOT outranks inherited OUROBOROS_CLIENT_PORT_FILE in both CLI and live_stand:
+    iso_app = tmp_path / "iso_app"
+    (iso_app / "data" / "state").mkdir(parents=True, exist_ok=True)
+    (iso_app / "data" / "state" / "server_port").write_text("9456\n", encoding="utf-8")
+    monkeypatch.delenv("OUROBOROS_PORT_FILE", raising=False)
+    monkeypatch.setenv("OUROBOROS_APP_ROOT", str(iso_app))
+    assert ouro_cli._default_base_url().endswith(":9456")
+    import importlib.util
+    stand_path = pathlib.Path(__file__).resolve().parents[1] / "skills" / "ui_design" / "references" / "live_stand.py"
+    spec = importlib.util.spec_from_file_location("test_live_stand_mod", stand_path)
+    stand_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stand_mod)
+    assert stand_mod.live_url() == "http://127.0.0.1:9456"
+    # Explicit OUROBOROS_DATA_DIR also outranks inherited OUROBOROS_CLIENT_PORT_FILE in live_stand:
+    iso_data = tmp_path / "iso_data_only"
+    (iso_data / "state").mkdir(parents=True, exist_ok=True)
+    (iso_data / "state" / "server_port").write_text("9123\n", encoding="utf-8")
+    monkeypatch.delenv("OUROBOROS_APP_ROOT", raising=False)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(iso_data))
+    assert stand_mod.live_url() == "http://127.0.0.1:9123"
+    # Clean delegated shell (no explicit root/port) uses OUROBOROS_CLIENT_PORT_FILE:
+    monkeypatch.delenv("OUROBOROS_DATA_DIR", raising=False)
+    assert stand_mod.live_url() == "http://127.0.0.1:9876"
+    # Nested carried pinned Node survives when data_root has no local prepared node:
+    monkeypatch.setenv("OUROBOROS_PINNED_NODE_CARRIED", "/opt/carried/node")
     # Operator-defined PYTHONPYCACHEPREFIX outside DATA_DIR survives:
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(user_cache))
     stop_env = owned._daemon_env(config_dir, shed_run_scopes=False)
     assert stop_env["PYTHONPYCACHEPREFIX"] == str(user_cache)
     assert "OUROBOROS_DATA_DIR" not in stop_env
     assert stop_env["OUROBOROS_OWNER_DATA_ROOT"] == str(data_dir)
-    assert stop_env["OUROBOROS_CLIENT_PORT_FILE"] == str(other_port)
+    assert stop_env["OUROBOROS_CLIENT_PORT_FILE"] == str(data_dir / "state" / "server_port")
+    assert stop_env["OUROBOROS_PINNED_NODE_CARRIED"] == "/opt/carried/node"
 
 
 def test_status_payload_fans_out_the_independent_daemon_reads(monkeypatch, tmp_path):

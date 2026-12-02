@@ -486,6 +486,7 @@ def test_checkout_drift_notice_deduplicates_across_alternating_errors_and_rearms
     one Main notice even when Git errors alternate (missing object vs 2s timeout), log every
     verify row, include Details+step, re-arm after an equal/descendant spawn, and retry if a
     delivery fails — never writing state.json."""
+    from ouroboros import server_process
     from supervisor import state as supervisor_state
 
     update_state = MagicMock()
@@ -493,15 +494,18 @@ def test_checkout_drift_notice_deduplicates_across_alternating_errors_and_rearms
     head_sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=pool.root, capture_output=True, text=True, check=True,
     ).stdout.strip()
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: head_sha)
     foreign_sha = "6fbb4afeb20ba33e9fd1ce81fc80dcc40b14a4bf"
+    other_foreign = "7f605b8fc7cd1e0e1bed79ea96a01c959311f26c"
     state = {"current_sha": foreign_sha, "current_branch": "master", "owner_chat_id": 7}
     monkeypatch.setattr(pool.workers, "load_state", lambda: dict(state))
+    long_reason = f"fatal: Not a valid commit name {foreign_sha} " + ("x" * 210) + " ACTIONABLE_TAIL_MARKER"
 
     # Three consecutive spawns with the same operands, alternating stderr vs TimeoutExpired:
     results = iter([
-        subprocess.CompletedProcess(["git"], 128, "", f"fatal: Not a valid commit name {foreign_sha}"),
+        subprocess.CompletedProcess(["git"], 128, "", long_reason),
         subprocess.TimeoutExpired(["git"], 2),
-        subprocess.CompletedProcess(["git"], 128, "", f"fatal: Not a valid commit name {foreign_sha}"),
+        subprocess.CompletedProcess(["git"], 128, "", long_reason),
     ])
     def fake_run(cmd, **kw):
         item = next(results)
@@ -520,30 +524,51 @@ def test_checkout_drift_notice_deduplicates_across_alternating_errors_and_rearms
     assert len(_rows(seam.supervisor, "worker_sha_verify")) == 3
     assert len(seam.sent) == 1, "alternating errors for the same operands must emit once"
     _chat, rendered = seam.sent[0]
-    assert "matches the server" in rendered
+    assert "matches the server" in rendered and "continues working" in rendered
     assert "Restart Ouroboros to recover." in rendered
-    assert foreign_sha[:12] in rendered and head_sha[:12] in rendered
-    assert "Not a valid commit name" in rendered
+    assert foreign_sha in rendered and head_sha in rendered
+    assert "ACTIONABLE_TAIL_MARKER" in rendered, "Git reason past 200 chars must not be truncated"
 
-    # An equal spawn clears the active episode so a later recurrence notifies once again:
+    # A -> B -> A without healthy spawn in between emits B once and does NOT re-emit A (AST-03):
+    monkeypatch.setattr(
+        pool.lifecycle.subprocess, "run",
+        lambda *_a, **_k: subprocess.CompletedProcess(["git"], 128, "", "fatal: missing object"),
+    )
+    for idx, sha_val in ((10, other_foreign), (11, foreign_sha)):
+        state["current_sha"] = sha_val
+        slot = _booting_slot(pool, idx, 6150 + idx)
+        append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": idx,
+                                  "pid": 6150 + idx, "git_sha": head_sha})
+        seam.run({idx: slot}, seam.cursor, 1)
+    assert len(seam.sent) == 2
+
+    # Checkout moved after server boot (server_source_baseline != observed_sha) must NOT claim server match (AST-02):
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: "1" * 40)
+    state["current_sha"] = "2" * 40
+    slot_moved = _booting_slot(pool, 12, 6170)
+    append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": 12,
+                              "pid": 6170, "git_sha": head_sha})
+    seam.run({12: slot_moved}, seam.cursor, 1)
+    assert len(seam.sent) == 3
+    assert "matches the server" not in seam.sent[2][1]
+    assert ("1" * 40) in seam.sent[2][1]
+
+    # An equal spawn clears the active episodes so a later recurrence notifies once again:
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: head_sha)
     state["current_sha"] = head_sha
     slot_ok = _booting_slot(pool, 3, 6200)
     append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": 3,
                               "pid": 6200, "git_sha": head_sha})
     seam.run({3: slot_ok}, seam.cursor, 1)
-    assert len(seam.sent) == 1
+    assert len(seam.sent) == 3
 
-    # Next drift: first send fails (returns False), releasing claim; second succeeds:
+    # Next drift: first send fails (returns False), releasing claim; second succeeds with SAME delivery_id + require_write=True:
     state["current_sha"] = foreign_sha
-    monkeypatch.setattr(
-        pool.lifecycle.subprocess, "run",
-        lambda *_a, **_k: subprocess.CompletedProcess(["git"], 128, "", f"fatal: Not a valid commit name {foreign_sha}"),
-    )
     orig_send = pool.workers.send_with_budget
-    attempts = {"n": 0}
+    attempts = []
     def flaky_send(*a, **k):
-        attempts["n"] += 1
-        if attempts["n"] == 1:
+        attempts.append((k.get("require_write"), (k.get("progress_meta") or {}).get("delivery_id"), (k.get("progress_meta") or {}).get("ts")))
+        if len(attempts) == 1:
             return False
         return orig_send(*a, **k)
     monkeypatch.setattr(pool.workers, "send_with_budget", flaky_send)
@@ -552,7 +577,9 @@ def test_checkout_drift_notice_deduplicates_across_alternating_errors_and_rearms
         append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": idx,
                                   "pid": 6300 + idx, "git_sha": head_sha})
         seam.run({idx: slot}, seam.cursor, 1)
-    assert len(seam.sent) == 2
+    assert len(seam.sent) == 4
+    assert len(attempts) == 2 and attempts[0][0] is True and attempts[1][0] is True
+    assert attempts[0][1] and attempts[0][1] == attempts[1][1] and attempts[0][2] == attempts[1][2]
     update_state.assert_not_called()
 
 

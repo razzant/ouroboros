@@ -1362,13 +1362,19 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
         _sys(_ts(14), "safety_notice", "Safety Supervisor · flagged push", role="system"),
         _sys(_ts(15), "skill_notice", "Notice · monitor · disk 90%", role="system"),
         _sys(_ts(16), "skill_notice", "Notice · monitor · disk 90%", role="system"),
-        # Standalone terminal_incident (keeps its text!) and unknown future standalone type:
+        # Standalone subject-task System notices (steer_not_delivered, task_not_started, terminal_incident) & unknown future type:
         _sys(_ts(17), "terminal_incident", "Delivery exhausted after 3 retries on task t-dead", task_id="t-dead"),
-        _sys(_ts(18), "future_host_alert", "Brand new future host condition without allowlist"),
-        # Card-placed row stays in lane 2:
-        _sys(_ts(19), "task_pause_notice", "Paused on card", task_id="t-card", card_row=True),
-        # Project room row so we can render from the Project's perspective and inspect Main in Other conversations:
-        shared.msg(_ts(20), "project opening", chat_id=rooms["alpha"], client_message_id="p1"),
+        _sys(_ts(18), "steer_not_delivered", "Owner steer could not be delivered to running task t-steer", task_id="t-steer"),
+        _sys(_ts(19), "task_not_started", "Budget exhausted so task t-unstarted did not start", task_id="t-unstarted"),
+        _sys(_ts(20), "future_host_alert", "Brand new future host condition without allowlist"),
+        # Card-placed row (real CARD_ROW_PLACEMENTS value) stays in lane 2:
+        _sys(_ts(21), "task_pause_notice", "Paused on card", task_id="t-card", card_row="timeline"),
+        # Project room row + host-only Project beta rows (2 distinct reminders to prove F6a counts occurrences > 1):
+        shared.msg(_ts(22), "project opening", chat_id=rooms["alpha"], client_message_id="p1"),
+        {"ts": _ts(23), "direction": "system", "chat_id": rooms["beta"], "type": "reminder", "role": "system",
+         "task_id": "", "text": "Reminder · Ouroboros · beta host-only notice 1 " + ("detail " * 40)},
+        {"ts": _ts(24), "direction": "system", "chat_id": rooms["beta"], "type": "reminder", "role": "system",
+         "task_id": "", "text": "Reminder · Ouroboros · beta host-only notice 2 " + ("detail " * 40)},
     ]
     shared.append(root / "logs" / "chat.jsonl", *rows)
     shared.import_all(root)
@@ -1388,27 +1394,56 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     assert ordinary_text.count("Notice · monitor · disk 90%") == 2
     assert ordinary_text.count("] ok") == 2  # owner's identical "ok" rows never coalesce
     assert "Delivery exhausted after 3 retries on task t-dead" in ordinary_text
+    assert "Owner steer could not be delivered to running task t-steer" in ordinary_text
+    assert "Budget exhausted so task t-unstarted did not start" in ordinary_text
     assert "Brand new future host condition without allowlist" in ordinary_text
     assert "Paused on card" not in ordinary_text  # card_row stays in lane 2 (folded by F1)
     assert "host notices " in ordinary_text  # room_facts reports host notices separately
 
-    # 2) Other conversations (Project alpha looking at Main):
+    # 1b) F7p opening/pointer and F7a range preserve ×3 multiplicity and first..last endpoints (AST-05 / C-4):
+    drift_a_item = next(it for it in snap.room["lane1"] if it.get("occurrences") == 3)
+    assert f"repeated ×3, {drift_a_item['first']}..{drift_a_item['address']}" in mv._row_pointer(drift_a_item, "words")
+    assert f"repeated ×3, {drift_a_item['first']}..{drift_a_item['address']}" in mv._row_opening(drift_a_item, "words")
+    f7a_line = mv._rows_line(snap.room, [drift_a_item])
+    assert f"from='{drift_a_item['first']}', to='{drift_a_item['address']}'" in f7a_line and "3 host notices" in f7a_line
+    from ouroboros import memory_form_facts as mff
+    comp_src = mff._composition_source(drift_a_item, room_id="1")
+    assert comp_src["occurrences"] == 3 and comp_src["read"]["arguments"]["from"] == drift_a_item["first"]
+    assert comp_src["read"]["arguments"]["to"] == drift_a_item["address"]
+    f7p_counts = mff.form_counts(snap, mv.FloorLevel((("F7p", (drift_a_item["address"],)),)))
+    assert f7p_counts["emergency"]["room openings"]["sources"] == 3
+
+    # 2) Other conversations (Project alpha looking at Main & host-only beta):
     proj_task = {"id": "p-root", "chat_id": rooms["alpha"], "project_id": "alpha"}
     proj_snap, proj_whole = _view(root, proj_task)
     other_block = proj_whole[proj_whole.index("## Other conversations"):]
     assert "Repeated ×3," in other_block
+    assert "Owner steer could not be delivered to running task t-steer" in other_block
     assert "Brand new future host condition without allowlist" in other_block
     main_group = next(g for g in proj_snap.conversations if any(r["room_id"] == "1" for r in g["rooms"]))
     main_data = conv_forms._sources(main_group)
-    # Host notices never create untold debt or emergency omissions in ordinary gist view (as_line=1):
     assert main_data["rooms"]["1"]["host"]
     as_line_1 = conv_forms.render_group(main_group, set(), set(), 1, data=main_data)
     assert "Repeated ×3," in as_line_1
+    # AST-08: chronological order preserved in as_line=1 (owner 'ok' at ts 4 appears before future_host_alert at ts 20):
+    assert as_line_1.index("] ok") < as_line_1.index("Brand new future host condition without allowlist")
     as_line_2 = conv_forms.render_group(main_group, set(), set(), 2, data=main_data)
     assert "host notices; memory_read(room_id='1', rows=true)" in as_line_2
 
+    # C-1 / AST-06 / AST-07: host-only remote room beta emits F6g all:<key>, reports holding_room tokens,
+    # counts host notices in F6g/F6a form_counts, and NEVER enters folded_rooms() (no false Light draft):
+    beta_group = next(g for g in proj_snap.conversations if any(r["room_id"] == str(rooms["beta"]) for r in g["rooms"]))
+    f6_steps = conv_forms.floor_steps([beta_group])
+    assert any(ident == "all:" + beta_group["key"] for ident, _w, _s in f6_steps["F6g"])
+    assert str(rooms["beta"]) not in conv_forms.folded_rooms([beta_group], {"F6g": (beta_group["key"],)})
+    beta_hold = mff.holding_room(proj_snap, mv.FloorLevel((("F6g", (beta_group["key"],)),)))
+    assert beta_hold["tokens"].get("host notices in other conversations", 0) > 0
+    f6g2_counts = mff.form_counts(proj_snap, mv.FloorLevel((("F6g", ("all:" + beta_group["key"],)),)))
+    assert f6g2_counts["host"]["host notices"]["sources"] == 2
+    f6a_counts = mff.form_counts(proj_snap, mv.FloorLevel((("F6a", (beta_group["key"],)),)))
+    assert f6a_counts["emergency"]["conversation count"]["sources"] == 2
+
     # 3) Honest memory_reading spans (BIBLE P1 whole-read rule):
-    drift_a_item = next(it for it in snap.room["lane1"] if it.get("occurrences") == 3)
     assert len(drift_a_item["positions"]) == 3
     assert drift_a_item["pos"] == drift_a_item["positions"][-1]
     whole_pos = set(mr.whole_positions(snap.room, {}))

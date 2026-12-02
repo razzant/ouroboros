@@ -55,11 +55,14 @@ OK_BODIES = {"/api/settings": {"ok": True, "immediate_changed": True, "next_task
 
 
 def live_url() -> str:
-    """The running server: OUROBOROS_PORT_FILE, OUROBOROS_CLIENT_PORT_FILE or <data>/state/server_port, else OUROBOROS_SERVER_PORT, else 8765."""
-    candidates = [os.environ.get("OUROBOROS_PORT_FILE", "").strip(), os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()]
-    data = (os.environ.get("OUROBOROS_DATA_DIR", "").strip()
-            or os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "").strip() or str(Path.home() / "Ouroboros" / "data"))
-    candidates.append(str(Path(data) / "state" / "server_port"))
+    """Running server: explicit port/data/app root, else client port/owner root locator, else OUROBOROS_SERVER_PORT/8765."""
+    port_f, data_e, app_e = (os.environ.get(k, "").strip() for k in ("OUROBOROS_PORT_FILE", "OUROBOROS_DATA_DIR", "OUROBOROS_APP_ROOT"))
+    if port_f or data_e or app_e:
+        data = data_e or str(Path(app_e) / "data") if (data_e or app_e) else str(Path.home() / "Ouroboros" / "data")
+        candidates = [port_f, str(Path(data) / "state" / "server_port")]
+    else:
+        owner = os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "").strip() or str(Path.home() / "Ouroboros" / "data")
+        candidates = [os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip(), str(Path(owner) / "state" / "server_port")]
     for c in candidates:
         try:
             port = int(Path(c).read_text(encoding="utf-8").strip()) if c else 0

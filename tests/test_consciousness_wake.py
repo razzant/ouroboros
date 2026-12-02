@@ -2226,8 +2226,12 @@ def test_wake_observes_standalone_host_notices_coalesces_machine_repeats_and_kee
          "task_id": "", "text": "Reminder · Ouroboros · check status"},
         {"ts": _iso(T0 + 80), "direction": "system", "chat_id": 1, "type": "future_standalone_notice",
          "task_id": "", "text": "Future host event visible automatically"},
+        {"ts": _iso(T0 + 85), "direction": "system", "chat_id": 1, "type": "steer_not_delivered",
+         "task_id": "t-steer", "text": "Your steering message could not be delivered"},
+        {"ts": _iso(T0 + 88), "direction": "system", "chat_id": 1, "type": "task_not_started",
+         "task_id": "t-unstarted", "text": "Budget exhausted so this task did not start"},
         {"ts": _iso(T0 + 90), "direction": "system", "chat_id": 1, "type": "task_pause_notice",
-         "task_id": "t-card", "card_row": True, "text": "Card row should stay out of host_notice"},
+         "task_id": "t-card", "card_row": "timeline", "text": "Card row should stay out of host_notice"},
     ]
     for row in post_rows:
         ds_append(tmp_path, "chat", row)
@@ -2240,12 +2244,14 @@ def test_wake_observes_standalone_host_notices_coalesces_machine_repeats_and_kee
     assert "state baseline 7f60, observed cc93" in full
     assert full.count("Reminder · Ouroboros · check status") == 2
     assert "Future host event visible automatically" in full
+    assert "Your steering message could not be delivered" in full
+    assert "Budget exhausted so this task did not start" in full
     assert "Card row should stay out of host_notice" not in full
-    assert obs.counts()["host_notice"] == 7  # 3 drift_1 + 1 drift_2 + 2 reminders + 1 future
+    assert obs.counts()["host_notice"] == 9  # 3 drift_1 + 1 drift_2 + 2 reminders + 1 future + steer + not_started
 
-    # Lossless source_bytes preserves all 7 raw host_notice occurrences individually:
+    # Lossless source_bytes preserves all 9 raw host_notice occurrences individually:
     source_rows = [json.loads(line) for line in obs.source_bytes().decode("utf-8").splitlines()]
     host_source = [r for r in source_rows[1:] if r.get("kind") == "host_notice"]
-    assert len(host_source) == 7
+    assert len(host_source) == 9
     assert all(isinstance(r.get("row"), dict) and isinstance(r.get("chat_offset"), int) for r in host_source)
 
