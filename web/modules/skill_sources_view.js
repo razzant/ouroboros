@@ -136,7 +136,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
             <div class="skills-sources-foot">
                 <p><span data-source-made-copy data-i18n-skip></span> <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="made_here">Publish one to share it${doorSignHtml()}</button></p>
                 <p>Automatic keys for skills that may run: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="auto_grant">Permissions and checks${doorSignHtml(true)}</button></p>
-                <p>The skills folder on this computer and the ClawHub address: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="skill_sources">Skill sources${doorSignHtml(true)}</button></p>
+                <p>The skills folder on this computer and the ClawHub address: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="skill_sources">Skill sources${doorSignHtml()}</button></p>
             </div>`;
         const card = pane.querySelector('.skills-sources-card');
         const active = document.activeElement;

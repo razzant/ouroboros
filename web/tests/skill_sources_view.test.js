@@ -46,6 +46,21 @@ test('Sources keeps a door focused during a pending return read, without taking 
     view.destroy();
 });
 
+// Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
+// chevron), Permissions and checks leaves for Settings (↗).
+test("Sources' footer doors say where each leads: two stay in Extensions, Permissions leaves", async (t) => {
+    const { mount } = setup(t);
+    const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+        catalog: async () => CATALOG, installedSkills: () => [] } });
+    await view.show({});
+    const kind = (action) => {
+        const sign = mount.querySelector(`[data-source-action="${action}"]`).querySelector('.ui-door-sign');
+        return sign ? (sign.hasAttribute('data-out') ? 'out' : 'in') : 'none';
+    };
+    assert.deepEqual(['made_here', 'auto_grant', 'skill_sources'].map(kind), ['in', 'out', 'in']);
+    view.destroy();
+});
+
 test('Sources translates its Made here sentence on language and dictionary changes without replacing its doors', async (t) => {
     const { mount, document, window } = setup(t);
     document.documentElement = new NodeStub('html');
