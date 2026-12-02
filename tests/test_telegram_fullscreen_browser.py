@@ -544,3 +544,10 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
             assert fit['ink'] <= fit['actionBox'][0] - fit['gap'] + 0.5, (key, 'the name ends a gap before the action', fit)
         assert fit['pressable'], (key, fit)
     assert seen['costs-de']['label'] == 'Aktualisieren' and seen['costs-de']['name'] == 'Ausgaben', seen
+    # Both placements happen: an inverted or over-tight fit (the action always under the name, or always in the row)
+    # passes every check above (review delta of 02.12.2026).
+    beside = {key: fit['actionBox'][1] < fit['nameBox'][3] - 0.5 for key, fit in seen.items()}
+    if width == 430:
+        assert beside['costs-en'], ('English Refresh fits beside "Costs" in the row', seen['costs-en'])
+    if width == 416:
+        assert not beside['costs-de'], ('"Aktualisieren" takes the line under "Ausgaben"', seen['costs-de'])
