@@ -141,7 +141,12 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.match(rule('.files-entry[data-hidden-entry]'), /(?:^|;)color:var\(--text-meta\)(?:;|$)/);
     // A row too narrow for the filter's words beside the switch puts the switch on the next line: the filter is never cut.
     assert.match(rule('.files-toolbar'), /(?:^|;)flex-wrap:wrap(?:;|$)/);
-    assert.match(rule('.files-toolbar>.ui-search'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
+    // The filter keeps room for its words in its own type and for the capsule's own chrome: one basis for the list's head
+    // and the band (the Files browser case measures the example against the room an engine lays it in).
+    const basis = rule('#page-files').match(/(?:^|;)--files-filter-basis:([^;]+)/)?.[1] ?? '';
+    assert.match(basis, /^calc\([\d.]+em\b.*\bvar\(--space-3\)/, 'the filter keeps room for its words in its own type, and for its chrome');
+    assert.match(rule('.files-toolbar>.ui-search'), /(?:^|;)flex:1 1 var\(--files-filter-basis\)(?:;|$)/);
+    assert.match(rule('.files-browser-header>.ui-search'), /(?:^|;)flex:0 1 var\(--files-filter-basis\)(?:;|$)/);
     const centre = rule('.files-preview-content:has(>.files-choose)');
     assert.match(centre, /(?:^|;)display:grid(?:;|$)/);
     assert.match(centre, /(?:^|;)place-items:center(?:;|$)/);

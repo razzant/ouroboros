@@ -1345,9 +1345,15 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-layout .files-sidebar { --scroll-fade-top-clear: var(--files-band-h, 0px); }
 .files-preview { padding-top: var(--files-band-h); }
 
-/* The filter (the one search capsule, ui.css .ui-search) and the Hidden files switch share a row while the filter keeps
-   room for its words (14.5em of its own type: the magnifier, the placeholder and the capsule's insets); a narrower row,
-   or a finger's larger type, puts the switch on the next line rather than cutting the filter's words. */
+/* The filter (the one search capsule, ui.css .ui-search) keeps its example whole in its own type, a desk's 14 px as a
+   finger's 16 px: 11em holds the words and the engine's clear beside them, the rest is the capsule's own chrome (its
+   18 px magnifier, the gap after it and its two insets). The list's head and the band read this one basis. */
+#page-files {
+    --files-filter-basis: calc(11em + 18px + 3 * var(--space-3) + 1px);
+}
+
+/* The filter and the Hidden files switch share a row while the filter keeps that room; a narrower row, or a finger's
+   larger type, puts the switch on the next line rather than cutting the filter's words. */
 .files-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -1356,7 +1362,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     flex-shrink: 0;
 }
 
-.files-toolbar > .ui-search { flex: 1 1 14.5em; }
+.files-toolbar > .ui-search { flex: 1 1 var(--files-filter-basis); }
 /* On a phone the filter and the switch leave the list's head (files.js): the toolbar left empty keeps only the list
    clear of the band. */
 .files-toolbar:not(:has(> *)) { padding: var(--files-band-h, 0px) 0 0; }
@@ -1372,7 +1378,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     padding: 12px 16px;
     flex-shrink: 0;
 }
-.files-browser-header > .ui-search { flex: 0 1 14.5em; }
+.files-browser-header > .ui-search { flex: 0 1 var(--files-filter-basis); }
 
 .files-breadcrumb {
     display: flex;

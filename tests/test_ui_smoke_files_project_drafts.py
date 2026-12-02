@@ -988,6 +988,30 @@ def test_the_band_location_keeps_every_folder_name_whole(files_ui):
     assert rest["travel"] > 0 and rest["at"] >= rest["travel"] - 1 and rest["first"] and rest["last"], rest
 
 
+# The filter's example against the room its input lays it in: the words measured in the input's own font, and the
+# placeholder's box (an engine may keep its clear's room inside an empty search field: Chromium's box, and that of the
+# WebKit these tests run, is 14 px narrower than the field at a desk's type size).
+FILTER_EXAMPLE = """() => { const filter = document.querySelector('#files-search'), pen = document.createElement('canvas').getContext('2d');
+    pen.font = getComputedStyle(filter).font;
+    const room = Math.min(parseFloat(getComputedStyle(filter, '::placeholder').width) || Infinity, filter.clientWidth);
+    return {where: filter.closest('.files-band') ? 'band' : 'list', words: pen.measureText(filter.placeholder).width, room,
+            field: filter.clientWidth, font: getComputedStyle(filter).fontSize}; }"""
+
+
+def test_the_filter_example_is_whole_at_either_type_size(files_ui):
+    """The filter's example ("Filter current folder...") stands whole in the band at a mouse's 14 px as at a finger's
+    16 px (C-6 review, Neon N4 and Astra's polish): the list's head and the band read one basis that counts the search
+    capsule's own chrome (its magnifier, gap and insets), where a basis in the words' em alone left a narrow window's
+    band 14 px short of the words. The desk's list head keeps the switch on the next line rather than cutting them
+    (test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filter_whole)."""
+    ui = files_ui
+    for width, height, touch in ((600, 838, False), (420, 838, False), (390, 844, True)):
+        page, _ = _files_at(ui, width, height, touch)
+        seen = page.evaluate(FILTER_EXAMPLE)
+        assert seen["where"] == "band" and seen["words"] <= seen["room"], (width, touch, seen)
+        page.close()
+
+
 SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"
 
 
