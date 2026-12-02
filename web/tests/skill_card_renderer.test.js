@@ -94,6 +94,48 @@ test('each attention tray is one sentence with its own actions, visible without 
     assert.match(otherEdit, /data-skill-action="rereview"[^>]*>Review</);
 });
 
+test('a queued or polled skill review shows only the matching active job’s measured progress', () => {
+    const current = { lifecycle_status: 'running', job_id: 'job', content_hash: 'v2', started_at: new Date().toISOString(),
+        progress: { rounds: 37, total_tokens: 12345, cost_usd: null } };
+    const reviewing = skill({ content_hash: 'v2', lifecycle_kind: 'review', lifecycle_job_id: 'job', lifecycle_pending: true,
+        review_status: 'pending', executable_review: false, review_gate: { executable_review: false }, skill_review: { current } });
+    const tray = () => traysOf(renderInstalledSkillCard(reviewing));
+    assert.ok(tray().includes(`37 rounds · ${(12345).toLocaleString()} tokens · started just now · cost unknown`));
+    assert.match(tray(), />Skip review</);
+    current.progress = { rounds: 38, total_tokens: 19000, cost_usd: 0 };
+    assert.ok(tray().includes(`38 rounds · ${(19000).toLocaleString()} tokens · started just now · $0.00`));
+    reviewing.lifecycle_job_id = 'another';
+    assert.doesNotMatch(tray(), /38 rounds|19,000 tokens/);
+    reviewing.lifecycle_job_id = 'job';
+    reviewing.content_hash = 'v3';
+    assert.doesNotMatch(tray(), /38 rounds|19,000 tokens/);
+    reviewing.content_hash = current.content_hash;
+    reviewing.lifecycle_stale = true;
+    const stale = renderInstalledSkillCard(reviewing);
+    assert.deepEqual(chipOf(stale).slice(1), ['warn', 'Review stopped responding']);
+    assert.match(traysOf(stale), /try again when the current review ends or its process stops/);
+    assert.match(traysOf(stale), /data-skill-action="read_findings"[^>]*>Review details</);
+    assert.doesNotMatch(stale, MOVING);
+});
+
+test('a first review, changed files and a missing reviewer key have distinct next steps', () => {
+    const pending = skill({ content_hash: 'v2', review_status: 'pending', source: 'user_repo',
+        review_stale: true, review_gate: { executable_review: false }, executable_review: false,
+        install: { source: { id: 'example', name: 'Example' } } });
+    const tray = () => traysOf(renderInstalledSkillCard(pending));
+    assert.match(tray(), /hasn’t reviewed it yet/);
+    assert.doesNotMatch(tray(), /since the last review/);
+    assert.doesNotMatch(renderInstalledSkillCard(pending), />Review again</);
+    pending.reviewed_content_hash = 'v1';
+    assert.match(tray(), /files changed since the last review/);
+    assert.match(renderInstalledSkillCard(pending), />Review again</);
+    pending.skill_review = { current: { content_hash: 'v2', lifecycle_status: 'failed', dispatch_refusal_code: 'missing_credential' } };
+    assert.match(tray(), /reviewer’s API key or sign in/);
+    assert.match(tray(), /data-skill-action="open_secrets"/);
+    pending.skill_review.current.content_hash = 'v1';
+    assert.doesNotMatch(tray(), /reviewer’s API key/);
+});
+
 test('page-module faults and holds are owner-visible and keep recovery discoverable', () => {
     const faulty = renderInstalledSkillCard(skill({ enabled: true }), new Set(), new Set(), {}, {
         pageModules: { faults: [{ skill: 'demo', reason: 'boom', current: true }], held: [] },
@@ -661,4 +703,61 @@ test('declared MCP catalog notes and off binding stay independent from failures'
     assert.match(failed, /configured · unavailable now/);
     assert.match(failed, /Latest listing failed/);
     assert.match(failed, /can’t be used/);
+});
+
+test('an active review follows the files, while newly queued work can lack a checkpoint hash', () => {
+    const current = { lifecycle_status: 'running', content_hash: 'earlier', job_id: 'old' };
+    const s = skill({ content_hash: 'now', review_status: 'pending', executable_review: false,
+        review_gate: { executable_review: false }, lifecycle_kind: 'review', lifecycle_pending: true,
+        lifecycle_job_id: 'old', skill_review: { current } });
+    const model = installedSkillModel(s);
+    assert.equal(model.reviewing, false);
+    assert.match(traysOf(renderInstalledSkillCard(s)), /earlier files/i);
+    assert.match(traysOf(renderInstalledSkillCard(s)), /Review these files after it ends/);
+    assert.doesNotMatch(renderInstalledSkillCard(s), /data-skill-action="(?:review|rereview|continue_review)"/);
+    assert.doesNotMatch(model.lockReason, /until the review finishes/);
+    const accepted = skill({ ...s, review_status: 'clean', review_gate: { executable_review: true }, executable_review: true });
+    assert.doesNotMatch(renderInstalledSkillCard(accepted), /class="skills-toggle"[^>]* disabled/);
+    assert.doesNotMatch(reviewSentence(accepted), /new review/);
+    const stopped = renderInstalledSkillCard({ ...accepted, lifecycle_stale: true });
+    assert.doesNotMatch(stopped, /class="skills-toggle"[^>]* disabled|Review stopped responding|>Reviewing…</);
+    s.lifecycle_job_id = 'new';
+    assert.equal(installedSkillModel(s).reviewing, true);
+    delete current.content_hash;
+    s.lifecycle_job_id = 'old';
+    assert.equal(installedSkillModel(s).reviewing, true);
+});
+
+test('an unavailable reviewer connection points to its settings only for the same files', () => {
+    const s = skill({ content_hash: 'v2', review_status: 'pending', executable_review: false,
+        review_gate: { executable_review: false }, skill_review: { current: {
+            lifecycle_status: 'failed', content_hash: 'v2', dispatch_refusal_code: 'connection_unavailable',
+        } } });
+    const html = renderInstalledSkillCard(s);
+    assert.deepEqual(chipOf(html).slice(1), ['warn', 'Reviewer connection unavailable']);
+    assert.match(traysOf(html), />Open Accounts and keys</);
+    assert.doesNotMatch(traysOf(html), /sign in/);
+    s.skill_review.current.dispatch_refusal_settings = 'engines';
+    const remote = traysOf(renderInstalledSkillCard(s));
+    assert.match(remote, /data-skill-action="open_engines"[^>]*>Open Claudexor engines</);
+    assert.doesNotMatch(remote, /Accounts and keys/);
+    s.skill_review.current.content_hash = 'v1';
+    assert.doesNotMatch(traysOf(renderInstalledSkillCard(s)), />Open Accounts and keys</);
+});
+
+test('a live worker with a missed heartbeat still polls and opens Details', () => {
+    const current = { lifecycle_status: 'running', content_hash: 'v2', stale: true, stale_reason: 'heartbeat_stale',
+        heartbeat_timeout_seconds: 900 };
+    const s = skill({ content_hash: 'v2', review_status: 'pending', executable_review: false,
+        review_gate: { executable_review: false }, skill_review: { current } });
+    const html = renderInstalledSkillCard(s);
+    assert.deepEqual(chipOf(html).slice(1), ['warn', 'Review stopped responding']);
+    assert.match(traysOf(html), /data-skill-action="read_findings"[^>]*>Review details</);
+    assert.match(traysOf(html), /progress resumes/);
+    assert.match(traysOf(html), /process stops or after 15 minutes without progress/);
+    assert.doesNotMatch(html, />Try again<|skills-menu-item skills-review"/);
+    assert.equal(installedSkillModel(s).needs, false);
+    assert.equal(installedSkillModel(s).reviewing, true);
+    current.content_hash = 'v1';
+    assert.equal(installedSkillModel(s).reviewingEarlier, true);
 });

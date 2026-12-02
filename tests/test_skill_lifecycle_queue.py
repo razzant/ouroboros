@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import queue
 import threading
 
 import pytest
@@ -50,6 +51,24 @@ def test_lifecycle_job_success_notifies(monkeypatch):
     assert any(str(item.get("task_id") or "").startswith("skill_lifecycle_review_weather_") for item in progress)
     assert any(isinstance(item.get("progress_meta", {}).get("lifecycle"), dict) for item in progress)
     assert not any(kwargs.get("task_id") == "skill_lifecycle_review" for _args, kwargs in sent)
+
+
+def test_worker_forwards_lifecycle_progress_to_the_initiating_chat(monkeypatch):
+    from supervisor import worker_chat_lane
+
+    _reset_queue()
+    bus = queue.Queue()
+    monkeypatch.setattr(worker_chat_lane, "_WORKER_BUS", bus)
+
+    async def runner():
+        return "reviewed"
+
+    assert asyncio.run(q.run_lifecycle_job(kind="review", target="weather", chat_id=47, runner=runner)) == "reviewed"
+    events = [event for event in bus.queue if event["type"] == "send_message"]
+    assert events and events[-1]["progress_meta"]["lifecycle"]["status"] == "succeeded"
+    for event in events:
+        assert (event["chat_id"], event["system_type"], event["is_progress"]) == (47, "skill_lifecycle", True)
+        assert event["progress_meta"]["lifecycle"]["target"] == "weather"
 
 
 def test_lifecycle_job_failure_records_error(monkeypatch):
@@ -234,28 +253,25 @@ def test_lifecycle_on_finished_cancelled_error_still_cleans_lane(monkeypatch):
     assert any("completed" in str(args[1]) for args, kwargs in sent if kwargs.get("is_progress"))
 
 
-def test_lifecycle_snapshot_marks_stale_without_unlocking(monkeypatch):
+def test_review_snapshot_uses_its_own_heartbeat_without_unlocking(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
+
     _reset_queue()
-    monkeypatch.setattr(q, "_STALE_RUNNING_JOB_SEC", 60)
-    job = q.LifecycleJob(
-        id="skill-job-stale",
-        kind="review",
-        target="weather",
-        status="running",
-        message="Running review",
-        queued_at="2026-01-01T00:00:00+00:00",
-        started_at="2026-01-01T00:00:00+00:00",
-    )
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=2)).isoformat()
+    job = q.LifecycleJob(id="job", kind="review", target="weather", drive_root=tmp_path,
+                         status="running", queued_at=old, started_at=old)
     q._active = job
-    q._events.append(job)
-
-    snap = q.queue_snapshot()
-
-    assert snap["active"]["stale"] is True
-    assert snap["active"]["stale_reason"] == "running_too_long"
-    assert "Restart Ouroboros" in snap["active"]["recovery_hint"]
-    assert snap["active"]["chat_task_id"].startswith("skill_lifecycle_review_weather_")
-    assert q._active is job
+    data = {"job_id": job.id, "status": "running", "started_at": old}
+    path = review_job_state_path(tmp_path, "weather")
+    for identity, seconds, stale in [(job.id, 30, False), (job.id, 301, True), ("replacement", 301, False)]:
+        _write_review_job(path, {**data, "job_id": identity, "last_heartbeat_at": (now - timedelta(seconds=seconds)).isoformat()})
+        active = q.queue_snapshot()["active"]
+        assert active["stale"] is stale
+        assert active["stale_reason"] == ("heartbeat_stale" if stale else "")
+        assert q._active is job
+    _reset_queue()
 
 
 def test_lifecycle_dedupe_rejects_active_duplicate():

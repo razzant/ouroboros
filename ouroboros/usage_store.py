@@ -465,7 +465,7 @@ class Txn:
         return [dict(record) for record in self.conn.execute(_TASK_PAGE_SQL.replace("category=?", rule), (
             *scope, before, int(limit)))]
 
-    def review_seat_costs(self, category: str, *, limit: int) -> List[Dict[str, Any]]:
+    def review_seat_costs(self, predicate: str, args: tuple, *, limit: int) -> List[Dict[str, Any]]:
         """What one reviewer seat cost in one wave: per (wave, row), the summed cost of every
         physical attempt — its turns and its verdict-extraction calls, whatever model served each —
         with the distinct models seen (``models``, comma-joined), newest wave first, at most ``limit``.
@@ -490,9 +490,9 @@ class Txn:
             "ELSE COALESCE(cost_final, 0)=1 AND COALESCE((SELECT json_extract(own.extra, '$.cost_partial') FROM attempts own "
             "WHERE own.attempt_id=attempts.attempt_id), 0)=0 END) AS priced, "
             "MAX(ts_last_epoch) AS last_epoch FROM attempts INDEXED BY attempts_category_time "
-            "WHERE category=? AND COALESCE(review_wave_id, '') != '' AND COALESCE(review_slot_id, '') != '' "
+            f"WHERE {predicate} AND COALESCE(review_wave_id, '') != '' AND COALESCE(review_slot_id, '') != '' "
             "GROUP BY review_wave_id, review_slot_id ORDER BY last_epoch DESC LIMIT ?",
-            (str(category), int(limit)))]
+            (*args, int(limit)))]
 
     def period_bounds(self, since_epoch: float) -> Tuple[int, int]:
         """``(first, end)`` rowids: every model call reserved at or after ``since_epoch`` stands in ``[first, end)``.

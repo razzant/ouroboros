@@ -280,7 +280,8 @@ def keep_previous_payload(path: Optional[pathlib.Path], name: str) -> None:
 
 
 def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_digest: str = "",
-                          force: bool = False, landing_failed: bool = False) -> Dict[str, Any]:
+                          force: bool = False, landing_failed: bool = False,
+                          replaced_update: Optional[dict] = None) -> Dict[str, Any]:
     """Settle the kept update snapshot inside the existing lifecycle lane, regardless of review caller."""
     from ouroboros.config import get_skills_repo_path, load_settings
     from ouroboros.skill_loader import find_skill
@@ -296,17 +297,28 @@ def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_diges
         return {"status": "superseded"}
     record = read_install_record(drive_root, name) or {}
     release = record.get("release") or {}
+    matches = record.get("pending_update") == pending and release.get("digest") == pending["digest"]
+    if replaced_update is not None and (pending != replaced_update or not matches or data.get("restore_started")):
+        return {"status": "superseded"}  # the queued requester does not own this snapshot
     previous = json.loads(snapshot.lifecycle_state.get(INSTALL_RECORD_FILENAME) or b"{}")
     # The durable snapshot precedes both the payload swap and the new record. If
     # the old record is still present, landing was interrupted, not superseded.
     interrupted_landing = bool(record) and record == previous
-    if not data.get("restore_started") and not interrupted_landing and (
-            record.get("pending_update") != pending or release.get("digest") != pending["digest"]):
+    if not data.get("restore_started") and not interrupted_landing and not matches:
         discard_update_snapshot(drive_root, name)
         return {"status": "superseded"}
     repo_path = get_skills_repo_path()
     loaded = find_skill(drive_root, name, repo_path=repo_path)
     current = not interrupted_landing and loaded is not None and release.get("digest") == pending["digest"]
+    if current and not data.get("restore_started") and not loaded.load_error and loaded.content_hash and (
+            loaded.skill_dir.resolve() == snapshot.target_dir.resolve() and loaded.content_hash != pending["digest"]):
+        # The repair owns the installed files. Clear the pending marker first so even a crash
+        # between these writes cannot let startup restore the previous release over the repair.
+        update_install_record(drive_root, name, pending_update=None)
+        discard_update_snapshot(drive_root, name)
+        return {"status": "superseded"}
+    if replaced_update is not None:
+        return {"status": "pending"}  # the pending bytes still exist or their replacement was not proved
     if not landing_failed and not data.get("restore_started") and current and not loaded.load_error \
             and loaded.review.gate_for(loaded.content_hash)["executable_review"]:
         update_install_record(drive_root, name, pending_update=None, update_rejected=None)

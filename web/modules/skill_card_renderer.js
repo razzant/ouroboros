@@ -9,6 +9,7 @@ import { tr } from './i18n.js';
 import {
     boundedText,
     escapeHtmlAttr as escapeHtml,
+    formatUsdKnown,
     grantBlocks,
     grantReady,
     preflightFailed,
@@ -179,11 +180,46 @@ function reviewJob(skill) {
     return current && typeof current === 'object' && Object.keys(current).length ? current : null;
 }
 
-function reviewRunningNow(skill, reviewing) {
-    if (reviewing) return true;
-    if (skill.lifecycle_pending && skill.lifecycle_kind === 'review') return true;
-    const status = String(reviewJob(skill)?.lifecycle_status || '').toLowerCase();
-    return status === 'running' || status === 'queued';
+function earlierReviewFiles(skill, job) {
+    return Boolean(job?.content_hash && skill.content_hash && job.content_hash !== skill.content_hash);
+}
+
+function staleReviewNote(seconds, workerHoldsSkill) {
+    if (workerHoldsSkill) return 'You can try again when the current review ends or its process stops.';
+    if (!(Number.isInteger(seconds) && seconds > 0)) return 'You can try again when its process stops or the review times out.';
+    const interval = seconds % 3600 === 0 ? plural(seconds / 3600, 'hour')
+        : seconds % 60 === 0 ? plural(seconds / 60, 'minute') : plural(seconds, 'second');
+    return `You can try again when its process stops or after ${interval} without progress.`;
+}
+
+export function skillReviewRequestKey(name, hash) {
+    return hash ? JSON.stringify([name, hash]) : name;
+}
+
+function reviewProgressLine(skill) {
+    const job = reviewJob(skill);
+    if (!job || !['running', 'queued'].includes(job.lifecycle_status)
+        || (skill.lifecycle_kind === 'review' && skill.lifecycle_job_id && job.job_id !== skill.lifecycle_job_id)
+        || earlierReviewFiles(skill, job)) return '';
+    const { rounds, total_tokens: tokens, cost_usd: usd } = job.progress || {};
+    const age = relativeAge(job.started_at);
+    return [Number.isInteger(rounds) ? plural(rounds, 'round') : '',
+        Number.isInteger(tokens) ? `${tokens.toLocaleString()} tokens` : '',
+        age ? `started ${age}` : '', Number.isFinite(usd) ? formatUsdKnown(usd) : 'cost unknown'].filter(Boolean).join(' · ');
+}
+
+function reviewActivity(skill, requested = false) {
+    const job = reviewJob(skill);
+    const queue = skill.lifecycle_kind === 'review';
+    const freshQueue = queue && skill.lifecycle_pending && skill.lifecycle_job_id && skill.lifecycle_job_id !== job?.job_id;
+    if (queue && skill.lifecycle_stale) return !freshQueue && earlierReviewFiles(skill, job) ? 'staleEarlier' : 'stale';
+    if (!freshQueue && job?.stale && job.lifecycle_status === 'running') return earlierReviewFiles(skill, job) ? 'staleEarlier' : 'stale';
+    if (requested) return 'current';
+    if (freshQueue) return 'current';
+    if ((queue && skill.lifecycle_pending) || ['running', 'queued'].includes(job?.lifecycle_status)) {
+        return earlierReviewFiles(skill, job) ? 'earlier' : 'current';
+    }
+    return '';
 }
 
 /** The newest Skills-page review of these bytes whose stopped reviewers can continue (the server lists only the page's own). */
@@ -199,7 +235,7 @@ function reviewDidNotFinish(skill) {
     if (!job || reviewReady(skill)) return '';
     const lifecycle = String(job.lifecycle_status || job.job_status || '').toLowerCase();
     if (!lifecycleMeta(lifecycle)) return '';
-    if (job.content_hash && skill.content_hash && job.content_hash !== skill.content_hash) return '';
+    if (earlierReviewFiles(skill, job)) return '';
     return String(job.terminal_reason || lifecycle);
 }
 
@@ -279,7 +315,14 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     const update = install?.update_available && typeof install.update_available === 'object' ? install.update_available : null;
     const withdrawn = install?.withdrawn && typeof install.withdrawn === 'object' ? install.withdrawn : null;
     const conflict = skillConflictReason(skill);
-    const reviewRunning = reviewRunningNow(skill, reviewing);
+    const job = reviewJob(skill);
+    const activity = reviewActivity(skill, reviewing);
+    const reviewRunning = activity === 'current' || activity === 'stale';
+    const earlier = activity === 'earlier';
+    const otherFiles = earlier || activity === 'staleEarlier';
+    const pending = Boolean(skill.lifecycle_pending && !(otherFiles && skill.lifecycle_kind === 'review'));
+    const accessRefusal = job?.content_hash === skill.content_hash ? job?.dispatch_refusal_code : '';
+    const progress = reviewRunning ? reviewProgressLine(skill) : '';
     const didNotFinish = reviewDidNotFinish(skill);
     const pageFaults = (pageModules.faults || []).filter((fault) => fault.current !== false && fault.skill === name);
     const pageHolds = (pageModules.held || []).filter((hold) => hold.skill === name);
@@ -305,7 +348,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     // shows "Turning off…" instead of the stale persisted state. A job in flight
     // goes on by itself: a neutral chip with the moving mark. Amber is kept for
     // the owner's move (Needs access, Not reviewed yet, Review didn't finish).
-    if (skill.lifecycle_pending) {
+    if (pending) {
         // An owner action's job names its work; it remains autonomous, not an owner warning.
         const message = ['enable', 'grant'].includes(String(skill.lifecycle_kind || '')) ? skill.lifecycle_message : '';
         chip = chipHtml(message || lifecyclePendingLabel(skill.lifecycle_kind), 'neutral', { work: true });
@@ -322,41 +365,49 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     if (repairing) chip = chipHtml('Asking Ouroboros…', 'neutral', { work: true });
 
     if (skill.lifecycle_virtual) {
-        return { chip, trays, overflow: [], needs: jobFailed, update: false, withdrawn: false, lockReason: '', sourceName, modified, install, reviewing: reviewRunning };
+        return { chip, trays, overflow: [], needs: jobFailed, update: false, withdrawn: false, lockReason: '', sourceName, modified, install, pending, reviewing: reviewRunning };
     }
 
     if (untrusted(skill)) {
         // The organization's choice, not the owner's move: a neutral fact with nothing here that would make it run.
-        if (!skill.lifecycle_pending) chip = chipHtml('Doesn’t run here', 'neutral');
+        if (!pending) chip = chipHtml('Doesn’t run here', 'neutral');
         trays.push(trayHtml({ sentence: escapeHtml(boundedText(trustOf(skill).detail || '', 240)),
             note: 'New extension skills and their versions come from your organization’s administrator.' }));
         lockReason = 'Only extension skills your organization delivers run here.';
-    } else if (install?.pending_update) {
+    } else if (activity === 'stale') {
+        chip = chipHtml('Review stopped responding', 'warn');
+        trays.push(trayHtml({ sentence: 'This warning clears when progress resumes.',
+            note: staleReviewNote(job?.heartbeat_timeout_seconds, skill.lifecycle_kind === 'review' && skill.lifecycle_pending),
+            actions: smallButton('Review details', name, 'read_findings') }));
+        lockReason = 'The review stopped responding.';
+    } else if (install?.pending_update && !otherFiles) {
         chip = chipHtml('Reviewing…', 'neutral', { work: true });
-        trays.push(trayHtml({ sentence: `Updating to ${escapeHtml(install.pending_update.version)}: it stays off until the review finishes.` }));
+        trays.push(trayHtml({ sentence: `Updating to ${escapeHtml(install.pending_update.version)}: it stays off until the review finishes.`,
+            note: escapeHtml(progress) }));
         lockReason = 'Can’t turn on until the review finishes.';
-    } else if (!skill.lifecycle_pending && !repairing && reviewRunning) {
+    } else if ((!pending || skill.lifecycle_kind === 'review') && !repairing && reviewRunning) {
         chip = chipHtml('Reviewing…', 'neutral', { work: true });
-        const started = relativeAge(reviewJob(skill)?.started_at);
         trays.push(trayHtml({
-            sentence: `${started ? `Reviewing · started ${escapeHtml(started)}. ` : ''}Ouroboros reviews it before it runs or gets your keys.`,
+            sentence: reviewReady(skill) ? 'Ouroboros is reviewing these files again.'
+                : 'Ouroboros reviews it before it runs or gets your keys.',
+            note: escapeHtml(progress),
             actions: ownerMayAttest(skill) ? skipButton(name) : '',
         }));
         lockReason = 'Can’t turn on until the review finishes.';
     } else if (skill.load_error && !missingGrantLoadError(skill)) {
-        if (!skill.lifecycle_pending) chip = chipHtml(companionStopped(skill) ? 'Background process stopped' : 'Couldn’t start', 'danger');
+        if (!pending) chip = chipHtml(companionStopped(skill) ? 'Background process stopped' : 'Couldn’t start', 'danger');
         needs = true;
         trays.push(trayHtml({ tone: 'danger', sentence: escapeHtml(boundedText(String(skill.load_error).split('\n')[0], 240)),
             actions: repairReady(skill) ? smallButton('Ask Ouroboros to fix', name, 'repair')
                 : packagesInstallable(skill) ? smallButton('Install packages', name, 'turn_on') : '' }));
         lockReason = repairReady(skill) ? 'Ask Ouroboros to fix it first.' : '';
     } else if (conflict) {
-        if (!skill.lifecycle_pending) chip = chipHtml('Conflicts', 'danger');
+        if (!pending) chip = chipHtml('Conflicts', 'danger');
         needs = true;
         trays.push(trayHtml({ sentence: `Uses the same tool names as ${escapeHtml(conflict)}. Turn one of them off to use the other.` }));
         lockReason = `Conflicts with ${conflict}.`;
-    } else if ((skill.review_status === 'blockers' && !reviewReady(skill)) || preflightFailed(skill)) {
-        if (!skill.lifecycle_pending) chip = chipHtml('Review found problems', 'danger');
+    } else if ((skill.review_status === 'blockers' && !skill.review_stale && !reviewReady(skill)) || preflightFailed(skill)) {
+        if (!pending) chip = chipHtml('Review found problems', 'danger');
         needs = true;
         const first = firstProblemSentence(skill);
         trays.push(trayHtml({
@@ -368,31 +419,47 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
                 ownerMayAttest(skill) ? skipButton(name) : ''].join(''),
         }));
         lockReason = 'Can’t turn on until the review passes.';
-    } else if (didNotFinish) {
-        if (!skill.lifecycle_pending) chip = chipHtml('Review didn’t finish', 'warn');
+    } else if (!reviewReady(skill) && ['missing_credential', 'connection_unavailable'].includes(accessRefusal)) {
+        const connection = accessRefusal === 'connection_unavailable';
+        const engine = connection && job.dispatch_refusal_settings === 'engines';
+        const page = engine ? 'Claudexor engines' : 'Accounts and keys';
+        chip = chipHtml(connection ? 'Reviewer connection unavailable' : 'Reviewer needs access', 'warn');
         needs = true;
-        trays.push(trayHtml({ sentence: `The review didn’t finish: ${escapeHtml(boundedText(didNotFinish, 240))}`, note: resumeNote,
+        trays.push(trayHtml({ sentence: connection ? `Check the reviewer’s connection in ${page}, then retry the review.`
+            : 'Add the reviewer’s API key or sign in, then retry the review.',
+            actions: smallButton(`Open ${page}`, name, engine ? 'open_engines' : 'open_secrets') + smallButton('Try again', name, 'review')
+                + (ownerMayAttest(skill) ? skipButton(name) : '') }));
+        lockReason = connection ? 'The reviewer’s connection is unavailable.' : 'The reviewer needs an API key or sign-in.';
+    } else if (didNotFinish) {
+        if (!pending) chip = chipHtml('Review didn’t finish', 'warn');
+        needs = true;
+        const sentence = didNotFinish === 'heartbeat_stale' ? 'The reviewer stopped sending progress. Try the review again.'
+            : `The review didn’t finish: ${escapeHtml(boundedText(didNotFinish, 240))}`;
+        trays.push(trayHtml({ sentence, note: resumeNote,
             actions: `${resume}${smallButton('Try again', name, 'review')}${ownerMayAttest(skill) ? skipButton(name) : ''}` }));
         lockReason = 'Can’t turn on until a review passes.';
     } else if (!reviewReady(skill)) {
-        if (!skill.lifecycle_pending) chip = chipHtml('Not reviewed yet', 'warn');
-        needs = true;
+        if (!pending) chip = chipHtml('Not reviewed yet', 'warn');
+        needs = !otherFiles || ownerMayAttest(skill);
         let sentence = 'Ouroboros hasn’t reviewed it yet. Review it before it runs, or skip the review.';
-        if (modified) {
+        if (otherFiles) {
+            sentence = 'A review is running on earlier files. Review these files after it ends.';
+        } else if (modified) {
             sentence = 'Its files changed here since it was installed, so it waits for a review. Review it, or skip the review.';
         } else if (preflightFailedStale(skill)) {
             sentence = 'The last file check failed on earlier files. Review the current files, or ask Ouroboros to fix it.';
         } else if (isMadeHere(skill)) {
             sentence = `Made ${skill.is_self_authored ? 'by Ouroboros ' : ''}on this computer. Review it before it runs, or skip the review.`;
-        } else if (skill.review_stale) {
+        } else if (skill.review_stale && (skill.reviewed_content_hash || skill.review_gate?.reviewed_content_hash)) {
             sentence = 'Its files changed since the last review. Review it again before it runs, or skip the review.';
         }
-        trays.push(trayHtml({ sentence, note: resumeNote,
-            actions: `${resume}${smallButton('Review', name, skill.review_stale ? 'rereview' : 'review')}${ownerMayAttest(skill) ? skipButton(name) : ''}` }));
+        const reviewActions = otherFiles ? '' : resume + smallButton('Review', name, skill.review_stale ? 'rereview' : 'review');
+        trays.push(trayHtml({ sentence, note: otherFiles ? '' : resumeNote,
+            actions: reviewActions + (ownerMayAttest(skill) ? skipButton(name) : '') }));
         lockReason = 'Can’t turn on until it is reviewed.';
     } else if (!grantReady(skill)) {
         // A pending key alone does not block; missing host permissions do.
-        if (!skill.lifecycle_pending && grantBlocks(skill)) chip = chipHtml('Needs access', 'warn');
+        if (!pending && grantBlocks(skill)) chip = chipHtml('Needs access', 'warn');
         needs = grantBlocks(skill);
         const grants = skill.grants || {};
         const keys = grants.missing_keys || grants.requested_keys || [];
@@ -423,7 +490,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     // review or a pending update names the state above ahead of the current bytes' gate, access and start facts.
     const servers = Array.isArray(skill.mcp_servers) ? skill.mcp_servers : [];
     const runnable = reviewReady(skill) && !preflightFailed(skill) && !grantBlocks(skill) && !skill.load_error && !conflict;
-    if (skill.enabled && !needs && !skill.lifecycle_pending && !untrusted(skill) && runnable && servers.length) {
+    if (skill.enabled && !needs && !pending && !untrusted(skill) && runnable && servers.length) {
         const blocked = servers.find((server) => server.conflict);
         const failed = servers.find((server) => server.configured && server.error);
         if (blocked) {
@@ -439,6 +506,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
             trays.push(trayHtml({ tone: 'danger', sentence: 'Its tools are configured but can’t be used now.', note: 'Details say why.' }));
         }
     }
+    if (earlier && reviewReady(skill)) trays.push(trayHtml({ sentence: 'A review is running on earlier files.' }));
     if (jobFailed) needs = true;
 
     const updateAction = update && !install?.pending_update && offersChanges(skill)
@@ -492,7 +560,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     if (requiredTrays.length) needs = true;
     const allTrays = [...requiredTrays, ...pageTrays, ...trays];
     return {
-        chip, trays: allTrays.slice(0, 2), overflow: allTrays.slice(2), needs, sourceName, modified, install, reviewing: reviewRunning || Boolean(install?.pending_update),
+        chip, trays: allTrays.slice(0, 2), overflow: allTrays.slice(2), needs, sourceName, modified, install, pending, reviewingEarlier: otherFiles, reviewing: reviewRunning || Boolean(install?.pending_update && !otherFiles),
         // The switch shows what runs; whether it may be off is the organization's (the toggle refuses it too).
         lockReason: required ? REQUIRED_LOCK : (skill.enabled ? '' : lockReason),
         update: offersChanges(skill) && Boolean(update || withdrawn || install?.update_rejected || install?.pending_update), withdrawn: Boolean(withdrawn),
@@ -657,11 +725,11 @@ export function reviewSentence(skill) {
     if (over) return over === 'review_problems' ? 'Review found problems; it may still run.' : 'No review passed its current files; it may still run.';
     // A passed review stays the evidence while a newer round of the same files has no verdict yet.
     const job = ready && reviewJob(skill);
-    const again = job && (reviewRunningNow(skill, false) || reviewRunOutcome(job).label === 'pending')
+    const again = job && !earlierReviewFiles(skill, job) && (reviewActivity(skill) === 'current' || reviewRunOutcome(job).label === 'pending')
         ? ` · a new review${job.review_round ? ` (round ${Number(job.review_round)})` : ''} is pending` : '';
     if (ready && skill.review_status === 'warnings') return `Reviewed on this computer · passed with notes${again}.`;
     if (ready) return `Reviewed on this computer · passed${again}.`;
-    if (skill.review_status === 'blockers' || preflightFailed(skill)) return 'Review found problems; it doesn’t run until you decide.';
+    if ((skill.review_status === 'blockers' && !skill.review_stale) || preflightFailed(skill)) return 'Review found problems; it doesn’t run until you decide.';
     if (preflightFailedStale(skill)) return 'The last file check failed on earlier files; review the current files.';
     return 'Not reviewed for its current files.';
 }
@@ -819,7 +887,9 @@ function menuHtml(skill, { reviewing, repairing, submit, settings = false, reaso
     items.push(`<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_detail')}>Details…</button>`);
     if (settings) items.push(`<button type="button" role="menuitem" class="skills-menu-item" ${actionAttrs(skill.name, 'open_settings')}>Settings</button>`);
     if (!reviewing && !untrusted(skill) && !(preflightFailed(skill) && repairReady(skill))) {
-        const label = skill.review_status === 'pending' && !skill.review_stale ? 'Review' : 'Review again';
+        const previouslyReviewed = skill.reviewed_content_hash || skill.review_gate?.reviewed_content_hash
+            || reviewJob(skill) || skill.skill_review?.history?.length || preflightFailedStale(skill);
+        const label = skill.review_status === 'pending' && !previouslyReviewed ? 'Review' : 'Review again';
         items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-review" ${actionAttrs(skill.name, skill.review_stale ? 'rereview' : 'review')}>${label}</button>`);
     }
     if (makeRunnableOffer(skill, repairing)) {
@@ -889,7 +959,7 @@ export function installedSkillRowKey(skill) {
 export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), repairingSkills = new Set(), live = {}, options = {}) {
     const safeName = escapeHtml(skill.name);
     const safeRowKey = skill.collision_row_id || skill.lifecycle_name_level ? escapeHtml(installedSkillRowKey(skill)) : '';
-    const reviewing = reviewingSkills.has(skill.name);
+    const reviewing = reviewingSkills.has(skillReviewRequestKey(skill.name, skill.content_hash));
     const repairing = repairingSkills.has(skill.name);
     const model = installedSkillModel(skill, { reviewing, repairing, live, pageModules: options.pageModules, signIn: options.signIn });
     const description = skill.lifecycle_virtual && [skill.lifecycle_error, skill.load_error].includes(skill.description) ? '' : skill.description;
@@ -897,7 +967,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     const lockReason = model.lockReason;
     // While a lifecycle job for this skill is queued/running, reflect the
     // in-flight intent and lock the control, so a re-render cannot snap it back.
-    const lifecyclePending = Boolean(skill.lifecycle_pending);
+    const lifecyclePending = model.pending;
     const toggleOn = skill.lifecycle_kind === 'disable' && lifecyclePending ? false
         : (skill.lifecycle_kind === 'enable' && lifecyclePending ? true : skill.enabled);
     const toggleLocked = Boolean(lockReason) || lifecyclePending;
@@ -950,7 +1020,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     return `<article class="ui-card skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
         <header class="skills-card-head">
             <div class="skills-card-title">
-                <div class="skills-card-head-row"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-status">${model.chip}</span><div class="skills-card-toggle">${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div></div>
+                <div class="skills-card-head-row"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-status">${model.chip}</span><div class="skills-card-toggle">${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing: model.reviewing || model.reviewingEarlier, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div></div>
                 ${description ? `<p class="skills-card-purpose">${escapeHtml(description)}</p>` : ''}
                 <div class="skills-card-who">${installedWhoHtml(skill, model)}${signInMetaHtml(skill.name, options.signIn)}</div>
                 ${countsAsYoursText(skill) ? `<p class="skills-card-facts">${escapeHtml(countsAsYoursText(skill))}</p>` : ''}
@@ -1062,6 +1132,18 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
             control.checked = source.checked;
             control.disabled = source.disabled;
         }
+    }
+    const review = menu.querySelector('.skills-review'), nextReview = next.querySelector('.skills-review');
+    const details = menu.querySelector('[data-skill-action="open_detail"][role="menuitem"]');
+    if (review && nextReview) {
+        attributes(review, nextReview);
+        if (review.textContent !== nextReview.textContent) review.textContent = nextReview.textContent;
+    } else if (nextReview) {
+        const settings = menu.querySelector('[data-skill-action="open_settings"][role="menuitem"]');
+        (settings || details)?.after(nextReview);
+    } else if (review) {
+        if (review === review.ownerDocument.activeElement) details?.focus();
+        review.remove();
     }
     const publish = menu.querySelector('.skills-submit-hub'), nextPublish = next.querySelector('.skills-submit-hub');
     if (!publish || !nextPublish) return;

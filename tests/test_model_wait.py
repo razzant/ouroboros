@@ -372,6 +372,21 @@ def test_auth_wait_does_not_pause_execution_clock(live_wait, monkeypatch):
     assert controller.paused_seconds() == 0
 
 
+def test_skill_reviewer_sign_in_returns_without_opening_a_wait(live_wait):
+    from dataclasses import replace
+    from ouroboros import usage_accounting as ua
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, transport, client, controller, events, _decide = live_wait
+    transport.results = [_refusal("auth_required"), result()]
+    transport.dispatch = ["not_started", "response_received"]
+    with ua.usage_scope(replace(ua.current_usage_scope(), review_skill="fixture")):
+        with pytest.raises(ClaudexorModelError) as caught:
+            client.chat([{"role": "user", "content": "review"}], MODEL, model_role="light")
+    assert caught.value.code == "auth_required"
+    assert not controller.waits and events.empty() and len(transport.accepted_operations) == 1
+
+
 def test_confirmed_quota_pauses_the_clock_but_an_unconfirmed_declared_wait_does_not(elapsed_quota_wait):
     """Scenario pair for the clock's evidence: a typed engine refusal with released custody proves quota
     in ``access_reason`` and pauses execution; the same admission reason on an unconfirmed refusal (the

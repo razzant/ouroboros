@@ -1388,6 +1388,10 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         if not (context and not context.closed and values.get("model_role") and reason
                 and (classified or reason == "connection_unavailable" or _confirmed_resource_refusal(error))):
             return False
+        # A skill panel can be retried once its reviewer is signed in or its connection repaired.
+        # Leave a credential refusal with that seat instead of parking the whole lifecycle job.
+        if getattr(current_usage_scope(), "review_skill", "") and reason in {"auth", "connection_unavailable"}:
+            return False
         deferral = _deferral(values["model_role"])
         # Account rotation, then every configured route, then the owner: sign-in too, so a
         # healthy configured route keeps working while the refused account awaits repair.

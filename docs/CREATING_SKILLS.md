@@ -442,7 +442,7 @@ flowchart LR
   payload bytes; edits stale it. Change-focused review sees the manifest, changed files and diff, with unchanged files
   readable, and judges the whole skill. Authors may finish through
   `skill_review(author_disposition="accepted", author_rationale=…)` with current preflight; see “Skill Review Checklist” below.
-  An addressed owner message can return the tool pending while reviewers finish; the same call later collects at $0.
+  The tool may return a running reference. The original job records the verdict and resumes setup for matching files when the panel finishes. Read that reference at $0.
   `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded
@@ -2048,11 +2048,13 @@ The recommended closed-loop workflow is:
 1. Edit the skill payload under `data/skills/external/<name>/`,
    `data/skills/clawhub/<name>/`, or `data/skills/ouroboroshub/<name>/`.
 2. Run `skill_preflight(skill="<name>")` for cheap syntax/manifest checks.
-3. Run `skill_review(skill="<name>")` and address every critical finding.
-4. Inspect each advisory finding and either fix it or record why it is
-   accepted for now.
-5. Enable the skill, grant required keys/permissions (or use the auto-grant
-   setting for reviewed closed-loop development), then run `skill_exec`.
+3. Run `skill_review(skill="<name>")`. If it returns a running reference, read it with
+   `skill_review(skill="<name>", review_reference=…)` when the wave settles. Reading is free.
+   A fresh review after an inconclusive wave or an edit may dispatch another paid panel.
+4. Address critical findings. Fix advisory findings or record why you accept them.
+   After edits, review the new files before enabling them.
+5. Check the skill’s state after setup finishes. Grant any outstanding keys or permissions
+   and enable it if needed, then run `skill_exec`.
 6. Read stdout/stderr and `skill_exec_finished` / `skill_exec_failed` events,
    fix the payload, and repeat until the skill works.
 7. For a visible widget or Settings change, after enablement open at least one

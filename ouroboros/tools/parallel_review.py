@@ -215,9 +215,14 @@ def _describe_review_wave(prepared, *, started_ts, retry_key, wave_refusal, exit
     from ouroboros.reviewer_slot_config import row_plan_retrieves
 
     prepared = prepared or {}
-    plan = dict(prepared.get("row_plan") or {})
+    dispatched = prepared.get("row_plan") or {}
+    plan = prepared.get("assigned_plan") or dispatched
     prompt = str(prepared.get("prompt") or "")
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest() if prompt else ""
+    shas = dict(zip(dispatched.get("slot_ids") or [], dispatched.get("brief_shas") or []))
+    packet_shas = {sid: prompt_sha for i, sid in enumerate(dispatched.get("slot_ids") or [])
+                   if not row_plan_retrieves(dispatched, i)}
+    shas.update(packet_shas)
     brief_texts = {str(k): str(v or "") for k, v in dict(prepared.get("brief_texts") or {}).items()}
     if prompt_sha:
         brief_texts[prompt_sha] = prompt
@@ -236,12 +241,13 @@ def _describe_review_wave(prepared, *, started_ts, retry_key, wave_refusal, exit
             "effort": _at("efforts", i), "session_target": _at("session_targets", i),
             "session_profile": _at("session_profiles", i), "subagent_id": _at("subagent_ids", i),
             "retrieves": retrieves, "parts": parts, "additional": bool(_at("additional", i, False)),
-            "brief_sha": str(_at("brief_shas", i) or "") if retrieves else prompt_sha,
+            "brief_sha": shas.get(_at("slot_ids", i), ""),
         })
     coupling_shas = sorted({r["brief_sha"] for r in rows if "coupling" in r["parts"] and r["brief_sha"]})
     assigned = [r for r in rows if not r["additional"]]
     return {
         "started_ts": started_ts, "retry_key": retry_key, "wave_refusal": str(wave_refusal or ""),
+        **({"dispatch_refusal": prepared["dispatch_refusal"]} if prepared.get("dispatch_refusal") else {}),
         "rows": rows, "quorum": adaptive_quorum(len(assigned)) if assigned else 0,
         "brief": {"change_prompt_sha": prompt_sha, "coupling_brief_sha": coupling_shas[0] if len(coupling_shas) == 1 else "",
                   "coupling_brief_shas": coupling_shas},

@@ -73,6 +73,13 @@ def render_skill_review_block(
     record_id = str(_field("record_id") or "")
     if record_id:
         lines.append(f"Review record: {record_id}" + (" (reused, $0)" if _field("reused") else ""))
+    if ("cost_usd" in outcome if isinstance(outcome, dict) else hasattr(outcome, "cost_usd")):
+        from ouroboros.cost_projection import usd_text
+
+        tokens, usd = _field("total_tokens"), _field("cost_usd")
+        token_text = "token count unknown" if tokens is None else f"{tokens:,} tokens"
+        cost_text = "cost unknown" if usd is None else usd_text(usd)
+        lines.append(f"Review usage: {token_text}, {cost_text}")
     if review_profile:
         lines.append(f"Review profile: {review_profile}")
     if auto_granted_keys or auto_granted_permissions:
@@ -98,7 +105,7 @@ def render_skill_review_block(
             lines.append(
                 f"Advisory pre-review contract warning: {advisory_result.get('contract_warning')}"
             )
-    if error:
+    if error and not _field("pending"):
         lines.append(f"Error: {error}")
     lines.append("")
 
@@ -135,7 +142,7 @@ def render_skill_review_block(
                     label = f"[{verdict or '?'}]"
                 lines.append(f"- {label} {item}: {reason}")
             lines.append("")
-    else:
+    elif not _field("pending"):
         lines.append("(no parsed findings — see Error above or check review.json)")
         lines.append("")
 

@@ -200,7 +200,9 @@ def test_refusals_name_the_authorities_their_gate_admits(subject, monkeypatch):
         assert ran.startswith("⚠️ SKILL_EXEC_BLOCKED") and f"Execution needs {needed}. " in ran, ran
         save_enabled(ctx.drive_root, "demo", False)
         toggled = skill_exec._handle_toggle_skill(ctx, skill="demo", enabled=True)
-        assert '"error": "It turns on after a review passes."' in toggled and f'"detail": "{needed}"' in toggled, toggled
+        refusal = json.loads(toggled[toggled.index("{"):])
+        assert refusal["error"] == "The review has no verdict for these files. Open the review details, then try again."
+        assert refusal["detail"] == needed and not refusal["review_gate"]["executable_review"]
         granted = prepare_skill_grant(load_skill(directory, ctx.drive_root), ctx.drive_root, [])
         assert granted["error"] == f"key and permission grants need the review gate to permit the current bytes: {needed}"
         assert granted["review_gate"]["blocking_reason"] == "review_pending"

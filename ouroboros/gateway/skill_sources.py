@@ -301,7 +301,7 @@ def _after_install(drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Any:
 
     def after(result: Dict[str, Any]) -> None:
         if result.get("needs_review") and result.get("name"):
-            start_review(drive_root, result["name"], repo_dir=repo_dir)
+            start_review(drive_root, result["name"], digest=result.get("digest", ""), repo_dir=repo_dir)
 
     return after
 

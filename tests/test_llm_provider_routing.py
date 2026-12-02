@@ -1652,3 +1652,15 @@ def test_ollama_replaced_by_llamacpp_on_same_address_retires_identity_and_answer
     assert ce._read(ce.canonical_evidence_root())["native_protocols"][identity]["replaced"] == "ollama"
     assert not llm_ollama.is_ollama(target)
     assert server.paths.count(("GET", "/api/version")) == 1, "the retired route is not probed again at once"
+
+
+def test_review_admission_uses_the_effective_openrouter_override(monkeypatch):
+    from ouroboros.credential_refusal import CredentialMissing
+    from ouroboros.llm_routing import resolve_target
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    target = resolve_target("openai/gpt-5", api_key_override="fixture", require_configured=True)
+    assert target["api_key"] == "fixture"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "configured")
+    with pytest.raises(CredentialMissing):
+        resolve_target("openai/gpt-5", api_key_override="", require_configured=True)

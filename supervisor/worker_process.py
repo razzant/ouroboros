@@ -123,9 +123,11 @@ def local_work_settled() -> bool:
     inspection tool between them (tests/test_worker_local_quiescence.py pins both).
     """
     from ouroboros.review_operation import local_reviews_settled
+    from ouroboros.skill_lifecycle_queue import local_skill_reviews_settled
     from ouroboros.tool_custody import local_producers_settled
 
-    return local_producers_settled() and local_reviews_settled() and local_producers_settled()
+    return (local_producers_settled() and local_skill_reviews_settled()
+            and local_reviews_settled() and local_producers_settled())
 
 
 def _retained_rows_after_drain() -> int:

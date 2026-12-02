@@ -69,8 +69,8 @@ def run_owner_attestation(ctx: Any, drive_root: pathlib.Path, skill: Any, conten
         list(manifest.validate()) if manifest is not None and hasattr(manifest, "validate") else []
     )
     if validate_warnings:
-        return _sr.SkillReviewOutcome(
-            skill_name=skill.name, status=_sr.STATUS_PENDING, content_hash=content_hash,
+        return _sr.unsent_review_outcome(
+            skill_name=skill.name, content_hash=content_hash,
             error=("owner-attestation refused: the manifest has validation issues the LLM "
                    "manifest reviewer would flag (" + "; ".join(str(w) for w in validate_warnings[:5])
                    + "); fix them or run the full skill_review"),
@@ -83,8 +83,8 @@ def run_owner_attestation(ctx: Any, drive_root: pathlib.Path, skill: Any, conten
 
     admission_error = extension_new_pass_admission_error(manifest)
     if admission_error:
-        return _sr.SkillReviewOutcome(
-            skill_name=skill.name, status=_sr.STATUS_PENDING, content_hash=content_hash,
+        return _sr.unsent_review_outcome(
+            skill_name=skill.name, content_hash=content_hash,
             error=f"owner-attestation refused (PluginAPI 2.0 admission): {admission_error}",
         )
     findings = [{
@@ -104,23 +104,21 @@ def run_owner_attestation(ctx: Any, drive_root: pathlib.Path, skill: Any, conten
             drive_root, skill.name, content_hash,
             expected_job_id=str(getattr(ctx, "_skill_review_lifecycle_job_id", "") or ""),
         ):
-            return _sr.SkillReviewOutcome(
-                skill_name=skill.name, status=_sr.STATUS_PENDING, content_hash=content_hash,
+            return _sr.unsent_review_outcome(
+                skill_name=skill.name, content_hash=content_hash,
                 error="owner-attestation was not persisted: the lifecycle job is terminal or "
                       "no longer matches this content hash",
             )
-    review_state = SkillReviewState(
+    attestation = dict(
         status=_sr.STATUS_CLEAN,
         content_hash=content_hash,
         findings=findings,
         reviewer_models=["owner_attestation"],
-        timestamp=utc_now_iso(),
-        prompt_chars=0,
         cost_usd=0.0,
-        raw_result="",
-        raw_actor_records=[],
+        total_tokens=0,
         review_profile="owner_attested",
     )
+    review_state = SkillReviewState(timestamp=utc_now_iso(), **attestation)
     save_review_state(drive_root, skill.name, review_state)
     marker_path = skill_state_dir(drive_root, skill.name) / "owner_attestation.json"
     atomic_write_json(marker_path, with_schema_version(
@@ -128,14 +126,7 @@ def run_owner_attestation(ctx: Any, drive_root: pathlib.Path, skill: Any, conten
         SKILL_OWNER_STATE_SCHEMA_VERSION,
     ))
     skill.review = review_state
-    outcome = _sr.SkillReviewOutcome(
-        skill_name=skill.name,
-        status=_sr.STATUS_CLEAN,
-        findings=findings,
-        reviewer_models=["owner_attestation"],
-        content_hash=content_hash,
-        review_profile="owner_attested",
-    )
+    outcome = _sr.SkillReviewOutcome(skill_name=skill.name, **attestation)
     _sr._apply_auto_grant_outcome(outcome, skill, _sr.auto_grant_if_enabled(drive_root, skill))
     return outcome
 
@@ -157,13 +148,13 @@ def review_skill_owner_attest(ctx: Any, skill_name: str):
         else find_skill(drive_root, skill_name)
     )
     if skill is None:
-        return _sr.SkillReviewOutcome(
-            skill_name=skill_name, status=_sr.STATUS_PENDING,
+        return _sr.unsent_review_outcome(
+            skill_name=skill_name,
             error=f"Skill {skill_name!r} not found in the external skills checkout",
         )
     if skill.load_error:
-        return _sr.SkillReviewOutcome(
-            skill_name=skill_name, status=_sr.STATUS_PENDING,
+        return _sr.unsent_review_outcome(
+            skill_name=skill_name,
             error=f"Skill manifest could not be parsed: {skill.load_error}",
         )
     # Every origin is attestable (built-in, hub, ClawHub, local, made here): the owner
@@ -176,8 +167,8 @@ def review_skill_owner_attest(ctx: Any, skill_name: str):
             manifest_scripts=skill.manifest.scripts,
         )
     except SkillPayloadUnreadable as exc:
-        return _sr.SkillReviewOutcome(
-            skill_name=skill.name, status=_sr.STATUS_PENDING,
+        return _sr.unsent_review_outcome(
+            skill_name=skill.name,
             error=f"Skill payload {exc.relpath!r} is unreadable; cannot owner-attest a partial hash.",
         )
     return run_owner_attestation(ctx, drive_root, skill, content_hash)

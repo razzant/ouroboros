@@ -756,6 +756,8 @@ test('Costs tables say what they group by: provider, a model over every provider
     assert.equal(breakdownRowName('cost-by-model-cat', 'other'), 'No current role');
     assert.equal(breakdownRowName('cost-by-model-cat', 'main'), 'Main');
     assert.equal(breakdownRowName('cost-by-model-cat', 'unattributed'), 'unattributed');
+    assert.equal(breakdownRowName('cost-by-task-cat', 'commit_review_review'), 'Code review');
+    assert.equal(breakdownRowName('cost-by-task-cat', 'result_review_review'), 'Result review');
     assert.equal(breakdownRowName('cost-by-model', 'anthropic/claude-opus-5.5'), 'anthropic/claude-opus-5.5');
 });
 

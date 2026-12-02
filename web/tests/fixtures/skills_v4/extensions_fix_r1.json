@@ -118,7 +118,7 @@
       "skill_review": {
         "current": {
           "lifecycle_status": "running",
-          "content_hash": "h-wh",
+          "content_hash": "f61d8564d92fada803e0b87c59310fd0176708c6d3c3f08335eb9b7793e979c1",
           "started_at": "2026-10-17T14:58:00Z"
         },
         "history": []

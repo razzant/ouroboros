@@ -30,7 +30,7 @@ from ouroboros.transport_custody import (  # noqa: F401 -- the names this module
     provider_reported_cost_only, routing_admits_any_endpoint, sealed_provider_routing, submitted_processing_mode,
 )
 from ouroboros.provider_connections import (
-    connection_dispatch_account, connection_rows, connection_values, settings_snapshot,
+    connection_dispatch_account, connection_rows, connection_values, require_connection_credential, settings_snapshot,
 )
 from ouroboros.provider_models import (
     ACTIVE_MODEL_SETTING_KEYS,
@@ -123,13 +123,14 @@ def _resolver_route(model: str) -> RouteParts:
 
 
 def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
-                   api_key_override: Optional[str] = None) -> Dict[str, Any]:
+                   api_key_override: Optional[str] = None, require_configured: bool = False) -> Dict[str, Any]:
     """The provider target for ``model``: provider, endpoint, credential and headers.
 
     The route names its connection (``provider_models.parse_model_route``); the
     built-in one reads its kind's flat settings, a named one its row, through the
     same per-kind branch (``provider_connections.connection_values``, which refuses
-    an unknown, disabled or mismatched connection). ``settings`` is a request-local
+    an unknown, disabled or mismatched connection). ``require_configured`` also checks a built-in
+    connection's configured credential or endpoint, using the same settings snapshot. ``settings`` is a request-local
     mapping; without it the runtime view is read. Building a target builds no client.
     A runtime read of one saved document, with no override, also names the saved
     connection it read when the settings writer's record names that document
@@ -149,12 +150,14 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     if provider == "claudexor" and route.valid:
         if route.connection:  # a remote engine is refused here as an unknown or disabled API connection is
             from ouroboros.provider_connections import unavailable
-            from ouroboros.remote_engines import engine_connection_rows
+            from ouroboros.remote_engines import engine_connection, engine_connection_rows
 
-            row = next((item for item in engine_connection_rows(settings if explicit_settings else None)
-                        if item.get("name") == route.connection), None)
-            if row is None or row.get("enabled", True) is False:
-                raise unavailable(route, "missing" if row is None else "disabled")
+            if require_configured:
+                engine_connection(route.connection, settings)
+            else:
+                row = next((item for item in engine_connection_rows(settings) if item.get("name") == route.connection), None)
+                if row is None or row.get("enabled", True) is False:
+                    raise unavailable(route, "missing" if row is None else "disabled")
         source, native_model = parse_claudexor_model(model)
         return {
             "capability_route": {"provider": provider, "model": model, "base_url": "",
@@ -170,15 +173,18 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     # Only the runtime view of a saved document names a connection; a mapping or an override may hold any key.
     overridden = explicit_settings or api_key_override is not None
     witnessed = None if overridden else settings_snapshot()
+    if provider == "openrouter" and not route.connection and not explicit_settings and api_key_override is not None:
+        snapshot["OPENROUTER_API_KEY"] = api_key_override
     get = connection_values(route, configured, connection_rows(configured(CONNECTIONS_KEY, None)))
     if provider == "anthropic":
         resolved_model = normalize_anthropic_model_id(resolved_model)
     usage_model = (f"{provider}@{route.connection}::{resolved_model}" if route.connection
                    else _ProviderRoutingMixin._qualified_model_name(provider, resolved_model))
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
-            **_kind_target(provider, get, route.connection, configured,
-                           api_key_override=None if explicit_settings else api_key_override),
+            **_kind_target(provider, get, route.connection, configured),
             "connection": route.connection}
+    if require_configured and not route.connection:
+        require_connection_credential(route, configured, ())
     from ouroboros.provider_models import capability_base_url
 
     # Preserve existing capability keys (including fixed-provider empty endpoints
@@ -256,8 +262,7 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
     return http_client, headers
 
 
-def _kind_target(provider: str, get: Any, connection: str, configured: Any, *,
-                 api_key_override: Optional[str]) -> Dict[str, Any]:
+def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> Dict[str, Any]:
     """One kind's transport facts from its connection's fields (``get``)."""
     if provider == "openai":
         # The connection's own API (``api_surface``): a never-chosen one keeps Chat Completions; an unreadable
@@ -337,7 +342,7 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any, *,
                    if attributed or private_host(base_url) or is_go_chat_route(provider, base_url) else {}),
                 **_DIRECT_LANE}
     return {
-        "api_key": get("api_key", "") if connection or api_key_override is None else api_key_override,
+        "api_key": get("api_key", ""),
         **openrouter_transport(openrouter_connection_base_url(connection)),
         "provider_routing": get("provider_routing", None) if connection else None,
     }

@@ -150,6 +150,7 @@ def review_executions_from_actor_usage(actors: Any) -> List[Dict[str, str]]:
 _SURFACE_LABELS = {
     "plan_review": "Plan reviewer", "task_acceptance": "Acceptance reviewer",
     "multi_model_review": "Commit reviewer", "triad": "Commit reviewer",
+    "commit_review": "Commit reviewer", "result_review": "Result reviewer",
     "commit_gate": "Commit reviewer", "scope_review": "Scope reviewer",
     "skill_review": "Skill reviewer", "advisory_review": "Preflight reviewer",
     "deep_self_review": "Deep-review reviewer",

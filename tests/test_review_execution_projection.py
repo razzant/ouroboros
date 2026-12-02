@@ -150,9 +150,9 @@ def test_skill_reuse_never_claims_a_new_physical_execution(tmp_path):
 
 
 def test_skill_ui_projection_revalidates_the_public_execution_wire():
-    from ouroboros import skill_review_runner
+    from ouroboros.skill_review_history import review_ui_row
 
-    row = skill_review_runner._review_ui_row({
+    row = review_ui_row({
         "status": "completed",
         "executions": [{
             "kind": "harness", "harness_id": "codex", "model": "gpt-5.6-sol",

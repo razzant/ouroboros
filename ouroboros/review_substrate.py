@@ -379,7 +379,7 @@ class ReviewCoordinator:
             self.usage_ctx,
             drive_root=self.drive_root,
             task_id=task_id,
-            surface=request.surface,
+            surface=request.reporting_surface,
             continuing=bool(getattr(self.usage_ctx, "_review_receptive_continuation", False)),
             review_meta=review_meta,
             review_wave_id=resolve_review_wave(request, review_meta, base_scope.review_wave_id),

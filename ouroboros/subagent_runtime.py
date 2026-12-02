@@ -248,7 +248,7 @@ def _api_review_cost_hint(slot: Any, category: str = "", unit: str = "review") -
     subscription uses a seat and a local route costs no API money, as Settings → Agents says."""
     from ouroboros.config import resolve_data_dir
     from ouroboros.provider_models import provider_for_model, review_model_uses_local
-    from ouroboros.review_price import REVIEW_USAGE_CATEGORY, review_price, review_price_text
+    from ouroboros.review_price import review_row_price_text
 
     model = str(getattr(slot, "model", "") or "")
     if provider_for_model(model) == "claudexor":
@@ -256,7 +256,7 @@ def _api_review_cost_hint(slot: Any, category: str = "", unit: str = "review") -
     if review_model_uses_local(model):
         return LOCAL_ROUTE_COST_HINT
     row_id = str(getattr(slot, "subagent_id", "") or getattr(slot, "slot_id", "") or "")
-    return review_price_text(review_price(resolve_data_dir(), row_id, model, category=category or REVIEW_USAGE_CATEGORY), unit)
+    return review_row_price_text(resolve_data_dir(), row_id, model, category=category, unit=unit)
 
 
 # The wizard's summary prints the same sentence (``subagents_settings.js`` ``PACKET_ONLY_POOL_WARNING``).

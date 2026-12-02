@@ -157,6 +157,10 @@ def select_effective_skill_location(
     return selected, source
 
 
+class MissingSkillPayload(ValueError):
+    """No installed payload exists at the requested skill selector."""
+
+
 def resolve_skill_payload_base(
     ctx: object,
     *,
@@ -167,6 +171,7 @@ def resolve_skill_payload_base(
     location: str,
     skill_name: str,
     allow_missing: bool = False,
+    review_reference_only: bool = False,
 ) -> tuple[pathlib.Path, str, str]:
     """Resolve one Tool API selector to its physical payload root."""
     from ouroboros.contracts.task_constraint import normalize_task_constraint
@@ -204,6 +209,14 @@ def resolve_skill_payload_base(
         and not native_read_allowed
     ):
         raise ValueError(f"profile={profile} cannot select skill location={requested}")
+    if review_reference_only and operation == "review":
+        from ouroboros.contracts.skill_payload_policy import skill_state_dir_path
+
+        if constraint and constraint.has_selected_skill:
+            resolve_constrained_payload_path(drive_root, constraint, ".")
+            if canonical_name != constraint.skill_name:
+                raise ValueError("SKILL_REDIRECT_BLOCKED: this task selected a different skill payload")
+        return skill_state_dir_path(drive_root, canonical_name), "review_history", canonical_name
     selected, source = select_effective_skill_location(
         drive_root,
         name=canonical_name,
@@ -233,9 +246,9 @@ def resolve_skill_payload_base(
             raise ValueError("installed native skills are read/review only; edit their seed via root=system_repo")
         return selected.skill_dir.resolve(strict=False), source, selected.name
     if constraint and constraint.has_selected_skill:
-        raise ValueError("SKILL_REDIRECT_BLOCKED: the selected installed skill payload was not found")
+        raise MissingSkillPayload("SKILL_REDIRECT_BLOCKED: the selected installed skill payload was not found")
     if not requested and operation == "review":
-        raise ValueError(f"skill {canonical_name!r} was not found")
+        raise MissingSkillPayload(f"skill {canonical_name!r} was not found")
     if requested == "native" and operation in {"write", "edit", "shell"}:
         raise ValueError("installed native skills are read/review only; edit their seed via root=system_repo")
     if (

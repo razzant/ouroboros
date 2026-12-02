@@ -1,4 +1,4 @@
-"""Tolerant reader of the append-only ``review_history.jsonl`` an earlier version wrote.
+"""Addressed skill tool receipts and the append-only ``review_history.jsonl`` an earlier version wrote.
 
 Rows were appended per lifecycle terminal (one per ``job_id``) until the skill review joined the
 shared review mechanism (owner, 21.10): since then a skill review's durable record is the review
@@ -10,17 +10,63 @@ derived at read time (``normalize_history``). Rows are never rewritten.
 
 from __future__ import annotations
 
+import hashlib
 import pathlib
 from typing import Any, Dict, Iterator, List, Optional
 
-from ouroboros.utils import iter_jsonl_objects, sanitize_tool_result_for_log
+from ouroboros.utils import iter_jsonl_objects, sanitize_tool_result_for_log, update_json_locked
 
 _DETAIL_LOOKUP_MAX_BYTES = 4 * 1024 * 1024
 _DETAIL_LOOKUP_MAX_RECORDS = 128
 
 
+_UI_REVIEW_FIELDS = (
+    "ts", "status", "review_status", "job_status", "lifecycle_status",
+    "content_hash", "job_id", "record_id", "group_id", "review_round", "snapshot_attempt",
+    "snapshot_revised", "task_id", "root_task_id", "origin_task_id",
+    "origin_root_task_id", "presentation_owner_task_id", "chat_id", "source",
+    "terminal_reason", "started_at", "finished_at", "executions", "panel", "continuable_seats",
+    "last_heartbeat_at", "progress", "dispatch_refusal_code", "dispatch_refusal_settings",
+)
+
+
+def review_ui_row(value: Dict[str, Any]) -> Dict[str, Any]:
+    from ouroboros.review_execution_projection import normalize_review_executions
+
+    row = {key: value[key] for key in _UI_REVIEW_FIELDS if key in value}
+    if "executions" in row:
+        row["executions"] = normalize_review_executions(row["executions"])
+    return row
+
+
 def review_history_path(drive_root: pathlib.Path, skill_name: str) -> pathlib.Path:
     return pathlib.Path(drive_root) / "state" / "skills" / skill_name / "review_history.jsonl"
+
+
+def job_receipt_path(drive_root: pathlib.Path, job_id: str) -> pathlib.Path:
+    from ouroboros.review_ledger import ledger_dir
+
+    # A receipt belongs to the host, outside the state directory handed to skill code.
+    key = hashlib.sha256(job_id.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return ledger_dir(drive_root) / "skill_jobs" / (key + ".json")
+
+
+def retain_job_receipt(drive_root: pathlib.Path, job: Dict[str, Any], *, issued_reuse: bool = False) -> None:
+    """Retain the wave pointer or the job's own result. Only its live tool invocation can issue a reuse."""
+    if job.get("source") != "tool" or not all(job.get(k) for k in ("job_id", "task_id", "content_hash")):
+        return
+    if not job.get("finished_at") and not job.get("record_id"):
+        return
+    fields = ("job_id", "task_id", "skill", "content_hash", "record_id", "status", "finished_at")
+    if not job.get("record_id"):
+        fields += ("review_status", "terminal_reason", "findings")
+    receipt = {k: job[k] for k in fields if k in job}
+    if issued_reuse:
+        receipt["reuse_recipient"] = job["task_id"]
+    def keep(previous):
+        # A checkpoint may be restored or replaced. It cannot mint or rewrite a recipient's grant.
+        return None if previous.get("reuse_recipient") or previous == receipt else receipt
+    update_json_locked(job_receipt_path(drive_root, job["job_id"]), keep, strict_existing_dict=True)
 
 
 def _ordinal(value: Any, default: int = 0) -> int:
@@ -162,10 +208,13 @@ def _ledger_review_detail(drive_root: pathlib.Path, skill_name: str, job_id: str
     return None
 
 
-def _render_ledger_review_detail(skill_name: str, record: Dict[str, Any]) -> Dict[str, Any]:
+def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, record: Dict[str, Any]) -> Dict[str, Any]:
     """One skill record rendered as the chat card's detail: the findings grouped by seat, the seats that did
     not answer, the gate's status of the verdict and the wave's accounting (paid, reused, cost). This owner
     projection is redacted; the record and the tool's return keep the reviewers' text."""
+    from ouroboros.cost_projection import usd_text
+    from ouroboros.review_price import skill_result_usage
+    from ouroboros.review_state import load_state
     from ouroboros.skill_review import render_skill_review_block
     from ouroboros.tools.review_change import review_result
     from ouroboros.tools.review_skill import legacy_actor_records, outcome_status, reviewer_models
@@ -176,21 +225,27 @@ def _render_ledger_review_detail(skill_name: str, record: Dict[str, Any]) -> Dic
     degraded = [{"model_id": a["model_id"], "status": a["status"],
                  "raw_text": "(raw reviewer output withheld from chat; retained with the review record)"}
                 for a in actors if a["status"] != "responded"]
+    usage = skill_result_usage(drive_root, skill_name, result)
     outcome = {"skill": skill_name, "status": status, "content_hash": str((record.get("subject") or {}).get("tree_sha") or ""),
+               "cost_usd": usage.get("cost_usd"), "total_tokens": usage.get("total_tokens"),
                "findings": [{**f, "model": f.get("model") or f.get("seat_id")} for f in findings],
                "reviewer_models": reviewer_models(result), "raw_actor_records": degraded, "error": reason,
                "record_id": str(record.get("record_id") or ""), "panel": dict(record.get("panel") or {})}
     markdown = sanitize_tool_result_for_log(render_skill_review_block(outcome))
-    cost = dict(record.get("cost") or {})
     accounting = []
     if record.get("dispatch_refusal"):
         accounting.append("no panel was dispatched: " + str((record.get("dispatch_refusal") or {}).get("kind") or "refused"))
-    else:
+    elif (any(row.get("status") == "responded" for row in record.get("rows") or [])
+          or any(row.paid and row.review_record_id == record["record_id"] for row in
+                 load_state(drive_root).filter_attempts(tool_name="review_skill", task_id=record.get("task_id")))):
         accounting.append("paid panel dispatch (counts toward Max Review Cycles)")
-    accounting.append(f"cost ${float(cost.get('usd') or 0.0):.4f}" + (" (some seats unknown)" if cost.get("unknown") else ""))
+    subtotal = usage.get("priced_usd")
+    if subtotal is not None:
+        accounting.append(f"{usd_text(subtotal)} for the priced calls")
     if (record.get("fingerprints") or {}).get("review_contract"):
         accounting.append(f"review contract {str(record['fingerprints']['review_contract'])[:12]}…")
-    markdown += "\n\n_Review accounting: " + "; ".join(accounting) + "._"
+    if accounting:
+        markdown += "\n\n_Review accounting: " + "; ".join(accounting) + "._"
     return {"markdown": markdown, "status": status, "content_hash": outcome["content_hash"],
             "job_status": "completed" if record.get("state") == "settled" else "running"}
 
@@ -218,7 +273,7 @@ def review_history_detail(
     if recorded is not None:
         if task_id and not _task_owns_review(recorded, task_id, skill_name):
             return {"error": "Review does not belong to this task.", "status_code": 404}
-        return _render_ledger_review_detail(skill_name, recorded)
+        return _render_ledger_review_detail(drive_root, skill_name, recorded)
     record, lookup_status = find_history_job_bounded(
         drive_root, skill_name, job_id,
     )

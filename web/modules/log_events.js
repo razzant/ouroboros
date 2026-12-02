@@ -1071,7 +1071,9 @@ function summarizeChatLiveEventView(evt, known) {
     if (evt.lifecycle && typeof evt.lifecycle === 'object') {
         const lifecycle = evt.lifecycle;
         const status = String(lifecycle.status || '').toLowerCase();
-        const stale = Boolean(lifecycle.stale);
+        // Earlier review notices marked long runs stale by age alone.
+        const stale = Boolean(lifecycle.stale) && (lifecycle.kind !== 'review'
+            || ['heartbeat_stale', 'owner_process_exited'].includes(lifecycle.stale_reason));
         const phase = status === 'succeeded' ? 'done'
             : status === 'cancelled' ? 'cancelled'
                 : REVIEW_LIFECYCLE_ERROR_STATUSES.has(status) ? 'lifecycle_error'
@@ -1081,7 +1083,7 @@ function summarizeChatLiveEventView(evt, known) {
         const target = lifecycle.target ? `\`${lifecycle.target}\`` : 'skill';
         const headline = progressText.preview || `Skill ${lifecycle.kind || 'operation'}: ${target} — ${label}`;
         const details = noticeBody(evt).fullBody || '', body = stale  // a notice's raw facts open from the row, not its line
-            ? (lifecycle.recovery_hint || 'Lifecycle work is still running; restart may be required.')
+            ? (lifecycle.recovery_hint || 'Progress stopped updating. Check the job details.')
             : details ? '' : (lifecycle.error || lifecycle.message || '');
         return chatView({
             phase,

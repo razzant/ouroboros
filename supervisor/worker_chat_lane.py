@@ -186,11 +186,18 @@ def bind_worker_bus(out_q: Any) -> None:
     _WORKER_BUS = out_q
 
 
+def forward_worker_event(event: dict) -> bool:
+    """Hand a server-delivered event to this pooled worker's supervisor."""
+    if _WORKER_BUS is None:
+        return False
+    _WORKER_BUS.put(event)
+    return True
+
+
 def _broadcast_task_named(msg: dict) -> None:
     """Bridge broadcast callback for admission naming (kept tiny + fail-soft); in a worker, a frame."""
     try:
-        if _WORKER_BUS is not None:
-            _WORKER_BUS.put(dict(msg))
+        if forward_worker_event(dict(msg)):
             return
         from supervisor.message_bus import try_get_bridge
 

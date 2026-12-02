@@ -374,6 +374,25 @@ class ReviewRequest:
     # Frozen once before fanout for independent writable checking copies.
     checking_source: Dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def reporting_surface(self) -> str:
+        """The subject named in spending and progress. Physical custody keeps its original surface."""
+        if self.surface == "multi_model_review":
+            return panel_reporting_surface(self.policy.get("parts"))
+        return self.surface
+
+
+def panel_reporting_surface(parts: Any) -> str:
+    """Classify only a panel whose assigned questions identify the subject."""
+    parts = set(parts or ())
+    if parts == {"skill"}:
+        return "skill_review"
+    if parts == {"result"}:
+        return "result_review"
+    if parts and parts <= {"change", "coupling"}:
+        return "commit_review"
+    return "multi_model_review"
+
 
 def new_review_wave_id() -> str:
     """A fresh review round id, for a review that names no wave and has no paid-cycle key."""

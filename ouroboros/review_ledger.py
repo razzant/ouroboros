@@ -27,6 +27,7 @@ which of its findings are critical before the verdict is read.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -56,9 +57,6 @@ AGGREGATE_VERDICTS = frozenset({VERDICT_PASS, VERDICT_FAIL, VERDICT_NOT_PERFORME
 QUESTION_NOT_PERFORMED, QUESTION_UNANSWERED = "not_performed", "unanswered"
 PART_CHANGE, PART_COUPLING, PART_RESULT, PART_SKILL = "change", "coupling", "result", "skill"
 PARTS = (PART_CHANGE, PART_COUPLING)  # a change wave's two questions
-# A single-question wave asks ONE question of every seat and never the change or coupling
-# question: a result wave (``review_change(subject="result")``: does this task result do what
-# was asked) or a skill wave (``skill_review``: may this payload run, by the Skill Review Checklist).
 SINGLE_QUESTION_PARTS = (PART_RESULT, PART_SKILL)
 ALL_PARTS = (*PARTS, *SINGLE_QUESTION_PARTS)
 SURFACES = frozenset({"commit_gate", "change", "intention", "result", "skill", "system", "preflight"})
@@ -297,7 +295,10 @@ def _payload(record: Any) -> Dict[str, Any]:
     return payload
 
 
-def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any]) -> None:
+def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any], prior: Optional[dict] = None) -> None:
+    if payload["surface"] == "skill":
+        from ouroboros.review_price import skill_record_cost
+        payload["cost"] = skill_record_cost(drive_root, payload, prior=prior)
     write_text_atomic(path, json_dumps_utf8(payload, ensure_ascii=False, indent=2) + "\n")
     _keep_preflight_head(drive_root, payload)  # first, so a rotation cannot archive what the heads seed from
     _rotate_index_if_needed(drive_root)
@@ -305,12 +306,10 @@ def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any
 
 
 def write_record(drive_root: Any, record: Any) -> Dict[str, Any]:
-    """Write the record file atomically, then its index row. Forward-only: an existing
-    file at the same or a higher revision wins and is returned unchanged
-    (``review_projection._keep_newer_producer_facts`` precedent)."""
+    """Write the record atomically, then index it. An existing equal or newer revision wins and
+    is returned unchanged (``review_projection._keep_newer_producer_facts`` precedent)."""
     payload = _payload(record)
     path = record_path(drive_root, payload["record_id"])
-    ledger_dir(drive_root, create=True)
     with _ledger_lock(drive_root):
         existing = _read_json(path)
         if existing is not None and int(existing.get("revision") or 0) >= payload["revision"]:
@@ -333,13 +332,14 @@ def revise_record(drive_root: Any, record_id: str, mutate: Callable[[Dict[str, A
         current = _read_json(path)
         if current is None:
             return None
+        prior = copy.deepcopy(current) if current.get("surface") == "skill" else None
         try:
             updated = mutate(dict(current))
         except RecordUnchanged:
             return current
         payload = _payload(updated if isinstance(updated, dict) else current)
         payload.update(revision=int(current.get("revision") or 1) + 1, ts=utc_now_iso())
-        _write_and_index(drive_root, path, payload)
+        _write_and_index(drive_root, path, payload, prior=prior)
     return payload
 
 

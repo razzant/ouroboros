@@ -469,6 +469,12 @@ TOOL_CODE_SPECS: Mapping[str, ToolCodeSpec] = MappingProxyType(
             "warning",
             "enable or repair the MCP provider",
         ),
+        "SKILL_REVIEW_CONNECTION_UNAVAILABLE": _code_spec(
+            "unavailable", "unavailable", "warning", "check the reviewer connection under Settings › Accounts and keys, then run Review",
+        ),
+        "SKILL_REVIEW_AUTH_REQUIRED": _code_spec(
+            "unavailable", "unavailable", "warning", "add a key or sign in for the reviewer, then run Review",
+        ),
         "MCP_AUTH_REQUIRED": _code_spec(
             "unavailable",
             "unavailable",

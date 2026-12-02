@@ -41,6 +41,7 @@ from ouroboros.skill_conflicts import (
 )
 from ouroboros.skill_review_status import ACCEPTANCE_REASONS, STATUS_BLOCKERS, STATUS_PENDING, STATUS_WARNINGS, VALID_SKILL_REVIEW_STATUSES, normalize_skill_review_status, skill_review_gate, status_from_findings
 from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros._usage_response import provider_cost_value
 from ouroboros.review_records import validate_author_disposition
 from ouroboros.skill_schedule_suggestions import suggested_schedule_fields
 
@@ -76,7 +77,7 @@ class SkillReviewState:
     reviewer_models: List[str] = field(default_factory=list)
     timestamp: str = ""
     prompt_chars: int = 0
-    cost_usd: float = 0.0
+    cost_usd: Optional[float] = None
     raw_result: str = ""
     raw_actor_records: List[Dict[str, Any]] = field(default_factory=list)
     advisory_result: Dict[str, Any] = field(default_factory=dict)
@@ -95,6 +96,7 @@ class SkillReviewState:
     record_id: str = ""
     governance: Dict[str, Any] = field(default_factory=dict)
     seats: List[Dict[str, Any]] = field(default_factory=list)
+    total_tokens: Optional[int] = None
 
     def is_stale_for(self, current_hash: str) -> bool:
         return not current_hash or (self.reviewed_content_hash or self.content_hash) != current_hash
@@ -112,7 +114,8 @@ class SkillReviewState:
             "reviewer_models": list(self.reviewer_models),
             "timestamp": self.timestamp,
             "prompt_chars": int(self.prompt_chars or 0),
-            "cost_usd": float(self.cost_usd or 0.0),
+            "cost_usd": self.cost_usd,
+            "total_tokens": self.total_tokens,
             "raw_result": self.raw_result,
             "raw_actor_records": list(self.raw_actor_records),
             "panel": dict(self.panel),
@@ -576,10 +579,12 @@ def _read_review_record(
         prompt_chars = int(data.get("prompt_chars") or 0)
     except (TypeError, ValueError):
         prompt_chars = 0
-    try:
-        cost_usd = float(data.get("cost_usd") or 0.0)
-    except (TypeError, ValueError):
-        cost_usd = 0.0
+    seats = [s for s in data["seats"] if isinstance(s, dict)] if isinstance(data.get("seats"), list) else []
+    cost_usd = provider_cost_value(data.get("cost_usd"))
+    # Older projections wrote the known subtotal even when some seats had no price.
+    if "total_tokens" not in data and any(seat.get("cost_usd") is None for seat in seats):
+        cost_usd = None
+    tokens = data.get("total_tokens")
     return SkillReviewState(
         status=status,
         content_hash=str(data.get("content_hash") or ""),
@@ -587,7 +592,7 @@ def _read_review_record(
         reviewer_models=[str(m) for m in reviewers if m],
         timestamp=str(data.get("timestamp") or ""),
         prompt_chars=prompt_chars,
-        cost_usd=cost_usd,
+        cost_usd=cost_usd, total_tokens=tokens if type(tokens) is int and tokens >= 0 else None,
         raw_result=str(data.get("raw_result") or ""),
         raw_actor_records=[r for r in raw_actor_records if isinstance(r, dict)],
         advisory_result=dict(advisory_result),
@@ -597,7 +602,7 @@ def _read_review_record(
         legacy_content_hashes=[str(item) for item in (data.get("legacy_content_hashes") or []) if item][:4],
         record_id=str(data.get("record_id") or ""),
         governance=dict(data.get("governance") or {}) if isinstance(data.get("governance"), dict) else {},
-        seats=[row for row in (data.get("seats") or []) if isinstance(row, dict)],
+        seats=seats,
     )
 
 

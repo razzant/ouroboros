@@ -385,6 +385,7 @@ class _Wave:
     root_task_id: str
     record_id: str
     label: str
+    usage_wave_id: str = ""  # skill purchases, including an identical retry after no verdict
     # The open attempt row of this same round on this task that the wave collects
     # instead of paying again (review_change_custody.pending_round_attempt); None = new.
     rejoin: Any = None
@@ -393,21 +394,31 @@ class _Wave:
     execution: Dict[str, Any] = dataclasses.field(default_factory=lambda: {"status": "unobserved"})
 
 
-def _dispatched_execution(ctx: ToolContext, record_id: str, attempt: Any) -> Dict[str, Any]:
+def _rejoin_wave(ctx: ToolContext, wave: _Wave, attempt: Any) -> _Wave:
     """The original exhibit, from the ledger or the paid request if dispatch crashed
     before the ledger write. Legacy absence stays unobserved, never today's fact."""
-    from ouroboros.review_evidence import pending_commit_review_evidence
+    from ouroboros.review_evidence import pending_commit_review_evidence, pending_skill_review_origin
 
+    record_id = str(attempt.review_record_id or wave.record_id)
     try:
         record = load_record(ledger_root(ctx), record_id) or {}
     except (OSError, ValueError):
         record = {}
-    if record:
-        return dict(record.get("preflight_execution") or {"status": "unobserved"})
-    collector = SimpleNamespace(**vars(ctx))
-    collector._pending_review_attempt = attempt
-    collector._current_review_retry_key = attempt.review_retry_key
-    return pending_commit_review_evidence(collector, "preflight_execution") or {"status": "unobserved"}
+    skill = wave.request.surface == SKILL
+    usage_id = str(record.get("review_wave_id") or "") if skill else ""
+    execution = record.get("preflight_execution")
+    if not record or (skill and not usage_id):
+        collector = SimpleNamespace(**vars(ctx))
+        collector._pending_review_attempt = attempt
+        collector._current_review_retry_key = attempt.review_retry_key
+        if skill:
+            original_execution, usage_id = pending_skill_review_origin(collector)
+            if not record:
+                execution = original_execution
+        else:
+            execution = pending_commit_review_evidence(collector, "preflight_execution")
+    return dataclasses.replace(wave, rejoin=attempt, record_id=record_id, usage_wave_id=usage_id,
+                               execution=execution or {"status": "unobserved"})
 
 
 def advisers_round_key(retry_key: str, panel: ComposedPanel) -> str:
@@ -479,11 +490,12 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
     # A subject may name the root task its paid-cycle allowance belongs to ("" = the manual lane,
     # counted per content version): a skill reviewed from the Skills page is nobody's task.
     ceiling_root = getattr(frozen, "ceiling_root", None)
+    record_id = new_record_id()
     return _Wave(request=request, frozen=frozen, panel=panel, root=root, fact=fact, layer=layer, rules=rules,
                  enforcement=enforcement, contract_fp=contract_fp, rebuttal_sha=rebuttal_sha,
                  retry_key=review_retry_key(frozen, round_sha=round_sha), reuse_key=reuse_key,
                  root_task_id=str(ceiling_root if ceiling_root is not None else resolve_root_task_id(ctx) or ""),
-                 record_id=new_record_id(), label=_wave_label(request, root))
+                 record_id=record_id, label=_wave_label(request, root), usage_wave_id=record_id if request.surface == SKILL else "")
 
 
 # The shared task context's review state; the wave runs with this call's
@@ -517,16 +529,24 @@ def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[None]:
         ctx._current_review_tool_name = wave_tool_name(wave.request)
         ctx._current_review_retry_key = wave.retry_key
         ctx._current_review_record_id = wave.record_id
+        if wave.request.subject == SKILL and getattr(ctx, "_skill_review_lifecycle_job_id", ""):
+            from ouroboros.skill_review_runner import checkpoint_review_wave
+
+            checkpoint_review_wave(ctx, wave.record_id, wave.usage_wave_id, skill_name=wave.frozen.skill)
         ctx._current_review_rebuttal_sha256 = wave.rebuttal_sha
         ctx._current_review_contract_fingerprint = wave.contract_fp
         ctx._review_history, ctx._review_iteration_count, ctx._coupling_review_history = [], 0, {}
         ctx._review_dispute_history, ctx._review_dispute_input = None, None
         ctx._preflight_execution, ctx._review_since = wave.execution, wave.request.since_review
         from ouroboros import review_pause
-        if wave.rejoin is not None:
-            with review_pause.receptive_author(review_pause.rejoin_binding(ctx, wave.record_id)):
-                yield
-        else:
+        with contextlib.ExitStack() as stack:
+            if wave.usage_wave_id:
+                from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
+
+                scope = current_usage_scope() or UsageScope()
+                stack.enter_context(usage_scope(dataclasses.replace(scope, review_wave_id=wave.usage_wave_id)))
+            if wave.rejoin is not None:
+                stack.enter_context(review_pause.receptive_author(review_pause.rejoin_binding(ctx, wave.record_id)))
             yield
     finally:
         for name, value in saved.items():
@@ -648,7 +668,7 @@ def wave_facts(ctx: ToolContext, wave: _Wave, *, outcome: Dict[str, Any], forens
     task_id = str(getattr(ctx, "task_id", "") or "")
     structured = dict(forensic.get("structured") or {})
     triad_raw = list(forensic.get("triad_raw") or [])
-    refusal = outcome.get("dispatch_refusal")
+    refusal = outcome.get("dispatch_refusal") or structured.get("dispatch_refusal")
     if refusal is None and forensic.get("block_reason") in {
         "review_wave_budget_insufficient", "review_wave_billing_authority_unavailable",
     }:
@@ -663,7 +683,7 @@ def wave_facts(ctx: ToolContext, wave: _Wave, *, outcome: Dict[str, Any], forens
         mode = str(git_mod._current_runtime_mode() or "")
     return {
         "task_id": task_id, "root_task_id": wave.root_task_id,
-        "review_wave_id": resolve_review_wave(ReviewRequest(
+        "review_wave_id": wave.usage_wave_id if wave.request.surface == SKILL else resolve_review_wave(ReviewRequest(
             surface=wave.request.surface, goal=wave.request.goal or wave.label, task_id=task_id,
             retry_key=wave.retry_key), {}, ""),
         "subject": wave.frozen, "repo_dir": str(wave.root), "commit_message": wave.label,
@@ -801,6 +821,8 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     durable = settle_attempt(ctx, wave, outcome, payload, facts) is not False and durable
     result = review_result(payload, reused=False)
     result["durable"] = durable
+    if wave.request.surface == SKILL:
+        result["paid"] = bool((outcome.get("attempt") or {}).get("paid"))
     if wave.request.surface not in SINGLE_QUESTION:
         from ouroboros.review_history_view import queue_review_history_context
         queue_review_history_context(ctx, family="commit", repo_root=wave.root,
@@ -814,6 +836,12 @@ def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
 
     verdict = dict(record.get("verdict") or {})
     checklist = dict((record.get("brief") or {}).get("checklist") or {})
+    skill_usage = {}
+    if record.get("surface") == SKILL:
+        delivery = ((record.get("brief") or {}).get("skill") or {}).get("delivery") or {}
+        seats = (delivery.get("seats") or {}).values()
+        skill_usage = {"review_wave_id": record.get("review_wave_id"), "wave_cost": dict(record.get("cost") or {}),
+                      "prompt_chars": max((seat.get("brief_chars") or 0 for seat in seats if isinstance(seat, dict)), default=0)}
     return {
         "record_id": str(record.get("record_id") or ""), "state": str(record.get("state") or ""),
         "revision": record.get("revision", 1),
@@ -830,6 +858,7 @@ def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
                       "treat_as_body": bool(checklist.get("treat_as_body"))},
         "tests": dict(record.get("tests") or {"policy": "NOT_RUN", "result": "unknown"}),
         "cost": {"usd": 0.0, "unknown": False} if reused else dict(record.get("cost") or {}),
+        **skill_usage,
         "reused": reused,
         "continuable_seats": continuable_seats(record),
         "enforcement": str(record.get("enforcement") or ""),
@@ -1213,9 +1242,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                                                                         public=public_execution))
             wave = dataclasses.replace(wave, retry_key=round_key)
             if rejoin is not None:
-                record_id = str(rejoin.review_record_id or wave.record_id)
-                wave = dataclasses.replace(wave, rejoin=rejoin, record_id=record_id,
-                                           execution=_dispatched_execution(ctx, record_id, rejoin))
+                wave = _rejoin_wave(ctx, wave, rejoin)
             else:
                 prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions)
                 if prior is not None:
@@ -1241,14 +1268,8 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
 
                 kind = request.surface if request.surface in SINGLE_QUESTION else "change"
                 settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
-                left = (review_pause.watch_left_review(ctx, surface=kind, retry_key=wave.retry_key,
-                        record_id=wave.record_id, reissue="review_change(review_reference=the original reference)")
-                        if settled.get("durable") else None)
-            if settled.get("state") == "pending" and left is None:
-                # Nobody waits for these seats any more: their record settles once they finish
-                # (at the latest when this task ended), whether or not the call is re-issued.
-                review_pause.owe_unwaited_review(ctx, surface=kind, retry_key=wave.retry_key,
-                                                 record_id=str(settled.get("record_id") or wave.record_id))
+                review_pause.bind_wave_settlement(ctx, settled, surface=kind, retry_key=wave.retry_key,
+                                                  durable=settled.get("durable"), skill_lifecycle=kind == SKILL)
             return {**settled, **_allowance(ctx, wave)}
 
 

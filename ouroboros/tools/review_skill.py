@@ -728,7 +728,7 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
     from ouroboros.review_ledger import PART_SKILL
     from ouroboros.reviewer_slot_config import commit_triad_delivery, row_plan_retrieves
     from ouroboros.tools.governance_context import governance_context
-    from ouroboros.tools.review_admission import seat_vectors
+    from ouroboros.tools.review_admission import seat_vectors, skill_credential_admission
     from ouroboros.tools.review_helpers import REVIEW_PROMPT_TOKEN_BUDGET, review_drive_root
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
     from ouroboros.utils import estimate_tokens
@@ -743,8 +743,15 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
     except (OSError, ValueError) as exc:
         ctx._last_review_block_reason = "infra_failure"
         return None, f"⚠️ REVIEW_BLOCKED: the Skill Review Checklist section could not be loaded — {exc}", True
-    count = len(row_plan.get("models") or [])
-    row_plan["parts"] = [(PART_SKILL,)] * count
+    row_plan["parts"] = [(PART_SKILL,)] * len(row_plan["models"])
+    assigned_plan = row_plan
+    row_plan, withheld, refusal = skill_credential_admission(assigned_plan)
+    ctx._triad_withheld_seat_records = withheld
+    if refusal:
+        ctx._last_triad_raw_results = withheld
+        ctx._last_review_block_reason = refusal["kind"]
+        return {"row_plan": row_plan, "assigned_plan": assigned_plan, "dispatch_refusal": refusal}, refusal["message"], True
+    count = len(row_plan["models"])
     row_plan["severity_policy"] = dict(subject.severity_policy)
     data_root = review_drive_root(ctx)
     governance_root = pathlib.Path(subject.spec.governance_root)
@@ -814,7 +821,7 @@ def prepare_skill_review(ctx: Any, subject: FrozenSkillSubject, *, goal: str = "
         checking = skill_checking_source(data_root, skill, {**row_plan, "routes": routes}, subject.tree_sha) if skill else None
     return {
         "prompt": prompt, "stable_prefix_len": stable_prefix_len,
-        "models": row_plan["models"], "routes": routes, "row_plan": row_plan,
+        "models": row_plan["models"], "routes": routes, "row_plan": row_plan, "assigned_plan": assigned_plan,
         "session_task": "", "target_repo": str(governance_root),
         "task_evidence": {}, "preflight_execution": {}, "layer": SKILL_LAYER,
         "governance_manifest": governance_manifest, "governance_packet_slots": [str(slot_ids[i]) for i in packet],
@@ -862,6 +869,34 @@ def manual_lane_ceiling(ctx: Any, wave: Any) -> Optional[Dict[str, Any]]:
 
 # --- From the record to the gate's projection ---------------------------------------------------
 
+def reviewer_access_refusal(result: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Blocking access code, explanation and Settings page for the first counted refusal."""
+    if result.get("state") == "pending" or result.get("aggregate") in {"PASS", "FAIL"}:
+        return "", "", ""
+    refusal = result.get("dispatch_refusal") or {}
+    reasons = [(refusal.get("kind"), refusal.get("message"))]
+    reasons.extend((row.get("failure_code"), row.get("reported_cause")) for row in result.get("rows") or []
+                   if not row.get("additional"))
+    for code, message in reasons:
+        if str(code).startswith("remote_engine_") or code == "remote_ssh_missing":
+            message = str(message or "The reviewer’s remote engine is unavailable.")
+            if "Claudexor engines" not in message:
+                message += " Check it in Settings › Claudexor engines, then run Review."
+            return "connection_unavailable", message, "engines"
+        if code in {"auth_required", "missing_credential"}:
+            recovery = ("A reviewer needs credentials. Add an API key or sign in under "
+                        "Settings › Accounts and keys, then run Review.")
+            if refusal.get("kind") == "missing_credential" and "Accounts and keys" in str(message):
+                recovery = refusal["message"]
+            return "missing_credential", recovery, "accounts"
+        if code == "connection_unavailable":
+            reason = str(message or "")
+            if "Accounts and keys" not in reason:
+                reason = (reason + " Check the reviewer connection in Settings › Accounts and keys, then run Review.").strip()
+            return code, reason, "accounts"
+    return "", "", ""
+
+
 def outcome_status(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], str]:
     """The post-map of one wave result (``review_change.review_result``) to the gate's status: FAIL → ``blockers``;
     PASS with an assigned finding → ``warnings``, without → ``clean``; QUORUM_FAILED / NOT_PERFORMED /
@@ -876,9 +911,11 @@ def outcome_status(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], s
     aggregate, state = str(result.get("aggregate") or ""), str(result.get("state") or "")
     if state == "pending" or aggregate not in ("PASS", "FAIL"):
         refusal = result.get("dispatch_refusal") or {}
+        if reason := reviewer_access_refusal(result)[1]:
+            return STATUS_PENDING, findings, reason
         reason = (str(refusal.get("message") or "") if aggregate == "NOT_DISPATCHED" else "") or (
-            "the review is still running (an addressed message reached you, or a seat is still answering); "
-            "the same skill_review call collects it at $0" if state == "pending" else
+            "the review is still running. Read its current result at $0 with skill_review by passing the returned "
+            "reference as review_reference" if state == "pending" else
             f"no verdict was formed ({aggregate or 'unknown'}: {str(result.get('per_question') or '')})")
         return STATUS_PENDING, findings, reason
     if aggregate == "FAIL":

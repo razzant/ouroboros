@@ -281,7 +281,7 @@ def _install_one(drive_root: pathlib.Path, item_id: str, rows: List[Dict[str, An
     except Exception as exc:
         return {"status": "pending", "code": "error", "error": f"{type(exc).__name__}: {exc}"[:300]}
     if result.get("needs_review"):
-        start_review(drive_root, result["name"], repo_dir=repo_dir)
+        start_review(drive_root, result["name"], digest=result.get("digest", ""), repo_dir=repo_dir)
     return {"status": "installed", "name": result.get("name", ""), "basis": result.get("basis", "")}
 
 

@@ -590,7 +590,7 @@ def continuation_decision_state(root: Any, record: Dict[str, Any], seats: Any = 
     if not decisions:
         return set(), set()
     origin = str(record.get("task_id") or ended_owner or "")
-    retry_key = str(record.get("review_wave_id") or "")
+    retry_key = str((record.get("fingerprints") or {}).get("retry_key") or record.get("review_wave_id") or "")
     task_rows: Dict[str, Any] = {}
     holders = _known_wave_holders(origin, record, (ended_owner,))
     wave_live = wave_has_live_review_operation(root, retry_key, holders=holders, rows=task_rows)
