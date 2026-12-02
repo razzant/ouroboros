@@ -9,6 +9,7 @@ import { normalizeConnector, normalizePlace, normalizePlacesResponse, normalizeP
 import { SILENT_CARD, WAKE_FACT_WORDS } from '../modules/consciousness_words.js';
 import { inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { createLayerStack } from '../modules/layers.js';
 import { buttonsIn } from './helpers/button_html.js';
 
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
@@ -558,7 +559,35 @@ test('outside a review a held signal says it waits for the connector, and only i
     assert.doesNotMatch(strip(html), /Suggested/);
 });
 
-test('a stale disconnect is refused with drafts kept; the fresh disconnect sends the answered revision', async (t) => {
+// Disconnect asks in the shared confirmation over the sheet (owner decision 27.11.2026, #4373 item 2): the place's name in
+// the question, what stays in its explanation, Keep it first; the answer acts on the place it asked about.
+test('Disconnect asks over the sheet about the place it shows: its name, what stays, Keep it first; a cancel writes nothing', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(JSON.parse(init.body)); return { ok: true, json: async () => ({ ok: true }) }; });
+    const questions = [];
+    const sheet = openPlaceSheet(slack, { askConfirm: async (question) => { questions.push(question); return false; } });
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    await click(body, '[data-place-act="disconnect"]');
+    await settled();
+    assert.equal(questions.length, 1, 'Disconnect asks the shared question, no tray of its own');
+    const [question] = questions;
+    assert.deepEqual({ title: question.title, place: question.titleParams.place, confirm: question.confirmLabel, cancel: question.cancelLabel,
+        danger: question.danger, focusCancel: question.focusCancel, host: question.host === dialog, signal: question.signal?.aborted },
+    { title: 'Disconnect {place}?', place: dialog.querySelector('[data-place-label]').textContent, confirm: 'Disconnect', cancel: 'Keep it',
+        danger: true, focusCancel: true, host: true, signal: false }, 'the shared question, in the sheet\'s own top layer, its safe answer first');
+    assert.match(question.body, /It stops hearing and acting here\. The room's history stays\./);
+    const before = body.querySelector('[data-place-act="disconnect"]');
+    assert.equal(question.returnFocus(), before);
+    window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: { place: { ...slack } } }));  // a repaint while it asks
+    assert.notEqual(body.querySelector('[data-place-act="disconnect"]'), before);
+    assert.equal(question.returnFocus(), body.querySelector('[data-place-act="disconnect"]'), 'focus returns to the Disconnect now shown');
+    assert.deepEqual([requests, sheet.closed, questions.length], [[], false, 1], 'Keep it writes nothing');
+});
+
+test('the answer acts on the place it asked about: a change while it asked, or the server\'s conflict, asks again; drafts stay', async (t) => {
     const { document, routes } = sheetDom(t);
     const requests = [];
     routes.set('/api/places/slack-acme', (_url, init) => {
@@ -566,20 +595,165 @@ test('a stale disconnect is refused with drafts kept; the fresh disconnect sends
         return requests.length === 1 ? { ok: false, status: 409, json: async () => ({ code: 'place_revision_conflict', place: { ...FIXTURE.places.places[0], revision: 12 } }) }
             : { ok: true, json: async () => ({ ok: true }) };
     });
-    const sheet = openPlaceSheet(slack);
+    const asked = [];
+    const sheet = openPlaceSheet(slack, { askConfirm: async () => {
+        asked.push({ revision: sheet.place.revision, seen: body.textContent, note: body.querySelector('[data-place-draft="note"]').textContent });
+        // While the first question is open another client changes the place: the answer is about the place as it was.
+        if (asked.length === 1) window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: { place: { ...slack, revision: 7 } } }));
+        return true;
+    } });
     t.after(() => sheet.close());
     const body = document.body.querySelector('[data-place-body]');
     await input(body, 'note', 'Still here');
     await click(body, '[data-place-act="disconnect"]');
-    await click(body, '[data-place-act="disconnect-yes"]');
-    assert.equal(sheet.closed, false);
-    assert.equal(body.querySelector('[data-place-draft="note"]').textContent, 'Still here');
-    assert.match(body.textContent, /Changed elsewhere/);
-    await click(body, '[data-place-act="disconnect"]');
-    await click(body, '[data-place-act="disconnect-yes"]');
+    for (let round = 0; round < 12 && !sheet.closed; round += 1) await settled();
     assert.equal(sheet.closed, true);
-    assert.deepEqual(requests.map(({ body }) => body), [{ expected_revision: 4 }, { expected_revision: 12 }]);
+    assert.deepEqual(asked.map(({ revision }) => revision), [4, 7, 12], 'asked again about the place as it stood after each change');
+    assert.deepEqual(requests.map(({ body }) => body), [{ expected_revision: 7 }, { expected_revision: 12 }], 'never a write on an answer about another revision');
     assert.ok(requests.every((request) => request.method === 'DELETE' && request.headers['Content-Type'] === 'application/json'));
+    assert.match(asked[2].seen, /Changed elsewhere/, 'the conflict is shown under the question it asks again');
+    assert.equal(asked[2].note, 'Still here', 'drafts are kept');
+});
+
+// The question asked again (a change while it asked, or the server's conflict) says why in its own words, which are what
+// the person reads: the warning the sheet repaints lies under it, inert, maybe scrolled away (review A4, N2). Keep it keeps
+// the first focus.
+test('a question asked again says in its own words that the place changed and nothing was disconnected', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        return { ok: false, status: 409, json: async () => ({ code: 'place_revision_conflict', place: { ...FIXTURE.places.places[0], revision: 12 } }) };
+    });
+    const sheet = openPlaceSheet(slack);
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    const words = () => dialog.querySelector('[role="dialog"]')?.querySelector('[data-confirm-body]')?.textContent ?? null;
+    const answer = async (selector) => {
+        const question = dialog.querySelector('[role="dialog"]');
+        await question.parentElement.fire('click', { target: question.querySelector(selector) });
+        for (let round = 0; round < 6; round += 1) await settled();
+    };
+    const why = /^This place changed elsewhere while you were deciding; nothing was disconnected\.\nIt stops hearing and acting here\. The room(&#39;|')s history stays\.$/;
+    await click(body, '[data-place-act="disconnect"]');
+    assert.match(words(), /^It stops hearing and acting here\./, 'the first question says what Disconnect does');
+    assert.doesNotMatch(words(), /changed/);
+    window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: { place: { ...slack, revision: 7 } } }));  // a change while it asks
+    await answer('[data-confirm-ok]');
+    assert.deepEqual(requests, [], 'nothing is written on an answer about another revision');
+    assert.match(words(), why, 'asked again about the place as it stands, the question says why');
+    assert.equal(document.activeElement, dialog.querySelector('[data-confirm-cancel]'), 'Keep it keeps the first focus');
+    await answer('[data-confirm-ok]');
+    assert.deepEqual(requests, [{ expected_revision: 7 }]);
+    assert.match(words(), why, 'the server refused it as changed: asked again, saying why');
+    assert.equal(document.activeElement, dialog.querySelector('[data-confirm-cancel]'));
+    await answer('[data-confirm-cancel]');
+    assert.deepEqual([dialog.querySelector('[role="dialog"]'), sheet.closed, requests.length], [null, false, 1]);
+});
+
+// A place removed while Disconnect asks (another client's Disconnect, or this window's earlier one answered at last) ends the
+// question as a cancel: its Keep it and Disconnect could do nothing more, and the focus goes to the sheet's Close, since
+// Disconnect left with the place (review A5, N4). An answer that arrives anyway writes nothing.
+test('a place removed while Disconnect asks ends the question as a cancel, the focus on the sheet\'s Close', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(init); return { ok: true, json: async () => ({ ok: true }) }; });
+    const removed = () => window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: { removed: true, placeId: slack.id } }));
+    const sheet = openPlaceSheet(slack);
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    await click(body, '[data-place-act="disconnect"]');
+    assert.ok(dialog.querySelector('[role="dialog"]'));
+    removed();
+    await settled();
+    assert.equal(dialog.querySelector('[role="dialog"]'), null, 'the question ends with its place');
+    assert.match(body.textContent, /This place is disconnected\./);
+    assert.deepEqual([sheet.closed, requests], [false, []], 'the sheet stays to say so; nothing is written');
+    assert.equal(document.activeElement, dialog.querySelector('[data-place-close]'), 'the focus is on the sheet\'s Close');
+    sheet.close();
+    let answer = null;
+    const held = openPlaceSheet(slack, { askConfirm: () => new Promise((resolve) => { answer = resolve; }) });
+    t.after(() => held.close());
+    await click(document.body.querySelector('dialog').querySelector('[data-place-body]'), '[data-place-act="disconnect"]');
+    removed();
+    answer(true);
+    for (let round = 0; round < 4; round += 1) await settled();
+    assert.deepEqual(requests, [], 'a yes about a place gone writes nothing');
+});
+
+// An answer that arrives after the sheet has closed (its question held open by its caller, the signal ignored) writes
+// nothing, whatever it says (review A6): the check after the answer, not only the question's own end with its sheet.
+test('a yes that arrives after the sheet has closed writes nothing', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(init); return { ok: true, json: async () => ({ ok: true }) }; });
+    let answer = null;
+    const sheet = openPlaceSheet(slack, { askConfirm: () => new Promise((resolve) => { answer = resolve; }) });
+    await click(document.body.querySelector('dialog').querySelector('[data-place-body]'), '[data-place-act="disconnect"]');
+    assert.equal(typeof answer, 'function', 'the question is asked, and held');
+    sheet.close();
+    answer(true);
+    for (let round = 0; round < 4; round += 1) await settled();
+    assert.deepEqual(requests, [], 'a yes for a sheet that is gone writes nothing');
+});
+
+// The real shared confirmation (confirm_dialog.js) on this bookkeeping DOM: where it mounts, what it holds inert, where focus
+// goes. Real stacking under a native modal is the browser test's (tests/test_circle_model_browser.py).
+test('the question is the shared confirmation inside the sheet: the sheet inert meanwhile, Keep it back to Disconnect, a closed sheet ends it', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(JSON.parse(init.body)); return { ok: true, json: async () => ({ ok: true }) }; });
+    const sheet = openPlaceSheet(slack);
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    const panel = dialog.querySelector('.document-reader-panel');
+    await click(body, '[data-place-act="disconnect"]');
+    const question = dialog.querySelector('[role="dialog"]');
+    assert.equal(question?.parentElement?.parentElement, dialog, 'it opens inside the sheet\'s own modal');
+    assert.equal(panel.inert, true, 'the sheet under it is inert');
+    assert.equal(document.activeElement, question.querySelector('[data-confirm-cancel]'));
+    assert.deepEqual([question.querySelector('[data-confirm-cancel]').textContent, question.querySelector('[data-confirm-ok]').textContent], ['Keep it', 'Disconnect']);
+    assert.equal(question.querySelector('h3').textContent, `Disconnect ${dialog.querySelector('[data-place-label]').textContent}?`);
+    assert.equal(body.querySelector('.place-disconnect-confirm'), null, 'no tray at the sheet\'s foot');
+    await question.parentElement.fire('click', { target: question.querySelector('[data-confirm-cancel]') });
+    await settled();
+    assert.deepEqual([requests, panel.inert, dialog.querySelector('[role="dialog"]')], [[], false, null], 'Keep it writes nothing');
+    assert.equal(document.activeElement, body.querySelector('[data-place-act="disconnect"]'), 'focus is back on Disconnect');
+    await click(body, '[data-place-act="disconnect"]');
+    assert.ok(dialog.querySelector('[role="dialog"]'));
+    sheet.close();  // the sheet goes while it asks
+    for (let round = 0; round < 4; round += 1) await settled();
+    assert.deepEqual(requests, [], 'nothing is written for a sheet that is gone');
+    assert.equal(document.body.querySelector('[role="dialog"]'), null, 'the question ended with its sheet');
+});
+
+// Opened from Circles in Telegram's fullscreen, the sheet left Telegram nothing to go Back from: it showed Close (review
+// A1). The open sheet is a layer of the shell's stack and the question over it one more, whatever page opened it: Back
+// takes the question, then the sheet, and the stack is empty again.
+test('the open sheet and the question over it are layers of the shell\'s stack: Back takes the question, then the sheet', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(init); return { ok: true, json: async () => ({ ok: true }) }; });
+    const layers = createLayerStack({ win: null, doc: null });
+    t.after(() => layers.destroy());
+    const sheet = openPlaceSheet(slack, { layers });
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === dialog], [1, true], 'the open sheet is a layer');
+    await click(body, '[data-place-act="disconnect"]');
+    const question = dialog.querySelector('[role="dialog"]');
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === question], [2, true], 'the question over it is one more, on top');
+    layers.back('host-back');
+    await settled();
+    assert.deepEqual([dialog.querySelector('[role="dialog"]'), sheet.closed, layers.size(), requests], [null, false, 1, []],
+        'the first Back closes the question alone and writes nothing');
+    assert.equal(document.activeElement, body.querySelector('[data-place-act="disconnect"]'), 'focus is back on Disconnect');
+    layers.back('host-back');
+    assert.deepEqual([sheet.closed, layers.size()], [true, 0], 'the next closes the sheet, and nothing is left to go Back from');
 });
 
 test('a non-conflict refusal keeps the current record and shows its reason', async (t) => {
@@ -836,7 +1010,7 @@ test('notes keep their authors: the owner\'s in the owner\'s voice, Ouroboros\'s
     assert.match(html, /the Safety Supervisor treats yours as your instructions/);
 });
 
-test('working folder is an address; the model lives under More; Disconnect asks in place', () => {
+test('working folder is an address; the model lives under More; Disconnect is the foot\'s own command, with no tray', () => {
     const html = placeSheetBodyHtml(slack);
     assert.match(html, /data-place-draft="folder" value="~\/work\/acme"/);
     assert.match(html, /An address, not a fence: work for this place starts here\./);
@@ -844,10 +1018,10 @@ test('working folder is an address; the model lives under More; Disconnect asks 
     assert.match(placeSheetBodyHtml(mail), /data-place-draft="model"[^>]*value="anthropic\/claude-sonnet-5\.5"/);
     assert.match(html, /data-place-act="open-connector">Open connector page</);
     assert.match(html, /data-place-act="disconnect">Disconnect</);
+    // The question is the shared confirmation now (the test above); the foot never turns into a tray of its own.
     const asking = placeSheetBodyHtml(slack, { confirmDisconnect: true });
-    assert.match(strip(asking), /Disconnect Slack · Acme \? It stops hearing and acting here; the room's history stays\./);
-    assert.match(asking, /data-i18n-authored>Slack · Acme<\/span>/);
-    assert.match(asking, /data-place-act="disconnect-yes">Disconnect</);
+    assert.doesNotMatch(asking, /place-disconnect-confirm|disconnect-yes|disconnect-no|Keep it/);
+    assert.match(asking, /data-place-act="disconnect">Disconnect</);
 });
 
 test('each press asks for exactly one contract change, never a guess', () => {

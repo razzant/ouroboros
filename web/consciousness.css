@@ -337,7 +337,6 @@ a.btn.place-connect-link { display: inline-flex; align-items: center; text-decor
 .place-field-row .ui-control { flex: 1 1 auto; min-width: 0; }
 .place-field-row .ui-model-chooser { flex: 1 1 auto; min-width: 0; }
 .place-field-row .btn { flex: 0 0 auto; }
-.place-disconnect-confirm { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-radius: var(--radius-inner); background: var(--surface-tray); }
 /* The sheet's context: its circle as a choice the width of its name, the circle's words in two lines (whole in the
    circle) and the place's own notes in brief, three lines, each in its author's voice (All notes shows them whole). */
 .place-circle-row > select.ui-control { flex: 0 1 auto; width: auto; }
