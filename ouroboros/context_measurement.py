@@ -167,10 +167,14 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     too small for the resolver to compare with ``sendable``, or while the server's slot is busy or an owner's
     limit of zero or less leaves no queue to wait in. The sample it renders and counts is advice beside the build,
     whose walk renders the same story and room again by design: its work stands in the build's receipt as
-    calibration (``context_timing.calibration``), never read there as work done again (``context_health``)."""
+    calibration (``context_timing.calibration``), never read there as work done again (``context_health``). An own
+    wake asks nothing: it plans on the density its route has accumulated (owner 02.12; Astra r19: a sample's
+    density priced the wake's whole request of another make-up, and its pointer went out where the input fit)."""
     route, forms, usable = local or ({}, None, None)
     if str((route or {}).get("provider") or "") != "local":
         return model
+    if view_kind == "own_wake":
+        return LOCAL_DENSITY_MODEL
     try:
         with calibration():
             _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)

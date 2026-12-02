@@ -582,19 +582,29 @@ def _dense_first(counted, first, later):
     return tokens
 
 
+def _accumulated(root, route_fp, density, size=71_808):
+    """A settled own-wake send's density witness on ``route_fp`` at ``size`` estimator tokens: an own wake creates no
+    cold sample (r20) and plans on what its route accumulated."""
+    ce.record_token_density(root, "local-model", prompt_chars=size * 4, prompt_tokens=math.ceil(size * density),
+                            route_fp=route_fp, basis=ce.MAIN_DENSITY_BASIS, view_kind="own_wake")
+
+
 def _refused_by_its_estimate(monkeypatch, tmp_path, tools=(), shape=None):
     """A seeded owner-Nano start whose minimum view the fit refuses by its estimate (a mark of 1 800 gibberish lines),
     every refusal it raises, that view's estimator tokens (a probe's: its cold witness refuses even the pointer) and
-    the usable input. ``shape``: ``_seeded``'s, the task as another kind of work."""
+    the usable input. ``shape``: ``_seeded``'s, the task as another kind of work; an own wake creates no cold sample,
+    so the density its route accumulated refuses it, at the cold witness's 3.0 (``_accumulated``)."""
     from ouroboros import context_input_selection as selection
 
     refusals, rescue = [], selection.rescued_start
     monkeypatch.setattr(selection, "rescued_start", lambda *args, **kw: refusals.append(args[3]) or rescue(*args, **kw))
     env, core, task, _lines = _seeded(tmp_path, mark_lines=1_800, shape=shape)
     _instance(monkeypatch, _exact(_dense_first([], 3.0, 9.0)))
+    route_fp = ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL)
+    if shape:
+        _accumulated(tmp_path, route_fp, 3.0)
     try:
-        _start(env, core, task, ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL),
-               tools=tools)()
+        _start(env, core, task, route_fp, tools=tools)()
     except context_fit.MinimumViewUnfit:
         pass
     [unfit] = refusals
@@ -837,7 +847,8 @@ def test_only_an_ordinary_local_nano_start_is_counted_an_own_wake_keeps_its_own_
     receipt and its refused whole input is rescued in #4662's order (the wake's projection where it fits, else the
     exact input pointer with the interruption line, else their count where the source does not verify), and its round
     never takes the send-time pointer. An ordinary start beside the same instance is counted once, goes whole and its
-    refused first send goes out on the exact input pointer."""
+    refused first send goes out on the exact input pointer. r20: the wake's estimate is its route's accumulated
+    density (it creates no cold sample), here the one the ordinary start's cold sample measures."""
     from ouroboros import context_measurement
     from ouroboros.context_input_selection import EXACT_VIEW_KEY
 
@@ -846,7 +857,11 @@ def test_only_an_ordinary_local_nano_start_is_counted_an_own_wake_keeps_its_own_
     env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path, shape=shape)
     asked, count = [], context_measurement.exact_view_fits
     monkeypatch.setattr(context_measurement, "exact_view_fits", lambda *args, **kw: asked.append(1) or count(*args, **kw))
-    _instance(monkeypatch, _exact(_counted_just_under([], (usable + 100) / view, usable), window=80_000), window=80_000)
+    witness = (usable + 100) / view
+    if shape:  # its send counts a little under the density its route accumulated
+        _accumulated(tmp_path, local, witness)
+    tokens = _uniform([], witness * 0.98) if shape else _counted_just_under([], witness, usable)
+    _instance(monkeypatch, _exact(tokens, window=80_000), window=80_000)
     plan = _start(env, core, task, local)()
     shown, wake = plan.projection("nano").user_content_json, (task.get("metadata") or {}).get("wake_observation") or {}
     form = ("whole" if shown is None else "projection" if json.loads(shown) == wake.get("projection_text")
@@ -859,6 +874,39 @@ def test_only_an_ordinary_local_nano_start_is_counted_an_own_wake_keeps_its_own_
     message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
     assert len(sent) == 1 and message["content"] == "Reply."
     assert ("task_input_by_source" in passes) == (completed is None)
+
+
+def _cyrillic_whole(counted):
+    """A tokenizer that spends a whole token on a Cyrillic letter (chars/4 prices it at a quarter) and a quarter on
+    any other character: a gibberish memory is far denser than a long English input beside it."""
+    def tokens(payload):
+        counted.append(payload)
+        text = _flat(payload["messages"])
+        return (len(text) + 3 * sum("а" <= ch <= "я" or "А" <= ch <= "Я" or ch in "ёЁ" for ch in text)) // 4
+    return tokens
+
+
+@pytest.mark.parametrize("wake", [True, False], ids=["own-wake", "ordinary"])
+def test_a_cold_own_wake_counts_no_sample_and_sends_its_whole_input_as_the_development_branch_does(
+        routes, monkeypatch, tmp_path, wake):
+    """Owner 02.12 (r20, Astra r19): a cold local start's count samples its story and room up to what it can send.
+    That sample's density priced an own wake's request of another make-up (a long English input beside a dense
+    memory), so its minimum view seemed unfit and the exact input pointer went out (Gemma 80 000: 52 628 tokens,
+    reply 20 000) where the development branch sent the whole input after its passes (67 449, reply 8 192). An own
+    wake now creates no sample and plans on what its route accumulated (here nothing: cold); an ordinary start beside
+    the same instance is still counted, and its exact admission sends it whole with the reply its count left."""
+    local, _remote, _foreign = routes
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=600, notes=20, work=10_000,
+                                      shape=_own_wake() if wake else None)
+    _instance(monkeypatch, _exact(_cyrillic_whole([]), window=80_000), window=80_000)
+    plan = _start(env, core, task, local)()
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and message["content"] == "Reply."
+    assert json.loads(core.user_content_json) in _flat(sent[0]["messages"])  # the whole input, in the sent request
+    assert not [kind for kind in passes if "by_source" in kind]
+    assert (sent[0]["max_tokens"] == 8_192) == wake  # the reserve after the round's passes; else the count's room
+    assert len(_start_witnesses(tmp_path)) == (0 if wake else 1)
+    assert (plan.projection("nano").calibration_ratio == 1.0) == wake
 
 
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
