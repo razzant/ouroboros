@@ -41,14 +41,13 @@ def _matches_realtime_endpoint(base_url, endpoint):
         scheme = {'ws': 'http', 'wss': 'https'}.get(socket.scheme, socket.scheme)
         if not base.host or base.scheme not in ('http', 'https') or scheme != base.scheme:
             return False
-        service_path, mark, query = base.raw_path.partition(b'?')
+        mount = base.raw_path.partition(b'?')[0].removesuffix(b'/')
         socket_path = socket.raw_path.partition(b'?')[0]
-        mount = service_path.removesuffix(b'/')
         if socket_path != mount and not socket_path.startswith(mount + b'/'):
             return False
-        # The registration owns the resource name under this service's mount.
-        expected = base.copy_with(raw_path=socket_path + mark + query)
-        return expected == socket.copy_with(scheme=scheme)
+        # The registration owns the resource name under this service's mount and its own query (a model,
+        # an API version): the service is the scheme, the authority and the mount.
+        return base.copy_with(raw_path=socket.raw_path) == socket.copy_with(scheme=scheme)
     except (ValueError, httpx.InvalidURL):
         return False
 

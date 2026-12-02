@@ -221,8 +221,12 @@ def test_credential_source_is_checked_on_the_actual_granted_read(monkeypatch, tm
     ('https://api.openai.com/v1/', 'wss://api.openai.com/v1/realtime', True),
     ('https://voice.example:443/team/v1/', 'wss://voice.example/team/v1/realtime', True),
     ('https://voice.example/team/v1', 'wss://voice.example/team/v1/stream', True),
+    ('https://voice.example/team/v1', 'wss://voice.example/team/v1/realtime?model=demo', True),
+    ('https://voice.example/team/v1?api-version=1', 'wss://voice.example/team/v1/realtime?api-version=2', True),
     ('https://voice.example/team/v1', 'wss://voice.example/team/v10/realtime', False),
-], ids=['direct', 'explicit-direct', 'mounted-service', 'registered-resource', 'separate-service'])
+    ('https://voice.example/team/v1', 'wss://voice.example:444/team/v1/realtime?model=demo', False),
+], ids=['direct', 'explicit-direct', 'mounted-service', 'registered-resource', 'registered-query', 'base-query',
+        'separate-service', 'query-on-another-port'])
 def test_realtime_credential_source_matches_the_configured_service(base, endpoint, matches):
     from ouroboros.realtime_credentials import credential_source_issue
 
@@ -234,10 +238,11 @@ def test_realtime_credential_source_matches_the_configured_service(base, endpoin
 
 @pytest.mark.parametrize('endpoint,refused', [
     ('wss://compatible.example:8443/v1/realtime', False),  # the compatible server's own socket owns the key
+    ('wss://compatible.example:8443/v1/realtime?model=demo', False),  # its own query names no other server
     ('wss://api.openai.com/v1/realtime', True),  # direct OpenAI: the key belongs to the compatible server
     ('wss://compatible.example/v1/realtime', True),  # the same host on another port is another server
     ('', True),  # a provider that declares no route matches no server
-], ids=['same-server', 'direct-openai', 'other-port', 'no-route'])
+], ids=['same-server', 'same-server-query', 'direct-openai', 'other-port', 'no-route'])
 def test_the_compatible_servers_key_goes_only_to_its_own_socket(monkeypatch, endpoint, refused):
     from ouroboros import provider_models
     from ouroboros.contracts.realtime import RealtimeRoute, RealtimeSetupError
