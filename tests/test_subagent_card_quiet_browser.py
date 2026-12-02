@@ -348,15 +348,34 @@ FORM_LOOK = """card => {
 }"""
 
 
+# The form's fields at one available width: each host's container (setup's card, Settings' agent page) is sized so the
+# route grid is `width` px wide, its container queries reading the same side, and each field both layouts give one
+# track is measured: its width and its control's box inside it (a grid row's tallest field sets the row's height, and
+# the rows differ by host); the description's text area by its side insets (its height and the label above it are the
+# host's: Settings' is taller and its card's title names it).
+FIELD_BOXES = """(root, width) => {
+    const route = root.querySelector('.available-subagent-route'), round = (value) => Math.round(value * 2) / 2;
+    root.style.inlineSize = `${root.getBoundingClientRect().width + width - route.getBoundingClientRect().width}px`;
+    const field = (name) => { const box = route.querySelector(`[data-subagent-field="${name}"]`).closest('.available-subagent-field');
+        const f = box.getBoundingClientRect(), c = box.querySelector('.ui-source-picker, select:not(.ui-source-backing)').getBoundingClientRect();
+        return [f.width, c.left - f.left, c.top - f.top, c.width, c.height].map(round); };  // a row's tallest field sets its height
+    const purpose = root.querySelector('.available-subagent-purpose'), p = purpose.getBoundingClientRect();
+    const t = purpose.querySelector('textarea').getBoundingClientRect();
+    return {route: round(route.getBoundingClientRect().width), source: field('route'), account: field('account'),
+            access: field('access'), purpose: [p.width, t.left - p.left, p.right - t.right].map(round)};
+}"""
+
+
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 def test_setup_and_settings_draw_the_one_form_and_the_setup_card_its_chosen_rhythm(role_ui, scheme):
     """#4374 item 2.1 (owner 27.11.2026): setup's card and an agent's page in Settings draw one form from one recipe, so
-    its fields look the same on both, whatever the host lays out around them; the setup card has one padding, one
-    heading and the gap the owner chose between its parts."""
+    its fields look the same on both and, given the same width, have the same boxes, whatever the host lays out around
+    them; the setup card has one padding, one heading and the gap the owner chose between its parts."""
     ui = role_ui
     rows = _roster(ui)
     page = _open(ui, (1095, 858), scheme)
-    settings = settings_page(page, "agents/grok").locator("[data-subagent-row]").evaluate(FORM_LOOK)
+    form = settings_page(page, "agents/grok").locator("[data-subagent-row]")
+    settings, settings_boxes = form.evaluate(FORM_LOOK), form.evaluate(FIELD_BOXES, 640)
     ui["fixture"]["preview"]["available_subagents"] = {"enabled": True, "items": rows}
     page.goto(ui["url"] + "/onboarding")
     page.wait_for_selector("#quick-start-btn:not([hidden])")
@@ -364,9 +383,10 @@ def test_setup_and_settings_draw_the_one_form_and_the_setup_card_its_chosen_rhyt
     page.locator("details:has(#onboarding-available-subagents) > summary").click()
     card = page.locator("#onboarding-available-subagents [data-subagent-row]").first
     card.wait_for()
-    setup = card.evaluate(FORM_LOOK)
+    setup, setup_boxes = card.evaluate(FORM_LOOK), card.evaluate(FIELD_BOXES, 640)
     text = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--text-primary')")
     assert setup["fields"] == settings["fields"], (setup, settings)
+    assert setup_boxes == settings_boxes and setup_boxes["route"] == 640, (setup_boxes, settings_boxes)
     assert setup["card"] == ["12px", "12px", "12px"], setup  # --space-3 inside and between the parts
     assert (setup["heading"][0], setup["heading"][2]) == ("14px", "600"), setup
     assert page.evaluate("color => { const probe = document.body.appendChild(document.createElement('i')); probe.style.color = color;"
