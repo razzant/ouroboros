@@ -36,6 +36,7 @@ from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICA
 from ouroboros.loop_round_limits import (_coarsen_memory_view, _record_presend_fit_refusal, _run_emergency_address_pass,
                                          _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
 from ouroboros.observability import new_execution_id
+from ouroboros.physical_attempt_context import shown_fields
 from ouroboros.primary_route_observation import (
     _record_authoring_handover as _record_authoring_handover, failed_attempt_facts,
     observe_authoring_response, tell_failed_attempt, unasked_refusal_row, with_refusal_facts,
@@ -583,7 +584,7 @@ def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mod
                 "route_fp": rebound.route_fp,
                 "core_sha256": rebound.core_sha256,
                 "preferred_mode": rebound.preferred_mode,
-                **_shown(rebound, mode),
+                **shown_fields(mode),
                 "evidence_status": rebound.status,
                 "window_tokens": rebound.window_tokens,
                 "known_window": bool(rebound.window_record and rebound.window_record.usable is not None),
@@ -628,7 +629,7 @@ def _emit_physical_mode(event_queue: Any, task_id: str, drive_logs: Any, plan: A
         "checkpoint_kind": "context_fit_physical_mode",
         "route_fp": str(getattr(plan, "route_fp", "") or ""),
         "preferred_mode": str(switch.get("from") or ""),
-        **_shown(plan, mode),
+        **shown_fields(mode),
         "cause": mode_cause(plan, mode),
         "window_tokens": int(getattr(plan, "window_tokens", 0) or 0),
         "owner_visible": True,
@@ -705,14 +706,6 @@ def _fallback_route_follows(ctx: _RoundModelCallContext) -> bool:
 def _context_fit_round_id(ctx: _RoundModelCallContext) -> str:
     execution_id = str(ctx.accumulated_usage.setdefault("execution_id", new_execution_id()))
     return f"{execution_id}:round:{ctx.round_idx}"
-
-
-def _shown(plan: Any, mode: str) -> Dict[str, str]:
-    """A checkpoint's mode and books as every surface names them (``physical_attempt_context.shown_mode``)."""
-    from ouroboros.physical_attempt_context import shown_mode
-
-    effective, books = shown_mode(str(mode))
-    return {"effective_mode": effective, "books": books}
 
 
 def _main_context_profile(plan: Any, rendered_mode: str) -> str:
@@ -1132,7 +1125,7 @@ def _reproject_actual_overflow_low(ctx: _RoundModelCallContext, *, books_must_sa
         "round": ctx.round_idx,
         "route_fp": str(getattr(ctx.context_fit_plan, "route_fp", "") or ""),
         "preferred_mode": str(getattr(ctx.context_fit_plan, "preferred_mode", "") or ""),
-        **_shown(ctx.context_fit_plan, mode),
+        **shown_fields(mode),
         "owner_visible": True,
     })
 

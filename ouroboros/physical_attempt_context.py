@@ -9,7 +9,7 @@ import contextvars
 import datetime
 import logging
 from dataclasses import InitVar, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Literal, Optional, Tuple, TypedDict
 
 if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
@@ -137,6 +137,13 @@ def shown_mode(rendered_mode: str) -> Tuple[str, str]:
     on every new send; whether the window took the Map to its parts is the view's own receipt
     (``host_sections_addressed``). Rows written before that say ``whole`` or ``maps`` and stay readable."""
     return rendered_mode, "body_map"
+
+
+def shown_fields(rendered_mode: str) -> Dict[str, str]:
+    """``shown_mode`` as a context-fit checkpoint's ``effective_mode`` and ``books`` fields (``loop_model_call``,
+    ``loop_round_limits``)."""
+    effective, books = shown_mode(str(rendered_mode))
+    return {"effective_mode": effective, "books": books}
 
 
 class ContextAttemptObservation(TypedDict, total=False):
