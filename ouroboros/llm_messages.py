@@ -39,9 +39,9 @@ SHARED_HEAD_KEY = "_shared_head"
 # its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
 # or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
-# A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
-# (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
-# no send carries it.
+# A reply's display projection, ``{"text", "reasoning"}``: where its history bytes hold both (``llm_local.stamp_display``
+# reads a local server's reasoning out of them), or neither: a built-in Gemma 4 call's words, which its template has no
+# place for (``local_reply_grammar``). Progress and salvage read it; no send carries it.
 DISPLAY_KEY = "_display"
 
 # One send-copy policy. These are host custody/presentation fields, never model

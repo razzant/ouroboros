@@ -396,9 +396,12 @@ class _LocalLaneMixin:
         msg = stamp_display(dict(msg))
         if not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty
-            # reasoning block goes too, so its bare tags never reach the owner.
+            # reasoning block goes too, so its bare tags never reach the owner. Imported here: that grammar imports this
+            # module for Qwen's reasoning reader.
+            from ouroboros.local_reply_grammar import read_answer
+
             content = str(msg["content"])
-            answer, reasoning = _split_leading_reasoning(content)
+            answer, reasoning = read_answer(content)
             if answer != content:
                 msg = {**msg, "content": answer, **({"reasoning_content": reasoning} if reasoning else {})}
 

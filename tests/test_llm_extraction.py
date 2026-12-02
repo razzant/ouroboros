@@ -134,7 +134,7 @@ _MIXIN_OWNERS = {
 # and the tool-schema/tool-call translators every lane reaches by class name.
 _PARENT_MEMBERS = frozenset({
     "__init__", "chat", "chat_async", "vision_query", "default_model",
-    "available_models", "_strip_reasoning_wrappers", "_parse_tool_calls_from_content",
+    "available_models", "_parse_tool_calls_from_content",
     "_stringify_tool_description", "_sanitize_chat_completion_tools", "_build_anthropic_tools",
     "_gigachat_sanitize_schema", "_gigachat_functions",
 })
@@ -229,7 +229,10 @@ def test_llm_client_member_inventory_is_unchanged():
     model-global classifier, one-shot repair, rejected-parameter cache and
     floor/ceiling writers callerless; they are retired. (10) The diagnostic
     ``clamp_effort_for_route`` band had no production caller either; it is retired
-    with its floor/ceiling readers and caches.
+    with its floor/ceiling readers and caches. (11) The built-in model's reply grammar
+    (council TC, 2026-12-02: Gemma 4 calls) moved to ``local_reply_grammar`` with the
+    Qwen reader, ``_strip_reasoning_wrappers`` among it; ``_parse_tool_calls_from_content``
+    stays the entry its lane and Setup's Test call.
     """
     assert _defined_members(pathlib.Path(llm.__file__), "LLMClient") == _PARENT_MEMBERS
     moved = {name for names in _MIXIN_OWNERS.values() for name in names.split()}
@@ -237,7 +240,7 @@ def test_llm_client_member_inventory_is_unchanged():
     assert hashlib.sha256(
         json.dumps(composed, separators=(",", ":")).encode()
 
-    ).hexdigest() == "649ce387a5e259fcc9835b4bd52b56b8a867ce2595eeae3ac33308abc1a7795f"
+    ).hexdigest() == "35451286b302f4e373822d2520574845bc6580a9fba52146c961d77e428323ee"
     for name in composed:
         assert hasattr(LLMClient, name), name
 

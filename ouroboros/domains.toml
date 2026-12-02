@@ -594,6 +594,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/local_model_launch.py" = "D02"
 "ouroboros/local_model_probe.py" = "D02"
 "ouroboros/local_model_server.py" = "D02"
+"ouroboros/local_reply_grammar.py" = "D02"
 "ouroboros/local_model_autostart.py" = "D02"
 "ouroboros/loop.py" = "D01"
 "ouroboros/loop_budget.py" = "D01"
