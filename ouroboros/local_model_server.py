@@ -40,8 +40,22 @@ def input_fingerprint(payload: dict) -> str:
 
 
 
+class ReplayedArguments(dict):
+    """A replayed call's arguments as the object their JSON text encodes, printing as that text: a template that
+    iterates, indexes, tests or ``tojson``-encodes them gets the mapping, and one that interpolates them
+    (``{{ function.arguments }}``) prints the very JSON the OpenAI wire carried, as it did before objects went first."""
+
+    def __init__(self, mapping: dict, text: str):
+        super().__init__(mapping)
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text
+
+
 def object_tool_arguments(messages: Any) -> Any:
-    """Messages whose replayed tool-call arguments are objects instead of the JSON text the OpenAI wire carries.
+    """Messages whose replayed tool-call arguments are objects (``ReplayedArguments``) instead of the JSON text the
+    OpenAI wire carries.
 
     Hugging Face chat templates may iterate a call's arguments (``tool_call.arguments|items`` in Qwen3.5 and later);
     on text that fails, so the second round of every tool task would. Text that is not a JSON object stays."""
@@ -61,7 +75,7 @@ def object_tool_arguments(messages: Any) -> Any:
                     except (ValueError, RecursionError):  # nesting past the decoder's depth stays text
                         parsed = None
                     if isinstance(parsed, dict):
-                        call = {**call, "function": {**function, "arguments": parsed}}
+                        call = {**call, "function": {**function, "arguments": ReplayedArguments(parsed, arguments)}}
                 fixed.append(call)
             message = {**message, "tool_calls": fixed}
         converted.append(message)
@@ -93,13 +107,13 @@ def served_formatter_call(render):
     """The Jinja formatter call this server makes, measurement's too: a replayed call's arguments go to the template
     as the object their JSON text encodes (``object_tool_arguments``), and as the text only if it fails on the object.
 
-    A template may iterate the arguments (``tool_call.arguments|items``, Qwen3.5 and later), failing on text, or print
-    text in a notation its model never wrote: Gemma 4's unsloth template writes ``call:read_file{"path": "/x"}`` where
-    the model wrote ``call:read_file{path:<|"|>/x<|"|>}``, and so the model sees its past calls (council TC,
-    2026-12-02: 27 of 113 templates rendered print the text otherwise than the object). llama.cpp's own server hands a
-    template that reads arguments the object (b12421 ``common/chat.cpp`` ``func_args_not_string``). A template that
-    takes only the text (functionary v3.2's) gets it once its object render fails; one that prints a mapping as Python
-    (two Apriel templates) would show it so, a residual no shipped preset meets."""
+    A template may iterate the arguments (``tool_call.arguments|items``, Qwen3.5 and later), failing on text or, as
+    the shipped Qwen3.5-9B and Qwen3.6-35B-A3B presets' do, quietly dropping them, or print text in a notation its
+    model never wrote: Gemma 4's unsloth template writes ``call:read_file{"path": "/x"}`` where the model wrote
+    ``call:read_file{path:<|"|>/x<|"|>}`` (council TC, 2026-12-02). llama.cpp's own server hands a template that reads
+    arguments the object (b12421 ``common/chat.cpp`` ``func_args_not_string``). The object prints as its JSON text
+    (``ReplayedArguments``), so a template that interpolates the arguments renders what it rendered before; one that
+    takes only the text (functionary v3.2's) gets it once its object render fails."""
     def call(self, *, messages, **kwargs):
         objects = object_tool_arguments(messages)
         if objects == messages:

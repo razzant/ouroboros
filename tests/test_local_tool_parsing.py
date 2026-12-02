@@ -1053,6 +1053,28 @@ def test_a_parsed_gemma4_call_goes_back_as_the_model_wrote_it_and_the_next_round
     assert prompts[2].startswith(prompts[1] + second)
 
 
+def test_a_template_that_interpolates_the_arguments_prints_the_json_it_printed_before(tmp_path):
+    """Objects go first, but print as their JSON text (``ReplayedArguments``): a template that interpolates
+    ``{{ function.arguments }}`` renders the JSON the wire carried, not a Python dict, while one that reads keys gets
+    the mapping (review gtc-r1, Astra #7; on the council's 173 templates none renders worse than with the text)."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.local_model_server import served_formatter_call
+
+    printing, keyed = tmp_path / "printing.jinja", tmp_path / "keyed.jinja"
+    printing.write_text('{% for m in messages %}{% if m.tool_calls %}<tool_call>{"name": '
+                        '"{{ m.tool_calls[0].function.name }}", "arguments": {{ m.tool_calls[0].function.arguments }}}'
+                        '</tool_call>{% endif %}{% endfor %}', encoding="utf-8")
+    keyed.write_text("{% for m in messages %}{% if m.tool_calls %}{% for k, v in m.tool_calls[0].function.arguments"
+                     "|items %}{{ k }}={{ v }};{% endfor %}{% endif %}{% endfor %}", encoding="utf-8")
+    args = {"enabled": True, "path": "заметки/a.md"}
+    rows = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "abc", "type": "function", "function": {"name": "get_time", "arguments": json.dumps(args)}}]}]
+    printed = served_formatter_call(_vendor_render(printing))(None, messages=rows)
+    assert printed == '<tool_call>{"name": "get_time", "arguments": ' + json.dumps(args) + '}</tool_call>'
+    assert _calls(LLMClient._parse_tool_calls_from_content({"content": printed}, {"get_time"})) == [("get_time", args)]
+    assert served_formatter_call(_vendor_render(keyed))(None, messages=rows) == "enabled=True;path=заметки/a.md;"
+
+
 def test_with_reasoning_on_the_thought_the_template_opens_is_read_and_each_call_goes_back_whole(tmp_path, monkeypatch):
     """Effort medium asks Gemma 4's template to reason: it opens the system turn with ``<|think|>`` and, after a tool
     response, ends the prompt inside a thought the reply then closes. That thought is the call's reasoning, and the
