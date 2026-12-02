@@ -359,7 +359,6 @@ export const placeSheetMetaText = (place, title = '') => [sameWords(title, place
     place.quiet?.word || placeStateWord(place.state)].filter(Boolean).join(' · ');
 
 export function sheetShell(titleHtml, metaText, modifier = '') {
-    const close = tr('places.close', 'Close');
     const dialog = document.createElement('dialog');
     dialog.className = `document-reader place-sheet${modifier ? ` ${modifier}` : ''}`;
     dialog.setAttribute('aria-labelledby', 'place-sheet-title');
@@ -371,7 +370,7 @@ export function sheetShell(titleHtml, metaText, modifier = '') {
                 <div class="document-reader-meta" data-place-meta>${escapeHtml(metaText)}</div>
             </div>
             <div class="document-reader-actions"></div>
-            <button type="button" class="btn btn-default btn-glyph document-reader-close" data-place-close aria-label="${escapeHtml(close)}" title="${escapeHtml(close)}">${SHELL_ICONS.close}</button>
+            <button type="button" class="btn btn-default btn-glyph document-reader-close" data-place-close aria-label="${escapeHtml(tr('places.close', 'Close'))}" title="${escapeHtml(tr('places.close', 'Close'))}">${SHELL_ICONS.close}</button>
         </div>
         <div class="document-reader-body place-sheet-body scroll-fade-y is-quiet-focus" tabindex="-1" data-place-body></div>
     </div>`;
