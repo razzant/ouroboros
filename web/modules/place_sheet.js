@@ -5,6 +5,7 @@
 import { disposeNotices } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { shellLayers } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
@@ -371,14 +372,18 @@ export function sheetShell(titleHtml, metaText, modifier = '') {
     return dialog;
 }
 
-export function showSheet(dialog, { returnFocus, onClose, onBack }) {
+let sheetsShown = 0;
+
+export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shellLayers() }) {
     const body = dialog.querySelector('[data-place-body]');
+    const layer = `sheet:${++sheetsShown}`;
     let closed = false;
     let disposeFocus = null;
     const disposeFade = bindScrollFade(body);
     const close = () => {
         if (closed) return;
         closed = true;
+        layers?.remove(layer);
         disposeNotices(dialog);  // what a link pressed in the sheet answered (toast.js `modalNotice`) leaves with it
         if (dialog.open && typeof dialog.close === 'function') dialog.close();
         disposeFade();
@@ -396,7 +401,11 @@ export function showSheet(dialog, { returnFocus, onClose, onBack }) {
     document.body.appendChild(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
     disposeFocus = bindDialogFocus(dialog, { initialFocus: body, returnFocus, onEscape: back });
-    return { close, body, get closed() { return closed; } };
+    // The open sheet is a layer of the shell's stack (layers.js), whichever page opened it: Telegram shows its Back while it
+    // is open, and Back (Telegram's, the system's, the browser's) takes what it shows first, a question over it, then its
+    // reader, then the sheet. Its native modal holds the page inert and its own focus, so the stack does neither.
+    layers?.push({ id: layer, el: dialog, modal: false, focus: false, opener: null, onClose: () => { back(); return closed; } });
+    return { close, body, layers, get closed() { return closed; } };
 }
 
 /** What one `/api/model-catalog` answer suggests for a place's or a circle's Model field. Both store a route string,
@@ -478,7 +487,7 @@ export function ownerBotGroupsOff(place, raw) {
 export function openPlaceSheet(place, { returnFocus = document.activeElement, onClose = null, update = updatePlace,
     disconnect = disconnectPlace, readStatus = readPlaceConnector, readModels = (init) => fetchJson('/api/model-catalog', init),
     readRooms = readPlaceRooms, readList = readPlaces, openRoomChatId = null, openRoom: namedRoom = null, circles = null,
-    connectorStatus = null, askConfirm = openConfirmDialog } = {}) {
+    connectorStatus = null, askConfirm = openConfirmDialog, layers = shellLayers() } = {}) {
     let current = place;
     const scopedStatus = (raw) => (raw && typeof raw === 'object'
         && !(isOwnerBotPair(place) && place.accountId && raw.account_id !== place.accountId) ? raw : null);
@@ -498,7 +507,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         circle: (ui.circles || []).find((entry) => entry.id === subject.circle?.id) || null, status: ui.connectorStatus });
     const dialog = sheetShell(`<span class="place-glyph" aria-hidden="true">${skillIconHtml(place.icon, 22)}</span><span data-place-label data-i18n-authored>${escapeHtml(titleOf(place))}</span>`,
         placeSheetMetaText(named(place), titleOf(place)));
-    const sheet = showSheet(dialog, { returnFocus, onBack: () => { if (!history) return false; backToPlace(); return true; },
+    const sheet = showSheet(dialog, { returnFocus, layers, onBack: () => { if (!history) return false; backToPlace(); return true; },
         onClose: () => { abort.abort(); document.removeEventListener('settings-model-catalog:updated', onCatalog); disposeModels(); roomGeneration += 1; listGeneration += 1; roomController?.abort(); history?.close(); window.removeEventListener(PLACES_CHANGED_EVENT, onExternal); onClose?.(); } });
     const { body } = sheet;
     function onCatalog(event) {
@@ -666,7 +675,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
             const yes = await askConfirm({ title: 'Disconnect {place}?', titleParams: { place: titleOf(asked) },
                 body: tr('places.disconnect.body', "It stops hearing and acting here. The room's history stays."),
                 confirmLabel: tr('places.disconnect', 'Disconnect'), cancelLabel: tr('places.keep', 'Keep it'), danger: true,
-                focusCancel: true, host: dialog, signal: abort.signal, returnFocus: () => body.querySelector('[data-place-act="disconnect"]') });
+                focusCancel: true, host: dialog, layers, signal: abort.signal, returnFocus: () => body.querySelector('[data-place-act="disconnect"]') });
             if (!yes || sheet.closed) return;
             if (current?.id !== asked.id || current.revision !== asked.revision) continue;
             ui.busy = true; paint();

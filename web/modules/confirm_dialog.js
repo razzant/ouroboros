@@ -2,9 +2,11 @@ import { fmtInto, tr } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { shellLayers } from './layers.js';
 
 let activeDialog = null;
 let activeClose = null;
+let questionsAsked = 0;
 
 /**
  * Render one caller-supplied typed detail disclosure. Values are always text;
@@ -61,7 +63,10 @@ export function openConfirmDialog({
     // inert), where the question mounts; the rest of the host is inert until it is answered. `signal` ends the question
     // with its owner, as a cancel. `returnFocus` is where focus goes back (a function is read at close, for a control a
     // repaint may replace), by default the control that asked; `focusCancel` puts the first focus on the safe answer.
+    // `layers`: the stack a question over a sheet joins as one more layer over its sheet's (layers.js), so Back closes
+    // the question first; a question over the page is no layer, Back finds it as the dialog on top.
     host = null,
+    layers = host ? shellLayers() : null,
     signal = null,
     returnFocus = undefined,
     focusCancel = false,
@@ -99,6 +104,7 @@ export function openConfirmDialog({
         if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
         if (titleParams) fill(backdrop.querySelector('#confirm-dialog-title'), title, titleParams);
         let settled = false;
+        const layer = `question:${++questionsAsked}`;
         const under = host ? [...host.children].filter((node) => !node.inert) : [];
         let disposeFocus = null;
         let disposeContent = null;
@@ -111,6 +117,7 @@ export function openConfirmDialog({
             if (activeDialog === backdrop) activeDialog = null;
             if (activeClose === cancel) activeClose = null;
             signal?.removeEventListener?.('abort', cancel);
+            layers?.remove(layer);
             under.forEach((node) => { node.inert = false; });  // first: focus returns to no inert control
             disposeFocus?.();
             disposeContentFade?.();
@@ -174,6 +181,8 @@ export function openConfirmDialog({
             returnFocus,
         });
         backdrop.querySelector('[data-confirm-input]')?.select?.();
+        // Its host's native modal holds the page and the focus: the layer is for Back alone (layers.js).
+        if (host) layers?.push({ id: layer, el: backdrop.querySelector('[role="dialog"]'), modal: false, focus: false, opener: null, onClose: cancel });
         signal?.addEventListener?.('abort', cancel);
         if (signal?.aborted) cancel();
     });

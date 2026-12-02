@@ -16,6 +16,7 @@ import pathlib
 
 import pytest
 
+from tests._phone_room_shared import facts, shot, telegram_sdk
 from tests.test_effort_range_browser import _launch
 from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401 - pytest fixture: the real SPA over a static server
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
@@ -365,13 +366,15 @@ def spa_ui(request, monkeypatch):
     return ui
 
 
-def _open_circles(ui, circles, viewport):
+def _open_circles(ui, circles, viewport, places=(), telegram=False):
     page = ui["new_page"](viewport=viewport)
     # Window `error` events from before any page script runs: `pageerror` does not carry a ResizeObserver loop in every
     # engine (tests/test_composer_resize_loop_browser.py records them the same way).
     page.add_init_script("window.__windowErrors = []; addEventListener('error', (e) => window.__windowErrors.push(String(e.message)));")
+    if telegram:  # the repository's Telegram WebApp stand-in, bound by the app's own host adapter (host_telegram.js)
+        page.add_init_script(telegram_sdk())
     page.route("**/api/places", lambda route: route.fulfill(json={
-        "ok": True, "places": [], "circles": circles, "migration_problems": [], "connectors": []})
+        "ok": True, "places": list(places), "circles": circles, "migration_problems": [], "connectors": []})
         if route.request.method == "GET" else route.continue_())
     page.route("**/api/model-catalog*", lambda route: route.fulfill(json=_catalog()))
     page.goto(ui["url"] + "/")
@@ -459,9 +462,10 @@ _QUESTION = """() => {
 @pytest.mark.parametrize("viewport", [{"width": 1280, "height": 900}, {"width": 390, "height": 844}], ids=["desk", "phone"])
 def test_disconnect_asks_over_the_place_sheet_and_back_or_escape_closes_only_the_question(spa_ui, viewport):
     """Disconnect asks in the shared confirmation, inside the place sheet's own top layer: both its buttons take a press at
-    their centre, Keep it has the first focus, Tab stays in the question, the sheet under it is inert. One Escape, Telegram's
-    Back (the app's one Back, as host_telegram.js presses it) and Keep it each close only the question, write nothing and
-    give the focus back to Disconnect; Disconnect writes once, with the revision shown, and the sheet closes."""
+    their centre, Keep it has the first focus, Tab stays in the question, the sheet under it is inert. One Escape, the
+    browser's Back (the sheet a layer, the question one more over it) and Keep it each close only the question, write
+    nothing and give the focus back to Disconnect; Disconnect writes once, with the revision shown, and the sheet closes.
+    Telegram's own Back is the next test's."""
     page = _open_circles(spa_ui, [], viewport)
     raw = _place("design", "Design room", "team", "", {"value": "", "layer": "consciousness"}, revision=5)
     assert page.evaluate(_OPEN_SHEET, raw) == 1
@@ -494,7 +498,7 @@ def test_disconnect_asks_over_the_place_sheet_and_back_or_escape_closes_only_the
     page.keyboard.press("Escape")
     closed_only_the_question("escape")
     asked()
-    page.evaluate("() => window.__ouroLayers.back('host-back')")
+    page.evaluate("() => history.back()")  # the browser's Back: the open sheet is a layer, the question one more over it
     closed_only_the_question("back")
     asked()
     page.click(f"{question} [data-confirm-cancel]")
@@ -504,3 +508,54 @@ def test_disconnect_asks_over_the_place_sheet_and_back_or_escape_closes_only_the
     page.wait_for_function("() => !document.querySelector('dialog[open].place-sheet')", timeout=10_000)
     done = page.evaluate("() => ({ sheets: document.querySelectorAll('dialog[open]').length, deletes: window.__deletes })")
     assert done == {"sheets": 0, "deletes": [["design", 5]]}, done
+
+
+# Telegram's host control as the adapter drives it (host_telegram.js, on the repository's WebApp stand-in): whether
+# Telegram draws its Back (else its Close), and what is open under it.
+_TELEGRAM = """() => ({ back: Telegram.WebApp.BackButton.isVisible, host: document.documentElement.dataset.telegramBack || null,
+    sheet: Boolean(document.querySelector('dialog[open].place-sheet')), question: Boolean(document.querySelector('.confirm-dialog')),
+    focus: document.activeElement?.dataset?.placeAct || document.activeElement?.tagName || null })"""
+
+
+def test_telegram_shows_back_over_a_place_sheet_opened_from_circles_and_each_press_closes_one_thing(spa_ui):
+    """In Telegram's fullscreen (owner decision 27.11.2026, #4373 item 2; review A1) the ordinary entry, Circles from the
+    navigation and then a place's row, leaves the stack empty: Telegram shows Close. The open sheet is a layer, so Telegram
+    shows its Back; asking Disconnect adds the question over it. A press on Telegram's own Back (the adapter's control, not
+    the app's Back called directly) closes the question alone and writes nothing, the next one the sheet, and Telegram
+    shows Close again."""
+    raw = _place("design", "Design room", "team", "", {"value": "", "layer": "consciousness"}, revision=5)
+    page = _open_circles(spa_ui, [_circle("team", "Team", "", 3)], {"width": 390, "height": 844}, places=[raw], telegram=True)
+    writes = []
+    page.route("**/api/places/*/rooms", lambda route: route.fulfill(json={
+        "place_id": "design", "rooms": [], "coverage": {"discovery": "arrivals", "importing": False, "gaps": False}}))
+    page.route("**/api/places/design", lambda route: (writes.append(route.request.method), route.fulfill(json={"ok": True})))
+    page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'", timeout=10_000)
+    # Circles from the navigation (a sidebar or drawer choice: no jump stays under it), then the place's row.
+    page.evaluate("() => document.querySelector('[data-nav-page=\"circles\"]').click()")
+    fold = '.circle-fold[data-circle="team"]'
+    page.wait_for_selector(f"#page-circles.active {fold}", timeout=30_000)
+    if not page.evaluate(f"() => document.querySelector('{fold}').open"):
+        page.click(f"{fold} > summary")
+    page.wait_for_selector(f'{fold}[open] [data-place-open="design"]', timeout=10_000)
+    entry = page.evaluate(_TELEGRAM)
+    assert entry["back"] is False and entry["host"] == "close", ("direct entry: nothing to go Back from, Telegram shows Close", entry)
+    page.click(f'{fold} [data-place-open="design"]')
+    page.wait_for_selector("dialog[open].place-sheet", timeout=10_000)
+    page.click('dialog[open] [data-place-act="disconnect"]')
+    page.wait_for_selector(".confirm-dialog", timeout=10_000)
+    asked = page.evaluate(_TELEGRAM)
+    facts(f"tg-direct-{spa_ui['engine']}", asked)
+    shot(page, f"tg-direct-{spa_ui['engine']}")
+    assert asked["back"] is True and asked["host"] == "back" and asked["sheet"] and asked["question"], (
+        "over the sheet and its question Telegram shows its Back", asked)
+    page.evaluate("() => Telegram.WebApp.BackButton.callback()")  # a press on Telegram's Back
+    page.wait_for_selector(".confirm-dialog", state="detached", timeout=10_000)
+    first = page.evaluate(_TELEGRAM)
+    assert first["sheet"] and not first["question"] and first["back"] is True, ("the first press closes the question alone", first)
+    assert first["focus"] == "disconnect" and writes == [], (first, writes)
+    page.evaluate("() => Telegram.WebApp.BackButton.callback()")
+    page.wait_for_function("() => !document.querySelector('dialog[open].place-sheet')", timeout=10_000)
+    page.wait_for_function("() => !Telegram.WebApp.BackButton.isVisible", timeout=10_000)
+    last = page.evaluate(_TELEGRAM)
+    assert not last["sheet"] and last["back"] is False and last["host"] == "close" and writes == [], (
+        "the next press closes the sheet; Telegram shows Close again", last, writes)

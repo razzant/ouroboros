@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openConfirmDialog } from '../modules/confirm_dialog.js';
 import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { createLayerStack } from '../modules/layers.js';
 import { setup } from './dashboard_dom_fixture.js';
 
 const opened = () => document.body.querySelector('[role="dialog"]');
@@ -170,5 +171,27 @@ test('a question over a sheet mounts in its host, holds the rest of the host ine
     assert.deepEqual([top.parentElement.parentElement, panel.inert], [document.body, false], 'without a host: the body, nothing made inert');
     assert.equal(document.activeElement, top.querySelector('[data-confirm-ok]'), 'and the confirming button first, as every other caller has it');
     await press(top, '[data-confirm-cancel]');
+    assert.equal(await plain, false);
+});
+
+// Over a sheet the question is one layer more of the shell's stack, over its sheet's (layers.js), so Back takes it first
+// and Telegram keeps its Back while either is open (review A1); over the page it is no layer, as before: Back finds it as
+// the dialog on top.
+test('a question over a sheet is one layer more of the stack while it asks; over the page it is none', async (t) => {
+    setup(t);
+    const layers = createLayerStack({ win: null, doc: null });
+    t.after(() => layers.destroy());
+    const host = document.createElement('dialog');
+    document.body.appendChild(host);
+    layers.push({ id: 'sheet', el: host, modal: false, focus: false, opener: null });
+    const answer = openConfirmDialog({ title: 'Disconnect?', host, layers });
+    const dialog = opened();
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === dialog], [2, true], 'one layer more, on top of its sheet\'s');
+    layers.back('host-back');
+    assert.equal(await answer, false, 'Back takes the question as a cancel');
+    assert.deepEqual([layers.ids(), opened()], [['sheet'], null], 'and leaves its sheet');
+    const plain = openConfirmDialog({ title: 'Delete the note?', layers });
+    assert.deepEqual(layers.ids(), ['sheet'], 'a question over the page is no layer');
+    await press(opened(), '[data-confirm-cancel]');
     assert.equal(await plain, false);
 });

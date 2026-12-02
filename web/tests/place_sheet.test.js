@@ -9,6 +9,7 @@ import { normalizeConnector, normalizePlace, normalizePlacesResponse, normalizeP
 import { SILENT_CARD, WAKE_FACT_WORDS } from '../modules/consciousness_words.js';
 import { inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { createLayerStack } from '../modules/layers.js';
 import { buttonsIn } from './helpers/button_html.js';
 
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
@@ -640,6 +641,32 @@ test('the question is the shared confirmation inside the sheet: the sheet inert 
     for (let round = 0; round < 4; round += 1) await settled();
     assert.deepEqual(requests, [], 'nothing is written for a sheet that is gone');
     assert.equal(document.body.querySelector('[role="dialog"]'), null, 'the question ended with its sheet');
+});
+
+// Opened from Circles in Telegram's fullscreen, the sheet left Telegram nothing to go Back from: it showed Close (review
+// A1). The open sheet is a layer of the shell's stack and the question over it one more, whatever page opened it: Back
+// takes the question, then the sheet, and the stack is empty again.
+test('the open sheet and the question over it are layers of the shell\'s stack: Back takes the question, then the sheet', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(init); return { ok: true, json: async () => ({ ok: true }) }; });
+    const layers = createLayerStack({ win: null, doc: null });
+    t.after(() => layers.destroy());
+    const sheet = openPlaceSheet(slack, { layers });
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === dialog], [1, true], 'the open sheet is a layer');
+    await click(body, '[data-place-act="disconnect"]');
+    const question = dialog.querySelector('[role="dialog"]');
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === question], [2, true], 'the question over it is one more, on top');
+    layers.back('host-back');
+    await settled();
+    assert.deepEqual([dialog.querySelector('[role="dialog"]'), sheet.closed, layers.size(), requests], [null, false, 1, []],
+        'the first Back closes the question alone and writes nothing');
+    assert.equal(document.activeElement, body.querySelector('[data-place-act="disconnect"]'), 'focus is back on Disconnect');
+    layers.back('host-back');
+    assert.deepEqual([sheet.closed, layers.size()], [true, 0], 'the next closes the sheet, and nothing is left to go Back from');
 });
 
 test('a non-conflict refusal keeps the current record and shows its reason', async (t) => {
