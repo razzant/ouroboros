@@ -147,6 +147,11 @@ def _origin(origin: Any) -> str:
     return who + signed + when
 
 
+def reply_word_field(reply: Mapping[str, Any]) -> str | None:
+    """The field carrying the replied message's words, including an explicitly empty string."""
+    return next((key for key in ("text", "caption") if isinstance(reply.get(key), str)), None)
+
+
 def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
     """A provider reply target for a carried owner corpus: exact supplied words, independently named author.
 
@@ -164,7 +169,8 @@ def reply_target(message: Any, *, source: str = "") -> dict[str, str] | None:
     if reply.get("forward_origin"):  # who sent it stays named; the text's reported origin stands beside, as reported
         origin = f"reported text origin: {_origin(reply['forward_origin'])}"
         author = f"{author} ({origin})" if author else origin
-    words = next((reply[key] for key in ("text", "caption") if isinstance(reply.get(key), str)), None)
+    field = reply_word_field(reply)
+    words = reply[field] if field else None
     if words is None and isinstance(quote, str):
         words, author = quote, (author or "author not recorded") + " (quoted excerpt)"
     address = f"platform message {_ident(ident)} in this room" if ident not in (None, "") else "replied message in this room (id not provided)"

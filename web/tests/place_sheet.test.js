@@ -738,7 +738,10 @@ test('the attention vocabulary comes from the host when absent and honors a decl
     assert.match(html, /data-fact="any_message"/);
     assert.match(strip(html), /Every message/);
     assert.match(strip(html), /Also wakes on bot messages/);
-    assert.match(html, /without another checked kind/);
+    assert.match(html, /For text, checked kinds work for people and bots alike\. The bot kind adds every bot message\./);
+    assert.match(html, /Where voice calls are supported, bots need this kind checked to start one\./);
+    const ownerBot = placeSheetBodyHtml({ ...slack, wakes: [{ fact: 'from_bot', author: 'owner' }] });
+    assert.match(ownerBot, /data-place-act="remove-wake" data-fact="from_bot" checked/);
     assert.match(placeSheetBodyHtml(mail), /carried over/);
     const declared = { ...slack, facts: ['mention', { id: 'signal.words', label: 'Words you chose' }],
         wakes: [{ fact: 'signal.words', author: 'ouroboros' }] };
@@ -748,6 +751,8 @@ test('the attention vocabulary comes from the host when absent and honors a decl
     assert.match(limited, /data-i18n-authored>Words you chose</);
     assert.match(limited, /added by Ouroboros/);
     assert.doesNotMatch(limited, /data-fact="any_message"/);
+    assert.doesNotMatch(limited, /data-fact="from_bot"/);
+    assert.doesNotMatch(limited, /For text, checked kinds|Where voice calls are supported/);
     // An explicit empty declaration offers no missing kind; the saved choice stays visible and removable.
     const emptied = placeSheetBodyHtml({ ...slack, facts: [] });
     assert.equal((emptied.match(/type="checkbox"/g) || []).length, slack.wakes.length);
