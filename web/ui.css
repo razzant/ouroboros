@@ -1987,7 +1987,7 @@ html[data-layout="stack"] { --search-h: 44px; }
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {
-    .btn, .ui-control, .ui-switch-thumb, .ui-icon-button::before { transition: none; }
+    .btn, .ui-control, .ui-search, .ui-switch-thumb, .ui-icon-button::before { transition: none; }
 }
 
 /* Measured popup placement and its floating material are shared; menu/listbox interaction stays separate. The paint

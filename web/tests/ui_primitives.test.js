@@ -517,6 +517,12 @@ function searchRepaintFaults(sheets) {
 test('the search capsule is ui.css\'s one part: shown unless hidden, and no page sheet repaints or resizes it', () => {
     assert.equal(displayOf(sharedCss, '.ui-search'), 'flex');
     assert.equal(displayOf(sharedCss, '.ui-search[hidden]'), 'none', 'hidden where ui.css is the only sheet too');
+    // Its focus paint changes at once for a reader who asked for reduced motion, as the field it replaced did.
+    const still = [...sharedCss.matchAll(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/g)]
+        .flatMap(([, block]) => cssRules(block)).filter((rule) => /(?:^|;)\s*transition:\s*none/.test(rule.body))
+        .flatMap((rule) => rule.selectors);
+    assert.ok(still.includes('.ui-control'), 'the reader of the reduced-motion rules finds them');
+    assert.ok(still.includes('.ui-search'), 'the search capsule keeps still under reduced motion');
     assert.deepEqual(searchRepaintFaults(pageSheets), []);
     // Both ways, at the seam: a capsule's own paint, box or ring in a page sheet fails, its layout and token do not.
     assert.deepEqual(searchRepaintFaults({ 'page.css': '.settings-search { height: 32px; }\n.a > .ui-search { background: red; }\n'

@@ -770,6 +770,25 @@ def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filte
     assert seen["whole"], ("the filter's words stay whole", seen)
 
 
+CAPSULE_MOTION = "() => getComputedStyle(document.querySelector('#files-search').closest('.ui-search')).transitionDuration"
+
+
+def test_the_filter_capsule_changes_at_once_under_reduced_motion(files_ui):
+    """The filter is the one search capsule (owner decision 27.11.2026, #4374 item 6): its focus paint takes the tone's
+    time, and none for a reader who asked for reduced motion, as the field it replaced did."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    moving = page.evaluate(CAPSULE_MOTION)
+    page.emulate_media(reduced_motion="reduce")
+    still = page.evaluate(CAPSULE_MOTION)
+    assert "0s" not in moving.split(", ") and set(still.split(", ")) == {"0s"}, (moving, still)
+
+
 # The list's own sentence: its words, its ink beside the theme's meta ink, and its contrast on what is painted under it
 # (the backgrounds of its ancestors laid over the page's).
 LIST_NOTE = """() => {
