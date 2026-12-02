@@ -416,6 +416,81 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
     assert isinstance(folded[0]['content'], str) and len(routed['wire_layout']['system_spans']) == len(blocks)
 
 
+def _boundary_view(stable, head):
+    """One start's system rows and witnesses: the governance block ``A``, a stable block ``stable``, and C whose head
+    is ``head`` and whose rest is the room (``capture_system_projection``)."""
+    core = ContextCore(base_prompt='A', bible_md='', body_map='', development_md='', semi_stable_text='',
+                       dynamic_text='', user_content_json='"task"',
+                       semi_stable_sections=(HostSection('identity', stable),),
+                       dynamic_head_sections=(HostSection('knowledge_index', head),))
+    blocks, facts = capture_system_projection(core, ('A',), '', 'R', 'max', {}, (), True, shown=None, facts={})
+    rows = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+            {'role': 'user', 'content': 'task'}]
+    return rows, projection_fields(blocks, facts)['assembly_witnesses']
+
+
+def _layout_of(messages, witnesses, layout):
+    """``verified_layout`` of ``messages`` with the facts their sender stamped (``wire_layout``)."""
+    from ouroboros.context_assembly_trace import verified_layout
+
+    return verified_layout({'messages': messages}, witnesses, notice=layout.get('notice'),
+                           spans=layout.get('system_spans'))
+
+
+def test_a_view_from_before_a_moved_boundary_claims_none_of_its_neighbours_text(tmp_path, monkeypatch):
+    """Between two builds the boundary between the stable block and C's head moved: ``B`` and ``X\\n\\nH`` became
+    ``B\\n\\nX`` and ``H``. The person's own server is sent ``A\\n\\nB\\n\\nX\\n\\nH`` with each block's range recorded.
+    Sealed against the earlier view's witnesses, C's head is its own block's whole range or nothing: the earlier C is
+    not located over the ``X`` this send's stable block holds, where a suffix of the string would place it (Astra,
+    sys-r1). Sealed against the current witnesses, every block is located at its own range."""
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.observability import read_call_manifest_ref
+    from tests._context_reports import _target
+
+    root = tmp_path / 'moved'
+    monkeypatch.setenv('OUROBOROS_DATA_DIR', str(root))
+    monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(root / 'settings.json'))
+    monkeypatch.setattr(usage_accounting, 'estimate_cost_optional', lambda *args, **kwargs: 0.01)
+    _earlier_rows, earlier = _boundary_view('B', 'X\n\nH')
+    rows, current = _boundary_view('B\n\nX', 'H')
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    assert sent[0]['content'] == 'A\n\nB\n\nX\n\nH'
+    assert routed['wire_layout']['system_spans'] == [[0, 1], [3, 7], [9, 10]]
+    sealed = {}
+    for name, witnesses in (('current', current), ('earlier', earlier)):
+        fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False,
+                                     assembly_witnesses=tuple(witnesses))
+        with usage_accounting.bind_physical_attempt_context(fit):
+            attempt = _dispatch(root, 'moved', target={**_target(), 'wire_layout': routed['wire_layout']},
+                                payload={'model': 'gpt-x', 'messages': copy.deepcopy(sent), 'tools': []})
+        manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='moved')
+        sealed[name] = manifest['assembly_source_map']
+        assert sealed[name] == _layout_of(sent, witnesses, routed['wire_layout'])
+    assert [block['status'] for block in sealed['current']] == ['located'] * 3
+    assert sealed['current'][-1]['prepared_text'] == {'path': '$.messages[0].content', 'start_char': 9, 'end_char': 10}
+    assert [block['status'] for block in sealed['earlier']] == ['located', 'position_unverified', 'position_unverified']
+
+
+@pytest.mark.parametrize("bad", ["one edge", "text edges", "reversed", "past the end", "missing", "negative", "floats"])
+def test_a_malformed_block_range_locates_nothing_and_keeps_the_rest_of_the_map(bad):
+    """A recorded range that is not two whole numbers inside the joined string locates its block nowhere: no negative
+    positions, and no error that would empty the whole map at the seal; the other blocks keep their ranges (Neon,
+    sys-r1)."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    rows, witnesses = _boundary_view('B', 'H')
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    size = len(sent[0]['content'])
+    span = {'one edge': [0], 'text edges': ['0', '1'], 'reversed': [1, 0], 'past the end': [0, size + 1],
+            'missing': None, 'negative': [-size, 1 - size], 'floats': [0.0, 1.0]}[bad]
+    layout = {**routed['wire_layout'], 'system_spans': [span, *routed['wire_layout']['system_spans'][1:]]}
+    found = _layout_of(sent, witnesses, layout)
+    assert [block['status'] for block in found] == ['position_unverified', 'located', 'located'], found
+    assert all(row['prepared_text']['start_char'] >= 0 for row in found if row['status'] == 'located')
+
+
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
     core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',

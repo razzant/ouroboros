@@ -231,6 +231,16 @@ def _text_block(content, index, path):
             yield f'{path}[{index}].text', item['text']
 
 
+def _span(spans, index, text):
+    """Block ``index``'s ``(start, end)`` in ``text``, the one string its sender joined (``spans``), or None where the
+    record names none: a span that is not two whole numbers inside ``text`` locates nothing and never wipes the map."""
+    span = spans[index] if isinstance(spans, (list, tuple)) and 0 <= index < len(spans) else None
+    if (isinstance(span, (list, tuple)) and len(span) == 2 and all(type(edge) is int for edge in span)
+            and 0 <= span[0] <= span[1] <= len(text)):
+        return span[0], span[1]
+    return None
+
+
 def _layout_carriers(candidate, row, notice=None, spans=None):
     """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
     ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end)``) when C's
@@ -251,9 +261,9 @@ def _layout_carriers(candidate, row, notice=None, spans=None):
             content = messages[0].get('content')
             for path, text in _text_block(content, index, f'$.{key}[0].content'):
                 yield path, text, 0, len(text), None
-            if isinstance(content, str) and isinstance(spans, list) and 0 <= index < len(spans):
-                yield (f'$.{key}[0].content', content, *spans[index], None)
-            yield from _local_carriers(messages, key, row, notice)
+            if isinstance(content, str) and (span := _span(spans, index, content)) is not None:
+                yield (f'$.{key}[0].content', content, *span, None)
+            yield from _local_carriers(messages, key, row, notice, spans)
         if not index or index >= len(messages):
             continue
         current = messages[index]
@@ -276,10 +286,12 @@ def _layout_carriers(candidate, row, notice=None, spans=None):
 _HEAD_JOIN = '\n\n'  # what joins C's head to its rest (``section_floor._system_blocks``); a local send keeps neither copy
 
 
-def _local_carriers(messages, key, row, notice):
+def _local_carriers(messages, key, row, notice, spans=None):
     """C in a local server's send, where its insertion fact ``notice`` (``llm_messages.project_local_system_prefix``)
     put the notice: whole inside that notice, or its head ending the system item's last text (a block, or a lane's
-    fold of them) and its rest inside that notice. Without the fact no item holds a notice: one in text is quoted."""
+    fold of them) and its rest inside that notice. Where the sender recorded the blocks of the one string it joined
+    (``spans``), C's head is its own block's whole range there, never a suffix a neighbour's moved boundary could
+    fill. Without the fact no item holds a notice: one in text is quoted."""
     from ouroboros.llm_messages import local_notice_body
 
     index = notice.get('message') if isinstance(notice, dict) else None
@@ -294,6 +306,11 @@ def _local_carriers(messages, key, row, notice):
             yield rest_path, rest, start, end, None
         head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
         content = messages[0].get('content')
+        if isinstance(content, str) and spans is not None:
+            head = _span(spans, row['block'], content)
+            if head is not None and 0 < head_chars == head[1] - head[0]:
+                yield f'$.{key}[0].content', content, *head, (rest_path, rest, start, end)
+            continue
         last = len(content) - 1 if isinstance(content, list) else 0
         for path, text in _text_block(content, last, f'$.{key}[0].content'):
             if 0 < head_chars <= len(text):
