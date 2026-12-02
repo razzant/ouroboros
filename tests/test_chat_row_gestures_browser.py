@@ -44,6 +44,15 @@ RECORD_HAPTICS = """(() => { const played = window.__haptics = [];
     let telegram;
     Object.defineProperty(window, 'Telegram', { configurable: true, get: () => telegram, set: (value) => { telegram = patch(value); } });
 })()"""
+# A point of the transcript itself, outside an open row menu: under no row, menu or control, between the lowest of them
+# and the composer (null where there is none). An outside press closes a menu and still reaches what it hits
+# (ui_interactions.js bindMenu), and the header stays live under a lifted row.
+OUTSIDE = """() => { const feed = document.getElementById('chat-messages');
+    const top = document.getElementById('chat-input-area').getBoundingClientRect().top;
+    const floor = Math.max(0, ...[...feed.querySelectorAll('.chat-bubble'), ...document.querySelectorAll('.chat-row-menu')]
+        .map((node) => node.getBoundingClientRect()).filter((box) => box.top < top).map((box) => box.bottom));
+    const point = [Math.round(innerWidth / 2), Math.round((floor + top) / 2)];
+    return document.elementFromPoint(...point) === feed ? point : null; }"""
 ASSISTANT = '#chat-messages .chat-bubble.assistant.has-reply'
 USER = '#chat-messages .chat-bubble.user.has-reply'
 
@@ -263,9 +272,14 @@ def test_inside_telegram_each_moment_plays_its_one_haptic(chromium_ui, tmp_path)
         page.wait_for_timeout(700)
         finger.send('touchEnd')
         facts['press'] = played()
-        finger.send('touchStart', 195, 12)
+        # The press that closes the menu lands outside it on the transcript itself, so it opens nothing: the header's
+        # status would open the room's list, which may then lie where the drawer's swipe starts.
+        facts['outside'] = page.evaluate(OUTSIDE)
+        assert facts['outside'], ('a point of the transcript itself, outside the menu', facts)
+        finger.send('touchStart', *facts['outside'])
         finger.send('touchEnd')
         page.wait_for_timeout(450)
+        facts['closed'] = page.evaluate(ROW, ASSISTANT)['menu']
         clear()
         mid = row['y'] + row['h'] / 2
         finger.send('touchStart', 40, mid)
@@ -290,6 +304,7 @@ def test_inside_telegram_each_moment_plays_its_one_haptic(chromium_ui, tmp_path)
     assert facts['mode'] == ['tick', 'tick'], ('Swarm, then Off: a tick each', facts)
     assert facts['swipe'] == ['medium'], ('one tap as the reply point is crossed', facts)
     assert facts['press'] == ['medium'], ('one tap as the long press opens the menu', facts)
+    assert facts['closed'] == [], ('the press outside closed the menu', facts)
     assert facts['drawer']['open'] is True and facts['latch'] == ['light'], ('the finger latched the drawer open', facts)
     assert facts['menu_open']['open'] is True and facts['menu'] == [], ('a press on ☰ is its own feedback', facts)
 

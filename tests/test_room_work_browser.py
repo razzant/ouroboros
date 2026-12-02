@@ -1066,16 +1066,23 @@ def test_controls_follow_the_exact_attempt_partial_census_disconnect_and_finish(
     assert other["name"] == "Index the archived notes" and other["word"] == "No longer listed as active", other
     assert other["open"] and "no longer listed as active; its outcome is not known here" in other["detail"].lower(), other
     assert not any(item["more"] or item["resume"] or item["question"] for item in done["rows"]), done
-    # Closed by Escape from inside, Main keeps no finished list, and the keyboard reader keeps a focus.
+    # Closed by Escape from inside, Main keeps no finished list, and the keyboard reader keeps a focus: the status,
+    # which still opens the list for the room's commands (Search this chat), never for those rows.
     row_main(page, "rw-live").focus()
     page.keyboard.press("Escape")
-    gone = wait_facts(page, "main", lambda f: f["surfaceHidden"] and f["disabled"], "no finished list in Main")
+    gone = wait_facts(page, "main", lambda f: f["surfaceHidden"], "no finished list in Main")
+    assert not gone["disabled"] and gone["active"]["isTrigger"], gone
     assert gone["rows"] == [] or all(item["settled"] for item in gone["rows"])
     assert transport.decision_posts() == []
     focus = page.evaluate("() => document.activeElement === document.body || !document.activeElement ? 'body'"
                           " : `${document.activeElement.tagName}.${document.activeElement.className}`")
     evidence("focus-after-escape-on-finished-list", focus)
     assert focus != "body", "Escape on a list of finished work dropped focus to the document"
+    trigger(page).click()
+    again = wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the list for its commands")
+    assert again["rows"] == [] and again["note"] == "Nothing running or queued.", again
+    assert again["groups"] == ["Room commands"], again
+    page.keyboard.press("Escape")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1417,7 +1424,7 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
                              project_admission_hold={"label": "Waiting for Project access"})])
     page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
     main = wait_facts(page, "main", lambda f: f["exists"], "Main's control")
-    assert main["disabled"] and main["rows"] == [], "Main never lists a Project's work"
+    assert main["rows"] == [] and not main["disabled"], "Main never lists a Project's work; its status opens for its commands"
     open_project(page, PROJECT)
     closed = wait_facts(page, "project", lambda f: f["tone"] == "held" and not f["disabled"], "the Project's control")
     capture(page, "project-closed")
@@ -1453,7 +1460,7 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     open_project(page, PROJECT)
     transport.refresh()
     trigger(page, "project").click()
-    latest = wait_facts(page, "project", lambda f: f["groups"] == ["Latest task"] and len(f["rows"]) == 1,
+    latest = wait_facts(page, "project", lambda f: f["groups"] == ["Latest task", "Room commands"] and len(f["rows"]) == 1,
                         "the latest root", timeout=30)
     evidence("project-latest", latest)
     capture(page, "project-latest")
@@ -1480,7 +1487,7 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     wait_facts(page, "project", lambda f: f["surfaceHidden"], "the empty list closed")
     page.locator("#project-panel-close").click()
     main = wait_facts(page, "main", lambda f: f["exists"], "Main's control")
-    assert main["disabled"], "Main keeps no finished list"
+    assert main["rows"] == [] and not main["disabled"], "Main keeps no finished list; its status opens for its commands"
     assert transport.decision_posts() == [] and transport.posts == []
 
 
@@ -1542,6 +1549,486 @@ def test_keyboard_focus_escape_and_independent_controls(room_ui):
         page.locator("#chat-plus").click()
         page.locator(".chat-plus-menu:not([data-leaving]) [data-plus-item='attach']").click()
     wait_facts(page, "main", lambda f: f["surfaceHidden"], "Attach file dismissed the list")
+    assert transport.posts == []
+
+
+# The room's status as drawn: the question glyph and the mark beside its word, and whether its caret is the shell's ⋯;
+# the commands its list shows; colours compared with the token they resolve to.
+_BAR_SIGNS = """(root) => {
+    const trigger = document.querySelector(`${root} .rw-trigger:not([hidden])`);
+    const shown = (el) => Boolean(el) && el.getClientRects().length > 0 && getComputedStyle(el).display !== 'none';
+    const [glyph, mark, caret] = ['.rw-question', '.status-mark', '.rw-caret'].map((s) => trigger.querySelector(s));
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--mark-owner)';
+    const owner = getComputedStyle(probe).color;
+    probe.remove();
+    const shade = document.getElementById(trigger.getAttribute('aria-controls').split(' ')[0]);
+    return { layout: document.documentElement.dataset.layout, word: trigger.querySelector('.status-badge').textContent.trim(),
+        glyph: shown(glyph), glyphColor: shown(glyph) ? getComputedStyle(glyph).color : '', owner,
+        glyphWidth: shown(glyph) ? glyph.getBoundingClientRect().width : 0,
+        markWidth: shown(mark) ? mark.getBoundingClientRect().width : 0,
+        mark: shown(mark) ? `${mark.dataset.shape} ${mark.dataset.hue}` : '',
+        more: shown(caret) && caret.dataset.more === '1' && Boolean(caret.querySelector('svg[data-glyph="fluent"]')),
+        caret: shown(caret),
+        // The room the caret, or the ⋯ in its place, takes in the control's row: its margin box.
+        slot: shown(caret) ? ((style) => caret.getBoundingClientRect().width + parseFloat(style.marginLeft)
+            + parseFloat(style.marginRight))(getComputedStyle(caret)) : 0,
+        // The list's commands whether or not it is open: each one its own display says is there.
+        commands: [...(shade?.querySelectorAll('.rw-extras > *') || [])].filter((el) => getComputedStyle(el).display !== 'none')
+            .map((el) => el.dataset.roomCommand || el.dataset.chatCommand || el.textContent.trim().split(/\\s/)[0]) };
+}"""
+
+
+# The open list's controls and the composer's own (never the feed's ↓), each where it is drawn and seen (inside the
+# list's scrollport, scrolled from its end back to its start until one of its controls passes over one of the
+# composer's): that place's centre, its size, and what a press there hits.
+_SHORT_ROOM_OVERLAP = """() => {
+    const bar = document.querySelector('#page-chat .chat-page-header');
+    const body = bar.querySelector('.rw-shade:not(.cx-shade) .rw-shade-body');
+    const name = (el) => el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : '';
+    const seen = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+    const clip = body.getBoundingClientRect();
+    const box = (el, within) => { const r = el.getBoundingClientRect();
+        return { l: Math.max(r.left, within?.left ?? -Infinity), t: Math.max(r.top, within?.top ?? -Infinity),
+                 r: Math.min(r.right, within?.right ?? Infinity), b: Math.min(r.bottom, within?.bottom ?? Infinity) }; };
+    const listed = [...body.querySelectorAll('button, [role="button"], .chat-budget-pill')].filter(seen);
+    // The composer's own controls, not the ↓ that comes and goes with the feed's scroll.
+    const composed = [...document.querySelectorAll('#chat-input-area :is(button, textarea, [role="button"]):not(.chat-scroll-bottom)')]
+        .filter((el) => seen(el) && getComputedStyle(el).pointerEvents !== 'none');
+    for (let top = body.scrollHeight; top >= 0; top -= 2) {
+        body.scrollTop = top;
+        for (const own of listed) for (const other of composed) {
+            const a = box(own, clip), c = box(other);
+            const l = Math.max(a.l, c.l), t = Math.max(a.t, c.t), r = Math.min(a.r, c.r), b = Math.min(a.b, c.b);
+            if (r - l < 4 || b - t < 4) continue;
+            const point = [(l + r) / 2, (t + b) / 2];
+            const hit = document.elementFromPoint(...point);
+            const owner = listed.find((el) => el.contains(hit)) || composed.find((el) => el.contains(hit));
+            return { over: true, point, size: [r - l, b - t], scrollTop: body.scrollTop, list: name(own), under: name(other),
+                     hit: name(owner) };
+        }
+    }
+    return { over: false, clip: [clip.top, clip.bottom], listed: listed.map(name), composed: composed.map(name) };
+}"""
+# What a press at this point hits, named as the overlap names it.
+_HIT_AT = """([x, y]) => { const hit = document.elementFromPoint(x, y);
+    const el = hit?.closest('button, textarea, [role="button"], .chat-budget-pill');
+    return el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : ''; }"""
+
+# While the closed list still folds: whether it is drawn and folding, whether its host keeps the open sheet's layer, and
+# what a press at this point would meet if the folding list took presses (its inertness lifted for this one look).
+_FADING_AT = """([x, y]) => {
+    const host = document.querySelector('#page-chat .chat-page-header');
+    const surface = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+    const folding = !surface.hidden && (surface.getAnimations?.() || []).some((a) => a.playState === 'running');
+    const inert = surface.inert;
+    surface.inert = false;
+    const el = document.elementFromPoint(x, y)?.closest('button, textarea, [role="button"], .chat-budget-pill');
+    surface.inert = inert;
+    return { folding, inert, layer: host.hasAttribute('data-rw-open'),
+             hit: el ? (el.dataset.roomCommand || el.dataset.chatCommand || el.id || String(el.className).split(' ')[0]) : '' };
+}"""
+
+# A control under a pointer held down on it: whether it is pressed, the filter it is drawn with, and the shared press
+# filter's value where it stands.
+_PRESSED = """(selector) => { const el = document.querySelector(selector);
+    return { active: el.matches(':active'), filter: getComputedStyle(el).filter,
+             press: getComputedStyle(el).getPropertyValue('--press').trim() }; }"""
+
+
+def bar_signs(page, root="#page-chat"):
+    return page.evaluate(_BAR_SIGNS, root)
+
+
+def test_room_commands_open_the_rooms_search_and_a_narrow_bar_asks_with_the_question_glyph(room_ui):
+    """One status button (DESIGN "Room work status", owner 27.11.2026): a room at rest opens its list for Room
+    commands, whose first is Search this chat in Main and in a Project, at every width. It closes the list and opens
+    that room's own search; the search's Escape gives the keyboard back to the room's status, and the next Escape is
+    the room's own again (it closes a Project). A narrow Main, its Restart and budget folded into the list, ends its
+    status in ⋯, while a Project's bar, folding nothing, keeps its caret; a narrow bar draws a question waiting for the
+    owner as the question glyph in the owner's hue, the dot's width kept; moving work keeps its amber dots, and a wide
+    bar keeps its caret and the owner's dot."""
+    transport = Transport(room_ui["page"], history={1: reading(6), 42: reading(4, 0, "Project")}, projects=[PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    control = trigger(page)
+    idle = wait_facts(page, "main", lambda f: f["tone"] == "online", "an idle Main")
+    assert not idle["disabled"] and idle["rows"] == [], idle
+    wide = bar_signs(page)
+    assert (wide["caret"], wide["more"], wide["glyph"], wide["commands"]) == (True, False, False, ["search"]), wide
+    # A keyboard reader opens the idle list onto its first command, takes it, and lands in Main's search.
+    control.focus()
+    page.keyboard.press("Enter")
+    opened = wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["active"]["inSurface"], "a keyboard open")
+    assert opened["groups"] == ["Room commands"] and opened["note"] == "Nothing running or queued.", opened
+    assert page.evaluate("() => document.activeElement.dataset.roomCommand") == "search"
+    capture(page, "room-commands-idle-wide")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    assert facts(page)["expanded"] == "false", "taking Search this chat ends the list"
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the list folded away")
+    assert page.evaluate("() => Boolean(document.activeElement?.closest('#page-chat .chat-find'))"), "the keyboard is in the search"
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#page-chat .chat-find", state="hidden")
+    back = wait_facts(page, "main", lambda f: f["active"]["isTrigger"], "Escape back to the status")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    after = facts(page)
+    assert after["surfaceHidden"] and after["active"]["isTrigger"], (back, after)
+    assert page.locator("#page-chat .chat-find:not([hidden])").count() == 0
+    # Work comes and goes: the list keeps one Search this chat.
+    transport.activities = [activity("rw-live")]
+    transport.refresh()
+    control.click()
+    wait_facts(page, "main", lambda f: [item["id"] for item in f["rows"]] == ["rw-live"], "the work's row")
+    assert bar_signs(page)["commands"] == ["search"]
+    page.keyboard.press("Escape")
+    transport.activities = []
+    transport.refresh()
+    control.click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"] and f["note"] == "Nothing running or queued.", "idle again")
+    assert bar_signs(page)["commands"] == ["search"]
+    page.keyboard.press("Escape")
+    # A Project's list has its own Search, for that room's search only; its next Escape closes the Project. Its bar in a
+    # desk window is narrower than a full row but folds nothing into the list, so its status keeps its caret, idle and
+    # working (review P6, the chair's decision).
+    open_project(page, PROJECT)
+    for when, works in (("idle", []), ("working", [activity("p-live", chat_id=PROJECT["chat_id"], project_id=PROJECT["id"])])):
+        transport.activities = works
+        transport.refresh()
+        wait_facts(page, "project", lambda f: f["tone"] == ("online" if when == "idle" else "live"), f"a {when} Project")
+        signs = bar_signs(page, "#project-panel")
+        width = page.evaluate("() => document.querySelector('#project-panel .project-panel-bar').clientWidth")
+        assert width < 640 and (signs["caret"], signs["more"]) == (True, False), (when, width, signs)
+    transport.activities = []
+    transport.refresh()
+    trigger(page, "project").click()
+    wait_facts(page, "project", lambda f: not f["surfaceHidden"], "the Project's list")
+    assert bar_signs(page, "#project-panel")["commands"] == ["search"]
+    page.locator("#project-panel .rw-extras [data-room-command='search']").click()
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    assert page.locator("#page-chat .chat-find:not([hidden])").count() == 0, "never Main's search"
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#project-panel .chat-find", state="hidden")
+    wait_facts(page, "project", lambda f: f["active"]["isTrigger"], "Escape back to the Project's status")
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => document.getElementById('project-panel').hidden")
+    # A narrow Main: its Restart and budget folded after Search, so ⋯, and the question glyph for a question waiting.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
+    states = dict(header_states("main"))
+    transport.activities = states["answer"]
+    transport.refresh()
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    settle_frames(page)
+    asks = bar_signs(page)
+    assert (asks["layout"], asks["more"], asks["glyph"], asks["mark"]) == ("stack", True, True, ""), asks
+    assert asks["glyphColor"] == asks["owner"] and asks["glyphWidth"] > 0, asks
+    # The ⋯ takes its caret's slot (room_work.css): the switch moves nothing, so the word keeps the room the caret left
+    # it (on a 390 px phone ten more pixels cost "Main" its "Thinking": tests/test_floating_shell_browser.py fitting).
+    assert wide["slot"] > 0 and abs(asks["slot"] - wide["slot"]) < 0.5, (wide, asks)
+    assert asks["commands"] == ["search", "restart", "Budget"], asks
+    capture(page, "room-question-glyph-narrow")
+    control.click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the narrow list")
+    settle_unfold(page, "main")
+    capture(page, "room-commands-narrow-open")
+    # Held down, Search this chat is drawn pressed as Restart and the budget beside it are: the shared press filter
+    # (review P10). Released, it opens the search, whose Escape gives the keyboard back.
+    search_row = "#page-chat .rw-extras [data-room-command='search']"
+    box = page.locator(search_row).bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    pressed = page.evaluate(_PRESSED, search_row)
+    page.mouse.up()
+    assert pressed["active"] and pressed["press"] and pressed["filter"] == pressed["press"], pressed
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#page-chat .chat-find", state="hidden")
+    transport.activities = states["live+answer"]
+    transport.refresh()
+    page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
+    moving = bar_signs(page)
+    assert (moving["glyph"], moving["mark"]) == (False, "moving owner"), moving
+    # The glyph keeps the mark's slot: its box is as wide as the moving mark drawn in its place (review P10: the slot as
+    # rendered, not a pixel count).
+    assert abs(asks["glyphWidth"] - moving["markWidth"]) < 0.5, (asks, moving)
+    transport.activities = states["answer"]
+    transport.refresh()
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    # In Telegram's fullscreen row the status draws neither its caret nor its ⋯ (Telegram's own ⌄ ··· stand beside it,
+    # style.css); out of fullscreen its ⋯ is drawn again (review P10: what is drawn, not the rule's text).
+    for mode, drawn in (("active", False), ("expanded", True)):
+        page.evaluate("""(mode) => { document.documentElement.dataset.telegramFullscreen = mode;
+            window.dispatchEvent(new Event('ouro:host-chrome')); }""", mode)
+        settle_frames(page)
+        row = bar_signs(page)
+        assert (row["caret"], row["more"], row["glyph"]) == (drawn, drawn, True), (mode, row)
+    page.evaluate("""() => { delete document.documentElement.dataset.telegramFullscreen;
+        window.dispatchEvent(new Event('ouro:host-chrome')); }""")
+    settle_frames(page)
+    # A short room (a phone on its side, its browser's bars taking their share) with its work row open: the list
+    # reaches the composer, and where a control of the list lies over one of the composer's, a press there is the
+    # list's; closed, the same point is the composer's again (the open sheet covers what lies under it, owner
+    # 30.11.2026). Each state is awaited.
+    page.set_viewport_size({"width": 844, "height": 360})
+    control.click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"] and len(f["rows"]) > 0, "the short room's list with its work")
+    settle_unfold(page, "main")
+    short = page.evaluate(_SHORT_ROOM_OVERLAP)
+    evidence(f"room-commands-short-room-{room_ui['engine']}", short)
+    assert short["over"] and short["hit"] == short["list"], short
+    capture(page, "room-commands-short-room")
+    # Closed, it fades out over the composer, never under it (review P7). Its fade slowed for the look: while the list is
+    # still drawn its host keeps the open sheet's layer and the list is what lies on top at that point; when the fade
+    # has ended the layer is gone and the point is the composer's.
+    page.evaluate("() => document.documentElement.style.setProperty('--motion-fade', '1500ms')")
+    page.keyboard.press("Escape")
+    fading = page.evaluate(_FADING_AT, short["point"])
+    page.evaluate("() => document.documentElement.style.removeProperty('--motion-fade')")
+    evidence(f"room-commands-short-room-fading-{room_ui['engine']}", fading)
+    assert fading["folding"] and fading["inert"] and fading["layer"] and fading["hit"] == short["list"], (short, fading)
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the short room's list closed")
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        return s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    settle_frames(page)
+    assert not page.evaluate("() => document.querySelector('#page-chat .chat-page-header').hasAttribute('data-rw-open')")
+    under = page.evaluate(_HIT_AT, short["point"])
+    assert under == short["under"], (short, under)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'stack'")
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    # Wide again: the caret and the owner's dot.
+    page.set_viewport_size({"width": 1240, "height": 800})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+    page.wait_for_function("() => document.querySelector('#page-chat .rw-question').hidden")
+    settle_frames(page)
+    dotted = bar_signs(page)
+    assert (dotted["more"], dotted["glyph"], dotted["mark"], dotted["commands"]) == (False, False, "dot owner", ["search"]), dotted
+    assert transport.posts == [] and transport.decision_posts() == []
+
+
+# Leaving Project A with its list open (its fade slowed so the next list opens inside it) for Project B, whose list is
+# opened as soon as its status is there; every value the panel's cover marker takes from then on (a MutationObserver's
+# records, removals included), whose list it names, and the panel bar's layer, at B's opening and after A's fade.
+_PROJECT_HANDOFF = """async ([other, slow]) => {
+    const panel = document.getElementById('project-panel');
+    const bar = panel.querySelector('.project-panel-bar');
+    const first = bar.querySelector('.rw-trigger:not([hidden])');
+    const surfaceOf = (trigger) => document.getElementById(trigger.getAttribute('aria-controls').split(' ')[0]);
+    const surfaceA = surfaceOf(first);
+    const fading = () => !surfaceA.hidden && surfaceA.getAnimations().some((a) => a.playState === 'running');
+    const values = [];
+    const keep = (records) => records.forEach((r, i) => values.push(i + 1 < records.length ? records[i + 1].oldValue
+        : panel.getAttribute('data-rw-open')));
+    const watch = new MutationObserver(keep);
+    watch.observe(panel, { attributes: true, attributeFilter: ['data-rw-open'], attributeOldValue: true });
+    document.documentElement.style.setProperty('--motion-fade', slow);
+    window.dispatchEvent(new CustomEvent('ouro:open-project', { detail: { project: other } }));
+    let next = null;
+    for (let i = 0; i < 240 && !next; i += 1) {
+        await new Promise(requestAnimationFrame);
+        next = [...bar.querySelectorAll('.rw-trigger')].find((t) => t !== first && !t.hidden && t.getClientRects().length);
+    }
+    if (!next) return { missing: true };
+    const state = () => ({ open: next.getAttribute('aria-expanded'), value: panel.getAttribute('data-rw-open'),
+                           z: getComputedStyle(bar).zIndex });
+    const foldingA = fading();
+    next.click();
+    const opened = { ...state(), foldingA, surfaceA: surfaceA.id, surfaceB: surfaceOf(next).id };
+    for (let i = 0; i < 600 && fading(); i += 1) await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    keep(watch.takeRecords());
+    watch.disconnect();
+    document.documentElement.style.removeProperty('--motion-fade');
+    return { opened, endedA: surfaceA.hidden && !fading(), after: state(), values };
+}"""
+
+
+# Main's status as the room painted it, drawn or not: whether its question glyph is on, and its mark's shape and hue.
+_MAIN_MARK = """() => { const trigger = document.querySelector('#page-chat .rw-trigger');
+    const [glyph, mark] = ['.rw-question', '.status-mark'].map((s) => trigger.querySelector(s));
+    return { glyph: !glyph.hidden, mark: mark.hidden ? '' : `${mark.dataset.shape} ${mark.dataset.hue}`,
+             width: document.querySelector('#page-chat .chat-page-header').clientWidth }; }"""
+
+
+def test_a_room_out_of_sight_keeps_its_bars_last_answer(room_ui):
+    """A bar out of sight has no width and decides nothing (review P9): a desk window's Main, its bar narrower than a
+    full row, draws a waiting question as the question glyph; behind another page its bar has no width, and the room,
+    painted again as its bar leaves the screen (its resize), keeps the bar's last answer, so Main comes back as it
+    left."""
+    transport = Transport(room_ui["page"], history={1: reading(6)})
+    page = open_app(room_ui, transport, viewport={"width": 820, "height": 800})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+    transport.activities = dict(header_states("main"))["answer"]
+    transport.refresh()
+    page.wait_for_function("() => !document.querySelector('#page-chat .rw-question').hidden")
+    seen = page.evaluate(_MAIN_MARK)
+    assert seen["glyph"] and 0 < seen["width"] < 640, seen
+    page.locator('[data-nav-page="settings"]').evaluate("el => el.click()")
+    page.locator("#page-settings").wait_for(state="visible")
+    page.wait_for_function("() => document.querySelector('#page-chat .chat-page-header').clientWidth === 0")
+    settle_frames(page)
+    away = page.evaluate(_MAIN_MARK)
+    assert away == {"glyph": True, "mark": "", "width": 0}, away
+    page.locator('[data-nav-page="chat"]').evaluate("el => el.click()")
+    page.locator("#page-chat").wait_for(state="visible")
+    settle_frames(page)
+    back = page.evaluate(_MAIN_MARK)
+    assert back["glyph"] and 0 < back["width"] < 640, back
+    assert transport.posts == [] and transport.decision_posts() == []
+
+
+def test_a_project_switch_hands_the_panels_cover_to_the_next_list(room_ui):
+    """Every Project's room shares the panel that says its list is open (review P12): Project A left with its list open
+    folds it away, and Project B's list opened before that fade ends keeps the panel's cover from its opening, through
+    the end of A's fade and after it; the marker names B's list and the bar stays on the open sheet's layer. Closed,
+    B's own fade takes the cover away."""
+    transport = Transport(room_ui["page"], history={1: reading(6), 42: reading(4, 0, "Project"), 43: reading(3, 0, "Other")},
+                          projects=[PROJECT, OTHER_PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    open_project(page, PROJECT)
+    trigger(page, "project").click()
+    wait_facts(page, "project", lambda f: not f["surfaceHidden"], "Project A's list")
+    settle_unfold(page, "project")
+    handoff = page.evaluate(_PROJECT_HANDOFF, [OTHER_PROJECT, "2500ms"])
+    evidence(f"project-cover-handoff-{room_ui['engine']}", handoff)
+    assert not handoff.get("missing"), handoff
+    opened, after = handoff["opened"], handoff["after"]
+    assert opened["foldingA"], ("B opened inside A's fade", handoff)
+    assert opened["surfaceB"] != opened["surfaceA"], handoff
+    assert (opened["open"], opened["value"]) == ("true", opened["surfaceB"]), handoff
+    assert handoff["endedA"] and (after["open"], after["value"], after["z"]) == ("true", opened["surfaceB"], opened["z"]), handoff
+    assert handoff["values"] and None not in handoff["values"] and handoff["values"][-1] == opened["surfaceB"], handoff
+    page.keyboard.press("Escape")
+    wait_facts(page, "project", lambda f: f["surfaceHidden"], "B's list closed")
+    page.wait_for_function("() => !document.getElementById('project-panel').hasAttribute('data-rw-open')")
+    assert transport.posts == [] and transport.decision_posts() == []
+
+
+# The list's question rows as drawn, on a page of their own with the product's stylesheets: a question no listed work
+# holds (no ⋯), a work's question (its ⋯) and a running work; each row's box, its View question's and its ⋯'s, and what
+# a press at the ⋯'s centre hits.
+_QUESTION_ROWS = """async (width) => {
+    const { createRoomWork } = await import('/static/modules/room_work.js');
+    const { emptyWorkState, reconcileWorkState } = await import('/static/modules/work_status.js');
+    const work = (id, extra) => ({ work_id: id, room: 1, name: '', kind: 'task', project_id: '', episode: { task_id: id, live: true },
+        activity: 'working', transition: 'none', call: '', because: [], tails: [], turn: [], release: 'self',
+        members: { ids: [id] }, controls: [], since: 0, confirmed: true, mark: 'moving', live: true, ...extra });
+    const asking = work('t-ask', { activity: 'waiting', live: false, mark: 'still', release: 'owner',
+        because: [{ code: 'owner_answer', text: 'Waiting for your answer' }], turn: [{ kind: 'question', task_id: 't-ask', quiz_id: 'q-ask' }],
+        controls: [{ action: 'stop', target: 't-ask' }] });
+    const running = work('t-run', { controls: [{ action: 'pause', target: 't-run' }, { action: 'stop', target: 't-run', scope: 'cascade' }] });
+    const room = { activity: 'waiting', transition: 'none', call: '', amber: true, mark: 'still', confirmed: true,
+        turn: [{ kind: 'open_question', task_id: 't-old', quiz_id: 'q-old' }], works: ['t-ask', 't-run'] };
+    const state = reconcileWorkState(emptyWorkState(), { supervisor_ready: true, works: [asking, running], works_complete: true,
+        works_gaps: [], work_summary: { counts: {}, turn: 0, confirmed: true }, rooms: { 1: room } }, 1);
+    const page = document.querySelector('.page'), header = document.querySelector('.chat-page-header');
+    const badge = document.querySelector('.status-badge');
+    Object.assign(badge.dataset, { tone: 'wait', mark: 'still', owner: '1', amber: 'question' });
+    window.rooms = createRoomWork({ page, statusBadge: badge, messagesDiv: document.querySelector('.chat-messages'),
+        ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, works: () => state,
+        stateSnapshots: { latest: () => ({ supervisor_ready: true, works: [], works_complete: true }) },
+        liveCardRecords: new Map(), pendingSubmissions: new Map() });
+    header.querySelector('.rw-trigger').click();
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return true;
+}"""
+_QUESTION_GEOMETRY = """(size) => {
+    const list = document.querySelector('.chat-page-header .rw-list');
+    list.style.inlineSize = size;
+    const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom }; };
+    return [...list.querySelectorAll('.rw-row')].map((row) => {
+        const more = row.querySelector('.rw-more'), view = row.querySelector('.rw-pill-question');
+        const centre = more ? (() => { const r = more.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })() : null;
+        return { id: row.dataset.id, more: row.dataset.more, row: box(row), main: box(row.querySelector('.rw-main')), view: box(view),
+            end: parseFloat(getComputedStyle(row).paddingInlineEnd), moreHit: centre ? more.contains(document.elementFromPoint(...centre)) : null };
+    });
+}"""
+
+
+def test_a_question_row_without_its_more_gives_view_question_the_rows_end(room_ui):
+    """A question's row with no ⋯ gives View question the row's end; a row with its ⋯ keeps that ⋯ whole and pressable;
+    in a narrow list each View question goes under its row's words, and back beside them when the list widens (DESIGN
+    "Room work status", review P5, owner 27.11.2026)."""
+    page = room_ui["page"]
+    page.set_viewport_size({"width": 1240, "height": 800})
+    page.route("**/question-rows", lambda route: route.fulfill(content_type="text/html", body="""
+        <!doctype html><html data-theme="dark" data-layout="docked"><head><meta charset="UTF-8">
+        <link rel="stylesheet" href="/static/ui.css"><link rel="stylesheet" href="/static/style.css">
+        <link rel="stylesheet" href="/static/room_work.css">
+        <style>body{display:block;margin:0}.page{position:relative;width:560px;height:760px}</style></head>
+        <body><div class="page active"><header class="chat-page-header app-page-header"><div class="app-page-title-block">
+        <div class="app-page-title-row"><span class="app-page-title">Main</span></div></div>
+        <div class="app-page-actions ui-chrome-group"><span class="status-badge">Waiting for your answer</span></div>
+        </header><div class="chat-messages"></div></div></body></html>"""))
+    page.goto(room_ui["url"] + "/question-rows")
+    page.evaluate(_QUESTION_ROWS, 560)
+    page.wait_for_selector(".chat-page-header .rw-row", state="attached")
+    wide = {row["id"]: row for row in page.evaluate(_QUESTION_GEOMETRY, "")}
+    assert [(key, wide[key]["more"]) for key in ("question:t-old:q-old", "t-ask", "t-run")] == [
+        ("question:t-old:q-old", "0"), ("t-ask", "1"), ("t-run", "1")], wide
+    bare = wide["question:t-old:q-old"]
+    assert abs(bare["row"]["r"] - bare["end"] - bare["view"]["r"]) <= 1, ("View question at the row's end", bare)
+    for key in ("t-ask", "t-run"):
+        assert wide[key]["moreHit"] is True, ("the row's ⋯ whole and pressable", wide[key])
+    asked = wide["t-ask"]
+    assert asked["view"]["r"] <= asked["row"]["r"] - asked["end"] - 20, ("its ⋯ keeps the row's end", asked)
+    for key in ("question:t-old:q-old", "t-ask"):
+        assert abs(wide[key]["view"]["t"] - wide[key]["main"]["t"]) < wide[key]["main"]["b"] - wide[key]["main"]["t"], (
+            "beside the row's words in a wide list", wide[key])
+    narrow = {row["id"]: row for row in page.evaluate(_QUESTION_GEOMETRY, "300px")}
+    for key in ("question:t-old:q-old", "t-ask"):
+        assert narrow[key]["view"]["t"] >= narrow[key]["main"]["b"] - 0.5, ("under the row's words in a narrow list", narrow[key])
+    assert narrow["t-ask"]["moreHit"] is True, narrow["t-ask"]
+    again = {row["id"]: row for row in page.evaluate(_QUESTION_GEOMETRY, "")}
+    assert again["question:t-old:q-old"]["view"]["t"] < again["question:t-old:q-old"]["main"]["b"], again
+    page.evaluate("rooms.destroy()")
+
+
+def test_search_taken_from_the_status_returns_there_also_when_already_open(room_ui):
+    """Search opened from the draft with the keyboard, then taken again from the room's status while it is open: its
+    Escape gives the keyboard back to the status, the door it was last taken from, and the query stays (review P3,
+    owner 27.11.2026)."""
+    transport = Transport(room_ui["page"], history={1: reading(6)}, projects=[PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    wait_facts(page, "main", lambda f: f["tone"] == "online", "an idle Main")
+    page.locator("#chat-input").focus()
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    page.keyboard.type("evidence")
+    trigger(page).click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the room's list over the open search")
+    page.locator("#page-chat .rw-extras [data-room-command='search']").click()
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the list closed")
+    field = page.locator("#page-chat .chat-find-input")
+    assert field.input_value() == "evidence" and field.evaluate("(el) => el === document.activeElement")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#page-chat .chat-find", state="hidden")
+    wait_facts(page, "main", lambda f: f["active"]["isTrigger"], "Escape back to the status")
+    assert transport.posts == []
+
+
+def test_both_search_doors_read_the_installed_translation(room_ui):
+    """Search this chat in the room's list and in the composer's "+" read the install's one translation of those words,
+    a memory that holds only the composer's source text serving both (review P2, owner 27.11.2026)."""
+    transport = Transport(room_ui["page"], history={1: reading(6)}, projects=[PROJECT])
+    page = open_app(room_ui, transport, viewport={"width": 1240, "height": 800})
+    wait_facts(page, "main", lambda f: f["tone"] == "online", "an idle Main")
+    page.evaluate("""async () => { const i18n = await import('/static/modules/i18n.js');
+        i18n.setMissTransport(() => Promise.resolve(null));
+        i18n.applyPayload({ language: 'de', english: false, entries: { 'Search this chat': { text: 'Diesen Chat durchsuchen' } } }); }""")
+    trigger(page).click()
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the room's list")
+    room_door = page.locator("#page-chat .rw-extras [data-room-command='search']").inner_text().strip()
+    page.keyboard.press("Escape")
+    wait_facts(page, "main", lambda f: f["surfaceHidden"], "the list closed")
+    page.locator("#chat-plus").click()
+    composer_door = page.locator(".chat-plus-menu [data-plus-item='search']")
+    composer_door.wait_for()
+    page.wait_for_function("() => document.querySelector('.chat-plus-menu [data-plus-item=\"search\"]').textContent.includes('Diesen')")
+    assert [room_door, composer_door.inner_text().strip()] == ["Diesen Chat durchsuchen"] * 2
+    page.keyboard.press("Escape")
     assert transport.posts == []
 
 
