@@ -6158,6 +6158,13 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 .model-sheet > .chat-model-search { flex: 0 0 auto; }
 .model-sheet > .ui-field-help { flex: 0 0 auto; margin: var(--space-1) 0; padding-inline: var(--space-3); }
 .model-sheet-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+/* Under a finger the list keeps at least one row of a finger's height; where the sheet is shorter than its parts (a
+   phone held sideways, a help said in two lines in another language) the sheet scrolls, so a model brought into view
+   shows its whole name. */
+@media (pointer: coarse) {
+    .ui-popup.model-sheet { overflow-y: auto; }
+    .model-sheet-list { min-height: var(--touch-target-min); }
+}
 .model-sheet-scrim { position: fixed; inset: 0; z-index: calc(var(--z-popover) - 1); background: var(--scrim); }
 /* Unplaced, it names its own height bound, which an expanded quotation in its head takes a third of. */
 .model-sheet[data-sheet="bottom"] {

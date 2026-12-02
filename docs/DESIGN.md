@@ -599,7 +599,8 @@ move among rows, then Right and Left between that row's model and its Pin (until
 either; the active row stays its model's. Tab leaves for the tier. Search spans the sources, a model once per provider; a key that cannot send keeps Settings'
 "(no key)", "(off)", "(removed)"; where only Main can lead, the list says so and leads to Settings › Accounts and keys.
 The catalog suggests and never admits: any id can be used as typed. It is read when the sheet opens, never polled.
-Under a finger opening raises no keyboard: the field takes focus on its own press. Escape clears the field, then
+Under a finger opening raises no keyboard: the field takes focus on its own press; the list keeps at least one row, and
+a sheet shorter than its parts (a phone held sideways, a help in two lines) scrolls. Escape clears the field, then
 closes. A pick posts at once and closes; Send waits for it, Panic never does.
 
 **The tier strip** at the Model sheet's foot offers Flex (`economy`), Standard, Fast and Ultrafast for the current
