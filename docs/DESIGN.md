@@ -374,7 +374,7 @@ card names its own wake stopped by that budget, read again when the budget is sa
 since raising the budget alone resumes nothing and Resume and Stop now stay on its card and block. Activity names a
 work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes or hours; a
 missing one is absent, never `0s`. A narrow temporary-space tray puts a qualified size under its group's name. A widget
-card's ⋮ menu and move handle are one quiet pair at its head's end; lifecycle controls wrap below. Costs shows a
+card's ⋯ menu and move handle are one quiet pair at its head's end; lifecycle controls wrap below. Costs shows a
 placed widget whole and a chosen room's daily spend (owner 2026-11-22), the pair a door to Widgets, content the
 author's, order the owner's.
 
@@ -1017,7 +1017,8 @@ Two shapes carry a tone, and they are not interchangeable:
   dot + text. Filling it would turn every inline status into a badge and make
   "connected" the loudest thing on the panel. A room's status beside its title is
   its word and status mark (the sentence's own green dot only at rest), with a caret
-  when it opens, never a filled chip.
+  when it opens (the shell's ⋯ where its bar has folded its own controls into the
+  list, §10), never a filled chip.
 - **A status chip** — `.ui-chip[data-tone]`. The full triple, because the chip
   *is* the status and has nothing else to carry it.
 
@@ -1661,13 +1662,14 @@ Reviews in their actual nodes.
 
 ### Room work status
 
-The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens. A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
+The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens (the shell's ⋯ where its bar has folded its own controls into the list, §10). A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
 A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
 working, then queued, waiting, paused, and its mark is the server's status mark
 (Status marks): moving dots while anything in it runs (a paused work's finishing review too), still dots while it queues or waits on
 something that ends by itself, two bars while paused, a faint ring when
 unconfirmed. While something waits for the owner the mark is amber (Status marks)
-beside the room's word; a Pause is not the owner's turn. What waits is the server's `turn`: a question
+beside the room's word; a Pause is not the owner's turn. On a narrow bar a question waiting for the owner's answer is
+the question glyph in the amber dot's place, in the same hue; moving dots keep their shape and an action keeps the dot. What waits is the server's `turn`: a question
 a task stands on (`question`), one still unanswered while its work goes on or after it ended
 (`open_question`: the set Main's pill counts, kept across a read that does not vouch against it), an owner
 action. At rest `Online` keeps its green dot, a status sentence's own, or shows the amber one. Only what the
@@ -1683,9 +1685,11 @@ Pressing the status, or ↓/↑ on it, opens that
 room's work and only that room's as one floating list under the bar's capsules, the same in every
 room (an opaque sheet of its own from the status capsule to the bar's last control): one row per work, the owner's unconfirmed sends, and unfinished cards an
 incomplete read has not confirmed (shown unknown, without controls). A Project
-with nothing else keeps its latest represented root card. Main's list opens when there is work or a start to show; a
-Project's starts with the room's whole name, wrapped (its title in the bar keeps one line, §10), so its title
-opens it even when nothing is listed, and the list then says `Nothing running or queued.` A row names its work (its
+with nothing else keeps its latest represented root card. Every room's list ends with `Room commands` (§10), so its
+status opens it even when nothing is listed, and the list then says `Nothing running or queued.` above them, but only
+when the room's current complete read over an open socket proves it: a read without its work, an incomplete or a
+failed one says the list may be incomplete instead; a
+Project's starts with the room's whole name, wrapped (its title in the bar keeps one line, §10). A row names its work (its
 coined name or the request's title, never `Continue: …`, else the owner's
 message) in two lines that keyboard focus or open details show whole, with the
 state under the name and its quiet line beside it, the row's mark before it (an
@@ -1717,8 +1721,8 @@ owner message, else the room reads history around the work's first message and
 lands there with the list open. Until then a row claims nothing
 about where its message is; when the room's history holds none (`No message yet.`,
 or `No message saved in this chat.` once ended), belongs to another room, or cannot
-be checked, its details say so. `View question`
-goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
+be checked, its details say so. `View question`,
+at its row's end or under its words in a narrow list, goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
 row links one, and each further one, one whose work is unconfirmed, or one no listed work holds, has its own row,
 named by the question's first words (`Question` when its row carries none, as Main's own does) under its card's status word; that row's name goes to the question too. A row offers exactly the
 controls the server lists for its work, each at its exact task, on the shared
@@ -2319,7 +2323,7 @@ Room closure, Escape, Back and Panic close the sheet (`message_share.js`).
 
 Cmd+F on a Mac (Ctrl+F stays the field's), Ctrl+F elsewhere, searches the saved messages of the room in front: Main, or
 the Project over it; elsewhere, and in a dialog or menu, the key stays the page's. A finger opens it from "+" → Search
-this chat. One sheet floats under the room's bar at its trailing edge, the column's edge in a wide room (the bar's
+this chat, or from `Search this chat` in the room's list, whose status then takes the focus back. One sheet floats under the room's bar at its trailing edge, the column's edge in a wide room (the bar's
 width on a phone), in the menus' material: the field with its count, ↑ newer, ↓ older and ×, then the matches newest
 first, each its author, time and a
 snippet with the words in the crimson word. Its corner is the composer field's sheet radius: half its height around the
@@ -2357,7 +2361,7 @@ leads), each chip is listed in "+" under its skill's name. A skill's trusted pag
 only through its small context (its provider, a notice, words into the draft)
 and never draws into the composer or the feed. A module that fails is off for
 this page with one notice naming it; the rest of the page keeps working.
-The owner hides or shows each placed control (chip, "+" item, reply action) in the skill's Details or its card's ⋮ menu, one saved choice for all windows; skill and card stay, and Stop / Start is separate.
+The owner hides or shows each placed control (chip, "+" item, reply action) in the skill's Details or its card's ⋯ menu, one saved choice for all windows; skill and card stay, and Stop / Start is separate.
 
 **A start the page did not outlive is not repeated by itself.** A page
 module, a skill's module or route frame and an app card are code the core did
@@ -2386,7 +2390,7 @@ the skill's sheet at Sign-ins; one tray, within the card's two, shows only while
 owner (a refused refresh, a permission withheld or newly asked for, a required service with no account). On the sheet
 each service is a group whose head holds `Add account` (`Sign in` for a one-account service) and `Clients…` above a §6
 row per account: the account, `via` its client, a status word, what is and is not allowed, `Sign in again` when
-needed and a ⋮ menu with Sign in again, Disconnect here and Revoke at the provider. The sign-in and clients editors
+needed and a ⋯ menu with Sign in again, Disconnect here and Revoke at the provider. The sign-in and clients editors
 open in place under the head, never as a modal: choose among clients with a known return address before opening the provider. Prefer the account's own client,
 then one a sibling skill used for that address, then the sole eligible client. Show the literal scope words with each permission before the sign-in page opens; the press answers for exactly what was shown (those words and the saved client's registration, or the provider's address for a client the host registers), so a client, provider or permission changed meanwhile says so and starts nothing. A skill whose current bytes may not act now (off, no review that lets them run, not run here) starts no sign-in: its sheet says why in place of Sign in, and Disconnect and Revoke stay. The loopback note (the sign-in comes back to the computer where Ouroboros runs) shows exactly when the page is not
 on a loopback host and the client returns to loopback, by its rule or by an exact loopback address; a client secret is a password field sent once, never shown
@@ -2954,7 +2958,7 @@ widget's content belongs to its author. The board scrolls with crisp edges: its
 cards keep their edges rather than taking the shared fade.
 
 - **One surface per card.** A card is its head (title; a framed card's status and
-  Start; the ⋮ menu and the move grip) over its content: a frame lies on the card
+  Start; the ⋯ menu and the move grip) over its content: a frame lies on the card
   itself, with no second box around it, and a stopped frame's facade is a tray in
   its place. A narrow page (a phone, the mini app) keeps nearly its whole width.
 - **A masonry in the owner's order.** Cards are packed into columns like a
@@ -3004,10 +3008,10 @@ cards keep their edges rather than taking the shared fade.
   (natural again within a few pixels of it, where the board sees it), the corner
   both, each previewed live, Escape cancelling; the edges lie mostly in the gap
   beside the card, leaving its edge content to the widget. On touch screens,
-  Resize in ⋮ opens only that card's touch-tall foot: Done and a grip (vertical:
+  Resize in ⋯ opens only that card's touch-tall foot: Done and a grip (vertical:
   height, sideways: width). Done, Escape, leaving or an outside tap the board
   hears closes it; scrolling keeps it. Opening and closing save nothing. Edge
-  arrow keys step widths and heights. Every ⋮ menu offers Move, Size (1, 2, 3
+  arrow keys step widths and heights. Every ⋯ menu offers Move, Size (1, 2, 3
   columns, Full width, Reset size: author's width, natural height) and Height
   (Natural height and three heights), plus framed cards' launch policy and
   Shown in chat (one checked item per chat control the skill supplies). In narrow
@@ -3021,7 +3025,7 @@ cards keep their edges rather than taking the shared fade.
   holds back the others. Leaving Widgets stops the cards that do not keep running;
   one that starts again on return keeps its last height meanwhile (its frame is a
   new document).
-- **Stop holds until Start.** A running card's Stop is in its ⋮ menu. A card the
+- **Stop holds until Start.** A running card's Stop is in its ⋯ menu. A card the
   owner stopped rests as its facade with Start on this device across reloads,
   until Start or a launch policy of Auto or Keep running starts it. A card whose
   start the page did not outlive, or whose files went away, rests the same way
@@ -3106,7 +3110,7 @@ a server entry):
    capsule's name and an unchosen option take the secondary ink, bible principle 4).
 
 An installed skill's card keeps this anatomy at every width: its name and marks share the first line with the switch
-and ⋮ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
+and ⋯ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
 skill's sheet) and provenance run the card's width below.
 
 **A row's words follow bible principle 7.** Its primary choices and owner actions stay
@@ -3957,7 +3961,7 @@ never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the nav
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
 head the list, which scrolls under the shared fade. The list gives the folder's own entries first and its hidden (dot)
-ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle; Widgets' band holds its name alone, as low as the name needs without the macOS band.
+ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle while its creation form is closed; Widgets' band holds its name alone, as low as the name needs without the macOS band.
 Files shows the folder's list and the chosen file side by side while its own width holds both (the `files`
 container, 700 px); narrower, the list comes first and a chosen file replaces it with a round Back to its folder, which
 keeps an unsaved draft: the file's row says `unsaved` (a new file's draft has its own row at the top) and reopens
@@ -4012,10 +4016,12 @@ ink over a light veil, still glass beside its neighbours.
 ### A room's bar is the law of places
 
 A room's bar is the law of places (owner 24.10): it holds what has a state and the emergency exit, and a
-command lives under the capsule of the state it changes; there is no ⋯ and no More. Main's bar holds its status,
-the consciousness chip, Restart, Panic and the budget; whenever the bar itself is narrow, on a phone or in a
-narrow window, Restart and the budget are the work list's last rows `Restart` and `Budget` — the same controls,
-placed by the bar's width. In Telegram's shared row the consciousness chip joins them as the row `Consciousness`, its
+command lives under the capsule of the state it changes; there is no separate ⋯ or More: the status opens the room's
+list, whose last group, `Room commands`, starts with `Search this chat` in every room; where a narrow bar has folded its
+own controls into that group, its status ends in ⋯ instead of its caret, and a bar that folds nothing (a Project's)
+keeps its caret. Main's bar holds its status, the consciousness chip, Restart, Panic and the budget;
+whenever the bar itself is narrow, on a phone or in a narrow window, Restart and the budget follow in that group as
+`Restart` and `Budget` — the same controls, placed by the bar's width. In Telegram's shared row the consciousness chip joins them as the row `Consciousness`, its
 next wake and mark beside the name, before Restart and the budget (owner 17.11, 2A).
 A Project's bar holds its name and status, the same chip and Panic
 (`web/modules/chat_header.js`); the chip leads the end group, so a status word never moves it. The chip is
@@ -4047,7 +4053,7 @@ work by 18:53, in 11 min; not confirmed` and Check; after Panic, a line per comp
 asked, not confirmed; 1 allowed to finish on their own; the last stops no later than 23:30:00` (`web/modules/remote_sessions.js`).
 In Main and Project, the bar has no continuous backing strip:
 the title and status share one floating capsule (`--chip-float`, non-shrinking
-mark and caret with inline inset), and each command is its own floating capsule
+mark and caret, or ⋯, with inline inset), and each command is its own floating capsule
 (owner 21.10). No band, mask or clip is drawn under or between them, so the capsules float over the transcript
 (owner 2026-11-01); at the edge the transcript under them is darkened and blurred ("A room's edges"). Nothing hangs under the bar but its lists and search; a page
 has no caption line, its sidebar row and its tabs name it.
@@ -4112,9 +4118,10 @@ Inside Telegram the page announces readiness, fills the screen (fullscreen if gr
 and disables swipe-down so lists scroll. Telegram owns Back while a layer is open, Close otherwise; the page
 then draws no Back. Its bars take the room's colour; System appearance follows Telegram's theme. Safe areas apply
 on all sides (`web/modules/host_telegram.js`). Fullscreen sections share one title baseline beside the drawer
-picture and one action, 12px clear of both host buttons (108px, 100px safe sides). Below 416px that row cannot hold
-the name beside the action, so the action takes the line under it and the name stays whole, ending in an ellipsis
-only at the host's buttons. The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
+picture and one action, 12px clear of both host buttons (108px, 100px safe sides); the name ends a gap before the
+action as it is drawn, whatever its label's length. Where that row cannot hold the name (at least 4rem) beside the
+action, the action takes the line under it and the name stays whole, ending in an ellipsis only at the host's buttons.
+The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
 
 Enforcement: `tests/test_design_system_gate_browser.py` visits every registered
 page and Settings' home and pages in WebKit and Chromium at 320, 360, 390, a Telegram-like

@@ -9,7 +9,9 @@ import { readFile } from 'node:fs/promises';
 import * as portable from '../modules/ui_primitives.js';
 import * as existing from '../modules/ui_helpers.js';
 import { escapeHtmlAttr } from '../modules/utils.js';
-import { domDouble } from './dom_double.js';
+import { appendHtml, domDouble } from './dom_double.js';
+import { countedFilterFaults, moreTriggerFaults } from './helpers/shared_parts.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 
 const settingsCss = await readFile(new URL('../settings.css', import.meta.url), 'utf8');
 const onboardingCss = await readFile(new URL('../onboarding.css', import.meta.url), 'utf8');
@@ -580,4 +582,81 @@ test('a switch, Back and a search field are drawn only as their own part (S4)', 
         ['skills.js: id="skills-installed-search" has the one search look now; take it off SEARCH_OWED']);
     assert.deepEqual(rawFormFaults({ 'skills.js': '<p>no field</p>' }, {}, owed),
         ['skills.js: SEARCH_OWED names id="skills-installed-search", which no search field here carries']);
+});
+
+// A card's More and a counted filter are checked on the controls each renderer draws, in that renderer's own test
+// (helpers/shared_parts.js: widget_card, skill_card_renderer, skill_sources_view, skill_sign_in; dashboard_read_states
+// for Logs, skills_page, skill_browse, agents_settings). Here, the reader itself both ways, and the sheets.
+test('a More is read as the shell\'s ⋯ named by its tooltip, however its markup is laid out', () => {
+    const read = (html) => moreTriggerFaults(appendHtml(domDouble().el(), html));
+    const trigger = (attrs, inner) => `<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" ${attrs}>${inner}</button>`;
+    assert.deepEqual(read(trigger('aria-label="More for a" title="More for a"', `\n            ${SHELL_ICONS.more}\n        `)), [],
+        'the glyph on a line of its own is the glyph');
+    // ...and what fails: a typed mark, another glyph, no tooltip, a tooltip other than the name.
+    assert.deepEqual(read(trigger('aria-label="More for a" title="More for a"', '⋮')),
+        ['More for a: not the shell\'s ⋯', 'More for a: a mark typed as its text']);
+    assert.deepEqual(read(trigger('aria-label="More for a" title="More for a"', SHELL_ICONS.close)), ['More for a: not the shell\'s ⋯']);
+    assert.deepEqual(read(trigger('aria-label="More for a"', SHELL_ICONS.more)), ['More for a: its name is not its tooltip']);
+    assert.deepEqual(read(trigger('aria-label="More for a" title="Options"', SHELL_ICONS.more)), ['More for a: its name is not its tooltip']);
+});
+
+// A More anywhere is the shell's one ⋯ (SHELL_ICONS.more; DESIGN "Close and More use the shared glyphs"): a mark typed as
+// a control's whole text (⋮, ⋯, ︙) takes the font's size and weight instead. A source scan, so a module that has no test
+// of its own drawing is held to it too.
+const TYPED_MORE = /(?:>|(?:textContent|innerText|innerHTML)\s*=\s*['"`])\s*[⋮⋯︙]\s*(?=<|['"`])/g;
+const typedMores = (modules) => Object.entries(modules)
+    .flatMap(([name, source]) => [...source.matchAll(TYPED_MORE)].map(() => `${name}: a More typed as text, not SHELL_ICONS.more`));
+
+test('no module types a More mark as a control\'s text', () => {
+    assert.deepEqual(typedMores(moduleSources), []);
+    assert.deepEqual(typedMores({
+        'a.js': '`<button class="skills-card-menu-trigger" aria-label="More" title="More">\n    ⋮\n</button>`',
+        'b.js': "more.textContent = '⋯';",
+    }), ['a.js: a More typed as text, not SHELL_ICONS.more', 'b.js: a More typed as text, not SHELL_ICONS.more']);
+    // ...and what keeps working: the glyph set by a DOM call, words that mention the mark, a command ending in an ellipsis.
+    assert.deepEqual(typedMores({
+        'a.js': 'kebab.innerHTML = SHELL_ICONS.more;  // the shell\'s one ⋯',
+        'b.js': '// the switch and ⋯ at its end\n`<button role="menuitem">Rename…</button>`',
+    }), []);
+});
+
+test('a counted filter is read as its words and the one count mark, however its markup is laid out', () => {
+    const read = (html) => countedFilterFaults(appendHtml(domDouble().el(), html));
+    const chip = (inner) => `<button type="button" class="filter-chip">${inner}</button>`;
+    assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span><span class="filter-count">39</span>')
+        + chip('<span class="filter-chip-label">All</span> <span class="filter-count">3</span>')
+        + chip('<span class="filter-chip-label">Made here</span>\n    <span class="filter-count"></span>')
+        + chip('<span class="filter-chip-label">Needs you</span>')), [],
+    'the mark right after the words or after a space, a count not known yet, a filter that counts nothing');
+    // ...and what fails: a number written as words, a number in another page's class, words outside their label, the
+    // count before the words.
+    assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span>39')), ['Off: "39" stands outside its .filter-count']);
+    assert.deepEqual(read(chip('<span class="filter-count">39</span> <span class="filter-chip-label">Off</span>')), ['Off: its count comes before its words']);
+    assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span><span class="skills-category-count">39</span>')),
+        ['Off: "39" stands outside its .filter-count']);
+    assert.deepEqual(read(chip('Off <span class="filter-count">39</span>')), ['Off 39: its words are not its .filter-chip-label']);
+});
+
+// A page sizes a filter only by its --control-* tokens on a scope (the register's entry): no page sheet sets anything
+// else on the chip, its words or its count, so one look holds on every page that counts its filters.
+function filterSheetFaults(sheets) {
+    return Object.entries(sheets).flatMap(([name, css]) => cssRules(css)
+        .filter((rule) => rule.selectors.some((selector) => /\.filter-(?:chip|chip-label|count)(?![\w-])/.test(selector)))
+        .flatMap((rule) => rule.body.split(';').map((declaration) => declaration.split(':')[0].trim())
+            .filter((property) => property && !property.startsWith('--control-'))
+            .map((property) => `${name}: ${rule.selectors.join(', ')} sets ${property}`)));
+}
+
+test('a counted filter keeps one look: no page sheet restyles it, and ui.css lays out its line and hides an empty count', () => {
+    assert.deepEqual(filterSheetFaults(pageSheets), []);
+    assert.deepEqual(filterSheetFaults({ 'page.css': '.agents-filters > .filter-chip { --control-h: var(--control-h-sm); }' }), [],
+        'a page may size its chips by the control token');
+    assert.deepEqual(filterSheetFaults({ 'page.css': '.logs-kinds .filter-count { color: red; }\n.filter-chip.custom { display: block; }\n'
+        + '.x .filter-chip-label { font-weight: 700; --control-h: 1px; }' }),
+    ['page.css: .logs-kinds .filter-count sets color', 'page.css: .filter-chip.custom sets display', 'page.css: .x .filter-chip-label sets font-weight']);
+    // The shared part lays the chip out itself (no :has()), hides a count not known yet, and a hidden chip stays hidden
+    // where ui.css is the only sheet.
+    assert.equal(displayOf(sharedCss, '.filter-chip'), 'inline-flex', 'words and count stand on one line');
+    assert.equal(displayOf(sharedCss, '.filter-count:empty'), 'none', 'a count not known yet takes no room');
+    assert.equal(displayOf(sharedCss, '.filter-chip[hidden]'), 'none', 'a hidden filter stays hidden in an author frame');
 });
