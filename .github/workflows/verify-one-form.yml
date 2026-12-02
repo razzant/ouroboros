@@ -1,0 +1,71 @@
+name: Card form on Ubuntu WebKit (focused check)
+on:
+  push:
+    branches: ['verify/one-tea-form-3f7eb6c8be56']
+permissions:
+  contents: read
+jobs:
+  tea-form:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the reviewed product, excluding this runner definition
+        env:
+          PRODUCT: '3f7eb6c8be56eb7a042821338a44128c4274a67f'
+          TREE: 'edddf9b808c8a1734c86a33ef59d35d6e4975adf'
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/verify-one-form.yml'
+          git checkout --detach "$PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          printf 'Product: `%s` · tree: `%s` · runner: `%s`\n' "$PRODUCT" "$TREE" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: Prepare WebKit and its pinned Node driver
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node webkit
+      - name: Submit the tea order and read it back
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/form-reports" "$RUNNER_TEMP/form-shots"
+          testname=test_a_form_default_the_owner_keeps_is_data_and_only_their_typing_is_their_words
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/form-evidence" -- python -m pytest \
+            "tests/test_living_card_form_owner_words_browser.py::$testname" -m ui_browser -q --tb=short \
+            --junitxml="$RUNNER_TEMP/form-reports/one.xml"
+          python - "$testname" <<'PY'
+          import hashlib, os, shutil, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          t = Path(os.environ['RUNNER_TEMP'])
+          cases = ET.parse(t/'form-reports/one.xml').findall('.//testcase')
+          assert len(cases) == 1 and cases[0].get('name') == sys.argv[1], 'expected exactly the named test'
+          assert all(cases[0].find(kind) is None for kind in ('failure','skipped','error')), 'test did not pass'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print('Ubuntu WebKit: 1 passed, 0 failed, 0 skipped.', file=summary)
+              for name in ('living-card-form-owner-words.png','living-card-form-readback.png'):
+                  shot, = (t/'form-evidence').rglob(name)
+                  data = shot.read_bytes()
+                  assert data.startswith(b'\x89PNG\r\n\x1a\n')
+                  shutil.copyfile(shot, t/'form-shots'/name)
+                  print(f'{name}: `{hashlib.sha256(data).hexdigest()}`', file=summary)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: card-form-webkit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/form-shots/living-card-form-owner-words.png
+            ${{ runner.temp }}/form-shots/living-card-form-readback.png
+          if-no-files-found: error
+          retention-days: 7
