@@ -2135,7 +2135,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     align-items: center;
     gap: var(--space-1) var(--space-2);
     min-width: 0;
-    min-height: 34px;
+    min-height: var(--control-h);
 }
 /* Source beside a wide Model, then Account / Effort / Access; fewer columns as the card narrows. Tracks yield to the
    card (minmax(0, …)). */
@@ -2207,7 +2207,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     display: inline-flex;
     align-items: center;
     gap: var(--checkbox-gap);
-    min-height: 34px;
+    min-height: var(--control-h);
     color: var(--text-primary);
     font-size: var(--type-body);
     cursor: pointer;
