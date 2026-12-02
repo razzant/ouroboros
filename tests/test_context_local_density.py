@@ -895,6 +895,34 @@ def test_a_later_boundary_keeps_the_pointer_a_refused_send_chose(routes, monkeyp
     assert _project_wake_input(call) is False and call.messages[index]["content"] == pointer
 
 
+@pytest.mark.parametrize("binding,room", [("bound", "lines"), ("bound", "count"), ("bound", "pointer"),
+                                          ("unbound", "count")])
+def test_the_send_time_pointer_carries_the_wakes_interruption_note(routes, monkeypatch, tmp_path, binding, room):
+    """Astra r17 (4): the exact input pointer a refused send put in place of an own wake's whole input dropped what the
+    start's own pointer carries (``rescued_start``): the interrupted project work line, else their count. It chooses
+    the note by the start's rules (``noted_pointers``): the lines read from the verified source where the walk holds
+    them, else their count (all an unstored source leaves), else the pointer alone; the work is never refused for a
+    note. Its reader still returns the whole observation."""
+    from ouroboros import context_fit, context_input_selection
+
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(0, binding))
+    walk, count = context_input_selection.start_view, "named by this wake's observation: 1, each a line starting"
+
+    def holding(plan, content, **options):  # a walk whose window holds no larger note than ``room`` asks
+        text = json.loads(content)
+        if INTERRUPTED in text and room != "lines" or count in text and room == "pointer":
+            raise context_fit.MinimumViewUnfit("fixture", fixed_tokens=2, memory_tokens=0, reserve_tokens=0,
+                                               window_tokens=1, ratio=1.0)
+        return walk(plan, content, **options)
+
+    monkeypatch.setattr(context_input_selection, "start_view", holding)
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert passes[0] == "task_input_by_source" and len(sent) == 1 and message["content"] == "Reply."
+    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
+    assert pointer.count(INTERRUPTED) == (room == "lines") and (count in pointer) == (room == "count")
+    assert _pointer_source(env, task, pointer) == task["text"] and INTERRUPTED in task["text"]
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
