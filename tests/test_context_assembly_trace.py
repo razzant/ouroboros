@@ -657,6 +657,70 @@ def test_a_joined_send_holds_its_blocks_only_in_its_string_and_its_declared_noti
     assert [block['status'] for block in found['earlier']] == ['located', 'position_unverified'], found['earlier']
 
 
+def test_an_alternating_send_locates_no_row_it_joined_and_every_other_row_at_its_own_place(monkeypatch):
+    """The copy a strict chat template is sent once it refused the turn order (``llm_messages.alternating_turns``)
+    joins a user row with the user row after it, the send's clock line with the last user row, and puts a one-space
+    answer before a user row that follows a tool round. Its system string and the notice its insertion fact declares
+    hold every block where the ordinary copy holds them; a row it joined is located nowhere, the task the notice opened
+    too once the first send's clock line joins it; every other row is located at its own place in that copy, never at
+    a joined turn or a bridge."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, project_wire_messages
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from ouroboros.send_clock import MainSendClock, SendClockPolicy, stamp_clock_note
+
+    rows, witnesses = _view(handbook='D', identity='B', head='H', room='R')
+
+    def round_(n, *after):
+        call = {'id': f'c{n}', 'type': 'function', 'function': {'name': 'f', 'arguments': '{}'}}
+        return [{'role': 'assistant', 'content': None, 'tool_calls': [call]},
+                {'role': 'tool', 'tool_call_id': f'c{n}', 'content': f'result {n}'}, *after]
+
+    def typed(kind, text):
+        return {'role': 'user', HOST_CONTEXT_KIND_KEY: kind, 'content': text}
+
+    facts = {'role': 'user', 'content': 'round facts'}
+    later = [*rows, *round_(1, facts, typed('owner_words', 'the words')), *round_(2, typed('return_facts', 'back')),
+             *round_(3, typed('reply_citation', 'cited'))]
+    found = {}
+    for name, canonical in (('first', rows), ('later', later)):
+        slot = SimpleNamespace()  # a bind retires the notes of rows it does not hold
+        note_contribution(slot, rows[1], 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+        note_contribution(slot, facts, 'place_arrival', form='containing_row')
+        fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+        fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+        for strict in (False, True):
+            monkeypatch.setattr('ouroboros.local_role_order.alternating_route', lambda _target, on=strict: on)
+            routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+            sent = project_route_system(routed, canonical)
+            with MainSendClock(SendClockPolicy()).bound():
+                messages = stamp_clock_note({'messages': project_wire_messages(sent)}, alternating=strict)['messages']
+            layout = routed['wire_layout']
+            entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=layout['notice'])
+            found[name, strict] = (layout.get(ALTERNATING_TURNS_KEY), _layout_of(messages, witnesses, layout),
+                                   [(row['family'], row.get('path', row['status'])) for row in entries['entries']])
+    for name in ('first', 'later'):
+        assert found[name, True][1] == found[name, False][1], name
+        assert [block['status'] for block in found[name, True][1]] == ['located'] * len(witnesses), found[name, True]
+    assert [found[name, True][0] for name in ('first', 'later')] == [
+        {'user_merges': 0, 'assistant_merges': 0, 'bridges': []},
+        {'user_merges': 1, 'assistant_merges': 0, 'bridges': [4, 8, 12]}]
+    assert found['first', False][2] == [('attachment_manifest', '$.messages[1]')]
+    assert found['first', True][2] == [('attachment_manifest', 'position_unverified')]
+    at = [f'$.messages[{i}]' for i in range(14)]
+    assert found['later', False][2] == [
+        ('attachment_manifest', at[1]), ('tool_result', at[3]), ('place_arrival', at[4]), ('protected_input', at[5]),
+        ('tool_result', at[7]), ('return_context', at[8]), ('tool_result', at[10]), ('reply_context', at[11])]
+    assert found['later', True][2] == [
+        ('attachment_manifest', at[1]), ('tool_result', at[3]), ('place_arrival', 'position_unverified'),
+        ('protected_input', 'position_unverified'), ('tool_result', at[7]), ('return_context', at[9]),
+        ('tool_result', at[11]), ('reply_context', 'position_unverified')]
+
+
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
     core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',

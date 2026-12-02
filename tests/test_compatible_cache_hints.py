@@ -106,6 +106,16 @@ def _transcript(rounds=2):
     return messages
 
 
+def _sealed_on_a_user_row(messages):
+    """``messages`` with round facts after the last result, sealed again: the seal on a user row, whose mark the
+    person's own server is sent as the gateway is (a tool result's mark is not: it is sent as a string, #4691)."""
+    from ouroboros.loop import seal_task_transcript
+
+    messages.append({"role": "user", "content": "round facts"})
+    seal_task_transcript(messages, min_prefix_tokens=0)
+    return messages
+
+
 def _payload(target=None, messages=None):
     target = target or _target()
     client = LLMClient(api_key="unused")
@@ -212,7 +222,8 @@ def test_the_persons_own_server_marks_a_schema_where_its_system_blocks_left_room
     """The person's own server is sent the leading system message as one string, which carries none of its blocks'
     marks (``llm_openai_compatible.project_route_system``); the finalizer still counts them, so the last schema is
     marked exactly where the same request sent as blocks marks it: with two marked blocks and the seal, yes; with
-    three, no (a server that refuses a schema mark answered that send before the join; Astra, sys-r1)."""
+    three, no (a server that refuses a schema mark answered that send before the join; Astra, sys-r1). The sealed tool
+    result goes to that server as a string (#4691), its mark counted the same way (``tool_cache_marks``)."""
     client = LLMClient(api_key="unused")
     messages = _transcript()
     if marked == 3:
@@ -223,18 +234,20 @@ def test_the_persons_own_server_marks_a_schema_where_its_system_blocks_left_room
         kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
                                              copy.deepcopy(TOOLS), skip_capability_fetch=True)
         client._normalize_payload_cache_ttl(target, kwargs)
-        decided.append((type(kwargs["messages"][0]["content"]).__name__, "cache_control" in kwargs["tools"][-1]))
-    assert decided == [("list", marked == 2), ("str", marked == 2)]
+        decided.append((type(kwargs["messages"][0]["content"]).__name__, "cache_control" in kwargs["tools"][-1],
+                        type(kwargs["messages"][-1]["content"]).__name__))
+    assert decided == [("list", marked == 2, "list"), ("str", marked == 2, "str")]
 
 
 def test_the_persons_own_server_keeps_its_system_blocks_slots_under_the_cap(evidence_root):
     """Joined into one string, the system blocks' marks still hold their slots under the four-mark cap
     (``wire_layout["system_cache_marks"]``): with four marked blocks the seal's mark, a fifth, is dropped and disclosed
     before the owner's TTL is stamped, as where the blocks go as a list, and with three it stays. A kept fifth took that
-    ``ttl`` to a server that refuses the field, on the one send ``single_physical_send`` allows (Astra, sys-r2)."""
+    ``ttl`` to a server that refuses the field, on the one send ``single_physical_send`` allows (Astra, sys-r2). The
+    seal is on a user row, whose mark both shapes send."""
     client, seen = LLMClient(api_key="unused"), []
     for marked in (3, 4):
-        messages = _transcript()
+        messages = _sealed_on_a_user_row(_transcript())
         messages[0]["content"] = [{"type": "text", "text": f"block {index}", "cache_control": {"type": "ephemeral"}}
                                   for index in range(marked)]
         for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
@@ -251,9 +264,10 @@ def test_the_persons_own_server_keeps_its_system_blocks_slots_under_the_cap(evid
 def test_the_persons_own_server_keeps_the_hour_a_joined_system_mark_asked_for(evidence_root, monkeypatch):
     """Joined into one string, a system block's explicit ``ttl="1h"`` leaves the wire with its mark and still sets the
     hour where it would have from its slot: with the owner's ``default`` the schema and the seal carry 1h in both
-    shapes and the send reports 1h; with ``5m`` the owner's tier is stamped in both (Astra, sys-r3)."""
+    shapes and the send reports 1h; with ``5m`` the owner's tier is stamped in both (Astra, sys-r3). The seal is on a
+    user row, whose mark both shapes send."""
     client, seen = LLMClient(api_key="unused"), []
-    messages = _transcript()
+    messages = _sealed_on_a_user_row(_transcript())
     messages[0]["content"] = [{"type": "text", "text": "policy", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
                               {"type": "text", "text": "other"}]
     for setting in ("default", "5m"):

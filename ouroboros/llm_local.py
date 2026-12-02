@@ -19,7 +19,11 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
-from ouroboros.llm_messages import DISPLAY_KEY, normalize_replayed_tool_call_arguments, project_local_system_prefix
+from ouroboros.llm_messages import (
+    ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
+    project_local_system_prefix,
+)
+from ouroboros.local_role_order import alternating_route, remember_alternating
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -193,13 +197,15 @@ class _LocalLaneMixin:
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],
         max_tokens: int, tool_choice: str, timeout: Optional[float] = None,
         processing_preference: Optional[str] = None,
-        base_url: Optional[str] = None,
+        base_url: Optional[str] = None, alternating: Optional[bool] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Prepare the complete local payload for sizing and actual dispatch.
 
         ``base_url`` names the endpoint the SDK will actually reach. When given, the
         candidate's serving facts are bound to that endpoint: a count from a manager
-        listening elsewhere stays uncertain rather than describing another server."""
+        listening elsewhere stays uncertain rather than describing another server.
+        ``alternating``: the folded copy whose turns a strict template accepts
+        (``llm_messages.alternating_turns``); None asks this instance's verdict."""
         messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
         clean_messages = normalize_replayed_tool_call_arguments(
             self._strip_openrouter_roundtrip_metadata(
@@ -249,8 +255,11 @@ class _LocalLaneMixin:
                   "window_instance_id": str(evidence.get("process_id") or "")}
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
-        if moved:
-            target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
+        layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+        if alternating_route(target) if alternating is None else alternating:
+            kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
+        if layout:
+            target["wire_layout"] = layout
         return target, kwargs
 
     def _finalize_local_candidate(self, target: Dict[str, Any], payload: Dict[str, Any],
@@ -282,6 +291,7 @@ class _LocalLaneMixin:
                     if callable(measure_input) and endpoint_port is not None
                     else measure_input(candidate) if callable(measure_input) else None)
         if not (isinstance(evidence, dict) and evidence.get("supported")):
+            target["local_input_unmeasured"] = str(evidence.get("reason") or "") if isinstance(evidence, dict) else ""
             return candidate
         target["local_input_measurement"] = evidence
         pid = str(evidence.get("process_id") or "")
@@ -303,7 +313,7 @@ class _LocalLaneMixin:
         in line behind the work it prices. Effort ``none`` carries its template switch, counted and sent alike
         (``carry_template_effort``; ``local_model_server`` hands it to the formatter); any other effort keeps the
         template's own default."""
-        from ouroboros.send_clock import stamp_clock_note
+        from ouroboros.send_clock import alternating_layout, stamp_clock_note
 
         if base_url is None and not queued:
             # The lookahead owns no SDK client: snapshot the built-in route URL from one port read, so the
@@ -313,14 +323,29 @@ class _LocalLaneMixin:
 
             base_url = built_in_route(local_dispatch_port())["base_url"]
 
-        target, payload = self._build_local_candidate(messages, tools, max_tokens, tool_choice,
-                                                      processing_preference=processing_preference,
-                                                      base_url=base_url)
-        target["requested_reasoning_effort"] = reasoning_effort
-        carry_template_effort(payload, reasoning_effort)
+        def prepared(alternating=None):
+            target, payload = self._build_local_candidate(messages, tools, max_tokens, tool_choice,
+                                                          processing_preference=processing_preference,
+                                                          base_url=base_url, alternating=alternating)
+            target["requested_reasoning_effort"] = reasoning_effort
+            carry_template_effort(payload, reasoning_effort)
+            return target, payload
+
+        target, payload = prepared()
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with measurement_slot(target, wait=queued) as admitted:
-            return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)
+            candidate = self._finalize_local_candidate(
+                target, stamp_clock_note(payload, alternating=alternating_layout(target)), measure=admitted)
+            # A formatter that refused the counted copy, whose turns a strict template refuses side by side: the
+            # copy whose turns alternate is counted too, and sent when that count holds (``local_role_order``).
+            if (admitted and str(target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed")
+                    and alternating_turns(candidate["messages"])[0] is not candidate["messages"]):
+                strict_target, strict = prepared(alternating=True)
+                strict = self._finalize_local_candidate(strict_target, stamp_clock_note(strict, alternating=True))
+                if strict_target.get("local_input_measurement"):
+                    remember_alternating(strict_target)
+                    return strict_target, strict
+            return target, candidate
 
     def _chat_local(
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],

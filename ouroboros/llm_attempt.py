@@ -597,12 +597,12 @@ def _attempt_request(
     context = _canonical_candidate_bytes({
         key: payload[key] for key in CANDIDATE_CONTEXT_KEYS if key in payload
     })
-    from ouroboros.send_clock import record_candidate, split_clock_note
+    from ouroboros.send_clock import alternating_layout, record_candidate, split_clock_note
     from ouroboros.vision_routing import note_candidate_images, payload_image_digests
 
     # The same bytes carry the Main clock line; its clock-free twin identifies
     # the candidate across two samples (the forced-final admission predicate).
-    clock_note, clock_free = split_clock_note(payload)
+    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
     raw_sha256 = hashlib.sha256(raw).hexdigest()
     record_candidate(raw_sha256, clock_note)
     if image_context is None:
@@ -679,12 +679,13 @@ def _finalized_physical_candidate(
     target: Dict[str, Any], payload: Dict[str, Any], api_surface: str, *, fresh_clock: bool = False,
 ) -> Dict[str, Any]:
     from ouroboros.request_wire_recovery import refresh_wire_clock
+    from ouroboros.send_clock import alternating_layout
 
     # Bind the caller's exact logical input before removing host/socket metadata
     # or sampling a fresh clock; recovery must not guess those transformations.
     physical = _physical_candidate({key: value for key, value in payload.items() if key != "timeout"})
     if fresh_clock:
-        physical = refresh_wire_clock(physical, api_surface=api_surface)
+        physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target))
     physical = bound_reply_allowance(target, physical)
     return priced_for(prepare_wire_payload_for_send(  # the context priced here serves its request too
         {**target, "contract_headers": processing_contract_headers(target, physical)},
@@ -930,7 +931,8 @@ class _PayloadCachePolicyMixin:
         system message the person's own server is sent as one string declares the marks its
         blocks carried, ``wire_layout["system_cache_marks"]``, and under the cap below they keep
         their slots between the tool schemas and the messages, the first that asked for an hour,
-        ``system_cache_first_1h``, promoting the kept marks as it would from its slot).
+        ``system_cache_first_1h``, promoting the kept marks as it would from its slot; the marks of the tool
+        results that server is sent as strings count here alone, ``tool_cache_marks``).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -966,7 +968,8 @@ class _PayloadCachePolicyMixin:
         if _route_normalizes_cache_breakpoints(target):
             tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
             joined = int((target.get("wire_layout") or {}).get("system_cache_marks") or 0)  # gone with the list
-            if len(breakpoints) + joined < self._MAX_CACHE_BREAKPOINTS and not any(
+            gone = int((target.get("wire_layout") or {}).get("tool_cache_marks") or 0)  # a local tool row's (#4691)
+            if len(breakpoints) + joined + gone < self._MAX_CACHE_BREAKPOINTS and not any(
                 isinstance(t, dict) and isinstance(t.get("cache_control"), dict) for t in tools
             ):
                 for tool in reversed(tools):

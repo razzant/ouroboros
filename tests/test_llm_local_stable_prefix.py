@@ -320,9 +320,9 @@ def test_a_strict_template_takes_every_lanes_first_turn_second_turn_and_tool_rou
                                                                                    install_http, data_root):
     """A template that refuses all but alternating user and assistant turns after the system message (Mistral Small
     3.2, llama.cpp's copy) renders what each local lane sends for the first turn, the second and the tool round
-    after each; the start up to the first user turn's notice opening stays the same, a round extends its turn. The
-    previous layout, its notice a user turn of its own before the task, is refused. (/v1's sealed tool result is a
-    list of parts, which this template prints as a list: the strict xfail below.)"""
+    after each; the start up to the first user turn's notice opening stays the same, a round extends its turn, and
+    each lane's tool result shows as its text. The previous layout, its notice a user turn of its own before the
+    task, is refused."""
     jinja2, render = _template(STRICT)
     turns = _turns(tmp_path, monkeypatch)
     opening = "[INST]" + NOTICE
@@ -332,9 +332,7 @@ def test_a_strict_template_takes_every_lanes_first_turn_second_turn_and_tool_rou
         assert {text[:start] for text in rendered} == {rendered[0][:start]}, lane
         assert rendered[0].count("[INST]") == 1 and SAID[1] in rendered[1], lane
         assert rendered[2].startswith(rendered[0]) and rendered[3].startswith(rendered[1]), lane
-        assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]" in rendered[3], lane
-        if lane != "llama.cpp /v1":
-            assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in rendered[3], lane
+        assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in rendered[3], lane
     system, opened = split_local_system_prefix(turns[0])[0][:2]
     task = _text(turns[0][1]["content"])
     notice = {"role": "user", "content": _text(opened["content"])[:-len(task) - 2]}
@@ -360,17 +358,21 @@ def test_a_template_that_prints_one_system_part_reads_every_lanes_whole_system_m
             assert wire[0] == {"role": "system", "content": seam.join(kept)}, lane
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="/v1 sends a sealed tool result as a list of parts, which the template prints as a list")
 def test_a_strict_template_shows_a_v1_tool_result_as_its_text(tmp_path, monkeypatch, install_http, data_root):
-    """The seal's cache mark sends the newest tool result to the person's own server on /v1 as a list of parts, and
-    Mistral Small 3.2's template prints a tool message's content with ``content|string``: the model reads the list
-    around the result's text. Found while this module's renderer stopped joining lists itself (02.12.2026); the
-    strict templates' role work owns it. Native Ollama and the built-in model send that result as a string."""
+    """The seal's cache mark sent the newest tool result to the person's own server on /v1 as a list of parts, and
+    Mistral Small 3.2's template prints a tool message's content with ``content|string``: the model read the list
+    around the result's text (#4691). A local server reads no cache hints, so its tool results stay strings, as
+    native Ollama and the built-in model send them; the user turn keeps its sealed parts. Qwen 3.5's template renders
+    a tool result's parts and its string alike: the accepting template reads the same bytes as before."""
     _jinja2, render = _template(STRICT)
+    _jinja2, qwen = _template(TEMPLATE)
     [(wire, _usage)] = _send(monkeypatch, install_http, data_root, _rounds(_turns(tmp_path, monkeypatch))[:1])[
         "llama.cpp /v1"]
     assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in render(wire)
+    assert wire[-1] == {"role": "tool", "tool_call_id": CALL["id"], "name": "get_value", "content": "42"}
+    assert isinstance(wire[1]["content"], list) and wire[1]["content"][-1]["text"].endswith(SAID[0])
+    before = [*wire[:-1], {**wire[-1], "content": [{"type": "text", "text": "42", "cache_control": {"type": "ephemeral"}}]}]
+    assert qwen(before) == qwen(wire) and "<tool_response>\n42\n</tool_response>" in qwen(wire)
 
 
 def test_a_single_send_to_the_persons_own_server_marks_no_schema_its_system_blocks_left_no_room_for(monkeypatch,
@@ -525,6 +527,34 @@ def test_the_estimate_counts_the_one_system_string_the_persons_server_is_sent(tm
     listed = estimate_context_prompt_tokens(split_local_system_prefix(rows)[0], TOOLS)  # the blocks as a list
     assert priced == estimate_context_prompt_tokens(counted, TOOLS) < listed
     assert estimate_context_prompt_tokens(rows, TOOLS, provider="local") == listed
+
+
+@pytest.mark.parametrize("provider,base_url", [("openai-compatible", "http://127.0.0.1:8080/v1"), ("local", "")])
+def test_the_estimate_counts_the_alternating_copy_a_strict_route_is_sent(tmp_path, monkeypatch, provider, base_url):
+    """After a route's server refused the ordinary turn order (``local_role_order``), its fit counts the copy its
+    sender then builds (``project_route_system``): the task and the answered clock line one user turn, a bridge before
+    the facts after the tool round. Read by provider and address, which is what the estimate knows of the route."""
+    from ouroboros import local_role_order
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, TURN_BRIDGE
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.send_clock import CLOCK_ROW_NAME
+
+    start = _rounds(_turns(tmp_path, monkeypatch))[0]
+    rows = [*start[:2], bound_host_row(CLOCK_ROW_NAME, "[Host clock at this request: 2026-12-02T00:00:00Z UTC]"),
+            *start[2:], {"role": "user", "content": "[Host fact; not owner words]\nround 1"}]
+    ordinary = estimate_context_prompt_tokens(rows, TOOLS, provider=provider, base_url=base_url)
+    local_role_order.remember_alternating({"provider": provider, "base_url": base_url, "resolved_model": "mock-model"})
+    try:
+        target = {"provider": provider, "base_url": base_url}
+        sent = project_route_system(target, copy.deepcopy(rows))
+        priced = estimate_context_prompt_tokens(rows, TOOLS, provider=provider, base_url=base_url)
+    finally:
+        local_role_order._verdicts.clear()
+    assert target["wire_layout"][ALTERNATING_TURNS_KEY] == {"user_merges": 1, "assistant_merges": 0, "bridges": [4]}
+    assert [row["role"] for row in sent] == ["system", "user", "assistant", "tool", "assistant", "user"]
+    assert sent[4] == TURN_BRIDGE and priced == estimate_context_prompt_tokens(sent, TOOLS) != ordinary
 
 
 def test_the_estimate_prices_the_local_notice_at_the_window_edge(tmp_path, monkeypatch):

@@ -825,7 +825,7 @@ def prospective_wrapup_attempt_request(
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import request_wire_call_scope
     from ouroboros.pricing import infer_provider_from_model
-    from ouroboros.send_clock import stamp_clock_note
+    from ouroboros.send_clock import alternating_layout, stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
 
@@ -901,7 +901,7 @@ def prospective_wrapup_attempt_request(
         llm._normalize_payload_cache_ttl(target, candidate)
         anthropic = target.get("provider") == "anthropic"
         candidate = _finalized_physical_candidate(
-            target, stamp_clock_note(candidate, blocks=anthropic),
+            target, stamp_clock_note(candidate, blocks=anthropic, alternating=alternating_layout(target)),
             _wire_surface(target),
         )
         llm._pop_thread_disclosure("_cache_breakpoint_tls")

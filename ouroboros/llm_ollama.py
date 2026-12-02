@@ -32,6 +32,7 @@ from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
     OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, native_error_body, payload_for)
 from ouroboros.llm_stream import ProviderStreamError
+from ouroboros.local_role_order import alternating_sent, alternating_sent_async, role_order_refused
 from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum, private_host, server_root
 
 
@@ -573,12 +574,13 @@ async def _read_window_async(client, target):
         return None
 
 
-def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format, window=0):
+def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format,
+             window=0, alternating=None):
     from dataclasses import replace
     from ouroboros.llm_attempt import _attempt_request, _finalized_physical_candidate
     image_urls = []
-    payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                          stream=stream, response_format=response_format, window=window, image_urls=image_urls)
+    payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream=stream,
+                          response_format=response_format, window=window, image_urls=image_urls, alternating=alternating)
     payload = _finalized_physical_candidate(target, payload, "ollama/chat", fresh_clock=True)
     target = {**target, "requested_reasoning_effort": reasoning_effort}
     request = _attempt_request(target, payload, image_context=image_context(payload, image_urls),
@@ -855,8 +857,18 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             loaded, current = _post_load(target, window, previous_load, _read_window(client, target), sequence)
             return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
 
-        response = _execute_candidate(request, _native_send(target, send, no_proxy, requested, window, previous_load),
+        def execute():
+            return _execute_candidate(request, _native_send(target, send, no_proxy, requested, window, previous_load),
                                       _candidate_before_dispatch(payload, request))
+
+        try:
+            response = execute()
+        except Exception as error:  # a Jinja template from a GGUF may refuse the turn order (``local_role_order``)
+            if not role_order_refused(target, payload, error):
+                raise
+            payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
+                                        temperature, stream, response_format, window, alternating=True)
+            response = alternating_sent(target, error, execute)
     finally:
         try:
             close_after_model_send(client)
@@ -917,8 +929,18 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                 loaded, current = None, sequence
             return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
 
-        response = await _execute_candidate_async(request, _native_send(target, send, no_proxy, requested, window, previous_load),
-                                                  _candidate_before_dispatch(payload, request))
+        def execute():
+            return _execute_candidate_async(request, _native_send(target, send, no_proxy, requested, window, previous_load),
+                                            _candidate_before_dispatch(payload, request))
+
+        try:
+            response = await execute()
+        except Exception as error:  # as ``chat_ollama``
+            if not role_order_refused(target, payload, error):
+                raise
+            payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
+                                        temperature, stream, response_format, window, alternating=True)
+            response = await alternating_sent_async(target, error, execute)
     finally:
         try:
             await aclose_after_model_send(client)

@@ -22,8 +22,8 @@ from ouroboros.llm_attempt import (
     openai_family_route, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
-    BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, normalize_replayed_tool_call_arguments, project_declared_system_prefix,
-    project_local_system_prefix,
+    ALTERNATING_TURNS_KEY, BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
 )
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
@@ -169,7 +169,11 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
     range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
     that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
-    folds its own copy (``llm_local``)."""
+    folds its own copy (``llm_local``). A route whose server refused the ordinary copy's turn order
+    (``local_role_order.alternating_route``) gets the copy whose turns alternate, its fact on ``wire_layout``
+    (``llm_messages.alternating_turns``); its system message and notice stay as they are."""
+    from ouroboros.local_role_order import alternating_route
+
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
@@ -185,6 +189,8 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
             layout["system_cache_marks"] = len(marks)
         if (hour := next((i for i, mark in enumerate(marks) if mark.get("ttl") == "1h"), None)) is not None:
             layout["system_cache_first_1h"] = hour  # the first of those marks that asked for an hour
+    if alternating_route(target):
+        projected, layout[ALTERNATING_TURNS_KEY] = alternating_turns(projected)
     if layout:
         target["wire_layout"] = layout
     return projected
@@ -322,7 +328,14 @@ class _OpenAICompatibleLaneMixin:
             # A generic compatible server gets the canonical cache hints (unknown is not
             # no); one that refuses a hint is repaired and remembered by request-wire
             # recovery on that exact route. The other direct lanes keep their strip.
-            compatible = provider == "openai-compatible"
+            # The person's own server reads no hints: its tool results stay strings,
+            # which a template printing ``content|string`` prints as text (#4691); the
+            # marks those rows carried still count where the send-time finalizer decides
+            # a schema's mark, as their list form did (``wire_layout["tool_cache_marks"]``).
+            compatible, local = provider == "openai-compatible", local_server_route(target)
+            if local and (gone := sum(m.get("role") == "tool" and isinstance(m.get("cache_control"), dict)
+                                      for m in messages)):
+                target.setdefault("wire_layout", {})["tool_cache_marks"] = gone
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     messages,
@@ -331,6 +344,7 @@ class _OpenAICompatibleLaneMixin:
                     # DeepSeek accepts content arrays only on user turns.
                     flatten_non_user_content_blocks=provider == "deepseek",
                     allow_cache_ttl=compatible,
+                    tool_cache_boundary=not local,
                 ),
                 keep_reasoning_content=(
                     provider in {"minimax", "openai-compatible"} or bool(target.get("requires_reasoning_echo"))
