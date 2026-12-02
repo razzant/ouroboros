@@ -98,6 +98,189 @@ def test_unknown_catalog_selections_are_refused_and_call_tools_registered(config
     validate_settings_schema(api.sections[0][1]['schema'])
 
 
+def test_calls_config_explains_the_openai_source_and_clears_it_when_corrected(config_api, monkeypatch):
+    from ouroboros import provider_models
+    from skills.openai_realtime.plugin import CATALOG
+
+    api, _, providers, _ = config_api
+    settings = {'OPENAI_BASE_URL': 'synthetic-compatible-source'}
+    monkeypatch.setattr(provider_models, 'runtime_setting', settings.get)
+    selected, other = 'openai_realtime:openai', 'fixture-engine:voice'
+    requested = []
+
+    def granted(keys):
+        requested.append(tuple(keys))
+        return {'OPENAI_API_KEY': 'synthetic-granted-marker'}
+
+    def issue_for(data, engine):
+        return next(row['credential_issue'] for row in data['catalogs'] if row['id'] == engine)
+
+    providers[selected] = {'skill': 'fixture-engine', 'catalog': CATALOG,
+                          '_credential_api': SimpleNamespace(get_settings=granted)}
+    value = {'enabled': True, 'provider': selected}
+    status, conflict = request(api, value)
+    assert status == 200 and conflict['provider'] == selected and not conflict['offered']
+    issue = issue_for(conflict, selected)
+    assert issue['code'] == 'credential_source' and 'Accounts and keys' in issue['detail']
+    assert not requested, 'The wrong source never reaches the grant read'
+    assert issue_for(conflict, other) is None
+    assert issue_for(request(api)[1], selected) == issue
+    assert issue_for(request(api, {**value, 'enabled': False})[1], selected) == issue
+    status, alternate = request(api, {**value, 'provider': other})
+    assert status == 200 and alternate['provider'] == other and alternate['offered']
+    assert issue_for(alternate, selected) == issue, 'Switching back can show it before save'
+
+    del settings['OPENAI_BASE_URL']  # Moving a server to its own connection leaves the legacy field unset.
+    settings[provider_models.CONNECTIONS_KEY] = [
+        {'kind': 'openai-compatible', 'name': 'fixture', 'base_url': 'synthetic-named-source'},
+    ]
+    status, corrected = request(api, value)
+    assert status == 200 and corrected['offered'] and corrected['provider'] == selected
+    assert issue_for(corrected, selected) is None
+    assert issue_for(request(api)[1], selected) is None
+    assert requested == [CATALOG.credential_settings] * 2
+    assert 'synthetic-' not in json.dumps([conflict, alternate, corrected])
+
+
+def test_credential_capture_keeps_the_full_catalog_and_refuses_a_conflicting_source(monkeypatch):
+    from ouroboros import provider_models
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.realtime_credentials import capture_session_credentials
+
+    required = ('OPENAI_API_KEY', 'FIXTURE_OTHER_SETTING')
+    settings = {'OPENAI_BASE_URL': 'synthetic-compatible-source'}
+    monkeypatch.setattr(provider_models, 'runtime_setting', settings.get)
+    reads = []
+
+    def granted(keys):
+        reads.append(tuple(keys))
+        return dict.fromkeys(keys, 'synthetic-granted-marker')
+
+    provider = {'catalog': SimpleNamespace(credential_settings=required),
+                '_credential_api': SimpleNamespace(get_settings=granted)}
+    turn = SimpleNamespace(model='fixture', route=SimpleNamespace(accounting_provider='openai', endpoint='fixture'))
+    with pytest.raises(RealtimeSetupError, match='^credential_source:'):
+        capture_session_credentials(turn, provider)
+    assert reads == []
+    settings['OPENAI_BASE_URL'] = ' '
+    assert capture_session_credentials(turn, provider).scope
+    assert reads == [required]
+
+
+def test_a_key_moved_after_admission_leaves_the_fit_on_the_calls_own_route(monkeypatch, tmp_path):
+    """The fit asks the call's route before any connection. A key the owner moved to a compatible server after Talk was
+    admitted leaves that route the call's own with its evidence unknown, so the connection's own credential read gives
+    the owner the refusal to act on, not a fit on another route; any other setup failure still ends the question."""
+    from ouroboros import config, extension_registry_state as registry, provider_models
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.realtime_credentials import capture_session_credentials
+    from ouroboros.realtime_turn import RealtimeTurn
+    from skills.openai_realtime.plugin import CATALOG, ROUTE
+
+    monkeypatch.setattr(config, 'DATA_DIR', tmp_path)
+    settings = {}
+    monkeypatch.setattr(provider_models, 'runtime_setting', settings.get)
+    granted = SimpleNamespace(get_settings=lambda keys: dict.fromkeys(keys, 'synthetic-granted-marker'))
+    monkeypatch.setitem(registry._extensions, 'fixture-engine', SimpleNamespace(api_instances=[granted]))
+    monkeypatch.setitem(registry._realtime_providers, 'fixture-engine:openai', {
+        'skill': 'fixture-engine', 'catalog': CATALOG, 'route': ROUTE, '_credential_api': granted})
+    turn = RealtimeTurn()
+    turn.provider, turn.route, turn.catalog_model = 'fixture-engine:openai', ROUTE, CATALOG.models[0]
+    turn.model = ROUTE.model_prefix + turn.catalog_model.id
+    route, evidence = turn.resolve_route({}, allow_fetch=False)
+    assert evidence.route_fp and route['window_observation_fp'] == evidence.route_fp  # admitted with a direct key
+    settings['OPENAI_BASE_URL'] = 'synthetic-compatible-source'  # then the owner assigns the key to a server
+    route, evidence = turn.resolve_route({}, allow_fetch=False)
+    assert (route['provider'], route['model']) == (ROUTE.accounting_provider, turn.model)
+    assert route['window_observation_fp'] == evidence.route_fp == ''
+    with pytest.raises(RealtimeSetupError, match='^credential_source:'):
+        capture_session_credentials(turn)  # the read a connection makes before it opens
+    monkeypatch.delitem(registry._realtime_providers, 'fixture-engine:openai')
+    with pytest.raises(RealtimeSetupError, match='^provider_unavailable:'):
+        turn.resolve_route({}, allow_fetch=False)
+
+
+def test_credential_source_is_checked_on_the_actual_granted_read(monkeypatch, tmp_path):
+    from ouroboros import provider_models, telegram_owner_bot
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.extension_plugin_api import PluginAPIImpl, _PluginAPIConfig
+    from ouroboros.realtime_credentials import capture_session_credentials
+    from skills.openai_realtime.plugin import CATALOG
+
+    monkeypatch.setattr(provider_models, 'runtime_setting', {}.get)  # first read still sees a direct source
+    monkeypatch.setattr(telegram_owner_bot, 'hand_settings', lambda *_a, **_kw: pytest.fail('Refuse before granting values'))
+    api = PluginAPIImpl(_PluginAPIConfig(skill_name='openai_realtime', permissions=['read_settings'],
+        env_allowlist=['OPENAI_API_KEY'], granted_keys=['OPENAI_API_KEY'], state_dir=tmp_path,
+        settings_reader=lambda: {'OPENAI_BASE_URL': 'synthetic-compatible-source'}))
+    with pytest.raises(RealtimeSetupError, match='^credential_source:'):
+        capture_session_credentials(SimpleNamespace(), {'catalog': CATALOG, '_credential_api': api})
+
+
+@pytest.mark.parametrize('base,endpoint,matches', [
+    ('', 'wss://api.openai.com/v1/realtime', True),
+    ('https://api.openai.com/v1/', 'wss://api.openai.com/v1/realtime', True),
+    ('https://voice.example:443/team/v1/', 'wss://voice.example/team/v1/realtime', True),
+    ('https://voice.example/team/v1', 'wss://voice.example/team/v1/stream', True),
+    ('https://voice.example/team/v1', 'wss://voice.example/team/v10/realtime', False),
+], ids=['direct', 'explicit-direct', 'mounted-service', 'registered-resource', 'separate-service'])
+def test_realtime_credential_source_matches_the_configured_service(base, endpoint, matches):
+    from ouroboros.realtime_credentials import credential_source_issue
+
+    issue = credential_source_issue(('OPENAI_API_KEY',), {'OPENAI_BASE_URL': base}, endpoint)
+    assert (issue is None) is matches
+    if issue:
+        assert issue['code'] == 'credential_source'
+
+
+@pytest.mark.parametrize('endpoint,refused', [
+    ('wss://compatible.example:8443/v1/realtime', False),  # the compatible server's own socket owns the key
+    ('wss://api.openai.com/v1/realtime', True),  # direct OpenAI: the key belongs to the compatible server
+    ('wss://compatible.example/v1/realtime', True),  # the same host on another port is another server
+    ('', True),  # a provider that declares no route matches no server
+], ids=['same-server', 'direct-openai', 'other-port', 'no-route'])
+def test_the_compatible_servers_key_goes_only_to_its_own_socket(monkeypatch, endpoint, refused):
+    from ouroboros import provider_models
+    from ouroboros.contracts.realtime import RealtimeRoute, RealtimeSetupError
+    from ouroboros.realtime_credentials import capture_session_credentials
+
+    monkeypatch.setattr(provider_models, 'runtime_setting', {'OPENAI_BASE_URL': 'https://compatible.example:8443/v1'}.get)
+    reads = []
+
+    def granted(keys):
+        reads.append(tuple(keys))
+        return dict.fromkeys(keys, 'synthetic-granted-marker')
+
+    route = RealtimeRoute('fixture_realtime', endpoint, 'fixture::') if endpoint else None
+    provider = {'catalog': SimpleNamespace(credential_settings=('OPENAI_API_KEY',)), 'route': route,
+                '_credential_api': SimpleNamespace(get_settings=granted)}
+    turn = SimpleNamespace(model='fixture', route=route or SimpleNamespace(accounting_provider='fixture', endpoint='-'))
+    if refused:
+        with pytest.raises(RealtimeSetupError, match='^credential_source:'):
+            capture_session_credentials(turn, provider)
+        assert reads == []
+    else:
+        assert capture_session_credentials(turn, provider).scope and reads == [('OPENAI_API_KEY',)]
+
+
+def test_calls_config_offers_the_compatible_servers_own_socket_and_refuses_openai(config_api, monkeypatch):
+    from ouroboros import provider_models
+    from ouroboros.contracts.realtime import RealtimeRoute
+    from skills.openai_realtime.plugin import CATALOG, ROUTE
+
+    api, _, providers, _ = config_api
+    monkeypatch.setattr(provider_models, 'runtime_setting', {'OPENAI_BASE_URL': 'https://compatible.example:8443/v1'}.get)
+    granted = SimpleNamespace(get_settings=lambda keys: dict.fromkeys(keys, 'synthetic-granted-marker'))
+    own = RealtimeRoute('fixture_realtime', 'wss://compatible.example:8443/v1/realtime', 'fixture::')
+    for name, route in (('own', own), ('openai', ROUTE)):
+        providers[f'fixture-engine:{name}'] = {'skill': 'fixture-engine', 'catalog': CATALOG, 'route': route,
+                                               '_credential_api': granted}
+    for selected, offered in (('fixture-engine:own', True), ('fixture-engine:openai', False)):
+        status, view = request(api, {'enabled': True, 'provider': selected})
+        assert status == 200 and view['offered'] is offered
+        issues = {row['id']: row['credential_issue'] for row in view['catalogs']}
+        assert issues['fixture-engine:own'] is None and issues['fixture-engine:openai']['code'] == 'credential_source'
+
+
 @pytest.mark.parametrize('auto_grant', [False, True])
 def test_default_call_skills_install_without_credentials_and_leave_beta_off(tmp_path, monkeypatch, auto_grant):
     """Default-on call skills never open a call by themselves.

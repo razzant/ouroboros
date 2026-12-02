@@ -147,6 +147,12 @@ test('what this page finds itself, and surfaces that cannot hold a call, get wor
     const refusal = failed('call_model_missing', { words: 'No live model is set for this engine in Settings (Models, Live calls).' });
     assert.deepEqual([refusal.title, refusal.actions.map(a => [a.kind, a.path])],
         ['No live model is set for this engine in Settings (Models, Live calls).', [['settings', 'skill/live_conversation']]]);
+    // A key that belongs to another server: a retry repeats the refusal, Calls names the remedies.
+    const source = failed('credential_source', { words: 'The OpenAI key is assigned to a compatible server.' });
+    assert.deepEqual([source.title, source.actions.map(a => [a.kind, a.label, a.path])],
+        ['The OpenAI key is assigned to a compatible server.', [['settings', 'Open Calls', 'skill/live_conversation']]]);
+    assert.deepEqual(failed('credential_source', { detail: 'The OpenAI key is assigned to a compatible server.' })
+        .actions.map(a => a.label), ['Open Calls']);
     const noKey = failed('missing_credential_google', { words: 'Calls need a selected engine’s API key — add it in Settings' });
     assert.deepEqual([noKey.title, noKey.actions.map(a => [a.kind, a.path])],
         ['Calls need a selected engine’s API key — add it in Settings', [['settings', 'accounts']]]);

@@ -586,6 +586,21 @@ def test_a_replayed_call_a_control_ended_settles_as_interrupted_as_its_live_row_
         ("interrupted", False), ("error", True)]
 
 
+def test_replay_carries_the_recorded_entry_phase_with_its_settlement():
+    from types import SimpleNamespace
+    from ouroboros.tool_call_log import replay_evidence
+
+    rows = [_log_row("tool_call_started", "first"),
+            _log_row("tool_call", "first", is_error=True, status="host_error", invocation_not_started=True),
+            _log_row("tool_call", "second", is_error=True, status="host_error"),
+            _log_row("tool_call", is_error=True)]
+    memory = SimpleNamespace(read_task_recent=lambda *args, **kwargs: (rows, {}))
+    evidence = replay_evidence(None, "t", memory=memory)
+    assert [(row["fact"], row["status"], row.get("notStarted")) for row in evidence["observations"]] == [
+        ("started", "unknown", None), ("settled", "error", True), ("settled", "error", None)]
+    assert (evidence["legacy"]["calls"], evidence["legacy"]["errors"]) == (1, 1)
+
+
 def test_settled_diagnostics_belong_to_the_recorded_invocation(tmp_path):
     from ouroboros.tool_call_log import replay_evidence
     from ouroboros.utils import truncate_for_log

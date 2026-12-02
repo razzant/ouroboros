@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { noteToolCall, toolEvidenceView } from '../modules/chat_activity.js';
 import { categorizeLogEvent, summarizeChatLiveEvent, summarizeLogEvent } from '../modules/log_events.js';
+import { selectCardAttempt } from '../modules/settled_card.js';
 import { refusedStepView } from '../modules/verification_presentation.js';
 
 // #1316: a durable tool_call_started row (a Logs backfill) records that host
@@ -48,6 +49,32 @@ test('independent wait end and durable settlement converge in both orders', () =
         assert.equal(view.errors, 0);
         assert.match(view.headline, /wait ended/);
     }
+});
+
+test('a recorded admission failure counts one error and zero executions live and on replay', () => {
+    const row = { task_id: 't', invocation_id: 'first', tool: 'read_label' };
+    const start = summarizeChatLiveEvent({ ...row, type: 'tool_call_started' }).toolCall;
+    const event = { ...row, type: 'tool_call', status: 'host_error', is_error: true, invocation_not_started: true };
+    const live = summarizeChatLiveEvent(event);
+    assert.match(live.headline, /could not start/);
+    assert.match(summarizeLogEvent(event).headline, /could not start/);
+    const settled = live.toolCall;
+    const earlier = { key: settled.key, tool: row.tool, fact: 'settled', status: 'error', hostError: true };
+    const replay = { ...earlier, notStarted: true };
+    for (const observations of [[start, settled], [replay, start], [earlier, replay]]) {
+        const record = {};
+        for (const observation of observations) noteToolCall(record, observation);
+        const view = toolEvidenceView(record.toolFold);
+        assert.deepEqual([view.calls, view.errors, view.fullBody], [0, 1, '']);
+        assert.equal(record.toolFold.calls.get(settled.key).status, 'error');
+        selectCardAttempt(record, 1);
+        assert.deepEqual([record.toolCalls, record.toolErrors], [0, 1]);
+    }
+    const counted = {};
+    noteToolCall(counted, { key: 'completed', tool: 'read_label', fact: 'settled', status: 'ok' });
+    counted.toolFold.host = { calls: 1, errors: 1 };  // the admission error is only in the host total
+    const mixed = toolEvidenceView(counted.toolFold);
+    assert.deepEqual([mixed.calls, mixed.errors], [1, 1]);
 });
 
 test('historical starts are unknown and event aliases retain their actual phase', () => {

@@ -616,6 +616,81 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     assert not subscription_ui['errors']
 
 
+def test_calls_settings_names_the_openai_credential_source_and_clears_it_for_a_usable_engine(subscription_ui, monkeypatch):
+    """The Calls page tells the owner why the direct OpenAI engine cannot use its key and how to
+    split the connections; an engine that is usable again carries no warning. The real Settings DOM
+    and the real Calls page module; synthetic settings only, no call, no provider, no key."""
+    from playwright.sync_api import expect
+    from ouroboros.realtime_credentials import credential_source_issue
+    from skills.openai_realtime.plugin import CATALOG as OPENAI_CATALOG
+
+    # The OpenAI key serves a compatible server, so the direct OpenAI engine cannot have it.
+    # The wording is the product's own, not a copy of it.
+    issue = credential_source_issue(OPENAI_CATALOG.credential_settings,
+                                    {'OPENAI_BASE_URL': 'synthetic-compatible-source'})
+    assert issue['code'] == 'credential_source'
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=1280, scheme='light', engine='openai')
+    # The source fact belongs to the OpenAI engine; the other engines stay usable.
+    for row in subscription_ui['call_config']['catalogs']:
+        row['credential_issue'] = issue if row['id'] == 'openai_realtime:openai' else None
+    open_calls_settings(page)
+    form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
+    note = form.locator('[data-call-credential-note]')
+    engine = form.locator('[name="provider"]')
+    expect(engine).to_have_value('openai_realtime:openai')
+    expect(note).to_be_visible()
+    expect(engine).to_have_attribute('aria-describedby', note.get_attribute('id'))
+    expect(note).to_contain_text('The OpenAI key is assigned to a compatible server.')
+    expect(note).to_contain_text('move the server to its own connection')
+    expect(note).to_contain_text('set a direct OpenAI key in Accounts and keys')
+    browser.capture(page, 'call-settings-openai-credential-source')
+    # The note is a live region: it must stay mounted while its content is updated, or a screen
+    # reader loses the very warning it exists to speak. Watch every removal in the form for the
+    # mounted node itself or an ancestor of it.
+    page.evaluate("""() => {
+        const note = document.querySelector('[data-extension-settings-form][data-skill="live_conversation"] [data-call-credential-note]');
+        window.__callNote = note;
+        window.__callNoteRemovals = [];
+        window.__callNoteObserver = new MutationObserver(records => {
+            for (const record of records) for (const node of record.removedNodes)
+                if (node === note || node.contains(note)) window.__callNoteRemovals.push('note or an ancestor');
+        });
+        window.__callNoteObserver.observe(note.closest('form'), {childList: true, subtree: true});
+    }""")
+
+    def note_stays_mounted():
+        assert page.evaluate(
+            "() => document.querySelector('[data-extension-settings-form][data-skill=\"live_conversation\"] [data-call-credential-note]') === window.__callNote"
+        ), 'the mounted note node stays in the document'
+        assert page.evaluate("() => window.__callNoteRemovals") == [], 'the note (or an ancestor) was removed from the document'
+
+    words = form.locator('[name="instructions"]')
+    words.fill('A draft for the next call.')
+    config = subscription_ui['call_config']
+    config['provider'] = 'grok_realtime:grok'
+    selected = next(row for row in config['catalogs'] if row['id'] == 'openai_realtime:openai')
+    selected['credential_issue'] = {**issue, 'detail': 'Choose a call engine in Settings.'}
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(note).to_have_text(selected['credential_issue']['detail'])
+    expect(engine).to_have_value('openai_realtime:openai')
+    expect(words).to_be_focused()
+    expect(words).to_have_value('A draft for the next call.')
+    assert not subscription_ui['call_saves']
+    note_stays_mounted()  # the availability refresh updates the note in place
+
+    # Another engine is usable again: the warning belongs to the selected engine, not to the page.
+    engine.focus()
+    engine.select_option('grok_realtime:grok')
+    expect(engine).to_be_focused()
+    expect(note).to_be_hidden()
+    assert engine.get_attribute('aria-describedby') is None
+    expect(words).to_have_value('A draft for the next call.')
+    expect(note).to_have_text('')
+    expect(form).not_to_contain_text('assigned to a compatible server')
+    note_stays_mounted()  # an engine change repaints the section around the mounted note
+    browser.capture(page, 'call-settings-grok-no-credential-warning')
+
+
 def test_leaving_calls_settings_stops_the_preview_and_keeps_the_draft(subscription_ui, monkeypatch):
     from playwright.sync_api import expect
 

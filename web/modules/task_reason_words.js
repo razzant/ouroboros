@@ -221,6 +221,8 @@ const TOOL_NOUNS = {
 const LISTED = 20;  // outcomes keeps at most this many errors per list
 const HELD_STATUSES = ['safety_returned', 'safety_unavailable'];  // twin: _outcome_tool_errors.SAFETY_HELD_STATUSES
 const toolNoun = (tool) => tr(`task.tool_noun.${Object.hasOwn(TOOL_NOUNS, tool) ? tool : 'other'}`, TOOL_NOUNS[tool] || 'A tool step');
+export const toolStartFailurePhrase = evt => evt.status === 'host_error' && evt.invocation_not_started === true
+    ? fmt('{noun} could not start', { noun: toolNoun(evt.tool) }) : '';
 
 /** What happened to a call Safety returned or could not read, in the words of its step row and of the open Done card
  *  alike, or '' for any other status. */
@@ -286,6 +288,8 @@ export function handledRefusalHeadline(evt) {
 export function failedStepHeadline(evt = {}) {
     const tool = evt.tool ? ` · ${evt.tool}` : '';
     if (evt.status === 'interrupted') return `${interruptedBy(evt.control_reason)}${tool}`;
+    const startFailure = toolStartFailurePhrase(evt);
+    if (startFailure) return startFailure + tool;
     return (evt.status === 'blocked' && refusedStepPhrase(evt)) || handledRefusalHeadline(evt) || heldCallPhrase(evt.tool, evt.status) || (evt.status === 'non_zero_exit'
         ? `A command returned ${Number.isInteger(evt.exit_code) ? `exit code ${evt.exit_code}` : 'a non-zero exit code'}`
         : `One of the steps failed${tool}`);
@@ -320,7 +324,7 @@ export function residualToolErrorsPhrase(execution = {}) {
                 : fmt('{noun} returned a non-zero exit code', { noun }))
                 : status.endsWith('timeout') ? fmt('{noun} timed out', { noun })
                     : status === 'argument_error' ? fmt('{noun} was called with invalid arguments', { noun })
-                        : fmt('{noun} failed', { noun });
+                        : toolStartFailurePhrase(first) || fmt('{noun} failed', { noun });
     const tail = capped ? tr('task.tool_error.more_capped', ', plus more tool errors')
         : more === 1 ? tr('task.tool_error.more_one', ', plus 1 more tool error')
             : more ? fmt(', plus {n} more tool errors', { n: more }) : '';

@@ -93,6 +93,7 @@ const ENDINGS = {
         action: 'settings', settings: MODEL },
     // Admission refusals the server words itself; the table adds only the next step.
     call_model_missing: { action: 'settings', settings: MODEL },
+    credential_source: { action: 'settings', settings: MODEL },  // Calls explains the key's source and both remedies
     permission_denied: { sheet: true, words: 'Allow the microphone for Ouroboros in System Settings → Privacy & Security → '
         + 'Microphone (or in the browser’s site settings), then press Talk again.' },
     no_microphone: { sheet: true, words: 'No microphone was found. Connect one, then press Talk again.' },

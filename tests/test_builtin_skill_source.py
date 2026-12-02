@@ -514,7 +514,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.50', 'grok_realtime': '0.1.19', 'gemini_live': '0.1.25', 'openai_realtime': '0.1.15',
+        version = {'live_conversation': '0.1.51', 'grok_realtime': '0.1.20', 'gemini_live': '0.1.26', 'openai_realtime': '0.1.16',
                    'unix_computer_use': '0.9.2'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)

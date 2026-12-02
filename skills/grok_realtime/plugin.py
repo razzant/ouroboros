@@ -49,6 +49,12 @@ CATALOG = ProviderCatalog(
                ('search', 'Grok Voice has no built-in search here.'))),))
 
 
+def _at(event, key):
+    """Where VAD put a speech boundary on the audio this connection appended (ms; recorded 28.11.2026), if said."""
+    value = event.get(key)
+    return {'audio_ms': value} if type(value) in (int, float) and value >= 0 else {}
+
+
 def functions(raw):
     result = []
     for tool in raw:
@@ -483,10 +489,11 @@ class GrokSession(JsonSession):
                 # xAI's server VAD always interrupts. Drain usage before clearing
                 # active_response, but do not cancel it again from host Interrupt.
                 self.cancelled.add(self.active_response)
-            return [LiveEvent('input_started', {'item_id': item} if item else {}), LiveEvent('speech_started')]
+            return [LiveEvent('input_started', {**({'item_id': item} if item else {}), **_at(event, 'audio_start_ms')}),
+                    LiveEvent('speech_started')]
         if kind == 'input_audio_buffer.speech_stopped':
             self.speech_active, self.vad_response_pending = False, True
-            return [LiveEvent('input_done')]
+            return [LiveEvent('input_done', _at(event, 'audio_end_ms'))]
         if kind == 'input_audio_buffer.committed' and item:
             self.input_transcripts.add(item)
         if kind == 'conversation.item.input_audio_transcription.failed':

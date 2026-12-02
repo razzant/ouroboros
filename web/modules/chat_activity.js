@@ -251,9 +251,14 @@ export function noteToolCall(record, observation) {
     };
     if (fact === 'settled') {
         const provisional = (settled) => settled.hostError || settled.status === 'interrupted';  // tool_call_log.HOST_SETTLED_STATUSES
+        if (observation.hostError) next.hadHostError = true;
         if (!next.settlement || (provisional(next.settlement) && !provisional(observation))) {
-            next.settlement = { status: observation.status, hostError: Boolean(observation.hostError) };
+            next.settlement = { status: observation.status, hostError: Boolean(observation.hostError),
+                ...(observation.notStarted === true ? {notStarted: true} : {}) };
             next.receipt = Boolean(observation.receipt);
+        } else if (observation.notStarted === true && observation.status === next.settlement.status
+            && Boolean(observation.hostError) === next.settlement.hostError) {
+            next.settlement = { ...next.settlement, notStarted: true };
         }
     } else if (fact === 'wait_ended') next.waitEnded = true;
     else next.started = true;
@@ -333,7 +338,8 @@ export function toolEvidenceIncomplete(coverage) {
 export function toolEvidenceView(fold = null) {
     const live = fold?.calls instanceof Map ? [...fold.calls.values()] : [];
     const host = fold?.host || null;
-    const observed = live.length + (fold?.legacy?.calls || 0);
+    const executions = live.filter(call => !call.settlement?.notStarted);
+    const observed = executions.length + (fold?.legacy?.calls || 0);
     const calls = Math.max(Number.isInteger(host?.calls) ? host.calls : 0, observed);
     const coverage = fold?.coverage;
     // Frozen totals count model wait errors. Canonical evidence reports operation outcomes; a read names
@@ -341,15 +347,15 @@ export function toolEvidenceView(fold = null) {
     const bounded = Boolean(coverage) && (coverage.archives_bounded || coverage.archives_available > coverage.archives
         || coverage.live_size > coverage.live_window || coverage.matched > coverage.shown);
     const partial = toolReadFailed(coverage) || Boolean(coverage) && observed < calls && !bounded;
-    // Only settled, individually identified calls can supersede an aggregate
-    // host error. Partial replay and legacy start-only rows have no such proof.
-    const outcomesKnown = calls > 0 && live.length === calls && !(fold?.legacy?.calls)
-        && live.every(call => call.settlement);
+    // A settled execution can retire its own wait or provisional error. A separate admission error
+    // can exist even when every counted execution succeeded.
+    const outcomesKnown = calls > 0 && executions.length === calls && !(fold?.legacy?.calls)
+        && executions.every(call => call.settlement);
     const observedErrors = live.filter(call => call.status === 'error').length + (fold?.legacy?.errors || 0);
-    const errors = outcomesKnown ? observedErrors
-        : Math.max(Number.isInteger(host?.errors) ? host.errors : 0, observedErrors);
+    const retired = outcomesKnown ? executions.filter(call => call.status !== 'error' && (call.waitEnded || call.hadHostError)).length : 0;
+    const errors = Math.max((Number.isInteger(host?.errors) ? host.errors : 0) - retired, observedErrors);
     const liveCounts = new Map();
-    for (const call of live) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
+    for (const call of executions) liveCounts.set(call.tool, (liveCounts.get(call.tool) || 0) + 1);
     const headline = !calls && partial ? tr('task.tools.history_incomplete', 'Tool history incomplete')
         : fmt(calls === 1 ? '{n} tool call' : '{n} tool calls', { n: calls });
     return {
@@ -369,7 +375,7 @@ export function toolEvidenceView(fold = null) {
         // Host-stamped routing/completion acts are receipts, never work. Missing
         // aggregate fields do not erase complete per-invocation receipt evidence.
         receipt: calls > 0 && errors <= 0 && (Number(host?.routing || 0) + Number(host?.completion || 0) >= calls
-            || !toolEvidenceIncomplete(coverage) && live.length >= calls && live.every((call) => call.receipt)),
+            || !toolEvidenceIncomplete(coverage) && executions.length >= calls && executions.every((call) => call.receipt)),
         calls,
         errors,
     };

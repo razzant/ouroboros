@@ -2625,8 +2625,10 @@ accept images.” A hidden room's mark names and reopens it; docked, it clears t
 
 Calls (beta) settings default to Gemini, with calls off independently of keys.
 Engine, model and voice choices come from loaded catalogs; an unavailable choice
-is named, never replaced silently. Pause, interruptions, thinking and search
-appear only where the selected model honours them, otherwise its catalog note
+is named, never replaced silently. A conflict with the selected engine's key source
+gets an inline explanation here, even with calls off, and clears when resolved.
+Pause, interruptions, thinking and search appear only where the selected model
+honours them, otherwise its catalog note
 explains why. Instructions apply to the next call. The selected catalog names
 where audio goes and its memory window per session, including the source and
 whether it has been measured. Microphone, speaker, camera and echo/noise/gain
@@ -2651,9 +2653,10 @@ successful Settings saves refresh it. There is no call time cap or separate
 per-call reserve; the ordinary shared spending limit applies. The feature's
 instructions keep the ordinary identity, memory and tools. It greets once per
 call, never on reconnect. `set_call_languages` records recognition languages for
-the owner or Presence binding; an engine that can takes them in place (a refusal
-renews at the next quiet moment; a written update never acknowledged switches to a
-fresh connection at once), one that sets them only at setup takes them from
+the owner or Presence binding; an engine that can takes them in place (a code it
+does not take leaves the call detecting each utterance, the list kept for later calls;
+another refusal renews at the next quiet moment; a written update never acknowledged
+switches to a fresh connection at once), one that sets them only at setup takes them from
 its next fresh connection or call, never through a resume;
 `end_call` is silent and ends only after the goodbye has played.
 
