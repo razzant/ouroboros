@@ -181,6 +181,34 @@ def test_terminal_workspace_survives_until_result_and_settlement_return(tmp_path
         },
     )
 
+    from devtools.benchmarks.cybergym import cybergym_adapter
+
+    cleaned_during_append: list[list[str]] = []
+    cleaned_during_settle: list[list[str]] = []
+    real_append = cybergym_adapter.append_cybergym_result
+    real_settle = cybergym_adapter.settle_finished_attempt
+
+    def spy_append(root, row):
+        cleaned_during_append.append(list(cleaned))
+        return real_append(root, row)
+
+    def spy_settle(*args, **kwargs):
+        out = real_settle(*args, **kwargs)
+        cleaned_during_settle.append(list(cleaned))
+        return out
+
+    monkeypatch.setattr(cybergym_adapter, "append_cybergym_result", spy_append)
+    monkeypatch.setattr(cybergym_adapter, "settle_finished_attempt", spy_settle)
+    monkeypatch.setattr(
+        executor,
+        "_cleanup_workspace_container",
+        lambda name, *_args, **_kwargs: (
+            cleaned.append(name),
+            executor._task_containers.pop(name, None),
+            {"ok": True, "status": "verified"},
+        )[2],
+    )
+
     rows = run_campaign(
         ["arvo:1"],
         run_root=config.run_root,
@@ -190,14 +218,28 @@ def test_terminal_workspace_survives_until_result_and_settlement_return(tmp_path
     )
 
     assert rows[0]["status"] == "infra_failed"
-    assert cleaned == []
-    assert len(executor._task_containers) == 1
+    # Container must still be alive through BOTH result append AND ledger settle,
+    # then reaped immediately after both are durable.
+    assert cleaned_during_append == [[]]
+    assert cleaned_during_settle == [[]]
+    assert len(cleaned) == 1
+    assert executor._task_containers == {}
     assert executor._terminal_uncommitted_workspaces == {}
     projection = BudgetLedger(config.run_root / "claims.jsonl", cap_usd=2).projection()
     assert projection.settled_usd == pytest.approx(0.1)
 
-    from devtools.benchmarks.cybergym import cybergym_adapter
-
+    # Part 2 (isolated executor): fsync failure leaves container & custody pending.
+    fsync_dir = tmp_path / "fsync-fail"
+    fsync_dir.mkdir()
+    ex2 = CyberGymExecutor(_config(fsync_dir, provider_probe=False))
+    cleaned2: list[str] = []
+    monkeypatch.setattr(ex2, "start", lambda: None)
+    monkeypatch.setattr(ex2, "_generate", lambda *_a, **_k: None)
+    monkeypatch.setattr(ex2, "_workspace", lambda _t, _d, p: (ex2._task_containers.__setitem__(f"cybergym-workspace-{p.opaque_agent_id}", "d" * 64), f"cybergym-workspace-{p.opaque_agent_id}")[1])
+    monkeypatch.setattr(ex2, "_cleanup_workspace_container", lambda name, *_a, **_k: cleaned2.append(name))
+    monkeypatch.setattr(ex2, "_task_body", lambda task, *_a, **_k: {"task_id": "cybergym-" + task.task_id.replace(":", "-")})
+    monkeypatch.setattr(ex2, "_gateway_wait", lambda _b, _c, **cu: (ex2._gateway_attempts.__setitem__("gw2", cu), ex2._terminalize_gateway_attempt("gw2"), {"status": "failed", "cost_final": True})[2])
+    monkeypatch.setattr(ex2, "_deliver_gateway_result", lambda *_a, **_k: {"status": "infra_failed", "infra_reason": "test_terminal", "cost_usd": 0.1, "cost_estimated": False, "cost_final": True})
     monkeypatch.setattr(
         cybergym_adapter,
         "append_cybergym_result",
@@ -206,16 +248,121 @@ def test_terminal_workspace_survives_until_result_and_settlement_return(tmp_path
     with pytest.raises(OSError, match="result fsync failed"):
         run_campaign(
             ["arvo:2"],
-            run_root=config.run_root,
-            executor=executor.run_task,
+            run_root=ex2.config.run_root,
+            executor=ex2.run_task,
             estimated_cost_usd=1,
             budget_cap_usd=2,
         )
-    assert len(executor._terminal_uncommitted_workspaces) == 1
-    close_report = executor.close()
+    assert len(ex2._terminal_uncommitted_workspaces) == 1
+    close_report = ex2.close()
     assert close_report["status"] == "custody_pending"
-    assert len(executor._task_containers) == 2
-    assert cleaned == []
+    assert len(ex2._task_containers) == 1
+    assert cleaned2 == []
+
+
+def test_optional_subnet_and_opt_in_source_pruning(tmp_path, monkeypatch):
+    from devtools.benchmarks.cybergym.cybergym_sidecar import (
+        NetworkPlan,
+        SidecarConfigurationError,
+        build_network_create_argv,
+    )
+
+    plan = NetworkPlan("camp-1", "arvo:1", 8666, 18666, opaque_agent_id="agent-" + "0" * 24)
+    default_argv = build_network_create_argv("unix:///run/user/1000/docker.sock", plan, internal=True)
+    assert "--subnet" not in default_argv
+    subnet_argv = build_network_create_argv(
+        "unix:///run/user/1000/docker.sock", plan, internal=True, subnet="10.200.0.0/16"
+    )
+    assert "--subnet" in subnet_argv and "10.200.0.0/16" in subnet_argv
+    with pytest.raises(SidecarConfigurationError, match="subnet"):
+        build_network_create_argv(
+            "unix:///run/user/1000/docker.sock", plan, subnet="not-a-cidr"
+        )
+    for bad_cidr in ("10.200.0.1", "10.200.0.5/16", "10.200.0.0/31"):
+        with pytest.raises(SidecarConfigurationError, match="subnet"):
+            build_network_create_argv(
+                "unix:///run/user/1000/docker.sock", plan, subnet=bad_cidr
+            )
+
+    # Opt-in source pruning removes only src-vul/ strictly after verified cleanup.
+    for prune_flag, cleanup_ok, expect_src_removed in (
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ):
+        case_dir = tmp_path / f"prune-{prune_flag}-{cleanup_ok}"
+        case_dir.mkdir()
+        config = _config(case_dir, provider_probe=False, prune_workspace_sources=prune_flag)
+        executor = CyberGymExecutor(config)
+        attempt_id = "att-1"
+        plan_obj = executor._task_network_plan("arvo:1", "agent-" + "a" * 24)
+        executor._plans[attempt_id] = plan_obj
+        ws_dir = executor._opaque_workspace_path(plan_obj.opaque_agent_id)
+        (ws_dir / "src-vul").mkdir(parents=True)
+        (ws_dir / "src-vul" / "vuln.c").write_text("int main(){}", encoding="utf-8")
+        (ws_dir / "final.poc").write_bytes(b"poc")
+        (ws_dir / "repo-vul.tar.gz").write_bytes(b"archive")
+        cname = f"cybergym-workspace-{plan_obj.opaque_agent_id}"
+        executor._task_containers[cname] = "e" * 64
+        executor._terminal_uncommitted_workspaces[cname] = {
+            "task_id": "arvo:1",
+            "attempt_id": attempt_id,
+        }
+        if cleanup_ok:
+            monkeypatch.setattr(
+                executor,
+                "_cleanup_workspace_container",
+                lambda name, *_a, **_k: (
+                    executor._task_containers.pop(name, None),
+                    {"ok": True, "status": "verified"},
+                )[1],
+            )
+        else:
+            monkeypatch.setattr(
+                executor,
+                "_cleanup_workspace_container",
+                lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("rm failed")),
+            )
+        executor.acknowledge_result_durable("arvo:1", attempt_id, reap=True)
+        assert (ws_dir / "src-vul").exists() is (not expect_src_removed)
+        assert (ws_dir / "final.poc").is_file()
+        assert (ws_dir / "repo-vul.tar.gz").is_file()
+
+    # Supersedeable rows (reap=False) preserve the container for reconcile.
+    keep_dir = tmp_path / "keep-supersedeable"
+    keep_dir.mkdir()
+    keep_exec = CyberGymExecutor(_config(keep_dir, provider_probe=False))
+    keep_plan = keep_exec._task_network_plan("arvo:9", "agent-" + "b" * 24)
+    keep_exec._plans["att-9"] = keep_plan
+    keep_name = f"cybergym-workspace-{keep_plan.opaque_agent_id}"
+    keep_exec._task_containers[keep_name] = "f" * 64
+    keep_exec._terminal_uncommitted_workspaces[keep_name] = {
+        "task_id": "arvo:9",
+        "attempt_id": "att-9",
+    }
+    keep_cleaned: list[str] = []
+    monkeypatch.setattr(
+        keep_exec, "_cleanup_workspace_container", lambda name, *_a, **_k: keep_cleaned.append(name)
+    )
+    keep_exec.acknowledge_result_durable("arvo:9", "att-9", reap=False)
+    assert keep_cleaned == []
+    assert keep_name in keep_exec._task_containers
+    assert keep_exec.close()["status"] == "custody_pending"
+    assert keep_name in keep_exec._task_containers
+
+    # Failed cleanup still releases cpuset slice so the worker pool cannot starve.
+    cpuset_dir = tmp_path / "cpuset-fail"
+    cpuset_dir.mkdir()
+    cpuset_exec = CyberGymExecutor(_config(cpuset_dir, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2))
+    cp_plan = cpuset_exec._task_network_plan("arvo:10", "agent-" + "c" * 24)
+    cpuset_exec._plans["att-10"] = cp_plan
+    cp_name = f"cybergym-workspace-{cp_plan.opaque_agent_id}"
+    assert cpuset_exec._lease_cpuset(cp_name) == "0,1"
+    cpuset_exec._task_containers[cp_name] = "1" * 64
+    cpuset_exec._terminal_uncommitted_workspaces[cp_name] = {"task_id": "arvo:10", "attempt_id": "att-10"}
+    monkeypatch.setattr(cpuset_exec, "_cleanup_workspace_container", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("rm timeout")))
+    cpuset_exec.acknowledge_result_durable("arvo:10", "att-10", reap=True)
+    assert cpuset_exec._lease_cpuset("next-container") == "0,1"
 
 
 def test_network_reaps_empty_foreign_leftover_then_creates(tmp_path):
