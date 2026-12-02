@@ -1,13 +1,13 @@
 # Temporary replacement at this registered path on the dedicated QA ref only.
 # Do not merge this file. All ordinary modes live on their original refs.
-name: PARTIAL ICONS diagnostic (#3372)
-run-name: PARTIAL ICONS diagnostic (#3372)
+name: Ordinary icon gaps (#3372)
+run-name: Ordinary icon gaps (#3372)
 
 "on":
   workflow_dispatch:
     inputs:
       confirm_partial_icons:
-        description: Type PARTIAL ICONS 3372
+        description: Type ICON GAPS 3372 followed by a space and the full dispatch commit SHA
         required: true
         type: string
 
@@ -16,19 +16,20 @@ permissions:
 
 jobs:
   partial-icons:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qa/icons-3372-partial' && github.run_attempt == '1' && inputs.confirm_partial_icons == 'PARTIAL ICONS 3372' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qa/icons-3372-partial' && github.run_attempt == '1' && inputs.confirm_partial_icons == format('ICON GAPS 3372 {0}', github.sha) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 175
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
-      - name: Bind both subjects and initialize their named scenes
+      - name: Bind the previous QA and initialize the missing observations
         id: plan
         run: |
-          python3 -I -B devtools/qa_icons_3372_native.py prepare "$RUNNER_TEMP/icon-3372"
+          mkdir "$RUNNER_TEMP/icon-3372-gaps"
+          python3 -I -B devtools/qa_icons_3372.py --prepare "$RUNNER_TEMP/icon-3372-gaps/addressed"
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/icon-browsers" >> "$GITHUB_ENV"
           echo "PLAYWRIGHT_NODEJS_PATH=$GITHUB_WORKSPACE/node-standalone/bin/node" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-python-env
@@ -39,43 +40,17 @@ jobs:
         id: browsers
         timeout-minutes: 70
         run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Capture the twelve addressed scenes against both revisions
+      - name: Capture the missing observations on both revisions
         timeout-minutes: 12
-        run: python -I -B devtools/qa_icons_3372.py --out "$RUNNER_TEMP/icon-3372/public/addressed"
+        run: python -I -B devtools/qa_icons_3372.py --out "$RUNNER_TEMP/icon-3372-gaps/addressed"
 
-      # Reuse this one checkout and the ignored dependency-only environment.
-      # The native server fixture needs a complete, non-sparse Git index.
-      - name: Select the exact product commit
-        id: product
-        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ steps.plan.outputs.product }}
-          clean: false
-          persist-credentials: false
-      - name: Capture native product scenarios with the product oracles
-        if: ${{ !cancelled() && steps.product.outcome == 'success' }}
-        run: python -I -B "$RUNNER_TEMP/icon-3372/control/qa_icons_3372_native.py" run "$RUNNER_TEMP/icon-3372" after
-      - name: Select the exact base commit
-        id: base
-        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: c1c44657e82dd5b8414ceee40e2e93059f0087a5
-          clean: false
-          persist-credentials: false
-      - name: Capture native base scenarios with the base oracles
-        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
-        run: python -I -B "$RUNNER_TEMP/icon-3372/control/qa_icons_3372_native.py" run "$RUNNER_TEMP/icon-3372" before
-
-      - name: Select named PNGs and record missing scenes
-        if: ${{ always() && steps.plan.outcome == 'success' }}
-        run: python3 -I -B "$RUNNER_TEMP/icon-3372/control/qa_icons_3372_native.py" export "$RUNNER_TEMP/icon-3372"
-      - name: Keep the synthetic comparison
+      - name: Keep the fresh index and any completed captures
         if: ${{ always() && steps.plan.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: partial-icons-3372-${{ github.run_id }}
-          path: ${{ runner.temp }}/icon-3372/public/
+          name: icon-gaps-3372-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/icon-3372-gaps/
+            !${{ runner.temp }}/icon-3372-gaps/**/*.tmp
           if-no-files-found: error
           retention-days: 7

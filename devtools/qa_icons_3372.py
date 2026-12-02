@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""PARTIAL ICONS #3372, twelve addressed scenes on the disposable Ubuntu runner."""
+"""Missing ordinary icon observations from run 46802932439/1, on the dedicated QA ref."""
 from __future__ import annotations
 
 import argparse
 import base64
 from contextlib import closing, contextmanager
 import hashlib
+from itertools import groupby
 import json
 import mimetypes
 import os
@@ -17,7 +18,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 BASE = 'c1c44657e82dd5b8414ceee40e2e93059f0087a5'
 BASE_TREE = '7ca5c747e48911d671bdfa0e1073130f376ab14f'
+PRODUCT = 'c5222824e3a159e75903ddeb47ee722bad2d4b2d'
 PRODUCT_TREE = '5ca375213afb90d06b8763cf6370683959d15679'
+PREVIOUS_QA = 'bc198bfaf318dfd06e21f7916a4742a8fb7592fa'
 CARRIER = '.github/workflows/ui-browser-push.yml'
 SCRIPT = 'devtools/qa_icons_3372.py'
 NATIVE = 'devtools/qa_icons_3372_native.py'
@@ -37,9 +40,29 @@ NEWER = 'I checked the release notes. They describe the keyboard shortcut and ho
 PROFILES = {'desktop': (1280, 860), 'phone': (390, 844)}
 ENGINES = ('chromium', 'webkit')
 THEMES = ('light', 'dark')
-SCENES = ('chat_reply_copy', 'reply_swipe', 'composer_attachments', 'chat_find',
-          'model_sources_rtl', 'files_navigation', 'settings_disclosure', 'settings_disclosure_forced_colors',
-          'settings_select', 'settings_select_forced_colors', 'storage_disclosure', 'report_example_disclosure')
+SCENE_SELECTION = {
+    ('chromium', '*', '*'): ('chat_reply_copy', 'composer_attachments', 'chat_find', 'model_sources_rtl',
+                             'files_navigation', 'settings_disclosure', 'settings_select', 'settings_select_forced_colors'),
+    ('chromium', 'phone', '*'): ('reply_swipe',),
+    ('chromium', 'desktop', '*'): ('report_example_disclosure',),
+    ('chromium', 'desktop', 'light'): ('settings_disclosure_forced_colors',),
+    ('webkit', '*', '*'): ('composer_attachments',),
+    ('webkit', 'phone', 'dark'): ('storage_disclosure',),
+}
+FRAMES = {
+    'chat_reply_copy': ('chat-buttons', 'chat-reply'),
+    'reply_swipe': ('chat-swipe-armed',),
+    'composer_attachments': ('attachments-delivered',),
+    'chat_find': ('chat-search',),
+    'model_sources_rtl': ('rtl-model-sources-closed', 'rtl-model-sources-open'),
+    'files_navigation': ('files-list', 'files-editor'),
+    'settings_disclosure': ('settings-closed', 'settings-open'),
+    'settings_disclosure_forced_colors': ('forced-settings-closed', 'forced-settings-open'),
+    'settings_select': ('settings-select',),
+    'settings_select_forced_colors': ('forced-settings-select',),
+    'storage_disclosure': ('storage-closed', 'storage-open', 'storage-empty'),
+    'report_example_disclosure': ('beautiful-context-closed', 'beautiful-context-open'),
+}
 MODEL_SOURCES = (('sample-paper', 'Sample Paper'), ('sample-ink', 'Sample Ink'))
 STORAGE_COUNTS = ('2026-10-18T10:10:00+00:00', '2026-10-18T10:11:00+00:00')
 TOP = ('index.html', 'app.js', 'theme.js', 'ui.css', 'style.css', 'settings.css',
@@ -70,7 +93,13 @@ OBSERVE = r"""() => {
 }"""
 GLYPH = r"""async (node, expected) => {
     const svg = node.matches('svg') ? node : node.querySelector('svg');
-    if (!svg) return {visible: false, paths: []};
+    if (!svg) {
+        const textFile = node.matches('.chat-file-glyph') && node.textContent.trim() === '▤';
+        const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
+        return {carrier: textFile ? 'U+25A4' : 'no-svg', paths: [], matches: false,
+            cssPx: [rect.width, rect.height], visible: textFile && rect.width > 0 && rect.height > 0
+                && style.visibility === 'visible' && +style.opacity > 0};
+    }
     const paths = [...svg.querySelectorAll('path')];
     const ds = paths.map(p => p.getAttribute('d'));
     const box = svg.getBBox(), rect = svg.getBoundingClientRect(), style = getComputedStyle(svg);
@@ -88,7 +117,7 @@ GLYPH = r"""async (node, expected) => {
                 return s.fill === s.color && s.stroke === 'none' && +s.fillOpacity > 0 && +s.opacity > 0;
             });
     }
-    return {visible, matches, paths: ds, viewBox: svg.getAttribute('viewBox'), scale: style.scale,
+    return {carrier: 'svg', visible, matches, paths: ds, viewBox: svg.getAttribute('viewBox'), scale: style.scale,
         transform: style.transform, cssPx: [rect.width, rect.height]};
 }"""
 
@@ -100,6 +129,34 @@ def check(value, reason):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def failure(exc, step):
+    # Only line numbers in this pinned script and a fixed stage leave the runner.
+    sites = []
+    trace = exc.__traceback__
+    while trace:
+        code = trace.tb_frame.f_code
+        if code.co_filename == __file__:
+            sites.append(f'{code.co_name}:{trace.tb_lineno}')
+        trace = trace.tb_next
+    return dict(reason=type(exc).__name__, step=step, sites=sites)
+
+
+def launch_failure(exc, engine):
+    info = failure(exc, 'browser.launch')
+    # Closed vocabulary. Never copy Playwright command lines, stderr or local paths.
+    message = str(exc).lower()
+    for marker, kind in (('no usable sandbox', 'sandbox_unavailable'),
+                         ('failed to move to new namespace', 'namespace_unavailable'),
+                         ('executable doesn\'t exist', 'bundled_executable_missing'),
+                         ('host system is missing dependencies', 'runtime_libraries_missing')):
+        if marker in message:
+            info['diagnostic'] = kind
+            break
+    else:
+        info['diagnostic'] = 'launch_cause_unknown'
+    return dict(status='unavailable', sandbox_requested=engine == 'chromium', **info)
 
 
 def git(*args, data=None, limit=45):
@@ -115,14 +172,18 @@ def guard():
     for key, value in {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': QA_REF,
                        'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ATTEMPT': '1'}.items():
         check(os.environ.get(key) == value, f'Unexpected {key}')
-    with Path(os.environ['GITHUB_EVENT_PATH']).open(encoding='utf-8') as event:
-        check(json.load(event).get('inputs', {}).get('confirm_partial_icons') == 'PARTIAL ICONS 3372',
-              'Missing exact manual diagnostic confirmation')
     head = git('rev-parse', 'HEAD').decode().strip()
     check(head == os.environ.get('GITHUB_SHA'), 'Checkout does not match the dispatch commit')
-    qa = git('rev-list', '--parents', '-1', head).decode().split()
-    check(len(qa) == 2 and qa[0] == head, 'QA commit must have one product parent')
-    product = qa[1]
+    with Path(os.environ['GITHUB_EVENT_PATH']).open(encoding='utf-8') as event:
+        check(json.load(event).get('inputs', {}).get('confirm_partial_icons') == f'ICON GAPS 3372 {head}',
+              'Missing manual confirmation for this exact diagnostic commit')
+    check(git('rev-list', '--parents', '-1', head).decode().split() == [head, PREVIOUS_QA],
+          'Diagnostic must be a direct child of the previous QA commit')
+    product = PRODUCT
+    check(git('rev-list', '--parents', '-1', PREVIOUS_QA).decode().split() == [PREVIOUS_QA, product],
+          'Previous QA commit must have the pinned product parent')
+    check(set(git('diff', '--name-status', '--no-renames', PREVIOUS_QA, head).decode().splitlines())
+          == {f'M\t{CARRIER}', f'M\t{SCRIPT}'}, 'Unexpected incremental diagnostic delta')
     check(git('rev-list', '--parents', '-1', product).decode().split() == [product, BASE],
           'Product commit must have the pinned base as its sole parent')
     for commit, expected in ((BASE, BASE_TREE), (product, PRODUCT_TREE)):
@@ -153,7 +214,7 @@ def source_assets(product):
     paths = {name: runtime_blobs(commit) for name, commit in (('before', BASE), ('after', product))}
     oids = sorted({oid for tree in paths.values() for oid in tree.values()})
     request = b'\n'.join(oids) + b'\n'
-    # Both source revisions come from the initial full, depth-three checkout.
+    # Both source revisions come from the initial four-commit checkout.
     wire = git('cat-file', '--batch', data=request)
     pos, blobs = 0, {}
     for oid in oids:
@@ -200,6 +261,8 @@ class Fixture:
     def __init__(self, assets):
         self.assets, self.served, self.defaults, self.blocked = assets, {}, set(), []
         self.index_wire = None
+        self.report_documents = 0
+        self.storage_reads = []
         self.responses = {
             '/api/chat/history': dict(profile_scope=SCOPE, messages=ROWS, progress=[], has_more=False,
                                       page_cursor='recent'),
@@ -218,6 +281,20 @@ class Fixture:
                             id='fixture-model', name='Fixture model', value=f'claudexor::{source}=fixture-model')
                        for source, label in MODEL_SOURCES]),
         }
+
+    def report_document(self, route):
+        req = route.request
+        if (self.report_documents or req.url != ORIGIN + '/static/context-report.html' or
+                req.method != 'GET' or req.resource_type != 'document' or not req.is_navigation_request()):
+            self.blocked.append('unexpected standalone report request')
+            route.abort()
+            return
+        self.report_documents += 1
+        route.fulfill(body=self.read('context-report.html'), content_type='text/html; charset=utf-8')
+
+    def reject_report_socket(self, ws):
+        self.blocked.append('unexpected standalone report WebSocket')
+        ws.close(code=1008)
 
     def read(self, path):
         body = self.assets[path]
@@ -258,6 +335,7 @@ class Fixture:
                 hint = parse_qs(url.query, keep_blank_values=True)
                 check(not url.query or any(hint == {'count': [stamp]} for stamp in STORAGE_COUNTS),
                       'unexpected Storage count hint')
+                self.storage_reads.append(self.responses[path]['count']['finished_at'])
                 route.fulfill(json=self.responses[path])
             elif path.startswith('/api/storage/'):
                 raise AssertionError('only the passive Storage snapshot read is allowed')
@@ -283,7 +361,7 @@ class Fixture:
             else:
                 raise AssertionError('unlisted static or document request')
         except Exception as exc:
-            self.blocked.append(str(exc) if type(exc) is AssertionError else type(exc).__name__)
+            self.blocked.append(failure(exc, 'fixture.http'))
             route.abort()
 
     def websocket(self, ws):
@@ -316,10 +394,12 @@ def rtl(page):
 
 
 class Screens:
-    def __init__(self, page, expect, profile, after, directory, fixture):
+    def __init__(self, page, expect, profile, after, directory, fixture, engine, theme):
         self.p, self.e, self.phone, self.after = page, expect, profile == 'phone', after
         self.directory, self.frames, self.facts = directory, {}, {}
         self.fixture = fixture
+        self.engine, self.theme = engine, theme
+        self.step = 'scene entry'
 
     def button(self, name, scope=None, *, exact=True, role='button'):
         control = (self.p if scope is None else scope).get_by_role(role, name=name, exact=exact)
@@ -333,10 +413,15 @@ class Screens:
         path = self.directory / f'{name}.png'
         if cdp is None:
             self.p.evaluate(TWO_PAINTS)
-            self.p.screenshot(path=path, animations='disabled', timeout=5000)
+            data = self.p.screenshot(animations='disabled', timeout=5000)
         else:
-            path.write_bytes(base64.b64decode(cdp.send('Page.captureScreenshot', {'format': 'png'})['data']))
-        self.frames[name] = dict(path=path.name, sha256=sha(path.read_bytes()))
+            data = base64.b64decode(cdp.send('Page.captureScreenshot', {'format': 'png'})['data'])
+        check(data.startswith(b'\x89PNG\r\n\x1a\n') and data[12:16] == b'IHDR', 'Missing PNG capture')
+        pixels = [int.from_bytes(data[16:20], 'big'), int.from_bytes(data[20:24], 'big')]
+        path.write_bytes(data)
+        self.frames[name] = dict(path=path.name, sha256=sha(data), bytes=len(data), pixels=pixels)
+        viewport = self.p.viewport_size
+        check(pixels == [viewport['width'], viewport['height']], 'Capture is not at the 1× viewport size')
 
     def glyph(self, name, locator, key):
         result = locator.evaluate(GLYPH, key if self.after else None)
@@ -411,22 +496,29 @@ class Screens:
 
     def composer_attachments(self):
         p, e = self.p, self.e
+        self.step = 'composer.stage-file'
         plus = self.button('More actions')
-        self.glyph('plus', plus, 'add-20-regular')
+        if self.engine == 'chromium':
+            self.glyph('plus', plus, 'add-20-regular')
         self.press(plus)
         menu = p.locator('.chat-plus-menu[role="menu"]:not([data-leaving])')
         attach = self.button('Attach file', menu, role='menuitem')
-        e(plus).to_have_attribute('aria-expanded', 'true')
-        self.frame('composer-menu')
+        if self.engine == 'chromium':
+            e(plus).to_have_attribute('aria-expanded', 'true')
+            self.frame('composer-menu')
         with p.expect_file_chooser(timeout=5000) as chooser:
             self.press(attach)
         chooser.value.set_files({'name': NAME, 'mimeType': 'text/markdown', 'buffer': NOTE.encode()})
         doc = p.locator('#chat-attachment-preview .attach-badge').filter(has_text=NAME)
         e(doc).to_be_visible()
-        self.glyph('staged_file', doc.locator(':scope > :first-child'), FILE_KEY)
-        self.frame('attachment-staged')
+        if self.engine == 'chromium':
+            self.glyph('staged_file', doc.locator(':scope > :first-child'), FILE_KEY)
+            self.frame('attachment-staged')
+        self.step = 'composer.remove-staged-file'
         self.press(self.button(f'Remove attachment {NAME}', doc))
         e(doc).to_have_count(0)
+        self.facts['removed'] = True
+        self.step = 'composer.keyboard-menu-focus'
         plus.focus()
         plus.press('Enter')
         e(attach).to_be_focused()
@@ -434,19 +526,31 @@ class Screens:
         e(menu).to_be_hidden()
         e(plus).to_be_focused()
         e(plus).to_have_attribute('aria-expanded', 'false')
+        self.facts['keyboard_returned_to_plus'] = True
+        self.step = 'composer.saved-and-unavailable-buttons'
         items = p.locator(f'#chat-messages [data-row-address="{ROWS[2]["row_address"]}"]')
-        available = items.locator('.chat-file-item:not(.is-unavailable)')
-        unavailable = items.locator('.chat-file-item.is-unavailable')
+        available = items.locator('.chat-file-item:not(.is-unavailable) > button.chat-file-card')
+        unavailable = items.locator('.chat-file-item.is-unavailable > button.chat-file-card')
         e(available).to_be_visible()
+        e(available).to_be_enabled()
+        e(unavailable).to_be_visible()
         e(unavailable).to_be_disabled()
-        self.glyph('saved_file', available.locator(':scope > :first-child'), FILE_KEY)
-        self.glyph('unavailable_file', unavailable.locator(':scope > :first-child'), FILE_KEY)
+        e(available.locator('.chat-file-more.is-read')).to_have_text('Read')
+        e(unavailable.locator('.chat-file-more')).to_have_count(0)
+        self.glyph('saved_file', available.locator('.chat-file-glyph'), FILE_KEY)
+        self.glyph('unavailable_file', unavailable.locator('.chat-file-glyph'), FILE_KEY)
+        self.step = 'composer.delivered-cards-in-viewport'
+        items.scroll_into_view_if_needed()
+        e(available).to_be_in_viewport()
+        e(unavailable).to_be_in_viewport()
         self.frame('attachments-delivered')
+        self.step = 'composer.open-read-close-document'
         self.press(available)
         reader = p.locator('dialog:has(.document-reader-body)')
         e(reader.locator('.document-reader-body')).to_contain_text(NOTE.strip())
         self.press(self.button('Close document', reader))
         e(reader).to_be_hidden()
+        self.facts['read_and_closed'] = True
 
     def chat_find(self):
         p, e = self.p, self.e
@@ -683,10 +787,28 @@ class Screens:
 
     def storage_disclosure(self):  # one WebKit phone dark before/after pair
         p, e = self.p, self.e
+        # Recreate the previous entry level without replaying the two select checks.
+        self.step = 'storage.appearance-entry'
+        self.navigation('Settings', 'settings')
+        p.wait_for_function('Boolean(window.__ouroSettings)', timeout=5000)
+        check(p.evaluate("window.__ouroSettings.open('appearance', {map:true})") is not False,
+              'Appearance did not open')
+        settings = p.locator('#page-settings')
+        e(settings.locator('[data-settings-page="appearance"]')).to_be_visible()
+        toggle = p.locator('[data-mobile-nav-toggle]:visible')
+        self.facts['entry'] = dict(drawer_controls=toggle.count(),
+                                   back_controls=settings.locator('[data-shell-back]:visible').count())
+        if not self.facts['entry']['drawer_controls']:
+            self.step = 'storage.back-from-appearance'
+            self.press(self.button('Back to Settings', settings))
+        self.step = 'storage.drawer-dashboard'
         dashboard = p.locator('#page-dashboard')
         self.navigation('Dashboard', 'dashboard')
+        self.step = 'storage.select-tab'
         tab = dashboard.locator('#dashboard-tab-storage')
+        e(tab).to_be_visible()
         self.press(tab)
+        self.step = 'storage.snapshot-and-summary-labels'
         places = dashboard.locator('#page-storage [data-storage-places]')
         deleted = places.locator('[data-storage-deleted]')
         top = deleted.locator('details[data-key="deleted-projects"]')
@@ -741,10 +863,12 @@ class Screens:
                           and x['opacity'] > 0 and x['paint'] not in ('transparent', 'rgba(0, 0, 0, 0)')
                           for x in (a, b)), f'{name}: caret hidden or pointing the wrong way')
 
+        self.step = 'storage.closed-state'
         state(False)
         observe('storage-closed', False, 'ltr', frame=True)
         with rtl(p):
             observe('storage-rtl-closed', False, 'rtl')
+        self.step = 'storage.open-both-disclosures'
         self.press(group_summary)
         folder_summary.press('Enter')
         e(folder_summary).to_be_focused()
@@ -760,6 +884,7 @@ class Screens:
         state(False)
 
         # Reopen the panel to read another fixture snapshot; never press a Storage action.
+        self.step = 'storage.empty-snapshot'
         self.fixture.responses['/api/storage'] = storage_snapshot(deleted=False)
         self.press(self.button('Back to Dashboard', dashboard))
         self.press(tab)
@@ -769,14 +894,17 @@ class Screens:
         e(deleted.locator('details, summary, .ui-caret, button, [role="button"], a[href], [tabindex]')).to_have_count(0)
         empty.scroll_into_view_if_needed()
         self.frame('storage-empty')
+        check(all(stamp in self.fixture.storage_reads for stamp in STORAGE_COUNTS), 'Missing Storage snapshot read')
 
     def report_example_disclosure(self):  # last scene, Chromium desktop light/dark only
         p, e = self.p, self.e
-        theme = p.locator('html').get_attribute('data-theme')
+        theme = self.theme
+        self.step = 'report.one-document'
         response = p.goto(ORIGIN + '/static/context-report.html', wait_until='domcontentloaded', timeout=8000)
         check(response and response.ok, 'Standalone report did not load')
         e(p).to_have_title('Beautiful Context')
         e(p.locator('#report-result')).to_be_hidden()
+        self.step = 'report.built-in-example'
         self.press(self.button('Try an example'))
         e(p.locator('#headline')).to_have_text('Example: a visit to the library')
         message = 'Can I return a book on Sunday?'
@@ -794,6 +922,7 @@ class Screens:
         check(media['theme'] == theme and media['dpr'] == media['scale'] == 1, 'Report not in the paired 1× theme')
         e(row).to_have_js_property('open', False)
         e(part).to_have_count(0)
+        self.step = 'report.keyboard-disclosure'
         for _ in range(8):
             p.keyboard.press('Tab')
             if summary.evaluate('node => node === document.activeElement'):
@@ -849,21 +978,6 @@ class Screens:
         facts['reclosed'] = True
 
 
-def exclusions(engine, profile, theme):
-    excluded = {}
-    if profile != 'phone':
-        excluded['reply_swipe'] = 'phone gesture only'
-    elif engine != 'chromium':
-        excluded['reply_swipe'] = 'WebKit has no CDP touch stream; ordinary touch taps still sampled'
-    if (engine, profile, theme) != ('chromium', 'desktop', 'light'):
-        excluded['settings_disclosure_forced_colors'] = 'one Chromium desktop light pair only'
-    if (engine, profile, theme) != ('webkit', 'phone', 'dark'):
-        excluded['storage_disclosure'] = 'one WebKit phone dark pair only'
-    if (engine, profile) != ('chromium', 'desktop'):
-        excluded['report_example_disclosure'] = 'Chromium desktop light and dark pairs only'
-    return excluded
-
-
 def matrix():
     for engine in ENGINES:
         for version in ('before', 'after'):
@@ -873,40 +987,78 @@ def matrix():
 
 
 def scene_plan(engine, profile, theme):
-    omitted = exclusions(engine, profile, theme)
-    return {name: ({'status': 'not_sampled', 'reason': omitted[name]} if name in omitted
-                   else {'status': 'not_run'}) for name in SCENES}
+    selected = set()
+    for (browser, size, scheme), scenes in SCENE_SELECTION.items():
+        if engine == browser and size in ('*', profile) and scheme in ('*', theme):
+            selected.update(scenes)
+    plan = {}
+    for name, frames in FRAMES.items():
+        if name not in selected:
+            continue
+        if name == 'files_navigation' and profile == 'phone':
+            frames += ('files-nav-drawer', 'rtl-files-enter-folder', 'rtl-files-back')
+        if name == 'composer_attachments' and engine == 'chromium':
+            frames = ('composer-menu', 'attachment-staged', *frames)
+        plan[name] = dict(status='not_run', expected_frames=list(frames))
+    return plan
 
 
 def compare_case(browser, expect, engine, version, profile, size, theme, assets, dest, report, checkpoint):
-    width, height = size
-    phone = profile == 'phone'
     dest.mkdir()
     fixture = Fixture(assets)
     report.update(phase='setup', page_errors=0, console_errors=0)
     checkpoint()
+    for standalone, names in groupby(report['scenes'], key=lambda name: name == 'report_example_disclosure'):
+        report['phase'] = 'standalone-context' if standalone else 'spa-context'
+        try:
+            compare_scenes(browser, expect, engine, version, profile, size, theme, fixture, dest,
+                           report, checkpoint, names, standalone)
+        except Exception as exc:
+            report.setdefault('context_failures', []).append(failure(exc, report['phase']))
+        finally:
+            report.update(blocked=fixture.blocked, default_empty_reads=sorted(fixture.defaults),
+                          index_with_scope_meta_sha256=fixture.index_wire, served_sha256=fixture.served)
+            checkpoint()
+    report['phase'] = 'settled'
+    complete = all(entry['status'] == 'observed' for entry in report['scenes'].values())
+    report['status'] = 'observed' if complete and not (
+        fixture.blocked or report.get('context_failures') or report['page_errors'] or report['console_errors']) else 'failed'
+
+
+def compare_scenes(browser, expect, engine, version, profile, size, theme, fixture, dest,
+                   report, checkpoint, names, standalone):
+    width, height = size
+    phone = profile == 'phone'
     with closing(browser.new_context(viewport={'width': width, 'height': height}, device_scale_factor=1,
                                      is_mobile=phone, has_touch=phone, color_scheme=theme,
                                      reduced_motion='reduce', locale='en-US', timezone_id='UTC',
                                      service_workers='block')) as context:
         context.set_default_timeout(4000)
-        context.route('**/*', fixture.respond)
-        context.route_web_socket('**/*', fixture.websocket)
-        context.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)}); ({OBSERVE})();")
+        if standalone:
+            context.route('**/*', fixture.report_document)
+            context.route_web_socket('**/*', fixture.reject_report_socket)
+        else:
+            context.route('**/*', fixture.respond)
+            context.route_web_socket('**/*', fixture.websocket)
+            context.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)}); ({OBSERVE})();")
         page = None
-        for name, entry in report['scenes'].items():
-            if entry['status'] != 'not_run':
-                continue
+        for name in names:
+            entry = report['scenes'][name]
             entry['status'] = 'started'
             checkpoint()
             screen = None
+            blocked_before = len(fixture.blocked)
+            step = 'context.new_page'
             try:
                 if page is None:
                     page = context.new_page()
                     page.on('pageerror', lambda _: report.update(page_errors=report['page_errors'] + 1))
                     page.on('console', lambda event: report.update(console_errors=report['console_errors'] + 1)
                             if event.type == 'error' else None)
+                if not standalone and page.url == 'about:blank':
+                    step = 'readiness.spa-navigation'
                     page.goto(ORIGIN + '/', wait_until='domcontentloaded', timeout=12000)
+                    step = 'readiness.theme-and-history'
                     expect(page.locator('html')).to_have_attribute('data-theme', theme, timeout=8000)
                     target = page.locator(f'#chat-messages [data-row-address="{ADDRESS}"]')
                     expect(target).to_be_visible(timeout=8000)
@@ -916,26 +1068,29 @@ def compare_case(browser, expect, engine, version, profile, size, theme, assets,
                     report['media'] = media
                     check(media['reduced'] and media['dpr'] == 1 and media['scale'] == 1, 'Not the 1× reduced-motion profile')
                     check(media['coarse'] == phone, 'Input profile did not take effect')
-                screen = Screens(page, expect, profile, version == 'after', dest, fixture)
+                screen = Screens(page, expect, profile, version == 'after', dest, fixture, engine, theme)
                 why = getattr(screen, name)()
                 if why:
                     entry.update(status='not_sampled', reason=why)
                 else:
+                    if standalone:
+                        screen.facts['document_requests'] = fixture.report_documents
+                        check(fixture.report_documents == 1 and 'context-report.html' in fixture.served
+                              and len(fixture.blocked) == blocked_before, 'Unexpected standalone request count')
+                    check(set(screen.frames) == set(entry['expected_frames']), 'Incomplete scene captures')
                     entry['status'] = 'observed'
             except Exception as exc:
                 # Keep named failure and any completed frames; do not publish raw console/API data or paths.
-                entry.update(status='failed', reason=type(exc).__name__)
+                entry.update(status='failed', **failure(exc, screen.step if screen else step))
                 if page is not None:
                     page.close()
                     page = None
             finally:
                 if screen:
+                    if name == 'storage_disclosure':
+                        screen.facts['storage_reads'] = list(fixture.storage_reads)
                     entry.update(frames=screen.frames, facts=screen.facts)
                 checkpoint()
-    report.update(phase='settled', blocked=fixture.blocked, default_empty_reads=sorted(fixture.defaults),
-                  index_with_scope_meta_sha256=fixture.index_wire, served_sha256=fixture.served)
-    report['status'] = 'failed' if (fixture.blocked or report['page_errors'] or report['console_errors'] or
-                                   any(x['status'] not in ('observed', 'not_sampled') for x in report['scenes'].values())) else 'observed'
 
 
 def dump(path, payload):
@@ -944,27 +1099,33 @@ def dump(path, payload):
     pending.replace(path)
 
 
+def case_plan():
+    return {'/'.join((engine, version, profile, theme)):
+            {'status': 'not_run', 'scenes': scene_plan(engine, profile, theme)}
+            for engine, version, profile, _, theme in matrix()}
+
+
 def initialize(out, head, product):
     out.mkdir(parents=True, exist_ok=False)
-    manifest = dict(kind='PARTIAL ICONS 3372', status='not_run', manual_visual_review_required=True,
+    manifest = dict(kind='ICON GAPS 3372', status='not_run', manual_visual_review_required=True,
                     base_commit=BASE, base_tree=BASE_TREE, product_commit=product, product_tree=PRODUCT_TREE,
-                    qa_commit=head, script_sha256=sha(Path(__file__).read_bytes()), engines={})
+                    previous_qa=PREVIOUS_QA, previous_run='46802932439/1', qa_commit=head,
+                    qa_tree=git('rev-parse', f'{head}^{{tree}}').decode().strip(),
+                    run_id=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+                    script_sha256=sha(Path(__file__).read_bytes()), engines={})
     manifest['engines'] = {engine: {'status': 'not_run'} for engine in ENGINES}
-    manifest['cases'] = {'/'.join((engine, version, profile, theme)):
-                         {'status': 'not_run', 'scenes': scene_plan(engine, profile, theme)}
-                         for engine, version, profile, _, theme in matrix()}
+    manifest['cases'] = case_plan()
     dump(out / 'index.json', manifest)
 
 
 def capture(out, head, product):
     path = out / 'index.json'
-    if not out.exists():
-        initialize(out, head, product)
     manifest = json.loads(path.read_bytes())
     check(manifest['status'] == 'not_run' and manifest['qa_commit'] == head
           and manifest['product_commit'] == product and manifest['script_sha256'] == sha(Path(__file__).read_bytes()),
           'Output does not match this fresh plan')
     index = manifest['cases']
+    check(index == case_plan(), 'Prepared cases differ from the diagnostic selection')
     manifest['status'] = 'started'
     dump(path, manifest)
     try:
@@ -978,7 +1139,7 @@ def capture(out, head, product):
                 try:
                     browser = getattr(pw, engine).launch(headless=True, timeout=20000, **options)
                 except Exception as exc:
-                    manifest['engines'][engine] = dict(status='unavailable', reason=type(exc).__name__)
+                    manifest['engines'][engine] = launch_failure(exc, engine)
                     dump(path, manifest)
                     continue
                 try:
@@ -1007,34 +1168,34 @@ def capture(out, head, product):
                             compare_case(browser, expect, engine, version, profile, size, theme,
                                          trees[version], dest, case, checkpoint)
                         except Exception as exc:
-                            case.update(status='failed', reason=type(exc).__name__)
+                            case.update(status='failed', **failure(exc, 'case.' + case.get('phase', 'setup')))
                         dest.mkdir(exist_ok=True)
                         checkpoint()
                 finally:
                     browser.close()
         guard()  # recheck the checkout and overlay source identity after the sole capture attempt
     except Exception as exc:
-        manifest['capture_error'] = type(exc).__name__
+        manifest['capture_error'] = failure(exc, 'capture')
     finally:
         usable = 'capture_error' not in manifest and all(case['status'] == 'observed' for case in index.values())
         manifest['status'] = 'measurements_ready_for_visual_review' if usable else 'failed_or_incomplete'
         dump(path, manifest)
-        print(manifest['status'], '— PARTIAL ICONS only; inspect index.json and matching frames')
+        print(manifest['status'], '— inspect index.json and matching captures')
     return 0 if usable else 1
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--preflight', action='store_true')
+    mode.add_argument('--prepare', type=Path)
     mode.add_argument('--out', type=Path)
     args = parser.parse_args()
     head, product = guard()
-    if args.preflight:
-        print(f'PARTIAL ICONS source identity: QA {head}; product {product}; base {BASE}')
-        return 0
-    out = args.out.resolve()
+    out = (args.prepare or args.out).resolve()
     check(not out.is_relative_to(Path.cwd().resolve()), 'Use a fresh path outside the checkout')
+    if args.prepare:
+        initialize(out, head, product)
+        return 0
     return capture(out, head, product)
 
 
