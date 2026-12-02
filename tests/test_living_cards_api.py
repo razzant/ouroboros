@@ -468,9 +468,11 @@ def test_the_living_card_drain_records_the_choice_or_supplied_values(tmp_path, d
     label = "Book it" if values is None else "Dates"
     assert label in messages[0]["content"] and owner_input_revision(ctx) == 1 and owner_reply_owed(ctx)
     assert not owner_words_contain(ctx, label) and not owner_words_contain(ctx, "Card input")
-    assert row["source"] == ("owner_press" if values is None else "owner_mailbox")
+    assert row["source"] == ("owner_press" if values is None else "owner_card_input")
     if values:
-        assert row["content"] == values["from"] and owner_words_contain(ctx, values["from"])
+        assert "was typed is not recorded" in row["content"] and values["from"] not in row["content"]
+        assert not owner_words_contain(ctx, values["from"])
+        assert cited_owner_basis(ctx, values["from"])[0] is None
     else:
         assert cited_owner_basis(ctx, label)[0]["source"] == "owner_press"
     sources = owner_sources(tmp_path, {"origin_message_text": "Open the chart", "origin_message_ref": {}}, ctx.task_id)
@@ -491,16 +493,22 @@ def test_the_living_card_drain_records_the_choice_or_supplied_values(tmp_path, d
     assert "owner_message_identity_conflict" in owner_sources(tmp_path, prior, ctx.task_id)["gaps"]
     assert (unread["source"], unread["content"], unread["reply_to"]) == (row["source"], row["content"], row["reply_to"])
     assert field[0]["source"] == row["source"] and label in field[1]["text"]
-    assert field[0]["text"] == values["from"] if values else "pressed" in field[0]["text"]
+    if values:
+        assert field[0]["text"] == row["content"]
+        assert field[0]["answer_input"]["submitted_values"] == values
+        assert "entered_fields" not in field[0]["answer_input"]
+    else:
+        assert "pressed" in field[0]["text"]
     from ouroboros.owner_words import safety_sources
     from ouroboros.safety_evidence import with_author
     if values:
-        assert (row.get("mail_kind"), unread.get("mail_kind"), recovered.get("mail_kind")) == ("card_input",) * 3
+        for item in (row, unread, recovered):
+            assert item["reply_to"]["submitted_values"] == values
+            assert item["reply_to"]["address"] == row["reply_to"]["address"]
+            assert "entered_fields" not in item["reply_to"] and "mail_kind" not in item
         [rendered] = [with_author(item, {}) for item in safety_sources(ctx)]
-        assert rendered["author"] == (
-            "the owner: the owner's submitted field values delivered later to this work on the living card in reply_to "
-            "(the card's text and pressed label were written by Ouroboros, not the owner)"
-        )
+        assert "the owner's own wording is not established" in rendered["author"]
+        assert rendered["content"] == row["content"] and rendered["reply_to"] == row["reply_to"]
         assert "note" not in rendered["reply_to"]
     else:
         assert "mail_kind" not in row and "mail_kind" not in unread
@@ -525,16 +533,29 @@ def test_forwarded_card_keeps_its_bubble_and_opens_a_typed_head(tmp_path, decide
     assert queued["text"] == bubble
     row = accepted_chat_message(tmp_path, 1, queued["client_message_id"])
     assert row["text"] == bubble
-    source = "owner_mailbox" if values else "owner_press"
+    source = "owner_card_input" if values else "owner_press"
     assert row_source(row, "owner_mailbox") == source
-    assert quote_words(row) == (values["from"] if values else "")
+    assert quote_words(row) == ""
     metadata = {**queued["task_metadata"], "origin_message_ref": {"chat_id": 1, "client_message_id": queued["client_message_id"]},
                 "origin_message_text": bubble}
     ctx = SimpleNamespace(task_metadata=metadata, drive_root=tmp_path)
     _initialize_owner_directives(ctx, [{"role": "user", "content": "[Card input]"}])
     assert owner_input_revision(ctx) == 1 and owner_reply_owed(ctx)
     [opening] = carried_owner_corpus(ctx, bubble)
-    assert (opening["source"], opening["content"]) == (source, values["from"] if values else "Book it")
+    assert opening["source"] == source
+    if values:
+        assert "was typed is not recorded" in opening["content"] and values["from"] not in opening["content"]
+        assert opening["reply_to"]["submitted_values"] == values
+        assert "entered_fields" not in opening["reply_to"] and not owner_words_contain(ctx, values["from"])
+        from ouroboros.dialogue_provenance import dialogue_text, render_row_text
+
+        history = render_row_text(row, root=tmp_path)
+        assert dialogue_text(row, root=tmp_path) == history
+        data_line = (f"[Host record: submitted fields (JSON): {json.dumps(values, ensure_ascii=False)}"
+                     "; independently entered fields: not recorded]")
+        assert history.splitlines()[:2] == [opening["content"], data_line]
+    else:
+        assert opening["content"] == "Book it"
     assert not owner_words_contain(ctx, "Dates" if values else "Book it")
 
     from ouroboros.owner_words import task_owner_words
@@ -542,7 +563,12 @@ def test_forwarded_card_keeps_its_bubble_and_opens_a_typed_head(tmp_path, decide
     reference = build_owner_message_ref(chat_id=1, client_message_id=row["client_message_id"], ts=row["ts"], text=bubble)
     field, _ = task_owner_words(tmp_path, "observatory", task={"origin_message_ref": reference, "origin_message_text": bubble})
     assert field[0]["source"] == source
-    assert field[0]["text"] == values["from"] if values else "pressed" in field[0]["text"]
+    if values:
+        assert field[0]["text"] == opening["content"]
+        assert field[0]["answer_input"]["submitted_values"] == values
+        assert "entered_fields" not in field[0]["answer_input"]
+    else:
+        assert "pressed" in field[0]["text"]
     assert field[1]["ref"] == opening["reply_to"]["address"]
 
     # The original card reference on older rows has no submitted values by value. The source store still has them.
@@ -567,18 +593,21 @@ def test_forwarded_card_keeps_its_bubble_and_opens_a_typed_head(tmp_path, decide
     from ouroboros.owner_words import FIELD, safety_sources
     from ouroboros.safety_evidence import with_author
     if values:
-        assert (ctx._owner_directives[0].get("mail_kind"), opening.get("mail_kind")) == ("opening_card_input",) * 2
+        assert "mail_kind" not in ctx._owner_directives[0] and "mail_kind" not in opening
         [opened_rendered] = [with_author(item, metadata) for item in safety_sources(ctx)]
-        assert opened_rendered["author"] == (
-            "the owner: the owner's submitted field values on the living card in reply_to that opened this task "
-            "(the card's text and pressed label were written by Ouroboros, not the owner)"
-        )
+        assert "the owner's own wording is not established" in opened_rendered["author"]
+        assert opened_rendered["content"] == opening["content"]
+        assert opened_rendered["reply_to"]["submitted_values"] == values
+        assert "entered_fields" not in opened_rendered["reply_to"]
         assert "later" not in opened_rendered["author"]
         assert all("mail_kind" not in item for item in field)
         helper = SimpleNamespace(task_id="field-helper", task_metadata={FIELD: field}, drive_root=tmp_path, _owner_directives=[])
         [from_field] = [with_author(item, helper.task_metadata) for item in safety_sources(helper)]
         assert "mail_kind" not in from_field
-        assert from_field["author"] == "a record of owner input carried into this run; any host framing is not the owner's wording"
+        assert from_field["source"] == "owner_card_input" and from_field["carried"] is True
+        assert "the owner's own wording is not established" in from_field["author"]
+        assert from_field["reply_to"]["submitted_values"] == values
+        assert "entered_fields" not in from_field["reply_to"]
         import queue
         from ouroboros.loop_round_limits import _drain_incoming_messages
         from ouroboros.owner_mailbox import KIND_OWNER_TEXT, write_owner_message
@@ -586,13 +615,14 @@ def test_forwarded_card_keeps_its_bubble_and_opens_a_typed_head(tmp_path, decide
         assert write_owner_message(tmp_path, bubble, steered.task_id, msg_id="steer-card-1",
                                    kind=KIND_OWNER_TEXT, card_press=queued["task_metadata"]["card_press"])
         _drain_incoming_messages([], queue.Queue(), tmp_path, steered.task_id, None, set(), owner_ctx=steered)
-        assert steered._owner_directives[0].get("mail_kind") == "card_input"
+        [steered_row] = steered._owner_directives
+        assert steered_row["msg_id"] == "steer-card-1" and "mail_kind" not in steered_row
         [steered_rendered] = [with_author(item, {}) for item in safety_sources(steered)]
-        assert steered_rendered["author"] == (
-            "the owner: the owner's submitted field values delivered later to this work on the living card in reply_to "
-            "(the card's text and pressed label were written by Ouroboros, not the owner)"
-        )
-        assert steered_rendered["author"] != opened_rendered["author"]
+        assert steered_rendered["source"] == "owner_card_input"
+        assert steered_rendered["author"] == opened_rendered["author"]
+        assert steered_rendered["content"] == opening["content"]
+        assert steered_rendered["reply_to"]["submitted_values"] == values
+        assert "entered_fields" not in steered_rendered["reply_to"]
 
 
 def test_continue_normalizes_only_the_exact_forwarded_form_bubble(tmp_path, decide, monkeypatch):
@@ -627,8 +657,10 @@ def test_continue_normalizes_only_the_exact_forwarded_form_bubble(tmp_path, deci
     assert accepted.get("ok"), accepted
     [successor] = workers.PENDING
     [form] = [r for r in successor["metadata"]["owner_corpus"] if r.get("msg_id") == "fern-forward"]
-    assert form["source"] == "owner_mailbox" and form["content"] == "\n".join(values.values())
-    assert form["reply_to"]["card_id"] == card["card_id"] and form.get("mail_kind") == "card_input"
+    assert form["source"] == "owner_card_input" and "was typed is not recorded" in form["content"]
+    assert form["reply_to"]["card_id"] == card["card_id"]
+    assert form["reply_to"]["submitted_values"] == values
+    assert "entered_fields" not in form["reply_to"] and "mail_kind" not in form
 
 
 @pytest.mark.parametrize("component, caption, heading, bubble", [
@@ -661,7 +693,14 @@ def test_only_the_complete_drawn_caption_proves_a_wordless_press(tmp_path, decid
     if heading:
         assert heading in act["reply_to"]["text"] and not cited_owner_basis(ctx, heading)[0]
     assert not owner_words_contain(ctx, caption)
-    assert cited_owner_basis(ctx, caption)[0]["source"] == "owner_press"
+    if heading:
+        assert act["source"] == "owner_card_input" and act["reply_to"]["submitted_values"] == {}
+        assert "entered" not in stored and "entered_fields" not in act["reply_to"]
+        assert "was typed is not recorded" in act["content"] and "wrote no words" not in act["content"]
+        assert cited_owner_basis(ctx, caption)[0] is None
+    else:
+        assert act["source"] == "owner_press"
+        assert cited_owner_basis(ctx, caption)[0]["source"] == "owner_press"
     assert cited_owner_basis(ctx, caption.strip()[1:])[0] is None
 
 
@@ -682,12 +721,17 @@ def test_form_fields_keep_their_word_boundaries_in_the_corpus_and_its_copies(tmp
     _drain_incoming_messages([], queue.Queue(), tmp_path, ctx.task_id, None, set(), owner_ctx=ctx)
     assert owner_input_revision(ctx) == 1
     [original] = ctx._owner_directives
-    assert original["content"] == "\n".join(values.values())
+    assert "was typed is not recorded" in original["content"]
+
     def check(focus):
-        assert not owner_words_contain(focus, "moonrise\nsunset")
-        assert cited_owner_basis(focus, "moonrise\nsunset")[0] is None
-        for value in values.values():
-            assert owner_words_contain(focus, value) and cited_owner_basis(focus, value)[0]
+        [form] = [row for row in focus._owner_directives
+                  if (row.get("reply_to") or {}).get("card_id") == card["card_id"]]
+        assert form["source"] == "owner_card_input"
+        assert form["reply_to"]["address"] == original["reply_to"]["address"]
+        assert form["reply_to"]["submitted_values"] == values
+        assert "entered_fields" not in form["reply_to"]
+        for text in (*values.values(), "moonrise\nsunset"):
+            assert not owner_words_contain(focus, text) and cited_owner_basis(focus, text)[0] is None
     check(ctx)
     from ouroboros.owner_relay import _rows_to_carry, inject_relay, write_relay
     [(_, _, quote, *_rest)] = _rows_to_carry(ctx, tmp_path)
@@ -698,20 +742,21 @@ def test_form_fields_keep_their_word_boundaries_in_the_corpus_and_its_copies(tmp
     inject_relay(receiver, entry, [])
     check(receiver)
     recovered = owner_corpus_rows(owner_sources(tmp_path, {"origin_message_text": "Read the dates"}, ctx.task_id))
-    for rows in (recovered, carried_owner_corpus(ctx), [cited_owner_basis(ctx, "moonrise")[0]]):
+    assert any(row.get("msg_id") == original["msg_id"] for row in recovered)
+    for rows in (recovered, carried_owner_corpus(ctx)):
         seed = SimpleNamespace(task_metadata={"objective_author": {"kind": "task"}, "owner_corpus": rows})
         _initialize_owner_directives(seed, [{"role": "user", "content": "Read the calendar"}])
         check(seed)
 
 
-def test_start_task_seeds_one_cited_form_submission(tmp_path, decide, monkeypatch):
+def test_a_legacy_form_carries_by_identity_without_becoming_a_citation(tmp_path, decide):
     import queue
     from pathlib import Path
     from types import SimpleNamespace
 
     from ouroboros.loop_messages import _initialize_owner_directives
     from ouroboros.loop_round_limits import _drain_incoming_messages
-    from ouroboros.tools import control_routing
+    from ouroboros.owner_words import carried_owner_corpus, cited_owner_basis, owner_words_contain
     from ouroboros.tools.registry import ToolContext
 
     card = _component_card(tmp_path)
@@ -721,17 +766,131 @@ def test_start_task_seeds_one_cited_form_submission(tmp_path, decide, monkeypatc
     ctx = ToolContext(repo_dir=Path.cwd(), drive_root=tmp_path, task_metadata={})
     ctx.task_id, ctx.current_chat_id = "task-1", 1
     _drain_incoming_messages([], queue.Queue(), tmp_path, ctx.task_id, None, set(), owner_ctx=ctx)
-    events = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _, evt: (events.append(evt) or "live", {"status": "scheduled"}))
-    monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _: "")
-    control_routing._start_task(ctx, "Read the elm dates", title="Elm dates", owner_words="moonrise\nsunset")
-    assert not events
-    control_routing._start_task(ctx, "Read the elm dates", title="Elm dates", owner_words="moonrise")
-    [event] = events
-    successor = SimpleNamespace(task_metadata=event)
+    card_id = card["card_id"]
+    message_id = f"card_input:{card_id}:elm-start"
+    corpus = carried_owner_corpus(ctx)
+    successor = SimpleNamespace(task_id="elm-reader", drive_root=tmp_path,
+                                task_metadata={"objective_author": {"kind": "task"}, "owner_corpus": corpus})
     _initialize_owner_directives(successor, [{"role": "user", "content": "Read the elm dates"}])
-    for rows in (event["owner_corpus"], successor._owner_directives):
+    for rows in (corpus, successor._owner_directives):
         [row] = rows
-        assert (row["msg_id"], row["basis"], row["cited"]) == (ctx._owner_directives[0]["msg_id"], "cited", "moonrise")
-        assert row["reply_to"]["submitted_values"] == values
+        assert (row["msg_id"], row["source"], row["source_task_id"]) == (message_id, "owner_card_input", "task-1")
+        assert "was typed is not recorded" in row["content"] and "wrote no words" not in row["content"]
+        assert "basis" not in row and "cited" not in row
+        target = row["reply_to"]
+        assert target["address"] == f"card {card_id} of task task-1" and target["card_id"] == card_id
+        assert target["submitted_values"] == values and target["pressed_label"] == "Submit"
+        assert "entered_fields" not in target
+    for focus in (ctx, successor):
+        for text in ("moonrise", "sunset", "moonrise\nsunset", "Submit"):
+            assert not owner_words_contain(focus, text) and cited_owner_basis(focus, text)[0] is None
+# --- form authorship (#3769): only the owner's own typed text is their words -------------------
+
+def _tea_card(root):
+    return write_card(root, chat_id=1, task_id="task-1", title="Tea", fallback_text="Tea order",
+                      kind="components", body={"components": [
+                          {"type": "form", "title": "Tea order", "submit": {"id": "tea"}, "fields": [
+                              {"name": "brew", "type": "text", "default": "oolong"},
+                              {"name": "size", "type": "select", "options": ["small", "large"], "default": "small"},
+                              {"name": "note", "type": "textarea"}, {"name": "pickup", "type": "text"},
+                          ]},
+                          {"type": "action", "label": "Show the tea menu", "submit": {"id": "tea_menu"}},
+                      ]})
+
+
+def _drained(tmp_path):
+    import queue
+    from types import SimpleNamespace
+
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+
+    ctx = SimpleNamespace(task_id="task-1", drive_root=tmp_path)
+    _drain_incoming_messages([], queue.Queue(), tmp_path, ctx.task_id, None, set(), owner_ctx=ctx)
+    return ctx
+
+
+def test_an_untouched_form_submission_is_data_not_the_owners_words(tmp_path, decide):
+    """An explicit empty field list records no independently entered text. All submitted values stay as data."""
+    from ouroboros.owner_words import owner_words_contain
+
+    card = _component_card(tmp_path)
+    values = {"from": "tea", "to": "juice"}
+    assert decide({"request_id": "untouched", "revision": 1, "decision_id": f"card:{card['card_id']}:dates",
+                   "values": values, "entered": []}).json()["delivery"] == "delivered"
+    [stored] = load_card(tmp_path, card["card_id"])["submissions"]
+    assert stored["values"] == values and stored["entered"] == []  # the whole submission stays recorded as data
+    ctx = _drained(tmp_path)
+    [row] = ctx._owner_directives
+    assert row["source"] == "owner_press" and row["content"] == "Submit"
+    assert row["reply_to"]["submitted_values"] == values and row["reply_to"]["entered_fields"] == []
+    assert not owner_words_contain(ctx, "tea") and not owner_words_contain(ctx, "juice")
+
+
+def test_a_press_that_does_not_say_what_was_typed_keeps_its_values_as_data_and_claims_nothing(tmp_path, decide):
+    """An older page sends no ``entered``: the values stay recorded and visible as the submission's data, neither
+    quoted as the owner's words nor recorded as a press without words."""
+    from ouroboros.answer_facts import row_words
+    from ouroboros.owner_words import cited_owner_basis, owner_words_contain
+
+    card = _component_card(tmp_path)
+    values = {"from": "tea", "to": "no ice please"}
+    assert decide({"request_id": "older-page", "revision": 1, "decision_id": f"card:{card['card_id']}:dates",
+                   "values": values}).json()["delivery"] == "delivered"
+    [stored] = load_card(tmp_path, card["card_id"])["submissions"]
+    assert stored["values"] == values and "entered" not in stored
+    ctx = _drained(tmp_path)
+    [row] = ctx._owner_directives
+    assert row["source"] == "owner_card_input" and row["reply_to"]["submitted_values"] == values
+    assert "whether any of them was typed is not recorded" in row["content"] and "wrote no words" not in row["content"]
+    assert "no ice please" not in row["content"] and "entered_fields" not in row["reply_to"]
+    assert not owner_words_contain(ctx, "no ice please") and cited_owner_basis(ctx, "no ice please")[0] is None
+    assert cited_owner_basis(ctx, "Submit")[0] is None, "nor can its label be cited as a choice without words"
+    mail = {"direction": "in", "kind": "card_input", "card_press": {
+        "task_id": "task-1", "card_id": card["card_id"], "request_id": "older-page"}}
+    assert "not recorded" in row_words(mail, tmp_path) and "no ice please" not in row_words(mail, tmp_path)
+
+
+def test_entry_filter_keeps_only_nonblank_text_on_a_validated_tea_form(tmp_path):
+    from ouroboros.extension_ui_validation import validate_card_components
+    from ouroboros.gateway.card_decision import _checked_entered
+
+    card = _tea_card(tmp_path)
+    actions = validate_card_components(card["components"])["actions"]
+    schema = actions["tea"]
+    for raw, action, expected in (
+        (None, schema, "must be a list"), ("note", schema, "must be a list"),
+        ([""] * 51, schema, "at most 50"), (["pickup"], schema, "no submitted value"),
+        ([], actions["tea_menu"], "form action"),
+    ):
+        filtered, error = _checked_entered(raw, {}, action)
+        assert filtered is None and expected in error
+    values = {"size": "large", "note": "with lemon", "pickup": "   "}
+    # Only exercise the value filter: none of these candidates is submitted or stored.
+    assert _checked_entered(["size", "note", "pickup"], values, schema) == (["note"], "")
+
+
+def test_tea_receipt_recovery_rejoins_only_a_saved_press(tmp_path, decide, monkeypatch):
+    from ouroboros import card_store
+
+    monkeypatch.setattr(card_store, "MAX_SUBMISSIONS", 1)
+    card = _tea_card(tmp_path)
+    first = {"request_id": "first-tea", "decision_id": f"card:{card['card_id']}:tea"}
+    order = {**first, "revision": card["revision"], "values": {"note": "with lemon"}}
+    assert decide(order).json()["delivery"] == "delivered"
+    recovery = {**first, "recover": True}
+    recovered = decide(recovery)
+    assert recovered.status_code == 200 and recovered.json()["duplicate"] is True, recovered.text
+    assert recovered.json()["delivery"] == "delivered" and len(_mail(tmp_path)) == 1
+    [stored] = load_card(tmp_path, card["card_id"])["submissions"]
+    assert stored["request_id"] == first["request_id"] and stored["values"] == order["values"]
+    for change in ({"values": {}}, {"entered": []}, {"recover": False}):
+        refused = decide({**recovery, **change})
+        assert refused.status_code == 400 and refused.json()["reason_code"] == "card_recovery_invalid", refused.text
+    assert load_card(tmp_path, card["card_id"])["submissions"] == [stored]
+    # A second ordinary order prunes the first press under the store's normal bound.
+    assert decide({**order, "request_id": "other-tea", "values": {"note": "plain"}}).json()["delivery"] == "delivered"
+    before = load_card(tmp_path, card["card_id"])["submissions"]
+    assert [item["request_id"] for item in before] == ["other-tea"]
+    missing = decide(recovery)
+    assert missing.status_code == 404 and missing.json()["reason_code"] == "card_press_not_found", missing.text
+    assert load_card(tmp_path, card["card_id"])["submissions"] == before and len(_mail(tmp_path)) == 2

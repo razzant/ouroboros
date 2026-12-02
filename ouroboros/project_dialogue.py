@@ -246,6 +246,8 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     an exact address one by one (``resolve_owner_message_source``); a recorded
     visibility with an exact address reads no chat. The room's rows come with their copies by the room index
     (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises."""
+    from ouroboros.answer_facts import form_reading_adds_facts, has_living_card
+
     from ouroboros.chat_chain import source_row_id
     from ouroboros.room_membership import binding_origin_allowed
     from ouroboros.store import StoreError
@@ -288,9 +290,12 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
         typed = opening_input(original, drive_root, retained=row.get("source_input"))
         if identity in seen:
             old = seen[identity].get("source_input", {})
-            if ref.get("row_sha256") and typed.get("source") not in (None, "owner_card_input") and (
-                    old.get("source") in (None, "owner_card_input") or "content" not in old and "content" in typed):
-                seen[identity]["source_input"] = typed
+            if ref.get("row_sha256"):
+                form = has_living_card(old) or has_living_card(typed)
+                if (form_reading_adds_facts(old, typed) if form else (
+                        typed.get("source") not in (None, "owner_card_input") and (
+                            old.get("source") in (None, "owner_card_input") or "content" not in old and "content" in typed))):
+                    seen[identity]["source_input"] = typed
             continue
         media = row.get("source_attachments")
         rows.append(seen.setdefault(identity, {"ref": dict(ref), "text": text, "origin_id": project_origin_identity(ref),
@@ -305,7 +310,8 @@ def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = N
     """A bound physical row's card fact beside its display text; ``retained`` must name that same opening.
     A complete accepted fact survives an unavailable submission; neither a label nor a bubble supplies form words."""
     from copy import deepcopy
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, retained_card_input
+    from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_PRESS, retained_card_input, retained_reads_more,
+                                        unrecorded_entry_input)
 
     saved = {}
     if isinstance(retained, dict) and retained.get("source") in (OWNER_PRESS, OWNER_CARD_INPUT, "owner_quiz_answer", "owner_mailbox"):
@@ -313,46 +319,54 @@ def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = N
                  if isinstance(retained.get(key), str)}
         if isinstance(retained.get("submitted_values"), dict):
             saved["submitted_values"] = deepcopy(retained["submitted_values"])
+        if isinstance(retained.get("entered_fields"), list):
+            saved["entered_fields"] = list(retained["entered_fields"])
+        if "form" in retained and (retained["form"] is None or type(retained["form"]) is bool):
+            saved["form"] = retained["form"]
+        # A form saved as words before its typed fields were kept (#3769) reads as data whose authorship is unknown.
+        saved = unrecorded_entry_input(saved)
     item = retained_card_input(row, row.get("_owner_source_root") or root) if row is not None else {}
     if not item:
         return saved
-    if item["source"] == OWNER_CARD_INPUT and saved.get("source") not in (None, OWNER_CARD_INPUT):
+    if retained_reads_more(item, saved):
         return saved
     reply = item.get("reply_to") if isinstance(item.get("reply_to"), dict) else {}
     return {"source": item["source"], "source_task_id": str(item.get("source_task_id") or ""), "content": item["content"],
             **{key: value for key, value in (("quiz_id", item.get("quiz_id")), ("card_id", reply.get("card_id")),
-                                          ("pressed", item.get("pressed") or reply.get("pressed_label")),
-                                          ("submitted_values", reply.get("submitted_values")))
-               if value}}
+                                          ("pressed", item.get("pressed") or reply.get("pressed_label"))) if value},
+            **{key: reply[key] for key in ("submitted_values", "entered_fields", "form") if key in reply}}
 
 
 def opening_words(origin: Dict[str, Any]) -> Dict[str, Any]:
     """One ``project_origin_rows`` row as the corpus item a words reader renders (``owner_words._words_rows``):
     its time, digest and files beside the original words or the card fact. On old living-form projections the display
     bubble is not a substitute for missing values. The recorded option rides beside words as the asker's label."""
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, pressed_option_record
+    from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_PRESS, pressed_option_record, unavailable_submission,
+                                        unrecorded_entry_input)
 
     ref = origin.get("ref") if isinstance(origin.get("ref"), dict) else {}
-    typed = origin.get("source_input") if isinstance(origin.get("source_input"), dict) else {}
+    typed = unrecorded_entry_input(origin["source_input"]) if isinstance(origin.get("source_input"), dict) else {}
     source, content = typed.get("source") or "origin_message", typed.get("content")
     if not isinstance(content, str):
+        shown = "" if origin.get("text_placeholder") else str(origin.get("text") or "")
         if source == OWNER_PRESS:
             content = typed.get("pressed") or ""
-        elif source == OWNER_CARD_INPUT or typed.get("card_id"):
-            source, content = OWNER_CARD_INPUT, "Card input received. Its submission is unavailable."
+        elif source == OWNER_CARD_INPUT or typed.get("card_id"):  # its retained display stays whole beside it, as data
+            source, content = OWNER_CARD_INPUT, unavailable_submission(shown)
         else:
-            content = "" if origin.get("text_placeholder") else str(origin.get("text") or "")
+            content = shown
     item = {"source": source, "ts": str(ref.get("ts") or ""), "content": content,
             **({"row_sha256": ref["row_sha256"]} if ref.get("row_sha256") else {}),
             **({"attachments": origin["attachments"]} if origin.get("attachments") else {}),
-            **{key: typed[key] for key in ("source_task_id", "quiz_id", "card_id", "submitted_values") if typed.get(key)}}
+            **{key: typed[key] for key in ("source_task_id", "quiz_id", "card_id") if typed.get(key)},
+            **{key: typed[key] for key in ("submitted_values", "entered_fields", "form") if key in typed}}
     asker, card = typed.get("source_task_id"), typed.get("quiz_id") or typed.get("card_id")
     living = bool(typed.get("card_id"))
     if asker and card and (living or source != OWNER_PRESS) and ((pressed := typed.get("pressed")) or typed.get("quiz_id")):
         item["reply_to"] = {"address": f"{'card' if living else 'quiz'} {card} of task {asker}",
                             "author": f"Ouroboros, task {asker}",
                             "text": pressed_option_record(pressed, asker) if pressed and source != OWNER_PRESS else "",
-                            **{key: typed[key] for key in ("card_id", "submitted_values") if key in typed},
+                            **{key: typed[key] for key in ("card_id", "submitted_values", "entered_fields", "form") if key in typed},
                             **({"pressed_label": pressed} if living and pressed else {})}
     return item
 
@@ -364,7 +378,7 @@ def opening_view(origin: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, press_record, submitted_fields_line
 
     item = opening_words(origin)
-    text = (press_record(item["content"], item.get("source_task_id")) if item["source"] == OWNER_PRESS else
+    text = (press_record(item["content"], item.get("source_task_id"), card=item) if item["source"] == OWNER_PRESS else
             f"(host record: {item['content']})" if item["source"] == OWNER_CARD_INPUT and item["content"] else item["content"])
     card = item.get("reply_to")
     fields = submitted_fields_line(item)

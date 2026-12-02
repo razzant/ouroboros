@@ -803,6 +803,20 @@ class ProjectFromTaskRequest(TypedDict):
     objective_hint: NotRequired[str]  # legacy input; ignored for naming
 
 
+class _ProjectTaskSourceInput(TypedDict, total=False):
+    """This binding's retained card-answer facts, not its display text. Old records can omit facts."""
+
+    source: str
+    content: str
+    source_task_id: str
+    quiz_id: str
+    card_id: str
+    pressed: str
+    submitted_values: Dict[str, Any]
+    entered_fields: List[str]
+    form: Optional[bool]  # true: form; false: button; null or absent: kind not established
+
+
 class ProjectTaskBinding(TypedDict, total=False):
     """The task's immutable binding to its project."""
 
@@ -817,7 +831,7 @@ class ProjectTaskBinding(TypedDict, total=False):
     source_attachments: List[Dict[str, Any]]
     source_channel: str
     source_text_placeholder: bool
-    source_input: Dict[str, str | Dict[str, Any]]  # bound card kind, asker, label and exact submitted content/fields
+    source_input: _ProjectTaskSourceInput
 
 
 class ProjectFromTaskResponse(TypedDict):

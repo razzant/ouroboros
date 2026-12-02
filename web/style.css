@@ -12868,6 +12868,10 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
+.chat-relay-fields { margin: var(--space-1) 0 0; }
+.chat-relay-fields > div + div { margin-block-start: var(--space-1); }
+.chat-relay-fields dt, .chat-relay-fields dd { margin: 0; white-space: pre-wrap; }
+.chat-relay-fields dt { font-weight: 600; }
 .chat-clamp-toggle[hidden] { display: none; }
 
 /* A staged reply is the field's first line: the same panel inside the field, concentric with its corner (the sheet

@@ -496,7 +496,7 @@ ouroboros/ — agent core and shared runtime (§6)
     task_events.py — SSE: GET ranks, POST v2 cursors (§3)
     task_hurry.py, task_pause.py, task_continue.py, task_owner_keep.py — POST hurry, Pause, Continue, owner-keep (§6)
     task_decision.py, secret_decision.py — `POST /api/decisions` (`KIND_QUIZ_ANSWER`; §11.1); `/secret` form
-    cards.py, card_decision.py — `/api/cards/*` reads (apps as inert text)/pins; presses mailed as `KIND_CARD_INPUT` or owner words
+    cards.py, card_decision.py — `/api/cards/*` reads (apps as inert text)/pins; presses mailed as `KIND_CARD_INPUT` or the owner's submission
     task_model_wait.py — model-wait mailbox decisions
     routing_decision.py — legacy `needs_manual_target` clicks (none produced)
     logs.py, storage.py, kept_services.py — log reads; Storage; kept services/Stop (§3)

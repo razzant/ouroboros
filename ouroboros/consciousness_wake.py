@@ -392,7 +392,7 @@ def _presence_failure(result: Dict[str, Any]) -> bool:
 
 def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any]],
                 rooms: Any, projects: Dict[str, str], now: float, *, when: str = "", accounts: Any = None,
-                attention: Optional[Dict[str, Any]] = None, views: Optional[WakeMessageViews] = None) -> str:
+                attention: Optional[Dict[str, Any]] = None, views: Optional[WakeMessageViews] = None, root: pathlib.Path | None = None) -> str:
     """One chat-row event, or (``when`` given) a task terminal read from its result. ``attention``: a place arrival's
     heard decision (``place_arrivals.heard_attention``), said beside it; absent says nothing."""
     stamp = _parse_iso(row.get("ts"))
@@ -405,7 +405,7 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
         presentation = (views.presentation(row) if views is not None and kind == "correspondent_message"
                         and author["kind"] != "ouroboros" else {})
         words = render_memory_row(row_address(row), row, author=author,
-                                  indent="  ", model_reply=True, **presentation)
+                                  indent="  ", model_reply=True, root=root, **presentation)
         return f"- {_KIND_WORDS[kind][0].split(' (counted', 1)[0]} in {rooms.label(row)}, {when}{heard}: {words}"
     if kind == "correspondent_reaction":  # who acted, the gesture and its target, in the host's words
         transport = row.get("transport") if isinstance(row.get("transport"), dict) else {}
@@ -815,7 +815,7 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
             listed = result.get("wake_summary") or _continue_open(result, str(row.get("task_id") or ""))
             kind = "direct_turn_summary" if listed else "direct_turn"
         events.append((kind, offset, _event_line(kind, row, results, rooms, projects, now, accounts=accounts,
-                                                 attention=heard.get(offset), views=views)))
+                                                 attention=heard.get(offset), views=views, root=root)))
     for key, fact in sorted(((key, fact) for key, fact in fresh.items() if key not in announced),
                             key=lambda item: (item[1]["stamp"] is None, item[1]["stamp"] or 0.0, item[0])):
         kind, line = transition(key, fact)

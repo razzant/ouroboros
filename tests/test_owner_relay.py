@@ -1156,46 +1156,77 @@ def test_history_of_a_relay_preserves_the_act_or_exact_words(tmp_path, comment):
 
 
 @pytest.mark.parametrize("shape", ["captured", "reconstructed", "unnamed"])
-@pytest.mark.parametrize("entered", [True, False], ids=["words", "empty"])
-def test_history_of_a_relayed_form_keeps_its_words_fields_choice_and_card(tmp_path, shape, entered):
-    """A submitted form reads in history as the words my human entered (a press of its button when every field was left
-    empty), the fields by name with an empty one and a line break kept, the card they were entered on and the button
-    pressed. A card rejoined by its address says it is a reference and may carry another press's label, so the press's
-    own choice stands apart from it. An answer rebuilt where the corpus kept no field names (``unnamed``) still shows
-    its words, its card and its choice, and no field is made up for it. Each stands once."""
+@pytest.mark.parametrize("has_data", [True, False], ids=["nonblank-data", "empty-data"])
+def test_history_of_a_legacy_relayed_form_keeps_its_data_choice_and_card(tmp_path, shape, has_data):
+    """Read retained data, including empty fields and line breaks, under the exact original address."""
     import json
 
     from ouroboros.dialogue_provenance import relation_text
-    from ouroboros.owner_relay import owner_quote, relay_envelope
+    from ouroboros.owner_relay import owner_quote, owner_row_address, relay_envelope
 
-    values = {"ink": "teal", "size": "", "note": "line one\nline two"} if entered else {"ink": "", "size": ""}
-    words, card_id = ("teal\nline one\nline two" if entered else "Apply"), "card_0123456789abcdef"
-    if shape == "captured":  # the press as its card's own snapshot recorded it
-        row = {"direction": "in", "chat_id": 1, "ts": "2040-03-01T09:00:00Z", "client_message_id": "ink-form",
-               "text": "Apply", "card_press": {"task_id": "designer", "card_id": card_id, "request_id": "ink-1", "submission": {
-                   "label": "Apply", "title": "Ink for the club flyer", "values": values}}}
-    else:  # the corpus row as the host rebuilds it, its card joined by address: the body's last line is another press's
+    values = {"ink": "teal", "size": "", "note": "line one\nline two"} if has_data else {"ink": "", "size": ""}
+    recorded = "teal\nline one\nline two" if has_data else "Apply"
+    card_id, stamp = "card_0123456789abcdef", "2040-03-01T09:00:00Z"
+    if shape == "captured":
+        row = {"direction": "in", "chat_id": 1, "ts": stamp, "client_message_id": "ink-form",
+               "text": "Apply", "card_press": {"task_id": "designer", "card_id": card_id, "request_id": "ink-1",
+                   "submission": {"label": "Apply", "title": "Ink for the club flyer", "values": values}}}
+    else:
         card = {"address": f"card {card_id} of task designer", "author": "Ouroboros, task designer", "card_id": card_id,
                 "text": "Ink for the club flyer\nSave", "pressed_label": "Apply"}
-        row = {"direction": "in", "chat_id": 1, "ts": "2040-03-01T09:00:00Z", "text": words, "corpus_answer": {
-            "source": "owner_mailbox" if entered else "owner_press", "source_task_id": "designer",
+        row = {"direction": "in", "chat_id": 1, "ts": stamp, "text": recorded, "corpus_answer": {
+            "source": "owner_mailbox" if has_data else "owner_press", "source_task_id": "designer",
             "reply_to": card if shape == "unnamed" else {**card, "submitted_values": values}}}
-    history = relation_text({"relay": relay_envelope("ink-form", [owner_quote(tmp_path, row)], chat_id=1)})
+    quote = owner_quote(tmp_path, row)
+    address = owner_row_address(row)
+    assert quote["source"]["address"] == address and quote["source"]["ts"] == stamp
+    assert quote["card_id"] == card_id and "entered_fields" not in quote
+    history = relation_text({"relay": relay_envelope("ink-form", [quote], chat_id=1)})
+    assert address in history
     head = "[Host record: submitted fields (JSON): "
-    fields = [json.loads(line[len(head):-1]) for line in history.split("\n") if line.startswith(head)]
-    assert fields == ([] if shape == "unnamed" else [values])  # only what the card retained: none is made up
-    assert ("[Owner words quoted from" in history) is entered and ("[Owner card answer from" in history) is not entered
-    if entered:
-        assert history.count(words) == 1  # verbatim, once: the JSON record escapes their line break
+    fields = [line[len(head):-1].rsplit("; independently entered fields: ", 1)
+              for line in history.split("\n") if line.startswith(head)]
+    assert [(json.loads(data), names) for data, names in fields] == (
+        [] if shape == "unnamed" else [(values, "not recorded")])
+    assert quote["input_source"] == "owner_card_input"
+    assert "[Owner words quoted from" not in history and "[Owner card answer from" not in history
+    assert "[Owner card input from" in history and "not recorded" in history
+    assert "wrote no words" not in history
+    if has_data:
+        assert history.count(recorded) == (1 if shape == "unnamed" else 0)
+    assert "Ink for the club flyer" in history and "task designer" in history
+    assert ("[Host note: " in history) is (shape != "captured")
+    if shape == "captured":
+        assert "Ink for the club flyer\nApply" in history
     else:
-        assert "wrote no words" in history
-    assert "Ink for the club flyer" in history and "task designer" in history  # the card and the task that wrote it
-    assert ("[Host note: " in history) is (shape != "captured")  # only a reference says so
-    if shape == "captured" and entered:
-        assert "Ink for the club flyer\nApply" in history  # the snapshot closes on the label this press carried
-    else:
-        assert "pressed «Apply»" in history  # the choice itself, whatever label the reference carries
-    assert shape == "captured" or "Ink for the club flyer\nSave" in history  # a held reference, as it was held
+        assert "pressed «Apply»" in history and "Ink for the club flyer\nSave" in history
+
+
+def test_passive_card_selection_leaves_an_ordinary_answer_and_its_file_together():
+    from ouroboros.answer_facts import late_quiz_input, selected_card_reading
+
+    block = {"quiz_id": "tea", "state": "answered", "question": "Which tea?", "options": ["Green tea"],
+             "answered_index": 0, "comment": "After lunch", "attachments": [{"name": "tea.txt", "unavailable": "missing"}]}
+    fact = late_quiz_input({"task_id": "tea-tray", "quiz_id": "tea"}, block, "owner_quiz_answer")
+    assert fact["pressed"] == "1. Green tea" and fact["attachments"][0]["name"] == "tea.txt"
+    assert "Which tea?" in fact["reply_to"]["text"]
+    for missing in (None, {}):
+        assert selected_card_reading(missing, ()) == {}
+    assert selected_card_reading(fact, ()) == fact
+
+
+def test_history_reads_old_tea_form_fields_without_quoting_them():
+    from ouroboros.dialogue_provenance import relation_text
+
+    quote = {"source": {"label": "Tea room", "address": "tea-input"}, "input_source": "owner_mailbox",
+             "text": "Green tea", "card_id": "tea-card", "submitted_values": {"tea": "Green tea"},
+             "question_frame": "Tea order\nSend"}
+    for extra, typing in (({}, "not recorded"), ({"entered_fields": [], "input_source": "owner_press"}, "[]")):
+        history = relation_text({"relay": {"quotes": [{**quote, **extra}]}})
+        assert "[Owner words quoted from" not in history
+        assert f'{{"tea": "Green tea"}}; independently entered fields: {typing}]' in history
+        assert "Tea order\nSend" in history and "tea-input" in history
+    assert "entered_fields" not in quote and quote["text"] == "Green tea"
 
 
 def test_relay_puts_last_local_words_on_each_press_and_excludes_carried_words(tmp_path):

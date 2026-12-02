@@ -35,7 +35,7 @@ MAIL_AUTHOR = ("input that reached this work under the mail label without a reta
                "host's record of an act of theirs, such as closing a question; the row does not show which")
 CARD_NOTE = ("reference text kept at this card's address: it may come from a different revision of the card, and a label "
              "in it from another press; this submission's own fields are recorded separately (pressed_label, "
-             "submitted_values)")
+             "submitted_values, entered_fields)")
 
 
 def _whole(rows):
@@ -413,8 +413,9 @@ def test_each_inherited_submission_of_one_card_keeps_that_card_and_its_own_value
     assert [row["reply_to"] for row in direct] == [row["reply_to"] for row in submissions]
     assert [row["reply_to"] for row in inherited] == [{**submissions[0]["reply_to"], "note": CARD_NOTE},
                                                       {**body, "note": CARD_NOTE}]
-    assert [(row["content"], row["ts"], row["author"]) for row in inherited] == [
-        (row["content"], f"received {row['received']}", CARRIED_AUTHOR) for row in submissions]
+    assert [(row["source"], row["ts"]) for row in inherited] == [
+        ("owner_card_input", f"received {row['received']}") for row in submissions]
+    assert all("wording is not established" in row["author"] for row in [*direct, *inherited])
     edge = SimpleNamespace(task_id="edge", drive_root=tmp_path, task_metadata={FIELD: [
         {"text": "Save", "source": "owner_mailbox", "ref": "card_input:c-buttons:9", "carrier": "field",
          "answer_input": {"reply_address": body["address"], "card_id": "c-buttons", "pressed_label": "Save",
@@ -504,7 +505,7 @@ def test_a_rebuilt_card_answer_names_its_card_a_reference_in_every_record_it_rea
     shown = [row["content"] for row in frames if row.get("_host_context_kind") == "owner_words"]
     choices = [
         "(host record: my human pressed «Apply»; the label is the text of task designer)",
-        "(host record: my human pressed «Reset» and wrote no words; the label is the text of task designer)",
+        "(host record: my human pressed «Reset»; the label is the text of task designer)",
     ]
     assert [(text.count("[Host question frame]"), text.count(f"[Host note: {CARD_NOTE}]")) for text in shown] == [(1, 1)] * 2
     assert [quote["question_frame"].endswith(f"\n[Host note: {CARD_NOTE}]\n{choice}")
@@ -548,9 +549,8 @@ def test_a_rebuilt_card_answer_names_its_card_a_reference_in_every_record_it_rea
 def test_a_rebuilt_answer_keeps_its_earlier_form_and_address_for_a_card_with_no_body_or_empty_fields(tmp_path):
     """A rebuilt quote's address is the hash of the row the host builds, so earlier work holds each answer under what it
     built before. The answers to a paper card recorded with its body, without it (never kept) and with empty fields
-    rebuild to exactly those rows: the card rides only where the field kept its body, and a field that was empty is not
-    carried. Each reader then shows what its own record holds: the helper's field, the card's address and the fields it
-    kept; the receiver's quote, its body. Where the quote holds no card the gap stays; it is never rebuilt."""
+    rebuild to exactly those hashed rows. Known fields omitted by that representation ride beside it; a body
+    that was never kept remains absent. Neither view calls legacy form data the owner's wording."""
     import queue
 
     from ouroboros.chat_chain import format_address, row_address
@@ -580,7 +580,8 @@ def test_a_rebuilt_answer_keeps_its_earlier_form_and_address_for_a_card_with_no_
          "submitted_values": {"paper": "recycled"}},
         {"reply_address": bare["address"], "source_task_id": "designer", "card_id": "c-bare", "pressed_label": "Apply",
          "submitted_values": {"paper": "kraft"}},
-        {"reply_address": blank["address"], "source_task_id": "designer", "card_id": "c-blank"}]
+        {"reply_address": blank["address"], "source_task_id": "designer", "card_id": "c-blank",
+         "pressed_label": "", "submitted_values": {}}]
     rebuilt = {"recycled": dict(full), "kraft": None,
                "plain": {"address": blank["address"], "author": blank["author"], "text": body, "card_id": "c-blank"}}
     carried = _rows_to_carry(helper, tmp_path)
@@ -592,6 +593,7 @@ def test_a_rebuilt_answer_keeps_its_earlier_form_and_address_for_a_card_with_no_
                    "corpus_answer": answer}
         assert quote["owner_row"]["corpus_answer"] == answer, words
         assert address == format_address(row_address(earlier)), words
+        assert quote["input_source"] == "owner_card_input"
     write_relay(tmp_path, "receiver", relay_id="paper", note="The paper cards.", chat_id=1, teller_task_id="helper",
                 quotes=[quote for _ids, _address, quote, *_rest in carried])
     receiver = SimpleNamespace(task_id="receiver", drive_root=tmp_path, budget_drive_root=tmp_path, current_chat_id=1,
@@ -599,16 +601,16 @@ def test_a_rebuilt_answer_keeps_its_earlier_form_and_address_for_a_card_with_no_
                                _owner_directives=[])
     _drain_incoming_messages([], queue.Queue(), tmp_path, "receiver", None, set(), owner_ctx=receiver)
 
-    def shown(work):  # the card each answer is read with, by its words (none: the row shows no card)
-        return {row["content"]: row.get("reply_to") for row in _sources(work)["occasion"]["sources"]}
+    def shown(work):
+        visible = _sources(work)["occasion"]["sources"]
+        assert [row["source"] for row in visible] == ["owner_card_input"] * len(answers)
+        assert all("wording is not established" in row["author"] for row in visible)
+        return [row.get("reply_to") for row in visible]
 
     note = {"note": CARD_NOTE}
-    assert shown(parent) == answers  # the direct rows hold each card as recorded, empty fields too
-    # The field kept `kraft`'s address and fields but never its body, which stays absent, not rebuilt; the fields `plain`
-    # had empty were never carried, so none is shown.
-    assert shown(helper) == {"recycled": {**full, **note}, "kraft": {**bare, "author": ""},
-                             "plain": {**rebuilt["plain"], **note}}
-    assert shown(receiver) == {"recycled": {**full, **note}, "kraft": None, "plain": {**rebuilt["plain"], **note}}
+    assert shown(parent) == list(answers.values())
+    assert shown(helper) == [{**full, **note}, {**bare, "author": ""}, {**blank, **note}]
+    assert shown(receiver) == [{**full, **note}, {**bare, "author": ""}, {**blank, **note}]
 
 
 def test_a_quote_frames_a_card_by_what_it_holds_a_snapshot_a_quiz_a_reference_or_nothing():
@@ -634,36 +636,47 @@ def test_a_quote_frames_a_card_by_what_it_holds_a_snapshot_a_quiz_a_reference_or
                                                       "source_task_id": "designer", "reply_to": living})
     assert snapshot.endswith(frame + "Ink\nApply")  # the card as it stood when pressed: no note
     assert rebuilt(quiz).endswith(frame + quiz["text"])  # a quiz card is one record: no note
+    # A legacy card with no form/values/typed-fields record is ambiguous (entry_unrecorded): the host names the
+    # pressed label but does not prove a wordless button (#3769); only an explicit form=False button reads wordless.
     assert rebuilt(living).endswith(
         frame + "Ink\nApply\n[Host note: " + CARD_REFERENCE_NOTE
-        + "]\n(host record: my human pressed «Apply» and wrote no words; the label is the text of task designer)")
+        + "]\n(host record: my human pressed «Apply»; the label is the text of task designer)")
     assert rebuilt({**living, "pressed_label": "Reset"}).endswith(
         frame + "Ink\nApply\n[Host note: " + CARD_REFERENCE_NOTE
-        + "]\n(host record: my human pressed «Reset» and wrote no words; the label is the text of task designer)")
+        + "]\n(host record: my human pressed «Reset»; the label is the text of task designer)")
+    assert "wrote no words" not in rebuilt(living)  # ambiguous legacy is not proven a wordless button
     assert "[Host question frame]" not in rebuilt({**living, "author": "", "text": ""})  # its address and fields only
     assert "[Host question frame]" not in rebuilt(None)
 
-    def held(body):  # the field records a model reads in a quote, parsed back from their JSON
+    def held(body):  # both JSON field data and whether typing was recorded
         head = "[Host record: submitted fields (JSON): "
-        return [json.loads(line[len(head):-1]) for line in body.split("\n") if line.startswith(head)]
+        return [(json.loads(data), names) for data, names in (
+            line[len(head):-1].rsplit("; independently entered fields: ", 1) for line in body.split("\n") if line.startswith(head))]
 
     values, typed = {"ink": "teal", "size": "", "note": "line one\nline two"}, "teal\nline one\nline two"
     captured = _quote_body({}, "[Owner card input]", {"source": "owner_mailbox", "content": typed, "source_task_id": "designer",
                                                       "reply_to": {**living, "submitted_values": values}})
-    assert held(captured) == [values] and "[Host note:" not in captured  # a snapshot: its label is this press's own
-    assert captured.index(typed) < captured.index("[Host record: ") < captured.index("[Host question frame]")
+    assert held(captured) == [(values, "not recorded")] and "[Host note:" not in captured
+    assert typed not in captured and "was typed is not recorded" in captured
+    assert captured.index("[Host record: ") < captured.index("[Host question frame]")
     assert captured.endswith(frame + "Ink\nApply")
     # A reference's body carries another press's label (Save): the choice and the fields are this submission's own.
     reconstructed = rebuilt({**living, "text": "Ink\nSave", "submitted_values": values}, "owner_mailbox", typed)
-    assert held(reconstructed) == [values]
+    assert held(reconstructed) == [(values, "not recorded")] and typed not in reconstructed
     assert reconstructed.endswith(
         frame + "Ink\nSave\n[Host note: " + CARD_REFERENCE_NOTE
         + "]\n(host record: my human pressed «Apply»; the label is the text of task designer)")
-    blank = {"ink": "", "size": ""}  # every field left empty: a press, still naming the fields it left
+    blank = {"ink": "", "size": ""}
     press = {"source": "owner_press", "content": "Apply", "source_task_id": "designer"}
-    assert held(_quote_body({}, "[Owner card press]", {**press, "reply_to": {**living, "submitted_values": blank}})) == [blank]
-    assert held(rebuilt({**living, "submitted_values": blank})) == [blank]
-    assert held(rebuilt({**living, "author": "", "text": "", "submitted_values": values}, "owner_mailbox", typed)) == [values]
+    legacy = {**living, "submitted_values": blank}
+    direct = _quote_body({}, "[Owner card input]", {**press, "reply_to": legacy})
+    assert held(direct) == [(blank, "not recorded")] and "wrote no words" not in direct
+    assert held(rebuilt(legacy)) == [(blank, "not recorded")] and "wrote no words" not in rebuilt(legacy)
+    assert held(rebuilt({**legacy, "entered_fields": []})) == [(blank, "[]")]
+    recorded = rebuilt({**legacy, "entered_fields": []})
+    assert "no quotable form text was recorded" in recorded and "wrote no words" not in recorded
+    bodyless = rebuilt({**living, "author": "", "text": "", "submitted_values": values}, "owner_mailbox", typed)
+    assert held(bodyless) == [(values, "not recorded")] and "[Host question frame]" not in bodyless
 
 
 def test_a_mail_kind_the_host_knows_stays_with_its_row_and_one_it_never_kept_is_never_guessed(tmp_path):

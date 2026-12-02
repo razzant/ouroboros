@@ -278,7 +278,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     texts = timed("memory_view.conversations.read_rows", mv._row_texts, root,
                   [entry for _item, entry, _author, earlier in shown if earlier is None]
                   + [entry for room in event_rooms for entry in events.text_entries(room["events"])])
-    _write_lines(shown, event_rooms, texts)
+    _write_lines(shown, event_rooms, texts, root)
     ordered = [groups[key] for key in sorted(groups)]
     if event_rooms or any(room["overheard"] or len(group["rooms"]) > 1 for group in ordered for room in group["rooms"]):
         events.locate_catalogue(ordered)  # event, unread and several-room headers read their place in it
@@ -292,14 +292,14 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
 
 
 @timed_section("memory_view.conversations.render_rows")
-def _write_lines(shown, event_rooms, texts):
+def _write_lines(shown, event_rooms, texts, root):
     """Render words and their exact reader references after selecting and reading their source rows."""
     from ouroboros import memory_view as mv
 
     for room in event_rooms:
         events.finish_capture(room["events"], texts)
     for item, entry, author, earlier in shown:
-        word = mv._spoken(entry, author, texts)
+        word = mv._spoken(entry, author, texts, root)
         if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
             first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
             same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"

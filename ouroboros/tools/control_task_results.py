@@ -414,6 +414,7 @@ def _get_task_result(
             "source": {"tool": "get_task_result", "task_id": str(task_id)},
         }
         if bool(include_work_order_source):
+            from ouroboros.delegate_custody import custody_root
             from ouroboros.subagent_work_order import (
                 _source_task_from_context,
                 work_order_source_projection,
@@ -423,6 +424,7 @@ def _get_task_result(
                 _source_task_from_context(ctx, str(task_id)),
                 source_start_char,
                 source_end_char,
+                identity_drive=custody_root(ctx),
             )
             source = {
                 "kind": "task_result",

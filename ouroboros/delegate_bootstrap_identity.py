@@ -57,9 +57,12 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
             view = task_snapshot(drive, task_id)
             candidates = [vars(run) for run in view["runs"].values() if not run.review_owned]
             candidates += [item for item in view["pending"] if not custody.review_owned_source(item.get("source"))]
-            row = next((item for item in candidates if item.get("invocation_id") and not item.get("continuation_of") and all(
-                str(item.get(key) or "") == str(bootstrap.get(key) or "") for key in (
-                    "selected_subagent_id", "config_fingerprint", "work_order_fingerprint"))), {})
+            fingerprints = {str(value) for key in ("work_order_fingerprint", "legacy_work_order_fingerprint")
+                            if (value := bootstrap.get(key))}
+            row = next((item for item in candidates if item.get("invocation_id") and not item.get("continuation_of")
+                        and str(item.get("work_order_fingerprint") or "") in fingerprints and all(
+                            str(item.get(key) or "") == str(bootstrap.get(key) or "")
+                            for key in ("selected_subagent_id", "config_fingerprint"))), {})
         if not row:
             return {}
         from ouroboros.delegate_accepted import saved_facts

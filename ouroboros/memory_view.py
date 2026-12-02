@@ -590,14 +590,14 @@ def _row_head(entry: Entry, author: Mapping[str, Any]) -> str:
     return f"[{meta.get('ts') or 'time not recorded'}; {author.get('label')}; {chat_chain.format_address(address)}]"
 
 
-def _row_line(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]]) -> str:
+def _row_line(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]], root: pathlib.Path | None = None) -> str:
     row = texts.get(entry[0]["row_sha256"])
     if row is None:
         return _row_head(entry, author) + " (row unreadable by its address)"
-    return render_memory_row(entry[0], row, author=author, indent=INDENT, model_reply=True)
+    return render_memory_row(entry[0], row, author=author, indent=INDENT, model_reply=True, root=root)
 
 
-def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]]) -> Dict[str, Any]:
+def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]], root: pathlib.Path | None = None) -> Dict[str, Any]:
     """A verbatim lane-1 line with the facts its address line needs (head, size, position); my human's side is
     ``owner_speech``'s."""
     from ouroboros.dialogue_provenance import owner_speech
@@ -608,7 +608,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     return {**facts, "owner_side": owner_speech(entry[1], author),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
-            "line": _row_line(entry, author, texts), "head": _row_head(entry, author), "kind": author.get("kind"),
+            "line": _row_line(entry, author, texts, root), "head": _row_head(entry, author), "kind": author.get("kind"),
             "address": chat_chain.format_address(entry[0]), "ts": entry[1].get("ts"), "pos": entry[2],
             "chars": len(facts["program_words"]) if "program_words" in facts else entry[1].get("text_chars", 0)}
 
@@ -725,7 +725,7 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
             needed.append(entry)
     texts = _row_texts(root, needed)
     notes = _working_notes(root, list(groups))
-    lane1 = [_spoken(entry, cls["author"], texts) for entry, cls in classed if cls["lane"] == 1]
+    lane1 = [_spoken(entry, cls["author"], texts, root) for entry, cls in classed if cls["lane"] == 1]
     lane2 = []
     for pos, task, loose in order:
         rows = groups[task] if task else [loose]

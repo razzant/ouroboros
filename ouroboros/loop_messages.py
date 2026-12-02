@@ -379,7 +379,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
         return  # the note is visible in the dialogue, not an opening owner input
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
-    from ouroboros.answer_facts import answer_source, card_input
+    from ouroboros.answer_facts import answer_source, card_input, unrecorded_entry_input
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
     from ouroboros.owner_continue import ROW_IDS, verified_delivery
@@ -409,11 +409,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
         from ouroboros.safety_evidence import trusted_mail_kind
         for index, row in enumerate(metadata.get("owner_corpus") or []):
             if isinstance(row, dict) and (row.get("source") in OWNER_SOURCES or row.get("source") in {PLACE_CONFIRMED, SCHEDULE_TEXT}):
-                # Continue seeded its original in slot zero, with the address on the task.
+                # Continue seeded its original in slot zero, with the address on the task: named by its source as
+                # recorded, then read as the host reads it (a form whose typing went unrecorded is data).
                 if index == 0 and row.get("source") == "origin_message" and not row.get("carried"):
                     from ouroboros.owner_words import _opening, _opening_identity
                     if _opening(row, metadata.get("origin_message_ref") or {}, first=True):
                         row = {**row, **_opening_identity(ctx, read=True)}
+                row = unrecorded_entry_input(row)
                 mail_kind = trusted_mail_kind(row.get("mail_kind"), source=row.get("source"))
                 _loop()._record_owner_directive(
                     ctx, source=str(row["source"]), content=row.get("content"), words=row.get("words"),

@@ -746,7 +746,7 @@ def _with_reaction(entry: Mapping[str, Any], text: str) -> str:
 
 
 def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, parent_reader: str = "",
-                  place_body: str | None = None) -> str:
+                  place_body: str | None = None, root: Any = None) -> str:
     """Keep observed delivery metadata distinct from the quoted message body.
 
     A task summary without text is the host's typed facts row: its recorded facts are
@@ -756,8 +756,10 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, parent
     connector metadata and the exact row address still use the original entry."""
     if entry.get("type") == "task_summary" and not _text(entry.get("text")):
         return _host_facts_text(entry)
+    from ouroboros.answer_facts import card_answer_row  # D15->D09 is lazy-only
     from ouroboros.chat_uploads import attachment_ref_delivery_block
 
+    entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
     if declared_author(entry):  # an agent's note: its literal body as program data, never the neutral receipt fact
         content = agent_note_text(entry)
@@ -897,11 +899,9 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
 
 
 def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
-    """The relations the host resolved for a row, as labelled lines after its words: what it
-    replies to and, on a relay, the owner's words it quotes, complete, with where they were said
-    and what they replied to. A quoted form adds the card it was entered on and, where the card retained them, the
-    fields it was submitted with, by name. History keeps these fields; every text reader shows them too."""
-    from ouroboros.answer_facts import submitted_fields_line
+    """Render replies and relayed inputs after the row, with their original location and reply target.
+    Forms show retained fields and card details separately from any words entered by the owner."""
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
@@ -919,30 +919,30 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
         return (f"[Reply to {_text(ref.get('author_label')) or 'a message'} {_text(ref.get('address'))}"
                 f" ({_text(ref.get('kind')) or 'message'}): {_text(ref.get('snippet'))}{size}]" + suffix)
 
-    lines = []
-    if _mapping(entry.get("reply_to")):
-        lines.append(reference(_mapping(entry.get("reply_to"))))
+    lines = [reference(ref)] if (ref := _mapping(entry.get("reply_to"))) else []
     for quote in relay_quotes(entry):
         place = _mapping(quote.get("source"))
         location = f"{_text(place.get('label')) or 'a chat'} {_text(place.get('address'))}"
         text, frame = str(quote.get("text") or ""), str(quote.get("question_frame") or "")
+        source = quote.get("input_source")
+        if entry_unrecorded(source, quote):
+            text = shown_words(source, quote, text)
+            if frame and (source == OWNER_PRESS or not source):
+                frame = "[Retained card frame; which fields were typed is not recorded]\n" + frame
+            source = OWNER_CARD_INPUT
         # Older quiz envelopes kept the host question frame without a separate act/words type.
-        if quote.get("input_source") == "owner_press" or (frame and not quote.get("input_source")):
-            lines.append(f"[Owner card answer from {location}]\n{frame or text}")
-            frame = ""  # shown above, as the act
-        elif quote.get("input_source") == "owner_card_input":
-            lines.append(f"[Owner card input from {location}]\n{text}")
+        if source == OWNER_PRESS or (frame and not source):
+            label, text, frame = "card answer", frame or text, ""  # the frame is the act; show it only once
         else:
-            lines.append(f"[Owner words quoted from {location}]\n{text}")
-        # A quote that names its card is a submitted form: its words lose the field names and any empty field, so the
-        # fields (only where the card retained them) and then the card follow, each by its own fact. A quiz frame
-        # already quotes its answer's words, so it stands only as the act of a press.
+            label = "card input" if source == OWNER_CARD_INPUT else "words quoted"
+        lines.append(f"[Owner {label} from {location}]\n{text}")
+        # Keep named values (even empty fields) and the question separate from the quoted words.
         if fields := submitted_fields_line(quote):
             lines.append(fields)
         if frame and quote.get("card_id"):
             lines.append(f"[Host question frame]\n{frame}")
-        if _mapping(quote.get("reply_to")):
-            lines.append(reference(_mapping(quote.get("reply_to"))))
+        if ref := _mapping(quote.get("reply_to")):
+            lines.append(reference(ref))
     return "".join("\n" + line for line in lines)
 
 
@@ -1221,7 +1221,7 @@ def _detail_words(value: Any, sep: str = ", ") -> str:
 
 
 def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, parent_reader: str = "",
-                    place_body: str | None = None) -> str:
+                    place_body: str | None = None, root: Any = None) -> str:
     """The text of one chat row without JSON: quiz options and answers and a Presence delivery's
     details, as words (``chat_history`` keeps ``dialogue_text``, which also renders empty host facts)."""
     message = _mapping(_mapping(row.get("transport")).get("message"))
@@ -1235,8 +1235,8 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, parent
     if row.get("type") == "quiz" and isinstance(quiz, dict):
         return _question_text(row, quiz) + private_contact_text(row)
     if row.get("type") == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
-        return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply)
-    return dialogue_text(row, model_reply=model_reply, parent_reader=parent_reader, place_body=place_body)
+        return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply, root=root)
+    return dialogue_text(row, model_reply=model_reply, parent_reader=parent_reader, place_body=place_body, root=root)
 
 
 def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
@@ -1244,11 +1244,11 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
     accepted card words, plain text for inbound place rows, reactions and rows carrying sender-reported citations,
     else ``render_row_text``.
     Connector facts and delivery details shown beside those words are the host's labels, never the speaker's."""
-    from ouroboros.answer_facts import living_card_input, word_spans
+    from ouroboros.answer_facts import carried_form_reading, living_card_input, word_spans
     if declared_author(row):  # a program's note: its literal body alone, even when it itself quoted another row
         return (agent_note_text(row),)
     if carried := _mapping(row.get("corpus_answer")):
-        if carried.get("source") in ("owner_press", "owner_card_input"):
+        if (carried_form_reading(row).get("source") or carried.get("source")) in ("owner_press", "owner_card_input"):
             return ()
         return word_spans(str(row.get("text") or ""), _mapping(carried.get("reply_to")))
     if living := living_card_input(row, row.get("_owner_source_root") or root):
@@ -1292,7 +1292,7 @@ def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
 
 def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any],
                       indent: str = "", model_reply: bool = False, parent_reader: str = "",
-                      place_body: str | None = None) -> str:
+                      place_body: str | None = None, root: Any = None) -> str:
     """One chat row: its header, a space and its words, whole unless the wake has a proven duplicate view.
 
     Each later line of the words starts with ``indent``: the view indents them so a row's own
@@ -1302,7 +1302,7 @@ def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
         from ouroboros.chat_chain import format_address
 
         return late_program_locator(format_address(dict(address)))
-    words = render_row_text(row, model_reply=model_reply, parent_reader=parent_reader, place_body=place_body)
+    words = render_row_text(row, model_reply=model_reply, parent_reader=parent_reader, place_body=place_body, root=root)
     if indent:
         words = words.replace("\n", "\n" + indent)
     return memory_row_header(address, row, author=author) + " " + words

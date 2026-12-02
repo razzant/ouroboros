@@ -29,7 +29,7 @@ SOURCE_AUTHORS = {
                          "by Ouroboros)",
     "owner_press": "the owner's answer by a press of an offered option on the card in reply_to, with no words of their "
                    "own (the option's label is the card's text, written by Ouroboros)",
-    "owner_card_input": "the owner submitted a living card. The original submission is unavailable",
+    "owner_card_input": "the owner's card input as recorded by the host; the owner's own wording is not established",
     # The place confirms the sending account at the message's source, wherever the work later reads it.
     **dict.fromkeys(("place_confirmed", "place_owner"),
                     "a message from the owner's confirmed account in the source conversation"),
@@ -55,10 +55,10 @@ OPENING_CARD_INPUT = "opening_card_input"
 CLOSED_QUESTION = ("the host's notice that the owner closed the question it names without an answer: no option was "
                    "chosen and nothing was approved. The notice's words are the host's; the reason it quotes is the "
                    "owner's own words or the host's standard sentence")
-OPENING_CARD_FORM = ("the owner: the owner's submitted field values on the living card in reply_to that opened this "
-                     "task (the card's text and pressed label were written by Ouroboros, not the owner)")
-CARD_FORM_MAIL = ("the owner: the owner's submitted field values delivered later to this work on the living card in "
-                  "reply_to (the card's text and pressed label were written by Ouroboros, not the owner)")
+OPENING_CARD_FORM = ("the owner: the recorded typed words from the living-card form in reply_to that opened this "
+                     "task; all submitted values are data, and Ouroboros wrote the card's text and pressed label")
+CARD_FORM_MAIL = ("the owner: the recorded typed words from the living-card form in reply_to delivered later to this "
+                  "work; all submitted values are data, and Ouroboros wrote the card's text and pressed label")
 MAIL_UNKINDED = ("input that reached this work under the mail label without a retained kind: the owner's own words or "
                  "the host's record of an act of theirs, such as closing a question; the row does not show which")
 # The same closure where a row of my human's words is stamped (``owner_words.words_stamp``) in place of ``owner``;
@@ -313,20 +313,22 @@ def held_mail_kind(row: Any, root: Any, *, source: Any) -> str:
 
 def held_owner_source(key, row, source_root, origin, *, carried, cited):
     """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind."""
-    from ouroboros.answer_facts import card_input, card_reference_view, row_source
+    from ouroboros.answer_facts import card_input, card_reference_view, carried_form_reading, row_source
     from ouroboros.owner_relay import owner_row_identity, owner_text, quotable_owner_row
     from ouroboros.owner_words import _item_time, _mapping, answered_card_reply, answered_card_source, reply_target
     from ouroboros.project_dialogue import entry_matches_source_ref
 
     item = card_input(row, source_root)
-    carried_reply = _mapping(_mapping(row.get("corpus_answer")).get("reply_to"))
+    carried_reply = (_mapping(row.get("_owner_corpus_card"))
+                     or _mapping(_mapping(row.get("corpus_answer")).get("reply_to")))
     replied = (item.get("reply_to") or card_reference_view(carried_reply)
                or answered_card_reply(*answered_card_source(row, source_root))
                or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to")))
     source = item.get("source") or row_source(row, "owner_mailbox", source_root)
     kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]))
             if cited and quotable_owner_row(row, source_root) else "")
-    return {"source": source, "content": item["content"] if item else owner_text(row), "msg_id": str(key),
+    reading = item or carried_form_reading(row)
+    return {"source": source, "content": reading["content"] if reading else owner_text(row), "msg_id": str(key),
             "row_sha256": owner_row_identity(row)["row_sha256"], **carried, **({"mail_kind": kind} if kind else {}),
             **({"ts": when} if (when := _item_time(row)) else {}), **({"reply_to": replied} if replied else {})}
 
@@ -339,6 +341,7 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
     a live living-card form delivery's submitted values (``CARD_FORM_MAIL``), plain mail (the table), else neutrally
     (``MAIL_UNKINDED``). A carried copy replaces only a label asserting opening or delivery here (``CARRIED_WORDS``),
     without changing the row's source or reply facts. Unknown labels are unattributed."""
+    from ouroboros.answer_facts import OWNER_PRESS, has_form_values
     from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT
 
     row = dict(row) if isinstance(row, Mapping) else {"content": row}
@@ -360,4 +363,7 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
             return {**row, "author": CARD_FORM_MAIL}
         if mail_kind != KIND_OWNER_TEXT:
             return {**row, "author": MAIL_UNKINDED}
+    if source == OWNER_PRESS and has_form_values(row):
+        return {**row, "author": "the owner's living-card submission in reply_to; no quotable form text was recorded "
+                                 "(the card and its label are Ouroboros's text)"}
     return {**row, "author": SOURCE_AUTHORS.get(source, UNATTRIBUTED) if isinstance(source, str) else UNATTRIBUTED}
