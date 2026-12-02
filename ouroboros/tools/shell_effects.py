@@ -84,6 +84,12 @@ def _shallow_listing(work_dir: pathlib.Path, cap: int = 5000) -> dict:
                     break
                 try:
                     st = entry.stat(follow_symlinks=False)
+                    attributes = getattr(st, "st_file_attributes", 0)
+                    if (attributes & stat.FILE_ATTRIBUTE_DIRECTORY) and not (
+                        attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    ):
+                        # Windows enumeration can report a plain directory's stale mtime; read it by path.
+                        st = os.lstat(entry.path)
                     out[entry.name] = (int(st.st_mtime_ns), int(st.st_size))
                 except OSError:
                     continue

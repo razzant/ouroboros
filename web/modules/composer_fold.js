@@ -35,20 +35,65 @@ export const FOLD = Object.freeze({
     settle: 340,  // ms of the fold's own motion (style.css), after which an unfolded row lets go of its height
 });
 
-// A keyboard room whose measured height below its bar cannot hold the unfolded composer (104px) and 60px of feed.
-export const shortRoom = (el) => {
+// The height a room leaves below its bar (a 56px bar until it is measured); null for a room with no box.
+const belowBar = (el) => {
     const room = el?.closest?.('#page-chat, .project-panel') || el;
     const height = room?.getBoundingClientRect?.().height || 0;
-    if (!height) return false;
+    if (!height) return null;
     const bar = room?.querySelector?.('.chat-page-header, .project-panel-bar')?.getBoundingClientRect?.().height;
-    return height - (bar > 0 ? bar : 56) < 164;
+    return height - (bar > 0 ? bar : 56);
 };
 
+// A keyboard room whose measured height below its bar cannot hold the unfolded composer (104px) and 60px of feed.
+export const shortRoom = (el) => {
+    const below = belowBar(el);
+    return below !== null && below < 164;
+};
+
+// A taller keyboard room is short for a staged reply and staged files when its composer, as laid out, cannot hold them
+// in what it may take there: the room below the bar less the feed's 60px (DESIGN "keeps a line and 60 px of feed"). The
+// field gives way to its one line before the feed does (style.css), so the composer is read with its field at one line:
+// what it then still needs beyond that room is the staged content's, and a field still settling to its cap (the room's
+// chrome not yet measured) cannot mark the room. The short room's composer it then takes (style.css) can no longer show
+// that need, so the room stays short for them while the reply and the files stay, until it has more room below the bar,
+// a wider composer (a split screen widened) or fewer files: then the composer as laid out decides again
+// (`data-short-room="staged"`).
+const stagedHolds = new WeakMap();
+const stagedOf = (room) => {
+    const area = room.querySelector?.('#chat-input-area, .chat-input-area');
+    return { area, strip: area?.querySelector?.('.chat-attachment-preview.visible'),
+        reply: area?.querySelector?.('.chat-field > .chat-quote--composer:not([data-motion="shut"])') };
+};
+// What the room had when it became short for them: the height below its bar, its composer's width, its staged files.
+const holdOf = (room, { area, strip }) => ({ below: belowBar(room), width: area.getBoundingClientRect().width || 0,
+    files: strip.querySelectorAll?.('.attach-badge')?.length ?? 0 });
+function shortForStaged(room) {
+    const staged = stagedOf(room);
+    const { area, strip, reply } = staged;
+    const below = belowBar(room);
+    if (!strip || !reply || below === null) return false;
+    if (room.getAttribute('data-short-room') === 'staged') {
+        const held = stagedHolds.get(room), now = holdOf(room, staged);
+        return Boolean(held) && now.below <= held.below + 1 && now.width <= held.width + 1 && now.files >= held.files;
+    }
+    const field = area.querySelector?.('textarea');
+    const style = field && room.ownerDocument?.defaultView?.getComputedStyle?.(field);
+    const px = (value) => parseFloat(value) || 0;
+    const line = style ? parseFloat(style.lineHeight) + px(style.paddingTop) + px(style.paddingBottom)
+        + px(style.borderTopWidth) + px(style.borderBottomWidth) : NaN;
+    const beyondLine = Number.isFinite(line) ? Math.max(0, (field.offsetHeight || 0) - line) : 0;
+    return area.getBoundingClientRect().height - beyondLine > below - 60 + 1;
+}
+
 export const syncShortRoom = (room) => {
-    if (!room?.toggleAttribute) return false;
-    const next = Boolean(isStackLayout() && room.ownerDocument?.body?.classList?.contains?.('keyboard-open') && shortRoom(room));
-    if (room.hasAttribute('data-short-room') === next) return false;
-    room.toggleAttribute('data-short-room', next);
+    if (!room?.setAttribute) return false;
+    const typing = isStackLayout() && room.ownerDocument?.body?.classList?.contains?.('keyboard-open');
+    const next = !typing ? null : shortRoom(room) ? '' : shortForStaged(room) ? 'staged' : null;
+    const now = room.hasAttribute?.('data-short-room') ? room.getAttribute('data-short-room') : null;
+    if (now === next) return false;
+    if (next === 'staged') stagedHolds.set(room, holdOf(room, stagedOf(room)));
+    if (next === null) room.removeAttribute('data-short-room');
+    else room.setAttribute('data-short-room', next);
     return true;
 };
 
@@ -69,7 +114,7 @@ export function composerHeightAtRest(inputArea) {
 
 export function createComposerFold({ feed, wrap, row, win = globalThis.window, doc = globalThis.document,
     isStack = () => isStackLayout(), onLayout = (sync) => onLayoutChange(() => sync(), { w: win }),
-    readingBack = () => true, short = () => shortRoom(wrap) } = {}) {
+    readingBack = () => true, short = () => shortRoom(wrap) || Boolean(wrap?.closest?.('[data-short-room="staged"]')) } = {}) {
     if (!feed || !wrap || !row) return { destroy() {}, sync() {}, folded: () => false };
     let destroyed = false;
     let folded = false;
@@ -229,6 +274,10 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
     }) : null;
     resized?.observe(feed);
     if (box) resized?.observe(box);
+    // A room short for its staged reply and files says so on the room, its feed's box unchanged.
+    const room = wrap.closest?.('#page-chat, .chat-instance-panel');
+    const marked = room && typeof win?.MutationObserver === 'function' ? new win.MutationObserver(onRoom) : null;
+    marked?.observe(room, { attributes: true, attributeFilter: ['data-short-room'] });
     const unwatchLayout = onLayout(() => { run = 0; last = measure(); unfold(); });
 
     return {
@@ -242,6 +291,7 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
             feed.removeEventListener('scroll', onScroll);
             wrap.removeEventListener('focusin', onFocus);
             resized?.disconnect();
+            marked?.disconnect();
             if (typeof win?.cancelAnimationFrame === 'function') {
                 if (frame) win.cancelAnimationFrame(frame);
                 if (roomFrame) win.cancelAnimationFrame(roomFrame);

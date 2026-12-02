@@ -14,18 +14,19 @@ const hostMode = () => document.documentElement.dataset?.telegramFullscreen || '
 const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
 
 // Phone viewport and soft-keyboard contract:
-// - Room height (--vvh) is always visualViewport.height in stack layout (100dvh when docked, untouched while
-//   pinch-zoomed), with document scroll (window.scrollY) kept at 0 while the room is fixed.
-// - keyboard-open is cosmetic only (composer air, short-room fold, look-B chrome), derived from coarse focus + shrink,
-//   held across in-session geometry resets and quick refocus while the viewport stays keyboard-short, and cleared on
-//   session end or keyboard-sized viewport growth.
+// - Room height (--vvh) is visualViewport.height in stack layout (100dvh when docked, untouched while pinch-zoomed,
+//   the layout height while a keyboard-short one has nothing focused and no keyboard close in flight), with document
+//   scroll (window.scrollY) kept at 0 while the room is fixed.
+// - keyboard-open is cosmetic only (composer air, short-room fold, the feed's end at the measured composer), derived
+//   from coarse focus + shrink, held across in-session geometry resets and quick refocus while the viewport stays
+//   keyboard-short, and cleared on session end or keyboard-sized viewport growth.
 export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     const vvhStyle = document.createElement('style');
     vvhStyle.id = 'runtime-vvh';
     document.head.appendChild(vvhStyle);
     const vv = window.visualViewport;
 
-    let keyboardOpen = false, touchStartY = 0, focusHeight = 0, heldFloor = 0, recentOpen = null;
+    let keyboardOpen = false, touchStartX = 0, touchStartY = 0, focusHeight = 0, heldFloor = 0, recentOpen = null;
     let lastWidth = window.innerWidth, lastHeight = 0, lastMode = hostMode();
     let raf1 = 0, raf2 = 0, settleTimer = 0, watchingAfterBlur = false;
 
@@ -45,22 +46,43 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
             : document.documentElement.clientHeight;
     }
 
+    // A scroller that starts at its foot (column-reverse: a short room's staged reply and files above the field's line)
+    // counts its offset up from there, negative.
     function scrollsThisWay(target, dy) {
         for (let el = target; dy && el && el !== document.body; el = el.parentElement) {
-            if (!['auto', 'scroll'].includes(getComputedStyle(el).overflowY) || el.scrollHeight <= el.clientHeight) continue;
-            if (dy > 0 ? el.scrollTop > 0 : Math.ceil(el.scrollTop + el.clientHeight) < el.scrollHeight) return true;
+            const style = getComputedStyle(el);
+            if (!['auto', 'scroll'].includes(style.overflowY) || el.scrollHeight <= el.clientHeight) continue;
+            const travelled = /flex/.test(style.display) && style.flexDirection === 'column-reverse'
+                ? el.scrollHeight - el.clientHeight + el.scrollTop : el.scrollTop;
+            if (dy > 0 ? travelled > 0 : Math.ceil(travelled + el.clientHeight) < el.scrollHeight) return true;
+        }
+        return false;
+    }
+
+    // A sideways drag over a row that scrolls sideways (a short room's staged files, a wide code block) is that row's
+    // own scroll toward its other end, in either writing direction; the boundary lock answers travel nothing takes.
+    function scrollsSideways(target, dx) {
+        for (let el = target; dx && el && el !== document.body; el = el.parentElement) {
+            const style = getComputedStyle(el);
+            if (!['auto', 'scroll'].includes(style.overflowX) || el.scrollWidth <= el.clientWidth) continue;
+            const rtl = style.direction === 'rtl', travelled = rtl ? -el.scrollLeft : el.scrollLeft;
+            const towardEnd = rtl ? dx > 0 : dx < 0;
+            if (towardEnd ? Math.ceil(travelled + el.clientWidth) < el.scrollWidth : travelled > 0) return true;
         }
         return false;
     }
 
     const lockTouchStart = (e) => {
-        if (e.touches?.length) touchStartY = e.touches[0].clientY;
+        if (!e.touches?.length) return;
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
     };
 
     const lockBoundaryTouch = (e) => {
-        if (e.touches?.length === 1 && !pinchMagnified() && !scrollsThisWay(e.target, e.touches[0].clientY - touchStartY)) {
-            e.preventDefault();
-        }
+        if (e.touches?.length !== 1 || pinchMagnified()) return;
+        const dx = e.touches[0].clientX - touchStartX, dy = e.touches[0].clientY - touchStartY;
+        if (Math.abs(dx) > Math.abs(dy) && scrollsSideways(e.target, dx)) return;
+        if (!scrollsThisWay(e.target, dy)) e.preventDefault();
     };
 
     function applyKeyboardState(visible) {
@@ -115,10 +137,11 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         }
     }
 
-    // A keyboard that closes while the room keeps its height (a pinch) leaves the feed's box as it was, and WebKit's
-    // native scroll anchoring answers the bar's reserve coming back to the feed's top with a move of its own after the
-    // reading owner's correction (chat_reading_position.js), which then takes it for the reader's scroll. For the two
-    // frames that relayout takes the shown feed's place is the app's alone; an inline value it had comes back after.
+    // A keyboard that closes while the room keeps its height (a pinch) leaves the feed's box as it was while the
+    // composer's typing air and the feed's end let go, and WebKit's native scroll anchoring can answer that with a move
+    // of its own after the reading owner's correction (chat_reading_position.js), which then takes it for the reader's
+    // scroll. For the two frames that relayout takes the shown feed's place is the app's alone; an inline value it had
+    // comes back after.
     let releaseFeedAnchor = null;
     function closeKeyboardInPlace() {
         releaseFeedAnchor?.();
@@ -205,8 +228,17 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         }
 
         const open = Boolean(focused && soft && (heldFloor > 0 || keyboardShort(layoutHeight, h) || keyboardShort(focusHeight, h)));
-        const cap = Math.max(28, Math.min(140, Math.floor(h / 4)));
-        const css = `:root{--vvh:${Math.ceil(h)}px;--chat-viewport-input-cap:${cap}px}`;
+        // WebKit can answer a rotation with a late visual-viewport resize to the keyboard's old height when no keyboard
+        // can be up (iOS: a long draft, Done in the docked landscape, portrait again). Nothing focused means no keyboard
+        // (an iframe or any other element may hold one): with no close in flight (its quick-refocus memory, settle frames
+        // and timer, post-blur watch), the keyboard state closed and no pinch (that returned above), the room takes the
+        // layout height.
+        const active = document.activeElement;
+        const stale = !keyboardOpen && !recentOpen && !raf1 && !raf2 && !settleTimer && !watchingAfterBlur
+            && (!active || active === document.body || active === document.documentElement) && keyboardShort(layoutHeight, h);
+        const roomHeight = stale ? layoutHeight : h;
+        const cap = Math.max(28, Math.min(140, Math.floor(roomHeight / 4)));
+        const css = `:root{--vvh:${Math.ceil(roomHeight)}px;--chat-viewport-input-cap:${cap}px}`;
         const resized = css !== vvhStyle.textContent, changed = open !== keyboardOpen;
         if (resized || changed) {
             commitRoomChange(() => {

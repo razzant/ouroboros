@@ -527,8 +527,22 @@ ACTION_ROWS = """() => [...document.querySelectorAll('#chat-messages .chat-messa
     }))"""
 
 
+# Each bubble's time words and its row of Reply and Copy, as laid out.
+FOOTERS = """() => [...document.querySelectorAll('#chat-messages .chat-bubble')].filter((b) => b.offsetParent).map((bubble) => {
+    const row = bubble.querySelector(':scope > .chat-message-actions'), time = bubble.querySelector(':scope > .msg-time');
+    if (!row?.offsetParent || !time?.offsetParent) return null;
+    const words = document.createRange();
+    words.selectNodeContents(time);
+    const box = (r) => ({left: r.left, right: r.right, top: r.top, bottom: r.bottom});
+    return {owner: bubble.classList.contains('user'), bubble: box(bubble.getBoundingClientRect()),
+        row: box(row.getBoundingClientRect()), time: box(words.getBoundingClientRect())};
+}).filter(Boolean)"""
+
+
 @pytest.mark.parametrize('width', [1280, 390])
 def test_copy_and_reply_sit_side_by_side_on_one_line(shell_ui, tmp_path, width):
+    """Reply and Copy share one line at the end of a bubble's lines; in a right-to-left interface the row and each
+    voice's time mirror with the writing direction (owner 27.11, right-to-left variant A), and they never meet."""
     page = seed_page(shell_ui, width, 860)
     client, respond = saved_history(tmp_path)
     facts = {'engine': shell_ui['engine'], 'width': width}
@@ -537,6 +551,11 @@ def test_copy_and_reply_sit_side_by_side_on_one_line(shell_ui, tmp_path, width):
         boot(page, shell_ui)
         page.wait_for_selector('#chat-messages .chat-message-actions .chat-message-copy', timeout=20_000)
         facts['rows'] = page.evaluate(ACTION_ROWS)
+        facts['ltr'] = page.evaluate(FOOTERS)
+        for _ in range(2):  # twice: the app may re-apply its language's direction once
+            page.evaluate("document.documentElement.dir = 'rtl'")
+            settle(page)
+        facts['rtl'] = page.evaluate(FOOTERS)
     finally:
         evidence(tmp_path, f'shell-copy-reply-{width}-{shell_ui["engine"]}', facts)
         page.close()
@@ -546,6 +565,18 @@ def test_copy_and_reply_sit_side_by_side_on_one_line(shell_ui, tmp_path, width):
         assert len(row) >= 2 and any('copy' in c['name'] for c in row) and any('reply' in c['name'] for c in row), facts
         assert max(c['top'] for c in row) - min(c['top'] for c in row) <= 0.5, facts
         assert max(c['bottom'] for c in row) - min(c['bottom'] for c in row) <= 0.5, facts
+    for direction in ('ltr', 'rtl'):
+        assert {f['owner'] for f in facts[direction]} == {True, False}, ('both voices drawn', direction, facts)
+        for f in facts[direction]:
+            bubble, row, time = f['bubble'], f['row'], f['time']
+            ltr = direction == 'ltr'
+            # The row ends the lines: at the bubble's right edge, its left one right to left.
+            assert (bubble['right'] - row['right'] if ltr else row['left'] - bubble['left']) <= 10, (direction, f)
+            assert time['right'] <= row['left'] + 0.5 or time['left'] >= row['right'] - 0.5, ('never meet', direction, f)
+            # The owner's time stands at the end of the lines, every other voice's at their start.
+            to_start = time['left'] - bubble['left'] if ltr else bubble['right'] - time['right']
+            to_end = bubble['right'] - time['right'] if ltr else time['left'] - bubble['left']
+            assert (to_end < to_start) if f['owner'] else (to_start < to_end), ('its own side', direction, f)
 
 
 TITLE_BAND = """({band, allowed}) => {
