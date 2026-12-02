@@ -1049,6 +1049,9 @@ html[data-layout="stack"] .settings-search { height: 44px; }
 .ui-card > .settings-row:only-child::before { min-height: 52px; }
 .dashboard-settings[data-solo] > .settings-row::before { content: none; }  /* this row is a flex column */
 .settings-row > .ui-row-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); text-wrap: pretty; }
+/* A row's own fact (ctx.fact: how the size works here, the language's state) stands on a line of its own under the
+   meta line at every width: it never runs on after the caption when both would fit. */
+.settings-row-fact { flex-basis: 100%; }
 /* Main, a fallback or a role whose key cannot send: its line says so in the warning colour (these rows have no tinted
    body, so the light theme's unset warning word would leave it unmarked). */
 #page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"],

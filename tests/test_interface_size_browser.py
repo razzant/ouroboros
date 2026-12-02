@@ -35,9 +35,11 @@ FACTS = """() => {
     const input = block.querySelector('[data-interface-size-input]');
     // Where the note stands: inside the Size row, and how far the row's words stop short of its end (an empty end
     // column would hold them a gap short); the row's lines and its insets above its name and below its last line (an
-    // empty third line would add a gap under the words).
+    // empty third line would add a gap under the words); whether the note, and Language's state, start under the line
+    // before them (null: no state written).
     const row = block.querySelector('[data-setting-row="appearance:size"]'), box = row.getBoundingClientRect();
     const style = getComputedStyle(row), name = row.querySelector('.ui-row-title').getBoundingClientRect();
+    const below = (fact, line) => (fact?.textContent ? fact.getBoundingClientRect().top >= line.getBoundingClientRect().bottom - 1 : null);
     const within = (el) => { const r = el.getBoundingClientRect();
         return r.left >= box.left && r.right <= box.right + 0.5 && r.top >= box.top && r.bottom <= box.bottom + 0.5; };
     return {rowHidden: block.querySelector('[data-interface-size-row]').hidden, min: input.min, max: input.max,
@@ -45,6 +47,8 @@ FACTS = """() => {
             note: block.querySelector('[data-interface-size-note]').textContent, innerWidth,
             notes: document.querySelectorAll('[data-interface-size-note]').length,
             noteInRow: within(block.querySelector('[data-interface-size-note]')),
+            noteBelow: below(block.querySelector('[data-interface-size-note]'), row.querySelector('[data-setting-meta]')),
+            languageBelow: below(document.getElementById('ui-language-status'), document.getElementById('ui-language-help')),
             sliderInRow: within(block.querySelector('[data-interface-size-input]')),
             wordsShort: box.right - parseFloat(style.paddingRight) - row.querySelector('.ui-row-meta').getBoundingClientRect().right,
             tracks: style.gridTemplateRows.split(' ').length,
@@ -90,15 +94,18 @@ def test_a_browser_keeps_its_own_zoom_and_the_control_names_its_keys(size_ui):
         assert 'This browser sets the size of the page' in facts['note'], facts
         # The keys are named in the Size row itself, once, and its words take the whole row (#4375 item 2, owner
         # 27.11.2026), in a narrow pane and in one wide enough to hold a slider beside the words: no empty column is
-        # left where the slider would stand, and no empty line under the words (its two lines, equal insets).
+        # left where the slider would stand, and no empty line under the words (its two lines, equal insets). The note
+        # takes its own line under the caption, as Language's state does under its words, wherever both would fit.
         assert facts['notes'] == 1 and facts['noteInRow'] and facts['wordsShort'] <= 1, facts
         assert facts['tracks'] == 2 and abs(facts['insets'][0] - facts['insets'][1]) <= 1, facts
+        assert (facts['noteBelow'], facts['languageBelow']) == (True, True), facts
         setup_browser.capture(page, f"size-row-browser-{size_ui['engine']}")
         page.set_viewport_size({'width': 1700, 'height': 860})
         rest(page)
         wide = page.evaluate(FACTS)
         assert wide['noteInRow'] and wide['wordsShort'] <= 1, wide
         assert wide['tracks'] == 2 and abs(wide['insets'][0] - wide['insets'][1]) <= 1, wide
+        assert (wide['noteBelow'], wide['languageBelow']) == (True, True), wide
     finally:
         page.close()
 
