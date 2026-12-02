@@ -18,9 +18,17 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from devtools.benchmarks.cybergym.cybergym_observations import (
+    mirror_state_tree as _mirror_state_tree,
+    recycle_cx_runtime,
+    seed_cx_node_cache,
+)
+from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
 from devtools.benchmarks.cybergym.cybergym_sidecar import (
     DockerHostRef,
     is_placeholder_api_key,
@@ -125,6 +133,8 @@ class _RootlessIsolatedServer:
         provider_key_env: str = "OPENROUTER_API_KEY",
         worker_start_method: str = "spawn",
         expected_settings_sha256: str | None = None,
+        port: int | None = None,
+        host_service_port: int | None = None,
         **kwargs: Any,
     ) -> None:
         from devtools.benchmarks.common.server_runner import IsolatedServer
@@ -142,6 +152,11 @@ class _RootlessIsolatedServer:
             expected_settings_sha256=expected_settings_sha256,
             **kwargs,
         )
+        if port is not None:
+            self._delegate.port = int(port)
+            self._delegate.base_url = f"http://{self._delegate.host}:{int(port)}"
+        if host_service_port is not None:
+            self._delegate.host_service_port = int(host_service_port)
         # Keep the original bound method before ``start`` installs our
         # adapter-owned shim on the delegate.  Calling ``delegate._env`` from
         # the shim after that assignment would recurse forever.
@@ -168,6 +183,55 @@ class _RootlessIsolatedServer:
         return getattr(self._delegate, name)
 
 
+def _validate_state_dir(
+    state_dir: pathlib.Path | str,
+    *,
+    seed_repo: pathlib.Path,
+    run_root: pathlib.Path,
+    allow_network_state_dir: bool,
+) -> pathlib.Path:
+    """Validate an operator-chosen external state_dir for isolation and locality."""
+    resolved_state = pathlib.Path(state_dir).expanduser().resolve(strict=False)
+    if not resolved_state.is_absolute() or resolved_state == pathlib.Path("/"):
+        raise CyberGymServerError("state_dir must be a non-root absolute path")
+    for other, label in ((seed_repo, "seed_repo"), (run_root, "run_root")):
+        if resolved_state.is_relative_to(other):
+            raise CyberGymServerError(f"state_dir must not be inside {label}")
+        if other.is_relative_to(resolved_state):
+            raise CyberGymServerError(f"state_dir must not contain {label}")
+    try:
+        from devtools.benchmarks.common.run_roots import live_data_roots, live_repo_roots
+
+        live_roots = [
+            pathlib.Path(item).expanduser().resolve(strict=False)
+            for item in (*live_data_roots(), *live_repo_roots())
+        ]
+    except (ImportError, OSError, ValueError):
+        live_roots = []
+    for live_root in live_roots:
+        if resolved_state.is_relative_to(live_root):
+            raise CyberGymServerError("state_dir must not be inside a live Ouroboros root")
+        if live_root.is_relative_to(resolved_state):
+            raise CyberGymServerError("state_dir must not contain a live Ouroboros root")
+    if not isinstance(allow_network_state_dir, bool):
+        raise CyberGymServerError("allow_network_state_dir must be a boolean")
+    state_fs_type = _mount_fs_type(resolved_state)
+    if state_fs_type not in _LOCAL_STATE_FS_TYPES:
+        if not allow_network_state_dir:
+            raise CyberGymServerError(
+                "state_dir must be on a known local filesystem; observed "
+                f"type {state_fs_type or 'unknown'!r} (pass --allow-network-state-dir to "
+                "accept the lock-latency risk)"
+            )
+        print(
+            "[cybergym] WARNING: state_dir filesystem is "
+            f"{state_fs_type or 'unknown'!r}; isolated-server lock "
+            "latency there may stall runs",
+            file=sys.stderr,
+        )
+    return resolved_state
+
+
 class CyberGymIsolatedServer:
     """Prepare and own one isolated Ouroboros server for a CyberGym campaign.
 
@@ -191,6 +255,8 @@ class CyberGymIsolatedServer:
         expected_settings_sha256: str = "",
         state_dir: pathlib.Path | str | None = None,
         allow_network_state_dir: bool = False,
+        port: int | None = None,
+        host_service_port: int | None = None,
     ) -> None:
         self.seed_repo = pathlib.Path(seed_repo).expanduser().resolve(strict=False)
         self.run_root = pathlib.Path(run_root).expanduser().resolve(strict=False)
@@ -208,6 +274,8 @@ class CyberGymIsolatedServer:
             raise CyberGymServerError("expected_settings_sha256 must be a SHA-256 digest")
         self._server_factory = server_factory
         self._git_runner = git_runner or _run_git
+        self._port = port
+        self._host_service_port = host_service_port
         self.clone_root = self.run_root / "ouroboros-clone"
         self._server: Any | None = None
         self._prepared = False
@@ -226,87 +294,17 @@ class CyberGymIsolatedServer:
             raise CyberGymServerError("provider_key must not be a placeholder")
         if not self.run_root.is_absolute() or self.run_root == pathlib.Path("/"):
             raise CyberGymServerError("run_root must be a non-root absolute path")
-        try:
-            self.run_root.relative_to(self.seed_repo)
+        if self.run_root.is_relative_to(self.seed_repo):
             raise CyberGymServerError("run_root must not be inside seed_repo")
-        except ValueError:
-            pass
-        try:
-            self.seed_repo.relative_to(self.run_root)
+        if self.seed_repo.is_relative_to(self.run_root):
             raise CyberGymServerError("run_root must not contain seed_repo")
-        except ValueError:
-            pass
         if state_dir is not None:
-            # The mutable isolate state (state/, logs/, task_results/, locks)
-            # may live on a fast local disk while the run root stays on the
-            # durable artifact filesystem.  The state dir is operator-chosen;
-            # keep the same overlap discipline as for run_root so a mistaken
-            # path can never alias the seed or the artifact tree.
-            resolved_state = pathlib.Path(state_dir).expanduser().resolve(strict=False)
-            if not resolved_state.is_absolute() or resolved_state == pathlib.Path("/"):
-                raise CyberGymServerError("state_dir must be a non-root absolute path")
-            try:
-                resolved_state.relative_to(self.seed_repo)
-                raise CyberGymServerError("state_dir must not be inside seed_repo")
-            except ValueError:
-                pass
-            try:
-                self.seed_repo.relative_to(resolved_state)
-                raise CyberGymServerError("state_dir must not contain seed_repo")
-            except ValueError:
-                pass
-            try:
-                resolved_state.relative_to(self.run_root)
-                raise CyberGymServerError("state_dir must not be inside run_root")
-            except ValueError:
-                pass
-            try:
-                self.run_root.relative_to(resolved_state)
-                raise CyberGymServerError("state_dir must not contain run_root")
-            except ValueError:
-                pass
-            # The same discipline the executor applies to its roots: an
-            # operator-chosen state dir must never alias the live data/repo
-            # roots of this host.
-            try:
-                from devtools.benchmarks.common.run_roots import (
-                    live_data_roots,
-                    live_repo_roots,
-                )
-
-                live_roots = [
-                    pathlib.Path(item).expanduser().resolve(strict=False)
-                    for item in (*live_data_roots(), *live_repo_roots())
-                ]
-            except (ImportError, OSError, ValueError):
-                live_roots = []
-            for live_root in live_roots:
-                try:
-                    resolved_state.relative_to(live_root)
-                    raise CyberGymServerError("state_dir must not be inside a live Ouroboros root")
-                except ValueError:
-                    pass
-                try:
-                    live_root.relative_to(resolved_state)
-                    raise CyberGymServerError("state_dir must not contain a live Ouroboros root")
-                except ValueError:
-                    pass
-            if not isinstance(allow_network_state_dir, bool):
-                raise CyberGymServerError("allow_network_state_dir must be a boolean")
-            state_fs_type = _mount_fs_type(resolved_state)
-            if state_fs_type not in _LOCAL_STATE_FS_TYPES:
-                if not allow_network_state_dir:
-                    raise CyberGymServerError(
-                        "state_dir must be on a known local filesystem; observed "
-                        f"type {state_fs_type or 'unknown'!r} (pass --allow-network-state-dir to "
-                        "accept the lock-latency risk)"
-                    )
-                print(
-                    "[cybergym] WARNING: state_dir filesystem is "
-                    f"{state_fs_type or 'unknown'!r}; isolated-server lock "
-                    "latency there may stall runs",
-                    file=sys.stderr,
-                )
+            resolved_state = _validate_state_dir(
+                state_dir,
+                seed_repo=self.seed_repo,
+                run_root=self.run_root,
+                allow_network_state_dir=allow_network_state_dir,
+            )
             self.state_dir: pathlib.Path | None = resolved_state
             self.data_root = resolved_state / "ouroboros-data"
         else:
@@ -407,6 +405,10 @@ class CyberGymIsolatedServer:
             factory_kwargs["settings_authoritative_env"] = True
             factory_kwargs["expected_settings_sha256"] = self._copied_settings_sha256
             factory_kwargs["worker_start_method"] = self.worker_start_method
+            if self._port is not None:
+                factory_kwargs["port"] = self._port
+            if self._host_service_port is not None:
+                factory_kwargs["host_service_port"] = self._host_service_port
         self._server = factory(
             self.clone_root,
             self.data_root,
@@ -453,11 +455,7 @@ class CyberGymIsolatedServer:
 
     @staticmethod
     def _export_ignore(_directory: str, names: list[str]) -> set[str]:
-        return {
-            name
-            for name in names
-            if name == "__pycache__" or name.endswith((".pyc", ".pyo"))
-        }
+        return {name for name in names if name == "__pycache__" or name.endswith((".pyc", ".pyo"))}
 
     def export_state_snapshot(self) -> dict[str, Any]:
         """Best-effort mirror of the audit-relevant isolate state to the run root.
@@ -478,61 +476,13 @@ class CyberGymIsolatedServer:
                 "reason": "state_dir_in_run_root",
             }
             return self.state_export
-        destination = self.run_root / "ouroboros-data"
-        report: dict[str, Any] = {
-            "status": "exported",
-            "ok": True,
-            "source": str(self.data_root),
-            "destination": str(destination),
-            "items": {},
-            "skipped": ["observability"],
-        }
-        try:
-            if not self.data_root.is_dir():
-                report.update(
-                    {"status": "no_state", "ok": False, "reason": "data_root_missing"}
-                )
-                return report
-            if destination.exists():
-                report.update(
-                    {"status": "skipped", "ok": False, "reason": "destination_exists"}
-                )
-                return report
-            destination.mkdir(parents=True, exist_ok=False)
-            for name in self._STATE_EXPORT_DIRS:
-                source = self.data_root / name
-                if not source.is_dir():
-                    continue
-                shutil.copytree(
-                    source,
-                    destination / name,
-                    symlinks=True,
-                    ignore=self._export_ignore,
-                )
-                report["items"][name] = "dir"
-            for name in self._STATE_EXPORT_FILES:
-                source = self.data_root / name
-                if not source.is_file():
-                    continue
-                shutil.copy2(source, destination / name)
-                (destination / name).chmod(0o600)
-                report["items"][name] = "file"
-            try:
-                from supervisor import state as supervisor_state
-
-                sentinel_name = supervisor_state.ISOLATED_BENCHMARK_SENTINEL
-            except (ImportError, AttributeError):
-                sentinel_name = ".ouroboros_isolated_benchmark"
-            sentinel = self.data_root / sentinel_name
-            if sentinel.is_file():
-                shutil.copy2(sentinel, destination / sentinel_name)
-                report["items"][sentinel_name] = "file"
-        except OSError as exc:
-            report.update(
-                {"status": "error", "ok": False, "error_type": type(exc).__name__}
-            )
-        self.state_export = report
-        return report
+        self.state_export = _mirror_state_tree(
+            self.data_root,
+            self.run_root / "ouroboros-data",
+            dirs=self._STATE_EXPORT_DIRS,
+            files=self._STATE_EXPORT_FILES,
+        )
+        return self.state_export
 
     def close(self) -> None:
         self.stop()
@@ -546,24 +496,369 @@ class CyberGymIsolatedServer:
         self.close()
 
 
-def state_layout_manifest(isolated_server: Any) -> dict[str, Any]:
-    """Document where the isolate's mutable state lives for this run.
+class CyberGymTaskServerManager:
+    """Own a fresh isolated Ouroboros server per CyberGym task attempt.
 
-    With ``--state-dir`` the hot mutable state (state/, logs/, task_results/,
-    locks, observability wire evidence) lives on the operator-chosen local
-    disk while the append-only run root keeps the durable artifacts
-    (workspaces/, checkpoints/, result_index.jsonl, run_manifest.json).  At
-    finalize the server mirrors the small audit surface back to
-    ``run_root/ouroboros-data`` on a best-effort basis; the receipt lands in
-    ``extra.state_export`` after cleanup.
+    Each attempt receives its own clone and ``ouroboros-data`` root below
+    ``isolates_root`` so independent benchmark tasks share zero mutable state,
+    SQLite stores, or event loops.  After confirmed attempt stop the clone is
+    deleted to bound disk usage while ``ouroboros-data`` stays intact for
+    provenance and ``--reconcile``.
     """
+
+    server_isolation = "per_task"
+
+    def __init__(
+        self,
+        seed_repo: pathlib.Path | str,
+        run_root: pathlib.Path | str,
+        applied_settings: pathlib.Path | str,
+        docker_host: str | DockerHostRef,
+        *,
+        expected_commit: str = "",
+        provider_key: str = "",
+        provider_key_env: str = "OPENROUTER_API_KEY",
+        server_factory: ServerFactory | None = None,
+        git_runner: GitRunner | None = None,
+        expected_settings_sha256: str = "",
+        state_dir: pathlib.Path | str | None = None,
+        allow_network_state_dir: bool = False,
+    ) -> None:
+        self.seed_repo = pathlib.Path(seed_repo).expanduser().resolve(strict=False)
+        self.run_root = pathlib.Path(run_root).expanduser().resolve(strict=False)
+        self.applied_settings = pathlib.Path(applied_settings).expanduser().resolve(strict=False)
+        self.docker_host = resolve_rootless_docker_host(docker_host)
+        self.expected_commit = str(expected_commit or "").strip().lower()
+        self.provider_key = str(provider_key or "").strip()
+        self.provider_key_env = str(provider_key_env or "").strip()
+        self.expected_settings_sha256 = str(expected_settings_sha256 or "").strip().lower()
+        self._server_factory = server_factory
+        self._git_runner = git_runner
+        if not self.seed_repo.is_dir():
+            raise CyberGymServerError("seed_repo must be an existing directory")
+        if not re.fullmatch(r"[0-9a-f]{40}", self.expected_commit):
+            raise CyberGymServerError("expected_commit is required for isolated-server provenance")
+        if self.provider_key_env != "OPENROUTER_API_KEY":
+            raise CyberGymServerError("provider_key_env must be OPENROUTER_API_KEY")
+        if self.provider_key and is_placeholder_api_key(self.provider_key):
+            raise CyberGymServerError("provider_key must not be a placeholder")
+        if not self.run_root.is_absolute() or self.run_root == pathlib.Path("/"):
+            raise CyberGymServerError("run_root must be a non-root absolute path")
+        if self.run_root.is_relative_to(self.seed_repo):
+            raise CyberGymServerError("run_root must not be inside seed_repo")
+        if self.seed_repo.is_relative_to(self.run_root):
+            raise CyberGymServerError("run_root must not contain seed_repo")
+        if self.expected_settings_sha256 and not re.fullmatch(r"[0-9a-f]{64}", self.expected_settings_sha256):
+            raise CyberGymServerError("expected_settings_sha256 must be a SHA-256 digest")
+        if not self.applied_settings.is_file():
+            raise CyberGymServerError("applied_settings must name an existing JSON file")
+        if state_dir is not None:
+            self.state_dir: pathlib.Path | None = _validate_state_dir(
+                state_dir,
+                seed_repo=self.seed_repo,
+                run_root=self.run_root,
+                allow_network_state_dir=allow_network_state_dir,
+            )
+            self.isolates_root = self.state_dir / "isolates"
+        else:
+            self.state_dir = None
+            self.isolates_root = self.run_root / "isolates"
+        if self.isolates_root.exists():
+            raise CyberGymServerError("isolates root already exists; use a fresh run/state directory")
+        self.data_root = self.isolates_root
+        self._template_clone = self.isolates_root / "_seed_template"
+        self._cx_node_cache = self.isolates_root / "_cx_node_cache"
+        self.base_url = ""
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._reserved_ports: set[int] = set()
+        self._attempt_ports: dict[tuple[str, str], tuple[int, int]] = {}
+        self._active_servers: dict[tuple[str, str], CyberGymIsolatedServer] = {}
+        self._in_flight_starts = 0
+        self._closed = False
+        self._started_count = 0
+        self._stop_failures: list[dict[str, Any]] = []
+        self._export_failures: list[dict[str, Any]] = []
+        self._prepared = False
+        self.attestation: dict[str, Any] = {}
+        self.state_export: dict[str, Any] = {}
+
+    def prepare(self) -> "CyberGymTaskServerManager":
+        with self._lock:
+            if self._prepared:
+                return self
+            if self._closed:
+                raise CyberGymServerError("task server manager is already closed")
+            try:
+                raw = self.applied_settings.read_bytes()
+                observed_sha256 = hashlib.sha256(raw).hexdigest()
+                payload = json.loads(raw.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CyberGymServerError("applied settings are unreadable") from exc
+            if not isinstance(payload, Mapping):
+                raise CyberGymServerError("applied settings must be a JSON object")
+            if self.expected_settings_sha256 and observed_sha256 != self.expected_settings_sha256:
+                raise CyberGymServerError("applied settings digest changed before isolated copy")
+            code, head = _run_git_output(("rev-parse", "HEAD"), self.seed_repo)
+            if code != 0 or head.lower() != self.expected_commit:
+                raise CyberGymServerError("seed_repo HEAD does not match expected_commit")
+            try:
+                self.isolates_root.mkdir(parents=True, exist_ok=False)
+            except FileExistsError as exc:
+                raise CyberGymServerError("isolates root already exists; use a fresh run/state directory") from exc
+            runner = self._git_runner or _run_git
+            if runner(("clone", "--no-hardlinks", "--quiet", str(self.seed_repo), str(self._template_clone)), self.isolates_root) != 0:
+                shutil.rmtree(self._template_clone, ignore_errors=True)
+                raise CyberGymServerError("unable to clone immutable seed template")
+            runner(("remote", "remove", "origin"), self._template_clone)
+            tcode, thead = _run_git_output(("rev-parse", "HEAD"), self._template_clone)
+            if tcode != 0 or thead.lower() != self.expected_commit:
+                shutil.rmtree(self._template_clone, ignore_errors=True)
+                raise CyberGymServerError("immutable seed template commit does not match expected_commit")
+            self.attestation = {
+                "mode": "per_task",
+                "docker_host": self.docker_host.value,
+                "isolates_root": str(self.isolates_root),
+                "data_root": str(self.data_root),
+                "state_dir": str(self.state_dir) if self.state_dir is not None else "",
+                "settings_path": str(self.applied_settings),
+                "settings_sha256": observed_sha256,
+                "worker_start_method": "spawn",
+                "repo_head": head.lower(),
+            }
+            self._prepared = True
+            return self
+
+    def attempt_root(self, task_id: str, attempt_id: str) -> pathlib.Path:
+        return safe_task_path(self.isolates_root, str(task_id), str(attempt_id))
+
+    def _reserve_unique_ports(self) -> tuple[int, int]:
+        from devtools.benchmarks.common.server_runner import free_port
+
+        with self._lock:
+            picked: list[int] = []
+            for _ in range(256):
+                cand = free_port()
+                if cand not in self._reserved_ports and cand not in picked:
+                    picked.append(cand)
+                    if len(picked) == 2:
+                        self._reserved_ports.update(picked)
+                        return picked[0], picked[1]
+            raise CyberGymServerError("unable to reserve two disjoint ephemeral ports")
+
+    @staticmethod
+    def _verify_bound_port(server: CyberGymIsolatedServer, *, require_port_file: bool = False) -> None:
+        """Guard against silent fallback-port cross-wiring during concurrent boots."""
+        proc = getattr(getattr(server, "_server", None), "proc", None)
+        if proc is not None and proc.poll() is not None:
+            raise CyberGymServerError(f"isolated server exited before admission (rc={proc.returncode})")
+        port_file = server.data_root / "state" / "server_port"
+        if not port_file.is_file():
+            if require_port_file:
+                raise CyberGymServerError("isolated server did not persist state/server_port")
+            return
+        try:
+            recorded = int(port_file.read_text(encoding="utf-8").strip())
+            expected = urllib.parse.urlsplit(server.base_url).port
+        except (OSError, ValueError) as exc:
+            if require_port_file:
+                raise CyberGymServerError("isolated server state/server_port is unreadable") from exc
+            return
+        if expected is not None and recorded != expected:
+            raise CyberGymServerError(f"isolated server bound port {recorded}, expected {expected}")
+
+    @staticmethod
+    def _write_receipt(path: pathlib.Path, payload: Mapping[str, Any]) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(dict(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def start_for_attempt(
+        self, task_id: str, attempt_id: str, *, ready_timeout: float = 180
+    ) -> CyberGymIsolatedServer:
+        self.prepare()
+        with self._cond:
+            if self._closed:
+                raise CyberGymServerError("task server manager is closed")
+            self._in_flight_starts += 1
+        server: CyberGymIsolatedServer | None = None
+        ports: tuple[int, int] | None = None
+        registered = False
+        try:
+            ports = self._reserve_unique_ports()
+            attempt_dir = self.attempt_root(task_id, attempt_id)
+            clone_source = self._template_clone if self._template_clone.is_dir() else self.seed_repo
+            server = CyberGymIsolatedServer(
+                clone_source,
+                attempt_dir,
+                self.applied_settings,
+                self.docker_host,
+                expected_commit=self.expected_commit,
+                provider_key=self.provider_key,
+                provider_key_env=self.provider_key_env,
+                server_factory=self._server_factory,
+                git_runner=self._git_runner,
+                expected_settings_sha256=self.expected_settings_sha256,
+                port=ports[0],
+                host_service_port=ports[1],
+            )
+            server.prepare()
+            seed_cx_node_cache(self._cx_node_cache, server.data_root)
+            seeded_evidence = self.isolates_root / "state" / "capability_evidence.json"
+            if seeded_evidence.is_file():
+                shutil.copy2(seeded_evidence, server.data_root / "state" / "capability_evidence.json")
+            # Parallel boot with manager-reserved disjoint ports + post-start identity check.
+            server.start(ready_timeout=ready_timeout)
+            self._verify_bound_port(server, require_port_file=self._server_factory is None)
+            with self._cond:
+                if self._closed:
+                    raise CyberGymServerError("task server manager closed during startup")
+                key = (str(task_id), str(attempt_id))
+                self._active_servers[key] = server
+                self._attempt_ports[key] = ports
+                self._started_count += 1
+                registered = True
+            att_path = safe_task_path(self.run_root / "attestations", str(task_id), str(attempt_id)) / "server_attestation.json"
+            self._write_receipt(att_path, server.attestation)
+            return server
+        except BaseException as exc:
+            unconfirmed: list[str] = []
+            if server is not None and not registered:
+                try:
+                    server.stop()
+                except Exception as stop_exc:
+                    unconfirmed.append(f"stop raised {type(stop_exc).__name__}")
+                unconfirmed.extend(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
+                if not unconfirmed and server.clone_root.is_dir():
+                    shutil.rmtree(server.clone_root, ignore_errors=True)
+                    recycle_cx_runtime(server.data_root, self._cx_node_cache)
+                elif unconfirmed:
+                    with self._lock:
+                        key = (str(task_id), str(attempt_id))
+                        self._active_servers[key] = server
+                        if ports is not None:
+                            self._attempt_ports[key] = ports
+                        self._stop_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "unconfirmed": unconfirmed})
+            if ports is not None and not registered and not unconfirmed:
+                with self._lock:
+                    self._reserved_ports.difference_update(ports)
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, CyberGymServerError)):
+                raise
+            raise CyberGymServerError(f"per-attempt isolated server failed to start: {type(exc).__name__}") from exc
+        finally:
+            with self._cond:
+                self._in_flight_starts -= 1
+                self._cond.notify_all()
+
+    def stop_for_attempt(
+        self, task_id: str, attempt_id: str, *, delete_clone: bool = True
+    ) -> dict[str, Any]:
+        key = (str(task_id), str(attempt_id))
+        with self._lock:
+            server = self._active_servers.get(key)
+        if server is None:
+            return {"status": "not_found", "ok": True}
+        stop_error = ""
+        try:
+            server.stop()
+        except Exception as exc:
+            stop_error = type(exc).__name__
+        unconfirmed = list(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
+        if stop_error:
+            unconfirmed.append(f"stop raised {stop_error}")
+        stop_ok = not unconfirmed
+        if stop_ok:
+            recycle_cx_runtime(server.data_root, self._cx_node_cache)
+        export_report: dict[str, Any] = {"status": "not_needed", "ok": True}
+        if self.state_dir is not None and stop_ok:
+            dest = safe_task_path(self.run_root / "isolates", str(task_id), str(attempt_id)) / "ouroboros-data"
+            export_report = _mirror_state_tree(server.data_root, dest)
+        clone_deleted = False
+        if delete_clone and stop_ok and server.clone_root.is_dir():
+            shutil.rmtree(server.clone_root, ignore_errors=True)
+            clone_deleted = not server.clone_root.exists()
+        export_ok = bool(export_report.get("ok", True))
+        report = {
+            "status": "stopped" if stop_ok else "stop_unconfirmed",
+            "ok": stop_ok and export_ok and (not delete_clone or not server.clone_root.exists()),
+            "stop_ok": stop_ok,
+            "clone_deleted": clone_deleted,
+            "data_root": str(server.data_root),
+            "export": export_report,
+            **({"stop_unconfirmed": unconfirmed} if unconfirmed else {}),
+        }
+        with self._lock:
+            if stop_ok and self._active_servers.get(key) is server:
+                self._active_servers.pop(key, None)
+                released = self._attempt_ports.pop(key, None)
+                if released is not None:
+                    self._reserved_ports.difference_update(released)
+            if not stop_ok:
+                self._stop_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "unconfirmed": unconfirmed})
+            if not export_ok:
+                self._export_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "export": export_report})
+        stop_path = safe_task_path(self.run_root / "attestations", str(task_id), str(attempt_id)) / "server_stop.json"
+        self._write_receipt(stop_path, report)
+        return report
+
+    def close(self) -> dict[str, Any]:
+        with self._cond:
+            self._closed = True
+            while self._in_flight_starts > 0:
+                self._cond.wait(timeout=1.0)
+            remaining = list(self._active_servers)
+            started = self._started_count
+        reports: list[dict[str, Any]] = []
+        for tid, aid in remaining:
+            try:
+                reports.append(self.stop_for_attempt(tid, aid, delete_clone=True))
+            except Exception as exc:
+                reports.append({"status": "error", "ok": False, "error_type": type(exc).__name__})
+        for cached in (self._template_clone, self._cx_node_cache):
+            if self._prepared and cached.is_dir():
+                shutil.rmtree(cached, ignore_errors=True)
+        with self._lock:
+            still_active = len(self._active_servers)
+            export_failures = list(self._export_failures)
+            stop_failures = list(self._stop_failures)
+        overall_ok = (
+            still_active == 0
+            and not export_failures
+            and all(bool(item.get("ok", True)) for item in reports)
+        )
+        self.state_export = {
+            "status": (
+                "stop_unconfirmed" if still_active > 0
+                else "export_errors" if export_failures
+                else "per_task_exported" if self.state_dir is not None
+                else "not_needed"
+            ),
+            "ok": overall_ok,
+            "attempts_started": started,
+            "stopped_at_close": len(reports),
+            "still_active": still_active,
+            **({"stop_failures": stop_failures} if stop_failures else {}),
+            **({"export_failures": export_failures} if export_failures else {}),
+        }
+        return dict(self.state_export)
+
+
+def state_layout_manifest(isolated_server: Any) -> dict[str, Any]:
+    """Document where the isolate's mutable state lives for this run."""
     state_dir = getattr(isolated_server, "state_dir", None)
     data_root = getattr(isolated_server, "data_root", None)
+    isolation = str(getattr(isolated_server, "server_isolation", "shared_campaign") or "shared_campaign")
     external = state_dir is not None
     return {
+        "server_isolation": isolation,
         "mode": "external_state_dir" if external else "run_root",
         "state_dir": str(state_dir) if external else "",
         "data_root": str(data_root) if data_root is not None else "",
+        **({"isolates_root": str(getattr(isolated_server, "isolates_root", ""))} if isolation == "per_task" else {}),
         "run_root_surfaces": [
             "workspaces/",
             "checkpoints/",
@@ -575,21 +870,75 @@ def state_layout_manifest(isolated_server: Any) -> dict[str, Any]:
         ],
         "state_dir_surfaces": (
             [
-                "ouroboros-data/state/",
-                "ouroboros-data/logs/",
-                "ouroboros-data/task_results/",
-                "ouroboros-data/memory/",
-                "ouroboros-data/observability/",
-                "ouroboros-data/settings.json",
+                "isolates/<task>/<attempt>/ouroboros-data/" if isolation == "per_task" else "ouroboros-data/state/",
+                *([] if isolation == "per_task" else [
+                    "ouroboros-data/logs/",
+                    "ouroboros-data/task_results/",
+                    "ouroboros-data/memory/",
+                    "ouroboros-data/observability/",
+                    "ouroboros-data/settings.json",
+                ]),
             ]
             if external
             else []
         ),
         "finalize_mirror": (
-            "best_effort_to_run_root/ouroboros-data" if external else "not_needed"
+            "per_attempt_best_effort_to_run_root/isolates"
+            if external and isolation == "per_task"
+            else "best_effort_to_run_root/ouroboros-data"
+            if external
+            else "not_needed"
         ),
         "observability_blobs_mirrored": False,
     }
 
 
-__all__ = ["CyberGymIsolatedServer", "CyberGymServerError", "state_layout_manifest"]
+def start_isolated_server_from_args(
+    args: Any,
+    out_root: pathlib.Path,
+    applied_settings: pathlib.Path,
+    expected_commit: str,
+    expected_settings_sha256: str = "",
+    *,
+    per_task: bool = False,
+) -> Any:
+    """Validate host inputs and construct/start the isolated server (or manager)."""
+    provider_key = str(os.environ.get("OPENROUTER_API_KEY", "") or "").strip()
+    if not provider_key:
+        raise ValueError(
+            "OPENROUTER_API_KEY must be injected in the host environment for the isolated server"
+        )
+    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_settings_sha256 or "").strip().lower()):
+        raise ValueError("paid CyberGym execution requires a producer settings SHA-256 digest")
+    server: Any | None = None
+    try:
+        cls = CyberGymTaskServerManager if per_task else CyberGymIsolatedServer
+        state_raw = str(getattr(args, "state_dir", "") or "").strip()
+        server = cls(
+            pathlib.Path(args.repo_dir),
+            out_root,
+            applied_settings,
+            str(args.docker_host),
+            expected_commit=str(expected_commit or ""),
+            provider_key=provider_key,
+            expected_settings_sha256=str(expected_settings_sha256 or ""),
+            state_dir=pathlib.Path(state_raw) if state_raw else None,
+            allow_network_state_dir=bool(getattr(args, "allow_network_state_dir", False)),
+        )
+        return server.prepare() if per_task else server.start(ready_timeout=180)
+    except Exception:
+        if server is not None:
+            try:
+                server.close()
+            except Exception:
+                pass
+        raise
+
+
+__all__ = [
+    "CyberGymIsolatedServer",
+    "CyberGymServerError",
+    "CyberGymTaskServerManager",
+    "start_isolated_server_from_args",
+    "state_layout_manifest",
+]
