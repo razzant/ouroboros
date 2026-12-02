@@ -61,6 +61,7 @@ from ouroboros.context_mode_compat import normalize_context_mode_compat
 from ouroboros.control_actor import PAUSE_AUTHORS
 from ouroboros.gateway._helpers import json_error, request_drive_root
 from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, saved_document
+from ouroboros.safety_config import SUPERVISOR_AXES
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
 )
@@ -355,6 +356,8 @@ def _shown(change: Dict[str, Any], side: str) -> str:
 def _said(key: str, change: Dict[str, Any], side: str) -> str:
     """One side of a change in the row's words: the Main chat's own two settings by what they mean, any other as
     ``_shown`` says it."""
+    if key in SUPERVISOR_AXES and side not in change:
+        return "unknown"
     value = change.get(side, "")
     if key not in _ROW_EMPTY or not isinstance(value, str):
         return _shown(change, side)
@@ -484,12 +487,17 @@ OWNER_SETTING_WRITERS = {
 }
 
 
-def setting_tokens(document: dict, keys: Sequence[str]) -> dict[str, str]:
-    """Hash canonical stored values, including presence. Never hash a scalar secret."""
+def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = None) -> dict[str, str]:
+    """Hash stored presence and value, before compatibility seeds for coverage. Never hash a scalar secret."""
     from hashlib import sha256
     from ouroboros.config import normalize_settings_raw
 
     canonical = normalize_settings_raw(document)
+    source = document if raw is None else raw
+    for key in SUPERVISOR_AXES:
+        canonical.pop(key, None)
+        if key in source:
+            canonical[key] = source[key]
     return {key: sha256(json.dumps([key in canonical, canonical.get(key)], sort_keys=True,
                                   ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
             for key in keys if _withheld(key, {}) != "secret"}
@@ -554,7 +562,7 @@ def connection_condition_valid(value: str) -> bool:
                 and connection_id(route.kind, route.connection) == name)
 
 
-def check_setting_tokens(document: dict, condition: Any) -> None:
+def check_setting_tokens(document: dict, condition: Any, *, raw: dict | None = None) -> None:
     if condition is None:
         return
     if not isinstance(condition, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in condition.items()):
@@ -566,7 +574,7 @@ def check_setting_tokens(document: dict, condition: Any) -> None:
         raise BindingRefused("Unknown settings condition. Reload Settings and choose again.")
     if CONNECTION_CONDITION in condition and not connection_condition_valid(condition[CONNECTION_CONDITION]):
         raise BindingRefused("Invalid connection revision. Reload Settings and choose the connection again.")
-    actual = setting_tokens(document, keys)
+    actual = setting_tokens(document, keys, raw=raw)
     if set(keys) - set(actual):
         raise BindingRefused("Secret settings cannot have an 'if_unchanged' token")
     if CONNECTION_CONDITION in condition:  # the connection the write's route was shown on, compared as it is now
@@ -575,18 +583,23 @@ def check_setting_tokens(document: dict, condition: Any) -> None:
         raise SettingsChangedElsewhere("Changed on another device. Reload the current value before saving.")
 
 
-def settings_read_view(*, strict: bool = False) -> tuple[dict, dict]:
-    """Effective values and authored keys from the same bytes. A save refuses an unreadable document."""
+def settings_read_view(*, strict: bool = False, snapshot_out: Optional[dict] = None) -> tuple[dict, dict]:
+    """Effective values and authored keys from one read; a display can also retain its raw document and status."""
     from ouroboros import config
 
-    reader = read_settings_json_strict if strict else read_settings_json_verified
+    reader = read_settings_json_strict if strict or snapshot_out is not None else read_settings_json_verified
+    unreadable = False
     try:
         raw = reader(config.SETTINGS_PATH, behind_writer=True)
     except SettingsDocumentUnknown as exc:
-        raise SettingsDocumentUnreadable(UNREADABLE_SETTINGS_REFUSAL) from exc
-    present = raw is not None or config.SETTINGS_PATH.exists()
-    raw = normalize_context_mode_compat(raw, settings_path=config.SETTINGS_PATH, warn_ambiguous=True) if isinstance(raw, dict) else {}
-    return config.settings_of_document(raw, present=present), config.normalize_settings_raw(raw)
+        if strict:
+            raise SettingsDocumentUnreadable(UNREADABLE_SETTINGS_REFUSAL) from exc
+        raw, unreadable = None, True
+    if snapshot_out is not None:
+        snapshot_out.update(raw=raw, unreadable=unreadable)
+    present = raw is not None or unreadable or (reader is read_settings_json_verified and config.SETTINGS_PATH.exists())
+    raw = normalize_context_mode_compat(raw, settings_path=config.SETTINGS_PATH, warn_ambiguous=True) if isinstance(raw, dict) else None
+    return config.settings_of_document(raw, present=present), config.normalize_settings_raw(raw or {})
 
 
 def settings_in_place_of(document: dict) -> dict:
@@ -784,6 +797,7 @@ def _owner_write_settings(
     expected_digest: str = "",
     if_unchanged: Optional[dict] = None,
     unset: Sequence[str] = (),
+    receipt_choices: Sequence[str] = (),
     drive_root: Optional[pathlib.Path] = None,
 ) -> Optional[Dict[str, Dict[str, Any]]]:
     """Write owner-controlled settings without applying the runtime-mode ratchet; returns the receipt.
@@ -811,7 +825,7 @@ def _owner_write_settings(
         precondition=precondition,
         boundary=boundary,
         whole_document=True, expected_digest=expected_digest, if_unchanged=if_unchanged, unset=unset,
-        drive_root=drive_root,
+        drive_root=drive_root, receipt_choices=receipt_choices,
     )
 
 
@@ -833,6 +847,7 @@ def _owner_update_settings(
     whole_document: bool = False,
     if_unchanged: Optional[dict] = None,
     unset: Sequence[str] = (),
+    receipt_choices: Sequence[str] = (),
     commit_if_current: Optional[Callable[[Callable[[], None]], bool]] = None,
     drive_root: Optional[pathlib.Path] = None,
 ) -> Optional[Dict[str, Dict[str, Any]]]:
@@ -905,7 +920,7 @@ def _owner_update_settings(
             read_snapshot = None  # the read may straddle another write: no connection revision is carried from it
         if expected_digest and settings_document_digest() != expected_digest:
             raise SettingsPreconditionFailed(STALE_SETTINGS_READ_REFUSAL)
-        check_setting_tokens(document, if_unchanged)
+        check_setting_tokens(document, if_unchanged, raw=raw)
         from ouroboros.settings_integrity import skill_environ
 
         present, environ = _settings_document_present(), skill_environ()  # ONE environment for every judgement below
@@ -916,8 +931,9 @@ def _owner_update_settings(
             return {}
         saved = saved_document(raw, document)
         to_write = dict(proposed)
+        decided = set(authored_keys)
         if not whole_document:
-            decided = {*authored_keys, *(transform.changes if exact else changed_keys(proposed, view))}
+            decided.update(transform.changes if exact else changed_keys(proposed, view))
             if not present and not decided and not unset and commit_if_current is None:
                 return {}  # it changes nothing in force: no document is created for it
             to_write = landed_document({**view, **proposed} if exact else proposed, view=view, saved=saved,
@@ -964,7 +980,9 @@ def _owner_update_settings(
             return {}  # a replay found this decision already saved
         record_connection_revisions(to_write, connection_plan["after"])  # still under the lock; never raises
         try:
-            changes = _committed_changes(saved, to_write, view, in_force(to_write, environ=environ))
+            changes = _committed_changes(saved, to_write, view, in_force(to_write, environ=environ),
+                                         before_document=raw if present else None,
+                                         decided=decided.union(receipt_choices))
             if boundary is not None:
                 boundary.receipt = settings_receipt(changes)
             return changes
@@ -1014,27 +1032,42 @@ def _retire_unserved_prior_routes(written: Dict[str, Any]) -> None:
         log.warning("Settings saved; a compatible connection's prior route could not be retired", exc_info=True)
 
 
-def _committed_changes(saved: dict, written: dict, before: dict, after: dict) -> dict:
+def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
+                       before_document: dict | None, decided: set[str]) -> dict:
     """Each key one commit changed, with the token it installed, taken under the file lock.
 
     A key changed when its document entry did (presence or value, judged over the same types) and the
     value in force moved. ``old`` and ``new`` are the loader's in-place reads immediately before and
-    after the commit (``owner_authorship.in_force``) in the provider spelling the owner is shown:
-    environment, proposals and defaults included, so a choice that only equals its default still
-    reports the move it made."""
+    after the commit. A carried coverage seed is not a setting this write decided."""
     from ouroboros import config
+    from ouroboros.safety_config import supervisor_levels, supervisor_process_inputs
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
     held, put = config.coerce_settings_raw(dict(saved)), config.coerce_settings_raw(dict(written))
     old, new = (config.coerce_settings_raw(apply_runtime_provider_defaults(dict(view))[0]) for view in (before, after))
+    prior = before_document or {}
+    for key in SUPERVISOR_AXES:
+        if key not in prior:
+            held.pop(key, None)
+            if key not in decided:
+                put.pop(key, None)  # receipt only; keep the actual commit and its existing migration semantics
+    if any(held.get(key, _ABSENT) != put.get(key, _ABSENT) for key in SUPERVISOR_AXES):
+        process_inputs = supervisor_process_inputs()  # before this endpoint's post-commit environment projection
+        for values, raw in ((old, before_document), (new, written)):
+            for key, axis in supervisor_levels(raw, environ=process_inputs).items():
+                if "next_task" in axis:
+                    values[key] = axis["next_task"]
+                else:
+                    values.pop(key, None)
     changes = {}
     for key in sorted(set(held) | set(put)):
         if held.get(key, _ABSENT) == put.get(key, _ABSENT):
             continue
         sides = {"old": old.get(key, _ABSENT), "new": new.get(key, _ABSENT)}
         if sides["old"] != sides["new"]:
+            old_document = prior if key in SUPERVISOR_AXES else saved
             changes[key] = {**{side: value for side, value in sides.items() if value is not _ABSENT},
-                            **({"old_absent": True} if key not in saved else {})}
+                            **({"old_absent": True} if key not in old_document else {})}
     for key, token in setting_tokens(written, tuple(changes)).items():
         changes[key]["token"] = token
     return changes
