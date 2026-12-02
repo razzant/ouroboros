@@ -711,6 +711,24 @@ test('the list draws a head per key that exists and a row per provider that has 
     list.unmount();
 });
 
+// A key the organization's Safety Supervisor sends through is fixed (settings_connections.js keyHeads): it has no
+// switch, so its head keeps the sign at its end, none after its name, beside a switched key (#4373 item 10).
+test("a key the organization's checker sends through has no switch and keeps its sign at the row's end", async (t) => {
+    const world = server(t);
+    const plain = world.state.document;
+    world.state.document = () => ({ ...plain(), _meta: { ...plain()._meta, policy_state: { deployment: { checker: { connections: ['openrouter'], fields: [] } } } } });
+    const list = await world.mount('accounts');
+    const heads = world.find('[data-key-rows]').children;
+    const read = (head) => ({ id: head.dataset.entryId, title: Boolean(head.querySelector('.ui-row-title').querySelector('.ui-door-sign')),
+        end: head.querySelector('.ui-row-actions').children.map((node) => node.className) });
+    assert.deepEqual(heads.map(read), [
+        { id: 'openrouter', title: false, end: ['ui-door-sign'] },
+        { id: 'openrouter@research-credits', title: true, end: ['ui-switch'] },
+    ]);
+    assert.match(heads[0].textContent, /Set by your organization/, 'the fixed key says why it has no switch');
+    list.unmount();
+});
+
 test('a key\'s page: Save sends only what changed, Test says what the provider said, Remove asks first', async (t) => {
     const world = server(t);
     // The built-in key: its field shows the mask; an untouched Save sends nothing, a replaced key travels alone.
