@@ -347,6 +347,22 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     await view.type('301', '7200');
     assert.deepEqual(server.posts.at(-1), { [MIN]: 301, [MAX]: 7200 });
     assert.equal(view.line(), 'Saved · applies from the next wake · was 301 to 3600 s · Undo');
+    // A decimal minute goes out as the whole second it names: 1.01 min is 60.6 s, so 61 s.
+    view = await mount([300, 3600]);
+    await view.type('1.01', '60');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 61, [MAX]: 3600 }, 'rounded to a whole second');
+    // Undo from a pair that was not whole minutes puts its exact seconds back, on the tokens the save installed, and the
+    // pair reads in seconds again.
+    view = await mount([300, 3601]);
+    await view.type('300', '3600');
+    assert.deepEqual([server.posts.at(-1), view.seen(), view.names()], [{ [MIN]: 300, [MAX]: 3600 }, ['5', '60', 'min'], inMinutes]);
+    assert.equal(view.line(), 'Saved · applies from the next wake · was 300 to 3601 s · Undo');
+    const fromSave = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
+    await view.host.fire('click', { target: rowNode(view.host, range.id).querySelector('[data-setting-undo]') });
+    await settle();
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 3601, if_unchanged: fromSave }, 'the exact old seconds, on the installed tokens');
+    assert.deepEqual([view.seen(), view.names()], [['300', '3601', 's'], inSeconds]);
+    assert.equal(view.line(), 'Saved · applies from the next wake · was 5 to 60 min · Undo');
     // The unit never changes under a field in use: from 90 to 300 s the shortest becomes 120 s (whole minutes now)
     // while the longest has the focus; a refresh keeps seconds, so the longest's 300 is never read as 300 minutes.
     view = await mount([90, 300]);
