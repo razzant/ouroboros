@@ -1424,7 +1424,9 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 @container (max-width: 28rem) {
     .settings-head[data-actions] { grid-template-areas: "mark words" "mark actions"; grid-template-columns: auto minmax(0, 1fr); }
     .settings-head[data-actions] > .ui-row-actions { justify-content: flex-start; }
-    .settings-head[data-actions] > .ui-row-actions > .ui-door-sign { margin-inline-start: auto; }
+    /* What ends the row stands at its end on that line too: a fallback's sign, or a server's switch after its Sign in,
+       in the column its neighbours' switches make. */
+    .settings-head[data-actions] > .ui-row-actions > :is(.ui-door-sign, .ui-switch):last-child { margin-inline-start: auto; }
 }
 /* The chip beside a head's name says what stands in the way (a sign-in, a model that is not offered) or what the
    entry is (Reviewer). */
