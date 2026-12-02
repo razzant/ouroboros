@@ -32,35 +32,30 @@ def test_settings_first_press_on_a_generated_list_writes_the_shown_list_whole(su
     """A roster that was never saved shows the generated candidate, enriched by the preview; the first switch
     press authors it: the whole shown list goes through the owner transaction with that one entry changed."""
     ui, page = subscription_ui, subscription_ui["page"]
-    roster = copy.deepcopy(ui["fixture"]["preview"]["available_subagents"])
-    ui["settings"]["OUROBOROS_SUBAGENTS"] = ""
-    ui["settings"]["_meta"]["available_subagents"] = {"source": "undecided", "candidate": roster}
+    # Switching the first agent off still leaves a reviewer, so one write needs no empty-pool confirmation.
+    preview = ui["fixture"]["preview"]["available_subagents"]
+    candidate = copy.deepcopy(preview)
+    preview["items"].append({"subagent_id": "claude", "recommended_use": "Review changes.", "review_eligible": True,
+                             "route": {"kind": "agent_session", "target_id": "claude=claude-test"}})
+    del ui["settings"]["OUROBOROS_SUBAGENTS"]
+    ui["settings"]["_meta"]["available_subagents"] = {"source": "undecided", "candidate": candidate}
 
-    def checker(route):
-        body = route.request.post_data_json
-        ui["posts"].append(("/api/owner/safety-model", body))
-        ui["settings"]["OUROBOROS_SUBAGENTS"] = json.dumps(body["settings"]["OUROBOROS_SUBAGENTS"])
-        ui["settings"]["_meta"]["available_subagents"] = {"source": "configured", "candidate": None}
-        route.fulfill(content_type="application/json", body=json.dumps({"ok": True}))
-
-    page.route("**/api/owner/safety-model", checker)
-    _watch_previews(page)
     page.goto(ui["url"] + "/#settings")
-    with page.expect_response("**/api/onboarding/subagents/preview"):
-        level = open_settings(page, "agents")
-    head = level.locator("[data-entry-id]").first
-    head.wait_for(state="visible")
-    agent = head.get_attribute("data-entry-id")
+    level = open_settings(page, "agents")
+    level.locator('[data-entry-id="claude"]').wait_for(state="visible")
+    head = level.locator('[data-entry-id="codex"]')
     assert not [body for path, body in ui["posts"] if path in {"/api/settings", "/api/owner/safety-model"}], (
         "showing a generated list writes nothing")
     head.locator(".ui-switch").click()
     page.wait_for_function("""id => { const input = document.querySelector(`#page-settings [data-entry-id="${id}"] [data-entry-switch]`);
-        return input && !input.checked && input.getAttribute('aria-busy') !== 'true'; }""", arg=agent)
+        return input && !input.checked && input.getAttribute('aria-busy') !== 'true'; }""", arg="codex")
     writes = [body for path, body in ui["posts"] if path == "/api/owner/safety-model"]
     assert len(writes) == 1 and not [body for path, body in ui["posts"] if path == "/api/settings"]
+    from ouroboros.gateway.owner_settings import setting_tokens
+    assert writes[0]["if_unchanged"] == setting_tokens({}, ("OUROBOROS_SUBAGENTS",))
     payload = writes[0]["settings"]["OUROBOROS_SUBAGENTS"]
-    assert [row["subagent_id"] for row in payload["items"]] == [row["subagent_id"] for row in roster["items"]]
-    assert [row.get("enabled", True) for row in payload["items"]] == [False] + [True] * (len(roster["items"]) - 1)
+    assert [(row["subagent_id"], row.get("enabled", True), row["review_eligible"]) for row in payload["items"]] == [
+        ("codex", False, True), ("claude", True, True)]
 
 
 def test_wizard_same_preview_keeps_live_row_handler_and_finish_payload(subscription_ui):
