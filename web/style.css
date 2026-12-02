@@ -1421,8 +1421,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
     color: var(--text-primary);
 }
 
-/* The location's folders wrap on a phone inside a row that clips (overflow: hidden), so under a finger each folder
-   takes the touch minimum as its own height rather than a reach the row would cut. */
+/* Under a finger each folder takes the touch minimum as its own height rather than a reach its row would cut: the
+   band's location scrolls sideways, and Telegram's fullscreen row wraps it in a box that clips (overflow: hidden). */
 @media (pointer: coarse) {
     .files-breadcrumb { align-items: center; }
     .files-crumb { min-height: var(--touch-target-min); }
@@ -1894,9 +1894,11 @@ html[data-layout="docked"] .app-page-lead { --control-h: var(--control-h-float);
 html[data-layout="docked"] .app-page-lead .app-tab-strip > button { pointer-events: auto; flex: none; }
 /* Files: the folder's location starts the bar at reading size, each folder by its name, the one you are in in primary
    ink. A location longer than the bar's start scrolls inside it as a tab strip does, fading where folders hide: it
-   rests at its end (files.js), so the folders above give way first, and no folder is wider than the strip less one
-   fade, so the one you are in rests clear of it (a longer name ellipsizes; its words stay its accessible name). Its
-   actions (Paste, + File, + Folder, Refresh) end the bar. A phone's band holds the same strip beside the filter. */
+   rests on the folder you are in (files.js), so the folders above give way first. On a desk no folder is wider than
+   the strip less one fade, so the one you are in rests clear of it (a longer name ellipsizes; its words stay its
+   accessible name); its actions (Paste, + File, + Folder, Refresh) end the bar. The band under a phone's row holds the
+   same strip beside the filter with every name whole, so a swipe reads any folder: one wider than the strip rests with
+   its first letters clear of the start fade and its end fading (scroll_fade.js). */
 :is(html[data-layout="docked"] .app-page-lead, .files-browser-header) > .files-breadcrumb {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -1905,6 +1907,7 @@ html[data-layout="docked"] .app-page-lead .app-tab-strip > button { pointer-even
 }
 :is(html[data-layout="docked"] .app-page-lead, .files-browser-header) > .files-breadcrumb::-webkit-scrollbar { display: none; }
 :is(html[data-layout="docked"] .app-page-lead, .files-browser-header) :is(.files-crumb, .files-crumb-sep) { flex: none; }
+.files-browser-header .files-crumb { max-width: none; }
 /* Inset: the strip clips an outer ring (DESIGN "Focus"). */
 :is(html[data-layout="docked"] .app-page-lead, .files-browser-header) .files-crumb:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 html[data-layout="docked"] .app-page-lead > .files-breadcrumb { flex: 1 1 auto; align-items: center; gap: 2px; }

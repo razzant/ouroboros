@@ -50,6 +50,7 @@ def _files_gateway(page):
         "hold_navigation": False, "pending_navigation": [],
         "hold_operation": "", "pending_operations": [], "transfers": [], "list_paths": [], "upload_paths": [],
         "content": {},  # a file's text as another client saved it meanwhile
+        "breadcrumb": [{"name": "Workspace", "path": "."}],  # the location every folder's reply carries
     }
     root = "/workspace/" + "long-project-name-" * 5
     names = ["sample.txt", "other.txt", "unreadable.txt", "picture.png", "paper.pdf", "archive.bin", "large.txt"]
@@ -67,7 +68,7 @@ def _files_gateway(page):
             data = {
                 "path": path, "parent_path": ".", "root_path": root,
                 "display_path": root if path == "." else f"{root}/{path}",
-                "breadcrumb": [{"name": "Workspace", "path": "."}], "entries": entries,
+                "breadcrumb": fixture["breadcrumb"], "entries": entries,
             }
             if fixture["hold_navigation"] and path == "docs":
                 fixture["pending_navigation"].append((route, data))
@@ -917,6 +918,74 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     for control in (page.locator("#files-new-file"), page.locator("#files-refresh"), words):
         assert control.evaluate(PRESSABLE), control
     _capture(page, f"files-{engine}-phone-two-rows-rtl")
+
+
+def _crumbs(names):
+    """A location as the gateway writes it (ouroboros/gateway/files.py): the root's name, then one crumb per folder."""
+    return [{"name": name, "path": "/".join(names[1:index + 1]) or "."} for index, name in enumerate(names)]
+
+
+def _files_at(ui, width, height, touch, names=None):
+    """Files at a window's size under a finger or a mouse, on the location `names` when given, its band measured."""
+    page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
+    fixture = _files_gateway(page)
+    if names:
+        fixture["breadcrumb"] = _crumbs(names)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    page.evaluate(FRAMES)
+    return page, fixture
+
+
+def _show_location(page, fixture, names):
+    """The folder's next reply carries the location `names`, shown by Refresh."""
+    fixture["breadcrumb"] = _crumbs(names)
+    page.locator("#files-refresh").click()
+    page.wait_for_function("names => [...document.querySelectorAll('#files-breadcrumb .files-crumb')]"
+                           ".map((el) => el.textContent).join('/') === names.join('/')", arg=names)
+    page.evaluate(FRAMES)
+
+
+# The folder you are in, in the band's location: whether its first and its last letter stand in the part of the strip
+# no fade covers, whether its own box cuts its name, and the strip's travel and offset.
+CURRENT_FOLDER = """() => { const strip = document.querySelector('#files-breadcrumb'), crumb = strip.lastElementChild;
+    const letter = (at) => { const range = document.createRange(); range.setStart(crumb.firstChild, at);
+        range.setEnd(crumb.firstChild, at + 1); return range.getBoundingClientRect(); };
+    const [left, right] = (""" + CLEAR_PART + """)(strip), name = crumb.textContent;
+    const clear = (r) => r.width > 0 && r.left >= left - 0.5 && r.right <= right + 0.5;
+    const [first, last] = [letter(0), letter(name.length - 1)];
+    return {name, first: clear(first), last: clear(last), cut: crumb.scrollWidth > crumb.clientWidth + 0.5,
+            travel: strip.scrollWidth - strip.clientWidth, at: Math.abs(strip.scrollLeft), part: [left, right],
+            letters: [first.left, first.right, last.left, last.right]}; }"""
+# The band's location scrolled to its end, as a swipe would take it.
+LOCATION_END = """() => { const strip = document.querySelector('#files-breadcrumb');
+    strip.scrollLeft = (getComputedStyle(strip).direction === 'rtl' ? -1 : 1) * strip.scrollWidth; }"""
+
+
+def test_the_band_location_keeps_every_folder_name_whole(files_ui):
+    """A phone's band (C-6 review, Neon N3 and Astra A3): each folder keeps its whole name, so a swipe reads any of
+    them, and the location rests on the folder you are in, whole when it fits (the folders above give way first) and,
+    when its name is wider than the strip, with its first letters clear of the start fade and its end fading. A home
+    folder at 320 px (one name, the root's path) and a long folder name at 390 px each read to their last letter at the
+    strip's end; a path of several short folders still rests at the end of the one you are in. The desk's bar keeps its
+    own cap (tests/test_header_question_a_browser.py)."""
+    ui, engine = files_ui, files_ui["engine"]
+    for width, height, names in ((320, 640, ["/Users/jordan-lee"]),
+                                 (390, 844, ["Workspace", "notes", "quarterly-planning-notes-for-the-whole-team"])):
+        page, fixture = _files_at(ui, width, height, True, names)
+        rest = page.evaluate(CURRENT_FOLDER)
+        assert rest["name"] == names[-1] and rest["travel"] > 0 and rest["first"], ("first letters clear at rest", width, rest)
+        _capture(page, f"files-{engine}-band-location-{width}")
+        page.evaluate(LOCATION_END)
+        page.evaluate(FRAMES)
+        end = page.evaluate(CURRENT_FOLDER)
+        assert end["last"] and not end["cut"], ("the last letter whole at the strip's end", width, end)
+    _show_location(page, fixture, ["Workspace", "notes", "drafts", "2026", "plan"])
+    rest = page.evaluate(CURRENT_FOLDER)
+    assert rest["travel"] > 0 and rest["at"] >= rest["travel"] - 1 and rest["first"] and rest["last"], rest
 
 
 SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"

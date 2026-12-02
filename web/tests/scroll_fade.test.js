@@ -102,10 +102,34 @@ test('a two-axis reveal clears the physical RTL edge and keeps padding inside th
         '--scroll-fade-top-clear': '12px', '--scroll-fade-limit': '.25' },
     { direction: 'rtl', overflowX: 'auto', overflowY: 'auto', scrollPaddingRight: '16px', scrollPaddingLeft: '8px' });
     scroller.getBoundingClientRect = () => ({ left: 0, top: 0 });
-    const row = { getBoundingClientRect: () => ({ left: 10, right: 40, top: 20, bottom: 40 }) };
+    // A row within the 21px clear part (60 less 16px of padding, 8px and the 15px fade); a wider one is the next test's.
+    const row = { getBoundingClientRect: () => ({ left: 10, right: 30, top: 20, bottom: 40 }) };
     revealPastFade(scroller, row, { axis: 'both' });
     assert.equal(scroller.scrollLeft, -13, 'at RTL start the left edge needs 15px of fade and 8px of clear padding');
     assert.equal(scroller.scrollTop, 76, '12px reserved top + a quarter of the 48px reading box');
+});
+
+// A phone's band keeps every folder's whole name in the Files location (C-6 review, Neon N3 and Astra A3), so the
+// folder you are in can be wider than the strip: it rests with its first letters clear and its end fading.
+test('sideways, a row wider than the clear part rests with its start clear of the start fade, either direction', () => {
+    const { scroller } = fixture();
+    Object.assign(scroller, { scrollLeft: 0, clientWidth: 120 });
+    const computed = { overflowX: 'auto' };
+    readStyle(scroller, { '--scroll-fade-inline-edge': '16px', '--scroll-fade-limit': '0.333333' }, computed);
+    scroller.getBoundingClientRect = () => ({ left: 0, right: 120 });
+    const rect = { left: 100, right: 350 };  // two folders before it, then 250px of name
+    const folder = { getBoundingClientRect: () => rect };
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, 84, 'its first letters rest where the start fade it now has ends, not its last ones');
+    Object.assign(rect, { left: 150, right: 210 });
+    scroller.scrollLeft = 0;
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, 106, 'a folder that fits still rests whole, short of the end fade');
+    computed.direction = 'rtl';
+    Object.assign(rect, { left: -230, right: 20 });
+    scroller.scrollLeft = 0;
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, -84, 'right to left its start is its right edge, clear of the right fade');
 });
 
 for (const axis of ['x', 'y']) {

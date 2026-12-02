@@ -52,8 +52,14 @@ function revealDelta(scroller, style, bounds, rect, horizontal) {
     const nearPadding = px(horizontal ? style?.scrollPaddingLeft : style?.scrollPaddingTop);
     const farPadding = px(horizontal ? style?.scrollPaddingRight : style?.scrollPaddingBottom);
     // Leave the owner's scroll padding inside the clear part. The mask starts at the border box, not the scrollport.
-    const min = bounds[nearEdge] + border + nearPadding + (near ? Math.max(0, inset + depth - border) : 0);
-    const max = bounds[nearEdge] + border + length - farPadding - (far ? Math.max(0, depth - (maskBox - border - length)) : 0);
+    const nearFade = Math.max(0, inset + depth - border), farFade = Math.max(0, depth - (maskBox - border - length));
+    const first = bounds[nearEdge] + border + nearPadding, last = bounds[nearEdge] + border + length - farPadding;
+    const min = first + (near ? nearFade : 0), max = last - (far ? farFade : 0);
+    // Sideways, a row wider than the clear part (a long folder name) rests with its start clear of the start fade it
+    // has once moved there, its end fading; the strip's own scroll reads the rest.
+    if (horizontal && rect.right - rect.left > max - min) {
+        return rtl ? rect.right - (last - farFade) : rect.left - (first + nearFade);
+    }
     return rect[nearEdge] < min ? rect[nearEdge] - min : Math.max(0, rect[farEdge] - max);
 }
 
