@@ -208,6 +208,18 @@ def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
     return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
 
 
+def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``messages`` with a leading system string this route joined read back as its blocks, by the ranges it recorded
+    (``wire_layout["system_spans"]``), for the affinity key alone: ``_prompt_cache_identity`` names the first
+    non-empty block, as before the join, so the rounds of one review keep one key while the server gets the string."""
+    spans = (target.get("wire_layout") or {}).get("system_spans")
+    content = messages[0].get("content") if messages and isinstance(messages[0], dict) else None
+    if not spans or not isinstance(content, str):
+        return messages
+    blocks = [{"type": "text", "text": content[start:end]} for start, end in spans]
+    return [{**messages[0], "content": blocks}, *messages[1:]]
+
+
 def _bounded_response_metadata_label(value: Any) -> Optional[str]:
     """Return a small printable response label, or omit an unsafe/unknown value."""
     if not isinstance(value, str):
@@ -336,7 +348,7 @@ class _OpenAICompatibleLaneMixin:
             if direct_openai or compatible:
                 cache_identity = self._prompt_cache_identity(
                     str(target.get("usage_model") or resolved_model),
-                    clean_messages,
+                    _joined_blocks_read_back(target, clean_messages),
                 ) or self._explicit_cache_affinity_identity(
                     str(target.get("usage_model") or resolved_model), cache_affinity,
                 )

@@ -227,6 +227,23 @@ def test_the_persons_own_server_marks_a_schema_where_its_system_blocks_left_room
     assert decided == [("list", marked == 2), ("str", marked == 2)]
 
 
+def test_the_persons_own_server_keeps_the_first_blocks_key_across_review_rounds(evidence_root):
+    """The person's own server is sent the system message as one string, and the affinity key still names its first
+    block (``_prompt_cache_identity``, the block read back by its recorded range): two rounds of one review, whose
+    tails differ, share the key, the key the same request has where the blocks go as a list (Astra, Opus; sys-r1)."""
+    from ouroboros.tools.review_multi_model import triad_api_messages
+
+    client, prefix, sent = LLMClient(api_key="unused"), "Stable checklist.\n", []
+    for base_url in ("http://127.0.0.1:8080/v1", "https://gateway.example/v1"):
+        for tail in ("round 1", "round 2"):
+            rows, _bible = triad_api_messages(prefix + tail, len(prefix), "same task", layer="core")
+            kwargs = client._build_remote_kwargs({**_target(), "base_url": base_url}, rows, "high", 64, "auto", None,
+                                                 None, skip_capability_fetch=True)
+            sent.append((type(kwargs["messages"][0]["content"]).__name__, kwargs["prompt_cache_key"]))
+    assert [shape for shape, _key in sent] == ["str", "str", "list", "list"]
+    assert len({key for _shape, key in sent}) == 1
+
+
 def test_the_next_round_extends_the_previous_prefix(evidence_root):
     """Rows before the previous boundary stay byte-identical; that row keeps its text and
     loses only the moved mark, as on the OpenRouter ``anthropic/`` lane."""
