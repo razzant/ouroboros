@@ -34,13 +34,10 @@ from supervisor.update_candidate import (  # noqa: F401
     _MERGE_NEUTRAL_FLAGS, _git_run, _merge_head_sha, _preserve_failed_update_attempt,
     _rev_parse, existing_failed_update_ref, live_unmerged_paths, capture_update_step,
     UpdateTxCorrupt, managed_assisted_marker_check, managed_tests_evidence_covers,
-    record_managed_tests_evidence,
-    record_managed_tests_proof, update_tx_phase, update_tx_phase_or_keep,
-    worktree_snapshot_tree,
-    find_update_stash_sha, restore_stash_with_marker, restore_update_stash,
-    stash_local_changes_for_update, lookup_update_stash, stash_recovery_command,
-    destructive_apply_guard, project_version_carriers,
-    quarantine_corrupt_update_tx_marker, StashRestoreResult,
+    record_managed_tests_evidence, record_managed_tests_proof, update_tx_phase, update_tx_phase_or_keep,
+    worktree_snapshot_tree, find_update_stash_sha, restore_stash_with_marker, restore_update_stash,
+    stash_local_changes_for_update, lookup_update_stash, stash_recovery_command, handoff_note, recorded_notice_facts,
+    destructive_apply_guard, project_version_carriers, quarantine_corrupt_update_tx_marker, StashRestoreResult,
     RESOLVER_POOL, ensure_assisted_resolver_ready, refuse_unready_boot_resolver, resolver_slot_owed,
 )
 # The planner, the clean-plan commit builder and the live materializer — the
@@ -622,8 +619,7 @@ def _finish_rollback(
         return False, result.note
     from supervisor.git_ops_reset import _record_checkout_facts
 
-    # The next bootstrap preserves the handoff instead of checking out again.
-    # Publish the verified checkout through the same owner as ordinary reset.
+    # The next bootstrap preserves the handoff, so the same owner as ordinary reset publishes the verified checkout.
     _record_checkout_facts({"current_branch": branch, "current_sha": pre})
     stash_note = result.note
     # Keep the resolver's immutable release identity if a same-process handoff
@@ -651,12 +647,13 @@ def _finish_rollback(
     ):
         return False, "rollback completed but its recovery event could not be saved; " + stash_note
     if not reopen_writer_admission:
-        # The effect and its evidence are complete. Old readers know this phase
-        # means ONLY unlink, and their bootstrap refuses to reset over it. Keep
-        # the truthful legacy success flag/OID, never forge success for a handoff.
+        # The effect and its evidence are complete. Old readers know this phase means ONLY unlink, and their bootstrap
+        # refuses to reset over it. Keep the truthful legacy success flag/OID, never forge success. Every reader shows
+        # the detail as it is, so it names the copy; a reader of the typed outcome alone gives the command (#4070).
         handoff = {key: value for key, value in tx.items() if key != "stash_restore"}
-        handoff.update(phase=MARKER_CLEANUP_RETRY_PHASE,
-                       gate_blocked_reason="rollback_restart_pending", gate_blocked_detail=stash_note)
+        handoff.update(phase=MARKER_CLEANUP_RETRY_PHASE, gate_blocked_reason="rollback_restart_pending",
+                       gate_blocked_detail=handoff_note(stash_note, str(tx.get("stash_sha") or "")),
+                       **({"stash_restore_status": result.status} if stash_note else {}))
         try:
             write_update_tx(handoff)
         except Exception:
@@ -1453,11 +1450,11 @@ def _recover_replace_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dict
 
 
 def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
-    """The owner's row for a boot finalization that left a note: one phrase chosen from the outcome its branch observed
-    (a deferred rollback has only recorded its switch) and from its stash restore's verified status, with the note
-    (Git's facts) as the notice's details. A kept stash (Q1=C) adds the step and, as the one-line instruction, the exact
-    command; an ``incomplete`` restore stays the next start's to finish, so it sends nobody to Git by hand."""
-    from ouroboros.host_notice import fields
+    """The owner's row for a boot finalization that left a note: one phrase from the outcome its branch observed (a
+    deferred rollback has only recorded its switch) and its stash restore's verified status, the note (Git's facts) as
+    details. A kept stash (Q1=C) adds the step and its exact command as the one-line instruction; neither an
+    ``incomplete`` restore (the next start finishes it) nor a rollback's ``unconfirmed`` one sends anybody to Git."""
+    from ouroboros.host_notice import fields, notice_line, with_instruction
 
     outcome = str((result.get("observed") or {}).get("outcome") or "")
     if result.get("rollback_deferred") is True:
@@ -1472,22 +1469,25 @@ def boot_outcome_notice(result: Dict[str, Any]) -> Dict[str, Any]:
         lead, code = "The last update did not finish cleanly", "managed_update_unfinished"
     status = str(result.get("stash_restore_status") or "")
     tail = {"restored": ", and your local changes were put back.", "": ".", "not_needed": ".",
-            "preserved": "; Git kept your local changes aside, so they are not lost."}.get(
-        status, "; your local changes have not been put back yet.")
+            "preserved": "; Git kept your local changes aside, so they are not lost.",
+            "unconfirmed": "; whether your local changes were put back is not confirmed, so check the current files."
+            }.get(status, "; your local changes have not been put back yet.")
     command = str(result.get("stash_command") or "") if status == "preserved" else ""
     step = ("inspect_then_restore_kept_changes" if result.get("stash_interrupted") else "restore_kept_changes") if command else ""
-    return {"text": lead + tail, "progress_meta": fields(code, step=step, details=str(result.get("stash_note") or ""),
-                                                         instruction=command)}
+    said = fields(code, step=step, details=str(result.get("stash_note") or ""), instruction=command)
+    row = {"text": lead + tail, "progress_meta": said}
+    if command and result.get("rolled_back") is True and not (_g.REPO_DIR / "ouroboros" / "host_notice.py").is_file():
+        row["log_text"] = with_instruction(said, notice_line({**row, **said}, ""))  # the restored window shows stored words alone
+    return row
 
 
 def finalize_managed_update_on_boot(supervisor_ready: bool = True) -> Dict[str, Any]:
     """Finish boot recovery under one update lock, never raising.
 
-    Every completed boot rollback retains custody for one re-exec: HEAD may
-    equal pre_update_sha while imported files came from an assisted merge.
-    The restored generation clears the existing handoff without another reset.
-    Explicit ``observed`` facts name that branch's transaction and expected served commit;
-    they are presentation, never read by recovery.
+    Every completed boot rollback retains custody for one re-exec: HEAD may equal pre_update_sha while imported files
+    came from an assisted merge. The restored generation clears the existing handoff without another reset. Explicit
+    ``observed`` facts name that branch's transaction and expected served commit, a made rollback's facts of the local
+    changes come from its handoff (a recorded switch saved none); they are presentation, never read by recovery.
     """
     lock_fh = None
     try:
@@ -1495,7 +1495,8 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True) -> Dict[str, 
             lock_fh = acquire_update_lock()
         except RuntimeError:
             return {"finalized": False, "reason": "update lock held by an active apply"}
-        return _finalize_managed_update_locked(supervisor_ready)
+        result = _finalize_managed_update_locked(supervisor_ready)
+        return {**result, **recorded_notice_facts(read_update_tx())} if result.get("rolled_back") is True else result
     except Exception:
         _g.log.warning("finalize_managed_update_on_boot failed", exc_info=True)
         return {"finalized": False, "error": "exception"}
@@ -1577,9 +1578,8 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
         return _rollback_incomplete(tx, _recover_assisted_on_boot(tx, supervisor_ready))
     abandoned_replace = tx.get("gate_blocked_reason") == _ABANDON_INTENT_CLEANUP  # its intent may remain
     if phase == MARKER_CLEANUP_RETRY_PHASE or (phase == GATE_BLOCKED_PHASE and abandoned_replace):
-        # This includes completed rollback crossing a process restart and a replace abandoned before
-        # its tree (gate_blocked when 7.7 recorded it): bootstrap kept the files, so ONLY unlink
-        # (that replace's intent first), never reset/reapply.
+        # This includes completed rollback crossing a process restart and a replace abandoned before its tree (gate_blocked
+        # when 7.7 recorded it): bootstrap kept the files, so ONLY unlink (that replace's intent first), never reset/reapply.
         stash_note = (str(tx.get("gate_blocked_detail") or "")
                       if tx.get("gate_blocked_reason") == "rollback_restart_pending" else "")
         cleared = clear_update_tx() if not abandoned_replace or _g._clear_update_intent() else False
@@ -1588,7 +1588,7 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
                              "reason": str(tx.get("gate_blocked_reason") or ""), "stash_note": stash_note})
             # Only a completed rollback's handoff means this restored process is the previous version.
             return {"finalized": True, "reason": "marker cleanup retried",
-                    **({"stash_note": stash_note} if stash_note else {}),
+                    **({"stash_note": stash_note, **recorded_notice_facts(tx)} if stash_note else {}),
                     **_cleanup_observed(tx)}
         return {"finalized": False,
                 "reason": "bootstrap transition busy; marker cleanup deferred" if cleared is None

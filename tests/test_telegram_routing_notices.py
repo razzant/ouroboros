@@ -10,104 +10,18 @@ here only when it says the ACK carried it; nothing is deduplicated by text or by
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import threading
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
-from tests.test_telegram_format_parity import _load_skill
-
-# The shared native-skill loader replaces its package entries in sys.modules.
-
-ASK = "Добавь в экспорт оглавление"
-
-
-class Api:
-    def __init__(self, state_dir, data_dir):
-        self.state_dir, self.data_dir, self.logs = state_dir, data_dir, []
-
-    def get_state_dir(self):
-        return str(self.state_dir)
-
-    def get_runtime_info(self):
-        return {"data_dir": str(self.data_dir)}
-
-    def get_settings(self, _keys):
-        return {"TELEGRAM_BOT_TOKEN": "test-token"}
-
-    def log(self, level, message):
-        self.logs.append((level, message))
+from tests._telegram_phone import telegram_phone
 
 
 @pytest.fixture
 def phone(tmp_path, monkeypatch):
-    """The owner's Telegram chat 42 behind the real bus; ``calls`` holds every Bot API request."""
-    from ouroboros.event_bus import CHAT_OUTBOUND
-    from ouroboros.utils import append_jsonl
-    from supervisor import message_bus, queue
-
-    plugin, transport = _load_skill()
-    data, skill = tmp_path / "data", tmp_path / "skill"
-    data.mkdir()
-    skill.mkdir()
-    (skill / "settings.json").write_text(json.dumps({"TELEGRAM_CHAT_ID": "42"}), encoding="utf-8")
-    api = Api(skill, data)
-    calls = []
-
-    class Wire:
-        def __init__(self, **_kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            pass
-
-        async def post(self, url, *, data, files):
-            calls.append((url.rsplit("/", 1)[-1], dict(data or {})))
-            return httpx.Response(200, json={"ok": True, "result": {"message_id": 100 + len(calls)}})
-
-    monkeypatch.setattr(transport.httpx, "AsyncClient", Wire)
-    handle = plugin._make_outbound(api)
-    frames = []
-
-    def publish(topic, event):
-        if topic == CHAT_OUTBOUND:
-            asyncio.run(handle(dict(event)))
-
-    bridge = message_bus.LocalChatBridge({})
-    bridge._broadcast_fn = frames.append
-    for name, value in (("DATA_DIR", data), ("get_bridge", lambda: bridge),
-                        ("load_state", lambda: {"owner_id": 42}), ("publish_event", publish)):
-        monkeypatch.setattr(message_bus, name, value)
-    for name, value in (("DRIVE_ROOT", str(data)), ("RUNNING", {}), ("PENDING", []),
-                        ("ADMISSION_RESERVATIONS", {}), ("ACCEPTANCE_FENCES", {})):
-        monkeypatch.setattr(queue, name, value)
-    ctx = SimpleNamespace(DRIVE_ROOT=data, RUNNING={}, PENDING=[], bridge=bridge, append_jsonl=append_jsonl,
-                          send_with_budget=message_bus.send_with_budget, persist_queue_snapshot=lambda **_kw: None)
-    state = sys.modules[plugin.__package__ + ".lib.telegram_state"]
-
-    def owner(mid, text=ASK, *, accept=True):
-        """One owner message of this Telegram chat, through the bridge's map and the real ingress."""
-        message = {"message_id": mid, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": text}
-        state._owner_message_seen(api, "", 42, mid)
-        fields = state._owner_ingress_fields(api, "", 42, message, mid)
-        if not accept:
-            return fields
-        receiver = SimpleNamespace(enqueue_local_message=lambda *_a, **_k: None)
-        row, _ = message_bus.accept_local_message(receiver, data, text, chat_id=42, user_id=42,
-                                                  source="skill:telegram", **fields)
-        return row
-
-    return SimpleNamespace(
-        plugin=plugin, api=api, ctx=ctx, bridge=bridge, data=data, calls=calls, frames=frames, owner=owner,
-        sent=lambda: [data for method, data in calls if method == "sendMessage"],
-        acks=lambda: [f for f in frames if f.get("type") == "message_annotation"],
-        rows=lambda: [f for f in frames if f.get("type") == "chat" and f.get("role") == "system"])
+    return telegram_phone(tmp_path, monkeypatch)
 
 
 def _live(task_id="t1", **fields):

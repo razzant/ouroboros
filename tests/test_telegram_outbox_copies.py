@@ -328,6 +328,47 @@ def test_content_that_waits_while_its_filter_changes_ends_superseded_and_keeps_i
     _run(scenario)
 
 
+@pytest.mark.parametrize("saved_by", ["this_bridge", "older_bridge"])
+def test_a_child_incident_held_for_an_unknown_root_ends_as_its_saved_decision_says(tmp_path, monkeypatch, saved_by):
+    """#4400: two helper incidents wait behind a message while the settings cannot be read, so each decision fails
+    before its root check and its record says so (``delivery_accepted`` false); one's words are in the app (home), the
+    other's only copy is the saved event. After the restart the root's outcome is gone: held now, neither is sent, and
+    neither leaves a Delivery issue or a kept copy, since nothing was accepted. Records an older bridge saved say
+    nothing of a choice: not sent either, they end superseded as content that bridge accepted, the only copy kept."""
+    data = tmp_path / "data"
+
+    async def scenario():
+        produce = _Producer(monkeypatch, data)
+        topic, homed = produce.reply("The helper failed: its tests did not start.")
+        child = {"delegation_role": "subagent", "root_task_id": "root-one", "system_type": "terminal_incident",
+                 "role": "system"}
+        events = [{**homed, **child}, {**child, "text": "A helper failed; no row holds it.", "chat_id": 1, "transport": {}}]
+        bridge = _bridge(data, _closed_base())  # no result is stored for the root: its outcome is gone
+        await bridge.publish("chat.outbound", {"text": "First, Telegram unreachable.", "chat_id": 1, "transport": {}})
+        (bridge.state / "settings.json").write_text("{", encoding="utf-8")
+        for event in events:
+            await bridge.publish(topic, event)
+        incidents = bridge.records()[1:]
+        assert [(r["copy"], r["delivery_accepted"]) for r in incidents] == [("home", False), ("only", False)]
+        if saved_by == "older_bridge":
+            for record in incidents:
+                path = bridge.state / "outbox" / f"{record['id']}.json"
+                path.write_text(json.dumps({k: v for k, v in record.items() if k != "delivery_accepted"}),
+                                encoding="utf-8")
+        async with _Origin() as origin:
+            again = _bridge(data, origin.base)
+            await again.drain()
+        assert [form["text"] for form in origin.sent()] == ["First, Telegram unreachable."]
+        ended = [(r["state"], bool(r.get("held")), r["copy"]) for r in again.records()]
+        if saved_by == "this_bridge":
+            assert ended == [] and _not_delivered(again) == "No recent delivery issues."
+            assert not list((again.state / "outbox").glob("*.event.json"))
+        else:
+            assert ended == [("superseded", False, "home"), ("superseded", True, "only")]
+        await again.stop()
+    _run(scenario)
+
+
 def test_what_a_filter_holds_back_as_published_is_never_saved_nor_waits_for_a_token(tmp_path, monkeypatch):
     """Negative control: a photo the mirror mode filters as it is published leaves nothing, whether the queue is free
     or waits (its handler's first filter drops it before anything is saved), and never waits for a bot token; one

@@ -26,7 +26,7 @@ from supervisor.terminal_delivery import (
     register_pending_delivery,
     replay_pending_deliveries,
 )
-from tests._store_shared import seed_result
+from tests._store_shared import delete_result, seed_result, unreadable_result
 
 
 RAW = "RAW INTERMEDIATE OUTPUT " * 40
@@ -263,19 +263,26 @@ def test_a_host_notice_beside_a_salvaged_child_answer_yields_no_second_row(tmp_p
     assert notice not in receipt["text"]
 
 
-def test_telegram_holds_a_child_row_only_while_its_root_is_unfinished(tmp_path):
+def test_telegram_holds_a_child_row_only_while_its_root_is_unfinished(tmp_path, monkeypatch):
     """The bot has no cards: a child's card row waits for its root, a root's does not.
 
     Both directions matter. The hold must fire for a child under a live root and
     stay quiet for the root's own placed row, which is an ordinary progress note
-    there and follows the owner's progress toggle.
+    there and follows the owner's progress toggle. A root whose post-task synthesis
+    is open is live, whatever its status, unless it was cancelled (the window's own
+    criterion); its record was read, so an accepted incident waits for it too. A root
+    whose status is not positively readable leaves the row undecided: a fresh incident
+    stays on its card, while an incident the outbox already accepted keeps its place.
     """
+    import sys
+
     from tests.test_telegram_health_tasks import _api_with_data, _load_plugin
 
     held = _load_plugin()._child_row_held_for_root
     api, data = _api_with_data(tmp_path)
+    journal = sys.modules["tg_ht_test.lib.telegram_state"].OUTBOUND_JOURNAL
     child = {"delegation_role": "subagent", "root_task_id": "root-one", "card_row": "timeline"}
-    assert held(api, child), "an unreadable root counts as unfinished"
+    assert held(api, child), "a root with no stored result counts as unfinished"
     assert held(api, {**child, "card_row": "", "system_type": "terminal_incident"})
     seed_result(data, "root-one", {"status": "running"})
     assert held(api, child)
@@ -283,3 +290,39 @@ def test_telegram_holds_a_child_row_only_while_its_root_is_unfinished(tmp_path):
     assert not held(api, child)
     assert not held(api, {"card_row": "timeline", "is_progress": True}), "a root's own row is never held"
     assert not held(api, {**child, "card_row": ""}), "an ordinary child message is not a card row"
+
+    class _Accepted:
+        delivery_accepted = True
+
+    class _Deciding:
+        delivery_accepted = False
+
+    def held_by(run):
+        token = journal.set(run)
+        try:
+            return held(api, child)
+        finally:
+            journal.reset(token)
+
+    for status, synthesis, waits in (("completed", "pending_once", True), ("failed", "running", True),
+                                     ("completed", "paused", True), ("cancelled", "running", False),
+                                     ("completed", "completed", False), ("failed", "degraded", False)):
+        seed_result(data, "root-one", {"status": status, "root_phase_checkpoint": {"post_task_synthesis": synthesis}})
+        assert (held(api, child), held_by(_Accepted())) == (waits, waits), (status, synthesis)
+
+    # The store cannot be read: the row is undecided, not sent early and not cancelled.
+    seed_result(data, "root-one", {"status": "completed"})
+    with monkeypatch.context() as patch:
+        unreadable_result(patch, "root-one")
+        assert held(api, child), "an unreadable root leaves a fresh incident undecided"
+        assert not held_by(_Accepted()), "an accepted incident keeps its place"
+    assert not held(api, child)
+
+    # The root's stored outcome is gone (a read that finds nothing): the same
+    # undecided state, and the same acceptance that keeps a promised incident.
+    assert delete_result(data, "root-one")
+    assert held(api, child), "a root whose outcome is gone leaves a fresh incident undecided"
+    assert not held_by(_Accepted()), "an accepted incident keeps its place"
+    # A run that is still the operation's own decision has accepted nothing,
+    # even though its custody already lies on disk.
+    assert held_by(_Deciding()), "a record before the attempt does not release a fresh incident"

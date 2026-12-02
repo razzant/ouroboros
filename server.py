@@ -927,6 +927,7 @@ def _wait_for_supervisor_update_finalize() -> bool:
 def _boot_managed_update_tasks() -> None:
     """Finalize a pending update, restart after rollback, then refresh its feed."""
     try:
+        from ouroboros import event_bus
         from ouroboros.gateway.update_progress import observe_boot
         from supervisor.git_ops import advance_recovery_point, compute_managed_update_status
         from supervisor.update_merge import active_update_tx, boot_outcome_notice, finalize_managed_update_on_boot
@@ -939,7 +940,8 @@ def _boot_managed_update_tasks() -> None:
         # ready generation even when the supervisor thread survived it: the adoption
         # of a tree that does not import is returned, not finalized.
         body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=ready and _bootstrap_ok is True)
-        stash_note = str(result.get("stash_note") or "")
+        stash_note, held = str(result.get("stash_note") or ""), []
+        restarts = result.get("rolled_back") is True and bool(active_update_tx())
         if stash_note:
             # Q1=C disclosure contract: a stash restore that conflicted keeps the
             # entry and the OWNER must see the exact recovery command, not only
@@ -949,15 +951,19 @@ def _boot_managed_update_tasks() -> None:
                 from supervisor.state import load_state as _load_state
 
                 owner_chat = int((_load_state() or {}).get("owner_chat_id") or 0)
-                if owner_chat:
-                    send_with_budget(owner_chat, **boot_outcome_notice(result), role="system", system_type="managed_update_notice")
+                if owner_chat:  # a rollback already made restarts now: a subscriber that holds saves it for its next load
+                    with event_bus.held_deliveries(restarts and not result.get("rollback_deferred")) as held:
+                        send_with_budget(owner_chat, **boot_outcome_notice(result), role="system", system_type="managed_update_notice")
             except Exception:
                 log.debug("stash note owner notification failed", exc_info=True)
-        if result.get("rolled_back") is True and active_update_tx():
+        if restarts:
             # Completed restore custody survives re-exec; the restored generation
             # clears it without another checkout or restart.
             from supervisor.workers import close_repo_writer_admission
 
+            # Bounded, ended by Panic, never a send: only the subscribers' own saves of that notice, which outlive us.
+            if held and not event_bus.held_before_sending(held, 5, stop=panic_termination_requested):
+                log.info("rollback notice not confirmed saved by every subscriber before the restart")
             close_repo_writer_admission("managed_update:rollback_restart")
             _request_restart_exit()
             return

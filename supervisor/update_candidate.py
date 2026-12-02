@@ -14,6 +14,7 @@ Depends on ``git_ops`` via the module object (``_g.X``) so monkeypatched
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass, field
@@ -492,14 +493,9 @@ def update_tx_phase_or_keep(base_tx: Dict[str, Any], patch: Dict[str, Any]) -> D
         from supervisor.update_merge import _log_supervisor
 
         _g.log.error("managed update tx phase write skipped: %s", exc)
-        _log_supervisor({
-            "type": "managed_update_tx_phase_write_skipped_corrupt",
-            "patch_keys": sorted(str(key) for key in patch),
-            "error": str(exc),
-        })
-        merged = dict(base_tx)
-        merged.update(patch)
-        return merged
+        _log_supervisor({"type": "managed_update_tx_phase_write_skipped_corrupt",
+                         "patch_keys": sorted(str(key) for key in patch), "error": str(exc)})
+        return {**base_tx, **patch}
 
 
 def managed_tests_evidence_covers(committed_tree: str) -> bool:
@@ -546,33 +542,26 @@ def stash_local_changes_for_update(attempt_id: str) -> Tuple[str, str, str]:
     "lookup_unknown" means the entry EXISTS but could not be listed — callers
     must keep their durable pointers for a later retry."""
     marker = f"managed-update-{attempt_id}"
-    rc, _out, error = _g.git_capture(
-        ["git", "stash", "push", "--include-untracked", "-m", marker]
-    )
+    rc, _out, error = _g.git_capture(["git", "stash", "push", "--include-untracked", "-m", marker])
     if rc != 0:
         return "push_failed", "", error or "git stash push failed"
     ok_l, sha, lookup_error = lookup_update_stash(attempt_id)
-    if not ok_l:
-        # The push succeeded but the entry cannot be listed: the entry EXISTS
-        # somewhere — the caller must KEEP its durable tx pointer so boot can
-        # retry the lookup, never clear it as if nothing was stashed.
+    if not ok_l:  # the entry exists: the caller keeps its pointer, never "nothing was stashed"
         return "lookup_unknown", "", (
             "git stash list failed after a successful push; the entry named "
             f"{marker} exists — recovery retries on the next boot — "
             + (lookup_error or "unreadable stash")
         )
-    if sha:
-        return "ok", sha, ""
-    # "No local changes to save" — the worktree raced clean; nothing to restore
+    # An empty sha is "No local changes to save": the worktree raced clean, nothing to restore
     # later. The caller fail-closes if the tree still reports dirty.
-    return "ok", "", ""
+    return "ok", sha, ""
 
 
 @dataclass(frozen=True)
 class StashRestoreResult:
     """Effect, not a success-shaped note: only complete outcomes may clear a tx."""
 
-    status: Literal["not_needed", "restored", "preserved", "incomplete"]
+    status: Literal["not_needed", "restored", "preserved", "unconfirmed", "incomplete"]
     note: str = ""
     evidence: Dict[str, Any] = field(default_factory=dict)
 
@@ -586,32 +575,72 @@ def stash_recovery_command(stash_sha: str) -> str:
     return f"git stash apply {stash_sha}"
 
 
-def _stash_recovery_note(stash_sha: str) -> str:
-    return (f"the original local changes remain in stash {stash_sha[:12]} "
-            "and current files should be inspected before "
-            f"recovering with `{stash_recovery_command(stash_sha)}`")
+def _stash_recovery_note(stash_sha: str, offer: bool = True) -> str:
+    command = f" and current files should be inspected before recovering with `{stash_recovery_command(stash_sha)}`"
+    return f"the original local changes remain in stash {stash_sha[:12]}" + (command if offer else ", which is kept")
 
 
-def restore_update_stash(
-    stash_sha: str, context: str = "", *, before_cleanup=None,
-) -> StashRestoreResult:
+def handoff_note(note: str, stash_sha: str) -> str:
+    """``note`` with the kept copy named and its command not offered, for a reader that shows the note as it is."""
+    return note.replace(_stash_recovery_note(stash_sha), _stash_recovery_note(stash_sha, offer=False))
+
+
+def recorded_notice_facts(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The rollback row's facts from its restart handoff; ``{}`` for an unapplied update or one that records none."""
+    status = "" if record.get("rollback_outcome") == "not_applied" else str(record.get("stash_restore_status") or "")
+    sha = "" if record.get("stash_interrupted") else str(record.get("stash_sha") or "")  # cut or SHA-less: no command
+    command = {"stash_command": stash_recovery_command(sha)} if status == "preserved" and sha else {}
+    return {"stash_restore_status": status, **command} if status else {}
+
+
+def _stash_files_in_tree(stash_sha: str) -> Optional[set[bytes]]:
+    """The stash's untracked-part files the tree holds now, ignored or not; ``None`` when Git or the OS cannot say."""
+    rc, line, _e = _g.git_capture(["git", "rev-list", "--no-walk", "--parents", stash_sha])
+    if rc != 0 or (ids := line.split())[:1] != [stash_sha]:  # a refusal is never "no untracked part"
+        return None
+    if len(ids) < 4:  # the commit and its parents: a stash records the third one only for untracked files
+        return set()
+    root = _g.current_repo_dir()
+    rc, names, _e = _g._run_git_process_bounded(["git", "ls-tree", "-r", "-z", "--name-only", ids[3]], cwd=root,
+                                                timeout=_GIT_RUN_TIMEOUT_SEC, env=_g.host_git_env(), text=False)
+    if rc != 0 or not isinstance(names, bytes):
+        return None
+    present = set()
+    for name in filter(None, names.split(b"\0")):
+        try:
+            os.lstat(os.path.join(os.fsencode(root), name))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:  # denied, too long, I/O: unknown, never absent
+            return None
+        present.add(name)
+    return present
+
+
+def _returned_stash_paths(before: set[bytes], after: set[bytes]) -> List[str]:
+    # Escape literal backslashes so a journal reader can distinguish them from escapes for non-UTF-8 bytes.
+    return [name.replace(b"\\", b"\\\\").decode("utf-8", "backslashreplace") for name in sorted(after - before)]
+
+
+def restore_update_stash(stash_sha: str, context: str = "", *, before_cleanup=None) -> StashRestoreResult:
     """Apply the exact stash object; NEVER automatically drop an update stash.
 
-    Transaction callers record intent before entering here and retain diagnostics
-    through ``before_cleanup`` before resetting a failed partial apply. Cleanup is
-    allowed only after a clean starting tree and is itself verified. A missing list
-    entry says nothing about restoration: the exact object is the carrier.
+    Transaction callers record intent before entering here and retain diagnostics through ``before_cleanup`` before
+    resetting a failed partial apply. Cleanup is allowed only after a clean starting tree and is itself verified; what
+    Git ignores stays, and is ``returned``. A missing list entry says nothing: the exact object is the carrier.
     """
     if not stash_sha:
         return StashRestoreResult("not_needed")
     if _rev_parse(stash_sha) != stash_sha:
         return StashRestoreResult("incomplete", f"could not verify update stash {stash_sha}")
-    recovery = _stash_recovery_note(stash_sha)
+    rollback = context.startswith("rollback")  # offers the command only of a copy proven kept whole (#4070)
+    recovery, kept = _stash_recovery_note(stash_sha), _stash_recovery_note(stash_sha, offer=not rollback)
     rc_s, dirty, status_error = _g.git_capture(["git", "status", "--porcelain"])
     if rc_s != 0:
-        return StashRestoreResult("incomplete", f"could not inspect current files: {status_error}; {recovery}")
-    if dirty:
+        return StashRestoreResult("incomplete", f"could not inspect current files: {status_error}; {kept}")
+    if dirty:  # nothing was applied: the copy is whole
         return StashRestoreResult("preserved", f"local changes are present, so the stash was NOT auto-applied; {recovery}")
+    before = _stash_files_in_tree(stash_sha) if rollback else None
     rc, stdout, stderr = _g.git_capture(["git", "stash", "apply", stash_sha])
     evidence = {"apply_returncode": rc, "stdout": stdout, "stderr": stderr}
     if rc == 0:
@@ -619,20 +648,18 @@ def restore_update_stash(
     conflicts = live_unmerged_paths()
     evidence["conflict_paths"] = conflicts
     if conflicts:
-        import json
-
         problem = "conflicting paths: " + ", ".join(json.dumps(path, ensure_ascii=False) for path in conflicts)
     elif conflicts is None:
         problem = "git stash apply failed; the conflict inventory could not be read"
     else:
         problem = "git stash apply failed without tracked conflicts (untracked collisions are not in that inventory)"
     diagnostics = "\n".join(part for part in (stdout, stderr) if part)
-    note = f"{problem}; {recovery}" + (f"\nGit diagnostics:\n{diagnostics}" if diagnostics else "")
+    detail = f"\nGit diagnostics:\n{diagnostics}" if diagnostics else ""
+    note = f"{problem}; {kept}{detail}"
     if before_cleanup is not None:
         before_cleanup({"status": "cleanup_pending", "note": note, **evidence})
     cleanup = {}
-    for name, cmd in (("reset", ["git", "reset", "--hard", "HEAD"]),
-                      ("clean", ["git", "clean", "-fd"])):
+    for name, cmd in (("reset", ["git", "reset", "--hard", "HEAD"]), ("clean", ["git", "clean", "-fd"])):
         code, out, err = _g.git_capture(cmd)
         cleanup[name] = {"returncode": code, "stdout": out, "stderr": err}
         if code != 0:
@@ -642,6 +669,13 @@ def restore_update_stash(
     evidence["cleanup"] = {**cleanup, "verified_clean": rc_s == 0 and not dirty}
     if rc_s != 0 or dirty:
         return StashRestoreResult("incomplete", f"{note}\nPartial-apply cleanup was not verified: {status_error or dirty}", evidence)
+    if rollback:  # nothing back: the copy is whole and its command offered; otherwise what is back is named
+        now = _stash_files_in_tree(stash_sha) if before is not None else None
+        back = _returned_stash_paths(before, now) if before is not None and now is not None else None
+        evidence["returned"] = back
+        note = f"{problem}; {recovery}{detail}" if back == [] else note + (
+            "\nWhether files that Git ignores came back could not be listed" if back is None
+            else f"\nFiles that Git ignores came back and stay in place ({len(back)}): {back[:20]}")
     return StashRestoreResult("preserved", note, evidence)
 
 
@@ -658,7 +692,7 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
     from supervisor import update_merge as _um
 
     stash_sha = str(tx.get("stash_sha") or "")
-    record = tx.get("stash_restore") or {}
+    record, rollback = tx.get("stash_restore") or {}, context.startswith("rollback")
     if not stash_sha:
         return StashRestoreResult("not_needed")
     if not record and tx.get("stash_restored"):
@@ -677,12 +711,10 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
         elif record:
             if _rev_parse(stash_sha) != stash_sha:
                 return StashRestoreResult("incomplete", f"interrupted restore: could not verify stash {stash_sha}")
-            result = StashRestoreResult(
-                "preserved", "the automatic restore was interrupted; its result is unconfirmed and current files were left unchanged; "
-                + _stash_recovery_note(stash_sha)
-                + ("\n" + record["note"] if record.get("note") else ""),
-                {"interrupted": record},
-            )
+            note = ("the automatic restore was interrupted; its result is unconfirmed and current files were left unchanged; "
+                    + _stash_recovery_note(stash_sha) + ("\n" + record["note"] if record.get("note") else ""))
+            # A rollback's record, as an earlier start or release saved it, never keeps the command (#4070).
+            result = StashRestoreResult("preserved", handoff_note(note, stash_sha) if rollback else note, {"interrupted": record})
             persist({"status": result.status, "note": result.note, "evidence": result.evidence})
         elif (_g._git_dir() / "index.lock").exists():
             # `git stash apply` needs that lock: starting now would only spend this one-shot
@@ -703,10 +735,14 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
             persist({"status": result.status, "note": result.note, "evidence": result.evidence})
     except Exception as exc:
         _g.log.warning("update stash recovery could not be recorded", exc_info=True)
-        return StashRestoreResult(
+        result = StashRestoreResult(
             "incomplete", f"automatic stash recovery remains unconfirmed ({type(exc).__name__}: {exc}); "
-            "current files must not be reset or re-applied; " + _stash_recovery_note(stash_sha),
+            "current files must not be reset or re-applied; " + _stash_recovery_note(stash_sha, offer=not rollback),
         )
+    seen = result.evidence  # a rollback's note offers the command only of a stash proven kept whole (#4070)
+    whole = not seen.get("interrupted") and ("apply_returncode" not in seen or seen.get("returned") == [])
+    if rollback and result.status != "restored" and not (result.status == "preserved" and whole):
+        result = StashRestoreResult("unconfirmed" if result.complete else "incomplete", handoff_note(result.note, stash_sha), seen)
     if not result.complete:
         return result
     event = {"type": "managed_update_stash_restored" if result.status == "restored" else "managed_update_stash_restore_failed",

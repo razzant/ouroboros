@@ -634,14 +634,67 @@ def _mirror_progress_enabled(settings: Dict[str, Any]) -> bool:
     return raw in ("on", "true", "1", "yes")
 
 
+def _rollback_notice(event: Dict[str, Any]) -> bool:
+    """Whether ``event`` is the rollback notice (``managed_update_rolled_back``), the one row #4070 changes."""
+    notice = event.get("notice") if isinstance(event, dict) else None
+    return isinstance(notice, dict) and notice.get("code") == "managed_update_rolled_back"
+
+
+def _phone_notice(settings: Dict[str, Any], event: Dict[str, Any], *, queued: bool = False) -> Dict[str, Any]:
+    """The row this chat gets: the rollback notice's command (a kept stash's Git command and the step that sends the
+    owner to it) goes only to the paired chat that mirrors everything (#4070); a quiet mirror (``telegram_only``) or a
+    chat nobody paired gets that notice's phrase alone, without its details (Git's note may name the command), and the
+    window keeps all of it. ``queued``, the copy the outbox saves for a later run (an older bridge after a rollback
+    among them; 7.11 sends ``text``, later ones the line and instruction): for that full mirror, its line and command
+    as its text and no conversation binding, so a run that finds the mirror quiet or unpaired by then does not send it
+    (``_target_chat``). Every other row goes as before."""
+    if not _rollback_notice(event):
+        return event
+    notice = event["notice"]
+    if str(settings.get("TELEGRAM_MIRROR_MODE") or "all").strip().lower() == "all" and str(
+            settings.get("TELEGRAM_CHAT_ID") or "").strip():
+        line, instruction = str(notice.get("line") or "").strip(), str(notice.get("instruction") or "").strip()
+        if not (queued and instruction):
+            return event
+        return {**event, "transport": {}, "text": f"{line}\n\n{instruction}" if line else event.get("text")}
+    kept = {key: value for key, value in notice.items() if key != "details"}
+    return {**event, "notice": {**kept, "step": "", "instruction": "", "line": str(notice.get("phrase") or "")}}
+
+
+def _phone_admission(api, outbound):
+    """The outbound subscriber's entry (``outbound``: lib/telegram_outbox.py's handler): a rollback notice enters the
+    journal only as ``_phone_notice`` queues it for this chat, unreadable settings giving the phrase alone; a copy, the
+    published event never changes. It ``holds_before_sending``: before a restart the host hands the notice over with
+    ``hold`` (``event_bus.held_deliveries``) and waits for ``outbound`` to say it is saved for the next load."""
+    async def admit(event, hold=False):
+        if _rollback_notice(event):
+            try:
+                settings = _load_settings(api)
+            except Exception:  # unknown settings never widen what this chat gets
+                settings = {}
+            event = _phone_notice(settings if isinstance(settings, dict) else {}, event, queued=True)
+        return await outbound(event, hold=hold)
+    admit.holds_before_sending = True
+    return admit
+
+
 def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
     """Whether a child's card-internal host row stays out of this chat for now.
 
     The web renders such a row inside the child's card. Here the owner hears
     about a child from its root, so the row is not sent while the root is
     unfinished. Only typed lifecycle facts decide: the row's lineage, its card
-    placement or incident type, and the root's durable status. A root whose
-    status cannot be read counts as unfinished; a row naming no root is not held.
+    placement or incident type, and the root's durable record: its status, and
+    its post-task synthesis, which while open keeps any root but a cancelled
+    one unfinished, as it does in the window's history. A root whose status is
+    not positively readable now (the store refused, the stored outcome is gone,
+    or it names no status) leaves a fresh row on its card: no
+    early alarm, and no separate late one. Only a row whose saved run chose to
+    send, which it does once its root reads finished, keeps its place and goes
+    out when its retry comes. A saved run that never chose (its decision failed
+    first) and is held here leaves nothing; a record an older bridge saved
+    proves no such choice and ends as accepted content not sent
+    (lib/telegram_outbox.py). A row naming no root is not held.
     """
     if str(event.get("delegation_role") or "").strip().lower() != "subagent":
         return False
@@ -650,15 +703,24 @@ def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
     root = str(event.get("root_task_id") or event.get("parent_task_id") or "").strip()
     if not root:
         return False
+    from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import FINAL_STATUSES
 
     try:
         stored = load_task_result(_data_dir(api), root)
     except Exception:
+        stored = None  # the store could not be read now; the status stays unread
+    stored = stored if isinstance(stored, dict) else {}
+    status, checkpoint = str(stored.get("status") or "").strip().lower(), stored.get("root_phase_checkpoint")
+    synthesis = checkpoint.get("post_task_synthesis") if isinstance(checkpoint, dict) else ""
+    finalizing = status != "cancelled" and post_task_synthesis_is_open(synthesis)
+    journal = OUTBOUND_JOURNAL.get()
+    if not finalizing and (status in FINAL_STATUSES or (not status and getattr(journal, "delivery_accepted", False))):
         return False
-    status = str(stored.get("status") or "").strip().lower() if isinstance(stored, dict) else ""
-    return status not in FINAL_STATUSES
+    if hasattr(journal, "hold_for_root"):
+        journal.hold_for_root()
+    return True
 
 
 def _child_final_report(event: Dict[str, Any]) -> bool:

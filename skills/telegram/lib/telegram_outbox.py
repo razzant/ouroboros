@@ -9,7 +9,10 @@ quiz card; what it carries, ``copies.carries``) is dropped before anything is sa
 event's filters then run without sending (``_Probe``), an outbound's before it is saved, other content's after (saved
 before its handler can wait, e.g. on a quiz's card lock), and the queue's head never runs while its own decision
 does: what they hold back as published was never accepted. A free outbound saves at its first request or pre-call
-failure.
+failure. A waiting outbound's record says whether its decision chose to send (``delivery_accepted``: a request or a
+wait for a token); false when that run failed before any request, and a later run that keeps a helper's row on its card
+for its root then leaves nothing (``telegram_state._child_row_held_for_root``); absent where an older bridge saved it,
+which proves no choice.
 Count and byte reservations include writers until custody or cleanup finishes, even when publication is cancelled.
 Saved operations run in arrival order while the supervised ``outbox`` task runs; if it has ended, a new
 event runs ahead of what waits, still saved first.
@@ -89,6 +92,7 @@ MAX_FINISHED = 100
 SHOWN = 10  # outcomes and kept copies the Connection form lists, newest first
 _ID = re.compile(r"\d{12}-[0-9a-f]{8}")  # the only record id this journal writes: a path and a form line, never more
 TOKEN_WAIT_SEC = 5.0
+HOLD_SEC = 600.0  # an event held for the next load joins this load's queue after this, if no restart ended it
 _NOT_MODIFIED = "Telegram API editMessageText: message is not modified."
 _ACTIVE = frozenset({"pending", "sending", "retry_wait"})
 # Delivery manners, not content: Silent mode's sound and the reply anchor may differ between attempts.
@@ -190,7 +194,18 @@ class _Operation:
         self.replacing = None
         self.paused = False
         self.stopped = False
+        self.root_held = False
         self.failure: Optional[BaseException] = None
+
+    @property
+    def delivery_accepted(self) -> bool:
+        """A saved run that chose delivery, by its record's own word: never the run as published, nor a record an
+        older bridge saved, whatever parts it holds (they show a request, not why it was made)."""
+        return not self.deciding and (self.record or {}).get("delivery_accepted") is True
+
+    def hold_for_root(self) -> None:
+        """The handler keeps a child's row on its card (``telegram_state._child_row_held_for_root``)."""
+        self.root_held = True
 
     def failed(self, exc: BaseException) -> None:
         """The handler ended in ``exc`` (its ``_report_failure``): unreached waiting parts are not superseded."""
@@ -268,8 +283,10 @@ class _Operation:
                 client.on_reply_changed(record["native_reply_id"])
         before = part["state"]
         part.update(state="sending", attempts=int(part.get("attempts") or 0) + 1)
-        # The bot of its first delivered part owns the operation; until then, the one in force sends it.
-        record.update(state="sending", bot=record.get("bot") if _delivered(record) else client.bot_id)
+        # The bot of its first delivered part owns the operation; until then, the one in force sends it. A request is
+        # the run's choice to send, saved with the part's sending state.
+        record.update(state="sending", bot=record.get("bot") if _delivered(record) else client.bot_id,
+                      delivery_accepted=True)
         record["chat_id"] = record.get("chat_id") or _chat(data)
         if not await self.outbox._save(self):  # nothing leaves unless its sending state is on disk
             part["state"] = before
@@ -391,17 +408,22 @@ class Outbox:
     # --- the subscribed handlers and the supervised sender ---
 
     def subscriber(self, topic: str, body: Callable[[dict], Awaitable[None]], *, decide: bool = False,
-                   routed: Optional[Callable[[dict], bool]] = None) -> Callable[[dict], Awaitable[None]]:
+                   routed: Optional[Callable[[dict], bool]] = None) -> Callable[..., Awaitable[bool]]:
         """The handler to subscribe for ``topic``; ``routed`` (its first filter, sending nothing) drops an event
         before anything is saved. An event that must wait runs ``body`` as a decision (its filters as published):
-        with ``decide`` before it is saved, otherwise after (its handler may wait), content only."""
+        with ``decide`` before it is saved, otherwise after (its handler may wait), content only. One the host hands
+        over with ``hold`` (this process is about to restart) waits so even in a free queue, saved ``pending`` for the
+        next load and outside this load's queue (``HOLD_SEC``): nothing is asked of Telegram, what is mirrored
+        meanwhile passes it, and the handler returns True once it is saved, False when it is not (filtered, refused
+        or failed)."""
         self._bodies[topic] = body
 
-        async def handle(event: Dict[str, Any]) -> None:
+        async def handle(event: Dict[str, Any], hold: bool = False) -> bool:
             try:
-                await self._receive(topic, body, dict(event or {}), decide, routed)
+                return await self._receive(topic, body, dict(event or {}), decide, routed, hold)
             except Exception as exc:  # the journal itself failed: say so once, never as an unseen task error
                 self._log("error", f"Telegram {topic} delivery failed ({type(exc).__name__}).")
+                return False
         return handle
 
     async def run(self) -> None:
@@ -480,50 +502,59 @@ class Outbox:
         self._bind()
         return self._lock
 
-    async def _receive(self, topic: str, body, event: dict, decide: bool, routed) -> None:
+    async def _receive(self, topic: str, body, event: dict, decide: bool, routed, hold: bool = False) -> bool:
+        """True when a held event is saved for the next load (``subscriber``)."""
         try:  # sent nowhere by its handler's first filters: nothing is saved, counted or refused
             if not copies.carries(topic, event) or (routed is not None and not routed(event)):
-                return
+                return False
         except Exception:
             pass  # a filter that fails leaves its handler to say why
         try:
             self._load()
         except OSError as exc:  # no journal to hold it: not sent, if it would be
-            if not decide or await self._decide(body, event):
+            if not decide or await self._decide(body, event) is not False:
                 await self._refuse(self._new_record(topic, event, self._next_seq(), "pending"),
                                    f"journal {type(exc).__name__}")
-            return
+            return False
         lock = self._fifo()
-        if not lock.locked() and not self._active() and not self._reserved:
+        if not hold and not lock.locked() and not self._active() and not self._reserved:
             async with lock:  # free: acquired without waiting, so the event runs now and saves before sending
                 seq = self._next_seq()
                 # Non-filtered events may wait inside their handler (notably a quiz's card lock).
                 record = await self._custody(topic, event, seq) if not decide else None
                 if not decide and record is None:
-                    return
+                    return False
                 await self._run(_Operation(self, topic, event, record, seq=seq, deciding=True))
             self.wake()
-            return
+            return False
         # It must wait, in its place; a decision run says whether it sends at all (module docstring).
         seq = self._next_seq()
         self._reserved.add(seq)
         try:
-            if decide and not await self._decide(body, event):
-                return
-            record = await self._custody(topic, event, seq)
-            if record and not decide and record["copy"] != copies.REPLACEABLE and not await self._decide(body, event):
+            accepted = await self._decide(body, event) if decide else None
+            if accepted is False:
+                return False
+            record = await self._custody(topic, event, seq, delivery_accepted=(accepted is True) if decide else None,
+                                         queue=not hold)
+            if (record and not decide and record["copy"] != copies.REPLACEABLE
+                    and await self._decide(body, event) is False):
                 await self._discard(record)
-                return
+                return False
         finally:
             self._reserved.discard(seq)
             self.wake()
         if record is None:
-            return
+            return False
+        if hold:  # this load queues it only if no restart has ended it by then
+            asyncio.get_running_loop().call_later(HOLD_SEC, self._queue, record)
+            return True
         if self._sender_down:  # nothing would run it in order: it goes now, ahead of what waits
             await self._resume(record, ahead=True)
+        return False
 
-    async def _decide(self, body, event: dict) -> bool:
-        """Run ``body`` as a decision: True when it would send. Its filters see the state of publication."""
+    async def _decide(self, body, event: dict) -> Optional[bool]:
+        """True if it would send or awaits a token, False if its filters send nothing, None if it failed before any
+        request (whether it would send is not proven: it may have failed before its filters or after them)."""
         probe = _Probe()
         context = OUTBOUND_JOURNAL.set(probe)
         try:
@@ -532,11 +563,18 @@ class Outbox:
             return True
         finally:
             OUTBOUND_JOURNAL.reset(context)
-        return probe.failure is not None
+        if isinstance(probe.failure, TelegramTokenMissing):
+            return True
+        return None if probe.failure is not None else False
 
-    async def _custody(self, topic: str, event: dict, seq: int) -> Optional[dict]:
-        """Save an event that must wait, before it waits; None when the journal cannot hold it (not sent)."""
+    async def _custody(self, topic: str, event: dict, seq: int, *,
+                       delivery_accepted: Optional[bool] = None, queue: bool = True) -> Optional[dict]:
+        """Save an event that must wait, before it waits; None when the journal cannot hold it (not sent). An outbound
+        saved after its decision says whether it chose to send (``delivery_accepted``); content saved first does not.
+        Without ``queue`` it is saved for the next load alone (``subscriber``)."""
         record = self._new_record(topic, event, seq, "pending")
+        if delivery_accepted is not None:
+            record["delivery_accepted"] = delivery_accepted
         kind, home, saved = await asyncio.to_thread(copies.classify, _data_dir(self.api), topic, event)
         record.update(copy=kind, **({"home": home} if home else {}))
         payload = await self._payload(record, saved)
@@ -551,11 +589,9 @@ class Outbox:
                 await self._refuse(record, f"journal {type(exc).__name__}")
                 return None
             else:
-                self._ops[record["id"]] = record
-                self._written.add(record["id"])
                 self._fault = ""
-                self._refresh()
-                self.wake()  # custody survives a cancelled publisher even without a reload
+                if queue:
+                    self._queue(record)  # custody survives a cancelled publisher even without a reload
                 return record
             finally:
                 self._capacity.pop(record["id"], None)
@@ -573,6 +609,13 @@ class Outbox:
                     pass
             writer.result()
             raise
+
+    def _queue(self, record: dict) -> None:
+        """A saved record joins this load's queue."""
+        self._ops[record["id"]] = record
+        self._written.add(record["id"])
+        self._refresh()
+        self.wake()
 
     # --- running one operation ---
 
@@ -632,18 +675,23 @@ class Outbox:
         self.wake()
 
     async def _settle(self, op: _Operation) -> None:
+        waiting_for_token = isinstance(op.failure, TelegramTokenMissing)
         if op.record is None and op.failure is not None:
-            op.record = await self._custody(op.topic, op.event, op.seq)
+            op.record = await self._custody(op.topic, op.event, op.seq, delivery_accepted=waiting_for_token)
         record = op.record
         if record is None or op.paused or record.get("id") not in self._ops:
             return
         if not op.stopped:
-            if isinstance(op.failure, TelegramTokenMissing):  # cleared before its first request: wait for one
-                record.update(state="pending", next_at=self.clock() + TOKEN_WAIT_SEC)
+            if waiting_for_token:  # cleared before its first request: wait for one
+                record.update(state="pending", next_at=self.clock() + TOKEN_WAIT_SEC, delivery_accepted=True)
                 await self._save(op)
                 return
-            if not record["parts"] and op.failure is None and (op.deciding or record.get("copy") == copies.REPLACEABLE):
-                await self._discard(record)  # held back as published, or telemetry: nothing was accepted to keep
+            undecided_held = op.root_held and record.get("delivery_accepted") is False
+            if not record["parts"] and op.failure is None and (
+                    op.deciding or undecided_held or record.get("copy") == copies.REPLACEABLE):
+                # Held back as published (a saved run that never chose to send, now kept on its card, among them), or
+                # telemetry: nothing was accepted to keep.
+                await self._discard(record)
                 return
             unreached = "failed" if op.failure is not None else "superseded"  # accepted content stays as content
             for part in record["parts"]:
@@ -683,7 +731,7 @@ class Outbox:
 
     async def _admit(self, op: _Operation) -> None:
         """Save ``op``'s event and pending record before its first request."""
-        record = await self._custody(op.topic, op.event, op.seq)
+        record = await self._custody(op.topic, op.event, op.seq, delivery_accepted=True)
         if record is None:
             op.stopped = True
             raise OutboxStopped()

@@ -38,7 +38,7 @@ from .lib.telegram_state import (
     _mirror_progress_enabled, _render_subagent_card, _data_dir,
     _load_runtime_state, _child_row_held_for_root, _child_final_report,
     _mirror_options, _owner_message_seen, _owner_ingress_fields, _replaceable_progress,
-    _quiet_progress, _reply_target, _reply_ingress_transport, _carried_here, _bridged,
+    _quiet_progress, _reply_target, _reply_ingress_transport, _carried_here, _bridged, _phone_notice, _phone_admission,
 )
 from .lib import telegram_i18n, telegram_inbound, telegram_pairing, telegram_places, telegram_quiz
 from .lib.telegram_origin import origin_label
@@ -1089,7 +1089,9 @@ def _make_outbound(api, cue: TypingCue | None = None):
 
             # The host's one line (a notice's phrase and step, the technical pause), each part translated first: the
             # frame's own line when the host assembled one, so the phone says what the window and Copy say. The phone
-            # has no Details: a notice's typed one-line instruction (a Git command) comes under that line.
+            # has no Details: a notice's typed one-line instruction (a Git command) comes under that line; the rollback
+            # notice's only in the paired chat that mirrors everything (``_phone_notice``).
+            event = _phone_notice(local_settings, event)
             line = event["notice"].get("line") if isinstance(event.get("notice"), dict) else None
             text = line if isinstance(line, str) and line else notice_line(event, lang, drive_root=telegram_i18n.drive_root())
             text = with_instruction(event, text)
@@ -1460,7 +1462,8 @@ def register(api):
 
     def routed(event):  # each content handler's first filter: no target chat, nothing to save
         return bool(_target_chat(_load_settings(api), _bridged(event)))
-    api.subscribe_event("chat.outbound", outbox.subscriber("outbound", _make_outbound(api, cue), decide=True, routed=routed))
+    api.subscribe_event("chat.outbound", _phone_admission(api, outbox.subscriber(  # waits only as this chat may get it
+        "outbound", _make_outbound(api, cue), decide=True, routed=routed)))
     api.subscribe_event("chat.typing", _make_typing(cue))
     api.subscribe_event("chat.photo", outbox.subscriber("photo", _make_photo(api), routed=routed))
     api.subscribe_event("chat.video", outbox.subscriber("video", _make_video(api), routed=routed))

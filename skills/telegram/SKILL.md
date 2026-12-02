@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.1
+version: 1.6.2
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -222,6 +222,13 @@ its whole tree: `$3.42` when final, `up to $3.42` while costs may still arrive,
 `Tracked:` when some step has no price; an unknown cost adds nothing.
 The bridge sends Wrap up's saved-work receipt, which the host types as a terminal
 receipt, even with progress mirroring off; other card rows still follow that toggle.
+If a subagent fails while the main work's status cannot be read, or its post-task synthesis
+is still open (unless that work was cancelled), the new notice stays on the subagent's card.
+An alert already queued after confirming the main work ended keeps its place through a
+temporary read failure. An older bridge's queue entry does not record that confirmation.
+While the status is unreadable, the bridge withholds the alert and normally lists the entry
+under Delivery issues. It can drop a card or progress row without a Delivery issue only if
+no part has started. If Telegram already returned HTTP 429 for a part, the row can remain listed.
 The bridge sends no finish notification for a run that finished quietly.
 The bridge paints the Mini App's connecting page in the interface's light or dark:
 the Mini App's saved Light or Dark, else Telegram's own, as the page that follows it does.
@@ -295,7 +302,32 @@ chosen language. A host notice arrives as the host's one line (`ouroboros/host_n
 phrase and its next step, each translated before they are joined; its raw details stay behind
 Details in the web. A notice's one-line instruction (the Git command that puts kept local
 changes back after an update) comes under the line, after a blank line, as plain text; the
-details never do. The retired bridge-only `TELEGRAM_LANGUAGE` setting is migrated once.
+details never do. The rollback notice's command comes only to the paired chat when the
+mirror mode is `all`: with `telegram_only`, or in a chat nobody paired, that notice's phrase
+comes alone and its step, command and details stay in the web. The current release offers the
+command only for a stash proven kept whole: never applied, or applied and taken back with none of its
+files left behind, those Git ignores included. Otherwise the row says to check the current
+files, and its details name the kept copy. When the rollback restarts Ouroboros at once, the notice is saved as that
+chat may get it and left to the next load: the process that rolled back asks Telegram nothing
+for it, other messages pass it, and the host waits for that save before its restart (at most 5
+seconds, ended by Panic, never for Telegram). If that process is still running after ten
+minutes, it sends the notice itself. For the full mirror the saved copy holds the line and
+command as its text and no conversation binding, so a restored bridge of 7.11 or later sends it
+once, and only to a chat still paired in full mirror. A save not done by then (the bridge off or
+busy, its loop stopped, its disk failing) lets the restart go ahead without it. When the
+current release finishes recovery before restart, its handoff text names the kept stash and
+what Git reported without offering a command. The restored release uses that handoff for its
+own report. For the notice saved before restart, the window shows the confirmed command under
+Details in 7.12 or later, or in the stored row's text in 7.10 and 7.11. Version 7.10 has no
+journal to deliver it to the phone.
+For earlier releases the switch happens during restart, before a command is known. The current
+release leaves no command for the phone or window. Releases from 7.6 can name the kept stash.
+
+If recovery is interrupted and the older release finishes it, that release may suggest applying
+the stash even when it cannot tell which files came back. Compare the working files with the
+stash contents before using that command.
+
+The retired bridge-only `TELEGRAM_LANGUAGE` setting is migrated once.
 
 The bridge starts the Mini App when the Ouroboros server is a container's
 PID 1 without an init. PID 1 counts as the server only when the host named
