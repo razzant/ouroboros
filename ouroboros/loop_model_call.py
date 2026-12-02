@@ -1289,7 +1289,7 @@ def _project_start_input(ctx: _RoundModelCallContext) -> bool:
     if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
         return False  # consumed history, never rewritten
     root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
-    delivered = exact_input_delivery(root, ctx.task_id, ctx.context_fit_plan, ctx.active_context_mode,
+    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), ctx.context_fit_plan, ctx.active_context_mode,
                                      ctx.messages[index], getattr(ctx.tools._ctx, "task_metadata", None))
     if delivered is None:
         return False
