@@ -9,7 +9,9 @@ import { readFile } from 'node:fs/promises';
 import * as portable from '../modules/ui_primitives.js';
 import * as existing from '../modules/ui_helpers.js';
 import { escapeHtmlAttr } from '../modules/utils.js';
-import { domDouble } from './dom_double.js';
+import { appendHtml, domDouble } from './dom_double.js';
+import { countedFilterFaults, moreTriggerFaults } from './helpers/shared_parts.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 
 const settingsCss = await readFile(new URL('../settings.css', import.meta.url), 'utf8');
 const onboardingCss = await readFile(new URL('../onboarding.css', import.meta.url), 'utf8');
@@ -533,90 +535,77 @@ test('a switch, Back and a search field are drawn only as their own part (S4)', 
         ['skills.js: SEARCH_OWED names id="skills-installed-search", which no search field here carries']);
 });
 
-// A menu's More is the shell's one ⋯ (SHELL_ICONS.more; DESIGN "Close and More use the shared glyphs"): a mark typed as
-// a control's whole text (⋮, ⋯, ︙) takes the font's size and weight instead. A card's More (Skills, Sources, a sign-in
-// row, Widgets) holds that glyph alone, and its name is also its tooltip: a reader hears it, a pointer that hovers reads
-// it (owner decision 27.11.2026).
+// A card's More and a counted filter are checked on the controls each renderer draws, in that renderer's own test
+// (helpers/shared_parts.js: widget_card, skill_card_renderer, skill_sources_view, skill_sign_in; dashboard_read_states
+// for Logs, skills_page, skill_browse, agents_settings). Here, the reader itself both ways, and the sheets.
+test('a More is read as the shell\'s ⋯ named by its tooltip, however its markup is laid out', () => {
+    const read = (html) => moreTriggerFaults(appendHtml(domDouble().el(), html));
+    const trigger = (attrs, inner) => `<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" ${attrs}>${inner}</button>`;
+    assert.deepEqual(read(trigger('aria-label="More for a" title="More for a"', `\n            ${SHELL_ICONS.more}\n        `)), [],
+        'the glyph on a line of its own is the glyph');
+    // ...and what fails: a typed mark, another glyph, no tooltip, a tooltip other than the name.
+    assert.deepEqual(read(trigger('aria-label="More for a" title="More for a"', '⋮')),
+        ['More for a: not the shell\'s ⋯', 'More for a: a mark typed as its text']);
+    assert.deepEqual(read(trigger('aria-label="More for a" title="More for a"', SHELL_ICONS.close)), ['More for a: not the shell\'s ⋯']);
+    assert.deepEqual(read(trigger('aria-label="More for a"', SHELL_ICONS.more)), ['More for a: its name is not its tooltip']);
+    assert.deepEqual(read(trigger('aria-label="More for a" title="Options"', SHELL_ICONS.more)), ['More for a: its name is not its tooltip']);
+});
+
+// A More anywhere is the shell's one ⋯ (SHELL_ICONS.more; DESIGN "Close and More use the shared glyphs"): a mark typed as
+// a control's whole text (⋮, ⋯, ︙) takes the font's size and weight instead. A source scan, so a module that has no test
+// of its own drawing is held to it too.
 const TYPED_MORE = /(?:>|(?:textContent|innerText|innerHTML)\s*=\s*['"`])\s*[⋮⋯︙]\s*(?=<|['"`])/g;
+const typedMores = (modules) => Object.entries(modules)
+    .flatMap(([name, source]) => [...source.matchAll(TYPED_MORE)].map(() => `${name}: a More typed as text, not SHELL_ICONS.more`));
 
-/** Where a module types a More mark, or draws a card's More without the shell's ⋯ or its name as its tooltip. */
-function moreFaults(modules) {
-    const faults = [];
-    for (const [name, source] of Object.entries(modules)) {
-        faults.push(...[...source.matchAll(TYPED_MORE)].map(() => `${name}: a More typed as text, not SHELL_ICONS.more`));
-        for (const match of source.matchAll(/<button\b/g)) {
-            const tag = tagFrom(source, match.index);
-            if (!tag?.text.includes('skills-card-menu-trigger')) continue;
-            const said = (attribute) => tag.text.match(new RegExp(`\\b${attribute}="([^"]*)"`))?.[1];
-            if (!said('aria-label') || said('title') !== said('aria-label')) faults.push(`${name}: a card's More whose name is not its tooltip`);
-            if (!source.startsWith('${SHELL_ICONS.more}</button>', tag.end)) faults.push(`${name}: a card's More without the shell's ⋯`);
-        }
-    }
-    return faults;
-}
-
-test('a More is the shell\'s ⋯, never a typed mark, and a card\'s More is named by its tooltip', () => {
-    assert.deepEqual(moreFaults(moduleSources), []);
-    // Caught where it stands: a typed mark (written into markup or set as text), a card's More without the glyph, one
-    // whose tooltip is missing or says something else.
-    assert.deepEqual(moreFaults({
-        'a.js': '`<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More" title="More">⋮</button>`',
+test('no module types a More mark as a control\'s text', () => {
+    assert.deepEqual(typedMores(moduleSources), []);
+    assert.deepEqual(typedMores({
+        'a.js': '`<button class="skills-card-menu-trigger" aria-label="More" title="More">\n    ⋮\n</button>`',
         'b.js': "more.textContent = '⋯';",
-        'c.js': '`<button class="skills-card-menu-trigger" aria-label="More for ${x}">${SHELL_ICONS.more}</button>`',
-        'd.js': '`<button class="skills-card-menu-trigger" aria-label="More for ${x}" title="Options">${SHELL_ICONS.more}</button>`',
-    }), ['a.js: a More typed as text, not SHELL_ICONS.more', 'a.js: a card\'s More without the shell\'s ⋯',
-        'b.js: a More typed as text, not SHELL_ICONS.more', 'c.js: a card\'s More whose name is not its tooltip',
-        'd.js: a card\'s More whose name is not its tooltip']);
-    // ...and what keeps working: the glyph in a card's More named by its tooltip, the glyph set by a DOM call, words
-    // that mention the mark, and a command whose words end in an ellipsis.
-    assert.deepEqual(moreFaults({
-        'a.js': '`<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More for ${x}" '
-            + 'title="More for ${x}" aria-haspopup="menu" data-hook="${y => y > 1}">${SHELL_ICONS.more}</button>`',
-        'b.js': 'kebab.innerHTML = SHELL_ICONS.more;  // the shell\'s one ⋯',
-        'c.js': '// the switch and ⋯ at its end\n`<button role="menuitem">Rename…</button>`',
+    }), ['a.js: a More typed as text, not SHELL_ICONS.more', 'b.js: a More typed as text, not SHELL_ICONS.more']);
+    // ...and what keeps working: the glyph set by a DOM call, words that mention the mark, a command ending in an ellipsis.
+    assert.deepEqual(typedMores({
+        'a.js': 'kebab.innerHTML = SHELL_ICONS.more;  // the shell\'s one ⋯',
+        'b.js': '// the switch and ⋯ at its end\n`<button role="menuitem">Rename…</button>`',
     }), []);
 });
 
-// A filter's count is the one small mark (ui.css .filter-count) right after its words, on every page that counts its
-// filters: no page borrows another page's own classes for it (Logs once wore Skills' category chip, so a change to
-// Skills' categories restyled Logs) or draws the count as plain words. A count not known yet is empty and takes no
-// room; the chip lays out its words and count itself, so a page sets neither (owner decision 27.11.2026).
-function filterCountFaults(modules, sheets = {}) {
-    const faults = [];
-    for (const [name, source] of Object.entries(modules)) {
-        for (const label of source.matchAll(/class="filter-chip-label"[^>]*>/g)) {
-            const after = source.slice(label.index + label[0].length);
-            const chip = after.slice(after.indexOf('</span>') + '</span>'.length).slice(0, 120).split('</button>')[0];
-            const count = chip.match(/<span\b[^>]*>/)?.[0];
-            if (count && !/^<span class="filter-count"[\s>]/.test(count)) faults.push(`${name}: a filter's count drawn as ${count}, not .filter-count`);
-        }
-    }
-    for (const [name, css] of Object.entries(sheets)) {
-        if (selectedClasses(css).has('filter-count')) faults.push(`${name}: restyles .filter-count, which only ui.css draws`);
-    }
-    return faults;
+test('a counted filter is read as its words and the one count mark, however its markup is laid out', () => {
+    const read = (html) => countedFilterFaults(appendHtml(domDouble().el(), html));
+    const chip = (inner) => `<button type="button" class="filter-chip">${inner}</button>`;
+    assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span><span class="filter-count">39</span>')
+        + chip('<span class="filter-chip-label">All</span> <span class="filter-count">3</span>')
+        + chip('<span class="filter-chip-label">Made here</span>\n    <span class="filter-count"></span>')
+        + chip('<span class="filter-chip-label">Needs you</span>')), [],
+    'the mark right after the words or after a space, a count not known yet, a filter that counts nothing');
+    // ...and what fails: a number written as words, a number in another page's class, words outside their label.
+    assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span>39')), ['Off: "39" stands outside its .filter-count']);
+    assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span><span class="skills-category-count">39</span>')),
+        ['Off: "39" stands outside its .filter-count']);
+    assert.deepEqual(read(chip('Off <span class="filter-count">39</span>')), ['Off 39: its words are not its .filter-chip-label']);
+});
+
+// A page sizes a filter only by its --control-* tokens on a scope (the register's entry): no page sheet sets anything
+// else on the chip, its words or its count, so one look holds on every page that counts its filters.
+function filterSheetFaults(sheets) {
+    return Object.entries(sheets).flatMap(([name, css]) => cssRules(css)
+        .filter((rule) => rule.selectors.some((selector) => /\.filter-(?:chip|chip-label|count)(?![\w-])/.test(selector)))
+        .flatMap((rule) => rule.body.split(';').map((declaration) => declaration.split(':')[0].trim())
+            .filter((property) => property && !property.startsWith('--control-'))
+            .map((property) => `${name}: ${rule.selectors.join(', ')} sets ${property}`)));
 }
 
-test('a filter counts with the one small mark beside its words; an unknown count is empty and takes no room', () => {
-    assert.deepEqual(filterCountFaults(moduleSources, pageSheets), []);
-    // The shared part does the layout on the chip itself (no :has()), hides an empty count, and a hidden chip stays
-    // hidden where ui.css is the only sheet.
+test('a counted filter keeps one look: no page sheet restyles it, and ui.css lays out its line and hides an empty count', () => {
+    assert.deepEqual(filterSheetFaults(pageSheets), []);
+    assert.deepEqual(filterSheetFaults({ 'page.css': '.agents-filters > .filter-chip { --control-h: var(--control-h-sm); }' }), [],
+        'a page may size its chips by the control token');
+    assert.deepEqual(filterSheetFaults({ 'page.css': '.logs-kinds .filter-count { color: red; }\n.filter-chip.custom { display: block; }\n'
+        + '.x .filter-chip-label { font-weight: 700; --control-h: 1px; }' }),
+    ['page.css: .logs-kinds .filter-count sets color', 'page.css: .filter-chip.custom sets display', 'page.css: .x .filter-chip-label sets font-weight']);
+    // The shared part lays the chip out itself (no :has()), hides a count not known yet, and a hidden chip stays hidden
+    // where ui.css is the only sheet.
     assert.equal(displayOf(sharedCss, '.filter-chip'), 'inline-flex', 'words and count stand on one line');
     assert.equal(displayOf(sharedCss, '.filter-count:empty'), 'none', 'a count not known yet takes no room');
     assert.equal(displayOf(sharedCss, '.filter-chip[hidden]'), 'none', 'a hidden filter stays hidden in an author frame');
-    // Caught where it stands: a count in another page's class, a count as plain words, a page sheet repainting it.
-    assert.deepEqual(filterCountFaults({
-        'a.js': '`<button class="filter-chip"><span class="filter-chip-label">${l}</span><span class="skills-category-count">${n}</span></button>`',
-        'b.js': '`<span class="filter-chip-label">${l}</span><span> ${n}</span>`',
-    }, { 'page.css': '.logs-kinds .filter-count { color: red; }' }), [
-        'a.js: a filter\'s count drawn as <span class="skills-category-count">, not .filter-count',
-        'b.js: a filter\'s count drawn as <span>, not .filter-count',
-        'page.css: restyles .filter-count, which only ui.css draws']);
-    // ...and what keeps working: the shared mark (also behind a test for an unknown count), a filter without a count
-    // beside the next one, and a page that only sizes the chips by their control token.
-    assert.deepEqual(filterCountFaults({
-        'a.js': '`<button class="filter-chip"><span class="filter-chip-label">${l}</span>${n === null ? \'\' : `<span class="filter-count">${n}</span>`}</button>`',
-        'b.js': '`<button class="filter-chip"><span class="filter-chip-label">A</span></button><button class="filter-chip"><span class="filter-chip-label">B</span></button>`',
-        'c.js': '`<span class="filter-chip-label">${l}</span><span class="filter-count"> ${n}</span>`',
-    }, { 'page.css': '.agents-filters > .filter-chip { --control-h: var(--control-h-sm); }' }), []);
 });

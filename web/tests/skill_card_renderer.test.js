@@ -10,7 +10,7 @@ import {
     reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
-import { SHELL_ICONS } from '../modules/page_icons.js';
+import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 
 const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_v4.json', import.meta.url), 'utf8'));
 const row = (name) => structuredClone(LISTING.skills.find((skill) => skill.name === name));
@@ -344,8 +344,11 @@ test('the head\'s first line holds the name, the chip and then the switch and �
     assert.ok(row, 'the purpose follows the first line, outside it');
     const order = ['skills-head-title', 'skills-card-status', 'ui-switch', 'skills-card-menu-trigger'].map((name) => row.indexOf(name));
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `one line in reading order: ${order}`);
-    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026).
-    assert.ok(row.includes(`aria-label="More actions for demo" title="More actions for demo" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>${SHELL_ICONS.more}</button>`));
+    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
+    const card = drawn(html);
+    assert.deepEqual(moreTriggerFaults(card), []);
+    assert.deepEqual(card.querySelectorAll('.skills-card-menu-trigger').map((more) => [more.dataset.skillMenuTrigger, more.getAttribute('aria-label')]),
+        [['', 'More actions for demo']]);
     assert.match(html, /<p class="skills-card-purpose">Reads the forecast\.<\/p>\s*<div class="skills-card-who">/);
     // Details opens on a Purpose row, hidden and empty until the two lines on the card are measured to cut the words.
     assert.match(html, /<div class="skills-details-body">\s*<div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose<\/span><span class="skills-detail-value"><\/span><\/div>/);

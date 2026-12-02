@@ -7,7 +7,7 @@ import test from 'node:test';
 import { createSkillSources, renderSourceRow, sourceHealthHtml, unconfirmedHubRows } from '../modules/skill_sources_view.js';
 import { choiceCardsHtml, trustChoices } from '../modules/skill_dialogs.js';
 import { applyPayload } from '../modules/i18n.js';
-import { SHELL_ICONS } from '../modules/page_icons.js';
+import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
@@ -134,9 +134,11 @@ test('a row a build supplied says so; it keeps its trust value and ⋯ like any 
     const managed = renderSourceRow({ ...source('ouroboros'), managed: true });
     assert.match(managed, /data-tone="neutral">Set by your organization</);
     assert.match(managed, /data-source-action="trust"/);
-    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026).
-    const name = renderSourceRow(source('ouroboros')).match(/aria-label="(More actions for [^"]+)"/)?.[1];
-    assert.ok(name && managed.includes(`aria-label="${name}" title="${name}" aria-haspopup="menu" aria-expanded="false" data-source-menu="ouroboros">${SHELL_ICONS.more}</button>`));
+    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
+    const shown = drawn(managed);
+    assert.deepEqual(moreTriggerFaults(shown), []);
+    const more = shown.querySelector('[data-source-menu="ouroboros"]');
+    assert.ok(more.className.includes('skills-card-menu-trigger') && /^More actions for /.test(more.getAttribute('aria-label')));
     assert.ok(SOURCES.every((row) => !row.managed), 'an owner’s own list has no such row');
     assert.doesNotMatch(renderSourceRow(source('ouroboros')), /Set by your organization/);
 });

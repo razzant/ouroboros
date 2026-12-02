@@ -16,6 +16,7 @@ import { recheckDraft, recheckSaved } from '../modules/safety_recheck.js';
 import { SAFETY_MODEL_KEYS } from '../modules/consciousness_api.js';
 import '../modules/settings_ui.js';  // the shared ownerCap codec, registered before any page as settings.js does
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { countedFilterFaults } from './helpers/shared_parts.js';
 
 const KEY = 'OUROBOROS_SUBAGENTS';
 const CHECKER = '/api/owner/safety-model';
@@ -1113,18 +1114,21 @@ test('the roster\'s switch follows the reads made anywhere: its own fails while 
     // Nothing read is nothing counted: the filter's count is an empty mark and the card names no size, never "All 0".
     const sizes = () => [...chipSays(container.querySelector('[data-agents-filter="all"]')), container.querySelector('.agents-card-title').textContent];
     assert.deepEqual(sizes(), ['All', '', 'Agents'], 'an unread roster has no count');
+    assert.deepEqual(countedFilterFaults(container), [], 'its chips still write the shared parts');
     const elsewhere = readSettings();
     await settle();
     gates[2].resolve(200);
     await elsewhere;
     assert.deepEqual(facts(), [false, true, rowById(KEY).meta, 3], 'the read that lands is the page\'s too');
     assert.deepEqual(sizes(), ['All', '3', '3 agents'], 'and its count');
+    assert.deepEqual(countedFilterFaults(container), []);
 });
 
 test('a roster read empty is a known zero: All 0 and 0 agents, and Add stays open', async (t) => {
     const page = await open(t, 'agents', { items: [] });
     assert.deepEqual([...chipSays(page.container.querySelector('[data-agents-filter="all"]')),
         page.container.querySelector('.agents-card-title').textContent], ['All', '0', '0 agents']);
+    assert.deepEqual(countedFilterFaults(page.container), []);
     assert.equal(page.container.querySelector('[data-subagent-add]').disabled, false);
     page.handle.unmount();
 });
