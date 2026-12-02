@@ -1115,8 +1115,8 @@ def _row_opening(item: Mapping[str, Any], what: str) -> str:
 def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
     """All a range line reads of its rows (``_rows_line``): how many, how many are my replies, reactions and host
     notices, and the time and address of the first and the last by position; a price of the line is keyed by it."""
-    first = min(items, key=lambda i: i.get("first_pos", i["pos"]))
-    last = max(items, key=lambda i: i.get("last_pos", i["pos"]))
+    first = min(items, key=lambda i: i.get("first_pos", min(i["positions"]) if i.get("positions") else i["pos"]))
+    last = max(items, key=lambda i: i.get("last_pos", max(i["positions"]) if i.get("positions") else i["pos"]))
     total = sum(int(item.get('occurrences', 1)) for item in items)
     hosts = sum(int(item.get('occurrences', 1)) for item in items if item['kind'] == 'host')
     first_ts = str(first.get("first_ts") or first["ts"])

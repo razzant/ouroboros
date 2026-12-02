@@ -545,9 +545,12 @@ def folded_rooms(groups: Iterable[Mapping[str, Any]], gone: Mapping[str, Iterabl
     words = {ident.removeprefix("bare:") for ident in gone.get("F6w", ())}
     lined = {g["key"] for g in groups if group_form(g, gone) or g["key"] in gone.get("F6a", ())}
     def needs_telling(group, room):
-        if not any(_kind(word) in ("owner", "told", "untold") for word in room["words"]) and not any(_fold_owing(f) for f in folds(room)):
+        in_f6a = group["key"] in gone.get("F6a", ())
+        if in_f6a and any(_fold_owing(f) for f in folds(room)):
+            return True
+        if not any(_kind(word) in ("owner", "told", "untold") for word in room["words"]):
             return False
-        counted = group["key"] in gone.get("F6a", ()) and "unread" in gone.get("F6a", ())
+        counted = in_f6a and "unread" in gone.get("F6a", ())
         if group["key"] in lined and not counted:
             return True
         return any(_kind(word) in ("owner", "told", "untold") and (group["key"] in lined or word["id"] in words)

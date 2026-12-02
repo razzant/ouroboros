@@ -640,16 +640,48 @@ def test_checkout_drift_post_append_transport_retry_is_idempotent_through_real_m
     assert calls["n"] == 2
     assert len(stored) == 1, f"expected 1 idempotent durable row after post-append retry, got {len(stored)}"
 
-    # W2-03: a stale failed send from an old delivery_id never clears a newer generation's claim:
-    scope = pool.lifecycle._drift_notice_scope(1)
-    episode = ("unavailable", foreign_sha, head_sha)
-    old_id = pool.lifecycle._DRIFT_NOTICE_RECEIPTS[(scope, episode)][0]
-    pool.lifecycle._DRIFT_NOTICE_RECEIPTS[(scope, episode)] = ("worker_drift:newer", "2026-12-02T00:00:00Z", "p", "d")
-    with pool.lifecycle._DRIFT_NOTICE_LOCK:
-        cur = pool.lifecycle._DRIFT_NOTICE_RECEIPTS.get((scope, episode))
-        if cur is not None and cur[0] == old_id:
-            pool.lifecycle._ACTIVE_DRIFT_NOTICES[scope].discard(episode)
-    assert episode in pool.lifecycle._ACTIVE_DRIFT_NOTICES[scope]
+    # W2-03: exercise the real production failure branch when recovery + newer send race an old failed send:
+    race_sent = []
+    race_state = {"current_sha": foreign_sha, "current_branch": "master", "owner_chat_id": 1}
+    monkeypatch.setattr(pool.workers, "load_state", lambda: dict(race_state))
+    monkeypatch.setattr(
+        pool.lifecycle.subprocess, "run",
+        lambda *_a, **_k: subprocess.CompletedProcess(["git"], 128, "", "fatal: missing"),
+    )
+    # Clear episode via equal spawn first:
+    race_state["current_sha"] = head_sha
+    slot_eq = _booting_slot(pool, 2, 7200)
+    append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": 2, "pid": 7200, "git_sha": head_sha})
+    seam.run({2: slot_eq}, seam.cursor, 1)
+
+    race_state["current_sha"] = foreign_sha
+    nested_ran = {"done": False}
+    def racing_send(chat_id, text, **kw):
+        did = (kw.get("progress_meta") or {}).get("delivery_id")
+        if not nested_ran["done"]:
+            nested_ran["done"] = True
+            # While old send is in flight, a healthy spawn clears state and a newer drift succeeds:
+            race_state["current_sha"] = head_sha
+            s_ok = _booting_slot(pool, 3, 7201)
+            append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": 3, "pid": 7201, "git_sha": head_sha})
+            seam.run({3: s_ok}, seam.cursor, 1)
+            race_state["current_sha"] = foreign_sha
+            s_new = _booting_slot(pool, 4, 7202)
+            append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": 4, "pid": 7202, "git_sha": head_sha})
+            seam.run({4: s_new}, seam.cursor, 1)
+            return False  # old send now fails; must NOT discard newer claim!
+        race_sent.append(did)
+        return True
+
+    monkeypatch.setattr(pool.workers, "send_with_budget", racing_send)
+    s_old = _booting_slot(pool, 5, 7203)
+    append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": 5, "pid": 7203, "git_sha": head_sha})
+    seam.run({5: s_old}, seam.cursor, 1)
+    # Subsequent spawn of the same episode must stay suppressed because newer claim survived:
+    s_after = _booting_slot(pool, 6, 7204)
+    append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": 6, "pid": 7204, "git_sha": head_sha})
+    seam.run({6: s_after}, seam.cursor, 1)
+    assert len(race_sent) == 1
 
 
 def test_no_worker_ready_inside_the_window_tears_down_replaces_and_types_the_row(pool, seam):

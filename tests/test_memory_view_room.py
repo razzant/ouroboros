@@ -1435,6 +1435,8 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
                    "notes": [], "tasks": [], "facts": {}}],
     }
     assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6a": ("proj:foldonly",)})
+    assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6a": ("proj:foldonly", "unread")})
+    assert "9999" not in conv_forms.folded_rooms([folded_only_group], {"F6g": ("proj:foldonly",)})
 
     # 2) Other conversations (Project alpha looking at Main & host-only beta):
     proj_task = {"id": "p-root", "chat_id": rooms["alpha"], "project_id": "alpha"}
