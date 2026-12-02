@@ -928,7 +928,8 @@ class _PayloadCachePolicyMixin:
         ranks as 5m; the ONLY marker it ever adds is on the last tool schema, and only when
         the tools segment carries none and fewer than four markers are already declared (a
         system message the person's own server is sent as one string declares the marks its
-        blocks carried, ``wire_layout["system_cache_marks"]``).
+        blocks carried, ``wire_layout["system_cache_marks"]``, and under the cap below they keep
+        their slots between the tool schemas and the messages).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -977,10 +978,12 @@ class _PayloadCachePolicyMixin:
                         breakpoints = self._payload_cache_breakpoints(payload)
                         break
             declared = len(breakpoints)
-            if declared > self._MAX_CACHE_BREAKPOINTS:
-                for holder in breakpoints[self._MAX_CACHE_BREAKPOINTS:]:
+            tool_marks = len(self._payload_cache_breakpoints({"tools": tools}))  # first; the joined marks next
+            cap = self._MAX_CACHE_BREAKPOINTS - min(joined, max(0, self._MAX_CACHE_BREAKPOINTS - tool_marks))
+            if declared > cap:
+                for holder in breakpoints[cap:]:
                     holder.pop("cache_control", None)
-                breakpoints = breakpoints[:self._MAX_CACHE_BREAKPOINTS]
+                breakpoints = breakpoints[:cap]
                 note = {"declared": declared, "kept": len(breakpoints),
                         "dropped": declared - len(breakpoints)}
             from ouroboros.config import resolve_prompt_cache_ttl

@@ -227,6 +227,27 @@ def test_the_persons_own_server_marks_a_schema_where_its_system_blocks_left_room
     assert decided == [("list", marked == 2), ("str", marked == 2)]
 
 
+def test_the_persons_own_server_keeps_its_system_blocks_slots_under_the_cap(evidence_root):
+    """Joined into one string, the system blocks' marks still hold their slots under the four-mark cap
+    (``wire_layout["system_cache_marks"]``): with four marked blocks the seal's mark, a fifth, is dropped and disclosed
+    before the owner's TTL is stamped, as where the blocks go as a list, and with three it stays. A kept fifth took that
+    ``ttl`` to a server that refuses the field, on the one send ``single_physical_send`` allows (Astra, sys-r2)."""
+    client, seen = LLMClient(api_key="unused"), []
+    for marked in (3, 4):
+        messages = _transcript()
+        messages[0]["content"] = [{"type": "text", "text": f"block {index}", "cache_control": {"type": "ephemeral"}}
+                                  for index in range(marked)]
+        for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+            target = {**_target(), "base_url": base_url}
+            kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                                 copy.deepcopy(TOOLS), skip_capability_fetch=True)
+            client._normalize_payload_cache_ttl(target, kwargs)
+            shape, note = type(kwargs["messages"][0]["content"]).__name__, client._cache_breakpoint_tls.pending or {}
+            seen.append((shape, _markers({"messages": kwargs["messages"][1:]}), note.get("dropped")))
+    sealed = [{"type": "ephemeral", "ttl": "1h"}]
+    assert seen == [("list", sealed, None), ("str", sealed, None), ("list", [], 1), ("str", [], 1)], seen
+
+
 def test_the_persons_own_server_keeps_the_first_blocks_key_across_review_rounds(evidence_root):
     """The person's own server is sent the system message as one string, and the affinity key still names its first
     block (``_prompt_cache_identity``, the block read back by its recorded range): two rounds of one review, whose
