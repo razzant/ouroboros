@@ -7,7 +7,7 @@ import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
-import { doorSignHtml } from './page_icons.js';
+import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { chipHtml, skillIconHtml } from './skill_presentation.js';
 import { tr, fmt } from './i18n.js';
 import { fetchJson } from './api_client.js';
@@ -370,7 +370,7 @@ export function sheetShell(titleHtml, metaText, modifier = '') {
                 <div class="document-reader-meta" data-place-meta>${escapeHtml(metaText)}</div>
             </div>
             <div class="document-reader-actions"></div>
-            <button type="button" class="btn btn-default document-reader-close" data-place-close>${tr('places.close', 'Close')}</button>
+            <button type="button" class="btn btn-default btn-glyph document-reader-close" data-place-close aria-label="${escapeHtml(tr('places.close', 'Close'))}" title="${escapeHtml(tr('places.close', 'Close'))}">${SHELL_ICONS.close}</button>
         </div>
         <div class="document-reader-body place-sheet-body scroll-fade-y is-quiet-focus" tabindex="-1" data-place-body></div>
     </div>`;

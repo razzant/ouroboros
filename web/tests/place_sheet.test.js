@@ -15,6 +15,7 @@ import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 import { installCardDom } from './helpers/card_dom.js';
 import { doorIn, drawnDoor } from './helpers/door_sign.js';
+import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
 const { places } = normalizePlacesResponse(FIXTURE.places);
@@ -201,6 +202,8 @@ test('a confirmation scoped to another account is not this sender; the same or n
         const place = identityPlace({ owner_accounts: [...base.owner_accounts,
             { platform_actor_id: sendingAccount.id, label: sendingAccount.label, ...(scope === undefined ? {} : { account_id: scope }) }] });
         const sheet = openPlaceSheet(place); await settled();
+        // Its way out is the shared ×, named in the owner's words, the name also its tooltip (#4373 item 7).
+        assert.deepEqual(wayOut(document.body.querySelector('[data-place-close]')), sharedClose('Close'));
         const accounts = document.body.querySelector('[data-place-section="accounts"]');
         assert.equal(/It writes here as you/.test(accounts.textContent), owner, `scope ${scope}`);
         assert.equal(accounts.querySelectorAll('[data-place-act="confirm"]').length, owner ? 0 : 1, `scope ${scope}`);
