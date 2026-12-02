@@ -1345,14 +1345,18 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-layout .files-sidebar { --scroll-fade-top-clear: var(--files-band-h, 0px); }
 .files-preview { padding-top: var(--files-band-h); }
 
+/* The filter and the Hidden files switch share a row while the filter keeps room for its words (12.5em of its own
+   type: the placeholder with a search field's padding); a narrower row, or a finger's larger type, puts the switch on
+   the next line rather than cutting the filter's words. */
 .files-toolbar {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     padding: calc(var(--files-band-h, 0px) + 12px) var(--page-header-padding-x) 10px;
     flex-shrink: 0;
 }
 
-.files-toolbar input { flex: 1; min-width: 0; }
+.files-toolbar > input { flex: 1 1 12.5em; min-width: 0; }
 
 .files-browser-header {
     display: flex;
@@ -1431,10 +1435,13 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     border: none;
     background: transparent;
     color: var(--text-primary);
+    /* A row is a button that reads in the reading face at the body size, not the browser's button font. */
+    font: inherit;
+    font-size: var(--type-body);
     border-radius: var(--radius-inner);
     padding: 10px 12px;
     cursor: pointer;
-    text-align: left;
+    text-align: start;
     /* A row is a control: pressing or right-clicking it never selects its name (the preview keeps selection). */
     -webkit-user-select: none;
     user-select: none;
@@ -1452,6 +1459,8 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
 
 /* The selected file keeps its own ink on the accent's faint wash, with no ring (DESIGN principle 4). */
 .files-entry.selected { background: var(--accent-10); }
+/* A hidden (dot) entry follows the folder's own ones (files.js) in the meta ink: there, readable, never in the way. */
+.files-entry[data-hidden-entry] { color: var(--text-meta); }
 
 .files-entry-icon,
 .files-entry-chevron { display: inline-flex; align-items: center; justify-content: center; color: var(--text-secondary); }
@@ -1471,9 +1480,11 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     font-size: var(--type-meta);
 }
 
+/* The page's own sentences in the list and the preview (an empty folder, what Hidden files leaves out, nothing chosen)
+   read in the meta ink: quiet beside the names, still reading contrast (DESIGN principle 5). */
 .files-empty {
     padding: 18px 12px;
-    color: var(--text-muted);
+    color: var(--text-meta);
     font-size: var(--type-body);
 }
 
@@ -1535,8 +1546,11 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     white-space: pre-wrap;
     word-break: break-word;
 }
-/* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. */
+/* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. Nothing
+   chosen, it is the empty pane's one sentence and stands in its middle, where no notice covers it. */
 .files-preview-content > .files-empty { padding: 0; font-family: var(--font-sans); white-space: normal; }
+.files-preview-content:has(> .files-choose) { display: grid; place-items: center; }
+.files-preview-content > .files-choose { text-align: center; }
 
 .files-editor-shell {
     display: flex;
@@ -6713,8 +6727,35 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     .evo-campaign-actions { --control-h: var(--touch-target-min); --control-pad-y: 0px; }
 }
 .evo-campaign :is(.evo-meta, .ui-status) { overflow-wrap: anywhere; }
-@container (max-width: 420px) {
-    .evo-campaign-actions { margin-inline-start: 0; }
+/* A narrow tab body (a phone, a tablet's side column: the Dashboard's narrow width, as its tables have it): the main
+   action takes its own row and Pause and Run review share the next, half each, so none is left alone on a row; Pause
+   keeps its place while it waits. Wider, as the pane beside a desk window's sidebar, the three keep one row. Under
+   the history the count (the line's first part) keeps its own line and the check starts the next, whatever it says
+   (checking, saved, failed); the dot that led to it goes with the line it would have ended, while a failure keeps
+   the dot before Try again. */
+@container dashboard (max-width: 26rem) {
+    .evo-campaign-actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-inline-start: 0; }
+    .evo-campaign-actions > .btn-primary { grid-column: 1 / -1; }
+    .evo-story-status > .evo-meta:first-child { flex-basis: 100%; }
+    .evo-story-status > .evo-meta:first-child + [aria-hidden] { display: none; }
+}
+/* Wider, the line under the history fits on its own terms, not the verbs': while the check ends it (checking, saved)
+   the count, its dot and the check keep one line, the count and the dot at their width and the check's words wrapping
+   in their own place when the line runs short, so the check never starts the next line and leaves the dot at the end
+   of this one; the check's mark keeps to its first line. A line that goes on to Try again wraps as before. */
+@container dashboard (width > 26rem) {
+    .evo-story-status:not(:has(> [data-retry])) { flex-wrap: nowrap; align-items: flex-start; }
+    .evo-story-status > :is(.evo-meta:first-child, [aria-hidden]) { flex-shrink: 0; }
+    .evo-story-status > .evo-progress > .status-mark { align-self: flex-start;
+        margin-top: calc((var(--type-meta) * var(--line-meta) - var(--mark-fact)) / 2); }
+}
+/* There, under a finger, each row of verbs keeps the touch minimum as its least height and grows with a long
+   translation instead of cutting it: the box comes from its tokens, a line's inset as with a mouse. */
+@media (pointer: coarse) {
+    @container dashboard (max-width: 26rem) {
+        .evo-campaign-actions { --control-h: auto; --control-pad-y: var(--space-2);
+            grid-auto-rows: minmax(var(--touch-target-min), auto); }
+    }
 }
 
 /* How Ouroboros changed: the head, one measure at a time (the shared segments, wrapping on a narrow card so none
@@ -8148,7 +8189,6 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
-.skills-official-toggle { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-body); cursor: pointer; }
 .skills-list-status:empty { display: none; }
 .skills-list-status { margin-bottom: var(--space-2); }
 /* The organization's required extensions that are not running: one tray above the list, a missing one included. */

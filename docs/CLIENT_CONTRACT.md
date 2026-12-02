@@ -607,15 +607,15 @@ The list itself releases nothing. After explicit owner selection, send **only** 
 - **Network facts:** `bind_host` and `recommended_url`.
 - **`restart_state`:** saved settings awaiting restart; `running` holds each pending key's value still in force.
 - **`effects`:** when a saved key is consumed: `now`, `next_call`, `next_wake`, `next_task`, `restart` or `local_model` (the local model's own Stop, then Start).
-- **`tokens`:** one per key that is not a secret, covering its stored value and whether it is stored, for a conditional write.
+- **`tokens`:** opaque stored-value and presence conditions for non-secret keys. Coverage tokens distinguish a missing key from the same level saved by a compatibility upgrade.
 - **`setup_contract`:** the same vocabulary as setup.
-- **Other facts:** policy (`policy_state`: Access and Supervisor; its review axis is gone with the retired review enforcement) and agent roster.
+- **Other facts:** policy (`policy_state`: Access; `supervisor` for your work and `consciousness_supervisor` for its own life) and agent roster. Supervisor axes distinguish process coverage from `next_task`; sources are `saved`, `environment`, `default`, `legacy` (an existing document without the own-life key; both paths agree), `deployment_policy`, and `unknown`. Locked boot or task admission can save the compatibility value. If that would change the level, `after_legacy_upgrade` and `without_legacy_upgrade` name the alternatives. The flat setting matches `next_task`; both are omitted if unverified. An unreadable document or unstable process observation supplies no Safety tokens, but deployment policy alone can still determine a level. An explicit coverage save omits an unknown receipt side; reread Settings after success.
 
 Secrets are masked: password types use the configured placeholder; others a short prefix plus `...`.
 
 **Saving.** `POST /api/settings` takes changed keys only (`SettingsSaveRequest`):
 - **Masked values:** mean "unchanged"; `""` clears.
-- **Conditions:** `if_unchanged: {KEY: token}` writes only while each named key still holds the value its token was read with; other keys never matter. `connection` is no key: a `_meta.connections[].revision` (`<id>#…`, opaque, per process, no secret) checked against that connection now. A mismatch answers `409 settings_changed_elsewhere` (`saved: false`, nothing written). An ordinary scalar write sends none (the last writer wins); an edit of a list and an Undo do. `unset: [KEY]` removes an ordinary non-secret key the same body does not assign (Undo sends its token): a never-stored choice returns unstored. `409 settings_precondition_failed`: the document kept changing under the save; nothing is written.
+- **Conditions:** `if_unchanged: {KEY: token}` writes only while each named key still holds the value its token was read with; other keys never matter. `connection` is no key: a `_meta.connections[].revision` (`<id>#…`, opaque, per process, no secret) checked against that connection now. A mismatch answers `409 settings_changed_elsewhere` (`saved: false`, nothing written). An ordinary scalar write sends none (the last writer wins); an edit of a list and an Undo do. `unset: [KEY]` removes an ordinary non-secret key the same body does not assign (Undo sends its token): a never-stored choice returns unstored, including when it restores a launch-only worker or per-root subagent cap. `409 settings_precondition_failed`: the document kept changing under the save; nothing is written.
 - **Settings with their own writer:**
   - Language uses only `POST /api/ui/i18n/language`; settings saves report it in `ignored_keys`.
   - The access, context and safety controls go through `POST /api/owner/*`.
@@ -673,7 +673,7 @@ Room writers return saved `cognition` (`context_mode`, `effort_range`, `subagent
 - **Downloading:** `GET /api/files/download?upload=<id>`.
 
 **The file browser** works inside one root: the configured file-browser folder. Without one, a loopback request browses the home folder and a remote one is refused (400). Every path is relative to that root:
-- **Reading:** `GET /api/files/list` (at most 500 entries, directories first), `read` (text capped at 256 KiB or 120,000 characters), `content` and `download` with `?path=`.
+- **Reading:** `GET /api/files/list` (at most 500 entries: the folder's own before its hidden dot entries, directories first in each; `filter=` keeps the names that contain it, ignoring case, before that cap), `read` (text capped at 256 KiB or 120,000 characters), `content` and `download` with `?path=`.
 - **Writing:** `POST /api/files/upload` (multipart `file` and `path`; at most 100 MiB), `mkdir`, `write`, `delete` and `transfer`. Each answers `FileChangeResponse`.
 - **Repeating a write:** `write` overwrites, so it is safe to repeat. `mkdir`, `upload` and a repeated copy answer 409 (the target exists); a repeated `delete` or `move` answers 404.
 

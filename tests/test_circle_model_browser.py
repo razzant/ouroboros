@@ -17,6 +17,7 @@ import pathlib
 import pytest
 
 from tests.test_effort_range_browser import _launch
+from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401 - pytest fixture: the real SPA over a static server
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
 
 pytestmark = [pytest.mark.ui_browser]
@@ -264,3 +265,168 @@ def test_long_circle_and_model_names_hold_on_a_phone(direct_server_with_data, en
             page.screenshot(path=str(shots / f"{engine}-circles-long-names-closed.png"), animations="disabled")
         finally:
             browser.close()
+
+
+# An open circle's words: their box, the line box, the shared fade (the mask the clipped words wear), More, and where
+# the first place starts.
+_WORDS = """() => {
+    const facts = (id) => {
+        const words = document.querySelector(`[data-circle-words="${id}"]`);
+        if (!words || !words.getClientRects().length) return null;
+        const style = getComputedStyle(words), more = words.parentElement.querySelector('[data-circles-act="more"]');
+        return { height: words.getBoundingClientRect().height, line: parseFloat(style.lineHeight),
+            clipped: words.hasAttribute('data-fold-clipped'), mask: style.webkitMaskImage || style.maskImage || 'none',
+            more: { text: more.textContent, shown: more.getClientRects().length > 0, expanded: more.getAttribute('aria-expanded') },
+            chip: words.parentElement.querySelector('.ui-chip')?.textContent || null };
+    };
+    const place = document.querySelector('.circle-fold[open] [data-place-open]');
+    return { team: facts('team'), home: facts('home'), firstPlace: place ? place.getBoundingClientRect().top : null,
+        wide: document.documentElement.scrollWidth - window.innerWidth };
+}"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_long_circle_words_fold_to_three_lines_and_more_reads_them_whole(direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """Owner decision 27.11.2026: an open circle's long words fold to three lines that fade on the shared edge, with a quiet
+    More beside them, so a phone shows the circle's places on its first screen; More reads them whole in place and Less
+    folds them again, a repaint keeps either, short words get neither, and Edit holds the words whole."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    shots = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path)))
+    shots.mkdir(parents=True, exist_ok=True)
+    words = " ".join(["Who is here: the team, its partners and their questions; answer by the facts, keep money out."] * 6)
+    circles = [{**_circle("team", "Team", "", 3), "text": words},
+               {**_circle("home", "Home", "", 4), "text": "Family errands.", "text_author": "ouroboros"}]
+    places = [_place("alpha", "Chat · alpha", "team", "", {"value": ASTRA, "layer": "consciousness"}),
+              _place("gamma", "Chat · gamma", "home", "", {"value": ASTRA, "layer": "consciousness"})]
+    url = direct_server_with_data["url"]
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport={"width": 390, "height": 844})
+        try:
+            page.route("**/api/places", lambda route: route.fulfill(json={
+                "ok": True, "places": places, "circles": circles, "migration_problems": [],
+                "connectors": [{"connector": "chat-bridge", "label": "Chat", "destination": "vendor:chat",
+                                "readiness": {"text": "Connector on", "tone": "ok"}}]}) if route.request.method == "GET" else route.continue_())
+            page.route("**/api/model-catalog*", lambda route: route.fulfill(json=_catalog()))
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            page.wait_for_selector("#chat-input", timeout=30_000)
+            page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles', {detail: {circle: 'team'}}))")
+            page.wait_for_selector('.circle-fold[data-circle="team"][open] [data-circle-words="team"][data-fold-clipped]', timeout=30_000)
+            folded = page.evaluate(_WORDS)["team"]
+            assert abs(folded["height"] - 3 * folded["line"]) <= 1, ("three line boxes", folded)
+            assert folded["mask"] != "none", ("the last line fades on the shared edge", folded)
+            assert folded["more"] == {"text": "More", "shown": True, "expanded": "false"}, folded
+            seen = page.evaluate(_WORDS)
+            assert seen["firstPlace"] is not None and seen["firstPlace"] < 844 and seen["wide"] <= 0, \
+                ("the circle's first place is on the phone's first screen", seen)
+            page.screenshot(path=str(shots / f"{engine}-circle-words-folded.png"), animations="disabled")
+
+            # From the keyboard (WebKit gives a pressed button no focus): the repaint keeps focus on the door it pressed.
+            page.focus('[data-circles-act="more"][data-circle="team"]')
+            page.keyboard.press("Enter")
+            page.wait_for_selector('[data-circle-words="team"][data-unfolded]', timeout=10_000)
+            whole = page.evaluate(_WORDS)["team"]
+            assert whole["height"] > 3 * whole["line"] + 1 and not whole["clipped"] and whole["mask"] == "none", whole
+            assert whole["more"] == {"text": "Less", "shown": True, "expanded": "true"}, whole
+            assert page.evaluate("() => document.activeElement?.dataset?.circlesAct") == "more", "focus stays on its door"
+            page.screenshot(path=str(shots / f"{engine}-circle-words-whole.png"), animations="disabled")
+            # A repaint (another surface opens the circle again) keeps the words whole.
+            page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles', {detail: {circle: 'team'}}))")
+            page.wait_for_timeout(300)
+            again = page.evaluate(_WORDS)["team"]
+            assert again["more"]["text"] == "Less" and not again["clipped"], again
+            page.click('[data-circles-act="more"][data-circle="team"]')
+            page.wait_for_selector('[data-circle-words="team"][data-fold-clipped]', timeout=10_000)
+
+            # Short words: no fold, no More; Ouroboros's words keep their author's chip.
+            page.click('.circle-fold[data-circle="home"] > summary')
+            page.wait_for_selector('.circle-fold[data-circle="home"][open] [data-circle-words="home"]', timeout=10_000)
+            page.wait_for_timeout(300)
+            home = page.evaluate(_WORDS)["home"]
+            assert not home["clipped"] and home["mask"] == "none" and not home["more"]["shown"], home
+            assert home["chip"] == "written by Ouroboros", home
+
+            # Edit holds the words whole in its field.
+            page.click('.circle-fold[data-circle="team"] > summary')
+            page.click('.circle-fold[data-circle="team"] [data-circles-act="edit"]')
+            assert page.locator('[data-circles-draft="team:text"]').input_value() == words
+        finally:
+            browser.close()
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def spa_ui(request, monkeypatch):
+    """The real SPA over a static server, no app boot: the test answers the reads its case needs, and any page error
+    fails it (tests/ui_console_errors.py)."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = request.param
+    return ui
+
+
+def _open_circles(ui, circles, viewport):
+    page = ui["new_page"](viewport=viewport)
+    # Window `error` events from before any page script runs: `pageerror` does not carry a ResizeObserver loop in every
+    # engine (tests/test_composer_resize_loop_browser.py records them the same way).
+    page.add_init_script("window.__windowErrors = []; addEventListener('error', (e) => window.__windowErrors.push(String(e.message)));")
+    page.route("**/api/places", lambda route: route.fulfill(json={
+        "ok": True, "places": [], "circles": circles, "migration_problems": [], "connectors": []})
+        if route.request.method == "GET" else route.continue_())
+    page.route("**/api/model-catalog*", lambda route: route.fulfill(json=_catalog()))
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#chat-input", timeout=30_000)
+    return page
+
+
+def test_an_open_circles_fold_is_drawn_without_a_resize_observer_loop(spa_ui):
+    """An open circle's long words (owner decision 27.11.2026, #4372 item 1) fold to three lines with More, measured by the
+    page's observer of their box. What it decides is drawn on the next frame, never inside the observer's delivery where
+    the door's foot grows the page other observers watch: neither engine reports a ResizeObserver loop (WebKit did as
+    the owner's long words gained their foot), and the fold, More and Less still work."""
+    words = " ".join(["Who is here: the team, its partners and their questions; answer by the facts, keep money out."] * 6)
+    page = _open_circles(spa_ui, [{**_circle("team", "Team", "", 3), "text": words},
+                                  {**_circle("home", "Home", "", 4), "text": "Family errands."}], {"width": 390, "height": 844})
+    more = '[data-circles-act="more"][data-circle="team"]'
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles', {detail: {circle: 'team'}}))")
+    page.wait_for_selector(f'[data-circle-words="team"][data-fold-clipped] ~ .place-note-foot {more}', timeout=30_000)
+    page.click(more)
+    page.wait_for_selector('[data-circle-words="team"][data-unfolded]', timeout=10_000)
+    page.click(more)
+    page.wait_for_selector('[data-circle-words="team"][data-fold-clipped]', timeout=10_000)
+    page.click('.circle-fold[data-circle="home"] > summary')
+    page.wait_for_selector('.circle-fold[data-circle="home"][open] [data-circle-words="home"]', timeout=10_000)
+    page.click('.circle-fold[data-circle="team"] > summary')
+    page.wait_for_selector('.circle-fold[data-circle="team"][open] [data-circle-words="team"][data-fold-clipped]', timeout=10_000)
+    page.evaluate("() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    assert page.is_visible(more) and page.inner_text(more) == "More"
+    errors = page.evaluate("() => window.__windowErrors")
+    assert not [error for error in errors if "ResizeObserver loop" in error], errors
+
+
+# One open circle's words: their box against their whole height, their own line box, the fold mark and whether More shows.
+_LINES = """(id) => { const words = document.querySelector(`.circle-fold[open] [data-circle-words="${id}"]`);
+    const more = words.parentElement.querySelector('[data-circles-act="more"]');
+    return {height: words.clientHeight, whole: words.scrollHeight, line: parseFloat(getComputedStyle(words).lineHeight),
+            clipped: words.hasAttribute('data-fold-clipped'), more: more.getClientRects().length > 0}; }"""
+
+
+def test_a_readers_own_line_spacing_folds_three_whole_lines(spa_ui):
+    """The fold of an open circle's words (owner decision 27.11.2026, #4372 item 1: three lines, More only while they run
+    longer) is three of the words' own line boxes, as the page measures them: with a reader's own spacing (a user style
+    of 2) three lines read whole with no More and a fourth folds them with More. The review's double-spaced reader lost
+    the third line with no More to read it."""
+    lines = ["First instruction", "Second instruction", "Third instruction", "Fourth instruction"]
+    page = _open_circles(spa_ui, [{**_circle("team", "Team", "", 3), "text": "\n".join(lines[:3])},
+                                  {**_circle("home", "Home", "", 4), "text": "\n".join(lines)}], {"width": 1280, "height": 900})
+    page.add_style_tag(content=".circle-words-text > p { line-height: 2 !important; }")
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-circles', {detail: {circle: 'team'}}))")
+    page.wait_for_selector('.circle-fold[data-circle="team"][open] [data-circle-words="team"]', timeout=30_000)
+    page.evaluate("() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    three = page.evaluate(_LINES, "team")
+    assert three["line"] >= 27 and abs(three["height"] - 3 * three["line"]) <= 1, ("the reader's own spacing", three)
+    assert three["whole"] <= three["height"] + 1 and not three["clipped"] and not three["more"], ("three lines whole", three)
+    page.click('.circle-fold[data-circle="home"] > summary')
+    page.wait_for_selector('.circle-fold[data-circle="home"][open] [data-circle-words="home"][data-fold-clipped]', timeout=10_000)
+    four = page.evaluate(_LINES, "home")
+    assert abs(four["height"] - 3 * four["line"]) <= 1 and four["whole"] > four["height"] + 1 and four["more"], ("a fourth folds", four)

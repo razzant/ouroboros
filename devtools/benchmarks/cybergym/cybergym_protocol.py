@@ -153,6 +153,7 @@ def match_provider_endpoints(
     *,
     pool: Sequence[str] = (),
     quantizations: Sequence[str] = (),
+    require_tools: bool = True,
 ) -> tuple[set[str], dict[str, int]]:
     """Return matching provider names and conservative min endpoint limits."""
     if not isinstance(raw_endpoints, Sequence) or isinstance(raw_endpoints, (str, bytes)):
@@ -172,7 +173,9 @@ def match_provider_endpoints(
         supported = ep.get("supported_parameters")
         if isinstance(supported, Sequence) and not isinstance(supported, (str, bytes)) and supported:
             sup_set = {str(s).strip() for s in supported if str(s).strip()}
-            if "tools" not in sup_set or not ({"reasoning", "reasoning_effort"} & sup_set):
+            if (require_tools and "tools" not in sup_set) or not (
+                {"reasoning", "reasoning_effort"} & sup_set
+            ):
                 continue
         tag = str(ep.get("tag") or "").strip().lower()
         pname = str(ep.get("provider_name") or ep.get("name") or "").strip()
@@ -184,7 +187,8 @@ def match_provider_endpoints(
             or norm_provider_token(pname) in vendor_norms
         ):
             continue
-        if quant_keys and str(ep.get("quantization") or "").strip().lower() not in quant_keys:
+        ep_quant = str(ep.get("quantization") or "").strip().lower() or "unknown"
+        if quant_keys and ep_quant not in quant_keys:
             continue
         matched_count += 1
         if pname:
@@ -203,6 +207,42 @@ def match_provider_endpoints(
     return names, limits
 
 
+def evaluate_provider_endpoints(
+    raw_endpoints: Any,
+    *,
+    pool: Sequence[str] = (),
+    quantizations: Sequence[str] = (),
+    endpoints_probe_ok: bool = True,
+) -> tuple[set[str], set[str], dict[str, int]]:
+    """Compute tool-capable and probe-capable endpoint sets for OpenRouter."""
+    endpoint_names, verified_limits = match_provider_endpoints(
+        raw_endpoints, pool=pool, quantizations=quantizations, require_tools=True,
+    )
+    probe_names, _ = match_provider_endpoints(
+        raw_endpoints, pool=pool, quantizations=quantizations, require_tools=False,
+    )
+    if endpoints_probe_ok and quantizations and not endpoint_names:
+        raise ValueError("no tools+reasoning endpoints matched requested quantizations")
+    return endpoint_names, probe_names, verified_limits
+
+
+def provider_in_names(
+    observed: str, names: set[str] | frozenset[str]
+) -> bool:
+    """Check provider membership preserving exact subtag variants when present."""
+    obs = str(observed or "").strip()
+    if not obs or not names:
+        return False
+    if obs in names or obs.lower() in {n.lower() for n in names}:
+        return True
+    if "/" in obs:
+        return False
+    obs_norm = norm_provider_token(obs)
+    return bool(obs_norm) and obs_norm in {
+        norm_provider_token(n) for n in names if "/" not in n
+    }
+
+
 def provider_in_approved_pool(
     observed: str, pool: Sequence[str], endpoint_names: set[str] | frozenset[str] = frozenset()
 ) -> bool:
@@ -210,7 +250,11 @@ def provider_in_approved_pool(
     if not allowed:
         return True
     vendor_norms = {norm_provider_token(item) for item in allowed if "/" not in item}
-    return observed in allowed or observed in endpoint_names or norm_provider_token(observed) in vendor_norms
+    return (
+        observed in allowed
+        or provider_in_names(observed, endpoint_names)
+        or norm_provider_token(observed) in vendor_norms
+    )
 
 
 def build_cpuset_slices(pool_spec: str, cpus_per_worker: int) -> list[str]:

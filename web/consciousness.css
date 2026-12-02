@@ -78,7 +78,8 @@ textarea.ui-control.consciousness-owner-words {
 .cx-state { margin: 0; font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; color: var(--text-primary); }
 .cx-money, .cx-state-note, .cx-wakes-note, .cx-wakes-coverage { margin: 0; font-size: var(--type-body); line-height: var(--line-body); color: var(--text-secondary); }
 .cx-wakes-title { margin-top: var(--space-2); }
-.cx-wakes { display: flex; flex-direction: column; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.cx-wakes { display: flex; flex-direction: column; gap: var(--space-1); margin: 0; padding: 0; list-style: none;
+    container: wake-list / inline-size; }
 .cx-wake {
     display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: var(--space-3); align-items: baseline;
     font-size: var(--type-body); line-height: var(--line-body); color: var(--text-primary);
@@ -86,6 +87,14 @@ textarea.ui-control.consciousness-owner-words {
 .cx-wake-time { color: var(--text-meta); font-variant-numeric: tabular-nums; }
 .cx-wake-text { min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); }
 .cx-wake-outcome { font-size: var(--type-meta); color: var(--text-meta); }
+/* A narrow list (a phone, a narrow window): the time and the result share the first line, at its two ends, and the
+   words take the whole width under them, as Dashboard › Consciousness lays its wakes; a long result wraps at its end. */
+@container wake-list (max-width: 30rem) {
+    .cx-wake { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--space-1); }
+    .cx-wake-time { grid-area: 1 / 1; }
+    .cx-wake-outcome { grid-area: 1 / 2; justify-self: end; min-width: 0; overflow-wrap: anywhere; text-align: end; }
+    .cx-wake-text { grid-area: 2 / 1 / auto / -1; }
+}
 /* A wake in a place is a door to that place's sheet: the whole row is the target, one state layer over all of it;
    under a finger the row itself reaches the touch minimum, so neighbouring rows never share a reach. */
 .cx-wake-door {
@@ -223,7 +232,7 @@ textarea.ui-control.consciousness-owner-words {
 .circles-directory > .circle-fold:first-child { padding-top: 0; }
 .circles-directory > .circle-fold:last-child { padding-bottom: 0; }
 /* The head: the name, under it its words in one line in the reading ink, the count at the end of the name's line (the
-   caret too); open, the line gives way to the words whole below. A count the name's line cannot hold beside the
+   caret too); open, the line gives way to the words below. A count the name's line cannot hold beside the
    name (a long model name, a long circle name) goes under it, still at the line's end, and wraps there: nothing in
    the head is ever wider than the head. */
 .circle-fold.ui-disclosure > summary.circle-head { align-items: flex-start; flex-wrap: wrap; }
@@ -236,8 +245,21 @@ textarea.ui-control.consciousness-owner-words {
 /* The body starts where the head's name starts: past the caret (6px and its 1.5px border), its margins and the gap. */
 .circle-body { display: flex; flex-direction: column; gap: var(--space-3); padding-inline-start: calc(7.5px + 2px + var(--space-1) + var(--space-2)); }
 .circle-words { display: flex; flex-direction: column; gap: var(--space-2); }
-/* A circle's words read whole, their lines kept, in their author's voice (a note's material, .place-note). */
+/* A circle's words, their lines kept, in their author's voice (a note's material, .place-note). An open circle folds
+   them to three lines while they run longer: the last fades on the shared edge, one line deep (circles.js marks the
+   clipped words, never the note), and More beside them shows them whole in place; Edit holds them whole. A line is
+   the words' own line box (1lh), as circles.js measures it, so a reader's own spacing or minimum font size folds
+   three whole lines; an engine without the unit keeps the body type's line. */
 .circle-words-text > p { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.circle-words-text > [data-circle-words] {
+    --circle-words-line: calc(var(--type-body) * var(--line-body));
+    --circle-words-lines: 3;
+}
+@supports (height: 1lh) {
+    .circle-words-text > [data-circle-words] { --circle-words-line: 1lh; }
+}
+.circle-words-text > [data-circle-words]:not([data-unfolded]) { max-height: calc(var(--circle-words-line) * var(--circle-words-lines)); overflow: hidden; }
+.circle-words-text > [data-fold-clipped] { --scroll-fade-edge: var(--circle-words-line); }
 .circle-editor-end { margin-inline-start: auto; }
 .place-rows { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 /* The one place row: the §6 identity anatomy as one door. Its name, the service as a quiet label and the facts share

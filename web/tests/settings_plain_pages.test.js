@@ -76,12 +76,13 @@ function fakeServer(routes, values = {}) {
 }
 
 /** Mount `path` the way the shell does and show it; `asked` collects the questions the page asked first. */
-async function open(t, path, { values = {}, answer = true, routes = {} } = {}) {
+async function open(t, path, { values = {}, answer = true, routes = {}, configure = () => {} } = {}) {
     forgetSettingRows();
     forgetUnsavedRules();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
     for (const [route, body] of Object.entries(routes)) env.routes.set(route, response(body));
+    configure(server, env.routes);
     const asked = [];
     const opened = [];
     const container = new NodeStub();
@@ -148,6 +149,102 @@ test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and
     }
     // The Access levels and the autonomy words keep their names.
     assert.deepEqual(rowById('OUROBOROS_RUNTIME_MODE').control.options.map((option) => option.label), ['Light', 'Advanced', 'Pro', 'Cyber Pro']);
+});
+
+test('Permissions paints both Safety sources, drops the old source on press, and waits for a missing level', async (t) => {
+    const own = 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE';
+    const owner = 'OUROBOROS_SAFETY_MODE';
+    const route = '/api/owner/safety-mode';
+    const write = deferred();
+    let known = true;
+    const page = await open(t, 'permissions', { values: { [owner]: 'light', [own]: 'full' },
+        configure(server, routes) {
+            const document = server.document;
+            server.document = () => {
+                const data = document();
+                data._meta.policy_state.supervisor = { next_task: data[owner], source: data[owner] === 'light' ? 'environment' : 'saved' };
+                data._meta.policy_state.consciousness_supervisor = known
+                    ? { next_task: data[own], source: 'saved' } : { source: 'unknown' };
+                if (!known) delete data[own];
+                return data;
+            };
+            const send = routes.get(route);
+            routes.set(route, async (...args) => { await write.promise; return send(...args); });
+        } });
+    assert.match(page.meta(owner), /read first\. From the launch environment\.$/);
+    assert.match(page.meta(own), /File edits are not\. Saved in Settings\.$/);
+    known = false;
+    await page.shown();
+    assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
+    assert.equal(page.option(own, 'full').disabled, true);
+    assert.equal(page.option(owner, 'full').disabled, false);
+    known = true;
+    await page.shown();
+    assert.equal(page.option(own, 'full').disabled, false);
+
+    const press = page.press(page.option(owner, 'full'));
+    await settle();
+    try {
+        assert.match(page.meta(owner), /^Shell commands and scripts are read first too\./);
+        assert.doesNotMatch(page.meta(owner), /From the launch environment/);
+    } finally {
+        write.resolve();
+        await press;
+    }
+    assert.deepEqual(page.server.writes(route), [{ mode: 'full' }]);
+    assert.match(page.meta(owner), /Saved in Settings\.$/);
+});
+
+test('Permissions lets the owner settle a readable pending level and still asks before a possible lowering', async (t) => {
+    const own = 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE';
+    const route = '/api/owner/safety-mode';
+    const page = await open(t, 'permissions', { answer: false, values: { [own]: undefined },
+        configure(server) {
+            const document = server.document;
+            server.document = () => {
+                const data = document();
+                if (data[own] === undefined) {
+                    delete data[own];
+                    data._meta.policy_state.consciousness_supervisor = {
+                        source: 'unknown', after_legacy_upgrade: 'light', without_legacy_upgrade: 'off' };
+                } else {
+                    data._meta.policy_state.consciousness_supervisor = { source: 'saved', next_task: data[own] };
+                }
+                return data;
+            };
+        } });
+    assert.match(page.meta(own), /Outgoing if Settings initializes this level, otherwise Off\. Choose a level for new tasks\./);
+    assert.deepEqual(page.row(own).querySelectorAll('[data-setting-value]')
+        .map((button) => [button.getAttribute('aria-pressed'), button.disabled]),
+        [['false', false], ['false', false], ['false', false]]);
+    await page.press(page.option(own, 'off'));
+    assert.equal(page.asked.length, 1);
+    assert.equal(page.asked[0].danger, true);
+    assert.match(page.asked[0].body, /could be Outgoing.*may lower coverage/);
+    assert.deepEqual(page.server.writes(route), [], 'declining leaves the existing coverage unchanged');
+    await page.press(page.option(own, 'full'));
+    assert.equal(page.asked.length, 1, 'the stronger level needs no lower-level confirmation');
+    assert.equal(page.server.writes(route).length, 1);
+    assert.equal(page.server.writes(route)[0].mode, 'full');
+    assert.equal(page.option(own, 'full').getAttribute('aria-pressed'), 'true');
+    assert.match(page.meta(own), /Saved in Settings\.$/);
+});
+
+test('Permissions explains why a failed policy projection has no operable Safety level', async (t) => {
+    const own = 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE';
+    const page = await open(t, 'permissions', { configure(server) {
+        const document = server.document;
+        server.document = () => {
+            const data = document();
+            delete data._meta.policy_state;
+            delete data[own];
+            return data;
+        };
+    } });
+    assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
+    assert.equal(page.option(own, 'full').disabled, true);
+    await page.press(page.option(own, 'full'));
+    assert.deepEqual(page.server.writes('/api/owner/safety-mode'), []);
 });
 
 test('Access is four choices, each with its line; its meta says both values while a restart waits and one line otherwise', async (t) => {
