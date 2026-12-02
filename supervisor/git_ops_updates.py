@@ -201,12 +201,16 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
     blindly. The apply path plans from Git on its own (``merge_plan``)."""
     branch_dev, _branch_stable = _go().managed_branch_defaults()
     from ouroboros.update_channels import get_update_channel
+    from supervisor.git_ops_reset import _foreign
 
     update_channel = get_update_channel()
     remote_name, remote_branch, branch_ref = _go()._managed_update_target(update_channel)
+    # Decided first (#4696): another checkout over the launch's data root gets no remote repair, fetch, target or
+    # verified check, so a consumer that records only check_ok (update_letter.refresh_after_check) records nothing.
+    foreign = _foreign("Update check") if fetch else ""
     official_remote_ok = True
     official_remote_err = ""
-    if fetch and remote_name:
+    if fetch and remote_name and not foreign:
         official_remote_ok, official_remote_err = _go().ensure_official_update_remote()
     state: Dict[str, Any] = {
         "managed": bool(_go()._read_managed_repo_meta()),
@@ -231,6 +235,9 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         "available": False,
         "safe_to_apply": False,
     }
+    if foreign:
+        state["warnings"].append(f"foreign_checkout:{foreign}")
+        return state
     if remote_name:
         url_rc, remote_url, _url_err = _go().git_capture(["git", "remote", "get-url", remote_name])
         state["official_repo_url"] = _public_repo_url(
@@ -296,7 +303,9 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         state["warnings"].append("official_status_requires_check")
         try:
             from supervisor import state as sup_state
-            cache = (sup_state.load_state_for(_go().current_drive_root(), fallback=_go().load_state) or {}).get("managed_update_cache") or {}
+            saved = {} if _foreign("Update cache read") else sup_state.load_state_for(
+                _go().current_drive_root(), fallback=_go().load_state)  # another checkout's cache is not this one's
+            cache = (saved or {}).get("managed_update_cache") or {}
             identity_matches = all(
                 str(cache.get(key) or "") == str(state.get(key) or "")
                 for key in ("remote", "remote_branch", "target_ref", "update_channel")
