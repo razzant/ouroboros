@@ -39,7 +39,7 @@ def role_ui(subscription_ui):
             ui["settings"].update(payload)
             result = {"status": "saved", "saved": True, "restart_required": False}
         else:
-            result = ui["settings"]
+            return route.fallback()  # Use the shared GET, including the token of the roster just read.
         route.fulfill(content_type="application/json", body=json.dumps(result))
 
     ui["page"].route("**/api/settings", settings_route)
@@ -118,7 +118,7 @@ def test_model_picker_roundtrips_openrouter_native_model_and_connection(role_ui,
     assert ce._save(tmp_path, {'owner_acks': {obsolete['route_fp']: obsolete}})
     if surface == 'agents':
         settings['OUROBOROS_SUBAGENTS'] = {'enabled': True, 'items': [
-            {'subagent_id': agent, 'recommended_use': 'Inspect the project.',
+            {'subagent_id': agent, 'recommended_use': 'Inspect the project.', 'review_eligible': agent == 'legacy',
              'route': {'kind': 'api_model', 'target_id': value}}
             for agent, value in [('sample', 'another/model'), ('legacy', 'vendor/model')]
         ]}
@@ -290,7 +290,7 @@ def test_agent_filtered_reselection_keeps_saved_route(role_ui, saved):
     api_lane(ui)
     ui['settings'].update(OUROBOROS_CONNECTIONS=[{'kind': 'openrouter', 'name': 'public', 'api_key': 'fixture-public-key'}],
                           OUROBOROS_SUBAGENTS={'enabled': True, 'items': [
-                              {'subagent_id': 'sample', 'recommended_use': 'Inspect the project.',
+                              {'subagent_id': 'sample', 'recommended_use': 'Inspect the project.', 'review_eligible': True,
                                'route': {'kind': 'api_model', 'target_id': saved}}]})
     ui['fixture']['catalog']['items'] = [
         {'provider_id': lane, 'id': model, 'value': value}
@@ -312,7 +312,7 @@ def test_agent_filtered_reselection_keeps_saved_route(role_ui, saved):
     assert source.input_value() == 'api:openrouter' and field.input_value() == native
     assert press_editor_save(page).startswith('Saved')
     assert saved_catalog(ui)['items'][0] == {
-        'subagent_id': 'sample', 'recommended_use': 'Inspect the project.',
+        'subagent_id': 'sample', 'recommended_use': 'Inspect the project.', 'review_eligible': True,
         'route': {'kind': 'api_model', 'target_id': saved},
     }
     capture(page, f'agent-filtered-reselection-{saved.replace("/", "_").replace(":", "_")}')

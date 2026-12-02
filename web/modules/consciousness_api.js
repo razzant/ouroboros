@@ -522,9 +522,11 @@ export function parseRoster(raw) {
     } catch { return null; }
 }
 
-/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. */
+/** The roster with one row (or none, with '') marked as the row that re-checks flagged actions. A row is found by its id
+ *  as the server reads it, spaces around it trimmed, and keeps it as written. */
 export function markRecheckRow(roster, rowId) {
-    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(rowId) && text(item?.subagent_id) === rowId })) };
+    const id = text(rowId).trim();
+    return { ...roster, items: roster.items.map((item) => ({ ...item, rechecks_flags: Boolean(id) && text(item?.subagent_id).trim() === id })) };
 }
 
 /** The second-check facts read from the saved roster: the marked row and why it does not run (`row_disabled`,

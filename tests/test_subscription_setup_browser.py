@@ -117,6 +117,21 @@ def subscription_ui():
                   "tokens": {key: f"fixture-{key.lower()}" for key in (
                       "OUROBOROS_MODEL", "USE_LOCAL_MAIN", "OUROBOROS_MODEL_ACCOUNTS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES")}},
     }
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING, normalize_configured_subagents
+    from ouroboros.gateway.owner_settings import setting_tokens
+    from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL, review_pool_save_judgement
+
+    fixture_tokens = settings["_meta"]["tokens"]
+
+    def roster_tokens():
+        return setting_tokens(settings, (SUBAGENTS_SETTING,))
+
+    def read_settings():
+        meta = settings.get("_meta", {})
+        if meta.get("tokens") is not fixture_tokens:  # Some scenarios supply the entire gateway response.
+            return settings
+        tokens = {**fixture_tokens, **roster_tokens()}
+        return {SUBAGENTS_SETTING: "", **settings, "_meta": {**meta, "tokens": tokens}}
 
     class Handler(SimpleHTTPRequestHandler):
         def log_message(self, *_):
@@ -229,7 +244,26 @@ def subscription_ui():
             elif path == "/api/owner/safety-model":
                 # Save writes the checker's changed keys first (models, their flags and per-slot
                 # options, the Agents roster), in the gateway's owner transaction.
-                settings.update(payload.get("settings") or {})
+                condition = payload.get("if_unchanged") or {}
+                if SUBAGENTS_SETTING in condition and condition[SUBAGENTS_SETTING] != roster_tokens()[SUBAGENTS_SETTING]:
+                    route.fulfill(status=409, json={"saved": False, "code": "settings_changed_elsewhere",
+                                                   "error": "Changed on another device. Reload the current value before saving."})
+                    return
+                changes = payload.get("settings") or {}
+                if SUBAGENTS_SETTING in changes:
+                    try:
+                        roster = normalize_configured_subagents(changes[SUBAGENTS_SETTING])[1]
+                    except ValueError as exc:
+                        route.fulfill(status=400, json={"saved": False, "error": str(exc)})
+                        return
+                    error = review_pool_save_judgement(roster, settings, allow_empty=payload.get(ALLOW_EMPTY_REVIEW_POOL) is True)
+                    if error:
+                        route.fulfill(status=400, json={"saved": False, "code": "empty_review_pool", "error": error})
+                        return
+                    changes = {**changes, SUBAGENTS_SETTING: roster}
+                settings.update(changes)
+                if SUBAGENTS_SETTING in changes and "available_subagents" in settings["_meta"]:
+                    settings["_meta"]["available_subagents"] = {"source": "configured", "candidate": None}
                 body = {"ok": True}
         elif path == "/api/claudexor/maintenance/harnesses":
             body = {"harnesses": []}  # the running engine's answer with no program of its own; a test serves its rows
@@ -249,7 +283,7 @@ def subscription_ui():
                         "window": window_projection(WindowRecord("fixture", reserve=65536,
                             total=WindowLimit(window, "total", "user_setting") if window else None))}
             else:
-                body = settings
+                body = read_settings()
         elif path == "/api/review-pool":
             body = backend.get("review_pool", {"pool": [], "excluded": [], "last_executions": {},
                                                "row_costs": {}, "config_error": "", "migration": None})
