@@ -929,7 +929,8 @@ class _PayloadCachePolicyMixin:
         the tools segment carries none and fewer than four markers are already declared (a
         system message the person's own server is sent as one string declares the marks its
         blocks carried, ``wire_layout["system_cache_marks"]``, and under the cap below they keep
-        their slots between the tool schemas and the messages).
+        their slots between the tool schemas and the messages, the first that asked for an hour,
+        ``system_cache_first_1h``, promoting the kept marks as it would from its slot).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -979,7 +980,8 @@ class _PayloadCachePolicyMixin:
                         break
             declared = len(breakpoints)
             tool_marks = len(self._payload_cache_breakpoints({"tools": tools}))  # first; the joined marks next
-            cap = self._MAX_CACHE_BREAKPOINTS - min(joined, max(0, self._MAX_CACHE_BREAKPOINTS - tool_marks))
+            kept_joined = min(joined, max(0, self._MAX_CACHE_BREAKPOINTS - tool_marks))
+            cap = self._MAX_CACHE_BREAKPOINTS - kept_joined
             if declared > cap:
                 for holder in breakpoints[cap:]:
                     holder.pop("cache_control", None)
@@ -992,7 +994,9 @@ class _PayloadCachePolicyMixin:
             if global_ttl in _VALID_CACHE_TTLS:
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = global_ttl
-            if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints):
+            hour = (target.get("wire_layout") or {}).get("system_cache_first_1h")  # a kept joined mark's own tier
+            if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints) or (
+                    global_ttl not in _VALID_CACHE_TTLS and type(hour) is int and 0 <= hour < kept_joined):
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = "1h"
         if not hasattr(self, "_cache_breakpoint_tls"):

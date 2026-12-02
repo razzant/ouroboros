@@ -164,8 +164,9 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     that family. The person's own server is sent that system message as one string whatever moved
     (``_one_system_string``), each block's place in it stamped as ``wire_layout["system_spans"]`` for the readers
     of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the range after
-    them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` for the send-time
-    finalizer; the built-in model's sender folds its own copy (``llm_local``)."""
+    them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first that asked for
+    an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender folds its own copy
+    (``llm_local``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
@@ -178,15 +179,17 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
             if notice is not None:  # where C starts in the string: after the declared stable blocks
                 notice["stable_blocks"] = int(messages[0][STABLE_PREFIX_BLOCKS_KEY])
         if marks:
-            layout["system_cache_marks"] = marks
+            layout["system_cache_marks"] = len(marks)
+        if (hour := next((i for i, mark in enumerate(marks) if mark.get("ttl") == "1h"), None)) is not None:
+            layout["system_cache_first_1h"] = hour  # the first of those marks that asked for an hour
     if layout:
         target["wire_layout"] = layout
     return projected
 
 
-def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[List[int]], int]:
+def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[List[int]], List[Dict]]:
     """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it,
-    and how many of those blocks carried a cache mark on non-empty text (the marks the compatible lane's send copy
+    and the cache marks those blocks carried on non-empty text, in order (the marks the compatible lane's send copy
     kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is, with no spans and no marks.
 
     llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
@@ -194,20 +197,21 @@ def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
     surveyed on 01.12.2026; Main's system message shrank to its first 257 of about 7,000 characters, silently) or
     every part with no seam between them (Qwen 3.5: "…`docs/DEVELOPMENT.md`.## Available subagents"). The blocks
     are joined by the blank line they were composed with, as the built-in model's sender joins them. Their cache
-    hints go with the list (a local server reads none), but the finalizer still counts them before it marks a tool
-    schema (``LLMClient._normalize_payload_cache_ttl``): a server that refuses a schema mark is sent none where the
-    blocks left it no room."""
+    hints go with the list (a local server reads none), but the finalizer still counts them in their slots, with the
+    hour one of them asked for (``LLMClient._normalize_payload_cache_ttl``): a server that refuses a schema mark is
+    sent none where the blocks left it no room, and the marks that stay keep the hour they had beside the list."""
     leading = messages[0] if messages and isinstance(messages[0], dict) else {}
     blocks = leading.get("content")
     if leading.get("role") != "system" or not isinstance(blocks, list) or not blocks or not all(
             isinstance(block, dict) and str(block.get("type") or "text") == "text"
             and isinstance(block.get("text"), str) for block in blocks):
-        return messages, [], 0
+        return messages, [], []
     spans, start = [], 0
     for block in blocks:
         spans.append([start, start + len(block["text"])])
         start = spans[-1][1] + 2  # the blank line before the next block
-    marks = sum(isinstance(block.get("cache_control"), dict) and bool(block["text"].strip()) for block in blocks)
+    marks = [block["cache_control"] for block in blocks
+             if isinstance(block.get("cache_control"), dict) and block["text"].strip()]
     return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
 
 

@@ -248,6 +248,27 @@ def test_the_persons_own_server_keeps_its_system_blocks_slots_under_the_cap(evid
     assert seen == [("list", sealed, None), ("str", sealed, None), ("list", [], 1), ("str", [], 1)], seen
 
 
+def test_the_persons_own_server_keeps_the_hour_a_joined_system_mark_asked_for(evidence_root, monkeypatch):
+    """Joined into one string, a system block's explicit ``ttl="1h"`` leaves the wire with its mark and still sets the
+    hour where it would have from its slot: with the owner's ``default`` the schema and the seal carry 1h in both
+    shapes and the send reports 1h; with ``5m`` the owner's tier is stamped in both (Astra, sys-r3)."""
+    client, seen = LLMClient(api_key="unused"), []
+    messages = _transcript()
+    messages[0]["content"] = [{"type": "text", "text": "policy", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                              {"type": "text", "text": "other"}]
+    for setting in ("default", "5m"):
+        monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", setting)
+        for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+            target = {**_target(), "base_url": base_url}
+            kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                                 copy.deepcopy(TOOLS), skip_capability_fetch=True)
+            ttl = client._normalize_payload_cache_ttl(target, kwargs)
+            rest = _markers({"tools": kwargs["tools"], "messages": kwargs["messages"][1:]})
+            seen.append((type(kwargs["messages"][0]["content"]).__name__, [mark.get("ttl") for mark in rest], ttl))
+    assert seen == [("list", ["1h", "1h"], "1h"), ("str", ["1h", "1h"], "1h"),
+                    ("list", ["5m", "5m"], "5m"), ("str", ["5m", "5m"], "5m")], seen
+
+
 def test_the_persons_own_server_keeps_the_first_blocks_key_across_review_rounds(evidence_root):
     """The person's own server is sent the system message as one string, and the affinity key still names its first
     block (``_prompt_cache_identity``, the block read back by its recorded range): two rounds of one review, whose
