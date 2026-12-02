@@ -682,10 +682,15 @@ export function applyPayload(payload) {
     state.scopes = collectScopes(state.entries);
     // Every translated text the memory holds: a producer that already read its label through
     // `tr` may sit where the overlay walks, and what it wrote is a translation, not a new key.
+    // A door's words saved with a typed sign are shown without it (`unsigned`): that form is a translation too.
     state.values = new Set();
+    const known = (text) => {
+        state.values.add(keyText(text));
+        if (TYPED_SIGN_RE.test(text)) state.values.add(keyText(text.replace(TYPED_SIGN_RE, '')));
+    };
     for (const entry of Object.values(state.entries)) {
-        if (entry && typeof entry.text === 'string') state.values.add(keyText(entry.text));
-        else if (entry && entry.forms && typeof entry.forms === 'object') for (const form of Object.values(entry.forms)) if (typeof form === 'string') state.values.add(keyText(form));
+        if (entry && typeof entry.text === 'string') known(entry.text);
+        else if (entry && entry.forms && typeof entry.forms === 'object') for (const form of Object.values(entry.forms)) if (typeof form === 'string') known(form);
     }
     const stored = data.plural_select;
     state.pluralMap = !state.english && stored && typeof stored === 'object' && stored.map && typeof stored.map === 'object' ? stored : null;

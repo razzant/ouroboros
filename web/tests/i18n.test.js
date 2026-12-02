@@ -134,6 +134,10 @@ test("a door's words saved with a typed sign: pinned words answer the bare label
     for (const provenance of ['owner', 'imported']) {
         applyPayload(memory(provenance, ['Mes {n} conversations', 'Lire la suite ›', 'Mes notes ›']));
         assert.deepEqual(doors(), ['Mes 4 conversations', 'Lire la suite', 'Mes notes'], provenance);
+        // What tr wrote is a translation: the overlay walking the page over it asks for nothing.
+        const shown = el('div', {}, el('button', {}, tr('places.notes.all', 'All notes')));
+        createTranslator().applyTo(shown);
+        assert.equal(shown.childNodes[0].childNodes[0].nodeValue, 'Mes notes', provenance);
         assert.deepEqual(pendingMisses(), [], `${provenance}: nothing is asked again`);
     }
     applyPayload(memory('generated', ['Les {n} fils ›', 'Lire la suite ›', 'Toutes les notes ›']));
