@@ -30,6 +30,8 @@ Object.defineProperty(NodeStub.prototype, 'attributes', { configurable: true,
     get() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); } });
 // A field's text: what was typed into it, else what it was drawn with.
 const words = (field) => field.value ?? field.textContent;
+// A filter chip's words and its count, each read from its own part (a browser joins them with a space).
+const chipSays = (chip) => [chip.querySelector('.filter-chip-label').textContent, chip.querySelector('.filter-count').textContent];
 const isOn = (input) => input.checked ?? input.hasAttribute('checked');
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const settle = async (rounds = 12) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
@@ -378,7 +380,7 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
     assert.equal(globalThis.document.activeElement, allChip, 'surviving filter retains focus');
     const appearedChip = fromAll.container.querySelector('[data-agents-filter="unavailable"]');
     assert.ok(appearedChip, 'Unavailable filter chip appears once verdict turns positive');
-    assert.equal(appearedChip.textContent, 'Unavailable 1');
+    assert.deepEqual(chipSays(appearedChip), ['Unavailable', '1']);
     await appearedChip.fire('click', {});
     assert.deepEqual(fromAll.heads(), ['s']);
     fromAll.handle.unmount();
@@ -396,7 +398,7 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
     await new Promise((resolve) => setTimeout(resolve, 140));
     await settle();
     assert.deepEqual(single.heads(), ['s'], 'the row that became unavailable joins the list it is filtered by');
-    assert.equal(single.container.querySelector('[data-agents-filter="unavailable"]').textContent, 'Unavailable 1');
+    assert.deepEqual(chipSays(single.container.querySelector('[data-agents-filter="unavailable"]')), ['Unavailable', '1']);
     single.handle.unmount();
 
     // Selected zero-count filter is kept, and a late Antigravity verdict inserts in roster order without re-entry.
@@ -417,11 +419,9 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
     assert.equal(page.head('last'), survivingLast, 'surviving filtered row keeps its element');
     assert.match(page.head('s').querySelector('.ui-row-title').textContent, /Unavailable/, 'the head says it');
     const chip = page.container.querySelector('[data-agents-filter="unavailable"]');
-    assert.equal(chip.textContent, 'Unavailable 2', 'the filter says how many');
-    // Its words are its label and the count is the shared small mark beside them, through a repaint too (forced colours
-    // underline the words).
-    assert.equal(chip.querySelector('.filter-chip-label').textContent, 'Unavailable');
-    assert.equal(chip.querySelector('.filter-count').textContent.trim(), '2');
+    // The filter says how many: its words are its label and the count is the shared small mark beside them, through a
+    // repaint too (forced colours underline the words).
+    assert.deepEqual(chipSays(chip), ['Unavailable', '2']);
     assert.equal(chip.getAttribute('aria-pressed'), 'true', 'and it is the one shown');
     page.handle.unmount();
 
@@ -429,7 +429,7 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
     const emptySelected = await open(t, 'agents', { view: 'unavailable', items: [api('a', 'vendor/model-a')] });
     const zeroChip = emptySelected.container.querySelector('[data-agents-filter="unavailable"]');
     assert.ok(zeroChip, 'selected zero-count filter stays present');
-    assert.equal(zeroChip.textContent, 'Unavailable 0');
+    assert.deepEqual(chipSays(zeroChip), ['Unavailable', '0']);
     assert.equal(zeroChip.getAttribute('aria-pressed'), 'true');
     assert.equal(emptySelected.container.querySelector('[data-agents-filter="reviewers"]'), null, 'inactive zero-count filter is omitted');
 });
@@ -1110,9 +1110,21 @@ test('the roster\'s switch follows the reads made anywhere: its own fails while 
     await newer;
     assert.deepEqual(facts(), [true, false, 'Could not be read', 0]);
     assert.match(container.textContent, /could not be loaded/, 'the editor keeps its own words for a failed read');
+    // Nothing read is nothing counted: the filter's count is an empty mark and the card names no size, never "All 0".
+    const sizes = () => [...chipSays(container.querySelector('[data-agents-filter="all"]')), container.querySelector('.agents-card-title').textContent];
+    assert.deepEqual(sizes(), ['All', '', 'Agents'], 'an unread roster has no count');
     const elsewhere = readSettings();
     await settle();
     gates[2].resolve(200);
     await elsewhere;
     assert.deepEqual(facts(), [false, true, rowById(KEY).meta, 3], 'the read that lands is the page\'s too');
+    assert.deepEqual(sizes(), ['All', '3', '3 agents'], 'and its count');
+});
+
+test('a roster read empty is a known zero: All 0 and 0 agents, and Add stays open', async (t) => {
+    const page = await open(t, 'agents', { items: [] });
+    assert.deepEqual([...chipSays(page.container.querySelector('[data-agents-filter="all"]')),
+        page.container.querySelector('.agents-card-title').textContent], ['All', '0', '0 agents']);
+    assert.equal(page.container.querySelector('[data-subagent-add]').disabled, false);
+    page.handle.unmount();
 });
