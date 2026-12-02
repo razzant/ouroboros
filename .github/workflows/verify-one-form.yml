@@ -1,0 +1,115 @@
+name: Tea form on Ubuntu WebKit
+on:
+  push:
+    branches: ['verify/owned-tea-a284bb2df9f5']
+permissions:
+  contents: read
+jobs:
+  tea-form:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: mcr.microsoft.com/playwright/python@sha256:51d31fdfacb0cff99a1a724152e34ae408d2bd4e7da310ff157450f49261cc59
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allocate the checkout as the job user
+        run: |
+          set -eu
+          mkdir -m 755 checked
+          test -O checked
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: checked
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 2
+      - name: Select the exact product, excluding this check definition
+        working-directory: checked
+        env:
+          PRODUCT: a284bb2df9f5699d25c0dfd4e21b200d95c6882e
+          TREE: dbd0d7c910c5fec9226fe45a97dd92ee09d9e9f4
+        run: |
+          set -euo pipefail
+          test -O .
+          test -O .git
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$PRODUCT"
+          test "$(git diff --name-only HEAD^1 HEAD)" = '.github/workflows/verify-one-form.yml'
+          git checkout --detach "$PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          echo "Product $PRODUCT, tree $TREE, check $GITHUB_SHA"
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.12.1'
+          enable-cache: false
+      - name: Prepare the shipped Python, locked test packages and pinned Node
+        working-directory: checked
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID/$VERSION_ID/$(uname -m)" = ubuntu/24.04/x86_64
+          PYTHON_STANDALONE_DEST="$RUNNER_TEMP/shipped-python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 bash scripts/download_python_standalone.sh
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/form-venv"
+          uv sync --locked --extra browser --group dev --no-install-project --python "$RUNNER_TEMP/shipped-python/bin/python3"
+          py="$UV_PROJECT_ENVIRONMENT/bin/python"
+          "$py" -c "import sqlite3; from importlib.metadata import version; assert version('playwright') == '1.62.0'; print('Playwright 1.62.0, SQLite', sqlite3.sqlite_version)"
+          "$py" -I -S scripts/download_node_standalone.py
+          test -x "$PWD/node-standalone/bin/node"
+          test -d /ms-playwright
+      - name: Submit the tea order and read back the accepted fields
+        id: scene
+        working-directory: checked
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: webkit
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/form-venv/bin/python"
+          export PATH="$RUNNER_TEMP/form-venv/bin:$PATH"
+          export PLAYWRIGHT_NODEJS_PATH="$PWD/node-standalone/bin/node"
+          export OUROBOROS_UI_EVIDENCE_DIR="$RUNNER_TEMP/form-screens"
+          mkdir -p "$OUROBOROS_UI_EVIDENCE_DIR" "$RUNNER_TEMP/form-reports"
+          target=test_a_form_default_the_owner_keeps_is_data_and_only_their_typing_is_their_words
+          "$py" -I -S scripts/safe_test.py --timeout 480 --evidence-dir "$RUNNER_TEMP/form-evidence" -- "$py" -m pytest \
+            "tests/test_living_card_form_owner_words_browser.py::$target" -m ui_browser -q --tb=short \
+            --junitxml="$RUNNER_TEMP/form-reports/one.xml"
+          "$py" - "$target" <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          t = Path(os.environ['RUNNER_TEMP'])
+          cases = ET.parse(t / 'form-reports/one.xml').findall('.//testcase')
+          assert len(cases) == 1 and cases[0].get('name') == sys.argv[1]
+          assert not any(cases[0].find(k) is not None for k in ('skipped','error','failure'))
+          print(f'{sys.argv[1]}: Ubuntu WebKit — 1 passed, 0 skipped')
+          PY
+      - name: Select the two synthetic form images
+        id: frames
+        if: ${{ !cancelled() && steps.scene.outcome != 'skipped' }}
+        env:
+          SCENE: ${{ steps.scene.outcome }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+          source = Path(os.environ['RUNNER_TEMP'])/'form-screens'
+          out = Path('form-public'); out.mkdir()
+          for name in ('living-card-form-owner-words.png','living-card-form-readback.png'):
+              f = source/name
+              if not f.exists() and os.environ['SCENE'] != 'success':
+                  continue
+              assert not f.is_symlink() and f.is_file()
+              data = f.read_bytes(); assert data.startswith(b'\x89PNG\r\n\x1a\n')
+              shutil.copyfile(f, out/name)
+              print(name, len(data), hashlib.sha256(data).hexdigest())
+          with open(os.environ['GITHUB_OUTPUT'],'a') as o:
+              print('have=' + ('yes' if any(out.iterdir()) else 'no'),file=o)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() && steps.frames.outputs.have == 'yes' }}
+        with:
+          name: card-form-webkit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: form-public/
+          if-no-files-found: error
+          retention-days: 7
