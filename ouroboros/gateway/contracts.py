@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -124,7 +124,7 @@ class TransportMetadata(TypedDict, total=False):
     sender_label: str
 
 
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields):
+class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -335,7 +335,7 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     terminal_time: NotRequired[Dict[str, Any]]  # host-owned occurrence, separate from publication ts
     completion_answer: NotRequired[str]  # a Project root's model-authored final answer, mirrored into Main (DESIGN)
     completion_reason: NotRequired[str]  # one recorded nonclean-outcome fact beside the answer
-    wake_summary: NotRequired[str]  # a Project root's own closing sentence, for its Main portal
+    named_by_summary: NotRequired[bool]  # Main mirror only: its producer cut this task_name from this wake_summary
     completion_notice: NotRequired[Dict[str, Any]]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
     delivery_id: NotRequired[str]  # stable logical publication identity across transport retries
     set_at: NotRequired[str]  # a `reminder` row's provenance, live frame only (its text carries the signature): when written
@@ -656,11 +656,11 @@ class ProjectDeleteResponse(TypedDict):
     folder_untouched: bool
 
 
-class TaskNamedOutbound(TypedDict):
+class TaskNamedOutbound(WorkTitleField):
     """Outbound notice that a project name was coined for a task's card (inline naming of
     a turn-into-project conversion; direct turns are not named in the background). The
     client sets the live card's title to ``suggested_name``. Not chat-scoped — carries
-    only ``task_id`` and is a no-op unless a thread already holds that card."""
+    only ``task_id`` (and ``title`` when it is a Continue's adoption) and is a no-op unless a thread already holds that card."""
 
     type: Literal["task_named"]
     task_id: str
@@ -1162,7 +1162,7 @@ class QuestionRoom(TypedDict, total=False):
     also_project_ids: List[str]  # a private Main question: the Project that shows the same row
 
 
-class TaskDetailResponse(TypedDict, total=False):
+class TaskDetailResponse(CompletionLineFields, total=False):
     """Open ``GET /api/tasks/{task_id}`` result: stored keys pass through beside typed projections."""
 
     artifacts: List[Dict[str, Any]]  # Open result rows; a nested file carries additive ``relpath``. measured: false identifies a stat-only listing, not a verified capture; size is bytes.

@@ -1,14 +1,36 @@
 """Short completion lines at the browser boundary; stored and model-read gists stay whole."""
 from __future__ import annotations
 
-from ouroboros.text_sentences import first_sentence
+from ouroboros.text_sentences import completion_opening, first_sentence
+
+# The endings a row carries for its card: a history receipt, a nested outcome, the stored result's current one.
+_ENDINGS = ("historical_terminal", "task_outcome", "current_outcome")
+
+
+def completion_line(facts: dict) -> dict:
+    """``facts``' non-empty ``wake_summary`` as the browser reads it: its first sentence, the words a name is compared
+    with (a run's cut name is that sentence, ``task_finalization``), and, only where longer, ``wake_line``, the line
+    shown in that sentence's place (``completion_opening``). An already projected row keeps its line."""
+    gist = str(facts["wake_summary"])
+    first, line = first_sentence(gist), completion_opening(gist)
+    prior = facts.get("wake_line")
+    if gist == first and isinstance(prior, str) and prior.startswith(first):
+        line = prior
+    shown = {key: value for key, value in facts.items() if key != "wake_line"}
+    return {**shown, "wake_summary": first, **({"wake_line": line} if line != first else {})}
+
+
+def _shown(facts: dict) -> dict:
+    gist = facts.get("wake_summary")
+    return completion_line(facts) if isinstance(gist, str) and gist else facts
 
 
 def short_gist(row: dict) -> dict:
-    """Project a task, room row or project portal without changing its source document."""
-    if isinstance(row.get("wake_summary"), str) and row["wake_summary"]:
-        return {**row, "wake_summary": first_sentence(row["wake_summary"])}
-    return row
+    """Project a task, room row or project portal, and each ending it carries, without changing its source document."""
+    shown = _shown(row)
+    endings = {key: _shown(row[key]) for key in _ENDINGS if isinstance(row.get(key), dict)}
+    changed = {key: ending for key, ending in endings.items() if ending is not row[key]}
+    return {**shown, **changed} if changed else shown
 
 
 def short_gist_frame(message: dict) -> dict:

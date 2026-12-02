@@ -54,7 +54,7 @@ def test_the_ceiling_is_inclusive_and_nothing_is_ever_cut():
     assert mirrored_answer(_result(result=exact), "done") == {"completion_answer": exact}
 
 
-def _enqueue_row(tmp_path, monkeypatch, result):
+def _enqueue_row(tmp_path, monkeypatch, result, title="Ship release"):
     from ouroboros.project_dialogue import enqueue_project_completion_summary
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
@@ -65,10 +65,10 @@ def _enqueue_row(tmp_path, monkeypatch, result):
     monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery",
                         lambda _root, event, **_kw: queued.append(dict(event)) or True)
     ctx = types.SimpleNamespace(DRIVE_ROOT=tmp_path)
-    root = {"id": "root-project", "project_id": "launch", "title": "Ship release",
+    root = {"id": "root-project", "project_id": "launch", "title": title,
             "chat_id": project["chat_id"]}
     row = {"task_id": "root-project", "status": "completed", "project_id": "launch",
-           "title": "Ship release", **result}
+           "title": title, **result}
     done = {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}}}
     assert enqueue_project_completion_summary(
         ctx.DRIVE_ROOT, {"status": "completed"}, "root-project", root, row, done) is True
@@ -153,8 +153,11 @@ def test_the_answer_survives_live_frame_durable_row_and_history_replay(monkeypat
         "cause": "The recorded reason has no description yet.", "undescribed": ["future_reason"]}
 
 
-@pytest.mark.parametrize("sentence", ["Empty tables now export as a header-only CSV.",
-    "Empty tables now export as a header-only CSV.\n\n42 rows at /tmp/export.csv. The owner checks next.", "   ", None])
+_EMPTY = "Empty tables now export as a header-only CSV."
+
+
+@pytest.mark.parametrize("sentence", [_EMPTY, _EMPTY + "\n\n42 rows at /tmp/export.csv. The owner checks next.",
+                                      "Empty tables export, e.g. CSV and JSON. Done.", "   ", None])
 def test_the_roots_closing_sentence_rides_its_row_live_durable_and_replayed(monkeypatch, tmp_path, sentence):
     """The portal of a work that moved into a Project settles from this row, not from the task record, so the
     root's own closing sentence (``wake_summary``) rides it whole or not at all (DESIGN "Work portal")."""
@@ -186,7 +189,84 @@ def test_the_roots_closing_sentence_rides_its_row_live_durable_and_replayed(monk
                     if row.get("system_type") == "project_completion_summary")
     assert live["wake_summary"] == stored["wake_summary"] == sentence
     from ouroboros.gateway.ws import _encode
-    assert json.loads(_encode(live))["wake_summary"] == replayed["wake_summary"] == "Empty tables now export as a header-only CSV."
+    # Main's real insertion and decode keep only the whole gist; each read projects its sentence and longer line anew.
+    shown = [(row["wake_summary"], row.get("wake_line")) for row in (json.loads(_encode(live)), replayed)]
+    line = "Empty tables export, e.g. CSV and JSON." if "e.g." in sentence else None
+    assert shown == [(_EMPTY if line is None else "Empty tables export, e.g.", line)] * 2
+    assert "wake_line" not in stored
+
+
+_SCHEDULED = {"schedule_occurrence": {"schedule_id": "weekly", "token": "t1"}}  # a run its sentence names
+_HEADING = "Итог\n\n**Готово**, в т. ч. таблицы. Ошибок нет."
+_APART = ["Ready!", "Ready! also checked the tables."]
+
+
+@pytest.mark.parametrize("title, metadata, gist, name, task_name, mark, kept, head", [
+    # The producer cut the name (task_finalization: heading and Markdown included): one plain line.
+    ("", _SCHEDULED, _HEADING, "Итог\n\n**Готово**, в т.", "Итог Готово, в т.", True, True, ["Итог Готово, в т. ч. таблицы.", ""]),
+    # The same row stored before the mark existed: the name, its line apart.
+    ("", _SCHEDULED, _HEADING, "Итог\n\n**Готово**, в т.", "Итог Готово, в т.", True, False,
+     ["Итог Готово, в т.", "Итог\n\n**Готово**, в т. ч. таблицы."]),
+    # An authored title, or an ordinary root's coined name, of the sentence's own words; a name sharing 79 characters.
+    ("Ready!", _SCHEDULED, "Ready! also checked the tables. Next.", "Ready!", "Ready!", None, True, _APART),
+    ("", {}, "Ready! also checked the tables. Next.", "Ready!", "Ready!", None, True, _APART),
+    ("", _SCHEDULED, "a" * 90 + ". and on. Next.", "a" * 90 + " other", "a" * 79 + "…", None, True,
+     ["a" * 79 + "…", "a" * 90 + ". and on."]),
+    # One whole sentence past the presented name's 80 characters: said whole, once.
+    ("", _SCHEDULED, "a" * 90 + ".", "a" * 90 + ".", "a" * 79 + "…", True, True, ["a" * 90 + ".", ""]),
+])
+def test_a_portal_says_its_closing_line_once_only_on_its_producers_word_on_the_real_mirror_path(
+        monkeypatch, tmp_path, title, metadata, gist, name, task_name, mark, kept, head):
+    """Keep the words after an abbreviation (#4054). The real Main path: publication, the bus's insertion, the
+    stored row, a history read with no result to read and again after a later name of the same attempt, then a raw
+    task_named and an older room row of the work before and after them, or a reopened Main's start row alone. The portal
+    reads only its row's own frozen facts, so its head is one plain line or its name; the stored row keeps the whole gist."""
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.gateway.ws import _encode
+    from ouroboros.task_results import write_task_result
+    from tests.test_gateway_history import _browser
+
+    event = _enqueue_row(tmp_path / "queued", monkeypatch, _result(wake_summary=gist, suggested_name=name, metadata=metadata),
+                         title=title)
+    meta = event["progress_meta"]
+    assert (meta["task_name"], meta.get("named_by_summary")) == (task_name, mark)
+    if not kept:
+        del meta["named_by_summary"]
+    bridge = message_bus.LocalChatBridge({})
+    frames = []
+    bridge._broadcast_fn = frames.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
+    dialogue_test.confirm_first_use(tmp_path)
+    message_bus.send_with_budget(1, event["text"], task_id="root-project", role="system",
+                                 system_type="project_completion_summary", progress_meta=meta)
+    live = json.loads(_encode(next(frame for frame in frames if frame.get("type") == "chat")))
+
+    def replayed():
+        response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+        return next(row for row in json.loads(response.body.decode("utf-8"))["messages"]
+                    if row.get("system_type") == "project_completion_summary")
+
+    unread = replayed()
+    write_task_result(tmp_path, "root-project", "completed", suggested_name="A later name", title="A later name",
+                      wake_summary=gist)  # the same attempt renamed after its row was published
+    later = replayed()
+    portal = [live, unread, later]
+    assert all(row.get("named_by_summary") == meta.get("named_by_summary") and "title" not in row
+               and row["task_name"] == task_name for row in portal), "no later result gives the frozen row an origin"
+    # The raw name before and after the row where it is the row's own (a task_named, an older room row); a reopened Main
+    # has only its start row's name, or none.
+    for told in ({"name": name if mark or len(name) < 80 else "", "late_name": True, "start": "Таблицы"},
+                 {"start": "Таблицы"}, {}):
+        shown = _browser(portal, portal=True, **told)
+        assert shown["heads"] == [head] * 3, (told, shown["heads"])
+    assert "**" not in head[0] and "\n" not in head[0]
+    stored = next(row for row in dialogue_test.log_rows(tmp_path / "logs" / "chat.jsonl")
+                  if row.get("type") == "project_completion_summary")
+    assert (stored["wake_summary"], stored.get("named_by_summary"), "wake_line" in stored) == (
+        gist, meta.get("named_by_summary"), False)
 
 
 @pytest.mark.usefixtures("provider_catalog_offline")

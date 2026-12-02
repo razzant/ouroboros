@@ -528,6 +528,7 @@ def test_a_split_continues_claimed_name_reaches_its_live_card_history_and_copyba
             handle(event)
     assert load_task_result(child, task["id"])["suggested_name"] == admitted != claimed  # the replica predates it
     assert [(row["task_id"], row["suggested_name"]) for row in broadcasts] == [("origin-1", WEEKLY), (task["id"], claimed)]
+    assert [row.get("title") for row in broadcasts] == [WEEKLY, None]  # the adopted name is the work's authored title
     assert env.workers.RUNNING[task["id"]]["task"]["suggested_name"] == claimed  # the queue row follows by value
     own = _effective(env, task["id"])
     assert own["suggested_name"] == claimed
@@ -536,7 +537,7 @@ def test_a_split_continues_claimed_name_reaches_its_live_card_history_and_copyba
     copy_child_task_result(env.root, {**task, "drive_root": str(child)})
     assert load_task_result(env.root, task["id"])["suggested_name"] == claimed
     handle({"type": "task_named", "task_id": task["id"], "suggested_name": admitted})  # an older frame, late
-    assert broadcasts[-1]["suggested_name"] == claimed == task["suggested_name"]
+    assert broadcasts[-1]["suggested_name"] == claimed == task["suggested_name"] and "title" not in broadcasts[-1]
 
 
 def test_an_untitled_split_run_still_takes_its_executions_name_live(env):

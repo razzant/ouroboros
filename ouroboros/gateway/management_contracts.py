@@ -1114,7 +1114,7 @@ class McpServerStatus(TypedDict, total=False):
     cwd: str
     env_from_settings: Any
     configuration_warnings: List[str]
-    schemas_at_start: bool  # the owner's pin: call schemas in every request from task start
+    schemas_at_start: bool  # the owner's pin: ask for call schemas from task start (Low/Max); grants and model limits apply
     task_session: bool  # stdio: one task loop's calls share one session (listings stay per call)
     browser_policy: bool  # that session's process may ask the host's browser policy per request
     skill: str  # owning skill name, or "" for a server configured directly

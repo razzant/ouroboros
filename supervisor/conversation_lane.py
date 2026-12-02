@@ -796,7 +796,9 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                     persist_queue_snapshot(reason="conversation_turn_named")
                 chosen = row["suggested_name"]
         name = chosen or name
+    title = str(evt.get("title") or "")  # a Continue's adoption: the name is the work's authored title
     try:
-        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name})
+        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name,
+                              **({"title": title} if title and title == name else {})})
     except Exception:
         log.debug("task_named broadcast failed for %s", task_id, exc_info=True)

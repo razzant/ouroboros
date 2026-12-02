@@ -12,7 +12,7 @@ import { roomCovered, roomNotice, watchRoomCover } from './room_notice.js';
 import { anchorCard, bindLiveChildAnswer, childCardRow, childLineKey, createCardEvidence, createChildBubbles, isChildAnswer, lineReplyFields, childRowPlacement, placedCardRow, createPlacedCardAnchors, replayConcludesTask, takeChildAnswer } from './chat_row_placement.js';
 import { appendProjectRow, PROJECT_ROW_TYPES, refreshProjectAnswerFold } from './project_answer.js';
 import { createWorkPortals, isPortal, reconcilePortalNotes } from './work_portal.js';
-import { createTaskEpisodes } from './task_episodes.js';
+import { createTaskEpisodes, namedFacts } from './task_episodes.js';
 import { syncSwarmReceipt } from './swarm_presentation.js';
 import { syncCostBreakdown } from './cost_breakdown_presentation.js';
 import { createChatMedia, showTaskIncidentToast } from './chat_media.js';
@@ -1242,11 +1242,11 @@ export function createChatInstance({
         liveCardRecords.set(normalizedGroupId, record);
         liveCardBound.observe(liveCardRecords.size);
         // apply a name that arrived (task_named) before this card existed.
-        const _pendingName = pendingSuggestedNames.get(normalizedGroupId);
-        if (_pendingName && !record.isSubagent) {
+        const early = pendingSuggestedNames.get(normalizedGroupId);
+        if (early && !record.isSubagent) {
             pendingSuggestedNames.delete(normalizedGroupId);
-            record.suggestedName = _pendingName;
-            record.titleEl.textContent = _pendingName;
+            record.episode = early;
+            record.suggestedName = record.titleEl.textContent = early.name;
         }
         clearStickyCardState(record);
         setLiveCardPhase(record, 'working');
@@ -1279,24 +1279,20 @@ export function createChatInstance({
     }
 
     // Apply a coined name to a visible main card; buffer an early task_named frame.
-    function applySuggestedName(taskId, name) {
-        return withStableViewport(() => applySuggestedNameMutation(taskId, name));
-    }
-
-    function applySuggestedNameMutation(taskId, name) {
-        const tid = taskKey(taskId);
-        const nm = taskKey(name);
-        if (!tid || !nm) return false;
-        const record = liveCardRecords.get(tid);
-        if (!record) {
+    function applySuggestedName(taskId, name, title) {
+        return withStableViewport(() => {
+            const tid = taskKey(taskId);
+            const nm = taskKey(name);
+            if (!tid || !nm) return false;
+            const record = liveCardRecords.get(tid);
+            if (record) return episodes.rename(record, nm, title);
             // task_named reaches every instance, so bound the early-name buffer.
-            pendingSuggestedNames.set(tid, nm);
+            pendingSuggestedNames.set(tid, namedFacts(pendingSuggestedNames.get(tid), nm, title));
             if (pendingSuggestedNames.size > 100) {
                 pendingSuggestedNames.delete(pendingSuggestedNames.keys().next().value);
             }
             return false;
-        }
-        return episodes.rename(record, nm);
+        });
     }
 
     // A parent card comes only from the parent's OWN evidence here (its record, a census
@@ -3235,9 +3231,7 @@ export function createChatInstance({
     // Admission names the card and its future Project. The broadcast has only
     // task_id: applySuggestedName ignores ids this thread does not hold.
     onWs('task_named', (msg) => {
-        withRemoteActivity(
-            () => applySuggestedName(msg?.task_id || '', msg?.suggested_name || ''),
-        );
+        withRemoteActivity(() => applySuggestedName(msg?.task_id || '', msg?.suggested_name || '', msg?.title));
     });
 
     onWs('outbound_sent', (evt) => {

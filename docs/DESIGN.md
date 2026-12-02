@@ -1708,8 +1708,9 @@ read `Working`, with their count; `Queued` names a listed work holding
 its lane (`behind “…”`), never a free worker; an
 access wait is not an answer wait, and unknown stays unknown. Under the state a
 live work shows its authored focus (`update_focus`: stage · done · left), led by its time,
-quiet, at most two lines. A finished row shows the author’s closing sentence,
-unless already the title; a held cause wins, else nothing, never old focus.
+quiet, at most two lines. A finished row shows the author’s closing sentence (past its abbreviations, never
+into the next paragraph), once: an unauthored name that is its first sentence shows it in its place; a held cause wins, else
+nothing, never old focus.
 The name opens the work's message, even when finished: its loaded card or
 owner message, else the room reads history around the work's first message and
 lands there with the list open. Until then a row claims nothing
