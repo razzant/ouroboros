@@ -207,6 +207,26 @@ def test_never_more_than_four_markers_and_no_schema_marker_without_a_slot(eviden
     assert "cache_control" not in json.dumps(kwargs["messages"][5])  # the cap keeps the earliest four
 
 
+@pytest.mark.parametrize("marked", [2, 3])
+def test_the_persons_own_server_marks_a_schema_where_its_system_blocks_left_room(evidence_root, marked):
+    """The person's own server is sent the leading system message as one string, which carries none of its blocks'
+    marks (``llm_openai_compatible.project_route_system``); the finalizer still counts them, so the last schema is
+    marked exactly where the same request sent as blocks marks it: with two marked blocks and the seal, yes; with
+    three, no (a server that refuses a schema mark answered that send before the join; Astra, sys-r1)."""
+    client = LLMClient(api_key="unused")
+    messages = _transcript()
+    if marked == 3:
+        messages[0]["content"][2]["cache_control"] = {"type": "ephemeral"}
+    decided = []
+    for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+        target = {**_target(), "base_url": base_url}
+        kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                             copy.deepcopy(TOOLS), skip_capability_fetch=True)
+        client._normalize_payload_cache_ttl(target, kwargs)
+        decided.append((type(kwargs["messages"][0]["content"]).__name__, "cache_control" in kwargs["tools"][-1]))
+    assert decided == [("list", marked == 2), ("str", marked == 2)]
+
+
 def test_the_next_round_extends_the_previous_prefix(evidence_root):
     """Rows before the previous boundary stay byte-identical; that row keeps its text and
     loses only the moved mark, as on the OpenRouter ``anthropic/`` lane."""

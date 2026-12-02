@@ -926,7 +926,9 @@ class _PayloadCachePolicyMixin:
         must precede a shorter one — 5m tools before 1h system is a hard 400) and never
         creates a marker on an earlier segment; a bare marker is the provider default and
         ranks as 5m; the ONLY marker it ever adds is on the last tool schema, and only when
-        the tools segment carries none and fewer than four markers are already declared.
+        the tools segment carries none and fewer than four markers are already declared (a
+        system message the person's own server is sent as one string declares the marks its
+        blocks carried, ``wire_layout["system_cache_marks"]``).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -961,7 +963,8 @@ class _PayloadCachePolicyMixin:
         note: Optional[Dict[str, Any]] = None
         if _route_normalizes_cache_breakpoints(target):
             tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-            if len(breakpoints) < self._MAX_CACHE_BREAKPOINTS and not any(
+            joined = int((target.get("wire_layout") or {}).get("system_cache_marks") or 0)  # gone with the list
+            if len(breakpoints) + joined < self._MAX_CACHE_BREAKPOINTS and not any(
                 isinstance(t, dict) and isinstance(t.get("cache_control"), dict) for t in tools
             ):
                 for tool in reversed(tools):

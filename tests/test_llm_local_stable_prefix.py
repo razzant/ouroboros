@@ -174,10 +174,12 @@ def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tm
         for rows, (wire, usage), said in zip(turns, pairs, SAID):
             notice = {"message": 1, "part": "lead", "chars": _assert_local_layout(rows, wire, said), "end": LOCAL_NOTICE_END}
             layout = {"local_stable_prefix": True, "moved_blocks": 1, "notice": notice}
-            if lane == "llama.cpp /v1":  # one system string, and where each block lies in it
-                kept = [block["text"] for block in split_local_system_prefix(rows)[0][0]["content"]]
+            if lane == "llama.cpp /v1":  # one system string, where each block lies in it and the marks they carried
+                blocks = split_local_system_prefix(rows)[0][0]["content"]
+                kept = [block["text"] for block in blocks]
                 layout["system_spans"] = spans = usage["wire_layout"].get("system_spans") or []
-                assert wire[0]["content"] == "\n\n".join(kept) and len(kept) > 1, lane
+                layout["system_cache_marks"] = sum("cache_control" in block for block in blocks)
+                assert wire[0]["content"] == "\n\n".join(kept) and len(kept) > 1 and layout["system_cache_marks"], lane
                 assert [wire[0]["content"][start:end] for start, end in spans] == kept, lane
             assert usage["wire_layout"] == layout, lane
         assert pairs[0][0][1] != pairs[1][0][1], lane  # the room and facts moved, they did not vanish
@@ -366,6 +368,46 @@ def test_a_strict_template_shows_a_v1_tool_result_as_its_text(tmp_path, monkeypa
     [(wire, _usage)] = _send(monkeypatch, install_http, data_root, _rounds(_turns(tmp_path, monkeypatch))[:1])[
         "llama.cpp /v1"]
     assert "[TOOL_RESULTS]a1b2c3d4e[TOOL_CONTENT]42[/TOOL_RESULTS]" in render(wire)
+
+
+def test_a_single_send_to_the_persons_own_server_marks_no_schema_its_system_blocks_left_no_room_for(monkeypatch,
+                                                                                                     install_http):
+    """Main with its required handbook marks three stable system blocks and the seal marks the task: no slot is left
+    for the last tool schema. Sent as one string the system message carries none of those marks, and the send-time
+    finalizer still counts them (``wire_layout["system_cache_marks"]``): a server that refuses a schema mark answers
+    the one send ``single_physical_send`` allows, as it did when the blocks went as a list (Astra, sys-r1)."""
+    import httpx
+
+    from ouroboros.context_fit import ContextCore, _governance_blocks, seal_task_transcript
+    from ouroboros.section_floor import _system_blocks
+    from ouroboros.transport_custody import single_physical_send
+    from tests.test_compatible_cache_hints import TOOL_MARKER
+
+    _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
+    llama, marks = LlamaCppHTTP(), []
+
+    def server(request):
+        if request.method == "POST" and request.url.path == "/v1/chat/completions":
+            marks.append(json.loads(request.content)["tools"][-1].get("cache_control"))
+            if marks[-1]:
+                return httpx.Response(400, json=TOOL_MARKER)
+        return llama(request)
+
+    install_http(server)
+    core = ContextCore(base_prompt="Guide", bible_md="Constitution", body_map="Map", development_md="Book",
+                       development_required=True, semi_stable_text="Memory", dynamic_text="Time",
+                       dynamic_head_text="Knowledge", user_content_json='"Task"')
+    blocks = _system_blocks(core, _governance_blocks(None, core, mode="max"), "Story", "Room", "max")
+    rows = [{"role": "system", "content": blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+            {"role": "user", "content": "Task"}]
+    seal_task_transcript(rows)
+    assert sum("cache_control" in block for block in blocks) == 3 and "cache_control" in rows[1]
+    second = copy.deepcopy(TOOLS[0])
+    second["function"]["name"] = "second_tool"
+    with single_physical_send(lambda _reservation: None):
+        LLMClient().chat(rows, "openai-compatible::mock-model", tools=[*copy.deepcopy(TOOLS), second], no_proxy=True,
+                         max_tokens=128, reasoning_effort="high")
+    assert marks == [None]
 
 
 def test_the_built_in_model_counts_the_copy_it_sends(tmp_path, monkeypatch, data_root):
