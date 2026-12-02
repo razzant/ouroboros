@@ -544,13 +544,16 @@ breaks the line; Ctrl, Cmd or Alt with Enter send like Enter. Enter sends
 nothing when it commits an input-method composition or the field is empty,
 disabled, read-only or settled, and once when held; a rejected answer keeps
 its draft. A message field grows with its text or placeholder to one cap, then
-scrolls; touch keyboards are asked for a Send label (support varies). Under a phone
-keyboard the composer caps at a quarter of the visible height, keeps a line and 60 px of
-feed; a shorter room sheds air and the capsule row, then feed. The composer never rises over the
+scrolls; touch keyboards are asked for a Send label (support varies). Under a touch
+keyboard the room gets shorter in either layout, and docked the sidebar stays beside it: the
+composer caps at a quarter of the visible height, keeps a line and 60 px of
+feed; a shorter room sheds air and the capsule row, then feed. A docked room too short for its bar
+and one line of its field stays as tall as the window and leaves the typed line to the browser. The composer never rises over the
 bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
 reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
 reply and staged files with a line and those 60 px is short for them while they stay, and keeps the
-60 px, so what floats above the composer stays clear. Reading back puts the keyboard
+60 px, so what floats above the composer stays clear. A short room whose bar and composer leave no band
+for what floats above the composer shows none of it until the band returns or the keyboard goes down. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.
@@ -3952,7 +3955,7 @@ never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the nav
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
 head the list, which scrolls under the shared fade. The list gives the folder's own entries first and its hidden (dot)
-ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle; Widgets' band holds its name alone, as low as the name needs without the macOS band.
+ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle while its creation form is closed; Widgets' band holds its name alone, as low as the name needs without the macOS band.
 Files shows the folder's list and the chosen file side by side while its own width holds both (the `files`
 container, 700 px); narrower, the list comes first and a chosen file replaces it with a round Back to its folder, which
 keeps an unsaved draft: the file's row says `unsaved` (a new file's draft has its own row at the top) and reopens
@@ -4107,9 +4110,10 @@ Inside Telegram the page announces readiness, fills the screen (fullscreen if gr
 and disables swipe-down so lists scroll. Telegram owns Back while a layer is open, Close otherwise; the page
 then draws no Back. Its bars take the room's colour; System appearance follows Telegram's theme. Safe areas apply
 on all sides (`web/modules/host_telegram.js`). Fullscreen sections share one title baseline beside the drawer
-picture and one action, 12px clear of both host buttons (108px, 100px safe sides). Below 416px that row cannot hold
-the name beside the action, so the action takes the line under it and the name stays whole, ending in an ellipsis
-only at the host's buttons. The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
+picture and one action, 12px clear of both host buttons (108px, 100px safe sides); the name ends a gap before the
+action as it is drawn, whatever its label's length. Where that row cannot hold the name (at least 4rem) beside the
+action, the action takes the line under it and the name stays whole, ending in an ellipsis only at the host's buttons.
+The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
 
 Enforcement: `tests/test_design_system_gate_browser.py` visits every registered
 page and Settings' home and pages in WebKit and Chromium at 320, 360, 390, a Telegram-like

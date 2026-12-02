@@ -62,6 +62,9 @@ warning | web/ui.css | .ui-chip[data-tone="warn"] | background, color
 warning | web/ui.css | .ui-status[data-tone="warn"] | color
 warning | web/ui.css | .ui-result[data-tone="warn"] | color
 warning | web/ui.css | :is(.ui-status, .ui-result, .settings-inline-status, .wizard-runtime-status)[data-tone="warn"]:not(:empty)::before | background
+warning | web/ui.css | .available-subagent-status-reason | color
+warning | web/ui.css | .available-subagents-review-copies | color
+warning | web/ui.css | .available-subagents-review-empty | color
 warning | web/style.css | .chat-composer-chip[data-tone="warn"] .chat-chip-dot | background
 warning | web/style.css | .chat-delegated-final | color
 warning | web/style.css | .chat-delegated-problem | color
@@ -84,9 +87,6 @@ warning | web/style.css | .widget-metric[data-tone="warn"] | border-left-color
 warning | web/style.css | .widget-table-status[data-tone="warn"] | color
 warning | web/settings.css | #page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"] | color
 warning | web/settings.css | #page-skills :is(.ui-row-meta, [data-setting-meta])[data-tone="warn"] | color
-warning | web/settings.css | .available-subagent-status-reason | color
-warning | web/settings.css | .available-subagents-review-copies | color
-warning | web/settings.css | .available-subagents-review-empty | color
 warning | web/settings.css | .local-toggle[data-warning="1"] | color
 warning | web/settings.css | .mcp-server-status-warn | background, color
 warning | web/settings.css | .resource-message[data-tone="warn"] | background, color
@@ -96,9 +96,6 @@ warning | web/settings.css | .settings-inline-note[data-tone="warn"] | color
 warning | web/settings.css | .settings-row-value[data-tone="warn"] | color
 warning | web/onboarding.css | .agent-family-status[data-tone="warn"] | color
 warning | web/onboarding.css | .agent-service-note[data-tone="warn"] | color
-warning | web/onboarding.css | .available-subagent-status-reason | color
-warning | web/onboarding.css | .available-subagents-review-copies | color
-warning | web/onboarding.css | .available-subagents-review-empty | color
 warning | web/onboarding.css | .settings-inline-note[data-tone="warn"] | color
 warning | web/onboarding.css | .settings-inline-status[data-tone="warn"] | color
 warning | web/onboarding.css | .wizard-inline-note[data-tone="warn"] | color

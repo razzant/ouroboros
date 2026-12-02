@@ -33,10 +33,41 @@ BRIDGE = """(() => {
 FACTS = """() => {
     const block = document.querySelector('[data-interface-size]');
     const input = block.querySelector('[data-interface-size-input]');
+    // Where the note stands: inside the Size row, and how far the row's words stop short of its end (an empty end
+    // column would hold them a gap short); the row's lines and its insets above its name and below its last line (an
+    // empty third line would add a gap under the words); whether the note, and Language's state, start under the line
+    // before them (null: no state written).
+    const row = block.querySelector('[data-setting-row="appearance:size"]'), box = row.getBoundingClientRect();
+    const style = getComputedStyle(row), name = row.querySelector('.ui-row-title').getBoundingClientRect();
+    const below = (fact, line) => (fact?.textContent ? fact.getBoundingClientRect().top >= line.getBoundingClientRect().bottom - 1 : null);
+    const within = (el) => { const r = el.getBoundingClientRect();
+        return r.left >= box.left && r.right <= box.right + 0.5 && r.top >= box.top && r.bottom <= box.bottom + 0.5; };
     return {rowHidden: block.querySelector('[data-interface-size-row]').hidden, min: input.min, max: input.max,
             value: input.value, shown: block.querySelector('[data-interface-size-value]').textContent,
             note: block.querySelector('[data-interface-size-note]').textContent, innerWidth,
+            notes: document.querySelectorAll('[data-interface-size-note]').length,
+            noteInRow: within(block.querySelector('[data-interface-size-note]')),
+            noteBelow: below(block.querySelector('[data-interface-size-note]'), row.querySelector('[data-setting-meta]')),
+            languageBelow: below(document.getElementById('ui-language-status'), document.getElementById('ui-language-help')),
+            sliderInRow: within(block.querySelector('[data-interface-size-input]')),
+            wordsShort: box.right - parseFloat(style.paddingRight) - row.querySelector('.ui-row-meta').getBoundingClientRect().right,
+            tracks: style.gridTemplateRows.split(' ').length,
+            insets: [name.top - box.top - parseFloat(style.borderTopWidth),
+                box.bottom - parseFloat(style.borderBottomWidth) - row.querySelector('.ui-row-meta').getBoundingClientRect().bottom],
             meta: document.querySelector('meta[name="viewport"]').getAttribute('content')};
+}"""
+
+
+# The note's type and ink beside the caption's and the owner's chosen variant's (body size, its line height, the
+# secondary ink), each resolved inside the Size row's own line.
+LOOKS = """() => {
+    const row = document.querySelector('[data-setting-row="appearance:size"]'), meta = row.querySelector('.ui-row-meta');
+    const look = (el) => { const style = getComputedStyle(el); return [style.fontSize, style.lineHeight, style.color]; };
+    const probe = meta.appendChild(document.createElement('span'));
+    probe.style.cssText = 'font-size: var(--type-body); line-height: var(--line-body); color: var(--text-secondary)';
+    const body = look(probe);
+    probe.remove();
+    return {note: look(row.querySelector('[data-interface-size-note]')), caption: look(row.querySelector('[data-setting-meta]')), body};
 }"""
 
 
@@ -74,6 +105,23 @@ def test_a_browser_keeps_its_own_zoom_and_the_control_names_its_keys(size_ui):
         facts = page.evaluate(FACTS)
         assert facts['rowHidden'], facts
         assert 'This browser sets the size of the page' in facts['note'], facts
+        # The keys are named in the Size row itself, once, and its words take the whole row (#4375 item 2, owner
+        # 27.11.2026), in a narrow pane and in one wide enough to hold a slider beside the words: no empty column is
+        # left where the slider would stand, and no empty line under the words (its two lines, equal insets). The note
+        # takes its own line under the caption, as Language's state does under its words, wherever both would fit.
+        assert facts['notes'] == 1 and facts['noteInRow'] and facts['wordsShort'] <= 1, facts
+        assert facts['tracks'] == 2 and abs(facts['insets'][0] - facts['insets'][1]) <= 1, facts
+        assert (facts['noteBelow'], facts['languageBelow']) == (True, True), facts
+        # With no slider the keys are the row's only way to change the size: the owner's chosen body type and ink.
+        looks = page.evaluate(LOOKS)
+        assert looks['note'] == looks['body'] != looks['caption'], looks
+        setup_browser.capture(page, f"size-row-browser-{size_ui['engine']}")
+        page.set_viewport_size({'width': 1700, 'height': 860})
+        rest(page)
+        wide = page.evaluate(FACTS)
+        assert wide['noteInRow'] and wide['wordsShort'] <= 1, wide
+        assert wide['tracks'] == 2 and abs(wide['insets'][0] - wide['insets'][1]) <= 1, wide
+        assert (wide['noteBelow'], wide['languageBelow']) == (True, True), wide
     finally:
         page.close()
 
@@ -88,6 +136,12 @@ def test_the_desktop_app_slider_and_keys_set_the_windows_own_size(size_ui):
         facts = page.evaluate(FACTS)
         assert facts['min'] == '50' and facts['max'] == '200' and facts['value'] == '100', facts
         assert 'For this window' in facts['note'], facts
+        # The window's own slider stays in the Size row, and the note stands in the same row (once) after its line,
+        # the quiet status of that line.
+        assert facts['notes'] == 1 and facts['noteInRow'] and facts['sliderInRow'], facts
+        looks = page.evaluate(LOOKS)
+        assert looks['note'] == looks['caption'] != looks['body'], looks
+        setup_browser.capture(page, f"size-row-app-{size_ui['engine']}")
         _slide_to(page, 80)
         page.wait_for_function("window.__sizes.length === 1")
         assert page.evaluate('window.__sizes') == [80], 'below 90 % (owner 23.10)'
@@ -187,6 +241,9 @@ def test_window_capability_facts_survive_the_real_settings_flow(subscription_ui,
         facts = page.evaluate(FACTS)
         assert facts['note'].startswith(expected[mode]), facts
         assert facts['rowHidden'] == (mode != 'supported'), facts
+        # Without the slider the note says how size works here in the owner's chosen body type; beside it, quietly.
+        looks = page.evaluate(LOOKS)
+        assert looks['note'] == looks['caption' if mode == 'supported' else 'body'], (mode, looks)
         assert not any(word in facts['note'].lower() for word in ('update', 'restart', 'reinstall')), facts
         assert page.locator('[data-interface-size] a').count() == 0
         setup_browser.capture(page, f'window-facts-{mode}-{theme}')

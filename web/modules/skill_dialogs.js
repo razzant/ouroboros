@@ -8,6 +8,7 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { apiClient, skillSourcesApi } from './api_client.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { SHELL_ICONS } from './page_icons.js';
 import {
     canUpdateWithoutReview, displayAddress, officialPromise, permissionWords, plural, publicationDisclosure, sourceAddressText, statusHtml,
     skillTitle, updateRejectionSentence, versionText,
@@ -24,7 +25,7 @@ function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
         <div class="ui-modal confirm-dialog skills-dialog${wide ? ' is-wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="skills-dialog-title">
             <div class="ui-modal-head">
                 <h3 id="skills-dialog-title">${escapeHtml(title)}</h3>
-                <button type="button" class="btn btn-default btn-sm" data-dialog-cancel aria-label="Close">Close</button>
+                <button type="button" class="btn btn-default btn-sm btn-glyph" data-dialog-cancel aria-label="Close" title="Close">${SHELL_ICONS.close}</button>
             </div>
             <div class="ui-modal-body">${bodyHtml}</div>
             <div class="ui-modal-actions"></div>

@@ -122,14 +122,14 @@ export function settingsSection({ title, lead = '', details = '', body = '', act
 let lastSettings = null;         // the last GET /api/settings: values, `_meta.effects`, `_meta.tokens`, the setup contract
 let settingsEpoch = 0;           // a read that started before a newer read or write never puts an old document back
 let unreadFailed = false;        // nothing was read and the newest read failed: until a read starts again, rows say so
-const ROW_STATES = new Map();    // row id -> { row, busy, job, waiting, outcome, seen, typed, reread, sent }
+const ROW_STATES = new Map();    // row id -> { row, busy, job, waiting, outcome, seen, typed, unit, reread, sent }
 const BOUND = new Map();         // row id -> the painters of that row on screen
 const ENTRY_QUEUES = new Map();  // list key -> the tail of its entry writes
 const HOST_STATES = new Map();   // host codec -> its last snapshot (`state`: on, off, or why it is neither)
 
 function rowState(row) {
     if (!ROW_STATES.has(row.id)) {
-        ROW_STATES.set(row.id, { row, busy: false, job: null, waiting: null, outcome: null, seen: false, typed: null, reread: false, sent: undefined });
+        ROW_STATES.set(row.id, { row, busy: false, job: null, waiting: null, outcome: null, seen: false, typed: null, unit: null, reread: false, sent: undefined });
     }
     return ROW_STATES.get(row.id);
 }
@@ -201,6 +201,17 @@ function contractOf(from) {
 }
 const controlOf = (row) => ({ ...contractOf(row.control?.from), ...row.control });
 const isTyped = (row) => ['number', 'text', 'secret', 'pair'].includes(row.control?.kind);
+/** The unit a row's fields read in. A row that declares `units` (the largest first, the stored unit last, each with its
+ *  factor and its fields' names) shows the first in which every value is whole, so nothing is rounded for the eye; a
+ *  value not read yet shows in the first. Its value, write, receipt and Undo stay in the stored unit. */
+function unitOf(control, values) {
+    const whole = ({ factor }) => [].concat(values).every((value) => value === undefined || value === null || value === ''
+        || Number.isInteger(Number(value) / factor));
+    return control.units?.find(whole) || control.units?.at(-1) || null;
+}
+/** A stored value as a field's text in `unit` (as stored without one). */
+const inUnit = (unit, value) => (unit && unit.factor !== 1 && value !== '' && value !== null && Number.isFinite(Number(value))
+    ? String(+(Number(value) / unit.factor).toFixed(2)) : String(value ?? ''));
 export const truthy = (value) => value === true || /^(true|1|yes|on)$/i.test(String(value ?? '').trim());
 const isUnlimited = (value) => String(value ?? '').trim().toLowerCase() === 'unlimited';
 
@@ -416,8 +427,10 @@ export const HIDDEN_WHEN = {
 
 const optionRank = (row, value) => (controlOf(row).options || []).findIndex((option) => String(option.value) === String(value));
 function valueWords(row, value) {
-    if (Array.isArray(value)) return value.map((part) => valueWords(row, part)).join(' to ');
     const control = controlOf(row);
+    const unit = unitOf(control, value);
+    if (unit) return `${[].concat(value).map((part) => inUnit(unit, part) || control.empty || 'empty').join(' to ')} ${unit.unit}`;  // "5 to 120 min"
+    if (Array.isArray(value)) return value.map((part) => valueWords(row, part)).join(' to ');
     if (control.noLimit && isUnlimited(value)) return 'no limit';
     const words = (control.options || []).find((option) => String(option.value) === String(value))?.label ?? String(value ?? '');
     // An empty value is said in a word, the row's own (`control.empty`) where it has one: "was none", never "was ".
@@ -681,22 +694,26 @@ const NUMBER_RULE = (min, max) => (min !== null && max !== null ? `Enter a numbe
 const bound = (value) => (value === undefined || value === null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value));
 
 /** Typed text as the value to send, or the sentence that refuses it here. A bound that may be `unlimited` goes to
- *  the server as typed: it refuses a blank, a zero or a word and says why; one with declared bounds refuses here. */
-function parseTyped(row, text) {
+ *  the server as typed: it refuses a blank, a zero or a word and says why; one with declared bounds refuses here.
+ *  Text typed in a larger `unit` (minutes) is read in it, its bounds too, and goes as a whole number of the stored one. */
+function parseTyped(row, text, unit = null) {
     const control = controlOf(row);
     if (control.kind === 'pair') {
-        const sides = [].concat(text).map((part) => parseTyped({ ...row, control: { ...control, kind: 'number' } }, part));
+        const sides = [].concat(text).map((part) => parseTyped({ ...row, control: { ...control, kind: 'number' } }, part, unit));
         return sides.find((side) => side.refuse) || { value: sides.map((side) => side.value) };
     }
     if (control.kind !== 'number') return { value: text };
     const trimmed = String(text ?? '').trim();
-    const number = trimmed === '' ? NaN : Number(trimmed);
-    const [min, max] = [bound(control.min), bound(control.max)];
+    const factor = unit?.factor || 1;
+    // In a larger unit one decimal comma reads as the point (a phone's decimal key types it in many languages), so
+    // every second stays reachable by its keypad; a field in its stored unit reads its text as before.
+    const number = trimmed === '' ? NaN : Number(factor !== 1 && /^[^.,]*,[^.,]*$/.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
+    const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
     const unbounded = trimmed === '' || ['unlimited', 'inf', '\u221e'].includes(trimmed.toLowerCase());  // settings_scales.UNLIMITED_ALIASES
     if (control.noLimit && (unbounded || (min === null && max === null))) return { value: Number.isFinite(number) ? number : trimmed };
     if (trimmed === '' && control.empty) return { value: '' };  // a number its row names when empty may be left blank
     if (!Number.isFinite(number) || (control.integer && !Number.isInteger(number)) || (min !== null && number < min) || (max !== null && number > max)) return { refuse: NUMBER_RULE(min, max) };
-    return { value: number };
+    return { value: factor === 1 ? number : Math.round(number * factor) };
 }
 
 /** The sign at the end of a row that leads somewhere, one for every page (settings.css draws it as the home's two
@@ -714,7 +731,10 @@ function controlHtml(row, control, ctx) {
         + `${control.noLimit ? ' placeholder="No limit"' : emptyWord ? ` placeholder="${escapeHtmlAttr(emptyWord)}"` : ''}`
         + `${control.kind === 'number' && emptyWord && !control.noLimit ? ` size="${emptyWord.length + 1}"` : ''}`  // room for its own word
         + `${label ? ` aria-label="${escapeHtmlAttr(label)}"` : ''} aria-describedby="${described}">`;
-    const unit = control.unit ? `<span class="settings-row-unit">${escapeHtmlAttr(control.unit)}</span>` : '';
+    const shown = control.units && unitOf(control, currentValue(row));  // the unit its fields read in (paintRow keeps it)
+    const word = shown?.unit ?? control.unit;
+    const unit = word ? `<span class="settings-row-unit"${shown ? ` data-setting-unit="${escapeHtmlAttr(shown.unit)}"` : ''}>${escapeHtmlAttr(word)}</span>` : '';
+    const labels = shown?.labels || control.labels;
     const field = (body) => `<span class="settings-row-field">${control.unit === '$' ? unit + body : body + unit}</span>`;
     const named = `aria-labelledby="${id}-name" aria-describedby="${described}"`;
     const options = control.options || [];
@@ -722,7 +742,8 @@ function controlHtml(row, control, ctx) {
     case 'number': return field(input(0))
         + (control.noLimit ? '<button type="button" class="ui-segment settings-row-no-limit" data-setting-no-limit aria-pressed="false">No limit</button>' : '');
     case 'text': case 'secret': return input(0);
-    case 'pair': return field(input(0, control.labels?.[0] || `${row.name}, first`) + input(1, control.labels?.[1] || `${row.name}, second`));
+    case 'pair': return field(input(0, labels?.[0] || `${row.name}, first`) + '<span class="settings-row-unit">to</span>'
+        + input(1, labels?.[1] || `${row.name}, second`));
     case 'select': return `<select id="${id}" class="ui-control" data-setting-control aria-describedby="${described}">${options.map((option) =>
         `<option value="${escapeHtmlAttr(option.value)}">${escapeHtmlAttr(option.label ?? option.value)}</option>`).join('')}</select>`;
     case 'switch': return `<label class="ui-switch"><input type="checkbox" role="switch" id="${id}" data-setting-control aria-checked="false" ${named}>`
@@ -740,7 +761,8 @@ function controlHtml(row, control, ctx) {
 }
 
 /** One row as HTML: its name, one meta line, its control at the end, the row's result under them, and its More.
- *  `ctx.describedBy(row)` adds ids to the control's description; `ctx.custom(row)` draws a `custom` control. */
+ *  `ctx.describedBy(row)` adds ids to the control's description; `ctx.custom(row)` draws a `custom` control and
+ *  `ctx.fact(row)` a status of the row's own after its one line (Interface size's note). */
 export function settingsRow(row, ctx = {}) {
     const control = controlOf(row);
     const id = rowDomId(row);
@@ -759,7 +781,7 @@ export function settingsRow(row, ctx = {}) {
     const labelled = ['number', 'text', 'secret', 'select'].includes(control.kind);
     return `<div ${attrs}>
         ${labelled ? `<label class="ui-row-title" for="${id}">${name}</label>` : `<p class="ui-row-title" id="${id}-name">${name}</p>`}
-        <div class="ui-row-meta">${meta}</div>
+        <div class="ui-row-meta">${meta}${ctx.fact?.(row) || ''}</div>
         <div class="ui-row-actions">${controlHtml(row, control, ctx)}</div>
         <span class="ui-result settings-row-result" id="${id}-result" data-setting-result role="status" aria-live="polite"></span>
         ${more}
@@ -801,13 +823,23 @@ function paintRow(node, row, ctx) {
         || (row.writer === 'safetyMode' && stored === undefined && !row.pendingCoverage ? row.meta : '');
     if (row.hiddenWhen) node.hidden = Boolean(HIDDEN_WHEN[row.hiddenWhen]?.(lastSettings));
     if (isTyped(row)) {
-        const text = (value) => (value === undefined ? undefined : control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : String(value ?? ''));
+        // A field the owner is in, or has typed into, is never rewritten under them, nor is the unit its row reads in:
+        // typed text keeps the unit it was typed in until it is saved and the row is left.
+        const held = (input) => !forced && (doc?.activeElement === input || input.dataset.settingDirty === '1');
+        if (forced || (state.typed === null && ![...controls].some(held))) state.unit = unitOf(control, shown);
+        const text = (value) => (value === undefined ? undefined : control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : inUnit(state.unit, value));
         const texts = state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
-            // A field the owner is in, or has typed into, is never rewritten under them.
-            const held = !forced && (doc?.activeElement === input || input.dataset.settingDirty === '1');
-            if (!held && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
+            if (!held(input) && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
         });
+        // The fields' names and the unit word are written when the unit changes (the word keeps its English key), never
+        // compared as text: another language's overlay translates them in place, and a write would undo it every paint.
+        const unitWord = node.querySelector('[data-setting-unit]');
+        if (unitWord && state.unit && unitWord.dataset.settingUnit !== state.unit.unit) {
+            unitWord.dataset.settingUnit = state.unit.unit;
+            unitWord.textContent = state.unit.unit;
+            controls.forEach((input, i) => input.setAttribute('aria-label', state.unit.labels[i]));
+        }
         const none = node.querySelector('[data-setting-no-limit]');
         if (none && shown !== undefined) {
             none.setAttribute('aria-pressed', String(isUnlimited(shown)));
@@ -892,7 +924,7 @@ function commitValue(row, value, ctx) {
 
 function commitTyped(row, text, ctx) {
     const state = rowState(row);
-    const parsed = parseTyped(row, text);
+    const parsed = parseTyped(row, text, state.unit);
     if (row.control?.kind === 'secret' && text === '') return Promise.resolve(unchanged(row));
     state.typed = text;  // kept here, not in the page: a refusal after the page is gone restores it
     if (parsed.refuse) return enqueue(row, { value: undefined, options: {}, local: refusal(row, parsed.refuse) });
@@ -947,6 +979,12 @@ export function bindSettingRows(container, ctx = {}) {
         inputs.forEach((input) => { delete input.dataset.settingDirty; });
         void commitTyped(row, row.control.kind === 'pair' ? Array.from(inputs, (input) => input.value) : event.target.value, ctx);
     };
+    // Leaving the fields of a row that reads in a unit shows the unit its stored values call for (it held while in use).
+    const onFocusout = (event) => {
+        const binding = of(event);
+        const next = event.relatedTarget;
+        if (binding?.row.control?.units && !(next?.matches?.('[data-setting-control]') && binding.node.contains(next))) binding.paint();
+    };
     const onClick = (event) => {
         const binding = of(event);
         if (!binding) return;
@@ -982,6 +1020,7 @@ export function bindSettingRows(container, ctx = {}) {
     };
     container.addEventListener('input', onInput);
     container.addEventListener('change', onChange);
+    container.addEventListener('focusout', onFocusout);
     container.addEventListener('click', onClick);
     container.addEventListener('keydown', onKeydown);
     const leave = () => bindings.forEach(({ row, paint }) => {
@@ -997,6 +1036,7 @@ export function bindSettingRows(container, ctx = {}) {
             bindings.forEach(({ row, paint }) => BOUND.get(row.id)?.delete(paint));
             container.removeEventListener('input', onInput);
             container.removeEventListener('change', onChange);
+            container.removeEventListener('focusout', onFocusout);
             container.removeEventListener('click', onClick);
             container.removeEventListener('keydown', onKeydown);
         },
