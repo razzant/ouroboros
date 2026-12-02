@@ -13,6 +13,8 @@
  *   question    the instance's revealQuestion (chat_decision.js); it navigates and never answers
  *   reading     the instance's reading intent and timeline anchors (`Back to reading`); an unloaded row reads
  *               the page around its task through the instance's pager (`around`), Back its own page (`revisit`)
+ *   commands    the list's last group, Room commands: the room's `search` (chat_search.js) first, then what a narrow
+ *               bar keeps here (page_header.js: Main's Restart and budget; Telegram's row: the consciousness chip)
  */
 import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
 import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
@@ -21,7 +23,7 @@ import { createStartFailure, startFailureCause, startingStatus } from './host_st
 import { compareHistoryPosition } from './chat_history_replay.js';
 import { createHistoryReveal } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { questionPresentation, questionWords } from './question_presentation.js';
 import { taskCancelPending } from './log_events.js';
 import { desiredLiveCardPhase, replayTerminalPhase } from './task_phase_chip.js';
@@ -38,6 +40,8 @@ import { roomCoversMain } from './layout.js';
 import { closingLine } from './settled_card.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { closeModelSheet } from './model_sheet.js';
+import { compactBar } from './page_header.js';
+import { QUESTION_ICON, SHELL_ICONS } from './page_icons.js';
 import { createRemoteSessions } from './remote_sessions.js';
 
 // The closed list rises back as it fades (room_work.css rw-unfold, reversed).
@@ -52,6 +56,9 @@ let sequence = 0;
 // A status sentence's own dot speaks only at rest (Online beside its green dot) and for a failed start (its red dot),
 // each only where the owner's move does not stand: the owner's move comes first (DESIGN "One mark per place").
 const AT_REST = Object.freeze({ shape: 'dot', hue: 'ok' }), START_FAILED = Object.freeze({ shape: 'dot', hue: 'failed' });
+// What the producer names as a question waiting for the owner (work_status.roomAmber); an action only the owner takes
+// and an answer whose delivery is unknown are not questions. A room waiting on its own question says so by its tone.
+const ASKS = ['question', 'unanswered'];
 
 /** The latest represented root card: the newest unfinished one, else the newest of all. */
 export function latestRepresentedRoot(records = []) {
@@ -154,7 +161,7 @@ export function createRoomWork({
     pendingSubmissions: pending = new Map(), pendingSuggestedNames: names = new Map(),
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
-    historyPager = null, showLatest = null,
+    historyPager = null, showLatest = null, search = null,
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
     const doc = page.ownerDocument;
@@ -182,6 +189,10 @@ export function createRoomWork({
     trigger.setAttribute('aria-controls', `${uid}-surface`);
     // The status's one mark follows its word, as on the sidebar's rows.
     const mark = createStatusMark(doc);
+    // A narrow bar draws a question waiting for the owner as the question glyph in the owner's dot's place (paintTrigger).
+    const question = decorative(element('span', 'rw-question'));
+    question.innerHTML = QUESTION_ICON;
+    question.hidden = true;
     // Said as well as drawn: what waits for the owner is named in the control's name where the word does not say it.
     const waitNote = element('span', 'rw-sr');
     const caret = decorative(element('span', 'rw-caret'));
@@ -194,7 +205,7 @@ export function createRoomWork({
     // A room mounted without a bar (a bare instance in a panel of its own) has no frosted edge, so its first row's reserve
     // is the measured one alone (style.css --chat-top-reserve).
     if (!bar) page.style?.setProperty?.('--edge-reach', '0px');
-    trigger.append(statusBadge, mark, waitNote, caret);
+    trigger.append(statusBadge, mark, question, waitNote, caret);
     const titleRow = bar?.querySelector('.app-page-title-row');
     if (titleRow) titleRow.appendChild(trigger);
     else badgeParent?.insertBefore(trigger, badgeNext);
@@ -215,13 +226,25 @@ export function createRoomWork({
     const list = element('div', 'rw-list');
     const note = element('p', 'rw-note');
     note.hidden = true;
-    // The commands a narrow bar keeps in its list (Main's Restart and budget: page_header.js); empty, it takes no room.
+    // The room's commands, the list's last group under its label (never a control): Search this chat at every width,
+    // with the composer's "+" words and action, then what a narrow bar keeps here (Main's Restart and budget:
+    // page_header.js); empty, it takes no room.
+    const commands = element('div', 'rw-group rw-commands');
+    commands.id = `${uid}-commands`;
     const extras = element('div', 'rw-extras');
+    extras.setAttribute('role', 'group');
+    extras.setAttribute('aria-labelledby', commands.id);
+    const searchRow = search ? element('button', 'rw-command') : null;
+    if (searchRow) {
+        searchRow.type = 'button';
+        searchRow.dataset.roomCommand = 'search';
+        extras.append(searchRow);
+    }
     // A failed start heads the list: the same state the capsule says, with Restart beside it (host_starting_status.js).
     const failure = createStartFailure(doc, { restart: () => confirmAndSendRestart({ openConfirmDialog, ws }) });
     const scroll = element('div', 'rw-shade-body scroll-fade-y');
     scroll.tabIndex = -1;  // where a pointer open lands: the inner scrollport, never a control
-    scroll.append(...[head, failure.el, list, note, extras].filter(Boolean));
+    scroll.append(...[head, failure.el, list, note, commands, extras].filter(Boolean));
     surface.append(scroll);
     // A zero-height anchor under the bar: the list follows the bar's real height at every width. Main's
     // header floats over the transcript, so its anchor is the header's own last child at its bottom edge.
@@ -230,8 +253,14 @@ export function createRoomWork({
     if (bar) bar.appendChild(shadeAnchor);
     else if (asPanel) page.querySelector('.chat-panel-statusbar')?.insertAdjacentElement('afterend', shadeAnchor);
     else page.appendChild(shadeAnchor);
-    // The element that says "open" for CSS: the Project panel, or Main's header.
+    // The element that says "open" for CSS: the Project panel, or Main's header. Every Project's room shares the panel,
+    // so the marker names the list that set it, and a list takes back only its own (at its fade's end, at its teardown):
+    // a Project left while its list fades never uncovers the next one's open list.
     const openHost = panel || (asPanel ? null : bar);
+    const cover = () => openHost?.setAttribute('data-rw-open', surface.id);
+    const uncover = () => {
+        if (openHost?.getAttribute('data-rw-open') === surface.id) openHost.removeAttribute('data-rw-open');
+    };
 
     // The list hangs under the bar's capsules, measured again whenever the open list paints.
     function placeSurface() {
@@ -707,7 +736,7 @@ export function createRoomWork({
         if (wantMore && !view.more) {
             const button = element('button', 'rw-more');
             button.type = 'button';
-            button.innerHTML = '<svg class="rw-more-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></svg>';
+            button.innerHTML = SHELL_ICONS.more;  // the shell's one ⋯ (page_icons.js)
             button.setAttribute('aria-haspopup', 'menu');
             button.setAttribute('aria-expanded', 'false');
             button.addEventListener('click', (event) => {
@@ -728,6 +757,8 @@ export function createRoomWork({
         if (view.more) view.more.dataset.id = row.episode;  // Pause reads its exact target here, never the nearest card
         view.more?.setAttribute('aria-label', fmt('Task actions: {name}', { name: full }));
         view.el.dataset.verb = view.question ? 'question' : (view.resume || view.close) ? 'resume' : '';
+        // Whether the row has its ⋯: a question's row without one gives View question the row's end (room_work.css).
+        view.el.dataset.more = view.more ? '1' : '0';
     }
 
     // The work's current controls, only while the list is shown over a live connection and the projection still
@@ -785,6 +816,11 @@ export function createRoomWork({
         if (surface.getAttribute('aria-label') !== label) surface.setAttribute('aria-label', label);
         rows = arrange(collect()).map((row) => Object.assign(row, { lookup: lookupOf(row) }));
         placeChip();
+        // Search this chat is the composer's "+" words, read through their own source translation here, where the
+        // overlay never walks (data-i18n-authored); the group's label is this list's own.
+        for (const [node, text] of [[commands, tr('room_work.commands', 'Room commands')],
+            [searchRow, tx('Search this chat')]]) if (node && node.textContent !== text) node.textContent = text;
+        commands.hidden = !extras.children.length;
         paintTrigger();
         paintNote();
         if (!open) return;
@@ -832,7 +868,7 @@ export function createRoomWork({
     // In Telegram's shared row (style.css) Main's title also goes whole or not at all, as Ouroboros's card in the sidebar
     // names it: it wins while it fits whole beside the status's mark; a "Main Chat" that would still be cut gives the
     // capsule to the room's state, whose word may then come back, whole.
-    let fittedWord = null, fittedWidth = null, fitNeeded = false;
+    let fittedWord = null, fittedWidth = null, fitNeeded = false, narrow = false;
     // Whether a box that ellipsizes its line cuts it, to the fraction of a pixel: an ellipsis shows for any overflow,
     // while scrollWidth rounds a word a fraction too wide down to its box (a "Sendi…" measured as fitting on a 393 pt
     // phone). The box's whole width is read by letting it take that width for a moment (room_work.css .rw-measure-whole),
@@ -888,7 +924,7 @@ export function createRoomWork({
             : extras.querySelector('.cx-chip');
         if (!chip) return;
         if (listed) {
-            if (chip.parentNode !== extras) { delete chip.dataset.fit; extras.prepend(chip); }
+            if (chip.parentNode !== extras) { delete chip.dataset.fit; if (searchRow) searchRow.after(chip); else extras.prepend(chip); }
         } else {
             const home = chipHome();
             if (home && chip.parentNode !== home) home.prepend(chip);
@@ -902,9 +938,9 @@ export function createRoomWork({
 
     function paintTrigger() {
         const text = [clean(statusBadge.textContent), clean(statusBadge.dataset.step)].filter(Boolean).join(' · ');
-        // A Project's list always has its head, the room's whole name, so its title opens it even with no work; a failed
-        // start always has its line and Restart, a start its sentence of what runs, and a socket the server answers
-        // around its sentence.
+        // A Project's list always has its head, the room's whole name, so its title opens it even with no work; a room's
+        // commands (Search this chat) open it too; a failed start always has its line and Restart, a start its sentence of
+        // what runs, and a socket the server answers around its sentence.
         const failed = startFailureCause({ badge: statusBadge, ready: hostReady(), latest: stateSnapshots?.latest?.() }) !== null;
         const starting = connected() && !hostReady();
         const listed = Boolean(head) || failed || starting || serverAnswers() || rows.length > 0 || extras.children.length > 0;
@@ -919,13 +955,31 @@ export function createRoomWork({
         trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
         trigger.title = text;  // the whole status, never clipped away (an extra, not the only path)
         caret.hidden = !listed;
+        // Where the bar has folded its own controls into this list (page_header.js: a narrow Main's Restart and budget;
+        // Telegram's row, its consciousness chip) its status ends in the shell's ⋯; a bar that folds nothing, as a
+        // Project's, keeps its caret. The ⋯ takes the caret's own slot (room_work.css), so the switch moves nothing and
+        // re-measures no word.
+        const folded = listed && [...extras.children].some((node) => node !== searchRow);
+        if ((caret.dataset.more === '1') !== folded) {
+            if (folded) caret.dataset.more = '1'; else delete caret.dataset.more;
+            caret.innerHTML = folded ? SHELL_ICONS.more : '';
+        }
+        // The question glyph's own measure (below). A bar out of sight has no width and decides nothing: it keeps its last
+        // answer until it has one, as its placement keeps its controls (page_header.js).
+        if (bar?.clientWidth !== 0) narrow = compactBar(bar);
         // The work's shape in the word's ink; while something in the room waits for the owner (a question, or an action
         // only the owner takes) the mark takes the owner's hue as status_mark.js markView draws it, and the word keeps
         // its own ink: Working with a question elsewhere stays Working. A pause by the owner or by Ouroboros is not the
         // owner's move. The room at rest says Online beside its green dot.
         const owner = statusBadge.dataset.owner === '1';
-        const reshaped = paintStatusMark(mark, tone === 'failed' && !owner ? START_FAILED
-            : tone === 'online' && !owner ? AT_REST : markView({ mark: statusBadge.dataset.mark, owner }));
+        const view = tone === 'failed' && !owner ? START_FAILED
+            : tone === 'online' && !owner ? AT_REST : markView({ mark: statusBadge.dataset.mark, owner });
+        // On a narrow bar the owner's dot for a question the producer says waits is the question glyph; moving dots keep
+        // their shape, and an action only the owner takes keeps the dot.
+        const asks = narrow && view.shape === 'dot' && view.hue === 'owner'
+            && (tone === 'wait' || ASKS.includes(statusBadge.dataset.amber));
+        question.hidden = !asks;
+        const reshaped = paintStatusMark(mark, asks ? { shape: 'none' } : view);
         // The owner's move said in words too, where the word does not already say it.
         const said = amberNote(statusBadge.dataset.amber || '');
         if (waitNote.textContent !== said) waitNote.textContent = said;
@@ -940,25 +994,34 @@ export function createRoomWork({
         // The failed start the bar says, or the producer says under work words, so the list never says "starting" (U003).
         const cause = startFailureCause({ badge: statusBadge, ready: hostReady(), latest });
         failure.paint(cause);
+        // Only the current complete, supervisor-ready projection over an open socket proves the room has no work
+        // (work_status.js reconcileWorkState); a read without the projection, an incomplete one or a failed one (none
+        // held) leaves the list unconfirmed.
+        const proven = latest?.supervisor_ready === true && Array.isArray(latest.works) && latest.works_complete === true;
         const message = !connected() ? (serverAnswers()
             ? tr('room_work.note.server_answers', 'The server answers, but live updates cannot connect. Retrying automatically. If you use a proxy, check WebSocket forwarding and the server log.')
             : tr('room_work.note.reconnecting', 'Reconnecting — showing the last known state.'))
             : cause !== null ? '' : !hostReady() ? (startingStatus(hostBoot()).detail || tr('room_work.note.starting', 'Ouroboros is starting…'))
-                : Array.isArray(latest?.works) && latest.works_complete === false
-                    ? tr('room_work.note.partial', 'Not all current work could be confirmed; this list may be incomplete.')
-                    // A Project's list that opened on its name alone says so in Activity's words.
-                    : head && !rows.length ? tr('room_work.note.empty', 'Nothing running or queued.') : '';
+                : !proven ? tr('room_work.note.partial', 'Not all current work could be confirmed; this list may be incomplete.')
+                    // A list that opened with nothing listed (a Project on its name, any room for its commands) says so
+                    // in Activity's words.
+                    : !rows.length ? tr('room_work.note.empty', 'Nothing running or queued.') : '';
         if (note.textContent !== message) note.textContent = message;
         note.hidden = !message || !open;
     }
 
     // ---- behaviour
     // The list folds away the way it unfolded: closed at once (its state, its focus), it stays drawn, inert, until its
-    // motion ends; opened again meanwhile, it stops folding where it is.
+    // motion ends; opened again meanwhile, it stops folding where it is. Its host keeps the open sheet's layer over the
+    // composer (room_work.css) until then, so the fading list never slips under it.
     let folding = null;
     function foldAway() {
         const ms = motionMs('--motion-fade');
-        if (!ms || reducedMotion() || typeof surface.animate !== 'function') { surface.hidden = true; return; }
+        if (!ms || reducedMotion() || typeof surface.animate !== 'function') {
+            surface.hidden = true;
+            uncover();
+            return;
+        }
         surface.inert = true;
         const fold = surface.animate(SHADE_FOLDS, { duration: ms, easing: 'ease-in', fill: 'forwards' });
         folding = fold;
@@ -967,6 +1030,7 @@ export function createRoomWork({
             folding = null;
             surface.inert = false;
             fold.cancel();
+            if (!open) uncover();
         });
     }
 
@@ -993,7 +1057,7 @@ export function createRoomWork({
         order = [];
         if (folding) { const fold = folding; folding = null; surface.inert = false; fold.cancel(); }
         surface.hidden = false;
-        openHost?.setAttribute('data-rw-open', '');
+        cover();
         render();
         // A pointer open lands on the (ring-less) inner scrollport so PageDown scrolls it at once;
         // a keyboard open enters the first enabled control.
@@ -1007,7 +1071,6 @@ export function createRoomWork({
         open = false;
         closeTaskControlMenu();
         foldAway();
-        openHost?.removeAttribute('data-rw-open');
         frozen = null;
         order = [];
         expanded.clear();
@@ -1173,6 +1236,9 @@ export function createRoomWork({
         }
     });
     listen(back, 'click', goBack);
+    // Search this chat ends this look on the status, which the search then takes as the place its Escape returns to,
+    // also when it was already open (chat_search.js), and hands it the keyboard.
+    if (searchRow) listen(searchRow, 'click', () => { close(); search.open({ returnTo: trigger }); });
     // A command chosen in the Shade is the end of this look (Restart asks its own question, the budget opens Costs).
     listen(extras, 'click', () => close({ restoreFocus: false }));
     listen(doc, 'pointerdown', (event) => {
@@ -1317,7 +1383,7 @@ export function createRoomWork({
             watcher?.disconnect();
             sizer?.disconnect();
             for (const dispose of disposers.splice(0)) dispose();
-            openHost?.removeAttribute('data-rw-open');
+            uncover();
             // The badge returns where the product put it, and the consciousness chip to its bar (a Project's bar outlives
             // its rooms); this module's nodes go.
             if (badgeParent?.isConnected) badgeParent.insertBefore(statusBadge, badgeNext?.parentNode === badgeParent ? badgeNext : null);

@@ -273,12 +273,17 @@ export function bindPageHeader(header, { lead = null, actions = null } = {}) {
 /** A bar narrower than this (px) cannot hold the status, the consciousness chip, Restart, Panic and the budget. */
 export const HEADER_FULL_ROW_MIN_WIDTH = 640;
 
+/** A room's bar is narrow in the stack layout and where its own measured width is under a full row's: there Main's
+ *  Restart and budget wait in the room's list, and the status that took them ends in ⋯ (room_work.js). */
+export const compactBar = (bar, layout = currentLayout()) => layout === 'stack'
+    || (Number(bar?.clientWidth) > 0 && bar.clientWidth < HEADER_FULL_ROW_MIN_WIDTH);
+
 /**
- * Main's Restart and budget by the room the bar has (owner 25.10, 4A): a bar wide enough keeps them in its row; the
- * stack layout, and a docked content column narrower than HEADER_FULL_ROW_MIN_WIDTH, move the same two nodes into the
- * room status's Shade (`shade.extras`, room_work.js), Restart first, so the bar keeps the status, the consciousness
- * chip and Panic, and no ⋯. Each control keeps its one handler and its one id. The bar's width is measured (a
- * ResizeObserver), never a viewport breakpoint. Returns the disposer.
+ * Main's Restart and budget by the room the bar has (owner 25.10, 4A): a bar wide enough keeps them in its row; a
+ * narrow one (compactBar) moves the same two nodes into the room status's list (`shade.extras`, room_work.js), Restart
+ * first, under Room commands, so the bar keeps the status, the consciousness chip and Panic. Each control keeps its one
+ * handler and its one id. The bar's width is measured (a ResizeObserver), never a viewport breakpoint. Returns the
+ * disposer.
  */
 export function bindHeaderControlPlacement({ headerActions, budgetPill = null, shade = null, bar = headerActions?.closest?.('.app-page-header') } = {}) {
     const restart = headerActions?.querySelector?.('[data-chat-command="restart"]');
@@ -287,13 +292,11 @@ export function bindHeaderControlPlacement({ headerActions, budgetPill = null, s
     const toolbar = budgetPill?.parentElement || null;
     if (!restart || !extras) return () => {};
     let placed = '';
-    const compact = (layout) => layout === 'stack'
-        || (Number(bar?.clientWidth) > 0 && bar.clientWidth < HEADER_FULL_ROW_MIN_WIDTH);
     // Called with the layout name by the layout switch, with entries by the observer, with nothing at bind.
     const place = (arg) => {
         // A retained room out of sight has no width. Keep its controls where the return captured them.
         if (bar?.clientWidth === 0) return;
-        const next = compact(typeof arg === 'string' ? arg : currentLayout()) ? 'shade' : 'row';
+        const next = compactBar(bar, typeof arg === 'string' ? arg : currentLayout()) ? 'shade' : 'row';
         if (next === placed) return;
         placed = next;
         if (next === 'shade') {
