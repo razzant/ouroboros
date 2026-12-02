@@ -195,3 +195,37 @@ test('a question over a sheet is one layer more of the stack while it asks; over
     await press(opened(), '[data-confirm-cancel]');
     assert.equal(await plain, false);
 });
+
+// A question in a host keeps the host's own ways out to itself while it asks (review A2, N1): the host's `cancel` (the
+// system's Back, a close watcher) and an Escape that reaches the host outside the question end the question and never
+// reach the host's own listeners; a focus the host takes (a press on the veil) goes back into the question. Once the
+// question has ended they are the host's again.
+test('a question in its host takes the host\'s cancel and Escape while it asks, and hands back a focus the host took', async (t) => {
+    setup(t);
+    const host = document.createElement('dialog');
+    const panel = document.createElement('div');
+    const opener = document.createElement('button');
+    panel.appendChild(opener);
+    host.appendChild(panel);
+    document.body.appendChild(host);
+    const event = (type, extra = {}) => ({ type, prevented: false, stopped: false, ...extra,
+        preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; } });
+    let answer = openConfirmDialog({ title: 'Disconnect?', host, focusCancel: true, returnFocus: opener });
+    const cancel = event('cancel');
+    host.dispatchEvent(cancel);
+    assert.deepEqual([opened(), cancel.prevented, cancel.stopped], [null, true, true], 'the host\'s cancel ends the question, never the host\'s own');
+    assert.equal(await answer, false);
+    answer = openConfirmDialog({ title: 'Disconnect?', host, focusCancel: true, returnFocus: opener });
+    const question = opened();
+    const inside = event('keydown', { key: 'Escape', target: question.querySelector('[data-confirm-cancel]') });
+    host.dispatchEvent(inside);
+    assert.deepEqual([inside.prevented, opened()], [false, question], 'an Escape inside the question is the question\'s own');
+    host.dispatchEvent(event('focusin', { target: host }));
+    assert.ok(question.contains(document.activeElement), 'a focus the host took goes back into the question');
+    const outside = event('keydown', { key: 'Escape', target: host });
+    host.dispatchEvent(outside);
+    assert.deepEqual([opened(), outside.prevented, outside.stopped], [null, true, true], 'an Escape at the host ends the question alone');
+    assert.equal(await answer, false);
+    assert.deepEqual(['cancel', 'keydown', 'focusin'].map((type) => host.events.get(type)?.length || 0), [0, 0, 0],
+        'released when the question ends: the host\'s own ways out again');
+});

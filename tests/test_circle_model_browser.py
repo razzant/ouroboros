@@ -457,15 +457,20 @@ _QUESTION = """() => {
         focus: active?.closest?.('.confirm-dialog') ? active.textContent.trim() : (active?.dataset?.placeAct || active?.tagName || null),
         inert: Boolean(sheet?.querySelector('.document-reader-panel')?.inert), deletes: window.__deletes || [] };
 }"""
+# A point of the dimmed area around the question (its veil), outside the question's box.
+_VEIL = """() => { const x = 6, y = innerHeight - 6;
+    return { x, y, veil: document.elementFromPoint(x, y) === document.querySelector('.confirm-dialog-backdrop') }; }"""
+_SHEET_CANCEL = "() => document.querySelector('dialog[open].place-sheet').dispatchEvent(new Event('cancel', {cancelable: true}))"
 
 
 @pytest.mark.parametrize("viewport", [{"width": 1280, "height": 900}, {"width": 390, "height": 844}], ids=["desk", "phone"])
 def test_disconnect_asks_over_the_place_sheet_and_back_or_escape_closes_only_the_question(spa_ui, viewport):
     """Disconnect asks in the shared confirmation, inside the place sheet's own top layer: both its buttons take a press at
     their centre, Keep it has the first focus, Tab stays in the question, the sheet under it is inert. One Escape, the
-    browser's Back (the sheet a layer, the question one more over it) and Keep it each close only the question, write
-    nothing and give the focus back to Disconnect; Disconnect writes once, with the revision shown, and the sheet closes.
-    Telegram's own Back is the next test's."""
+    browser's Back (the sheet a layer, the question one more over it), Keep it, a press on the dimmed area, a right-click
+    there then Escape, and the sheet's own native cancel (the system's Back) each close only the question, write nothing
+    and give the focus back to Disconnect (review A2, N1); with no question open the sheet's cancel closes the sheet as
+    before. Disconnect writes once, with the revision shown, and the sheet closes. Telegram's own Back is the next test's."""
     page = _open_circles(spa_ui, [], viewport)
     raw = _place("design", "Design room", "team", "", {"value": "", "layer": "consciousness"}, revision=5)
     assert page.evaluate(_OPEN_SHEET, raw) == 1
@@ -503,6 +508,27 @@ def test_disconnect_asks_over_the_place_sheet_and_back_or_escape_closes_only_the
     asked()
     page.click(f"{question} [data-confirm-cancel]")
     closed_only_the_question("keep")
+    # The dimmed area takes a press as Cancel and keeps the focus in the question until then; a right-click there and the
+    # sheet's own cancel (Android's Back, a close watcher) reach the question, never the sheet (review A2, N1).
+    asked()
+    veil = page.evaluate(_VEIL)
+    assert veil["veil"], ("the point lies on the dimmed area", veil)
+    page.mouse.click(veil["x"], veil["y"])
+    page.wait_for_selector(question, state="detached", timeout=10_000)
+    shot(page, f"veil-{spa_ui['engine']}-{viewport['width']}")
+    closed_only_the_question("dimmed area")
+    asked()
+    page.mouse.click(veil["x"], veil["y"], button="right")
+    assert page.evaluate("() => Boolean(document.activeElement?.closest('.confirm-dialog'))"), "a right-click there keeps the focus in it"
+    page.keyboard.press("Escape")
+    closed_only_the_question("right-click, then Escape")
+    asked()
+    page.evaluate(_SHEET_CANCEL)
+    closed_only_the_question("the sheet's cancel")
+    # With no question open, the sheet's own ways out are its own again: its cancel closes it.
+    page.evaluate(_SHEET_CANCEL)
+    page.wait_for_function("() => !document.querySelector('dialog[open].place-sheet')", timeout=10_000)
+    assert page.evaluate(_OPEN_SHEET, raw) == 1
     asked()
     page.click(f"{question} [data-confirm-ok]")
     page.wait_for_function("() => !document.querySelector('dialog[open].place-sheet')", timeout=10_000)
