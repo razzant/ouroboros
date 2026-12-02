@@ -131,11 +131,15 @@ def stored(row: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def mind_text(row: Mapping[str, Any]) -> str:
-    """What the mind reads beside a notice row's phrase: its step and its details, in English (BIBLE P1: the raw text
-    an older row carried in its words stays in view)."""
+    """What the mind reads beside a notice row's phrase: its step, instruction and details, in English
+    (BIBLE P1: the raw text an older row carried in its words stays in view)."""
     notice = notice_of(row)
     step = STEPS.get(str(notice.get("step") or ""), "")
-    return (f"\n[Step: {step}]" if step else "") + (f"\n[Details: {notice['details']}]" if notice.get("details") else "")
+    return (
+        (f"\n[Step: {step}]" if step else "")
+        + (f"\n[Instruction: {notice['instruction']}]" if notice.get("instruction") else "")
+        + (f"\n[Details: {notice['details']}]" if notice.get("details") else "")
+    )
 
 
 def notice_line(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root: Optional[pathlib.Path] = None,
