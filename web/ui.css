@@ -678,8 +678,9 @@
 .btn-float:not(:disabled):active { filter: var(--press) var(--press); }
 /* A control inside a row is the small capsule: the row height, a tighter inset, the meta text size. */
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
-/* A capsule holding one shared glyph and no words (the way out of a sheet or a dialog, ×; the reader's zoom, − and +)
-   is round: as wide as it is tall, the glyph at 16px. Its accessible name says what it does and is also its tooltip. */
+/* A capsule holding one shared glyph and no words (the ×, a sheet's or a dialog's way out from its head; the reader's
+   zoom, − and +) is round: as wide as it is tall, the glyph at 16px. Its accessible name says what it does and is also
+   its tooltip. */
 .btn-glyph { --control-pad-x: 0; flex: none; width: var(--control-h); }
 .btn-glyph > svg { display: block; width: var(--space-4); height: var(--space-4); }
 /* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
@@ -965,8 +966,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm .btn-glyph — a command, a capsule
      on the rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content,
      .btn-sm the small capsule in a row and .btn-glyph a round one holding one shared glyph alone (page_icons.js
-     SHELL_ICONS: a sheet's or a dialog's way out is the ×, never the word), named by its accessible name, which is also
-     its tooltip. Hover and press change its colour, never its height; focus wears the ring;
+     SHELL_ICONS: a sheet's or a dialog's head closes it with the ×, never the word; a Close among a dialog's own
+     actions keeps its word), named by its accessible name, which is also its tooltip. Hover and press change its
+     colour, never its height; focus wears the ring;
      disabled lies flat; one held with its reason stands in a .ui-hint-host. A page sizes it only by a --control-*
      token on a scope (the lock above) and adds no tone or outline.
    - .app-tab .app-tab-pill .active .is-active — a view of one page, in the page's own strip: the chosen tab is the
