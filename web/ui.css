@@ -2076,8 +2076,9 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     align-items: center;
     gap: var(--space-2);
 }
-/* The editor's Add and a card's own actions dock at the end (docs/DESIGN.md §6). */
-.available-subagents-toolbar .btn-default,
+/* The editor's Add and a card's own actions dock at the end (docs/DESIGN.md §6): Add stands in its hint's host, the
+   toolbar's own item, so the margin is the host's. */
+.available-subagents-toolbar > .ui-hint-host,
 .available-subagent-actions { margin-inline-start: auto; }
 /* The intent slot is reserved even when a Save bar owns the dirty word: the first edit never re-wraps or collapses a
    toolbar line above the cards. */

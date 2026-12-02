@@ -1192,7 +1192,7 @@ textarea::placeholder {
     grid-template-columns: 1fr;
   }
 
-  .available-subagents-toolbar .btn-default {
+  .available-subagents-toolbar > .ui-hint-host {
     margin-inline-start: 0;
   }
 }
