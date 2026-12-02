@@ -168,7 +168,11 @@ test('a question over a sheet mounts in its host, holds the rest of the host ine
     assert.deepEqual([opened(), panel.inert], [null, false]);
     const plain = openConfirmDialog({ title: 'Delete the note?', confirmLabel: 'Delete', danger: true });
     const top = opened();
-    assert.deepEqual([top.parentElement.parentElement, panel.inert], [document.body, false], 'without a host: the body, nothing made inert');
+    // `inert` reports an element's own state, never an ancestor's: the body's own children are what a question over the
+    // page could make inert.
+    const outside = document.body.children.filter((node) => node !== top.parentElement);
+    assert.deepEqual([top.parentElement.parentElement, outside.length, outside.filter((node) => node.inert)], [document.body, 1, []],
+        'without a host: the body, and no child of it outside the question made inert');
     assert.equal(document.activeElement, top.querySelector('[data-confirm-ok]'), 'and the confirming button first, as every other caller has it');
     await press(top, '[data-confirm-cancel]');
     assert.equal(await plain, false);
