@@ -1527,7 +1527,11 @@ def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_
     elif action == "stop" and not str(request.get("rationale") or "").strip():
         error = "stop requires a rationale naming unfinished work"
     elif not reply_later and ((answer is None) == (selector is None)):
-        error = "select exactly one of answer and answer_sha256"
+        hint = (
+            " (pass the complete final response in answer; summary is only a short internal note)"
+            if answer is None and selector is None and request.get("wake_summary") else ""
+        )
+        error = "select exactly one of answer and answer_sha256" + hint
     elif not reply_later and answer is not None and (not isinstance(answer, str) or (not allow_empty and not answer.strip())):
         error = "answer must be complete nonempty text"
     elif selector is not None and (not isinstance(selector, str) or not selector.strip()):

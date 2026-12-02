@@ -411,3 +411,29 @@ def test_harmless_item_note_preserves_inner_write_refusal(tmp_path, monkeypatch)
     assert result.meta["operation_outcome"] == "completed_no_effect"
     assert "WRITE_BLOCKED_SYNTAX" in result.text and "ignored" in result.text
     assert not (ctx.repo_dir / "bad.py").exists()
+
+
+def test_write_file_rejects_omitted_content_but_allows_explicit_empty_string(tmp_path, monkeypatch):
+    ctx = _ctx(tmp_path)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+    registry.set_context(ctx)
+
+    omitted = registry.execute_result("write_file", {"path": "empty.txt"})
+    assert omitted.status == "error" and omitted.code == "TOOL_ARG_ERROR", omitted
+    assert "missing `content`" in omitted.text
+    assert not (ctx.repo_dir / "empty.txt").exists()
+
+    explicit = registry.execute_result("write_file", {"path": "empty.txt", "content": ""})
+    assert explicit.status == "ok", explicit
+    assert (ctx.repo_dir / "empty.txt").read_text(encoding="utf-8") == ""
+
+
+def test_finish_task_summary_without_answer_explains_answer_field(tmp_path):
+    from ouroboros.tools.control_runtime import checked_completion_request
+
+    req, err = checked_completion_request(None, {"action": "finish", "wake_summary": "All done."})
+    assert req is None and "select exactly one of answer and answer_sha256" in err and "summary" in err
+    ok_req, ok_err = checked_completion_request(None, {"action": "finish", "answer": "All done."})
+    assert ok_err == "" and ok_req is not None and ok_req["answer"] == "All done."
+

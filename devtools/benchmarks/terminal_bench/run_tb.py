@@ -1075,6 +1075,8 @@ def main(argv: list[str] | None = None) -> int:
         args.allow_setup_build_multipliers = True
         if not args.websearch_backend:
             args.websearch_backend = "ddgs"
+        if not os.environ.get("OUROBOROS_EFFORT_TASK", "").strip():
+            os.environ["OUROBOROS_EFFORT_TASK"] = "max"
 
     fixed_actor: dict[str, Any] = {}
     if args.all_model:

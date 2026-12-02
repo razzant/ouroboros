@@ -131,7 +131,8 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
 
     runner_cfg = json.loads((trial / "agent" / "runner-config.json").read_text(encoding="utf-8"))
     handed = runner_cfg["task_timeout"]
-    assert 3600 - 105 - 5 <= handed <= 3600 - 105
+    assert 3600 - 15 - 5 <= handed <= 3600 - 15
+    assert runner_cfg["deadline_safety_sec"] == 15
     assert runner_cfg["wait_starter_skills_sec"] == 20.0
     assert calls[-1]["timeout_sec"] == 3600 + 60
 
@@ -401,8 +402,51 @@ def test_effort_bounds_review_cap_provenance_and_keenable_env(tmp_path, monkeypa
     assert env["OUROBOROS_MAIN_WEB_SEARCH"] == "off"
     assert env["OUROBOROS_CHROMIUM_SANDBOX"] == "off"
     assert env["OUROBOROS_STARTER_SKILLS"] == '["ouroboros/keenable"]'
+    assert env["OUROBOROS_FINALIZATION_GRACE_SEC"] == "15"
+
+    override_agent = tb_agent.OuroborosTerminalBenchAgent(
+        logs_dir=tmp_path / "agent2", ouroboros_model=model,
+        host_settings_path=str(tmp_path / "none.json"),
+    )
+    override_agent._extra_env = {"OUROBOROS_FINALIZATION_GRACE_SEC": "45"}
+    assert override_agent._container_env()["OUROBOROS_FINALIZATION_GRACE_SEC"] == "45"
 
     secret = "secret-invalid-cap-value"
     prov = tb_agent.review_cycles_provenance({}, {"OUROBOROS_REVIEW_MAX_CYCLES": secret})
     assert prov == {"review_max_cycles": "2", "review_max_cycles_source": "default", "review_max_cycles_invalid": "agent_env"}
     assert secret not in json.dumps(prov)
+
+
+def test_run_skips_start_server_when_prewarmed_ready(tmp_path, monkeypatch):
+    agent = tb_agent.OuroborosTerminalBenchAgent(
+        logs_dir=tmp_path / "agent", ouroboros_model="z-ai/glm-5.3-flash",
+        task_timeout_sec=900, host_settings_path=str(tmp_path / "none.json"),
+    )
+    started = []
+    ready = [True]
+
+    class _Env:
+        async def upload_file(self, src, dst): pass
+        async def exec(self, command, **kwargs):
+            return SimpleNamespace(return_code=0, stdout='{"status": "completed", "cost_usd": 0.01}\n', stderr="")
+
+    async def _fake_ready(env): return ready[0]
+    async def _fake_start(env, cenv): started.append(True)
+    async def _noop(*a, **k): return {}
+
+    monkeypatch.setattr(agent, "_server_ready", _fake_ready)
+    monkeypatch.setattr(agent, "_start_server", _fake_start)
+    monkeypatch.setattr(agent, "_enforce_container_secret_policy", lambda _e: None)
+    monkeypatch.setattr(agent, "_openrouter_credit_preflight", lambda _s: None)
+    monkeypatch.setattr(agent, "_network_preflight", _noop)
+    monkeypatch.setattr(agent, "_resolve_workspace_dir", _noop)
+    monkeypatch.setattr(agent, "_ensure_workspace_git_root", _noop)
+    monkeypatch.setattr(agent, "_settle_trial", _noop)
+
+    asyncio.run(agent.run("Do the task.", _Env(), SimpleNamespace(metadata={})))
+    assert started == [], "pre-warmed ready server must not be restarted inside run()"
+    ready[0] = False
+    asyncio.run(agent.run("Do the task.", _Env(), SimpleNamespace(metadata={})))
+    assert started == [True], "unready server must still be started inside run()"
+
+

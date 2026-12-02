@@ -563,7 +563,7 @@ _WRITE_FILE_ITEM_KEYS = tuple(_WRITE_FILE_ITEM_PROPERTIES)
 def _write_file(
     ctx: ToolContext,
     path: str = "",
-    content: str = "",
+    content: str | None = None,
     files: List[Dict[str, str]] | None = None,
     root: str | None = None,
     mode: str = "overwrite",
@@ -574,6 +574,13 @@ def _write_file(
 ) -> str:
     from ouroboros.tools.tool_resolution import inferred_file_root
 
+    if files is None and content is None:
+        return publish_no_effect(ctx, ToolResult(
+            status="error", code="TOOL_ARG_ERROR",
+            text='⚠️ TOOL_ARG_ERROR (write_file): missing `content` for single-file write '
+                 '(pass content="" explicitly for an empty file, or files=[{path, content}, ...] for batch writes).',
+        ), tool_name="write_file")
+    content = "" if content is None else content
     paths = [str(item.get("path") or "") for item in files if isinstance(item, dict)] if files else [path]
     root, root_error = inferred_file_root(ctx, "write_file", root, paths)
     if root_error:

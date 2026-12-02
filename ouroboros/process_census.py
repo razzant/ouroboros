@@ -447,12 +447,60 @@ def leader_facts(pid: int) -> Tuple[int, str]:
     return int(pid), ""
 
 
+def live_task_scope_pids(drive_root: Any, task_id: str) -> List[int]:
+    """Live PIDs currently carrying this task's recorded command scope (best-effort POSIX read)."""
+    if _pl.IS_WINDOWS or not drive_root or not task_id:
+        return []
+    from ouroboros.process_scope import _record_markers, task_scope_path
+    from ouroboros.utils import read_json_dict
+
+    record = read_json_dict(task_scope_path(drive_root, task_id))
+    if not record:
+        return []
+    markers = set(_record_markers(record))
+    pgids = {int(g.get("pgid") or 0) for g in (record.get("groups") or []) if isinstance(g, dict)} - {0}
+    if not markers and not pgids:
+        return []
+    table = census(markers)
+    if not table:
+        return []
+    exclude = {os.getpid(), 1}
+    return sorted(
+        pid for pid, row in table.items()
+        if pid not in exclude and row.state == IDENTITY_ALIVE
+        and (bool(markers & (row.markers or set())) or (row.pgid in pgids))
+    )
+
+
+def kept_by_service_teardown_outcome(row: Any) -> Optional[Dict[str, Any]]:
+    """Return a settled non-reaping scope outcome when a completed task explicitly keeps services."""
+    if not isinstance(row, dict) or str(row.get("status") or "") != "completed":
+        return None
+    if str((row.get("metadata") or {}).get("service_teardown") or "").strip().lower() != "keep":
+        return None
+    return {
+        "coverage": "kept_by_service_teardown", "ended": [], "already_gone": [], "survivors": [],
+        "unverified": [], "groups_reused": [], "groups_gone": [], "captured_gone": [],
+        "census_failed": False, "settled": True, "kept_by_service_teardown": True,
+    }
+
+
+def live_task_scope_notice(drive_root: Any, task_id: str) -> str:
+    """One factual finish-door line when task-scoped command processes are still alive (POSIX)."""
+    pids = live_task_scope_pids(drive_root, task_id)
+    if not pids:
+        return ""
+    listed = ", ".join(str(p) for p in pids[:10]) + (f" (+{len(pids) - 10} more)" if len(pids) > 10 else "")
+    return (f"Live command processes (PIDs {listed}): these end when this task finishes; "
+            "to leave a service running after completion, start it with start_service(keep_alive=true).")
+
+
 __all__ = [
     "IDENTITY_ABSENT", "IDENTITY_ALIVE", "IDENTITY_UNREADABLE", "IDENTITY_ZOMBIE", "INSTALL_SCOPE_PREFIX",
     "LAUNCH_SCOPE_PREFIX", "RUN_SCOPE_PREFIX", "SCOPE_NAME_RE", "SCOPE_VALUE", "TASK_SCOPE_PREFIX", "birth_epoch",
     "birth_text",
     "canonical_birth", "census", "installation_scope_entries", "is_launch_marker", "is_scope_name",
-    "launch_id", "leader_facts",
+    "launch_id", "kept_by_service_teardown_outcome", "leader_facts", "live_task_scope_notice", "live_task_scope_pids",
     "lstart_text",
     "measure_birth", "mint_marker", "parse_proc_stat", "read_identities", "scope_entries", "shed_scopes",
 ]

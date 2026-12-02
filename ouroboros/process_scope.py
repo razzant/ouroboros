@@ -1257,9 +1257,11 @@ def settle_task_scope(drive_root: Any, task_id: str, *, reason: str = "sweep") -
     if (claimed.get("cleanup") or {}).get("started_epoch") != started_at:
         return None
     previous_cleanup = dict(claimed.get("cleanup") or {})
-    outcome = end_scope(markers=_record_markers(claimed), groups=claimed.get("groups") or [],
-                        captured=_saved_members(claimed), scope_start_epoch=float(claimed.get("minted_epoch") or 0.0),
-                        exclude={os.getpid(), 1})
+    from ouroboros.process_census import kept_by_service_teardown_outcome
+    outcome = kept_by_service_teardown_outcome(row) or end_scope(
+        markers=_record_markers(claimed), groups=claimed.get("groups") or [],
+        captured=_saved_members(claimed), scope_start_epoch=float(claimed.get("minted_epoch") or 0.0),
+        exclude={os.getpid(), 1})
     facts = {**outcome, "marker_role": "task", "reason": reason, "settled_at": utc_now_iso()}
     digest = outcome_digest(outcome)
     recorded = digest == str(previous_cleanup.get("last_digest") or "")  # unchanged: recorded already

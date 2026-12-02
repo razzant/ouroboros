@@ -494,3 +494,26 @@ def test_a_known_member_whose_birth_changed_is_spared_and_discharged(tmp_path, m
     finally:
         _end_pids(proc.pid)
         proc.wait(timeout=5)
+
+
+def test_service_teardown_keep_preserves_command_child_on_completed_but_reaps_on_failed(tmp_path):
+    from ouroboros.process_census import live_task_scope_notice
+
+    pid_keep = _leftover(tmp_path, "t-keep-ok")
+    pid_fail = _leftover(tmp_path, "t-keep-fail")
+    try:
+        assert str(pid_keep) in live_task_scope_notice(tmp_path, "t-keep-ok")
+        write_task_result(tmp_path, "t-keep-ok", "completed", result="done",
+                          metadata={"service_teardown": "keep"})
+        write_task_result(tmp_path, "t-keep-fail", "failed", result="boom",
+                          metadata={"service_teardown": "keep"})
+        ps.wait_for_cleanups()
+        assert _alive(pid_keep), "completed task with service_teardown=keep must spare background command children"
+        assert _gone(pid_fail), "failed task even with service_teardown=keep still ends its command children"
+        kept_row = load_task_result(tmp_path, "t-keep-ok")
+        assert (kept_row.get("process_scope") or {}).get("kept_by_service_teardown") is True
+        assert ps.task_scope_record(tmp_path, "t-keep-ok") is None
+        assert live_task_scope_notice(tmp_path, "t-keep-ok") == ""
+    finally:
+        _end_pids(pid_keep, pid_fail)
+
