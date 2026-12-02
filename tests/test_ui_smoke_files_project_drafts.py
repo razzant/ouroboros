@@ -792,7 +792,8 @@ PHONE_ROWS = """() => {
         shown: [filter, field].map((el) => el.getClientRects().length > 0), focus: document.activeElement?.id || null,
         words: filter.value, same: window.__filter === filter, wide: document.scrollingElement.scrollWidth - innerWidth};
 }"""
-# A control brought into its scroller's view, whole on the screen and the one a press there lands on.
+# A control a row may hold beyond its fade, brought into the row's view: whole on the screen and the one a press there
+# lands on.
 PRESSABLE = """(el) => { el.scrollIntoView({block: 'nearest', inline: 'nearest'}); const r = el.getBoundingClientRect();
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     return r.width > 0 && r.left >= 0 && r.right <= innerWidth && (hit === el || el.contains(hit)); }"""
@@ -803,6 +804,13 @@ CLEAR_PART = """(strip) => { const box = strip.getBoundingClientRect(), style = 
         box.width * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
     const [start, end] = ['data-scroll-start', 'data-scroll-end'].map((name) => (strip.hasAttribute(name) ? depth : 0));
     return style.direction === 'rtl' ? [box.left + end, box.right - start] : [box.left + start, box.right - end]; }"""
+# A control where its row rests, nothing scrolled first: whole on the screen, inside the part of its row no fade covers,
+# and the one a press at its centre lands on.
+AT_REST = """(el) => { const r = el.getBoundingClientRect(), row = el.closest('.app-page-toolbar');
+    const [left, right] = row ? (""" + CLEAR_PART + """)(row) : [0, innerWidth];
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return r.width > 0 && r.left >= Math.max(0, left - 0.5) && r.right <= Math.min(innerWidth, right + 0.5)
+        && (hit === el || el.contains(hit)); }"""
 # Hidden files' words in the header's row against the part of the row no fade covers, and where the focus is.
 SWITCH_WORDS = """() => { const row = document.querySelector('#page-files .app-page-toolbar');
     const words = document.querySelector('#files-hidden').closest('label').lastElementChild.getBoundingClientRect();
@@ -836,10 +844,10 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     assert seen["title"] > 0 and seen["line"] <= 1, ("the name keeps its room; the location and the filter share a line", seen)
     assert abs(seen["firstTop"] - seen["bandBottom"] - seen["inset"]) <= 1, ("the list starts right under the band", seen)
     assert seen["scrolls"] and seen["fade"] == ["data-scroll-end"] and seen["wide"] <= 0, seen
-    assert page.locator("#files-new-file").evaluate(PRESSABLE), "+ File is one press away"
+    assert page.locator("#files-new-file").evaluate(AT_REST), "+ File is one press away where the row rests"
     # The header and the band pass their empty parts to the list under them; the filter's whole capsule (its magnifier
     # too) takes a press.
-    assert page.locator("#page-files .files-band .ui-search > svg").evaluate(PRESSABLE), "a press on the magnifier is the filter's"
+    assert page.locator("#page-files .files-band .ui-search > svg").evaluate(AT_REST), "a press on the magnifier is the filter's"
     _capture(page, f"files-{engine}-phone-two-rows")
 
     # The keyboard: Tab from Refresh reaches Hidden files with its words, whole and clear of the row's end fade where
@@ -911,12 +919,15 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     page.wait_for_function("() => document.querySelector('.files-layout').dataset.filesView === 'list'")
     assert page.evaluate(PHONE_ROWS)["shown"] == [True, True]
 
-    # Right to left: the name keeps its room, + File stays one press away and Refresh is reached in the row.
+    # Right to left: the name keeps its room, + File stays one press away where the row rests (its start, now on the
+    # right) and Refresh and the switch are reached in the row.
     page.evaluate("() => { document.documentElement.dir = 'rtl'; }")  # as i18n.js writes it for an RTL language
+    page.evaluate("() => { document.querySelector('#page-files .app-page-toolbar').scrollLeft = 0; }")
     page.evaluate(FRAMES)
     seen = page.evaluate(PHONE_ROWS)
     assert seen["title"] > 0 and seen["wide"] <= 0, seen
-    for control in (page.locator("#files-new-file"), page.locator("#files-refresh"), words):
+    assert page.locator("#files-new-file").evaluate(AT_REST), "+ File is one press away where the row rests"
+    for control in (page.locator("#files-refresh"), words):
         assert control.evaluate(PRESSABLE), control
     _capture(page, f"files-{engine}-phone-two-rows-rtl")
 
