@@ -50,7 +50,7 @@ class OnboardingSubagentsPreviewResponse(TypedDict):
     """Read-only canonical actor draft returned to Settings/onboarding."""
 
     ok: bool
-    model_settings: Dict[str, Any]  # the model setting keys the draft would save
+    model_settings: Dict[str, Any]  # its proposals; the roster and the limits are made with them applied
     available_subagents: Dict[str, Any]
     computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
     processing_preference: NotRequired[str]  # the roster's inherited preference
@@ -167,6 +167,7 @@ class SetupInitialState(TypedDict):
     localPreset: str
     localSource: str
     localFilename: str
+    localPort: int
     localContextLength: int
     localGpuLayers: int
     localChatFormat: str
