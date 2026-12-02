@@ -901,11 +901,14 @@ def test_answered_question_keeps_its_choice_and_words_after_reload_without_the_h
         page.close()
 
 
+# A box as painted: none for an element with no client rect or no area (one under a hidden column reads as all-zero
+# numbers, which would compare as if it stood there).
+PAINTED = "(el) => { if (!el || !el.getClientRects().length) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? r : null; }"
 # What a header paints after a return: its Back's form, whether the destination's words show, the page's own name and
 # controls. `root` is the header; `name` its own title.
 RETURN_PAINT = """([root, name, control]) => {
-    const header = document.querySelector(root), back = header.querySelector('[data-shell-back]');
-    const box = (el) => { if (!el || !el.getClientRects().length) return null; const r = el.getBoundingClientRect(); return {x: r.x, w: r.width, h: r.height, right: r.right}; };
+    const header = document.querySelector(root), back = header.querySelector('[data-shell-back]'), painted = %s;
+    const box = (el) => { const r = painted(el); return r && {x: r.x, w: r.width, h: r.height, right: r.right}; };""" % PAINTED + """
     const words = back.querySelector('.shell-back-label');
     const title = header.querySelector(name), act = control ? header.querySelector(control) : null;
     const actBox = box(act);
@@ -914,10 +917,10 @@ RETURN_PAINT = """([root, name, control]) => {
         title: box(title), titleWhole: title ? title.scrollWidth <= title.clientWidth + 0.5 : null, control: actBox,
         right: header.getBoundingClientRect().right};
 }"""
-# Costs' band row: whether the page column's lead overflows, and the boxes of Back and Refresh in it.
+# Costs' band row: whether the page column's lead overflows, and the painted boxes of Back and Refresh in it.
 COSTS_ROW = """() => {
-    const lead = document.querySelector('#page-dashboard > .app-page-header .section-lead-page');
-    const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return {left: r.left, right: r.right, cy: r.top + r.height / 2}; };
+    const lead = document.querySelector('#page-dashboard > .app-page-header .section-lead-page'), painted = %s;
+    const box = (el) => { const r = painted(el); return r && {left: r.left, right: r.right, cy: r.top + r.height / 2}; };""" % PAINTED + """
     return {layout: document.documentElement.dataset.layout, overflow: lead.scrollWidth - lead.clientWidth,
         back: box(lead.querySelector('[data-shell-back]')), refresh: box(lead.querySelector('#btn-refresh-costs'))};
 }"""
@@ -966,7 +969,7 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
                               "() => document.querySelector('#page-dashboard.active [data-shell-back]')")
             logs = page.evaluate(RETURN_PAINT, ['#page-dashboard > .app-page-header', '[data-dashboard-lead-name]', '.logs-kinds button'])
             logs['filters'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-kinds').getBoundingClientRect().width")
-            logs['clear'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-clear-list').getBoundingClientRect().right")
+            logs['clear'] = page.evaluate(f"() => ({PAINTED})(document.querySelector('#page-dashboard .logs-clear-list'))?.right ?? null")
             logs['content'] = page.evaluate("() => document.getElementById('content').getBoundingClientRect().width")
             from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'costs'}}))",
                               "() => document.querySelector('#page-dashboard.active [data-shell-back]') && document.querySelector('#btn-refresh-costs:not([hidden])')")
@@ -1019,8 +1022,10 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             for where, paint in places.items():
                 # Always: the page's own name whole, its controls inside the window, the return never wider than 16rem.
                 assert paint['title'] and paint['title']['w'] > 1 and paint['titleWhole'], (width, where, paint)
-                assert paint['control'] and paint['back']['w'] <= 256.5 and paint['control']['right'] <= paint['right'] + 0.5, (width, where, paint)
-            assert seen[width]['logs']['filters'] >= 60 and seen[width]['logs']['clear'] <= width, (width, seen[width]['logs'])
+                assert paint['back'] and paint['control'], (width, where, 'Back and the page\'s control are painted', paint)
+                assert paint['back']['w'] <= 256.5 and paint['control']['right'] <= paint['right'] + 0.5, (width, where, paint)
+            logs = seen[width]['logs']
+            assert logs['filters'] >= 60 and logs['clear'] is not None and logs['clear'] <= width, (width, logs)
         # The wide side names where the return leads; the narrow side keeps the circle, its words gone.
         wide, narrow = seen[1280], seen[860]
         assert all(wide[where]['words'].startswith('Notifications') for where in ('logs', 'costs', 'circles')), wide
@@ -1029,10 +1034,12 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
         for where in ('logs', 'costs', 'circles', 'room'):
             assert narrow[where]['words'] == '' and abs(narrow[where]['back']['w'] - narrow[where]['back']['h']) < 1, (where, narrow)
         for width, row in rows.items():
-            assert row['refresh'] and row['overflow'] <= 0.5 and row['refresh']['right'] <= width + 0.5, (width, row)
+            assert row['back'] and row['refresh'], (width, 'Back and Refresh are painted before they are compared', row)
+            assert row['overflow'] <= 0.5 and row['refresh']['right'] <= width + 0.5, (width, row)
             assert row['refresh']['left'] >= row['back']['right'] - 0.5 and abs(row['refresh']['cy'] - row['back']['cy']) < 1, (width, row)
         for key, room in rooms.items():
             back, title = room['back'], room['title']
+            assert back and title, (key, room)
             assert room['centre']['mine'] and back['right'] <= title['x'] + 0.5, (key, room)
             assert back['w'] >= back['h'] - 0.5, (key, room)  # never narrower than the round arrow
             assert (room['wordsW'] >= 36) if room['words'] else abs(back['w'] - back['h']) < 1, (key, room)  # a word that reads, or round
