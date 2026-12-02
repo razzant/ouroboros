@@ -259,12 +259,29 @@ class SettingsReadResponse(TypedDict, total=False):
     _meta: _contracts.SettingsMeta
 
 
+class SettingsPolicyAxis(TypedDict, total=False):
+    """Configured/effective owner policy values shown by Settings."""
+
+    configured: str
+    effective: str
+    current_process: str
+    next_task: str
+    source: Literal["saved", "environment", "default", "legacy", "deployment_policy", "unknown"]
+    after_legacy_upgrade: str
+    without_legacy_upgrade: str
+    active_task_snapshot: bool
+    restart_required: bool
+    pending: bool
+    applies: Literal["restart", "next_task"]
+
+
 class SettingsPolicyState(TypedDict):
     """``_meta.policy_state`` of ``GET /api/settings``: configured versus effective Access and Supervisor
     (``gateway.settings._build_policy_state``), plus what a managed deployment's policy fixes."""
 
-    access: _contracts.SettingsPolicyAxis
-    supervisor: _contracts.SettingsPolicyAxis
+    access: SettingsPolicyAxis
+    supervisor: SettingsPolicyAxis
+    consciousness_supervisor: NotRequired[SettingsPolicyAxis]
     running_task_snapshot: bool
     deployment: NotRequired[SettingsDeploymentPolicy]  # absent outside a managed deployment
 
@@ -817,7 +834,7 @@ class ProjectFromTaskResponse(TypedDict):
 
 
 class FileBrowserEntry(TypedDict):
-    """One ``GET /api/files/list`` row; directories come first."""
+    """One ``GET /api/files/list`` row; the folder's own before its hidden dot entries, directories first in each."""
 
     name: str
     path: str  # relative to the file-browser root, as every other files route takes it
@@ -828,8 +845,9 @@ class FileBrowserEntry(TypedDict):
 
 class FileBrowserListResponse(TypedDict):
     """``GET /api/files/list``: one directory of the file-browser root, at most 500 entries
-    (``truncated``). The root is the configured file-browser folder; a loopback request without
-    one browses the home folder, a remote one is refused (400)."""
+    (``truncated``); ``?filter=`` keeps the names that contain it, ignoring case, before that cap
+    (``filter`` says what was matched, ``""`` for none). The root is the configured file-browser
+    folder; a loopback request without one browses the home folder, a remote one is refused (400)."""
 
     root_path: str
     path: str
@@ -838,6 +856,7 @@ class FileBrowserListResponse(TypedDict):
     breadcrumb: List[Dict[str, str]]  # {name, path}
     entries: List[FileBrowserEntry]
     truncated: bool
+    filter: str
     default_path: str
     default_display_path: str
 
@@ -1000,7 +1019,7 @@ __all__ = [
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
-    "SettingsReadResponse", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
+    "SettingsReadResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",

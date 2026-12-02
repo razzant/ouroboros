@@ -527,7 +527,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:ProjectFolderResponse 400,404,409,500:ErrorResponse", "ProjectFolderRequest",
         note="409 reason_code stale, changed or not_offered: read the folder again; 400 invalid_folder"),
     "GET /api/fs/dirs": Shape("200:FsDirsResponse 400,403,404,500:ErrorResponse", query="path"),
-    "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path"),
+    "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path filter"),
     "GET /api/files/read": Shape(f"200:FileBrowserReadResponse {_FILE_ERRORS}", query="path"),
     "GET /api/files/content": Shape(f"200:file {_FILE_ERRORS}", query="path"),
     "GET /api/files/download": Shape(f"200,206:file {_FILE_ERRORS} 503:ErrorResponse", query="path upload",

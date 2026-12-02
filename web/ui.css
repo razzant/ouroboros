@@ -9,7 +9,6 @@
     --menu-rgb: 17, 18, 19;
     --media-rgb: 9, 9, 10;
     --wizard-panel-rgb: 21, 22, 23;
-    --wizard-rgb: 9, 9, 10;
     --code-bg: #0b0b0c;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     --control-disabled-opacity: 0.55;
@@ -394,7 +393,6 @@
     --menu-rgb: 250, 251, 253;
     --media-rgb: 244, 245, 248;
     --wizard-panel-rgb: 255, 255, 255;
-    --wizard-rgb: 255, 255, 255;
     --code-bg: #f2f4f7;
     --bg-primary: #ffffff;
     --bg-secondary: #f5f6f8;
@@ -678,6 +676,11 @@
 .btn-float:not(:disabled):active { filter: var(--press) var(--press); }
 /* A control inside a row is the small capsule: the row height, a tighter inset, the meta text size. */
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
+/* A capsule holding one shared glyph and no words (the ×, a sheet's or a dialog's way out from its head; the reader's
+   zoom, − and +) is round: as wide as it is tall, the glyph at 16px. Its accessible name says what it does and is also
+   its tooltip. */
+.btn-glyph { --control-pad-x: 0; flex: none; width: var(--control-h); }
+.btn-glyph > svg { display: block; width: var(--space-4); height: var(--space-4); }
 /* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
    tone, which reads on the object's surface in both themes (the capsule surface is that same white in the light one),
    with no shadow of its own. Hover and a press take the plate one quiet step deeper (a press also under a finger,
@@ -773,11 +776,17 @@
 }
 
 /* Filters are quiet controls: no body, so no shadow; a chosen filter takes the soft crimson. Their words carry the
-   controls' weight (DESIGN type line), as .btn and .app-tab do. */
+   controls' weight (DESIGN type line), as .btn and .app-tab do. A count stands beside the words on their line as a
+   small mark in the meta ink (the chosen filter's ink when chosen): one look on every page that counts its filters,
+   never a second button. A count not known yet is empty and takes no room; a known zero says 0. */
 .filter-chip {
     --control-pad-x: var(--space-3);
     --button-font-size: var(--type-meta);
     box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    white-space: nowrap;
     height: var(--control-h);
     padding: var(--control-pad-y) var(--control-pad-x);
     border-radius: var(--control-radius);
@@ -791,10 +800,14 @@
     cursor: pointer;
     transition: var(--motion-tone);
 }
+.filter-chip[hidden] { display: none; }
 .filter-chip:hover { background: var(--tone-quiet-hover); }
 .filter-chip.active { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
 .filter-chip:not(:disabled):active { filter: var(--press); }
 .filter-chip:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.filter-count { color: var(--text-meta); font-weight: 500; font-variant-numeric: tabular-nums; }
+.filter-count:empty { display: none; }
+.filter-chip.active > .filter-count { color: inherit; }
 
 /* A segmented choice: one option of a single-select group. Standing alone (the Evolution page's measures) it is the
    one capsule control: neutral options on the rest shadow, the chosen one (.active, or aria-checked) in the soft
@@ -958,9 +971,12 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    a part no entry covers is added here with its recipe. The home test (web/tests/ui_primitives.test.js) reads this
    list both ways: what an entry names is selected in this sheet, and every class this sheet selects, and every part
    it draws by an attribute alone, is named by an entry, each part by one entry.
-   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm — a command, a capsule on the
-     rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content and
-     .btn-sm the small capsule in a row. Hover and press change its colour, never its height; focus wears the ring;
+   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm .btn-glyph — a command, a capsule
+     on the rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content,
+     .btn-sm the small capsule in a row and .btn-glyph a round one holding one shared glyph alone (page_icons.js
+     SHELL_ICONS: a sheet's or a dialog's head closes it with the ×, never the word; a Close among a dialog's own
+     actions keeps its word), named by its accessible name, which is also its tooltip. Hover and press change its
+     colour, never its height; focus wears the ring;
      disabled lies flat; one held with its reason stands in a .ui-hint-host. A page sizes it only by a --control-*
      token on a scope (the lock above) and adds no tone or outline.
    - .app-tab .app-tab-pill .active .is-active — a view of one page, in the page's own strip: the chosen tab is the
@@ -969,8 +985,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      each end --edge-curve over its depth (the one edge: a room's edge and a painted fade read that curve too).
      scroll_fade.js marks live edges; a preview or a folded answer marks its clipped body, not its door. The focus
      frame puts the ring outside the mask; quiet focus omits the fade's ring.
-   - .filter-chip .filter-chip-label — a quiet filter with no body; chosen (.active), the soft crimson. Its words are
-     its label, a count beside them outside it, so under forced colours only the words are underlined.
+   - .filter-chip .filter-chip-label .filter-count — a quiet filter with no body; chosen (.active), the soft crimson.
+     Its words are its label, its count the small mark beside them outside it (empty while unknown, then it takes no
+     room), so under forced colours only the words are underlined. A page sizes it only by a --control-* token.
    - .ui-segment-group .ui-segment .ui-segment-fill — one choice among a few short words (page_header.js
      renderSegmentedField; a lone .ui-segment stands as a capsule); the soft crimson travels to the chosen word
      (segment_fill.js). It wraps and never scrolls sideways; a page never measures or writes its layout.
@@ -992,10 +1009,11 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      input (a task list's mark, a share part's own) wears the class too, .is-checked or aria-checked its state.
    - .ui-radio — pick one: the same glyph, always a circle, a dot when chosen. No page sizes, recolours or reshapes
      either.
-   - .ui-switch .ui-switch-track .ui-switch-thumb .is-locked — a change that acts at once: a label around an input
-     with role="switch", then its track and thumb. Green when on; locked or disabled, it loses its colour, never its
-     size; a write in flight is disabled and aria-busy, in its value's colour, dimmed. A page never draws a switch of
-     its own or repaints the track and thumb.
+   - .ui-switch .ui-switch-track .ui-switch-thumb .is-locked .ui-switch-field — a change that acts at once: a label
+     around an input with role="switch", then its track and thumb; .ui-switch-field is the label that holds a switch
+     and its own words. Green when on; locked or disabled, it loses its colour, never its size; a write in flight is
+     disabled and aria-busy, in its value's colour, dimmed. A page never draws a switch of its own or repaints the
+     track and thumb.
    - .ui-action-row .ui-result .ui-result-details — the result of an action: its trigger, then a reserved meta line
      that ui_primitives.js setResult writes (errorWords words a failure, the raw text behind Details). An
      acknowledgement ends by itself; a warning or a failure stays until the next result or an edit in its subject. A
@@ -1031,6 +1049,18 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      A page composes them and adds no recipe of its own.
    - .ui-hint .ui-hint-body .ui-hint-line .ui-hint-rule .ui-hint-fact .ui-hint-word .ui-hint-action .ui-hint-host — what a control
      says about itself (ui_hint.js), above it and out of the flow, so showing, rewording or hiding it moves nothing.
+   - .available-subagent-row .available-subagent-head .available-subagent-title .available-subagent-enable
+     .available-subagent-heading .available-subagent-actions .available-subagent-reviewer .available-subagent-recheck
+     .available-subagent-route .available-subagent-field-model .available-subagent-purpose .available-subagent-meta
+     .available-subagent-status-reason .available-subagent-facts .available-subagent-readonly
+     .available-subagent-route-identity-wrap .available-subagents-editor .available-subagents-toolbar
+     .available-subagents-intent .available-subagents-count .available-subagents-source .available-subagents-diagnostics
+     .available-subagents-empty .available-subagents-list .available-subagents-review-empty
+     .available-subagents-review-copies — an agent's form (subagents_settings.js): one card per agent in setup, the same
+     parts on an agent's page in Settings; one padding, heading and gap, and the card's own width picks the route's
+     columns, never the look of a field. A page places the parts (a host's grid, a margin), never draws them again.
+   - .harness-identity .harness-identity-mark .harness-identity-label — a harness's mark beside its visible name
+     (harness_presentation.js): the mark never takes the name's width; a page hides or places the label, nothing more.
    - .ui-hit-area — a small control's reach under a finger, out to the touch minimum: the shared control families have
      it by selector, and a page's own small control adds this class.
    - .ui-icon-button — one glyph on a round plate inside an object (a staged file's ×): a quiet plate that reads in
@@ -1653,6 +1683,10 @@ label.ui-field-inline > :not(input) { grid-column: 2; }  /* placed only where th
 }
 /* A field's example is quiet but readable: the meta ink, never the disabled ink (and at full strength in every engine). */
 .ui-control::placeholder { color: var(--text-meta); opacity: 1; }
+/* A one-line field cut by its width ends its example or its words in an ellipsis, never mid-letter, a field of its own
+   and the text entry inside a composite control (a search capsule, the model list's combobox) alike; a multiline field
+   wraps. */
+input:is(.ui-control, [type="text"], [type="search"]) { text-overflow: ellipsis; }
 .ui-control:focus {
     border-color: var(--focus-accent-border);
     box-shadow: 0 0 0 3px var(--focus-accent-ring);
@@ -1892,8 +1926,35 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-switch input[aria-busy="true"] { cursor: progress; }
 .ui-switch input[aria-busy="true"] + .ui-switch-track { opacity: var(--control-disabled-opacity); }
 .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: var(--green); }
+/* Forced colours: the track and thumb are drawn, so they take the system's colours as a drawn box does: off, a Canvas
+   track with a CanvasText edge and thumb; on, a Highlight track with a HighlightText thumb (a write in flight keeps its
+   value's colour); one that cannot be used now, a GrayText edge and thumb. Either position shows on any palette, and
+   the focus ring is the system's too. */
+@media (forced-colors: active) {
+    .ui-switch .ui-switch-track { forced-color-adjust: none; background: Canvas; box-shadow: inset 0 0 0 1px CanvasText; }
+    .ui-switch input:disabled + .ui-switch-track { background: Canvas; }
+    .ui-switch .ui-switch-thumb { background: CanvasText; box-shadow: none; }
+    .ui-switch input:checked + .ui-switch-track { background: Highlight; box-shadow: none; }
+    .ui-switch input:checked + .ui-switch-track .ui-switch-thumb { background: HighlightText; }
+    .ui-switch.is-locked input + .ui-switch-track,
+    .ui-switch input:disabled:not([aria-busy="true"]) + .ui-switch-track { background: Canvas; box-shadow: inset 0 0 0 1px GrayText; }
+    .ui-switch.is-locked input + .ui-switch-track .ui-switch-thumb,
+    .ui-switch input:disabled:not([aria-busy="true"]) + .ui-switch-track .ui-switch-thumb { background: GrayText; }
+    .ui-switch input[aria-busy="true"]:checked + .ui-switch-track { background: Highlight; }
+    .ui-switch input:focus-visible + .ui-switch-track { outline-color: CanvasText; }
+}
+/* A switch that says its own words beside it (a list's own filter: Official only, Hidden files): one label holds both,
+   so a press on the words turns it too; the words stay quiet, in the secondary ink at the body size. Under a finger the
+   label is the touch minimum tall, so the switch's reach is its own and never covers a neighbour (the filter above a
+   wrapped row). */
+.ui-switch-field { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-body); cursor: pointer; }
+@media (pointer: coarse) {
+    .ui-switch-field { min-height: var(--touch-target-min); }
+}
 .ui-status:empty { display: none; }
-@media (max-width: 640px), (pointer: coarse) {
+/* A field's words follow the pointer, never the window's width: the body size under a mouse in any window, and under
+   a finger the 16px a phone does not zoom into on focus. */
+@media (pointer: coarse) {
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -2018,7 +2079,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-popup [role^="menuitem"][aria-disabled="true"] { color: var(--text-disabled); background: transparent; cursor: default; }
 .ui-popup [role^="menuitem"]:is(.danger, .files-context-item-danger) { color: var(--status-error-fg); }
 /* A menu's note: its words widen the menu as a row's do (a voice menu with no voice to list is mostly its note); a menu
-   whose rows give its width keeps the note to them (style.css, a skill's ⋮). */
+   whose rows give its width keeps the note to them (style.css, a skill's ⋯). */
 .ui-menu-note { margin: 0; padding: 0 var(--space-3) var(--space-2); color: var(--text-meta); font-size: var(--type-meta);
     line-height: var(--line-meta); overflow-wrap: anywhere; }
 
@@ -2041,6 +2102,237 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 @keyframes ui-popup-in { from { opacity: 0; transform: scale(0.96); } }
 @media (prefers-reduced-motion: reduce) {
     .ui-popup:not([hidden]) { animation: none; }
+}
+
+/* ---- An agent's form (subagents_settings.js; docs/DESIGN.md §6 row anatomy) --------------------------------------
+   Setup draws it as one card per agent (head, then the form); Settings lays the same parts out on an agent's page in
+   its own cards (settings.css .agent-page). One padding, one heading and one gap between the parts; the card is a size
+   container, so its own width, never the viewport, picks the route's columns. */
+.available-subagents-editor {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-top: var(--space-3);
+}
+.available-subagents-toolbar,
+.available-subagent-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+}
+/* The editor's Add and a card's own actions dock at the end (docs/DESIGN.md §6): Add stands in its hint's host, the
+   toolbar's own item, so the margin is the host's. */
+.available-subagents-toolbar > .ui-hint-host,
+.available-subagent-actions { margin-inline-start: auto; }
+/* The intent slot is reserved even when a Save bar owns the dirty word: the first edit never re-wraps or collapses a
+   toolbar line above the cards. */
+.available-subagents-intent {
+    min-width: 8rem;
+    min-height: calc(var(--type-meta) * var(--line-meta));
+}
+.available-subagents-count,
+.available-subagents-source,
+.available-subagents-diagnostics,
+.available-subagents-empty,
+.available-subagent-meta {
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-body);
+}
+.available-subagents-diagnostics[data-tone="error"],
+.available-subagent-meta[data-tone="error"] { color: var(--status-error-fg); }
+.available-subagents-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+}
+/* The card: head, then current exceptions, the labelled Source and Model, then Account / Effort / Access, the
+   description, one meta line, then Processing and Details & history. */
+.available-subagent-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border: 1px solid transparent;
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+    container: subagentcard / inline-size;
+}
+.available-subagent-row [hidden] { display: none; }
+/* An entry the owner tried to save with an error is emphasised, not dimmed. */
+.available-subagent-row[data-invalid] {
+    border-color: var(--status-error-border);
+    background: var(--status-error-bg);
+}
+/* The title side wraps inside its own basis; the Reviewer mark and the actions keep the end slot. Whether the head
+   wraps depends on the card's width only, so no status word or caption moves the Reviewer box. */
+.available-subagent-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-2);
+}
+.available-subagent-title {
+    display: flex;
+    flex: 1 1 16rem;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    min-width: 0;
+    min-height: var(--control-h);
+}
+/* Source beside a wide Model, then Account / Effort / Access; fewer columns as the card narrows. Tracks yield to the
+   card (minmax(0, …)). */
+.available-subagent-route {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+}
+.available-subagent-field-model { grid-column: span 2; }
+@container subagentcard (max-width: 34rem) {
+    .available-subagent-route { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .available-subagent-field-model { grid-column: 1 / -1; }
+}
+@container subagentcard (max-width: 22rem) {
+    .available-subagent-route { grid-template-columns: minmax(0, 1fr); }
+}
+.available-subagent-heading {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: var(--type-body);
+    font-weight: 600;
+}
+/* The per-row owner switch leads the card head. Padding buys a comfortable pointer target around the box; the
+   matching negative margin keeps the head's own rhythm. */
+.available-subagent-enable {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--space-2);
+    margin: calc(-1 * var(--space-2));
+    cursor: pointer;
+}
+/* One short availability word; the full sentence is the status's title. */
+.available-subagent-head .settings-inline-status {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.available-subagent-purpose {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+}
+/* One line that grows with its text up to four, then scrolls: the browser sizes it (`field-sizing`); a shell without
+   that property keeps the one-line field and manual resize. 22px is the control's own padding and border. */
+.available-subagent-purpose textarea {
+    width: 100%;
+    field-sizing: content;
+    line-height: var(--line-body);
+    min-height: calc(var(--type-body) * var(--line-body) + 22px);
+    max-height: calc(4 * var(--type-body) * var(--line-body) + 22px);
+    overflow-y: auto;
+    resize: vertical;
+}
+.available-subagent-meta { overflow-wrap: anywhere; }
+/* A current exception in words (a specific refusal, a marked row switched off): the status title needs a hover a
+   phone lacks. */
+.available-subagent-status-reason {
+    color: var(--status-warn-fg);
+    font-size: var(--type-meta);
+    line-height: var(--line-body);
+    overflow-wrap: anywhere;
+}
+/* The Reviewer mark and, beside it, the second check's (safety_recheck.js). */
+.available-subagent-reviewer,
+.available-subagent-recheck {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--checkbox-gap);
+    min-height: var(--control-h);
+    color: var(--text-primary);
+    font-size: var(--type-body);
+    cursor: pointer;
+}
+/* Details & history: label beside value, stacked on a narrow card. */
+.available-subagent-facts {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    margin: var(--space-1) 0 0;
+}
+.available-subagent-facts > div {
+    display: grid;
+    grid-template-columns: minmax(0, 8rem) minmax(0, 1fr);
+    gap: var(--space-2);
+}
+/* A row whose level is in the model name: the effort facet reads, it does not edit. */
+.available-subagent-readonly {
+    display: flex;
+    align-items: center;
+    color: var(--text-meta);
+}
+.available-subagent-facts dt {
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-weight: 600;
+}
+.available-subagent-facts dd {
+    margin: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    overflow-wrap: anywhere;
+}
+@container subagentcard (max-width: 28rem) {
+    .available-subagent-facts > div {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 0;
+    }
+}
+.available-subagents-review-empty,
+.available-subagents-review-copies {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--status-warn-fg);
+    font-size: var(--type-meta);
+}
+.available-subagent-route-identity-wrap {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+
+/* ---- A harness's identity (harness_presentation.js) -------------------------------------------------------------
+   One mark beside the visible name: geometry stays in the module, this recipe owns only layout, inherited ink and a
+   long name's wrapping. The mark never takes width from the readable name. */
+.harness-identity {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    max-width: 100%;
+    vertical-align: middle;
+}
+.harness-identity-mark {
+    inline-size: 1em;
+    block-size: 1em;
+    flex: 0 0 1em;
+    color: currentColor;
+    fill: currentColor;
+}
+.harness-identity-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
 }
 
 /* ---- The shared dialog (confirm_dialog.js and every dialog drawn on these classes) ---------------------------------

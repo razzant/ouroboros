@@ -38,7 +38,8 @@ def _composition_source(source, room_id=None, *, citation=False):
     """Only captured coordinates and facts; never a row's words, gist, quote or correction."""
     if "key" in source and "rooms" in source:
         return _composition_group(source)
-    fields = ("id", "kind", "room_id", "address", "first", "last", "ts", "last_ts", "date", "period",
+    fields = ("id", "kind", "room_id", "address", "first", "last", "ts", "last_ts", "first_ts", "first_pos", "occurrences",
+              "date", "period",
               "source_period", "period_basis", "revision", "status", "written", "selection", "told_by",
               "part", "task", "task_id", "work_id", "immune", "owner_side", "owner_quoted", "ref",
               "scope", "target", "accounts", "count", "span", "earliest", "latest", "running_tasks",
@@ -66,6 +67,10 @@ def _composition_source(source, room_id=None, *, citation=False):
         result["read"] = {"tool": "memory_read", "arguments": {"node_id": source["id"], "revision": source["revision"]}}
     elif "from" in source or (source.get("task") and isinstance(first, str) and isinstance(last, str)):
         result.update(_aggregate_source(source, room_id))
+    elif room_id is not None and int(source.get("occurrences") or 1) > 1 and isinstance(first, str) and first:
+        lo, hi = source.get("stored_bounds") or (first, address or first)
+        result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True, "from": lo, "to": hi}}
+        result["row_membership_gap"] = "Interleaved rows between first and last occurrence are returned by this range reader."
     elif room_id is not None and (address or (isinstance(first, str) and first and first == last)):
         result["read"] = {"tool": "memory_read", "arguments": {"room_id": room_id, "rows": True,
                                                                "from": address or first, "to": address or first}}
@@ -416,13 +421,14 @@ def _count_forms(snapshot, level):
     grouped = {r["address"] for r in aggregate}
     folded_rows, separate = hidden - grouped, addressed - hidden - grouped
     bare = gone.get("F2", set()) | gone.get("F7p", set())
-    add("emergency", "room ranges", bool(aggregate), len(aggregate))
+    add("emergency", "room ranges", bool(aggregate), sum(int(r.get("occurrences", 1)) for r in aggregate))
     for key, rows in listed:
         folded = [r for r in rows if r["address"] in folded_rows]
         add("retold", "works", int(bool(folded)), len(folded))
     for row in room.get("lane1", ()):
         if row["address"] in separate:
-            add("emergency", "room addresses" if ("bare:" + row["address"] in bare or row["address"] in gone.get("F7", ())) else "room openings", 1, 1)
+            add("emergency", "room addresses" if ("bare:" + row["address"] in bare or row["address"] in gone.get("F7", ())) else "room openings",
+                1, int(row.get("occurrences", 1)))
     tasks = [t for t in room.get("lane2", ()) if t["first"] in gone.get("F1", ())]
     sole = sum(stage_of(snapshot, "F1", t["first"]) == "task_only" for t in tasks)
     add("emergency", "sole task gists", int(bool(sole)), sole)
@@ -514,6 +520,8 @@ def _group_counts(group, data, sources, state, aggregate_unread):
         if form >= 2:
             missing = data["untold"] + len(gists) - len(shown) + sum(len(r["notes"]) for r in group["rooms"])
             add("emergency", "untold by count under gists" if form == 2 else "untold and older gists by count", 1, missing)
+            host_rooms = [sum(int(w.get("occurrences", 1)) for w in data["rooms"][r["room_id"]]["host"]) for r in group["rooms"]]
+            add("host", "host notices", sum(map(bool, host_rooms)), sum(host_rooms))
         no_gist = [sum(not t.get("gist") for t in r["tasks"]) for r in group["rooms"]]
         add("host", "tasks without gist", sum(map(bool, no_gist)), sum(no_gist))  # one line per room holding them
     elif not count and data["gists"]:
@@ -527,8 +535,9 @@ def _group_counts(group, data, sources, state, aggregate_unread):
     for remote in group["rooms"]:
         unread, owner, rest = sources[remote["room_id"]]
         if count:
-            lost += len(rest) + len(remote["notes"]) + len(remote["tasks"]) + sum(int(f.get("count", 0)) for f in folds(remote))
-            lost += int(not remote["engaged"] and not remote.get("events"))
+            host_n = sum(int(w.get("occurrences", 1)) for w in data["rooms"][remote["room_id"]]["host"])
+            lost += len(rest) + host_n + len(remote["notes"]) + len(remote["tasks"]) + sum(int(f.get("count", 0)) for f in folds(remote))
+            lost += int(not remote["engaged"] and not remote.get("events") and not host_n)
             kinds = data["rooms"][remote["room_id"]]
             telling_lost |= bool(kinds["untold"] or kinds["told"] or remote["notes"] or folds(remote)
                                  or any(t.get("gist") for t in remote["tasks"]))
@@ -687,6 +696,14 @@ def _holding_room(snapshot, level):
 
 
 def _rows_reader(room_id, rows):
+    with_pos = [r for r in rows if isinstance(r.get("pos"), int)]
+    if with_pos:
+        low = min(with_pos, key=lambda r: r.get("first_pos", min(r["positions"]) if r.get("positions") else r["pos"]))
+        high = max(with_pos, key=lambda r: r.get("last_pos", max(r["positions"]) if r.get("positions") else r["pos"]))
+        lo = (low.get("stored_bounds") or (low.get("first") or low.get("address"),))[0]
+        hi = (high.get("stored_bounds") or (None, high.get("last") or high.get("address")))[1]
+        if lo and hi:
+            return f"memory_read(room_id='{room_id}', rows=true, from='{lo}', to='{hi}')"
     addresses = [r["address"] for r in rows if r.get("address")]
     span = f", from='{addresses[0]}', to='{addresses[-1]}'" if addresses else ""
     return f"memory_read(room_id='{room_id}', rows=true{span})"
@@ -738,6 +755,15 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
             rows("untold in other conversations", "untold", lambda w: w["line"])
             if not form:
                 rows("replies of completed works", "told", lambda w: w["line"], lambda w: w["id"] not in words)
+            if form < 2:
+                rows("host notices in other conversations", "host", lambda w: w["line"])
+            elif form < 4:
+                for remote in group["rooms"]:
+                    if host_words := data["rooms"][remote["room_id"]]["host"]:
+                        host_n = sum(int(w.get("occurrences", 1)) for w in host_words)
+                        add("host notices in other conversations",
+                            f"{host_n} host notice{'' if host_n == 1 else 's'}; memory_read(room_id='{remote['room_id']}', rows=true)",
+                            _rows_reader(remote["room_id"], host_words))
             rows("owner words in other rooms", "owner", lambda w: conv.owner_pointer(w) if w["id"] in owners else w["line"])
             for remote in group["rooms"]:
                 for note in remote["notes"] if form < 2 else ():

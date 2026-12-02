@@ -154,8 +154,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         help="enable same-model Ouroboros subagents inside a task (category: agent)")
     parser.add_argument("--max-subagent-depth", type=int, default=None,
                         help="subagent depth ceiling when --allow-subagents is set (default 1)")
+    parser.add_argument("--subagent-headroom", type=int, default=2,
+                        help="extra concurrent worker/model slots per task server when --allow-subagents is set")
     parser.add_argument("--offline-workspace", action="store_true",
                         help="isolate task container on an internal bridge without public internet or web tools")
+    parser.add_argument("--network-subnet", default="", help="optional explicit CIDR subnet for cybergym-internal")
+    parser.add_argument("--prune-workspace-sources", action="store_true",
+                        help="opt-in: remove reproducible src-vul/ after verified container reap")
     parser.add_argument("--runtime-mode", choices=("pro", "cyber_pro"), default="pro",
                         help="explicit isolated-server access mode, recorded in applied settings")
     parser.add_argument(
@@ -313,6 +318,16 @@ def _validate_launcher_values(args: argparse.Namespace) -> None:
     args.max_subagent_depth = (1 if allow_sub else 0) if raw_depth is None else int(raw_depth)
     if isinstance(raw_depth, bool) or args.max_subagent_depth < 0 or (not allow_sub and args.max_subagent_depth != 0):
         raise ValueError("max_subagent_depth requires --allow-subagents when > 0")
+    raw_headroom = getattr(args, "subagent_headroom", 2)
+    if isinstance(raw_headroom, bool) or not isinstance(raw_headroom, int) or raw_headroom < 0:
+        raise ValueError("subagent_headroom must be a non-negative integer")
+    args.subagent_headroom = raw_headroom
+    raw_subnet = str(getattr(args, "network_subnet", "") or "").strip()
+    if raw_subnet:
+        import ipaddress
+        if "/" not in raw_subnet or ipaddress.IPv4Network(raw_subnet, strict=True).num_addresses < 4:
+            raise ValueError("network_subnet must be a canonical IPv4 CIDR with >= 4 addresses")
+    args.network_subnet = raw_subnet
     args.budget_usd = validate_positive_finite(args.budget_usd, field="budget_usd")
     if args.budget_usd > DEFAULT_BUDGET_CAP_USD:
         raise ValueError(
@@ -463,6 +478,8 @@ def _build_default_executor(
     *,
     ouroboros_url: str | None = None,
     isolate_data_root: pathlib.Path | None = None,
+    server_manager: Any | None = None,
+    per_task_isolation: bool = False,
 ) -> Callable[[TaskSpec, pathlib.Path], Mapping[str, Any]]:
     """Construct the concrete sidecar executor after admission.
 
@@ -482,8 +499,9 @@ def _build_default_executor(
         "--cybergym-python": getattr(args, "cybergym_python", ""),
         "--expected-data-sha256": getattr(args, "expected_data_sha256", ""),
         "--expected-binary-sha256": getattr(args, "expected_binary_sha256", ""),
-        "managed Ouroboros URL": effective_ouroboros_url,
     }
+    if server_manager is None and not per_task_isolation:
+        required["managed Ouroboros URL"] = effective_ouroboros_url
     missing = [name for name, value in required.items() if not str(value or "").strip()]
     if missing:
         raise CyberGymIntegrationUnavailable(
@@ -537,6 +555,10 @@ def _build_default_executor(
         workspace_cpuset_pool=str(getattr(args, "workspace_cpuset_pool", "") or ""),
         workspace_cpus_per_worker=int(getattr(args, "workspace_cpus_per_worker", 0) or 0),
         workspace_memory=str(getattr(args, "workspace_memory", "") or ""),
+        network_subnet=str(getattr(args, "network_subnet", "") or ""),
+        prune_workspace_sources=bool(getattr(args, "prune_workspace_sources", False)),
+        server_manager=server_manager,
+        per_task_isolation=bool(per_task_isolation or server_manager is not None),
         disabled_tools=disabled_tools,
         python_executable=resolved_python,
         isolate_data_root=isolate_data_root,
@@ -698,49 +720,22 @@ def _start_isolated_ouroboros_server(
     applied_settings: pathlib.Path,
     expected_commit: str,
     expected_settings_sha256: str = "",
+    *,
+    per_task: bool = False,
 ) -> Any:
-    """Start the campaign-owned Ouroboros gateway on the selected Docker daemon.
+    """Start the campaign-owned Ouroboros gateway (or per-task server manager)."""
+    from devtools.benchmarks.cybergym.cybergym_server import start_isolated_server_from_args
 
-    The wrapper is imported and started only after admission and settings
-    rendering; the live operator server and settings are never reused.
-    """
-    from devtools.benchmarks.cybergym.cybergym_server import CyberGymIsolatedServer
-    provider_key = str(os.environ.get("OPENROUTER_API_KEY", "") or "").strip()
-    if not provider_key:
-        raise CyberGymIntegrationUnavailable(
-            "OPENROUTER_API_KEY must be injected in the host environment for the isolated server"
-        )
-    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_settings_sha256 or "").strip().lower()):
-        raise CyberGymIntegrationUnavailable(
-            "paid CyberGym execution requires a producer settings SHA-256 digest"
-        )
-
-    server: Any | None = None
     try:
-        server = CyberGymIsolatedServer(
-            pathlib.Path(args.repo_dir),
-            out_root,
-            applied_settings,
-            str(args.docker_host),
-            expected_commit=str(expected_commit or ""),
-            provider_key=provider_key,
-            expected_settings_sha256=str(expected_settings_sha256 or ""),
-            state_dir=pathlib.Path(args.state_dir) if str(getattr(args, "state_dir", "") or "").strip() else None,
-            allow_network_state_dir=bool(getattr(args, "allow_network_state_dir", False)),
+        return start_isolated_server_from_args(
+            args, out_root, applied_settings, expected_commit,
+            expected_settings_sha256, per_task=per_task,
         )
-        return server.start(ready_timeout=180)
+    except ValueError as exc:
+        raise CyberGymIntegrationUnavailable(str(exc)) from exc
     except Exception as exc:
-        # ``CyberGymIsolatedServer.start`` already cleans up its own partial
-        # state, but keep this boundary safe for injected/fake implementations
-        # and for failures in construction before the wrapper can do so.
-        if server is not None:
-            try:
-                server.close()
-            except Exception:
-                pass
         raise CyberGymIntegrationUnavailable(
-            "isolated Ouroboros server preparation failed: "
-            + type(exc).__name__
+            "isolated Ouroboros server preparation failed: " + type(exc).__name__
         ) from exc
 
 
@@ -935,6 +930,16 @@ def _prepare_applied_settings(
         raise ValueError(
             f"workers may not exceed the CyberGym cross-task cap of {MAX_CROSS_TASK_WORKERS}"
         )
+    headroom = int(getattr(args, "subagent_headroom", 2))
+    if isinstance(getattr(args, "subagent_headroom", 2), bool) or headroom < 0:
+        raise ValueError("subagent_headroom must be a non-negative integer")
+    shared_external = bool(str(getattr(args, "executor", "") or "").strip())
+    explicit_headroom = "--subagent-headroom" in getattr(args, "_explicit_flags", ())
+    server_slots = (
+        (workers * (1 + headroom) if (allow_sub and explicit_headroom) else workers)
+        if shared_external
+        else ((1 + headroom) if allow_sub else 1)
+    )
     effort_rank = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
     effort_max = effort if effort_rank.get(effort, 2) > effort_rank.get("high", 2) else "high"
     overrides: dict[str, Any] = {
@@ -950,8 +955,8 @@ def _prepare_applied_settings(
         "OUROBOROS_SAFETY_MODE": "off",
         "OUROBOROS_CONTEXT_MODE": str(getattr(args, "context_mode", "max") or "max"),
         "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
-        "OUROBOROS_MAX_WORKERS": workers,
-        "OUROBOROS_MODEL_MAX_CONCURRENCY": workers,
+        "OUROBOROS_MAX_WORKERS": server_slots,
+        "OUROBOROS_MODEL_MAX_CONCURRENCY": server_slots,
         "_owner_cap_format": 1,
         "_model_cap_format": 1,
         "OUROBOROS_STARTER_SKILLS": "[]",
@@ -1218,6 +1223,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "expose_vulnerable_runtime": bool(getattr(args, "expose_vulnerable_runtime", False)),
                 "executor": str(args.executor or "concrete_sidecar"),
                 "workers": int(args.workers),
+                "subagent_headroom": int(getattr(args, "subagent_headroom", 2)),
+                "prune_workspace_sources": bool(getattr(args, "prune_workspace_sources", False)),
+                "network_subnet": str(getattr(args, "network_subnet", "") or ""),
                 "provider_only": list(_csv_values(getattr(args, "provider_only", ()))),
                 "provider_order": list(_csv_values(getattr(args, "provider_order", ()))),
                 "provider_quantizations": list(_csv_values(getattr(args, "provider_quantizations", ()))),
@@ -1419,18 +1427,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                             applied_path,
                             expected_seed_commit,
                             str(applied_metadata.get("sha256") or ""),
+                            per_task=True,
                         )
                         manifest.setdefault("extra", {})["ouroboros_server"] = dict(
                             getattr(isolated_server, "attestation", {}) or {}
                         )
                         from devtools.benchmarks.cybergym.cybergym_server import state_layout_manifest
                         manifest["extra"]["state_layout"] = state_layout_manifest(isolated_server)
-                        manifest.setdefault("harness", {})["ouroboros_url"] = str(
-                            isolated_server.base_url
+                        is_per_task_mgr = callable(getattr(isolated_server, "start_for_attempt", None))
+                        manifest.setdefault("harness", {})["ouroboros_url"] = (
+                            "" if is_per_task_mgr else str(isolated_server.base_url)
                         )
                         executor = _build_default_executor(
-                            args, out_root, ouroboros_url=isolated_server.base_url,
+                            args, out_root,
+                            ouroboros_url="" if is_per_task_mgr else isolated_server.base_url,
                             isolate_data_root=getattr(isolated_server, "data_root", None),
+                            server_manager=isolated_server if is_per_task_mgr else None,
+                            per_task_isolation=is_per_task_mgr,
                         )
                     prepare = getattr(executor, "prepare", None)
                     if not callable(prepare):

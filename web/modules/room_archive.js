@@ -11,6 +11,7 @@
 import { apiClient } from './api_client.js';
 import { fmt, tr } from './i18n.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { formatMsgTime } from './utils.js';
 
@@ -82,8 +83,11 @@ export function openRoomArchive({ doc = globalThis.document, read = apiClient.ch
     separator.setAttribute('data-i18n-authored', '');
     meta.append(element(doc, 'span', '', 'Read-only'), separator, currentRoom);
     identity.append(title, meta);
-    const closeButton = element(doc, 'button', 'btn btn-default document-reader-close', 'Close');
+    const closeButton = element(doc, 'button', 'btn btn-default btn-glyph document-reader-close');
     closeButton.type = 'button';
+    closeButton.innerHTML = SHELL_ICONS.close;  // the one ×, named below
+    closeButton.setAttribute('aria-label', 'Close');
+    closeButton.title = 'Close';
     closeButton.dataset.archiveClose = '';
     head.append(identity, closeButton);
     // Opened by a pointer, the reading region shows its focus ring from the first key, not before.

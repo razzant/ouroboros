@@ -447,6 +447,10 @@ def get_owner_context_mode() -> str:
     return "max"
 
 
+def _disk_setting_present(value) -> bool:
+    return value is not None and value != ""
+
+
 def _settings_file_value(key: str, default: str) -> str:
     """Read ONE persisted setting off disk, without normalizing the whole file. DISK ONLY, for EVERY caller: env
     is inherited and freely rewritten by any subprocess, so it can never be a ratchet's PREVIOUS value — reading it
@@ -456,7 +460,7 @@ def _settings_file_value(key: str, default: str) -> str:
     except (OSError, json.JSONDecodeError):
         return default
     value = disk_settings.get(key, default) if isinstance(disk_settings, dict) else default
-    return str(default if value is None or value == "" else value)
+    return str(value if _disk_setting_present(value) else default)
 
 
 def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool = False) -> None:
@@ -907,8 +911,11 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     settings.update(loaded)
     env_wins = environment_overridable_keys(raw)  # a seam default for an ABSENT key is not the owner's value
     env_authored, echo = set(), _settings_integrity.projected_proposals(environ := _settings_integrity.read_environ())
+    # Without a readable *existing* document, keep the caps in force in the environment, mirrors included.
+    # An absent or readable document can still expose independent launch inputs beneath those mirrors.
+    operator_caps = {} if present and not isinstance(raw, dict) else _settings_integrity.operator_cap_inputs(environ, raw=raw)
     for key in SETTINGS_DEFAULTS:
-        raw_env = environ.get(key)
+        raw_env = operator_caps.get(key, environ.get(key))
         if raw_env is None or key in _DISK_AUTHORED_SETTINGS or key in ENDPOINT_AUTHORED_SETTINGS:  # DISK-authored
             continue
         if raw_env == echo.get(key) or (key in loaded and (key in SAVED_MODEL_ROLE_KEYS or key in SAVED_CHOICE_SETTINGS)):
