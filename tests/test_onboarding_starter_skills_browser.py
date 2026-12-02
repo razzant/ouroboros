@@ -338,9 +338,9 @@ ROOM = """() => { const probe = document.body.appendChild(document.createElement
 @pytest.mark.parametrize('touch,theme', [(True, 'dark'), (True, 'light'), (False, 'dark')])
 def test_setup_stands_on_the_room_and_a_finger_reaches_every_text_command(starter_ui, touch, theme):
     """Setup's page is the room the app opens on, in either theme, and under a finger Tick all, Untick all, Change and
-    Hide are each a target at least the touch minimum each way (#4371 item 8, owner 27.11.2026): the bulk pair as boxes
-    of their own that wrap under a long translation, the words inside a line through the shared reach, which keeps
-    the line. A mouse keeps them words of their own size."""
+    Hide are each a target at least the touch minimum each way (#4371 item 8, owner 27.11.2026): the bulk pair and
+    Summary's Change as boxes of their own (the pair wraps under a long translation), How they install's Change and
+    Hide through the shared reach, which keeps their sentence. A mouse keeps them words of their own size."""
     ui = starter_ui
     options = {'viewport': {'width': 390, 'height': 900}, 'has_touch': touch}
     if touch and ui['engine'] == 'chromium':
@@ -427,6 +427,44 @@ def test_a_finger_on_a_trust_choice_chooses_it_and_the_choices_stay_open(starter
         if (width, height) == (820, 1180):
             capture(page, f"setup-trust-tap-{ui['engine']}-{direction}")
     assert not missed, missed
+
+
+# A point just inside the upper Change's lower edge, where the two commands' columns meet if they do.
+SUMMARY_EDGE = """() => { const cmds = [...document.querySelectorAll('[data-starter-change]')]; cmds[0].scrollIntoView({block: 'center'});
+    const [a, b] = cmds.map((el) => el.getBoundingClientRect()), left = Math.max(a.left, b.left), right = Math.min(a.right, b.right);
+    return [left < right ? (left + right) / 2 : a.x + a.width / 2, a.bottom - 2]; }"""
+
+
+def test_summary_gives_each_rows_change_a_finger_target_of_its_own(starter_ui):
+    """With a connection draft Summary has two rows that end in Change, one line apart where the window is wide (a
+    tablet, a phone held sideways): under a finger each is a target of its own, the touch minimum each way, and a tap
+    just inside the upper one's lower edge is the upper one's (#4371 item 8, owner 27.11.2026). The case above keeps
+    the one-row Summary."""
+    ui = starter_ui
+    options = {'viewport': {'width': 820, 'height': 1180}, 'has_touch': True}
+    if ui['engine'] == 'chromium':
+        options['is_mobile'] = True
+    ui['page'] = ui['new_page'](**options)
+    page = _skills_step(ui, answer=_with_card(), width=820)
+    card = page.locator('.skills-connection')
+    card.locator('[data-connection-toggle]').click()
+    card.locator('[data-connection-token]').fill(TOKEN)  # a draft: Summary names it without a check
+    minimum = page.evaluate("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'))")
+    page.evaluate("""() => { window.changed = []; document.addEventListener('click', (event) => window.changed.push(
+        [...document.querySelectorAll('[data-starter-change]')].indexOf(event.target.closest('[data-starter-change]'))), true); }""")
+    for width, height in ((820, 1180), (1180, 820), (844, 390)):
+        page.set_viewport_size({'width': width, 'height': height})
+        page.click('#next-btn')
+        page.locator('[data-starter-change]').nth(1).wait_for()
+        commands = page.evaluate(TEXT_COMMANDS)
+        assert [command['text'] for command in commands] == ['Change', 'Change'], commands
+        for command in commands:
+            assert min(command['reach']) >= minimum - 1, (width, command, minimum)
+        if width == 820:
+            capture(page, f"setup-summary-two-rows-{ui['engine']}")
+        page.touchscreen.tap(*page.evaluate(SUMMARY_EDGE))
+        page.wait_for_selector('[data-starter-skill]')  # Change opens the step again
+        assert page.evaluate('window.changed.at(-1)') == 0, (width, page.evaluate('window.changed'))
 
 
 def test_the_step_still_polls_after_five_minutes_in_earlier_setup(starter_ui):

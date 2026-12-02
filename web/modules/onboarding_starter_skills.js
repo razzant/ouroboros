@@ -179,10 +179,10 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         const sub = state.status === 'error' ? unreadText() : pendingText();
         const card = connection?.summary();
         return `<div class="summary-kv skills-starter-row"><strong>Skills</strong><span class="skills-starter-summary">
-            <span class="skills-starter-value">${value} · <button type="button" class="skills-starter-change ui-hit-area" data-starter-change>Change</button></span>
+            <span class="skills-starter-value">${value} · <button type="button" class="skills-starter-change" data-starter-change>Change</button></span>
             ${sub ? `<span class="skills-starter-sub" role="status">${escapeHtml(sub)}</span>` : ''}</span></div>${card ? `
             <div class="summary-kv skills-starter-row"><strong>${escapeHtml(card[0])}</strong><span class="skills-starter-summary">
-            <span class="skills-starter-value"><span${card[2] ? ' data-i18n-authored' : ''}>${escapeHtml(card[1])}</span> · <button type="button" class="skills-starter-change ui-hit-area" data-starter-change>Change</button></span></span></div>` : ''}`;
+            <span class="skills-starter-value"><span${card[2] ? ' data-i18n-authored' : ''}>${escapeHtml(card[1])}</span> · <button type="button" class="skills-starter-change" data-starter-change>Change</button></span></span></div>` : ''}`;
     }
 
     // Inside a group: recommended skills that work at once, then the rest that do, then those that need something first.

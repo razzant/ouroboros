@@ -62,7 +62,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Cancel | `btn btn-default` | modules/skill_dialogs.js | 2 |
 | Cancel | `btn btn-ghost btn-sm` | modules/place_sheet.js | 1 |
 | Card | `btn btn-default` | modules/message_share.js | 1 |
-| Change | `skills-starter-change ui-hit-area` | modules/onboarding_starter_skills.js | 2 |
+| Change | `skills-starter-change` | modules/onboarding_starter_skills.js | 2 |
 | Change model or account | `btn btn-default` | modules/model_wait.js | 1 |
 | Check | `btn` | modules/skill_dialogs.js | 1 |
 | Check | `btn btn-default` | modules/engine_install_card.js | 2 |
