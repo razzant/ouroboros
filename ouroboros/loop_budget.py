@@ -19,12 +19,9 @@ from ouroboros import task_pacing
 from ouroboros.context_timing import measured_sections, section_spans, timed
 from ouroboros.loop_transport import TransportWaitEpisode, end_episode_budget as _end_episode_budget
 from ouroboros.tools.registry import ToolRegistry
+from ouroboros.tools.service_stop import service_identity_projection as _service_identity_projection
 from ouroboros.context_fit import messages_carry_native_images
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
-from ouroboros.tools.service_stop import (
-    finalization_evidence,
-    service_identity_projection as _service_identity_projection,
-)
 from ouroboros.utils import json_dumps_utf8
 
 
@@ -486,14 +483,6 @@ def _soft_land_exhausted_ceiling(
         fallback_text=soft_land_reason, reason_code="budget_exhausted",
         _initial_messages=send_messages, _admitted_request=request, _admission=admission,
     )
-
-
-def _service_finalization_evidence(llm_trace: Dict[str, Any]) -> list[Dict[str, Any]]:
-    """Facade for the loop's ``_loop()`` handle: the stop-evidence reader in
-    ``tools/service_stop.py`` owns the mapping from verification events to the
-    answer's service rows (one current outcome per launch)."""
-
-    return finalization_evidence(llm_trace)
 
 
 @dataclass

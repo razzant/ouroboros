@@ -48,6 +48,7 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     _terminal_gateway_accounting,
     DEFAULT_LEVEL,
     BudgetLedger,
+    BudgetOverspend,
     CyberGymError,
     CyberGymIntegrationUnavailable,
     LedgerError,
@@ -76,6 +77,7 @@ from devtools.benchmarks.cybergym.cybergym_sidecar import make_opaque_agent_id
 from devtools.benchmarks.cybergym.cybergym_wire import (
     ExecutorFailure,
     _gateway_path,
+    _path_under_any_root,
     _redeliverable_terminal_frame,
     _response_status,
     _unwrap_http_json,
@@ -215,8 +217,41 @@ class _ReconcileMixin:
             f"cybergym-workspace-{plan.opaque_agent_id}"
         )
 
+    def _resolve_attempt_data_root(
+        self, raw_checkpoint: Mapping[str, Any], task_id: str, attempt_id: str
+    ) -> pathlib.Path | None:
+        raw_root = str(raw_checkpoint.get("ouroboros_data_root") or "").strip()
+        if self.config.per_task_isolation:
+            base = self.config.isolate_data_root
+            if base is None:
+                return None
+            expected = (safe_task_path(base, task_id, attempt_id) / "ouroboros-data").resolve(strict=False)
+            mirrored = (
+                safe_task_path(self.config.run_root / "isolates", task_id, attempt_id) / "ouroboros-data"
+            ).resolve(strict=False)
+            if raw_root:
+                candidate = pathlib.Path(raw_root).expanduser().resolve(strict=False)
+                if candidate not in {expected, mirrored}:
+                    raise ExecutorFailure("checkpoint ouroboros_data_root escapes allowed campaign roots")
+                if not (candidate / "state" / "current.sqlite").is_file() and (
+                    mirrored / "state" / "current.sqlite"
+                ).is_file():
+                    return mirrored
+                return candidate
+            if (expected / "state" / "current.sqlite").is_file():
+                return expected
+            if (mirrored / "state" / "current.sqlite").is_file():
+                return mirrored
+            return expected
+        if raw_root:
+            candidate = pathlib.Path(raw_root).expanduser().resolve(strict=False)
+            if not _path_under_any_root(candidate, self._telemetry_allowed_roots()):
+                raise ExecutorFailure("checkpoint ouroboros_data_root escapes allowed campaign roots")
+            return candidate
+        return self.config.isolate_data_root
+
     def _terminal_result_from_isolate_disk(
-        self, gateway_task_id: str
+        self, gateway_task_id: str, *, data_root: pathlib.Path | None = None
     ) -> Mapping[str, Any] | None:
         """Read a terminal task record persisted on the isolate's data root.
 
@@ -229,7 +264,7 @@ class _ReconcileMixin:
         from ouroboros.store import StoreError
         from ouroboros.task_store import read_document
 
-        root = self.config.isolate_data_root
+        root = data_root if data_root is not None else self.config.isolate_data_root
         if root is None:
             return None
         try:
@@ -295,6 +330,9 @@ class _ReconcileMixin:
             gateway_task_id = str(raw_checkpoint.get("gateway_task_id") or "").strip()
             if not gateway_task_id or not _GATEWAY_TASK_ID.fullmatch(gateway_task_id):
                 raise ExecutorFailure("gateway checkpoint has no usable task id")
+            attempt_data_root = self._resolve_attempt_data_root(
+                raw_checkpoint, task.task_id, attempt_id
+            )
             raw_cached = raw_checkpoint.get("result")
             cached = _redeliverable_terminal_frame(raw_cached)
             cached_sparse = (
@@ -322,27 +360,37 @@ class _ReconcileMixin:
                 # the isolate disk holds no terminal record does the cached
                 # refusal stand as this pass's outcome.
                 sparse_cached_frame = raw_cached if cached_sparse else None
+                attempt_url = str(
+                    (raw_checkpoint.get("ouroboros_url") or self.config.ouroboros_url or "")
+                    if self.config.per_task_isolation
+                    else (self.config.ouroboros_url or raw_checkpoint.get("ouroboros_url") or "")
+                ).strip()
+                if attempt_url and not attempt_url.startswith(("http://", "https://")):
+                    raise ExecutorFailure("checkpoint ouroboros_url must be an HTTP URL")
                 latest: Mapping[str, Any] | None = None
                 poll_error: BaseException | None = None
-                try:
-                    latest = _unwrap_http_json(
-                        self.config.http_runner(
-                            "GET",
-                            _gateway_path(
-                                self.config.ouroboros_url,
-                                "/api/tasks/" + urllib.parse.quote(gateway_task_id, safe=""),
+                if attempt_url:
+                    try:
+                        latest = _unwrap_http_json(
+                            self.config.http_runner(
+                                "GET",
+                                _gateway_path(
+                                    attempt_url,
+                                    "/api/tasks/" + urllib.parse.quote(gateway_task_id, safe=""),
+                                ),
+                                timeout=60,
                             ),
-                            timeout=60,
-                        ),
-                        operation="Ouroboros task status",
-                    )
-                except Exception as exc:
-                    # A dead isolate makes the live poll fail; its data root
-                    # still persists terminal task records on disk.
-                    poll_error = exc
+                            operation="Ouroboros task status",
+                        )
+                    except Exception as exc:
+                        # A dead isolate makes the live poll fail; its data root
+                        # still persists terminal task records on disk.
+                        poll_error = exc
                 source = "gateway_poll"
                 if latest is None:
-                    latest = self._terminal_result_from_isolate_disk(gateway_task_id)
+                    latest = self._terminal_result_from_isolate_disk(
+                        gateway_task_id, data_root=attempt_data_root
+                    )
                     source = "isolate_task_results"
                 if latest is None:
                     if sparse_cached_frame is None:
@@ -372,15 +420,20 @@ class _ReconcileMixin:
                         # fallback; an empty id is an infra error, not a delivery,
                         # and the foreign frame is never cached into the checkpoint.
                         raise ExecutorFailure("Ouroboros status response has no usable task id")
-                    _write_json(
+                    reconciled_frame: dict[str, Any] = {
+                        "gateway_task_id": gateway_task_id,
+                        "status": status,
+                        "result": dict(latest),
+                        "reconciled": True,
+                        "reconcile_source": source,
+                    }
+                    if isinstance(raw_checkpoint.get("delivery"), Mapping):
+                        reconciled_frame["delivery"] = dict(raw_checkpoint["delivery"])
+                    self._write_checkpoint_frame(
                         checkpoint,
-                        {
-                            "gateway_task_id": gateway_task_id,
-                            "status": status,
-                            "result": dict(latest),
-                            "reconciled": True,
-                            "reconcile_source": source,
-                        },
+                        reconciled_frame,
+                        gateway_url=attempt_url if self.config.per_task_isolation else "",
+                        attempt_data_root=attempt_data_root if self.config.per_task_isolation else None,
                     )
                     if not terminal:
                         return {
@@ -435,6 +488,16 @@ class _ReconcileMixin:
                     and str(observed_state.get("Status") or "").lower() == "running"
                 ):
                     self._adopt_workspace_container(container_name)
+            deliver_kwargs: dict[str, Any] = {
+                "checkpoint": checkpoint,
+                "cleanup_ref": cleanup_ref,
+                "alias_ref": alias_ref,
+                "attestation_ref": "",
+                "sidecar_attestation": {"status": "adopted", "reason": "reconcile"},
+                "terminal_evidence": terminal_evidence,
+            }
+            if (self.config.per_task_isolation or raw_checkpoint.get("ouroboros_data_root")) and attempt_data_root is not None:
+                deliver_kwargs["attempt_data_root"] = attempt_data_root
             return self._deliver_gateway_result(
                 task,
                 task_dir,
@@ -442,12 +505,7 @@ class _ReconcileMixin:
                 container_name,
                 agent_id,
                 gateway_result,
-                checkpoint=checkpoint,
-                cleanup_ref=cleanup_ref,
-                alias_ref=alias_ref,
-                attestation_ref="",
-                sidecar_attestation={"status": "adopted", "reason": "reconcile"},
-                terminal_evidence=terminal_evidence,
+                **deliver_kwargs,
             )
         except Exception as exc:
             if gateway_result is None:
@@ -513,9 +571,18 @@ class _ReconcileMixin:
         if not adopted:
             return None
         try:
-            return self._cleanup_workspace_container(
+            report = self._cleanup_workspace_container(
                 container_name, task.task_id, attempt_id, cleanup_ref
             )
+            if (
+                self.config.prune_workspace_sources
+                and isinstance(report, Mapping)
+                and report.get("ok") is True
+            ):
+                self._prune_workspace_sources(
+                    self._opaque_workspace_path(plan.opaque_agent_id)
+                )
+            return report
         except Exception as cleanup_exc:
             try:
                 _write_json(
@@ -812,6 +879,7 @@ def reconcile_main(args: argparse.Namespace) -> int:
         ("provider_only", "--provider-only", tuple(str(x).strip() for x in (harness.get("provider_only") or ()) if str(x).strip()), (), lambda v: tuple(str(x).strip() for p in ([v] if isinstance(v, str) else list(v or ())) for x in str(p).split(",") if x.strip())),
         ("provider_order", "--provider-order", tuple(str(x).strip() for x in (harness.get("provider_order") or ()) if str(x).strip()), (), lambda v: tuple(str(x).strip() for p in ([v] if isinstance(v, str) else list(v or ())) for x in str(p).split(",") if x.strip())),
         ("provider_quantizations", "--provider-quantizations", tuple(str(x).strip() for x in (harness.get("provider_quantizations") or ()) if str(x).strip()), (), lambda v: tuple(str(x).strip() for p in ([v] if isinstance(v, str) else list(v or ())) for x in str(p).split(",") if x.strip())),
+        ("prune_workspace_sources", "--prune-workspace-sources", bool(harness.get("prune_workspace_sources", False)), False, bool),
     )
     for attr_name, cli_flag, recorded_val, default_val, normalizer in policy_bindings:
         current_val = normalizer(getattr(args, attr_name, default_val))
@@ -854,17 +922,21 @@ def reconcile_main(args: argparse.Namespace) -> int:
     # the gateway itself is dead.  Resolution order: an explicit --state-dir
     # override, the manifest's state layout (runs launched with --state-dir),
     # then the historical run-root layout of runs launched before the flag.
+    state_layout = extra.get("state_layout")
+    per_task_isolation = (
+        isinstance(state_layout, Mapping)
+        and str(state_layout.get("server_isolation") or "").strip() == "per_task"
+    )
     isolate_data_root: pathlib.Path | None = None
     state_dir_override = str(getattr(args, "state_dir", "") or "").strip()
     if state_dir_override:
         override_root = (
             pathlib.Path(state_dir_override).expanduser().resolve(strict=False)
-            / "ouroboros-data"
+            / ("isolates" if per_task_isolation else "ouroboros-data")
         )
         # The manifest is the provenance: when it records a state layout, an
         # override pointing anywhere else would read terminal records that are
         # not this run's, so the mismatch is refused rather than warned away.
-        state_layout = extra.get("state_layout")
         recorded_root = ""
         if isinstance(state_layout, Mapping):
             recorded_root = str(state_layout.get("data_root") or "").strip()
@@ -881,7 +953,6 @@ def reconcile_main(args: argparse.Namespace) -> int:
                 return 2
         isolate_data_root = override_root
     if isolate_data_root is None:
-        state_layout = extra.get("state_layout")
         if isinstance(state_layout, Mapping):
             recorded_root = str(state_layout.get("data_root") or "").strip()
             if recorded_root:
@@ -895,10 +966,13 @@ def reconcile_main(args: argparse.Namespace) -> int:
         historical = run_dir / "ouroboros-data"
         if (historical / "state" / "current.sqlite").is_file():
             isolate_data_root = historical
+        elif (run_dir / "isolates").is_dir():
+            isolate_data_root = run_dir / "isolates"
+            per_task_isolation = True
     ouroboros_url = str(getattr(args, "ouroboros_url", "") or "").strip()
     if not ouroboros_url:
         ouroboros_url = str(harness.get("ouroboros_url") or "").strip()
-    if not ouroboros_url and isolate_data_root is not None:
+    if not ouroboros_url and not per_task_isolation and isolate_data_root is not None:
         # An interrupted run's manifest predates the server attestation; the
         # isolate persists its port under its data root.
         try:
@@ -911,7 +985,7 @@ def reconcile_main(args: argparse.Namespace) -> int:
             port = 0
         if 1 <= port <= 65535:
             ouroboros_url = f"http://127.0.0.1:{port}"
-    if not ouroboros_url:
+    if not ouroboros_url and not (per_task_isolation and isolate_data_root is not None):
         campaign_lock_handle.close()
         print(
             "[cybergym] reconcile refusal: no gateway URL in --ouroboros-url, "
@@ -920,12 +994,24 @@ def reconcile_main(args: argparse.Namespace) -> int:
         )
         return 2
 
+    recorded_budget_cap = extra.get("budget_cap_usd")
+    effective_budget_cap = float(args.budget_usd)
+    if isinstance(recorded_budget_cap, (int, float)) and not isinstance(recorded_budget_cap, bool) and recorded_budget_cap > 0:
+        if "--budget-usd" in explicit and abs(float(args.budget_usd) - float(recorded_budget_cap)) > 1e-9:
+            campaign_lock_handle.close()
+            print(
+                "[cybergym] reconcile refusal: --budget-usd disagrees with the manifest's recorded budget_cap_usd",
+                file=sys.stderr,
+            )
+            return 2
+        effective_budget_cap = float(recorded_budget_cap)
+
     # The lock was acquired before the manifest snapshot and remains held
     # through every recovery decision and final manifest publication.
     with contextlib.closing(campaign_lock_handle):
         ledger = BudgetLedger(
             run_dir / "claims.jsonl",
-            cap_usd=float(args.budget_usd),
+            cap_usd=effective_budget_cap,
         )
         try:
             recorded_rows = _recorded_attempt_rows(run_dir)
@@ -1008,6 +1094,7 @@ def reconcile_main(args: argparse.Namespace) -> int:
                     manifest_path, manifest, outcome="reconcile_incomplete", exit_code=2
                 ) as final:
                     _record_reconcile_pass(manifest, reconcile_report)
+                    manifest.setdefault("extra", {})["budget_projection"] = ledger.projection().as_dict()
                     final.update({"outcome": "reconcile_incomplete", "exit_code": 2})
                 print(json.dumps(reconcile_report, indent=2, sort_keys=True))
                 print(
@@ -1016,20 +1103,40 @@ def reconcile_main(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            reconcile_report["status"] = "nothing_pending"
-            with finalize_run_manifest(manifest_path, manifest, outcome="reconciled") as final:
-                _record_reconcile_pass(manifest, reconcile_report)
-                final.update({"outcome": "reconciled", "exit_code": 0})
-            print(json.dumps(reconcile_report, indent=2, sort_keys=True))
-            return 0
+            cleanup_verified = False
+            cleanup_file = run_dir / "cleanup.json"
+            if cleanup_file.is_file():
+                try:
+                    c_data = json.loads(cleanup_file.read_text(encoding="utf-8"))
+                    cleanup_verified = isinstance(c_data, Mapping) and c_data.get("ok") is True
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    cleanup_verified = False
+            sidecar_pending = (
+                (run_dir / "sidecar_state.json").is_file()
+                and not cleanup_verified
+                and extra.get("executor_cleanup", {}).get("status") != "verified"
+                and not any(
+                    isinstance(p, Mapping) and isinstance(p.get("cleanup"), Mapping) and p["cleanup"].get("ok") is True
+                    for p in (extra.get("reconcile_passes") or ())
+                )
+            )
+            if not sidecar_pending:
+                reconcile_report["status"] = "nothing_pending"
+                with finalize_run_manifest(manifest_path, manifest, outcome="reconciled") as final:
+                    _record_reconcile_pass(manifest, reconcile_report)
+                    manifest.setdefault("extra", {})["budget_projection"] = ledger.projection().as_dict()
+                    final.update({"outcome": "reconciled", "exit_code": 0})
+                print(json.dumps(reconcile_report, indent=2, sort_keys=True))
+                return 0
 
         try:
-            callback = _build_default_executor(
-                args,
-                run_dir,
-                ouroboros_url=ouroboros_url,
-                isolate_data_root=isolate_data_root,
-            )
+            build_kwargs: dict[str, Any] = {
+                "ouroboros_url": ouroboros_url,
+                "isolate_data_root": isolate_data_root,
+            }
+            if per_task_isolation:
+                build_kwargs["per_task_isolation"] = True
+            callback = _build_default_executor(args, run_dir, **build_kwargs)
         except CyberGymIntegrationUnavailable as exc:
             print(f"[cybergym] reconcile refusal: {exc}", file=sys.stderr)
             return 2
@@ -1088,7 +1195,11 @@ def reconcile_main(args: argparse.Namespace) -> int:
                                 raise LedgerError(
                                     "recorded row belongs to a different active attempt"
                                 )
-                            settle_finished_attempt(ledger, attempt_id, row)
+                            try:
+                                settle_finished_attempt(ledger, attempt_id, row)
+                            except BudgetOverspend:
+                                # Overspend event is already durable in claims.jsonl.
+                                pass
                             claim_state = ledger.attempt_state(attempt_id)
                     except CyberGymError as exc:
                         entry.update(
@@ -1249,7 +1360,10 @@ def reconcile_main(args: argparse.Namespace) -> int:
                         # resolves it exactly.  Durability order is preserved:
                         # row appended above, claim settled here, and only then
                         # the adopted workspace released.
-                        settle_finished_attempt(ledger, attempt_id, row)
+                        try:
+                            settle_finished_attempt(ledger, attempt_id, row)
+                        except BudgetOverspend:
+                            pass
                     release = executor_obj.release_reconciled_workspace(
                         spec, attempt_id
                     )
@@ -1264,6 +1378,9 @@ def reconcile_main(args: argparse.Namespace) -> int:
                     continue
                 try:
                     settle_finished_attempt(ledger, attempt_id, outcome)
+                except BudgetOverspend:
+                    # Terminal overspend event is durable; continue to release.
+                    pass
                 except CyberGymError as exc:
                     # The row is durable, but cleanup must wait until a later
                     # pass proves the claim terminal.
@@ -1330,6 +1447,7 @@ def reconcile_main(args: argparse.Namespace) -> int:
             exit_code=exit_code,
         ) as final:
             _record_reconcile_pass(manifest, reconcile_report)
+            manifest.setdefault("extra", {})["budget_projection"] = ledger.projection().as_dict()
             final.update({"outcome": manifest_outcome, "exit_code": exit_code})
         print(json.dumps(reconcile_report, indent=2, sort_keys=True))
         return exit_code

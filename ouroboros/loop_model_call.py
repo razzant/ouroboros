@@ -31,7 +31,7 @@ from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKEN
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
-from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, TRANSPORT_DEATHS_KEY
+from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_round_limits import (_coarsen_memory_view, _record_presend_fit_refusal, _run_emergency_address_pass,
                                          _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
 from ouroboros.observability import new_execution_id
@@ -694,7 +694,7 @@ def _fallback_route_follows(ctx: _RoundModelCallContext) -> bool:
 
     tool_ctx = ctx.tools._ctx
     if (bool(getattr(tool_ctx, "exact_model_route", False)) or getattr(tool_ctx, "route_wait_on_primary", False)
-            or isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict)):
+            or isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         return False
     return _route_follows(_route_candidates(
         tool_ctx, ctx.active_model, ctx.active_use_local,
@@ -849,8 +849,7 @@ def _dispatch_round_model(
 ) -> Tuple[Any, float]:
     from ouroboros.model_wait import current_model_wait
     from ouroboros.loop_messages import _pending_owner_input_kinds, append_context_facts
-    from ouroboros.loop_transport import emit_model_substitution, emit_route_notice, transport_repeat_stop_requested
-    from ouroboros.owner_mailbox import OwnerMailboxPeek
+    from ouroboros.loop_transport import emit_model_substitution, emit_route_notice
     from ouroboros.send_clock import main_clock_policy
     from ouroboros.subagent_bootstrap import is_configured_api_child
     from ouroboros.capability_breakage import append_change_row
@@ -861,7 +860,6 @@ def _dispatch_round_model(
     if append_context_facts(ctx) or changed:
         disposition = _loop()._measure_round_main_fit(
             ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
-    mailbox_peek = OwnerMailboxPeek()
     ctx.tools._ctx._transport_repeat_control_reason = ""
 
     waiter = current_model_wait()
@@ -905,7 +903,6 @@ def _dispatch_round_model(
                 deadline_ts=_loop()._task_deadline_epoch(ctx.tools),
                 transport_reserve_sec=task_pacing.get_finalization_grace_sec(),
                 attempt_cap=attempt_cap,
-                stop_retry_check=(lambda: transport_repeat_stop_requested(ctx.tools._ctx, mailbox_peek=mailbox_peek)) if attempt_cap is None else None,
                 owner_input_check=(lambda: sorted(_pending_owner_input_kinds(ctx.tools._ctx, ids=True))) if attempt_cap is None else None,
                 allow_server_web_search=_loop()._server_web_allowed_by_task(ctx.tools._ctx),
                 physical_context=(with_attempt_prefix(_physical_context_for_fit(disposition, plan), ctx.accumulated_usage) if disposition is not None else None),
@@ -1065,7 +1062,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
             llm=ctx.llm, accumulated_usage=ctx.accumulated_usage,
             drive_root=ctx.drive_root or ctx.drive_logs.parent, task_id=ctx.task_id,
             event_queue=ctx.event_queue, use_local=use_local,
-            task_attempt=ctx.accumulated_usage.get("_task_attempt"),
+            task_attempt=ctx.accumulated_usage.get("_task_attempt"), round_idx=ctx.round_idx,
             deadline_ts=_loop()._task_deadline_epoch(ctx.tools), **({"local_consideration": True} if getattr(ctx.tools._ctx, "_late_report_ref", "") else {}),
         )
     if observe := getattr(physical_attempt_tracker(), "prepared_messages", None):
@@ -1213,17 +1210,37 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     tool_ctx = ctx.tools._ctx
     meta = getattr(tool_ctx, "task_metadata", None)
     wake = meta.get("wake_observation") if isinstance(meta, dict) else None
-    if not isinstance(wake, dict) or not wake.get("projection_text"):
+    if not isinstance(wake, dict):
         return False
     index = next((i for i, message in enumerate(ctx.messages) if message.get("role") == "user"), None)
     if index is None or any(isinstance(message, dict) and message.get("role") == "assistant"
                             for message in ctx.messages[index + 1:]):
         return False  # a response already followed the wake input: consumed history, never rewritten
-    from ouroboros.context_input_selection import wake_deliveries, wake_input_checkpoint, whole_wake_input
-    if not hasattr(tool_ctx, "_wake_input_full_message"):  # a projected start's whole input is its plan's
-        tool_ctx._wake_input_full_message = whole_wake_input(ctx.messages[index], ctx.context_fit_plan, wake)
-    full = tool_ctx._wake_input_full_message
-    forms = wake_deliveries(wake, full)  # rescue order, the bare pointer last, each smaller than the whole input
+    from ouroboros.consciousness_authority import is_own_clock_wake
+    from ouroboros.context_input_selection import (nano_wake_start_pointer, wake_deliveries, wake_input_checkpoint,
+                                                  wake_projection_inputs, whole_wake_input)
+    captured = getattr(tool_ctx, "_wake_input_delivery", None)
+    if captured is None:
+        current = ctx.messages[index]
+        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if is_own_clock_wake(meta) else None
+        if exact_start is None and not wake.get("projection_text"):
+            return False
+        full = whole_wake_input(current, ctx.context_fit_plan, wake, exact_start=exact_start)
+        # At the last Nano rescue the observation's own source may not have verified. Those forms may not
+        # return just because their text is in metadata; the exact-input source remains independent of them.
+        bound = wake if exact_start is None or wake_projection_inputs({"id": ctx.task_id, "metadata": meta}) else {}
+        forms = wake_deliveries(bound, full, exact_start=exact_start)
+        captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)
+    full, forms, exact_start = captured
+    if exact_start is not None:
+        from ouroboros.loop_round_limits import start_unread
+
+        # Before an answer, this work's attempts carry the opening. Unknown custody needs no paid repeat
+        # or sent baseline, and transport recovery keeps the fact even after it clears the pending row.
+        usage = ctx.accumulated_usage
+        if (usage.get("_pending_transport_outcome") or (usage.get("transport_recovery") or {}).get("old_outcome") == "unknown"
+                or not start_unread(tool_ctx, usage)):
+            return False  # even a permitted new generation keeps the already attempted Nano opening
     if not forms:
         return False  # no bound form saves space
     from ouroboros.send_clock import main_clock_policy, render_clock_note
@@ -1258,8 +1275,9 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     invalidate_task_cache_splits(ctx.task_id)
     _loop().seal_task_transcript(ctx.messages)
     tool_ctx.messages = ctx.messages
-    _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, wake_input_checkpoint(
-        wake, delivery["content"] if projected else None, round_idx=ctx.round_idx, after_overflow=overflowed))
+    if not projected or delivery["content"] != exact_start:  # an exact-input pointer is not the observation's source
+        _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, wake_input_checkpoint(
+            wake, delivery["content"] if projected else None, round_idx=ctx.round_idx, after_overflow=overflowed))
     return True
 
 
@@ -1327,7 +1345,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     remember_size_refusal(ctx, failed_capture, measured=disposition is not None)  # whole, before any early return
     if disposition is None:
         return msg, cost, ctx.active_context_mode
-    if isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict):
+    if isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
         _emit_overflow_retry_skipped(ctx, "round_holds_unresolved_attempt")
         return msg, cost, ctx.active_context_mode
     if not refused:  # a provider's refusal stating its window in tokens: the route learns it, the plan is rebound (P1)
@@ -1465,7 +1483,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)
         failed_capture = _refused_candidate(refused) if refused else _loop().last_physical_attempt_capture()
         remember_size_refusal(ctx, failed_capture, measured=True)  # the round's latest, before any early return
-        if isinstance(ctx.accumulated_usage.get(TRANSPORT_DEATHS_KEY), dict):
+        if isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
             return _skipped("round_holds_unresolved_attempt")
         ctx.accumulated_usage.pop(REFUSED_CANDIDATE_KEY, None)  # consumed past that return, as it always was
         if not _failed_capture_is_comparable(failed_capture):

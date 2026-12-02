@@ -376,7 +376,9 @@ def projection(root: Any) -> Dict[str, Any]:
 
 def display(root: Any) -> Dict[str, Any]:
     """The map a display shows: read now without waiting, else (the store busy or unable to answer) the map this
-    process last read (``last_known``; none when it read none). Only a current read is remembered by ``one_read``."""
+    process last read (``last_known``; none when it read none). Only a current read is remembered by ``one_read``.
+    A display never fails on SQLite's errors, typed or untyped: a reader standing in for the store's own (a read-only
+    report's immutable one raises them untyped) is unable to answer too, and a memory capture goes on without it."""
     from ouroboros import store
 
     key = str(pathlib.Path(root))
@@ -387,6 +389,10 @@ def display(root: Any) -> Dict[str, Any]:
         with store.acquisition_budget(0):
             rows = _current(root, key)
     except store.StoreError:
+        return last_known(root)
+    except sqlite3.Error:
+        log.warning("task bindings unreadable by a stand-in store reader; the display shows the last-known map",
+                    exc_info=True)
         return last_known(root)
     if scope is not None:
         scope[key] = rows

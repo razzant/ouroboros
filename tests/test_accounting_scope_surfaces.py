@@ -33,7 +33,7 @@ def test_project_namer_reconstructs_persisted_budget_scope_without_double_increm
     )
     monkeypatch.setenv("TOTAL_BUDGET", "9")
     monkeypatch.setenv("OUROBOROS_PER_TASK_COST_USD", "3")
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: "openai/test-light")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai/test-light")
     captured = []
 
     with patch("supervisor.state.update_budget_from_usage") as legacy_increment:
@@ -62,7 +62,7 @@ def test_async_project_namer_preserves_active_tree_scope_across_to_thread(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(project_naming, "_light_naming_model", lambda: "openai/test-light")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai/test-light")
     captured = []
     active = UsageScope(
         drive_root=tmp_path,

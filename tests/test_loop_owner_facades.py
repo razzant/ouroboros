@@ -52,7 +52,7 @@ LOOP_LEAF_OWNERS: dict[str, str] = {
     "loop_budget": (
         "_server_web_allowed_by_task _check_budget_limits _resolve_task_cost_ceiling _TREE_ACCOUNTING_MAX_STALE_SEC "
         "_loop_tree_accounting _soft_land_exhausted_ceiling "
-        "_service_finalization_evidence _LoopExitContext _handle_budget_exceeded "
+        "_LoopExitContext _handle_budget_exceeded "
         "_cleanup_loop_resources _service_identity_projection _finalize_task_services "
         "_prepare_post_tool_budget_context"
     ),

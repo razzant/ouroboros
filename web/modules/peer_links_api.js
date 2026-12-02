@@ -144,9 +144,10 @@ export async function readLink(linkId, signal) {
 /** The other computer's code for a waiting link this Mac made with an SSH name, read there over that SSH name. */
 export async function readRemoteCode(linkId) {
     const data = await jsonPost(`/api/peer-links/${encodeURIComponent(linkId)}/remote-code`, {}, { requireBody: true });
-    // The code and the state both belong to this exact link, on the other computer.
+    // The code and check belong to this exact link there; the pending step belongs to that link here.
     if (data?.link_id !== linkId) throw new Error('Unreadable remote code reply');
-    return { linkId, ...remoteCodeFacts(data) };
+    return { linkId, ...remoteCodeFacts(data),
+        ...(Object.hasOwn(data, 'ssh_pending_step') ? { sshPendingStep: pendingStep(data.ssh_pending_step) } : {}) };
 }
 
 /** My human compared the six digits on both sides: this side's letters start (optionally confirming remote first). Its
@@ -161,10 +162,12 @@ export async function confirmLink(linkId, { confirmRemote = false } = {}) {
 
 /** Remove the link on this side: its key leaves, letters stop both ways, the place pauses. With `revokeRemote` (a link
  *  made with an SSH name) it is removed here first, then there: `remoteRevoked` says whether that was confirmed (null
- *  when not asked), `remoteRefusalCode` why not. */
-export async function revokeLink(linkId, { revokeRemote = false } = {}) {
-    const data = await jsonPost(`/api/peer-links/${encodeURIComponent(linkId)}/revoke`, revokeRemote ? { revoke_remote: true } : {},
-        { requireBody: true });
+ *  when not asked), `remoteRefusalCode` why not. `expectPending` — a code-check sheet's removal, made while the
+ *  link awaited its check — is refused without removing anything once the introduction was confirmed or removed
+ *  meanwhile. */
+export async function revokeLink(linkId, { revokeRemote = false, expectPending = false } = {}) {
+    const body = { ...(revokeRemote ? { revoke_remote: true } : {}), ...(expectPending ? { expect_pending: true } : {}) };
+    const data = await jsonPost(`/api/peer-links/${encodeURIComponent(linkId)}/revoke`, body, { requireBody: true });
     if (data?.link_id !== linkId || typeof data.revoked_at !== 'string' || !data.revoked_at) throw new Error('Unreadable removal reply');
     return { ...normalizeLink(data), remoteRevoked: bool(data?.remote_revoked), remoteRefusalCode: text(data?.remote_refusal_code) };
 }

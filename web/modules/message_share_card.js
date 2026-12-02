@@ -7,6 +7,7 @@
 
 import { tr } from './i18n.js';
 import { cardUnsupported } from './message_share_model.js';
+import { graphemes } from './utils.js';
 
 // A phone shows a picture across its width: at this width the card's type reads there near the size it is drawn, and
 // at twice its width it still fits one screen. The PNG has three pixels for each, sharp on any screen.
@@ -46,12 +47,6 @@ export function cardTheme(doc = globalThis.document, win = globalThis.window) {
 
 const fontOf = (theme, size, { weight = 400, italic = false, mono = false } = {}) => (
     `${italic ? 'italic ' : ''}${weight} ${size}px ${mono ? MONO : theme.sans}`);
-
-function graphemes(text) {
-    const Segmenter = globalThis.Intl?.Segmenter;
-    if (typeof Segmenter === 'function') return Array.from(new Segmenter(undefined, { granularity: 'grapheme' }).segment(text), (part) => part.segment);
-    return Array.from(text);
-}
 
 function siteOf(href) {
     try {

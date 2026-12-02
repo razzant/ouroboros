@@ -12,6 +12,8 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from ouroboros.gateway.history import make_chat_history_endpoint
 from ouroboros.subagent_messages import SUBAGENT_MESSAGE_FIELDS
 from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
@@ -859,11 +861,15 @@ def _fresh_noise_lines(count=5):
     ]
 
 
-def test_stale_child_final_loses_raw_lineage_fields(tmp_path):
+@pytest.mark.parametrize("child_status", ["completed", "failed", "cancelled", None])
+def test_stale_child_final_keeps_its_lineage_only_with_a_known_ending(tmp_path, child_status):
     """NEG-1: a child FINAL chat row (raw lineage fields) older than a fresh
-    progress floor, with the child settled, loses every subagent lineage field
-    on the emitted payload — so the client cannot re-mint an orphaned
-    "Working" parent card whose own rows aged out of the window."""
+    progress floor, its parent absent and settled. A child whose stored result
+    ended keeps its lineage (#4549): its card shows its words on their own, and
+    the client mints no parent card from a bare parent_task_id (CLIENT_CONTRACT
+    §5), so no orphaned "Working" parent can appear. Without a stored result the
+    row keeps the lineage it was written with (no result lends one) and its
+    outcome is unknown, never "done": its plain words are marked unfinished."""
     logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "chat.jsonl").write_text(
@@ -876,16 +882,28 @@ def test_stale_child_final_loses_raw_lineage_fields(tmp_path):
     results = tmp_path / "task_results"
     results.mkdir()
     seed_result(tmp_path, "root", {"task_id": "root", "status": "completed"})
-    seed_result(tmp_path, "child", {"task_id": "child", "status": "completed"})
+    if child_status:
+        seed_result(tmp_path, "child", {"task_id": "child", "status": child_status})
 
-    row = next(m for m in _run(tmp_path, {}) if m.get("task_id") == "child")
-    assert row["text"] == "child answer"  # the row itself survives, de-roled
-    assert not any(field in row for field in SUBAGENT_MESSAGE_FIELDS)
+    messages = _run(tmp_path, {})
+    row = next(m for m in messages if m.get("task_id") == "child")
+    assert row["text"] == "child answer"  # the row itself always survives
+    if child_status:
+        assert {field: row.get(field) for field in ("delegation_role", "parent_task_id", "subagent_task_id")} == {
+            "delegation_role": "subagent", "parent_task_id": "root", "subagent_task_id": "child"}
+        assert row["task_terminal_status"] == child_status
+    else:
+        assert (row["delegation_role"], row["parent_task_id"], row["task_phase"]) == ("subagent", "root", "unfinished")
+        assert "task_terminal_status" not in row and not row.get("outcome_final")
+    assert not [m for m in messages if m.get("task_id") == "root"], "no row stands for the absent parent"
 
 
-def test_stale_legacy_child_final_skips_task_result_revival(tmp_path):
+@pytest.mark.parametrize("settled", [True, False])
+def test_stale_legacy_child_final_takes_the_lineage_of_its_settled_result(tmp_path, settled):
     """NEG-2: a legacy child FINAL (no raw lineage fields in chat.jsonl) older
-    than a fresh floor must NOT get lineage re-injected from task_results."""
+    than a fresh floor takes the lineage its ended task_result recovers, like a
+    row that carries it (#4549). Without a stored result nothing names its
+    parent: no lineage is guessed and the row stays as it was written."""
     logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "chat.jsonl").write_text(
@@ -898,14 +916,18 @@ def test_stale_legacy_child_final_skips_task_result_revival(tmp_path):
     results = tmp_path / "task_results"
     results.mkdir()
     seed_result(tmp_path, "root", {"task_id": "root", "status": "completed"})
-    seed_result(tmp_path, "child-legacy", {
-        "task_id": "child-legacy", "status": "completed",
-        "delegation_role": "subagent", "parent_task_id": "root",
-        "root_task_id": "root", "role": "reviewer",
-    })
+    if settled:
+        seed_result(tmp_path, "child-legacy", {
+            "task_id": "child-legacy", "status": "completed",
+            "delegation_role": "subagent", "parent_task_id": "root",
+            "root_task_id": "root", "role": "reviewer",
+        })
 
     row = next(m for m in _run(tmp_path, {}) if m.get("task_id") == "child-legacy")
-    assert not any(field in row for field in SUBAGENT_MESSAGE_FIELDS)
+    if settled:
+        assert (row["delegation_role"], row["parent_task_id"], row["subagent_role"]) == ("subagent", "root", "reviewer")
+    else:
+        assert not any(field in row for field in SUBAGENT_MESSAGE_FIELDS) and "task_phase" not in row
 
 
 def test_skill_review_group_never_inherits_legacy_subagent_lineage(tmp_path):

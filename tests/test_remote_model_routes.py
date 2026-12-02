@@ -93,3 +93,20 @@ def test_a_pin_of_another_computers_account_is_refused_typed_never_turned_into_a
         model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=doc, model=REMOTE)
     assert refused.value.reason == "account_pinned_on_another_engine"
     assert model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "main", settings=doc, model=REMOTE) == 0  # unknown there
+
+
+def test_a_missing_or_blank_light_or_supervisor_keeps_its_pin_on_the_engine_it_follows():
+    """An empty Light or Supervisor slot, missing or blank, is Main's route (``route_choice.following_route``), so its
+    authored account binds on Main's engine instead of reading the shipped Light; another engine's pin still refuses."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+    for light in ({}, {"OUROBOROS_MODEL_LIGHT": ""}):
+        doc = {"OUROBOROS_MODEL": REMOTE, MODEL_ACCOUNTS_KEY: '{"light": "box-light"}', **light}
+        for role in ("light", "safety"):
+            assert model_role_option(MODEL_ACCOUNTS_KEY, role, settings=doc, model=REMOTE) == "box-light", (light, role)
+        main_only = {**doc, MODEL_ACCOUNTS_KEY: '{"main": "box-main"}'}
+        assert model_role_option(MODEL_ACCOUNTS_KEY, "safety", settings=main_only, model=REMOTE) == "box-main"
+        with pytest.raises(ConnectionUnavailable) as refused:
+            model_role_option(MODEL_ACCOUNTS_KEY, "light", settings=doc, model="claudexor::codex=gpt-6")
+        assert refused.value.reason == "account_pinned_on_another_engine"
