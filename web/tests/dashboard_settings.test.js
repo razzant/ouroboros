@@ -302,9 +302,10 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
             names: () => fields.map((input) => input.getAttribute('aria-label')), line: () => result(host, range.id) };
     };
     const [inMinutes, inSeconds] = [['Shortest wait, in minutes', 'Longest wait, in minutes'], ['Shortest wait, in seconds', 'Longest wait, in seconds']];
-    // Whole minutes, the shipped defaults among them, read in minutes; a bound that is not keeps the pair in seconds.
+    // Whole minutes, the shipped defaults among them, read in minutes; either bound that is not, the shortest or the
+    // longest alone, keeps the pair in seconds.
     for (const [stored, seen] of [[[300, 3600], ['5', '60', 'min']], [[900, 14400], ['15', '240', 'min']], [[900, 900], ['15', '15', 'min']],
-        [[301, 3600], ['301', '3600', 's']], [[90, 300], ['90', '300', 's']]]) {
+        [[301, 3600], ['301', '3600', 's']], [[90, 300], ['90', '300', 's']], [[300, 3601], ['300', '3601', 's']]]) {
         const view = await mount(stored);
         assert.deepEqual(view.seen(), seen, String(stored));
         assert.deepEqual(view.names(), seen[2] === 'min' ? inMinutes : inSeconds, 'a screen reader hears the unit too');
