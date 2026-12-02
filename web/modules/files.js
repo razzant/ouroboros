@@ -123,6 +123,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const bandSize = new ResizeObserver(revealCurrentFolder);
         for (const node of [breadcrumbEl, header, band]) bandSize.observe(node);
     }
+    window.addEventListener('ouro:language-changed', revealCurrentFolder);  // another direction puts its end elsewhere
     breadcrumbEl.addEventListener('focusin', (event) => revealFolder(event.target.closest?.('.files-crumb')));
 
     const state = {

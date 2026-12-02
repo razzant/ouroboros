@@ -989,6 +989,21 @@ def test_the_band_location_keeps_every_folder_name_whole(files_ui):
     assert rest["travel"] > 0 and rest["at"] >= rest["travel"] - 1 and rest["first"] and rest["last"], rest
 
 
+def test_the_band_location_rests_on_the_current_folder_when_the_direction_turns(files_ui):
+    """A language that reads the other way (C-6 review, Astra A6): i18n.js writes the document's direction and then says
+    the language changed (`ouro:language-changed`); Files rests the band's location on the folder you are in again, now
+    at the strip's other end, where nothing resized to say so and the strip showed the folders above it."""
+    ui, engine = files_ui, files_ui["engine"]
+    page, _ = _files_at(ui, 390, 844, True, ["Workspace", "notes", "drafts", "2026", "plan"])
+    rest = page.evaluate(CURRENT_FOLDER)
+    assert rest["travel"] > 0 and rest["at"] >= rest["travel"] - 1 and rest["last"], rest
+    page.evaluate("() => { document.documentElement.dir = 'rtl'; window.dispatchEvent(new CustomEvent('ouro:language-changed')); }")
+    page.evaluate(FRAMES)
+    turned = page.evaluate(CURRENT_FOLDER)
+    assert turned["at"] >= turned["travel"] - 1 and turned["first"] and turned["last"], ("the folder you are in shows", turned)
+    _capture(page, f"files-{engine}-band-location-rtl")
+
+
 # The filter's example against the room its input lays it in: the words measured in the input's own font, and the
 # placeholder's box (an engine may keep its clear's room inside an empty search field: Chromium's box, and that of the
 # WebKit these tests run, is 14 px narrower than the field at a desk's type size).
