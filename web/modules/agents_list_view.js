@@ -94,9 +94,11 @@ export function renderListBelowHtml(below = {}) {
             <div data-subagents-validation class="available-subagents-diagnostics" data-tone="error" ${below.validation ? '' : 'hidden'}>${escapeHtml(below.validation || '')}</div>`;
 }
 
-// A filter's words are its label and its count stands beside them (ui.css .filter-chip-label): under forced colours
-// only the words of the chosen one are underlined.
-const filterChipWords = (filter) => `<span class="filter-chip-label">${escapeHtml(filter.label)}</span><span> ${escapeHtml(String(filter.count))}</span>`;
+// A filter's words are its label and its count is the shared small mark beside them (ui.css .filter-chip-label,
+// .filter-count): under forced colours only the words of the chosen one are underlined. A count not known (the roster
+// was not read) is an empty mark, which takes no room; the space between them is outside both.
+const filterChipWords = (filter) => `<span class="filter-chip-label">${escapeHtml(filter.label)}</span> `
+    + `<span class="filter-count">${filter.count === null ? '' : escapeHtml(String(filter.count))}</span>`;
 function filterChipHtml(filter) {
     return `<button type="button" class="filter-chip${filter.active ? ' active' : ''}" data-agents-filter="${escapeHtml(filter.key)}" aria-pressed="${filter.active}">${filterChipWords(filter)}</button>`;
 }
@@ -119,11 +121,12 @@ export function projectAgentsList(state, {
 } = {}) {
     const items = state.setting?.items || [];
     const loaded = Boolean(state.loaded);
+    // A roster not read (or not readable) has no known size: its counts and title say none, never 0.
     const filters = FILTERS
         .map(([key, label]) => ({
             key,
             label,
-            count: items.filter((row) => inFilter(row, state, key)).length,
+            count: loaded ? items.filter((row) => inFilter(row, state, key)).length : null,
             active: key === state.filter,
         }))
         .filter((f) => f.key === 'all' || f.active || f.count > 0);
@@ -140,7 +143,7 @@ export function projectAgentsList(state, {
         : [];
     return {
         loaded,
-        title: `${items.length} agent${items.length === 1 ? '' : 's'}`,
+        title: loaded ? `${items.length} agent${items.length === 1 ? '' : 's'}` : 'Agents',
         addHeld: Boolean(atLimit),
         automatic: state.source === 'undecided' || state.automatic === true,
         filters,

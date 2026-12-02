@@ -7792,9 +7792,11 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     display: inline-flex;
 }
 
-/* The card menu's ⋮ is one quiet icon control on Skills, Sources and Widgets cards: the shared small capsule without a
-   body (.btn.btn-ghost.btn-sm, the quiet hover), a circle as tall as the row's controls, its glyph at the section size. */
-.skills-card-menu-trigger { --control-pad-x: 0; --button-font-size: var(--type-section); width: var(--control-h); }
+/* The card menu's More is one quiet icon control on Skills, Sources, sign-in rows and Widgets cards: the shared small
+   capsule without a body (.btn.btn-ghost.btn-sm, the quiet hover), a circle as tall as the row's controls, holding the
+   shell's one ⋯ (SHELL_ICONS.more) as large as the move grip beside it on a widget card. */
+.skills-card-menu-trigger { --control-pad-x: 0; width: var(--control-h); }
+.skills-card-menu-trigger > svg { display: block; width: var(--space-4); height: var(--space-4); }
 
 .skills-load-error {
     color: var(--status-error-fg);
@@ -7891,7 +7893,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
        not meet, so a tap on that line stays a press on the words. */
     .toast > .toast-action { margin-top: var(--space-4); }
 }
-/* Its close is a small plain × in the top corner: the quiet icon control (as a card's ⋮) without a body even on hover,
+/* Its close is a small plain × in the top corner: the quiet icon control (as a card's ⋯) without a body even on hover,
    the meta ink, the primary ink on hover. */
 .toast > .toast-dismiss { --control-pad-x: 0; grid-column: 2; grid-row: 1 / span 2; width: var(--control-h); color: var(--text-meta); }
 .toast > .toast-dismiss:not(:disabled):hover { background: transparent; color: var(--text-primary); }
@@ -7974,14 +7976,14 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Older WebViews isolate query containers; keep an open menu above siblings. */
 .skills-card:has(.skills-card-menu-dialog[open]) { position: relative; z-index: 1; }
-/* A skill's ⋮ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
+/* A skill's ⋯ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
 .skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
 .skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
 /* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
-   says what the switch cannot, then the switch and ⋮ at its end; the name wraps rather than push them off. A narrow card
+   says what the switch cannot, then the switch and ⋯ at its end; the name wraps rather than push them off. A narrow card
    gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
-   stand on the name's first line: the switch and ⋮, a small control taller than that line, are centred on it, so a name
+   stand on the name's first line: the switch and ⋯, a small control taller than that line, are centred on it, so a name
    or marks that wrap (under a finger their lines part further) never take them down between the lines. */
 .skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
 .skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
@@ -8175,17 +8177,6 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-we
 html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
 .skills-category-strip { margin-bottom: var(--space-3); }
 .skills-category-strip[hidden] { display: none; }
-.filter-chip.skills-category {
-    --control-pad-x: var(--space-2);
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    line-height: var(--line-title);
-    white-space: nowrap;
-}
-.skills-category-count { color: var(--text-meta); font-weight: 500; }
-.filter-chip.skills-category.active .skills-category-count { color: inherit; }
-.filter-chip.skills-category:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); }
@@ -8704,7 +8695,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     font-weight: 600;
 }
 
-/* The menu and the move handle are one quiet icon control twice: the ⋮ of every card menu (its rule is the Skills
+/* The menu and the move handle are one quiet icon control twice: the ⋯ of every card menu (its rule is the Skills
    card menu's) and the move grip share the shared small capsule without a body (.btn.btn-ghost.btn-sm), its touch reach
    included (DESIGN §3, bible principle 4). */
 .widgets-card-drag { --control-pad-x: 0; width: var(--control-h); color: var(--text-meta); cursor: grab; touch-action: none; }
@@ -8723,7 +8714,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     flex-wrap: wrap-reverse;
     justify-content: flex-end;
     /* Never narrower than its widest part (the pair, or Start/Stop): a wrapping title takes the room, never the
-       pair's place, so its ink never runs under the ⋮. */
+       pair's place, so its ink never runs under the ⋯. */
     min-width: min-content;
 }
 
@@ -8774,7 +8765,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 }
 
 /* A narrow card (under 360px; widget_reorder.js marks it from the board's plan, a card being no query container of
-   its own width) keeps only ⋮ and the move grip beside its title and puts its lifecycle row under it, so the title keeps the
+   its own width) keeps only ⋯ and the move grip beside its title and puts its lifecycle row under it, so the title keeps the
    card's width and breaks between words. */
 .widgets-card[data-widget-narrow] .widgets-card-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .widgets-card[data-widget-narrow] .widgets-card-controls { display: contents; }
@@ -8783,7 +8774,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .widgets-card[data-widget-narrow] .widgets-card-run { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
 /* Start (stopped, starting) and the status alone (running) share one row height, so a card that starts moves nothing. */
 .widgets-card[data-widget-narrow] .widgets-card-run:not(:empty) { min-height: var(--control-h-sm); }
-/* Under a finger the lifecycle row parts from ⋮ and the move grip above it by the two small capsules' reaches. */
+/* Under a finger the lifecycle row parts from ⋯ and the move grip above it by the two small capsules' reaches. */
 @media (pointer: coarse) {
     .widgets-card[data-widget-narrow] .widgets-card-head { row-gap: var(--space-4); }
 }

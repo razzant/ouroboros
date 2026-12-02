@@ -364,7 +364,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             ...categories.filter((cat) => counts.get(cat.id)).map((cat) => [cat.id, cat.label || cat.id, counts.get(cat.id)])];
         if (!chips.some(([id]) => id === state.category)) state.category = 'all';
         categoriesEl.hidden = chips.length < 2 || Boolean(browsedRegistry());  // the catalogs' categories say nothing about a registry's page
-        categoriesEl.innerHTML = chips.map(([id, label, count]) => `<button type="button" class="filter-chip skills-category${id === state.category ? ' active' : ''}" aria-pressed="${id === state.category ? 'true' : 'false'}" data-browse-category="${escapeHtml(id)}"><span class="filter-chip-label">${escapeHtml(label)}</span><span class="skills-category-count">${count}</span></button>`).join('');
+        categoriesEl.innerHTML = chips.map(([id, label, count]) => `<button type="button" class="filter-chip${id === state.category ? ' active' : ''}" aria-pressed="${id === state.category ? 'true' : 'false'}" data-browse-category="${escapeHtml(id)}"><span class="filter-chip-label">${escapeHtml(label)}</span><span class="filter-count">${count}</span></button>`).join('');
     }
 
     function visibleItems() {
