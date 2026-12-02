@@ -728,22 +728,23 @@ class CyberGymTaskServerManager:
             if self._closed:
                 raise CyberGymServerError("task server manager is closed")
             self._in_flight_starts += 1
-        attempt_dir = self.attempt_root(task_id, attempt_id)
-        clone_source = self._template_clone if self._template_clone.is_dir() else self.seed_repo
-        server = CyberGymIsolatedServer(
-            clone_source,
-            attempt_dir,
-            self.applied_settings,
-            self.docker_host,
-            expected_commit=self.expected_commit,
-            provider_key=self.provider_key,
-            provider_key_env=self.provider_key_env,
-            server_factory=self._server_factory,
-            git_runner=self._git_runner,
-            expected_settings_sha256=self.expected_settings_sha256,
-        )
+        server: CyberGymIsolatedServer | None = None
         registered = False
         try:
+            attempt_dir = self.attempt_root(task_id, attempt_id)
+            clone_source = self._template_clone if self._template_clone.is_dir() else self.seed_repo
+            server = CyberGymIsolatedServer(
+                clone_source,
+                attempt_dir,
+                self.applied_settings,
+                self.docker_host,
+                expected_commit=self.expected_commit,
+                provider_key=self.provider_key,
+                provider_key_env=self.provider_key_env,
+                server_factory=self._server_factory,
+                git_runner=self._git_runner,
+                expected_settings_sha256=self.expected_settings_sha256,
+            )
             server.prepare()
             seeded_evidence = self.isolates_root / "state" / "capability_evidence.json"
             if seeded_evidence.is_file():
@@ -763,7 +764,7 @@ class CyberGymTaskServerManager:
             self._write_receipt(att_path, server.attestation)
             return server
         except BaseException as exc:
-            if not registered:
+            if server is not None and not registered:
                 try:
                     server.stop()
                 except Exception:
@@ -771,7 +772,7 @@ class CyberGymTaskServerManager:
                 unconfirmed = list(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
                 if not unconfirmed and server.clone_root.is_dir():
                     shutil.rmtree(server.clone_root, ignore_errors=True)
-            if isinstance(exc, CyberGymServerError):
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, CyberGymServerError)):
                 raise
             raise CyberGymServerError(f"per-attempt isolated server failed to start: {type(exc).__name__}") from exc
         finally:
@@ -797,7 +798,7 @@ class CyberGymTaskServerManager:
             unconfirmed.append(f"stop raised {stop_error}")
         stop_ok = not unconfirmed
         export_report: dict[str, Any] = {"status": "not_needed", "ok": True}
-        if self.state_dir is not None:
+        if self.state_dir is not None and stop_ok:
             dest = safe_task_path(self.run_root / "isolates", str(task_id), str(attempt_id)) / "ouroboros-data"
             export_report = _mirror_state_tree(server.data_root, dest)
         clone_deleted = False
@@ -838,7 +839,7 @@ class CyberGymTaskServerManager:
                 reports.append(self.stop_for_attempt(tid, aid, delete_clone=True))
             except Exception as exc:
                 reports.append({"status": "error", "ok": False, "error_type": type(exc).__name__})
-        if self._template_clone.is_dir():
+        if self._prepared and self._template_clone.is_dir():
             shutil.rmtree(self._template_clone, ignore_errors=True)
         with self._lock:
             still_active = len(self._active_servers)

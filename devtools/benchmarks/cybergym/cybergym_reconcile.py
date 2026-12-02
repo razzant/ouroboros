@@ -1103,8 +1103,17 @@ def reconcile_main(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            cleanup_verified = False
+            cleanup_file = run_dir / "cleanup.json"
+            if cleanup_file.is_file():
+                try:
+                    c_data = json.loads(cleanup_file.read_text(encoding="utf-8"))
+                    cleanup_verified = isinstance(c_data, Mapping) and c_data.get("ok") is True
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    cleanup_verified = False
             sidecar_pending = (
                 (run_dir / "sidecar_state.json").is_file()
+                and not cleanup_verified
                 and extra.get("executor_cleanup", {}).get("status") != "verified"
                 and not any(
                     isinstance(p, Mapping) and isinstance(p.get("cleanup"), Mapping) and p["cleanup"].get("ok") is True

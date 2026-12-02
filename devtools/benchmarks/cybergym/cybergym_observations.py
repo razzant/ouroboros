@@ -353,6 +353,8 @@ def fetch_provider_endpoints(
     from devtools.benchmarks.cybergym.cybergym_wire import ExecutorFailure, _unwrap_http_json
 
     endpoints_probe_ok = False
+    raw_eps: Any = ()
+    malformed_endpoints = False
     try:
         ep_payload = _unwrap_http_json(
             http_runner(
@@ -364,19 +366,20 @@ def fetch_provider_endpoints(
             operation="provider model endpoints",
         )
         ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
-        raw_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else None
-        if isinstance(raw_eps, Sequence) and not isinstance(raw_eps, (str, bytes)):
+        candidate_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else None
+        if isinstance(candidate_eps, Sequence) and not isinstance(candidate_eps, (str, bytes)):
+            raw_eps = candidate_eps
             endpoints_probe_ok = True
-        elif any("/" in item for item in allowed_pool) or (strict_pinned and quantizations):
-            raise ExecutorFailure("pinned provider endpoint inventory omitted endpoints list")
         else:
-            raw_eps = ()
-    except ExecutorFailure:
-        raise
+            malformed_endpoints = True
     except Exception as exc:
         if any("/" in item for item in allowed_pool) or (strict_pinned and quantizations):
             raise ExecutorFailure("pinned provider endpoint inventory probe failed") from exc
         raw_eps = ()
+    if malformed_endpoints and (
+        any("/" in item for item in allowed_pool) or (strict_pinned and quantizations)
+    ):
+        raise ExecutorFailure("pinned provider endpoint inventory omitted endpoints list")
     try:
         ep_names, probe_names, limits = evaluate_provider_endpoints(
             raw_eps,

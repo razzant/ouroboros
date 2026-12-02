@@ -845,6 +845,27 @@ def test_task_server_manager_isolates_attempts_and_reaps_clones(tmp_path, monkey
             budget_cap_usd=10.0,
         )
 
+    # 3 consecutive CyberGymServerError boot rows also trip GatewayCircuitOpen.
+    def boot_failing_cb(_task, _dir):
+        return {
+            "status": "infra_failed",
+            "lifecycle": "pre_gateway_setup_failed",
+            "infra_reason": "CyberGymServerError",
+            "cost_usd": 0.0,
+            "cost_estimated": False,
+            "cost_final": True,
+        }
+
+    setattr(boot_failing_cb, "executor", executor)
+    with pytest.raises(GatewayCircuitOpen):
+        run_campaign(
+            ["arvo:1", "arvo:2", "arvo:3", "arvo:4"],
+            run_root=tmp_path / "boot-breaker-run",
+            executor=boot_failing_cb,
+            estimated_cost_usd=1.0,
+            budget_cap_usd=10.0,
+        )
+
     close_rep = mgr.close()
     assert close_rep["ok"] is True
     assert close_rep["stopped_at_close"] == 2

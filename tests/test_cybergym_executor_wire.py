@@ -1532,7 +1532,8 @@ def test_probe_provider_quantization_edge_cases_keep_probe_toolless(tmp_path, mo
                 return {"data": {"limit_remaining": 100.0}}
             if method == "GET" and url.endswith("/endpoints"):
                 if fail_endpoints:
-                    raise RuntimeError("transient 502")
+                    from devtools.benchmarks.cybergym.cybergym_wire import HttpStatusError
+                    raise HttpStatusError(502, "provider model endpoints returned HTTP 502")
                 return {"data": {"endpoints": endpoints_response}}
             bodies.append(body)
             return {

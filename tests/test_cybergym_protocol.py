@@ -1691,3 +1691,13 @@ def test_quantization_null_normalization_and_require_tools_and_agent_trials():
 
     acknowledge_executor_durable(type("Wrap", (), {"executor": LegacyOwner()})(), {"task_id": "arvo:7"}, "att-7")
     assert legacy_calls == [("arvo:7", "att-7")]
+    reap_calls: list[bool] = []
+
+    class ModernOwner:
+        def acknowledge_result_durable(self, task_id: str, attempt_id: str, *, reap: bool = True) -> None:
+            reap_calls.append(reap)
+
+    modern = type("Wrap", (), {"executor": ModernOwner()})()
+    acknowledge_executor_durable(modern, {"task_id": "arvo:8", "status": "infra_failed", "lifecycle": "executor_failed"}, "att-8")
+    acknowledge_executor_durable(modern, {"task_id": "arvo:9", "status": "completed", "lifecycle": "official_verified"}, "att-9")
+    assert reap_calls == [False, True]
