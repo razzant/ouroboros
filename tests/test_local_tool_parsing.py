@@ -1207,6 +1207,28 @@ def test_qwen_words_keep_a_literal_think_example_and_a_call_cut_short_reasoning_
         assert (_calls(parsed), parsed["content"], parsed["reasoning"]) == ([("get_time", {})], None, "plan it")
 
 
+@pytest.mark.parametrize("call", [GCALL, QCALL], ids=["gemma", "qwen"])
+def test_a_request_that_forbids_tools_gets_its_text_whole(tmp_path, monkeypatch, call):
+    """``tool_choice`` none with tools in the catalog: the reply is text, as llama.cpp reads it (b12421 gemma4.cpp:354)."""
+    from ouroboros import llm_local, local_model, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+
+    sent = []
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=lambda: {}))
+    monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=lambda **payload: sent.append(payload) or SimpleNamespace(model_dump=lambda: {
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": call}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))))
+    for choice, calls in (("none", []), ("auto", [("get_time", {})])):
+        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="tool-choice")):
+            message, _usage = client.chat(messages=[{"role": "user", "content": "Give the notation."}], model="local",
+                                          use_local=True, tools=[_tool("get_time")], tool_choice=choice, max_tokens=64)
+        assert (sent[-1]["tool_choice"], _calls(message), message["content"]) == (
+            choice, calls, call if choice == "none" else None)
+
+
 @pytest.mark.parametrize("reply", [
     "<channel|> " * 32000,  # a looping small model's stray closers
     "Answer" + "<channel|>" * 32000,

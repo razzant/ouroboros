@@ -401,7 +401,8 @@ class _LocalLaneMixin:
         rows = candidate.get("messages") or [{}]
         switch = ((candidate.get("extra_body") or {}).get("chat_template_kwargs") or {}).get("enable_thinking")
         thought_open = isinstance(rows[-1], dict) and rows[-1].get("role") == "tool" and switch is True
-        if not msg.get("tool_calls") and msg.get("content") and clean_tools:
+        # A request that forbids tools (``tool_choice`` none, as llama.cpp's parsers take it) gets its text whole.
+        if not msg.get("tool_calls") and msg.get("content") and clean_tools and candidate.get("tool_choice") != "none":
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
             allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
