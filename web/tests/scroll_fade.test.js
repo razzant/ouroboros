@@ -204,6 +204,26 @@ test('keyboard focus clears the fade, while pointer focus and focus handed back 
     assert.equal(f.scroller.scrollTop, 188, 'the row clears the 32px top fade before focus is visible');
 });
 
+// Files' Hidden files switch ends a phone's row of actions: its input stands clear while its words run under the end
+// fade, so the keyboard's focus brings the whole label clear (N1, A5 of the C-6 reviews), in any strip.
+test('keyboard focus on a labelled control brings its words clear with it; a label around the strip is not the strip\'s', () => {
+    const f = fixture();
+    readStyle(f.scroller, { '--scroll-fade-inline-edge': '16px' }, { overflowX: 'auto' });
+    f.scroller.getBoundingClientRect = () => ({ left: 0, right: 300 });
+    let label = { getBoundingClientRect: () => ({ left: 240, right: 360 }) };
+    const input = { getBoundingClientRect: () => ({ left: 240, right: 280 }), matches: selector => selector === ':focus-visible',
+        closest: selector => (selector === 'label' ? label : null) };
+    f.scroller.contains = (node) => node === input || node === label || node === f.scroller;
+    bindScrollFade(f.scroller, { axis: 'x' });
+    f.listeners.get('focusin')({ target: input });
+    assert.equal(f.scroller.scrollLeft, 76, 'the words end where the 16px end fade starts, not only the input');
+    f.scroller.scrollLeft = 0;
+    label = { getBoundingClientRect: () => ({ left: -20, right: 400 }) };  // a label that holds the whole strip
+    f.scroller.contains = (node) => node === input || node === f.scroller;
+    f.listeners.get('focusin')({ target: input });
+    assert.equal(f.scroller.scrollLeft, 0, 'the input already stands clear; nothing outside the strip is revealed');
+});
+
 test('keyboard focus handed back to the row it left stays where it stood; a row that moved meanwhile comes clear', () => {
     const f = fixture();
     readStyle(f.scroller, { '--scroll-fade-edge': '32px' });

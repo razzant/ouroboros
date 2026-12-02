@@ -795,6 +795,19 @@ PHONE_ROWS = """() => {
 PRESSABLE = """(el) => { el.scrollIntoView({block: 'nearest', inline: 'nearest'}); const r = el.getBoundingClientRect();
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     return r.width > 0 && r.left >= 0 && r.right <= innerWidth && (hit === el || el.contains(hit)); }"""
+# The part of a sideways strip no fade covers, [left, right] on the screen: its box less each live edge's depth (ui.css
+# .scroll-fade-x: the inline edge, at most a third of the box), the start on the right when it reads right to left.
+CLEAR_PART = """(strip) => { const box = strip.getBoundingClientRect(), style = getComputedStyle(strip);
+    const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-inline-edge')) || 0,
+        box.width * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
+    const [start, end] = ['data-scroll-start', 'data-scroll-end'].map((name) => (strip.hasAttribute(name) ? depth : 0));
+    return style.direction === 'rtl' ? [box.left + end, box.right - start] : [box.left + start, box.right - end]; }"""
+# Hidden files' words in the header's row against the part of the row no fade covers, and where the focus is.
+SWITCH_WORDS = """() => { const row = document.querySelector('#page-files .app-page-toolbar');
+    const words = document.querySelector('#files-hidden').closest('label').lastElementChild.getBoundingClientRect();
+    const [left, right] = (""" + CLEAR_PART + """)(row);
+    return {focus: document.activeElement?.id || null, words: [words.left, words.right], clear: [left, right],
+            whole: words.width > 0 && words.left >= left - 0.5 && words.right <= right + 0.5}; }"""
 
 
 def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
@@ -827,6 +840,15 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     # too) takes a press.
     assert page.locator("#page-files .files-band .ui-search > svg").evaluate(PRESSABLE), "a press on the magnifier is the filter's"
     _capture(page, f"files-{engine}-phone-two-rows")
+
+    # The keyboard: Tab from Refresh reaches Hidden files with its words, whole and clear of the row's end fade where
+    # the row rests after the focus (scroll_fade.js brings a focused control's label clear), nothing scrolled first.
+    page.locator("#files-refresh").focus()
+    page.keyboard.press("Tab" if engine == "chromium" else "Alt+Tab")  # WebKit's Tab alone reaches only fields
+    page.evaluate(FRAMES)
+    seen = page.evaluate(SWITCH_WORDS)
+    assert seen["focus"] == "files-hidden" and seen["whole"], seen
+    page.evaluate("() => { document.activeElement.blur(); document.querySelector('#page-files .app-page-toolbar').scrollLeft = 0; }")
 
     # A sideways swipe on either strip is the strip's own: the drawer's swipe leaves what declares it
     # (drawer_drag.js SIDEWAYS_SELECTOR). With a real finger (CDP touch, Chromium) dragging the row back towards its

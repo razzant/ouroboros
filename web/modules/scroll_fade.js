@@ -136,6 +136,9 @@ export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
         left = null;
         if (row && row !== scroller && !unmoved && !isRestoringFocus(row)
             && row.matches?.(':focus-visible') && scroller.contains?.(row)) {
+            // A labelled control (a switch and its words) comes clear with its label, then the control itself.
+            const label = row.closest?.('label');
+            if (label && label !== scroller && scroller.contains(label)) revealPastFade(scroller, label, { axis });
             revealPastFade(scroller, row, { axis });
         }
         schedule();
