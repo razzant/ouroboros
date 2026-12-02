@@ -76,7 +76,7 @@ export function openConfirmDialog({
         const backdrop = document.createElement('div');
         backdrop.className = 'ui-modal-backdrop confirm-dialog-backdrop';
         backdrop.innerHTML = `
-            <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
+            <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : !details && !input ? ' is-simple' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
                 <div class="ui-modal-head">
                     <h3 id="confirm-dialog-title">${titleParams ? '' : escapeHtml(title || 'Confirm action')}</h3>
                 </div>

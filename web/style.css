@@ -8357,6 +8357,12 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .confirm-dialog {
     max-width: 520px;
 }
+/* A simple question (a title, its words, its answers: confirm_dialog.js .is-simple) is as tall as what it says: a long
+   name in its title never takes the height of the sentence under it. A window shorter than the question scrolls the
+   veil, as for any dialog taller than the window (ui.css .ui-modal-backdrop). */
+.confirm-dialog.is-simple {
+    max-height: none;
+}
 
 .confirm-dialog .ui-modal-body p {
     margin: 0;

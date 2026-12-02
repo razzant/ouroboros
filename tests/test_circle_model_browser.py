@@ -585,3 +585,41 @@ def test_telegram_shows_back_over_a_place_sheet_opened_from_circles_and_each_pre
     last = page.evaluate(_TELEGRAM)
     assert not last["sheet"] and last["back"] is False and last["host"] == "close" and writes == [], (
         "the next press closes the sheet; Telegram shows Close again", last, writes)
+
+
+# What a long name leaves the question under it: the body's height against its words, the sentence's own height, and
+# whether a press at a part's centre (once scrolled into view, as a person scrolls the veil) reaches it.
+_READ = """() => { const q = document.querySelector('.confirm-dialog'), body = q.querySelector('.ui-modal-body');
+    const sentence = q.querySelector('[data-confirm-body]');
+    return { title: q.querySelector('h3').textContent.length, body: body.clientHeight, whole: body.scrollHeight,
+        sentence: sentence.getBoundingClientRect().height, box: Math.round(q.getBoundingClientRect().height), window: innerHeight }; }"""
+_REACHED = """(selector) => { const el = document.querySelector(`.confirm-dialog ${selector}`), r = el.getBoundingClientRect();
+    const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return Boolean(at && el.contains(at)); }"""
+# A wide-script name of 160 characters (a group chat named in Chinese: "Northern studio planning: partners, suppliers
+# and the weekly review of every site's open orders, deliveries and invoices", said again).
+LONG_NAME = "北方工作室规划：合作伙伴、供应商以及每周审查所有站点的未结订单、交付和发票。北方工作室规划：合作伙伴、供应商以及每周审查所有站点的未结订单、交付和发票。北方工作室规划：合作伙伴、供应商以及每周审查所有站点的未结订单、交付和发票。北方工作室规划：合作伙伴、供应商以及每周审查所有站点的未结订单、交付和发票。北方工作室规划："
+
+
+@pytest.mark.parametrize("viewport", [{"width": 844, "height": 235}, {"width": 422, "height": 195}], ids=["landscape", "zoomed"])
+def test_a_long_name_never_takes_the_height_of_what_disconnect_does(spa_ui, viewport):
+    """A place's long name in Disconnect's title (owner decision 27.11.2026, #4373 item 2; review A3) wraps over several
+    lines in a short landscape window (and at a larger interface size). The question grows to its words and the veil
+    scrolls: the sentence that says what stops and what stays keeps its whole height, and each answer and the sentence,
+    scrolled into view, take a press at their centre. The capped box gave that sentence a scrollport of no height."""
+    page = _open_circles(spa_ui, [], viewport)
+    raw = _place("design", LONG_NAME, "team", "", {"value": "", "layer": "consciousness"}, revision=5)
+    assert page.evaluate(_OPEN_SHEET, raw) == 1
+    page.click('dialog[open].place-sheet [data-place-act="disconnect"]')
+    page.wait_for_selector(".confirm-dialog", timeout=10_000)
+    read = page.evaluate(_READ)
+    facts(f"long-{spa_ui['engine']}-{viewport['width']}", read)
+    shot(page, f"long-{spa_ui['engine']}-{viewport['width']}")
+    assert read["title"] > 160, ("a long title", read)
+    assert read["body"] >= read["whole"] - 1 and read["sentence"] >= 16, ("the sentence keeps its whole height", read)
+    assert read["box"] > read["window"], ("the question grows past the short window, and the veil scrolls", read)
+    for part in ("[data-confirm-body]", "[data-confirm-cancel]", "[data-confirm-ok]"):
+        page.locator(f".confirm-dialog {part}").scroll_into_view_if_needed()
+        assert page.evaluate(_REACHED, part), (part, "reached once scrolled into view")
+    page.click(".confirm-dialog [data-confirm-cancel]")
+    page.wait_for_selector(".confirm-dialog", state="detached", timeout=10_000)
+    assert page.evaluate("() => window.__deletes") == []
