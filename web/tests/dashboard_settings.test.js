@@ -1173,7 +1173,10 @@ function costsInDashboard(t, { twoPanes = false, ws = undefined } = {}) {
     const dashboard = initDashboard({ state, ws, layers: { push: (layer) => layers.set(layer.id, layer), remove: (id) => layers.delete(id) } });
     const panes = dashboard.page.querySelector('.dashboard-panels');
     panes.getClientRects = () => (twoPanes || dashboard.page.dataset.sectionView === 'page' ? [{ width: 390 }] : []);
-    const costs = initCosts({ mount: dashboard.page.querySelector('#dashboard-panel-costs'), state, ws, openSettings() {}, openDashboardTab() {} });
+    // Its Refresh goes to the band as app.js hands it over; a browser reflects the hook's dataset into the attribute the
+    // band reads, which the stub does not, so the hand-over writes it too.
+    const setControls = (tab, node) => { node.setAttribute('data-dashboard-controls', tab); dashboard.setControls(tab, node); };
+    const costs = initCosts({ mount: dashboard.page.querySelector('#dashboard-panel-costs'), state, ws, openSettings() {}, openDashboardTab() {}, setControls });
     dashboard.page.querySelector('#page-costs').getClientRects = () => (state.dashboardActiveSubtab === 'costs' ? panes.getClientRects() : []);
     const list = dashboard.page.querySelector('.dashboard-tabs');
     const open = () => list.fire('click', { target: list.querySelector('[data-dashboard-tab="costs"]') });
@@ -1371,7 +1374,7 @@ test('Costs ends every read it has out when one column’s Back hides it, so no 
     assert.deepEqual(ended(first), [true, true, true, true], 'Back ends every one of them, not the subscriptions alone');
     first[0].resolve(totalsBody(11)); first[1].resolve(periodBody('late/first')); first[2].resolve(allowanceBody(1)); first[3].resolve(passive());
     await settle();
-    assert.deepEqual(painted(), ['Loading…', 'Reading…', '', []], 'a page that was left paints no answer that comes after');
+    assert.deepEqual(painted(), ['Reading…', 'Reading…', '', []], 'a page that was left paints no answer that comes after');
     // A second showing, ended by Back, and a third: whatever the earlier one answers, however late, the third's stands.
     await open();
     await settle();
@@ -1403,6 +1406,33 @@ test('Costs reads each of its reads at once when two columns show it, and its vi
     await dashboard.page.querySelector('#btn-refresh-costs').fire('click');
     await settle();
     assert.deepEqual(asked(calls.slice(base)), [2, 2, 1, 2, 2], 'Refresh asks again for the totals, the 24 hours, the allowance and the subscriptions; the limits are not its');
+    dashboard.destroy();
+});
+
+test('Costs’ Refresh stands in the band’s page column as a word, only while Costs is the page; a card keeps only its own door', async (t) => {
+    // Owner 27.11.2026 (#4373 item 3): the action for the whole page is apart from the way to one figure's page.
+    const { dashboard, calls } = costsInDashboard(t, { twoPanes: true });
+    const header = dashboard.page.querySelector('.app-page-header');
+    const refresh = header.querySelector('#btn-refresh-costs');
+    assert.equal(refresh?.parentElement, header.querySelector('.section-lead-page'), 'the page column of the band holds Refresh (dashboard.js setControls)');
+    assert.deepEqual(['btn', 'btn-default', 'costs-refresh', 'btn-sm'].map((name) => refresh.classList.contains(name)), [true, true, true, false],
+        'the header\'s button, as Logs\' Clear, never the small one (the classes in any order)');
+    assert.deepEqual([refresh.textContent, refresh.getAttribute('aria-label'), refresh.dataset.dashboardControls], ['Refresh', null, 'costs'],
+        'a visible word, the band\'s control of Costs');
+    const body = dashboard.page.querySelector('#page-costs');
+    assert.equal(body.querySelector('#btn-refresh-costs'), null, 'the tab body holds no Refresh of its own');
+    assert.deepEqual(body.querySelectorAll('.costs-meter-head').flatMap((head) => head.querySelectorAll('button')).map((button) => button.getAttribute('aria-label')), ['Open Consciousness'],
+        'a meter\'s head keeps only the door to its own figure\'s page');
+    assert.deepEqual([refresh.hidden, header.hasAttribute('data-controls')], [true, false], 'another page is open: no Refresh of Costs in its band');
+    dashboard.activateTab('costs');
+    await settle();
+    assert.deepEqual([refresh.hidden, header.hasAttribute('data-controls')], [false, true], 'Costs is the page: its Refresh shows');
+    const base = calls.length;
+    await refresh.fire('click');
+    await settle();
+    assert.deepEqual(asked(calls.slice(base)), [1, 1, 0, 1, 1], 'the press reads the page again from the band');
+    dashboard.activateTab('activity');
+    assert.deepEqual([refresh.hidden, header.hasAttribute('data-controls')], [true, false], 'another page without controls: none in the band');
     dashboard.destroy();
 });
 
@@ -1560,7 +1590,8 @@ test('Costs gives back what it took when its owner destroys it: its socket, its 
 
 test('the app that mounts Costs destroys it with its other pages when the window goes', () => {
     const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\) \}\);/.test(app), 'the owner keeps what initCosts answers');
+    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls \}\);/.test(app),
+        'the owner keeps what initCosts answers, and hands it the band as it hands Logs');
     assert.ok(/costs\.destroy\(\);/.test(app.slice(app.indexOf("window.addEventListener('pagehide'"))), 'and gives it back where the other pages are');
 });
 
