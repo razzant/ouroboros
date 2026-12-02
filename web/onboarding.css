@@ -1585,9 +1585,11 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
 .skills-starter-bulk { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); white-space: nowrap; }
 /* Under a finger Tick all and Untick all are targets of their own, the touch minimum each way, so a long translation
    that wraps the pair leaves no reach over its neighbour; Change and Hide, words inside a line, keep the line and take
-   the shared reach (.ui-hit-area). */
+   the shared reach (.ui-hit-area). That reach stands about 14px past the line, so How they install's sentence keeps
+   the part its grid's gap does not hold below it: the reach never lies over the choices under it. */
 @media (pointer: coarse) {
   .skills-starter-bulk button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
+  .skills-starter-trust > p { padding-block-end: var(--space-2); }
 }
 /* The groups flow down two columns where each keeps 400px (a row's words on about one line), else one: a list read
    down, each group whole in its column. */

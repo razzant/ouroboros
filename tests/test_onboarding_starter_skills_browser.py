@@ -376,6 +376,59 @@ def test_setup_stands_on_the_room_and_a_finger_reaches_every_text_command(starte
             assert max(command['box'][1], command['reach'][1]) < minimum, (command, minimum)
 
 
+# A trust choice's point just inside its top edge, on its flat top, as near Hide as the choice reaches: where Hide's
+# reach under a finger would first lie over it. Hide stays centred so the choices under it are on the screen.
+TRUST_EDGE = """([source, trust]) => { const hide = document.querySelector('[data-starter-trust-toggle]');
+    hide.scrollIntoView({block: 'center'});
+    const h = hide.getBoundingClientRect(), pill = document.querySelector(`[data-starter-trust="${source}"][data-trust="${trust}"]`);
+    const r = pill.getBoundingClientRect(), flat = r.height / 2;
+    return [Math.min(r.right - flat, Math.max(r.left + flat, h.x + h.width / 2)), r.top + 2]; }"""
+TRUST_NOW = """([source, trust]) => ({open: document.querySelector('[data-starter-trust-toggle]')?.getAttribute('aria-expanded'),
+    chosen: document.querySelector(`[data-starter-trust="${source}"][data-trust="${trust}"]`)?.getAttribute('aria-pressed') ?? null})"""
+TRUST_STATES = {'suggested': {}, 'both reviewed': {'ouroboros': 'review'}, 'both trusted': {'ouroboros-community': 'trusted'}}
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+def test_a_finger_on_a_trust_choice_chooses_it_and_the_choices_stay_open(starter_ui, direction):
+    """How they install keeps Change and Hide in its sentence with the shared reach (#4371 item 8, owner 27.11.2026),
+    and that reach never lies over the choices under the sentence: a tap just inside the top of a choice, nearest Hide,
+    chooses it and leaves the choices open, in each trust state (each moves Hide along the sentence), on a small phone,
+    a phone and a tablet held both ways, and once right to left."""
+    ui = starter_ui
+    options = {'viewport': {'width': 820, 'height': 1180}, 'has_touch': True}
+    if ui['engine'] == 'chromium':
+        options['is_mobile'] = True
+    ui['page'] = ui['new_page'](**options)
+    page = _skills_step(ui, width=820)
+    page.wait_for_selector('[data-starter-skill]')
+    _settled(page)
+    if direction == 'rtl':
+        page.evaluate("document.documentElement.dir = 'rtl'")
+    toggle = page.locator('[data-starter-trust-toggle]')
+    toggle.click()
+    sizes = [(820, 1180)] if direction == 'rtl' else [(320, 568), (390, 844), (844, 390), (820, 1180), (1180, 820)]
+    missed = []
+    for width, height in sizes:
+        page.set_viewport_size({'width': width, 'height': height})
+        for state, chosen in TRUST_STATES.items():
+            wanted = {'ouroboros': 'trusted', 'ouroboros-community': 'review', **chosen}
+            for source in wanted:
+                for row, trust in wanted.items():  # the state, chosen at the choices' centres
+                    if toggle.get_attribute('aria-expanded') != 'true':
+                        toggle.click()
+                    if page.evaluate(TRUST_NOW, [row, trust])['chosen'] != 'true':
+                        page.locator(f'[data-starter-trust="{row}"][data-trust="{trust}"]').click()
+                other = 'review' if wanted[source] == 'trusted' else 'trusted'
+                x, y = page.evaluate(TRUST_EDGE, [source, other])
+                page.touchscreen.tap(x, y)
+                page.evaluate("() => new Promise((done) => requestAnimationFrame(() => done()))")
+                if page.evaluate(TRUST_NOW, [source, other]) != {'open': 'true', 'chosen': 'true'}:
+                    missed.append((width, height, state, source, other, page.evaluate(TRUST_NOW, [source, other])))
+        if (width, height) == (820, 1180):
+            capture(page, f"setup-trust-tap-{ui['engine']}-{direction}")
+    assert not missed, missed
+
+
 def test_the_step_still_polls_after_five_minutes_in_earlier_setup(starter_ui):
     ui = starter_ui
     page = ui['page']
