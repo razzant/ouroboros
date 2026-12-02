@@ -22,7 +22,8 @@ adopts no turn state, runs no tool call, and is replaced by a NEW operation
 that names no account, so the engine's own ranking decides where every redo
 lands. Some rounds are refused outright instead: a pin names ONE account, an
 already admitted candidate is bound to exact bytes a redo would change, and a
-caller with no time or no send left cannot pay for another ask. When no redo is
+caller with no time or no send left cannot pay for another ask. A strict
+single-send round spent its send on the mismatched answer. When no redo is
 left, the typed `model_substituted` refusal reaches the caller, whose
 configured fallback chain owns what happens next.
 
@@ -344,11 +345,15 @@ class SubstitutionBudget:
         re-asked raises instead, so the other model's answer never becomes the
         caller's — whatever the reason the redo is unavailable.
         """
+        from ouroboros.transport_custody import single_physical_send_active
+
         fact = substitution_fact(result)
         if fact is None:
             return False
         reason = _redo_allowed(invocation.payload) or (
             "" if self.used < self.redos else "redos_exhausted")
+        if not reason and single_physical_send_active():
+            reason = "send_budget_spent"
         self.used += 1
         account = str((result.get("route") or {}).get("credentialProfileId") or "")
         self.discarded.append({**fact, "account": account, "disposition": reason or "redo"})

@@ -10,6 +10,8 @@ export const SERVER_CASES = SERVER.cases;
 export const SERVER_REASONS = SERVER.reasons;
 // One saved sleep per kind the server says, as its `sleeping` reason (`wake` and English sentence).
 export const SERVER_SLEEPS = SERVER.sleeps;
+// Every typed refusal sentence of Turn into project, by reason code (project_placement.NAMING_REFUSALS).
+export const SERVER_NAMING_REFUSALS = SERVER.naming_refusals;
 
 /** The mark the server names for an activity (gateway/work_status.mark_of; the server cases pin it): something that
  *  executes (`live`) or work observed running moves even in an incomplete read, a run nobody can confirm while nothing

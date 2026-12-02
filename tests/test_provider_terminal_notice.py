@@ -26,7 +26,7 @@ RAW = "Exact model source: λ\n\nA useful intermediate result."
 
 def _terminal(tmp_path, *, current, task_id="parent1"):
     usage = {"_last_llm_error_kind": "provider_outcome_unknown",
-             loop_llm_call.TRANSPORT_DEATHS_KEY: {"round_id": "round", "count": 1,
+             loop_llm_call.RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "round", "count": 1,
                                                 "error_kind": "provider_outcome_unknown"}}
     _loop, registry, ctx, trace = _forced_test_context(tmp_path, usage=usage)
     ctx.task_id = registry._ctx.task_id = task_id
@@ -305,21 +305,26 @@ def test_mismatch_round_never_calls_the_one_argument_tool_context_emitter(tmp_pa
 
 def test_body_error_diagnostic_is_masked_before_terminal_publication(tmp_path, monkeypatch):
     from ouroboros.utils import sanitize_tool_result_for_log
-    from tests.test_transport_death_retry import _ScriptedLLM, _death, _primary_call
+    from tests.test_transport_death_retry import _ScriptedLLM, _primary_call
 
     secret = "synthetic_notice_canary_" + "x" * 32
     body = "Request failed for api_key=" + secret
     assert secret not in sanitize_tool_result_for_log(body)
     usage = {}
-    llm = _ScriptedLLM(_death, ({"content": "", "tool_calls": []}, {
+    llm = _ScriptedLLM(({"content": "", "tool_calls": []}, {
         "cost": 0.0, "provider_error": {"kind": "provider_error", "code": "401", "message": body},
     }))
     monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_k: True)
     message, _ = _primary_call(llm, tmp_path / "logs", usage)
-    assert message is None and llm.calls == 2
+    assert message is None and llm.calls == 1
+    # Exercise terminal composition after a lost dispatch, without buying a recap.
+    usage["_pending_transport_outcome"] = {"physical_attempt_id": "pa-notice", "outcome": "unknown"}
     _, registry, ctx, trace = _forced_test_context(tmp_path, usage=usage)
+    forced_calls = []
+    ctx.llm = SimpleNamespace(chat=lambda **kw: forced_calls.append(kw) or (None, {}))
     loop._replace_delivery_candidate(registry, ctx, trace, RAW, control="replace")
     text, usage, trace = loop._handle_provider_unavailable(ctx, error_kind=usage["_last_llm_error_kind"])
+    assert forced_calls == []
     notices = []
     assert send_provider_death_notice(SimpleNamespace(send_with_budget=lambda *a, **k: notices.append(
         a[1] + "\n" + k["progress_meta"]["notice"]["details"])), 7, "parent1", usage)  # the words and their details

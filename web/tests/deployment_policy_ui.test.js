@@ -104,6 +104,16 @@ test('a row a deployment bounds offers only what is allowed and says whose limit
     assert.equal(rowById('OUROBOROS_SAFETY_MODE').control.options.length, 3);
 });
 
+test('Permissions names both levels for new work and their independent sources', () => {
+    const policy = { supervisor: { current_process: 'full', next_task: 'light', source: 'environment' },
+        consciousness_supervisor: { current_process: 'light', next_task: 'full', source: 'saved' } };
+    const rows = policyRows(policy);
+    const words = (id, value) => rows[id].control.options.find((option) => option.value === value).note;
+    assert.match(words('OUROBOROS_SAFETY_MODE', 'light'), / From the launch environment\.$/);
+    assert.match(words('OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'full'), / Saved in Settings\.$/);
+    assert.doesNotMatch(words('OUROBOROS_SAFETY_MODE', 'full'), /From the launch environment/);
+});
+
 test('a managed Supervisor slot is shown, never collected: the raw choice stays the server’s to keep', () => {
     const settings = { OUROBOROS_MODEL: 'claudexor::codex=gpt-test', OUROBOROS_MODEL_SAFETY: 'anthropic@safety::checker',
         OUROBOROS_MODEL_ACCOUNTS: { main: 'mine', safety: 'organization' } };

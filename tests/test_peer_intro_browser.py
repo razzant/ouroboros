@@ -16,12 +16,13 @@ import pathlib
 import re
 import shutil
 import urllib.request
+from urllib.parse import urlsplit
 
 import pytest
 
 from tests.test_effort_range_browser import _launch
 from tests.peer_intro_servers import SSH_ALIAS as _E2E_SSH_ALIAS, fake_ssh_peer_env  # noqa: F401 - pytest fixture import
-from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
+from tests.test_ui_smoke_playwright import _wait_supervisor_ready, direct_server_with_data  # noqa: F401 - pytest fixture import
 
 import ouroboros.peer_channel as _peer_channel
 import ouroboros.peer_links as _peer_links
@@ -108,6 +109,17 @@ def _maybe_shot(page, name: str) -> None:
         out = pathlib.Path(shot_dir)
         out.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(out / f"{name}.png"), full_page=False)
+
+
+def _new_browser_context(pw, **kwargs):
+    """An explicit shared context: its pages are real tabs, never unrelated one-page contexts."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        browser = pw.chromium.launch(headless=True)
+    except PlaywrightError as exc:
+        pytest.skip(f"chromium is not installed: {exc}")
+    return browser, browser.new_context(**kwargs)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -791,7 +803,7 @@ def test_ssh_lost_write_reply_reopens_only_the_known_observation(direct_server_w
                 expect(sheet).to_contain_text("Link removed here", timeout=5_000)
                 expect(sheet).to_contain_text("Check Circles on box-dev")
                 expect(sheet).not_to_contain_text("but not on box-dev")
-                assert writes == [("POST", {"revoke_remote": True})]
+                assert writes == [("POST", {"revoke_remote": True, "expect_pending": True})]
 
             _maybe_shot(page, f"intro-lost-{write}-{engine}-{theme}-{width}")
             assert page.evaluate("document.documentElement.scrollWidth - window.innerWidth") <= 0
@@ -823,7 +835,8 @@ def test_the_real_servers_pairing_route_carries_remote_may_start_end_to_end(
         with urllib.request.urlopen(server["url"] + "/api/places", timeout=5) as response:
             assert response.status == 200 and json.load(response)["places"] == []
     with sync_playwright() as pw:
-        browser, page = _launch(pw, "chromium", viewport={"width": 1100, "height": 780})
+        browser, context = _new_browser_context(pw, viewport={"width": 1100, "height": 780})
+        page = context.new_page()
         page.set_default_timeout(8_000)
         errors: list = []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -878,6 +891,31 @@ def test_the_real_servers_pairing_route_carries_remote_may_start_end_to_end(
             expect(match).to_be_enabled()
             print("PAIRING_CODES both_match=true fresh_remote_read=true", flush=True)
             _maybe_shot(page, "peer-intro-real-codes")
+
+            # A second real tab reached Resume on the same pending link with different terms. It must reobserve that
+            # link before offering anything, rather than acting on the pending snapshot it drew.
+            stale = context.new_page()
+            stale.set_default_timeout(8_000)
+            stale.on("pageerror", lambda error: errors.append(str(error)))
+            stale.goto(url + "/#circles")
+            stale.wait_for_selector("[data-own-block]", timeout=15_000)
+            stale.locator('[data-own-block] [data-own-act="introduce"]').click()
+            stale.locator("[data-intro-name]").fill("Velm")
+            stale.locator("[data-intro-ssh]").fill(_E2E_SSH_ALIAS)
+            stale.get_by_role("group", name="Who can log in to Velm’s computer?").get_by_role(
+                "button", name="Only me").click()
+            with stale.expect_response(lambda r: r.request.method == "POST"
+                                           and r.url.endswith("/api/peer-links/connect-ssh"), timeout=75_000) as refused:
+                stale.locator("[data-intro-go]").click()
+            assert refused.value.status == 409, refused.value.text()
+            refusal = refused.value.json()
+            assert refusal["refusal_code"] == "link_already_pending" and refusal["link_id"] == link_id, refusal
+            resume = stale.locator(".peer-intro [data-intro-resume]")
+            expect(resume).to_be_enabled()
+            pending_read = stale.request.get(f"{url}/api/peer-links/{link_id}", timeout=8_000)
+            pending = pending_read.json()["link"]
+            assert pending["code_check"] == "pending" and pending["ssh_pending_step"] == "", pending
+
             with page.expect_response(lambda r: r.request.method == "POST"
                                       and r.url.endswith(f"/{link_id}/confirm"), timeout=55_000) as confirmed:
                 match.click()
@@ -887,6 +925,16 @@ def test_the_real_servers_pairing_route_carries_remote_may_start_end_to_end(
             expect(sheet).to_have_count(0)
             expect(row).to_have_attribute("data-state", "active")
             _maybe_shot(page, "peer-intro-real-confirmed")
+
+            observed: list[tuple[str, str]] = []
+            stale.on("request", lambda r: observed.append((r.method, urlsplit(r.url).path)))
+            resume.click()
+            expect(stale.locator(".peer-intro")).to_have_count(0)
+            assert ("GET", f"/api/peer-links/{link_id}") in observed, observed
+            assert not any(method == "POST" and path.endswith(("/confirm", "/revoke"))
+                           for method, path in observed), observed
+            expect(stale.locator(f'[data-own-row="{served["place_id"]}"]')).to_have_attribute("data-state", "active")
+            _maybe_shot(stale, "introduction-stale-resume")
 
             for server, may_start, role in ((here, False, "opener"), (there, True, "receiver")):
                 response = page.request.get(server["url"] + "/api/places", timeout=8_000)
@@ -909,5 +957,101 @@ def test_the_real_servers_pairing_route_carries_remote_may_start_end_to_end(
             calls = [json.loads(line)["kind"] for line in ssh_log.read_text(encoding="utf-8").splitlines()]
             print(f"PAIRING_DIAGNOSTICS fake_ssh_calls={calls!r} pageerrors={errors!r}", flush=True)
             raise
+        finally:
+            browser.close()
+
+
+def _switch(root, source):
+    """Bind only the four state paths for one disposable opener's switch write; never initialize global state."""
+    from supervisor import state
+
+    previous = state.DRIVE_ROOT, state.STATE_PATH, state.STATE_LAST_GOOD_PATH, state.STATE_LOCK_PATH
+    try:
+        state.DRIVE_ROOT = root
+        state.STATE_PATH = root / "state" / "state.json"
+        state.STATE_LAST_GOOD_PATH = root / "state" / "state.last_good.json"
+        state.STATE_LOCK_PATH = root / "locks" / "state.lock"
+        state.update_state(lambda doc: doc.update(
+            bg_consciousness_enabled=False, bg_consciousness_stop_source=source,
+        ), confirm=("bg_consciousness_enabled", "bg_consciousness_stop_source"))
+    finally:
+        state.DRIVE_ROOT, state.STATE_PATH, state.STATE_LAST_GOOD_PATH, state.STATE_LOCK_PATH = previous
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SSH Unix-socket channel tests are POSIX-only")
+def test_reconnect_paused_channel_not_opened_at_startup(fake_ssh_peer_env):  # noqa: F811
+    """A paused confirmed opener offers Reconnect after its channel never started; Pause itself never changes."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import expect, sync_playwright
+
+    here, _there, _fake, _log = fake_ssh_peer_env
+    url = here["url"]
+    with sync_playwright() as pw:
+        browser, context = _new_browser_context(pw, viewport={"width": 1100, "height": 780})
+        page = context.new_page()
+        page.set_default_timeout(15_000)
+        errors: list = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page.goto(url + "/#circles")
+            page.wait_for_selector("[data-own-block]")
+            page.locator('[data-own-block] [data-own-act="introduce"]').click()
+            page.locator("[data-intro-name]").fill("Velm")
+            page.locator("[data-intro-ssh]").fill(_E2E_SSH_ALIAS)
+            page.get_by_role("button", name="Other people too", exact=True).click()
+            with page.expect_response(lambda r: r.request.method == "POST"
+                                      and r.url.endswith("/api/peer-links/connect-ssh"), timeout=75_000) as sent:
+                page.locator("[data-intro-go]").click()
+            assert sent.value.status == 200, sent.value.text()
+            link = sent.value.json()["link"]
+            link_id, place_id = link["link_id"], link["place_id"]
+            expect(page.locator(".peer-intro [data-intro-match]")).to_be_enabled()
+            with page.expect_response(lambda r: r.request.method == "POST"
+                                      and r.url.endswith(f"/{link_id}/confirm"), timeout=55_000) as confirmed:
+                page.locator("[data-intro-match]").click()
+            assert confirmed.value.status == 200, confirmed.value.text()
+            expect(page.locator(".peer-intro")).to_have_count(0)
+            paused_reply = page.request.post(f"{url}/api/places/{place_id}", data={"state": "paused"})
+            assert paused_reply.status == 200, paused_reply.text()
+            assert paused_reply.json()["place"]["state"] == "paused"
+
+            restarted = here["restart"](place_id, lambda root: _switch(root, "unknown"))
+            url = restarted["url"]
+            _wait_supervisor_ready(url)
+            page.goto(url + "/#circles")
+            page.wait_for_selector("[data-own-block]")
+            places_reply = page.request.get(url + "/api/places")
+            assert places_reply.status == 200, places_reply.text()
+            place, = places_reply.json()["places"]
+            assert place["state"] == "paused" and place["link"]["code_check"] == "confirmed"
+            channel = place["link"]["channel"]
+            assert (channel["state"], channel["reason"]) == ("stopped", "switch_unreadable"), channel
+            row = page.locator(f'[data-own-row="{place_id}"]')
+            if not row.evaluate("node => node.open"):
+                row.locator("summary.own-head").click()
+            expect(row.get_by_text("Channel stopped", exact=True)).to_be_visible()
+            reconnect = row.get_by_role("button", name="Reconnect", exact=True)
+            expect(reconnect).to_be_enabled()
+            _maybe_shot(page, "channel-paused-reconnect-offered")
+
+            _switch(restarted["data_dir"], "owner")
+            mutations: list[tuple[str, str]] = []
+            page.on("request", lambda r: mutations.append((r.method, urlsplit(r.url).path)) if r.method != "GET" else None)
+            with page.expect_response(lambda r: r.request.method == "POST"
+                                      and r.url.endswith(f"/{link_id}/reconnect"), timeout=55_000) as retried:
+                reconnect.click()
+            assert retried.value.status == 200, retried.value.text()
+            assert retried.value.json()["ok"] is True
+            expect(row.get_by_text("Channel open", exact=True)).to_be_visible(timeout=25_000)
+            expect(row).to_have_attribute("data-state", "paused")
+            again_reply = page.request.get(url + "/api/places")
+            assert again_reply.status == 200, again_reply.text()
+            again, = again_reply.json()["places"]
+            assert again["state"] == "paused" and again["revision"] == place["revision"]
+            assert again["link"]["channel"]["state"] == "up"
+            assert not any(path == "/api/places" or path.startswith("/api/places/")
+                           for _method, path in mutations), mutations
+            _maybe_shot(page, "channel-reconnect-place-paused")
+            assert not errors, errors
         finally:
             browser.close()

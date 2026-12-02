@@ -727,7 +727,7 @@ test('SSH channel link fields, intro SSH name, dual codes, refusal messages, and
         const differBtn = { disabled: false, dataset: {}, closest(s) { return s === 'button' ? differBtn : null; }, matches(s) { return s === '[data-intro-differ]'; } };
         clicks.click({ target: differBtn });
         for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
-        assert.deepEqual(revokeCalls, [['link-1', { revokeRemote: true }]]);
+        assert.deepEqual(revokeCalls, [['link-1', { revokeRemote: true, expectPending: true }]]);
         sheet2.close();
     } finally { globalThis.document = savedDoc; }
 

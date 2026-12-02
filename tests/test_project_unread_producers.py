@@ -117,6 +117,23 @@ def test_a_terminal_incident_counts_where_it_is_shown_not_by_its_kind(room, task
         "the root's receipt reaches the feed alone; the child's names its card"
 
 
+@pytest.mark.parametrize("task", [pytest.param(ROOT, id="the-root"), pytest.param(CHILD, id="a-child-its-lineage-lent")])
+def test_a_stop_receipt_is_a_standalone_system_message_whichever_task_it_names(room, task):
+    """A Stop's receipt names its task as its subject (``terminal_delivery``): shown alone, it counts once, a child's too,
+    though the seam lends it the child's lineage (#4549). A child's own words beside it still count nothing."""
+    from supervisor.terminal_delivery import build_unreviewed_salvage_event
+
+    event = build_unreviewed_salvage_event(room.root, {**task, "chat_id": room.chat_id}, task["id"], outcome="cancelled",
+                                           settled_status="cancelled")
+    assert (event["role"], event["system_type"], event["task_id"]) == ("system", "cancel_receipt", task["id"])
+    before = room.revision()
+    delivery._handle_send_message(event, room.host)
+    assert room.revision() - before == 1
+    (live,) = [frame for frame in room.frames if frame.get("type") == "chat"]
+    assert live["system_type"] == "cancel_receipt" and "card_row" not in live
+    assert room.deliver("kid-1", "the child's own words") == 0
+
+
 def test_a_root_provider_death_notice_is_a_standalone_system_message(room):
     from ouroboros.task_finalization import send_provider_death_notice
 

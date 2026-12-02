@@ -41,6 +41,8 @@ function world() {
         closest() { return this; }, matches: () => true, disabled: false, readOnly: false, blur() { doc.activeElement = doc.body; },
     });
     const field = makeField(), otherField = makeField();
+    // An embedded frame: not a field of this page, though one inside it may hold a keyboard.
+    const iframe = Object.assign(new Element(), { closest: () => null, matches: () => false });
     const head = { children: [], appendChild(node) { this.children.push(node); node.parent = this; } };
     const doc = Object.assign(new Target(), {
         head,
@@ -74,6 +76,7 @@ function world() {
         setTimeout: (fn, ms) => { timers.set(++ids, { fn, at: now + ms }); return ids; },
         clearTimeout: (id) => timers.delete(id),
         performance: { now: () => now },
+        getComputedStyle: (el) => el.style || {},
     };
     const prior = Object.fromEntries(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
     for (const [key, value] of Object.entries(globals)) {
@@ -104,7 +107,7 @@ function world() {
         doc.activeElement = on ? field : (relatedTarget || doc.body);
         doc.emit(on ? 'focusin' : 'focusout', { target: field, relatedTarget });
     };
-    return { win, doc, vv, head, field, otherField, frames, timers, frame, run, focus, reads: () => reads, restore };
+    return { win, doc, vv, head, field, otherField, iframe, frames, timers, frame, run, focus, reads: () => reads, restore };
 }
 
 const postBlurReads = (doc) => ['pointerdown', 'touchstart', 'scroll'].reduce((n, type) => n + doc.count(type, true), 0);
@@ -348,13 +351,16 @@ test('shownRoom remeasures the composer and reflows the reading place synchronou
     const w = world();
     try {
         const calls = [];
-        let shortAttr = false;
+        // The room's short mark ('' short by height; composer_fold.js syncShortRoom writes it).
+        let shortAttr = null;
         const page = {
             ownerDocument: w.doc,
             getBoundingClientRect: () => ({ height: 210 }),
             querySelector: () => ({ getBoundingClientRect: () => ({ height: 93 }) }),
-            hasAttribute: () => shortAttr,
-            toggleAttribute: (_name, on) => { shortAttr = on; calls.push(`short:${on}`); },
+            hasAttribute: () => shortAttr !== null,
+            getAttribute: () => shortAttr,
+            setAttribute: (_name, value) => { shortAttr = value; calls.push(`short:${value === '' ? true : value}`); },
+            removeAttribute: () => { shortAttr = null; calls.push('short:false'); },
         };
         const room = {
             page,
@@ -549,6 +555,161 @@ test('paired keyboard negative 2: quick refocus after the keyboard really closed
         assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 236, open: false },
             'refocus after timeout starts a fresh baseline');
 
+        release.dispose();
+    } finally { w.restore(); }
+});
+
+// The device (iOS 26.5, iPhone 17, Safari): a long draft typed in portrait (402x714) with the keyboard up (340), turned
+// to landscape where the shell docks (874 wide) and Done closes the keyboard, turned back: orientationchange still at
+// 874x292, the visual then the layout viewport at 402x714, then WebKit's late visual-viewport resize to 340.
+test('after a rotation a keyboard-short visual viewport with nothing focused is no keyboard; a focused field or frame and a closing keyboard keep it', () => {
+    for (const holder of ['field', 'frame', 'nothing']) {
+        const w = world();
+        try {
+            const size = (width, height, layout) => {
+                w.win.innerWidth = w.vv.width = w.doc.documentElement.clientWidth = width;
+                w.win.innerHeight = w.vv.height = height;
+                w.doc.documentElement.dataset.layout = layout;
+            };
+            size(402, 714, 'stack');
+            const release = bindKeyboardViewport({ shownRoom: () => null });
+            w.focus(true);
+            w.vv.height = 340;
+            w.vv.emit('resize');
+            w.run(300);
+            assert.deepEqual(read(w), { css: ':root{--vvh:340px;--chat-viewport-input-cap:85px}', vvh: 340, cap: 85, open: true });
+            size(874, 292, 'docked');
+            w.win.emit('orientationchange');
+            w.win.emit('resize');
+            w.win.emit('ouro:layout-changed');
+            w.focus(false); // Done in the docked landscape: its path ends every post-blur check
+            w.run(300);
+            assert.deepEqual({ css: read(w).css, open: read(w).open }, { css: ':root{--vvh:100dvh}', open: false });
+            w.win.emit('orientationchange');
+            size(402, 714, 'stack');
+            w.vv.emit('resize');
+            w.win.emit('resize');
+            w.win.emit('ouro:layout-changed');
+            assert.equal(read(w).vvh, 714);
+
+            if (holder === 'field') {
+                // The field taken again: its keyboard rises and the room follows it.
+                w.focus(true);
+                w.vv.height = 340;
+                w.vv.emit('resize');
+                assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 340, open: true }, 'a focused field keeps 340');
+                // Its close in flight still sets the room frame by frame: the settle frames and timer, then the watch.
+                w.focus(false);
+                w.frame();
+                assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 340, open: false }, 'frame 1 of the close');
+                w.vv.height = 520;
+                w.vv.emit('resize');
+                assert.equal(read(w).vvh, 520, 'the closing keyboard during the settle');
+                w.run(300);
+                assert.equal(read(w).vvh, 520);
+                assert.equal(postBlurReads(w.doc), 3);
+                w.vv.height = 430;
+                w.vv.emit('resize');
+                assert.equal(read(w).vvh, 430, 'a close paused while the post-blur watch is up');
+                w.vv.height = 714; // silent restore
+                w.doc.emit('pointerdown');
+                assert.deepEqual({ vvh: read(w).vvh, watch: postBlurReads(w.doc) }, { vvh: 714, watch: 0 });
+            } else if (holder === 'frame') {
+                // An embedded frame's own field holds the keyboard: this page sees the frame focused, never the field.
+                w.doc.activeElement = w.iframe;
+                w.doc.emit('focusin', { target: w.iframe });
+                w.vv.height = 340;
+                w.vv.emit('resize');
+                assert.deepEqual(read(w), { css: ':root{--vvh:340px;--chat-viewport-input-cap:85px}', vvh: 340, cap: 85, open: false },
+                    'a focused frame keeps 340');
+            } else {
+                // Nothing focused and no close in flight: the late 340 is no keyboard, the room keeps the layout height.
+                w.vv.height = 340;
+                w.vv.emit('resize');
+                assert.deepEqual(read(w), { css: ':root{--vvh:714px;--chat-viewport-input-cap:140px}', vvh: 714, cap: 140, open: false },
+                    'nothing focused: the room keeps the layout height');
+                // The field taken again opens the keyboard room as before.
+                w.focus(true);
+                assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 340, open: true });
+            }
+            release.dispose();
+        } finally { w.restore(); }
+    }
+});
+
+test('a sideways drag over a row that scrolls sideways scrolls it; the boundary lock keeps every other one-finger move', () => {
+    const w = world();
+    try {
+        const release = bindKeyboardViewport({ shownRoom: () => null });
+        w.focus(true);
+        w.vv.height = 180;
+        w.vv.emit('resize');
+        assert.equal(read(w).open, true);
+        // A short room's staged files: one row, 900 px of files in 600 px, nothing above it scrolls up or down.
+        const row = { style: { overflowX: 'auto', overflowY: 'hidden', direction: 'ltr' }, parentElement: w.doc.body,
+            scrollWidth: 900, clientWidth: 600, scrollLeft: 0, scrollHeight: 60, clientHeight: 60, scrollTop: 0 };
+        const file = { style: { overflowX: 'visible', overflowY: 'visible' }, parentElement: row,
+            scrollWidth: 280, clientWidth: 280, scrollHeight: 54, clientHeight: 54, scrollTop: 0 };
+        const drag = (target, dx, dy) => {
+            w.doc.emit('touchstart', { target, touches: [{ clientX: 300, clientY: 100 }] });
+            let cancelled = false;
+            w.doc.emit('touchmove', { target, touches: [{ clientX: 300 + dx, clientY: 100 + dy }],
+                preventDefault: () => { cancelled = true; } });
+            return cancelled;
+        };
+        assert.equal(drag(file, -60, 0), false, 'a drag toward the files offscreen scrolls the row');
+        assert.equal(drag(file, -60, 25), false, 'a drag mostly sideways too');
+        assert.equal(drag(file, 60, 0), true, 'nothing lies before the first file: the lock holds');
+        assert.equal(drag(file, -20, 40), true, 'vertical travel keeps the lock: nothing scrolls up or down here');
+        row.scrollLeft = 300;
+        assert.equal(drag(file, -60, 0), true, 'past the last file the lock holds');
+        assert.equal(drag(file, 60, 0), false, 'back toward the first file');
+        // Right to left the row starts at the right: its offscreen files lie to the left, scrollLeft runs negative.
+        Object.assign(row, { scrollLeft: 0 });
+        row.style.direction = 'rtl';
+        assert.equal(drag(file, 60, 0), false, 'right to left, a drag toward the files offscreen scrolls the row');
+        assert.equal(drag(file, -60, 0), true, 'right to left, nothing lies before the first file');
+        row.scrollLeft = -300;
+        assert.equal(drag(file, 60, 0), true, 'right to left, past the last file the lock holds');
+        // A row whose content fits does not scroll sideways: the lock holds.
+        Object.assign(row, { scrollWidth: 600, scrollLeft: 0 });
+        row.style.direction = 'ltr';
+        assert.equal(drag(file, -60, 0), true, 'a row that fits keeps the lock');
+        release.dispose();
+    } finally { w.restore(); }
+});
+
+test('a scroller that starts at its foot takes the vertical drags it can scroll; the lock keeps the rest', () => {
+    const w = world();
+    try {
+        const release = bindKeyboardViewport({ shownRoom: () => null });
+        w.focus(true);
+        w.vv.height = 180;
+        w.vv.emit('resize');
+        assert.equal(read(w).open, true);
+        // A short room's staged reply and files scrolling together above the field's line: 164 px in 120, column-reverse,
+        // so it starts at its foot (scrollTop 0) and runs negative toward the files above.
+        const wrap = { style: { display: 'flex', flexDirection: 'column-reverse', overflowX: 'hidden', overflowY: 'auto' },
+            parentElement: w.doc.body, scrollHeight: 164, clientHeight: 120, scrollTop: 0 };
+        const files = { style: { overflowX: 'auto', overflowY: 'hidden' }, parentElement: wrap,
+            scrollWidth: 600, clientWidth: 600, scrollHeight: 60, clientHeight: 60, scrollTop: 0 };
+        const drag = (dy) => {
+            w.doc.emit('touchstart', { target: files, touches: [{ clientX: 300, clientY: 100 }] });
+            let cancelled = false;
+            w.doc.emit('touchmove', { target: files, touches: [{ clientX: 300, clientY: 100 + dy }],
+                preventDefault: () => { cancelled = true; } });
+            return cancelled;
+        };
+        assert.equal(drag(40), false, 'at its foot a drag down brings the files above into sight');
+        assert.equal(drag(-40), true, 'nothing lies below its foot: the lock holds');
+        wrap.scrollTop = -44;
+        assert.equal(drag(40), true, 'at its top nothing lies above: the lock holds');
+        assert.equal(drag(-40), false, 'back toward its foot');
+        // The same scroller laid out from its top counts its offset from there.
+        Object.assign(wrap, { scrollTop: 0 });
+        wrap.style.flexDirection = 'column';
+        assert.equal(drag(40), true, 'a scroller at its top keeps the lock for a drag down');
+        assert.equal(drag(-40), false, 'and scrolls toward its end');
         release.dispose();
     } finally { w.restore(); }
 });

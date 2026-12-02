@@ -295,6 +295,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/consciousness_allowance.py" = "D15"
 "ouroboros/consciousness_authority.py" = "D15"
 "ouroboros/consciousness_wake.py" = "D15"
+"ouroboros/consciousness_observation_views.py" = "D15"
 "ouroboros/consciousness_standing.py" = "D15"  # what stands in every wake: answerable cards, works that ended without success, the own clock
 "ouroboros/consciousness_transitions.py" = "D15"
 "ouroboros/consciousness_clock.py" = "D15"

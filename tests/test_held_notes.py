@@ -1933,6 +1933,12 @@ def test_reprojection_voice_and_cold_resume_keep_held_rows_and_refresh_unrelated
         assert "[First held title](<moving.md>)" in block and new_summary in block
     assert overview.revision in _held(resumed) and new_overview.revision not in block
     assert block.count("Protected overview before the wait.") == 1 and "Below the head." in block
+    # The carried companion is the overview, never WORLD, which rides the changing block after its declared head (#3231).
+    carried = held_notes.continuation_capture(initial, initial.initial_mode)[held_notes.CAPTURE_KEY]["companions"]
+    assert carried["shared_understanding"]["section_id"] == "shared_understanding"
+    heads = [part.section_id for part in resumed.core.dynamic_head_sections]
+    assert heads[0] == "shared_understanding" and "world" not in heads, heads
+    assert "world" in [part.section_id for part in resumed.core.dynamic_sections]
     [receipt] = [row for row in resumed.low_projection.memory_facts["host_sections_addressed"] if row.get("held_note_form")]
     reader = receipt["source_ref"]["read"]
     registry = ToolRegistry(repo_dir=cold.repo_dir, drive_root=cold.drive_root)

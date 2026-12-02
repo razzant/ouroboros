@@ -544,7 +544,11 @@ disabled, read-only or settled, and once when held; a rejected answer keeps
 its draft. A message field grows with its text or placeholder to one cap, then
 scrolls; touch keyboards are asked for a Send label (support varies). Under a phone
 keyboard the composer caps at a quarter of the visible height, keeps a line and 60 px of
-feed; a shorter room sheds air and the capsule row, then feed. Reading back puts the keyboard
+feed; a shorter room sheds air and the capsule row, then feed. The composer never rises over the
+bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
+reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
+reply and staged files with a line and those 60 px is short for them while they stay, and keeps the
+60 px, so what floats above the composer stays clear. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.
@@ -727,7 +731,8 @@ reply (Replies) is its first line, and the text row with "+", the words, the mic
 Send its last. Its corner is the sheet radius, half its one-line height, and stays as
 the words grow from a capsule to a card. "+", mic and Send ride on the last line.
 The reply panel is concentric (sheet radius less 8 px), without a hairline; the text
-row has no surface. Float and focus shadows add no height (owner 20.10, 1C).
+row has no surface of its own (where a staged reply scrolls under it, it wears the field's).
+Float and focus shadows add no height (owner 20.10, 1C).
 After Quit, the same room, profile and origin restore saved draft text only;
 refused writes keep the field. Restoring never sends.
 
@@ -3988,9 +3993,9 @@ the capsule row's upper side, whatever the composer holds above that row (a stag
 read yet. The top edge is separate from the desktop
 title-band strip. A note or the search sheet floats above it as the capsules do (a Project's status note, in its flow,
 stands below it). The blur belongs to the edge, not to a chip, so it applies in both themes; without backdrop blur,
-or with reduced transparency, a stronger room-colour tint alone fades the edge. While typing in Telegram the feed still passes
+or with reduced transparency, a stronger room-colour tint alone fades the edge. While typing, the feed still passes
 under both. The newest line and time rest just above the measured composer. Reading history holds the passage in place, as it does in a shorter window, and the feed still scrolls.
-Other phone keyboards keep the bar and composer in flow. In a dark room the bar's capsules are the composer
+In a dark room the bar's capsules are the composer
 chips' glass (the capsule's veil over a blur of what passes under it), on the desk as on a phone; light keeps white
 capsules at the top as at the bottom. Panic keeps its ink above 4.5:1 on that glass over the reddest card: a lighter
 ink over a light veil, still glass beside its neighbours.

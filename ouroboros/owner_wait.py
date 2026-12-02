@@ -41,6 +41,7 @@ from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
+from ouroboros.transport_custody import legacy_transport_round, restore_transport_round
 
 # ``tools.review_result``'s facts of what its delivery step already showed (findings, a changed request asked
 # about, a refusal), each JSON at its owner; carried by value, never decided here.
@@ -1266,6 +1267,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
         loaded.update(state.get("actor_loaded_tool_names") or ())
     trace.update(state["trace"])
     usage.update({key: value for key, value in state["usage"].items() if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY)})
+    restore_transport_round(usage)  # suppress the obsolete retry flag for rollback readers
     seen.update(state["seen"])
     ctx._loop_mailbox_seen_ids = seen
     ctx._sleep_interaction_seen = dict(state.get("sleep_interaction_seen") or {})
@@ -1440,7 +1442,7 @@ def _restores_unsent_pause(state: dict) -> bool:
     usage = state.get("usage") or {}
     return not (point.get("recovered_from_working") or point.get("abandoned_model_attempts")
                 or observations.get("_last_context_observation") or observations.get("_main_send_observations")
-                or usage.get("_pending_transport_outcome") or usage.get("_transport_deaths")
+                or usage.get("_pending_transport_outcome") or legacy_transport_round(usage) is not None
                 or usage.get("_prefix_answers")
                 or any(isinstance(row, dict) and row.get("role") == "assistant"
                        for row in (state.get("messages") or ())))

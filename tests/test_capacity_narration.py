@@ -105,16 +105,20 @@ def test_a_queued_send_tells_its_work_that_it_waits_and_keeps_its_model():
 
 
 def test_another_released_failure_and_an_unknown_outcome_keep_their_own_words(refused_usage):
-    from ouroboros.loop_llm_call import TRANSPORT_DEATHS_KEY
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
     connect = {**refused_usage, "_last_llm_provider_code": "connect_error"}
     assert "ended as an outage" in loop_transport.provider_terminal_fallback_text(
         connect, waited_sec=60.0, interactive=True, **TERMINAL)
     # An earlier attempt with no known outcome: nothing claims that no request was sent.
-    unknown = {**refused_usage, TRANSPORT_DEATHS_KEY: {"attempt-1": {}}}
+    unknown = {**refused_usage, RESTORED_UNKNOWN_ROUND_KEY: {"attempt-1": {}}}
     text = loop_transport.provider_terminal_fallback_text(unknown, waited_sec=60.0, interactive=True, **TERMINAL)
-    assert text.startswith("⚠️ The dispatched attempt has no confirmed provider outcome.")
+    assert text.startswith("⚠️ The saved round has no confirmed provider outcome.")
     assert "not sent" not in text and "Local model capacity" not in text
+    assert "No further retry or paid fallback was sent" in text
+    pending = {**refused_usage, "_pending_transport_outcome": {"physical_attempt_id": "pa-dispatched"}}
+    assert loop_transport.provider_terminal_fallback_text(pending, waited_sec=60.0, **TERMINAL).startswith(
+        "⚠️ The dispatched attempt has no confirmed provider outcome.")
 
 
 def test_the_wait_notes_follow_the_latest_attempt(refused_usage, tmp_path, monkeypatch):

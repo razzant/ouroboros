@@ -22,6 +22,7 @@ def test_proven_empty_conversation_peek_leaves_model_wait_for_its_own_reader(tmp
 
 
 def test_primary_dispatch_retains_explicit_role_and_published_stop_callback(tmp_path, monkeypatch):
+    """Pin primary dispatch and the wait's live Stop check; keep the protected node ID."""
     tool_ctx = SimpleNamespace(task_id="task", drive_root=tmp_path, task_attempt=1,
                                task_metadata={}, _loop_mailbox_seen_ids=set())
     ctx = SimpleNamespace(llm=object(), messages=[], active_model="same-model", tool_schemas=[],
@@ -36,7 +37,10 @@ def test_primary_dispatch_retains_explicit_role_and_published_stop_callback(tmp_
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_args, **kwargs: calls.append(kwargs) or (None, None))
     loop_model_call._dispatch_round_model(ctx, None, attempt_cap=None)
     assert calls[0]["model_role"] == "light"
-    check = calls[0]["stop_retry_check"]
+    from ouroboros.loop_transport import transport_repeat_stop_requested
+
+    def check():
+        return transport_repeat_stop_requested(tool_ctx)
     assert not check()
     mailbox.write_owner_message(tmp_path, "choice", "task", msg_id="wait", kind=mailbox.KIND_MODEL_WAIT)
     assert not check()

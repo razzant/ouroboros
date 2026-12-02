@@ -31,7 +31,7 @@ import {
     OUTCOME_TONES, amberNote, behindWords, clock, openWorkControls, resumeAttemptWords, workCloseOffer, workControls,
     workMenuActions, workMenuTargetGuard, workMenuTargets, workQuestion, workRowView,
 } from './work_status.js';
-import { showToast } from './toast.js';
+import { noticesBelow, showToast } from './toast.js';
 import { errorWords } from './ui_primitives.js';
 import { motionMs, reducedMotion } from './motion.js';
 import { roomCoversMain } from './layout.js';
@@ -87,23 +87,26 @@ const menuActionKey = (controls, cancelPending) => JSON.stringify([...workMenuTa
  * names; `update()` repaints on the next frame after any of them changed.
  */
 /**
- * A list hung under a bar's capsules (room_work.css): from the status capsule's left edge to the right edge of the
- * bar's last visible control (a toolbar's own box reaches past its capsules), below the capsule. Measured where the bar
- * really laid them out and written as three custom properties on the list's anchor. A control inside a list (this
- * room's work, or the consciousness chip's) is never the bar's edge.
+ * A list hung under a bar's capsules (room_work.css): from the status capsule's start to the far side of the bar's
+ * last visible control (a toolbar's own box reaches past its capsules), in the bar's writing direction (left to right
+ * their right edges, right to left their left ones; a bar of its title alone lends its own end), below the capsule.
+ * Measured where the bar really laid them out and written as three custom properties on the list's anchor (its
+ * physical sides). A control inside a list (this room's work, or the consciousness chip's) is never the bar's edge.
  */
 export function hangUnderCapsules(bar, anchor) {
     const titleRow = bar?.querySelector('.app-page-title-row');
     if (!titleRow || !anchor?.isConnected) return;
     const edge = anchor.getBoundingClientRect();
     const capsule = titleRow.getBoundingClientRect();
+    const side = globalThis.getComputedStyle?.(bar)?.direction === 'rtl' ? 'left' : 'right';
     const ends = [...bar.querySelectorAll('button, summary')]
         .filter((node) => node.getClientRects().length && !titleRow.contains(node) && !node.closest('.rw-shade-anchor'))
-        .map((node) => node.getBoundingClientRect().right);
-    const end = ends.length ? Math.max(...ends) : edge.right;
+        .map((node) => node.getBoundingClientRect()[side]);
+    const end = ends.length ? Math[side === 'left' ? 'min' : 'max'](...ends) : edge[side];
+    const [left, right] = side === 'left' ? [end, capsule.right] : [capsule.left, end];
     const px = (value) => `${Math.round(value)}px`;
-    anchor.style.setProperty('--rw-left', px(Math.max(0, capsule.left - edge.left)));
-    anchor.style.setProperty('--rw-right', px(Math.max(0, edge.right - end)));
+    anchor.style.setProperty('--rw-left', px(Math.max(0, left - edge.left)));
+    anchor.style.setProperty('--rw-right', px(Math.max(0, edge.right - right)));
     anchor.style.setProperty('--rw-top', px(capsule.bottom - edge.top));
 }
 
@@ -275,7 +278,7 @@ export function createRoomWork({
     const detailNames = new Map();
     const detailReads = new Set();
     const disposers = [];
-    disposers.push(bindScrollFade(scroll));
+    disposers.push(bindScrollFade(scroll), noticesBelow(surface));  // the page's notices stand below the open list
     // Helper sessions on another computer: their cards' facts and the outage line under this room's bar.
     const remote = createRemoteSessions({ page, records, latest: () => stateSnapshots?.latest?.() });
     disposers.push(() => remote.destroy());

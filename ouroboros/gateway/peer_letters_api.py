@@ -1216,15 +1216,19 @@ def _revoke(request: Request, body: dict) -> dict:
     from ouroboros import peer_ssh_manager
     from ouroboros.peer_links import PeerLinkError, revoke
 
-    if set(body) - {"revoke_remote"}:
-        raise PeerLinkError("unexpected_fields", "revoke takes only optional revoke_remote")
+    if set(body) - {"revoke_remote", "expect_pending"}:
+        raise PeerLinkError("unexpected_fields", "revoke takes only optional revoke_remote and expect_pending")
     revoke_remote = body.get("revoke_remote", False)
     if type(revoke_remote) is not bool:
         raise PeerLinkError("invalid_request", "revoke_remote must be a boolean")
+    expect_pending = body.get("expect_pending", False)
+    if type(expect_pending) is not bool:
+        raise PeerLinkError("invalid_request", "expect_pending must be a boolean")
     link_id = str(request.path_params["link_id"])
     if revoke_remote:
-        return peer_ssh_manager.revoke_with_remote(request_drive_root(request), link_id, revoke_remote=True)
-    return revoke(request_drive_root(request), link_id)
+        return peer_ssh_manager.revoke_with_remote(request_drive_root(request), link_id, revoke_remote=True,
+                                                    expect_pending=expect_pending)
+    return revoke(request_drive_root(request), link_id, expect_pending=expect_pending)
 
 
 async def api_peer_link_revoke(request: Request) -> JSONResponse:
