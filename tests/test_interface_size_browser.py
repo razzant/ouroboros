@@ -33,9 +33,18 @@ BRIDGE = """(() => {
 FACTS = """() => {
     const block = document.querySelector('[data-interface-size]');
     const input = block.querySelector('[data-interface-size-input]');
+    // Where the note stands: inside the Size row, and how far the row's words stop short of its end (an empty end
+    // column would hold them a gap short).
+    const row = block.querySelector('[data-setting-row="appearance:size"]'), box = row.getBoundingClientRect();
+    const within = (el) => { const r = el.getBoundingClientRect();
+        return r.left >= box.left && r.right <= box.right + 0.5 && r.top >= box.top && r.bottom <= box.bottom + 0.5; };
     return {rowHidden: block.querySelector('[data-interface-size-row]').hidden, min: input.min, max: input.max,
             value: input.value, shown: block.querySelector('[data-interface-size-value]').textContent,
             note: block.querySelector('[data-interface-size-note]').textContent, innerWidth,
+            notes: document.querySelectorAll('[data-interface-size-note]').length,
+            noteInRow: within(block.querySelector('[data-interface-size-note]')),
+            sliderInRow: within(block.querySelector('[data-interface-size-input]')),
+            wordsShort: box.right - parseFloat(getComputedStyle(row).paddingRight) - row.querySelector('.ui-row-meta').getBoundingClientRect().right,
             meta: document.querySelector('meta[name="viewport"]').getAttribute('content')};
 }"""
 
@@ -74,6 +83,15 @@ def test_a_browser_keeps_its_own_zoom_and_the_control_names_its_keys(size_ui):
         facts = page.evaluate(FACTS)
         assert facts['rowHidden'], facts
         assert 'This browser sets the size of the page' in facts['note'], facts
+        # The keys are named in the Size row itself, once, and its words take the whole row (#4375 item 2, owner
+        # 27.11.2026), in a narrow pane and in one wide enough to hold a slider beside the words: no empty column is
+        # left where the slider would stand.
+        assert facts['notes'] == 1 and facts['noteInRow'] and facts['wordsShort'] <= 1, facts
+        setup_browser.capture(page, f"size-row-browser-{size_ui['engine']}")
+        page.set_viewport_size({'width': 1700, 'height': 860})
+        rest(page)
+        wide = page.evaluate(FACTS)
+        assert wide['noteInRow'] and wide['wordsShort'] <= 1, wide
     finally:
         page.close()
 
@@ -88,6 +106,9 @@ def test_the_desktop_app_slider_and_keys_set_the_windows_own_size(size_ui):
         facts = page.evaluate(FACTS)
         assert facts['min'] == '50' and facts['max'] == '200' and facts['value'] == '100', facts
         assert 'For this window' in facts['note'], facts
+        # The window's own slider stays in the Size row, and the note stands in the same row (once) after its line.
+        assert facts['notes'] == 1 and facts['noteInRow'] and facts['sliderInRow'], facts
+        setup_browser.capture(page, f"size-row-app-{size_ui['engine']}")
         _slide_to(page, 80)
         page.wait_for_function("window.__sizes.length === 1")
         assert page.evaluate('window.__sizes') == [80], 'below 90 % (owner 23.10)'

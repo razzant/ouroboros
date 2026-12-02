@@ -1124,6 +1124,10 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
    words would keep only a narrow column (ui.css moves every row's actions only below 28rem). Beside them it leaves the
    words 16rem whatever its own width: a wider one (Evolution's strip with its N field) wraps its own parts there. */
 .settings-row[data-wide] { grid-template-columns: minmax(min(100% - var(--space-3), 16rem), 1fr) auto; }
+/* A row with nothing to press on this surface (Interface size where the browser or the host keeps the size; the
+   controller says so, interface_size.js) gives its words the whole row: no empty end column holds them short. */
+.settings-row[data-no-actions] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "words" "meta"; }
+.settings-row[data-no-actions] > .ui-row-actions { display: none; }
 @container (max-width: 36rem) {
     .settings-row[data-wide]::before { grid-row: 1 / 4; }
     .settings-row[data-wide] > :is(.ui-row-title, .ui-row-meta, .ui-row-actions) { grid-column: 1 / -1; }
