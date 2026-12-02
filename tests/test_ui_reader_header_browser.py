@@ -412,8 +412,14 @@ FILL = """() => {
     const strip = document.querySelector('dialog.document-reader[open] .document-reader-views');
     const fill = strip.querySelector(':scope > .ui-segment-fill'), chosen = strip.querySelector('.ui-segment.active');
     const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; };
+    // What the reader sees there: the fill painted in the chosen tone (ui.css), shown, not merely laid out.
+    const paint = (node) => { const probe = document.createElement('i'); probe.style.background = 'var(--tone-crimson-soft)';
+        strip.append(probe); const tone = getComputedStyle(probe).backgroundColor; probe.remove();
+        const style = getComputedStyle(node);
+        return {tone: style.backgroundColor === tone, shown: style.visibility === 'visible' && Number(style.opacity) > 0}; };
     return {bound: strip.dataset.segmentFill || null, chosen: chosen?.dataset.readerView || null,
-        fill: fill && !fill.hidden && fill.getClientRects().length ? box(fill) : null, option: chosen ? box(chosen) : null};
+        fill: fill && !fill.hidden && fill.getClientRects().length ? box(fill) : null, option: chosen ? box(chosen) : null,
+        paint: fill ? paint(fill) : null};
 }"""
 FILL_AT_REST = """() => { const fill = document.querySelector('dialog.document-reader[open] .document-reader-views > .ui-segment-fill');
     return !fill || fill.getAnimations().every((animation) => animation.playState !== 'running'); }"""
@@ -444,6 +450,7 @@ def test_a_booted_readers_fill_lies_under_its_view(booted_ui):
             states.append(state)
             assert state["chosen"] == view and state["bound"] and state["fill"] and state["option"], states
             assert all(abs(a - b) <= 1 for a, b in zip(state["fill"], state["option"])), states
+            assert state["paint"] == {"tone": True, "shown": True}, states
     finally:
         page.close()
 
