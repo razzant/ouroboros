@@ -9631,6 +9631,8 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 }
 .nav-find-glyph > svg { width: 18px; height: 18px; }
 .nav-projects-find > .nav-find-input { padding-inline: var(--space-3) var(--space-1); }
+/* × closes the find at its end; the engine's own clear would stand beside it as a second one. */
+.nav-find-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
 
 .nav-projects-find > .nav-find-clear { flex: 0 0 auto; border-radius: var(--pill-radius); }
 .nav-projects-find > .nav-find-clear[hidden] { display: none; }

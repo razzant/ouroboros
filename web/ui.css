@@ -988,9 +988,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - .ui-source-field .ui-source-picker .ui-source-backing .ui-source-options — a model source: a live menu standing
      in for a hidden native select.
    - .ui-search — the one search field: a capsule a row high (--search-h) in the composer field's material, the shared
-     magnifier first, then its input; focus rings the capsule, and one holding a control of its own marks its words'
-     focus itself. The owner gives the placeholder, the scope and the capsule's place among its neighbours; a page
-     sizes it only by --search-h on a scope and never repaints it.
+     magnifier first, then its input with the engine's own clear; focus rings the capsule, and one holding a control
+     of its own marks its words' focus itself and hides the engine's clear. The owner gives the placeholder, the scope
+     and the capsule's place among its neighbours; a page sizes it only by --search-h on a scope and never repaints it.
    - .ui-model-chooser .ui-model-options .ui-model-option .ui-model-option-name .ui-model-option-meta
      .ui-model-option-priced .ui-model-empty — the editable model chooser (model_chooser.js): its suggestions never
      become an allowlist.
@@ -1762,8 +1762,9 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 /* The one search field (DESIGN §3 "A search field has one look"): a capsule a row high in the composer field's
    material on the rest shadow, the house magnifier at its start, then the words, whose own row has no surface. Focus is
    the field's ring drawn as shadows, so no border adds to its height; forced colours keep its edge. The whole capsule is
-   a text target (a label, or its owner's press). A capsule that holds a control of its own beside the words (Find a
-   project's ×) says when its words have focus ([data-focused]), so that control's ring stands alone. A finger's words
+   a text target (a label, or its owner's press). A filled field keeps the engine's own clear (×, one press back to the
+   whole list). A capsule that holds a control of its own beside the words (Find a project's ×) hides that clear in its
+   own rules and says when its words have focus ([data-focused]), so that control's ring stands alone. A finger's words
    keep the composer's 16 px, the size a phone does not zoom into. */
 .ui-search {
     box-sizing: border-box;
@@ -1801,7 +1802,6 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
     appearance: none;
 }
 .ui-search > input::placeholder { color: var(--text-meta); opacity: 1; }
-.ui-search > input::-webkit-search-cancel-button,
 .ui-search > input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
 .ui-search:not(:has(> button)):focus-within, .ui-search[data-focused] {
     outline-width: 2px;

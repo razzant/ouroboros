@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 import pytest
 
 from ouroboros import projects_registry as registry
-from tests._shared import producer_evidence_dir
+from tests._shared import press_native_clear, producer_evidence_dir
 from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401  pytest fixture: the real SPA over a static server
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 from tests.ui_console_errors import record_console_errors, record_failed_loads, unexpected_console_errors
@@ -768,6 +768,30 @@ def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filte
     assert not seen["coarse"] and seen["wrapped"] and seen["field"] < seen["minimum"], \
         ("under a mouse the switch takes the next line at its own height rather than cutting the filter's words", seen)
     assert seen["whole"], ("the filter's words stay whole", seen)
+
+
+SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"
+
+
+def test_a_filled_filter_clears_with_one_press_on_its_clear(files_ui):
+    """Each search field keeps its own clearing (owner decision 27.11.2026, #4374 item 6): the filter keeps the engine's
+    clear, so with the folder filtered one press on the × at the field's end empties it and the whole folder is listed
+    again. Find a project, whose own × stands beside its words, shows no second one inside its field."""
+    ui = files_ui
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    _files_gateway(page)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    whole = page.evaluate(SHOWN_ROWS)
+    page.locator("#files-search").fill("sample")
+    page.wait_for_function(f"() => ({SHOWN_ROWS})() < {whole}")
+    assert press_native_clear(page, "#files-search") is not None, "the filled filter's own clear empties it"
+    page.wait_for_function(f"() => ({SHOWN_ROWS})() === {whole}")
+    page.locator("#primary-sidebar .nav-find-input").fill("no such project")
+    assert press_native_clear(page, "#primary-sidebar .nav-find-input") is None, "Find a project's × is its own"
+    assert page.locator("#primary-sidebar .nav-find-clear").is_visible()
 
 
 CAPSULE_MOTION = "() => getComputedStyle(document.querySelector('#files-search').closest('.ui-search')).transitionDuration"
