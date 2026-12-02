@@ -1065,28 +1065,6 @@ export function unkeyedFrameEndsTurn(row) {
     return String(row?.role || '') !== 'system';
 }
 
-/**
- * Local-echo continuity: split the bounded journal of locally-sent owner rows
- * against ONE fetched history response. Entries whose client_message_id
- * appears in the response are CONFIRMED durable (server history is the
- * authority; the local copy retires). The rest are UNCONFIRMED and must
- * survive a full feed rebuild: a stale history snapshot — fetched before the
- * send was logged — has no authority to erase a message the owner just sent.
- * Pure over its inputs for dependency-free node tests.
- */
-export function partitionLocalEchoJournal(journal, serverClientMessageIds) {
-    const confirmed = [];
-    const unconfirmed = [];
-    const entries = journal instanceof Map ? journal.values() : (journal || []);
-    for (const entry of entries) {
-        const cmid = String(entry?.clientMessageId || '');
-        if (!cmid) continue;
-        if (serverClientMessageIds && serverClientMessageIds.has(cmid)) confirmed.push(entry);
-        else unconfirmed.push(entry);
-    }
-    return { confirmed, unconfirmed };
-}
-
 // Only a reload onto changed code earns a feed notice; any other reload reason or reconnect is silent.
 export function restartNoticeText(reason = '') {
     return reason === 'sha-change' ? 'Restart complete' : '';
