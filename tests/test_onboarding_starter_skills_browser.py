@@ -429,6 +429,27 @@ def test_a_finger_on_a_trust_choice_chooses_it_and_the_choices_stay_open(starter
     assert not missed, missed
 
 
+def test_a_fields_words_follow_the_pointer_at_every_window_width(starter_ui):
+    """A field's words read at the body size under a mouse however narrow the window, and at the 16 px a phone does not
+    zoom into under a finger (#4371 item 2, owner 27.11.2026): measured where the size is computed, on the connection
+    card's token field (a shared .ui-control), across the old 640 px step, so a later rule cannot undo it unseen."""
+    ui = starter_ui
+    sizes = {}
+    for pointer in ('mouse', 'touch'):
+        options = {'viewport': {'width': 600, 'height': 900}, 'has_touch': pointer == 'touch'}
+        if pointer == 'touch' and ui['engine'] == 'chromium':
+            options['is_mobile'] = True
+        ui['page'] = ui['new_page'](**options)
+        page = _skills_step(ui, answer=_with_card(), width=600)
+        page.locator('.skills-connection [data-connection-toggle]').click()
+        field = page.locator('.skills-connection [data-connection-token]')
+        for width in (600, 640, 641):
+            page.set_viewport_size({'width': width, 'height': 900})
+            sizes[(pointer, width)] = field.evaluate('el => getComputedStyle(el).fontSize')
+    assert sizes == {(pointer, width): size for pointer, size in (('mouse', '14px'), ('touch', '16px'))
+                     for width in (600, 640, 641)}, sizes
+
+
 # A point just inside the upper Change's lower edge, where the two commands' columns meet if they do.
 SUMMARY_EDGE = """() => { const cmds = [...document.querySelectorAll('[data-starter-change]')]; cmds[0].scrollIntoView({block: 'center'});
     const [a, b] = cmds.map((el) => el.getBoundingClientRect()), left = Math.max(a.left, b.left), right = Math.min(a.right, b.right);
