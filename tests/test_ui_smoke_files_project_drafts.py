@@ -546,6 +546,48 @@ def test_a_read_only_files_preview_is_a_keyboard_region_while_it_overflows_and_n
     assert fixture["writes"] == []
 
 
+# A file's text as each reader draws it: Files' read-only text, and the same text opened in the chat reader (its Source).
+SOURCE_FACES = """async () => {
+    const files = document.querySelector('#files-preview-content > pre');
+    const { createDocumentReader } = await import('/static/modules/document_reader.js');
+    const reader = createDocumentReader();
+    reader.open({filename: 'large.txt', kind: 'text', reader: {base64: btoa(files.textContent)}, size: files.textContent.length});
+    let source = null;
+    for (let tries = 0; tries < 100 && !source; tries += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        source = document.querySelector('dialog.document-reader .document-reader-source');
+    }
+    const face = (node) => { const style = getComputedStyle(node);
+        return {family: style.fontFamily, size: style.fontSize, line: style.lineHeight, measure: style.maxWidth, ink: style.color}; };
+    const seen = {theme: document.documentElement.dataset.theme, files: face(files), reader: source && face(source),
+                  same: Boolean(source) && source.textContent === files.textContent};
+    reader.destroy();
+    return seen;
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["dark", "light"])
+def test_a_file_read_only_in_part_reads_as_the_chat_readers_source(files_ui, scheme):
+    """Owner decision 27.11.2026 (#4375 item 3): in reading mode Files uses the same font, line length and line spacing
+    as Source in the chat reader. Measured where each is drawn, in either theme: the Files text and the reader's Source of
+    the same text have one face, size, line spacing, measure and ink, so a rule scoped to Files or to one theme that
+    sets them apart fails here (the stylesheet test pins only the one token)."""
+    ui, engine = files_ui, files_ui["engine"]
+    page = ui["new_page"](viewport={"width": 1600, "height": 900}, color_scheme=scheme)
+    fixture = _files_gateway(page)
+    fixture["content"]["large.txt"] = "\n".join(f"line {i:03d} of a read-only preview\twith a tab" for i in range(1, 41))
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="files"]')
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.locator(".files-entry").filter(has_text="large.txt").click()
+    page.wait_for_selector("#files-preview-content > pre.document-reader-source")
+    seen = page.evaluate(SOURCE_FACES)
+    print(f"SOURCE_FACES {engine} {scheme} {json.dumps(seen)}")
+    assert seen["theme"] == scheme and seen["reader"] and seen["same"], seen
+    assert seen["files"] == seen["reader"], ("one face, size, line spacing, measure and ink in both readers", seen)
+
+
 FADE_PROBE_INIT = """(() => {
     const probe = window.__fadeProbe = {records: [], seq: 0};
     const idOf = (el) => (el.__fadeProbeId === undefined ? (el.__fadeProbeId = ++probe.seq) : el.__fadeProbeId);

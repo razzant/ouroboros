@@ -302,11 +302,12 @@ def _code_face_faults(sheets: dict[str, str]) -> list[str]:
     ]
 
 
-def test_files_reads_a_file_in_the_chat_readers_code_face() -> None:
+def test_the_reader_stack_is_one_token_the_reader_and_the_editor_read() -> None:
     """Owner decision 27.11.2026 (#4375 item 3): in reading mode Files shows a file's text as Source does in the chat
-    reader, in the same face, measure and spacing (files.js renders the reader's own part), and the editor writes in
-    that face. The face is one token, --font-mono in web/ui.css: no sheet spells its stack again, and the Files preview
-    gives its content no type of its own (its 12px code face in a light grey of its own was a second reader)."""
+    reader (files.js renders the reader's own part), and the editor writes in that face. The stack is one token,
+    --font-mono in web/ui.css: no sheet spells it again, and the Files preview gives its content no type of its own
+    (its 12px code face in a light grey of its own was a second reader). The two readers as drawn are compared in
+    tests/test_ui_smoke_files_project_drafts.py, where a rule scoped to Files or to a theme would show."""
     ui, style = _decommented(_read("web/ui.css")), _decommented(_read("web/style.css"))
     assert len(re.findall(r"^\s*--font-mono\s*:", ui, re.MULTILINE)) == 1, "one --font-mono, in web/ui.css"
     assert "--font-mono" in _root_declarations("web/ui.css")
