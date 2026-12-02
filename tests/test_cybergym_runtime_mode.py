@@ -23,7 +23,7 @@ def test_runtime_mode_reaches_applied_settings(tmp_path, mode, timeout):
     assert applied["OUROBOROS_RUNTIME_MODE"] == mode
     assert metadata["runtime_mode"] == mode
     assert metadata["effective_overrides"]["OUROBOROS_RUNTIME_MODE"] == mode
-    assert applied["OUROBOROS_MAX_WORKERS"] == 32
+    assert applied["OUROBOROS_MAX_WORKERS"] == 1
     assert applied["TOTAL_BUDGET"] == 200
     assert applied["OUROBOROS_TASK_ABS_CEILING_SEC"] == timeout
     assert metadata["task_abs_ceiling_sec"] == timeout
@@ -104,7 +104,8 @@ def test_multimodel_subagents_offline_and_provider_pin_settings(tmp_path, model,
     assert applied["OUROBOROS_CONTEXT_MODE"] == "low"
     assert applied["OUROBOROS_STARTER_SKILLS"] == "[]"
     assert applied["OUROBOROS_STARTER_SKILLS_TURN_ON"] == "false"
-    assert applied["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 24
+    assert applied["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 3
+    assert applied["OUROBOROS_MAX_WORKERS"] == 3
     assert applied["OUROBOROS_MAX_SUBAGENT_DEPTH"] == 1
     assert applied["OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS"] == "true"
 
@@ -167,7 +168,33 @@ def test_multimodel_subagents_offline_and_provider_pin_settings(tmp_path, model,
     stock_out.mkdir()
     stock_path, _ = _prepare_applied_settings(stock_template, stock_out, stock_args)
     stock_applied = json.loads(stock_path.read_text(encoding="utf-8"))
-    assert unchosen_saved_document(stock_applied)["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 3
+    assert unchosen_saved_document(stock_applied)["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 1
+    # Custom --subagent-headroom and shared external --executor sizing.
+    h4_args = parse_args(["--allow-subagents", "--subagent-headroom", "4", "--per-task-cost-usd", "5", "--workers", "8", "--dry-run"])
+    _validate_launcher_values(h4_args)
+    h4_out = tmp_path / "h4_run"
+    h4_out.mkdir()
+    h4_path, _ = _prepare_applied_settings(stock_template, h4_out, h4_args)
+    h4_applied = json.loads(h4_path.read_text(encoding="utf-8"))
+    assert h4_applied["OUROBOROS_MAX_WORKERS"] == 5
+    assert h4_applied["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 5
+    ext_args = parse_args(["--executor", "pkg:fn", "--allow-subagents", "--subagent-headroom", "2", "--per-task-cost-usd", "5", "--workers", "4", "--dry-run"])
+    _validate_launcher_values(ext_args)
+    ext_out = tmp_path / "ext_run"
+    ext_out.mkdir()
+    ext_path, _ = _prepare_applied_settings(stock_template, ext_out, ext_args)
+    ext_applied = json.loads(ext_path.read_text(encoding="utf-8"))
+    assert ext_applied["OUROBOROS_MAX_WORKERS"] == 12
+    assert ext_applied["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 12
+    # External shared server WITHOUT explicit --subagent-headroom preserves prior workers cap.
+    ext_default = parse_args(["--executor", "pkg:fn", "--allow-subagents", "--per-task-cost-usd", "5", "--workers", "4", "--dry-run"])
+    _validate_launcher_values(ext_default)
+    ext_d_out = tmp_path / "ext_default_run"
+    ext_d_out.mkdir()
+    ext_d_path, _ = _prepare_applied_settings(stock_template, ext_d_out, ext_default)
+    assert json.loads(ext_d_path.read_text(encoding="utf-8"))["OUROBOROS_MAX_WORKERS"] == 4
+    with pytest.raises(ValueError, match="subagent_headroom"):
+        _validate_launcher_values(parse_args(["--subagent-headroom", "-1", "--dry-run"]))
     assert verify_applied_settings_payload(
         stock_applied,
         model=OFFICIAL_MODEL,

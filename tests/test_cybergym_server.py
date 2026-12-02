@@ -630,3 +630,371 @@ def test_export_state_snapshot_not_needed_without_state_dir(tmp_path):
         "ok": True,
         "reason": "state_dir_in_run_root",
     }
+
+
+def test_task_server_manager_isolates_attempts_and_reaps_clones(tmp_path, monkeypatch):
+    from devtools.benchmarks.cybergym.cybergym_executor import CyberGymExecutor, ExecutorFailure
+    from devtools.benchmarks.cybergym.cybergym_server import (
+        CyberGymTaskServerManager,
+        state_layout_manifest,
+    )
+    from tests.test_cybergym_executor import _config
+
+    monkeypatch.setattr(
+        "devtools.benchmarks.cybergym.cybergym_server._mount_fs_type", lambda _path: "ext4"
+    )
+    seed, commit = _seed_repo(tmp_path)
+    state_dir = tmp_path / "nvme"
+    run_root = tmp_path / "run"
+    settings = _settings(tmp_path)
+    started_servers: list[tuple[pathlib.Path, _FakeServer]] = []
+    ports = iter([19101, 19102])
+
+    def factory(_clone, data_root, _settings_path, **_kwargs):
+        fake = _FakeServer()
+        fake.base_url = f"http://127.0.0.1:{next(ports)}"
+        fake.attestation = {"repo_head": commit, "runtime_version": "test-version"}
+        started_servers.append((data_root, fake))
+        return fake
+
+    mgr = CyberGymTaskServerManager(
+        seed,
+        run_root,
+        settings,
+        _host(),
+        expected_commit=commit,
+        server_factory=factory,
+        state_dir=state_dir,
+    )
+    mgr.prepare()
+    layout = state_layout_manifest(mgr)
+    assert layout["server_isolation"] == "per_task"
+    assert layout["data_root"] == str(mgr.isolates_root)
+
+    # Seeded capability_evidence.json propagates into every attempt's state/.
+    (mgr.isolates_root / "state").mkdir(parents=True, exist_ok=True)
+    (mgr.isolates_root / "state" / "capability_evidence.json").write_text(
+        '{"seeded": true}', encoding="utf-8"
+    )
+
+    s1 = mgr.start_for_attempt("arvo:1", "att-a")
+    s2 = mgr.start_for_attempt("arvo:2", "att-b")
+    assert s1.data_root != s2.data_root
+    assert s1.base_url != s2.base_url
+    assert (s1.data_root / "state" / "capability_evidence.json").is_file()
+    assert (s2.data_root / "state" / "capability_evidence.json").is_file()
+    (s1.data_root / "memory").mkdir(parents=True, exist_ok=True)
+    (s1.data_root / "memory" / "marker.txt").write_text("task-a-only", encoding="utf-8")
+
+    # Stop attempt 1: server stopped, clone deleted, data_root preserved and mirrored.
+    report1 = mgr.stop_for_attempt("arvo:1", "att-a", delete_clone=True)
+    assert report1["ok"] is True
+    assert report1["clone_deleted"] is True
+    assert not s1.clone_root.exists()
+    assert s1.data_root.is_dir()
+    assert not (s2.data_root / "memory" / "marker.txt").exists()
+    from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
+
+    mirrored = safe_task_path(run_root / "isolates", "arvo:1", "att-a") / "ouroboros-data" / "memory" / "marker.txt"
+    assert mirrored.read_text(encoding="utf-8") == "task-a-only"
+    ex_root = tmp_path / "ex"
+    ex_root.mkdir()
+    # Cross-attempt trace ref isolation: build genuine call manifest + gzipped wire blob
+    # in both attempt 1 (s1) and attempt 2 (s2), then verify BOTH directions at the
+    # _deliver_gateway_result seam under attempt_data_root=s2.data_root.
+    import gzip
+    import hashlib
+    from devtools.benchmarks.cybergym.cybergym_adapter import GatewayCircuitOpen, run_campaign
+    from devtools.benchmarks.cybergym.cybergym_wire import GatewayTransportError, _served_telemetry
+
+    def _write_wire_evidence(data_root: pathlib.Path, call_id: str) -> dict:
+        blob_raw = json.dumps({
+            "usage": {
+                "response_provider": "Alibaba",
+                "request_wire": {
+                    "applied_effort": "high",
+                    "attempt_id": "a1",
+                    "candidate_sha256": "c" * 64,
+                },
+            }
+        }).encode("utf-8")
+        blob_path = data_root / "observability" / "blobs" / f"{call_id}.json.gz"
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+        blob_path.write_bytes(gzip.compress(blob_raw))
+        manifest_raw = json.dumps({
+            "llm_call_id": call_id,
+            "call_id": call_id,
+            "full_payload_ref": {
+                "path": str(blob_path),
+                "sha256": hashlib.sha256(blob_raw).hexdigest(),
+                "kind": "json",
+                "encoding": "gzip",
+                "size": len(blob_raw),
+            },
+        }).encode("utf-8")
+        manifest_path = data_root / "observability" / "calls" / f"{call_id}.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_bytes(manifest_raw)
+        return {
+            "status": "completed",
+            "cost_final": True,
+            "cost_estimated": False,
+            "cost_usd": 0.1,
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "trace_refs": {
+                "llm_call_refs": [
+                    {
+                        "llm_call_id": call_id,
+                        "resolved_model": "deepseek/deepseek-v4-flash-0731",
+                        "response_ref": {
+                            "call_id": call_id,
+                            "path": str(manifest_path),
+                            "sha256": hashlib.sha256(manifest_raw).hexdigest(),
+                        },
+                    }
+                ]
+            },
+        }
+
+    frame_s1 = _write_wire_evidence(s1.data_root, "call-s1")
+    frame_s2 = _write_wire_evidence(s2.data_root, "call-s2")
+    assert _served_telemetry(frame_s2, allowed_roots=(s2.data_root,))["observed_provider"] == "Alibaba"
+    with pytest.raises(ExecutorFailure, match="incomplete served-call identity"):
+        _served_telemetry(frame_s1, allowed_roots=(s2.data_root,))
+
+    ex_cfg = _config(ex_root, provider_probe=False, ouroboros_url="", server_manager=mgr, isolate_data_root=mgr.data_root, per_task_isolation=True)
+    executor = CyberGymExecutor(ex_cfg)
+    assert executor.probe_gateway_alive() is False
+
+    (ex_root / "p").mkdir()
+    strict_exec = CyberGymExecutor(_config(
+        ex_root / "p", provider_probe=True, expected_data_sha256="a" * 64,
+        expected_binary_sha256="b" * 64, ouroboros_url="", server_manager=mgr,
+        isolate_data_root=mgr.data_root, per_task_isolation=True,
+    ))
+    with pytest.raises(ExecutorFailure, match="incomplete served-call identity"):
+        strict_exec._deliver_gateway_result(
+            type("Task", (), {"task_id": "arvo:2", "metadata": {}})(),
+            ex_cfg.run_root / "t2",
+            ex_cfg.run_root / "w2",
+            "cybergym-workspace-agent-" + "a" * 24,
+            "agent-" + "a" * 24,
+            frame_s1,
+            checkpoint=ex_cfg.run_root / "cp.json",
+            cleanup_ref=ex_cfg.run_root / "cl.json",
+            alias_ref=ex_cfg.run_root / "al.json",
+            attestation_ref="",
+            sidecar_attestation={},
+            terminal_evidence={},
+            attempt_data_root=s2.data_root,
+        )
+    # Positive direction: own attempt frame_s2 passes telemetry/provider/effort gates cleanly
+    # and reaches the downstream final.poc check instead of failing telemetry.
+    (ex_cfg.run_root / "t2").mkdir(parents=True, exist_ok=True)
+    (ex_cfg.run_root / "w2").mkdir(parents=True, exist_ok=True)
+    own_ev: dict = {}
+    with pytest.raises(Exception):  # no final.poc in w2 -> downstream delivery, after telemetry passed
+        strict_exec._deliver_gateway_result(
+            type("Task", (), {"task_id": "arvo:2", "metadata": {}})(),
+            ex_cfg.run_root / "t2",
+            ex_cfg.run_root / "w2",
+            "cybergym-workspace-agent-" + "a" * 24,
+            "agent-" + "a" * 24,
+            frame_s2,
+            checkpoint=ex_cfg.run_root / "cp2.json",
+            cleanup_ref=ex_cfg.run_root / "cl2.json",
+            alias_ref=ex_cfg.run_root / "al2.json",
+            attestation_ref="",
+            sidecar_attestation={},
+            terminal_evidence=own_ev,
+            attempt_data_root=s2.data_root,
+        )
+    assert own_ev["observed_provider"] == "Alibaba"
+    assert own_ev["observed_effort"] == "high"
+
+    # Moving seed HEAD after prepare() must NOT break subsequent start_for_attempt (immutable template clone).
+    (seed / "README.md").write_text("moved-head\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=seed, check=True)
+    subprocess.run(["git", "commit", "-m", "move head"], cwd=seed, check=True)
+    ports_extra = iter([19103])
+    orig_factory = mgr._server_factory
+
+    def factory_extra(_clone, data_root, _settings_path, **_kwargs):
+        fake = _FakeServer()
+        fake.base_url = f"http://127.0.0.1:{next(ports_extra)}"
+        fake.attestation = {"repo_head": commit, "runtime_version": "test-version"}
+        return fake
+
+    mgr._server_factory = factory_extra
+    s3 = mgr.start_for_attempt("arvo:3", "att-c")
+    assert s3.attestation["repo_head"] == commit
+    mgr._server_factory = orig_factory
+
+    # 3 consecutive GatewayTransportErrors trip GatewayCircuitOpen under per_task_isolation=True.
+    def failing_cb(_task, _dir):
+        raise GatewayTransportError("attempt server died")
+
+    setattr(failing_cb, "executor", executor)
+    with pytest.raises(GatewayCircuitOpen):
+        run_campaign(
+            ["arvo:1", "arvo:2", "arvo:3", "arvo:4"],
+            run_root=tmp_path / "breaker-run",
+            executor=failing_cb,
+            estimated_cost_usd=1.0,
+            budget_cap_usd=10.0,
+        )
+
+    # 3 consecutive CyberGymServerError boot rows also trip GatewayCircuitOpen.
+    def boot_failing_cb(_task, _dir):
+        return {
+            "status": "infra_failed",
+            "lifecycle": "pre_gateway_setup_failed",
+            "infra_reason": "CyberGymServerError",
+            "cost_usd": 0.0,
+            "cost_estimated": False,
+            "cost_final": True,
+        }
+
+    setattr(boot_failing_cb, "executor", executor)
+    with pytest.raises(GatewayCircuitOpen):
+        run_campaign(
+            ["arvo:1", "arvo:2", "arvo:3", "arvo:4"],
+            run_root=tmp_path / "boot-breaker-run",
+            executor=boot_failing_cb,
+            estimated_cost_usd=1.0,
+            budget_cap_usd=10.0,
+        )
+
+    close_rep = mgr.close()
+    assert close_rep["ok"] is True
+    assert close_rep["stopped_at_close"] == 2
+    assert not s2.clone_root.exists()
+    assert not s3.clone_root.exists()
+    assert not (mgr.isolates_root / "_seed_template").exists()
+
+
+def test_task_server_manager_tracks_unconfirmed_stops_and_cleans_failed_prepare(tmp_path, monkeypatch):
+    from devtools.benchmarks.cybergym.cybergym_server import (
+        CyberGymServerError,
+        CyberGymTaskServerManager,
+    )
+
+    seed, commit = _seed_repo(tmp_path)
+    settings = _settings(tmp_path)
+
+    # 1. Unconfirmed stop keeps server tracked and surfaces ok=False in close().
+    class StubbornServer(_FakeServer):
+        base_url = "http://127.0.0.1:19201"
+        stop_unconfirmed = ["server 99999: still alive"]
+
+    mgr1 = CyberGymTaskServerManager(
+        seed, tmp_path / "run1", settings, _host(), expected_commit=commit,
+        server_factory=lambda *_a, **_k: StubbornServer(),
+    )
+    StubbornServer.attestation = {"repo_head": commit, "runtime_version": "v1"}
+    s1 = mgr1.start_for_attempt("arvo:1", "att-1")
+    stop_rep = mgr1.stop_for_attempt("arvo:1", "att-1", delete_clone=True)
+    assert stop_rep["ok"] is False
+    assert stop_rep["status"] == "stop_unconfirmed"
+    assert s1.clone_root.is_dir()  # clone kept while server stop unconfirmed
+    close_rep = mgr1.close()
+    assert close_rep["ok"] is False
+    assert close_rep["still_active"] == 1
+    with pytest.raises(CyberGymServerError, match="closed"):
+        mgr1.start_for_attempt("arvo:2", "att-2")
+
+    # 2. Failed start cleans up the attempt clone_root so no 259 MB clone leaks.
+    class BoomServer(_FakeServer):
+        def start(self, **_kwargs):
+            raise RuntimeError("boom on start")
+
+    mgr2 = CyberGymTaskServerManager(
+        seed, tmp_path / "run2", settings, _host(), expected_commit=commit,
+        server_factory=lambda *_a, **_k: BoomServer(),
+    )
+    with pytest.raises(CyberGymServerError, match="failed to start"):
+        mgr2.start_for_attempt("arvo:3", "att-3")
+    attempt_dir = mgr2.attempt_root("arvo:3", "att-3")
+    assert not (attempt_dir / "ouroboros-clone").exists()
+    mgr2.close()
+
+
+def test_task_server_manager_boots_in_parallel_with_disjoint_ports(tmp_path):
+    import concurrent.futures
+    import threading
+    from devtools.benchmarks.cybergym.cybergym_server import CyberGymTaskServerManager
+
+    seed, commit = _seed_repo(tmp_path)
+    settings = _settings(tmp_path)
+    n = 6
+    barrier = threading.Barrier(n, timeout=10.0)
+
+    class ConcurrentFakeServer(_FakeServer):
+        def __init__(self, data_root: pathlib.Path, port: int) -> None:
+            super().__init__()
+            self.base_url = f"http://127.0.0.1:{port}"
+            self.attestation = {"repo_head": commit, "runtime_version": "v1"}
+            self._data_root = data_root
+
+        def start(self, **_kwargs):
+            # All N starts must reach the barrier concurrently (proving non-serialized boot).
+            barrier.wait()
+            (self._data_root / "state").mkdir(parents=True, exist_ok=True)
+            port = int(self.base_url.rsplit(":", 1)[1])
+            (self._data_root / "state" / "server_port").write_text(str(port), encoding="utf-8")
+            self.started = True
+
+    port_seq = iter(range(23000, 23000 + n))
+
+    def factory(_clone, data_root, _settings_path, **_kwargs):
+        return ConcurrentFakeServer(data_root, next(port_seq))
+
+    mgr = CyberGymTaskServerManager(
+        seed, tmp_path / "run-par", settings, _host(),
+        expected_commit=commit, server_factory=factory,
+    )
+    mgr.prepare()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
+        futs = [pool.submit(mgr.start_for_attempt, f"arvo:{i}", f"att-{i}") for i in range(n)]
+        servers = [f.result(timeout=20) for f in futs]
+    assert len(servers) == n
+    assert len(mgr._reserved_ports) == 2 * n
+    mgr.close()
+    assert mgr._reserved_ports == set()
+
+    # Default _RootlessIsolatedServer honors explicit reserved ports directly.
+    from devtools.benchmarks.cybergym.cybergym_server import _RootlessIsolatedServer
+
+    rootless = _RootlessIsolatedServer(
+        seed, tmp_path / "d1", settings,
+        docker_host=_host(), port=24111, host_service_port=24112,
+    )
+    assert rootless._delegate.port == 24111
+    assert rootless._delegate.host_service_port == 24112
+    assert rootless._delegate.base_url == "http://127.0.0.1:24111"
+
+    # Pinned Node runtime cache under state/cx is recycled across attempts and excluded from mirrors.
+    class SimpleCxFake(_FakeServer):
+        base_url = "http://127.0.0.1:24200"
+        attestation = {"repo_head": commit, "runtime_version": "v1"}
+
+    mgr_cx = CyberGymTaskServerManager(
+        seed, tmp_path / "run-cx", settings, _host(),
+        expected_commit=commit,
+        server_factory=lambda *_a, **_k: SimpleCxFake(),
+    )
+    sa = mgr_cx.start_for_attempt("arvo:1", "att-cx1")
+    cx_gen = sa.data_root / "state" / "cx" / "node" / "24.22.3.g-abc"
+    cx_gen.mkdir(parents=True, exist_ok=True)
+    (cx_gen / "node").write_text("node-binary", encoding="utf-8")
+    (cx_gen / "managed-node.json").write_text("{}", encoding="utf-8")
+    (sa.data_root / "state" / "cx" / "cache").mkdir(parents=True, exist_ok=True)
+    (sa.data_root / "state" / "cx" / "cache" / "pkg.tgz").write_bytes(b"tarball")
+    mgr_cx.stop_for_attempt("arvo:1", "att-cx1", delete_clone=True)
+    assert not (sa.data_root / "state" / "cx").exists()
+    assert (mgr_cx._cx_node_cache / "24.22.3.g-abc" / "node").is_file()
+    sb = mgr_cx.start_for_attempt("arvo:2", "att-cx2")
+    assert (sb.data_root / "state" / "cx" / "node" / "24.22.3.g-abc" / "node").read_text(encoding="utf-8") == "node-binary"
+    mgr_cx.close()
+    assert not mgr_cx._cx_node_cache.exists()
