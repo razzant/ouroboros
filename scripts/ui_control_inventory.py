@@ -30,6 +30,9 @@ _BUTTON = re.compile(r"<(?:button|summary)\b((?:\$\{[^}]*\}|[^>])*)>(.*?)</(?:bu
 _ATTR = {name: re.compile(name + r'="([^"]*)"') for name in ("class", "aria-label", "title")}
 # Literal tr fallbacks are fixed host words even though the language is selected at runtime.
 _TRANSLATED = re.compile(r"\$\{(?:escapeHtml\()?tr\((['\"])[^'\"]+\1,\s*(['\"])([^'\"]+)\2\)\)?\}")
+# A door's drawn sign (page_icons.js doorSignHtml) is a picture after its words, not words: a door whose words are
+# fixed is listed by them, as a control holding a shared glyph alone is named by its fixed accessible name.
+_DOOR_SIGN = re.compile(r"\$\{doorSignHtml\((?:true|false)?\)\}")
 _TAG = re.compile(r"<[^>]+>", re.S)
 _CREATED = re.compile(r"(?<![\w.])(\w+)\s*=\s*(?:document|doc)\.createElement\('button'\)")
 _TR_LABEL = r"""tr\(['"][\w.-]+['"],\s*(?P<quote>['"])(?P<label>[^'"\n]+)(?P=quote)\)"""
@@ -116,7 +119,7 @@ def scan_controls(text: str) -> tuple[list[tuple[str, str]], int]:
             continue  # a factory's template: its calls are the controls
         attrs, inner = match.group(1), match.group(2)
         found = {name: (rx.search(attrs) or [None, ""])[1] for name, rx in _ATTR.items()}
-        label = _clean(_TRANSLATED.sub(lambda match: match[3], inner))
+        label = _clean(_TRANSLATED.sub(lambda match: match[3], _DOOR_SIGN.sub("", inner)))
         if not label:  # an icon-only control is named by its fixed accessible name
             spoken = found["aria-label"] or found["title"]
             label = f"[icon] {spoken}" if spoken else ""
