@@ -418,15 +418,17 @@ def test_main_sheet_follows_real_roots_through_pause_resume_and_finish(direct_se
                 page.locator(f"#page-chat .rw-row[data-id='{ALPHA}'] .rw-main").focus()
                 page.keyboard.press("Escape")
                 _wait_facts(page, "main", lambda f: f["surfaceHidden"] is True, "Escape to close")
-                # Closed rows are not repainted; a disabled control can never show them again.
-                gone = _wait_facts(page, "main", lambda f: f["disabled"] and f["surfaceHidden"], "no finished list in Main")
+                # Closed rows are not repainted: the status still opens, for the room's commands, never for them.
+                gone = _wait_facts(page, "main", lambda f: not f["disabled"] and f["surfaceHidden"], "no finished list in Main")
                 evidence.record("closed_after_finish", gone)
-                # The keyboard reader is not dropped to the document when the closed control disables itself.
+                # The keyboard reader is not dropped to the document when the list closes: the status keeps it.
                 focus_after_close = page.evaluate("""() => { const a = document.activeElement;
                     return a === document.body || !a ? 'body' : `${a.tagName}.${a.className}`; }""")
                 evidence.record("focus_after_escape_on_finished_list", focus_after_close)
-                trigger.click(force=True)
-                assert _facts(page, "main")["surfaceHidden"] is True, "a disabled control opens nothing"
+                trigger.click()
+                again = _wait_facts(page, "main", lambda f: not f["surfaceHidden"], "the list for its commands")
+                assert not again["rows"] and again["note"] == "Nothing running or queued.", again
+                page.keyboard.press("Escape")
                 evidence.shot(page, "06-main-closed-after-finish")
                 assert _decision_posts(log) == []
                 assert log["pageerrors"] == [], log["pageerrors"]
@@ -600,7 +602,7 @@ def test_project_shade_lists_only_its_room_and_survives_disconnect(direct_server
                 evidence.record("closed", live)
                 evidence.shot(page, "01-project-closed")
                 main = _facts(page, "main")
-                assert main["disabled"] and not main["rows"], ("Main never lists a Project's work", main)
+                assert not main["rows"] and not main["disabled"], ("Main never lists a Project's work", main)
                 page.locator("#project-panel .project-panel-bar .rw-trigger").click()
                 shade = _wait_facts(page, "project", lambda f: (_row(f, task_id) or {}).get("tone") == "live",
                                     "the confirmed Project turn")

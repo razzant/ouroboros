@@ -27,7 +27,7 @@ def test_settings_minimum_spans_the_content_tracks_without_the_result():
     assert 'grid-area: 1 / 1 / 3 / -1;' in minimum
     assert 'min-height: calc(52px - 2 * (var(--space-3) + 1px));' in minimum
     assert 'min-height: 52px;' in rule('.ui-card > .settings-row:only-child::before')
-    assert 'grid-row: 1 / 4;' in rule('.settings-row[data-wide]::before')
+    assert 'grid-row: 1 / 4;' in rule('.settings-row[data-wide]:not([data-no-actions])::before')
     assert 'grid-row: 1 / 4;' in rule('.settings-row[data-kind="choices"]::before')
     assert 'content: none;' in rule('.dashboard-settings[data-solo] > .settings-row::before')
     assert 'grid-column: 1 / -1;' in rule('.settings-row > .settings-row-result')
@@ -574,3 +574,45 @@ def test_the_terminal_command_tray_is_defined_once():
     assert len(tray_drawing_rules({"a": one + "\n.harness-login-card .harness-attach-command { padding: 0; }"})) == 2
     assert len(tray_drawing_rules({"a": one, "b": ".harness-attach-command { padding: 4px; }"})) == 2
     assert not attach_command_tray_rules({"a": ".harness-external-terminal > .harness-attach-command-note { margin: 0; }"})
+
+
+# An agent's form and the harness identity it shows (#4374 item 2.1, owner 27.11.2026) are drawn once, in ui.css, which
+# the app and setup both load first. Outside it a rule that names one of their parts, at the selector's start or under
+# a host (setup's, Settings' .agent-page, a list head, a chat card), or compounded with another class (the renderer's
+# `.ui-field.available-subagent-field-model`), may only place it (a margin, a grid track); the
+# hosts' layout that the form already had is listed, each property it may set.
+AGENT_FORM_PART = re.compile(r"\.(?:available-subagents?-[\w-]+|harness-identity(?:-[\w-]+)?)(?![\w-])")
+AGENT_FORM_HOST_LAYOUT = {
+    ("web/settings.css", ".agent-page .available-subagent-purpose textarea"): {"min-height", "max-height"},  # a taller description
+    ("web/settings.css", ".settings-head-glyph .harness-identity-label"): {"display"},  # a list head's glyph keeps the mark
+    ("web/style.css", ".review-seat-head > .harness-identity"): {"color", "font-size"},  # a review seat's head ink and size
+    ("web/style.css", ".chat-live-executor-chip .harness-identity-label"): {"overflow-wrap"},  # a chip's long name wraps
+}
+
+
+def agent_form_recipes(sheets):
+    """(sheet, selector, property) of each declaration drawing a part of the agent form beyond its placement."""
+    return [(name, selector, prop) for name, css in sheets.items()
+            for selectors, body in re.findall(r"([^{}@]+)\{([^{}]*)\}", without_comments(css))
+            for selector in (" ".join(part.split()) for part in selectors.split(",")) if AGENT_FORM_PART.search(selector)
+            for prop in (prop.strip().lower() for prop in re.findall(r"([\w-]+)\s*:", body))
+            if not PLACEMENT.match(prop) and prop not in AGENT_FORM_HOST_LAYOUT.get((name, selector), ())]
+
+
+def test_the_agent_form_is_drawn_once_in_the_shared_sheet():
+    sheets = {path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8") for path in first_party_sheets()}
+    drawn = agent_form_recipes(sheets)
+    assert drawn and {name for name, *_ in drawn} == {"web/ui.css"}, [entry for entry in drawn if entry[0] != "web/ui.css"]
+    assert agent_form_recipes({"a": ".available-subagent-row { gap: 8px; }\n.harness-identity-label { min-width: 0; }"}) == [
+        ("a", ".available-subagent-row", "gap"), ("a", ".harness-identity-label", "min-width")]
+    # Under a host: a second look of a part fails, placing it and the listed host layout pass.
+    assert agent_form_recipes({"web/settings.css": ".agent-page .available-subagent-purpose { padding: 24px; }\n"
+                                                   ".agent-page .available-subagent-purpose textarea { min-height: 84px; color: red; }\n"
+                                                   ".agent-page .ui-field.available-subagent-field-model { padding: 24px; }"}) == [
+        ("web/settings.css", ".agent-page .available-subagent-purpose", "padding"),
+        ("web/settings.css", ".agent-page .available-subagent-purpose textarea", "color"),
+        ("web/settings.css", ".agent-page .ui-field.available-subagent-field-model", "padding")]
+    assert agent_form_recipes({"web/settings.css": "@media (max-width: 760px) { .available-subagents-toolbar > .ui-hint-host { margin-inline-start: 0; } }\n"
+                                                   ".agent-page .available-subagent-route { grid-template-columns: 1fr; }\n"
+                                                   ".agent-page .available-subagent-purpose textarea { min-height: 84px; max-height: none; }\n"
+                                                   ".settings-head-glyph .harness-identity-label { display: none; }"}) == []

@@ -5097,8 +5097,9 @@ html[data-layout="stack"] #content > .page:not(#page-chat) {
     padding-bottom: var(--inset-bottom);
 }
 /* The stack layout's header is one row of at most 56px at normal scale: `☰ · title · status … chip · Panic`
-   (owner Q4=A; no ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the room
-   status's Shade (page_header.js places them). */
+   (owner Q4=A; no separate ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the
+   room status's Shade (page_header.js places them), and the status that took them ends in ⋯ instead of its caret
+   (room_work.js, owner 27.11.2026). */
 html[data-layout="stack"] .page-header,
 html[data-layout="stack"] .app-page-header {
     min-height: 56px;
@@ -6548,7 +6549,7 @@ html[data-layout="stack"] #page-dashboard .logs-kinds { margin-block: calc(-1 * 
     /* The rail runs to the page's edges and keeps the column's inset inside, so a chip it hides fades at the edge. */
     html[data-layout="stack"] #page-dashboard .logs-kinds { grid-area: 2 / 1 / auto / -1; padding: var(--space-2) var(--page-header-padding-x);
         margin: 0 calc(-1 * var(--page-header-padding-x)); max-width: none; scroll-padding-inline: var(--page-header-padding-x); }
-    html[data-layout="stack"] #page-dashboard .logs-clear-list { grid-area: 1 / 3; }
+    html[data-layout="stack"] #page-dashboard :is(.logs-clear-list, .costs-refresh) { grid-area: 1 / 3; }
     html[data-layout="stack"] #page-dashboard .logs-local-report { grid-area: 3 / 1 / auto / -1; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
@@ -6850,6 +6851,9 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    (amber only when the limit is reached, the owner's move), and one quiet line of what the number leaves out. */
 .costs-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: var(--space-4); align-items: start; }
 .costs-meter { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+/* Refresh reads the whole page again, so it ends the page column's band (dashboard.js setControls), as Logs' Clear
+   does; a card's head keeps only the door to its own figure's page. */
+.costs-refresh { flex: none; margin-inline-start: auto; }
 .costs-meter-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--control-h-sm); }
 .costs-meter-title { margin: 0; min-width: 0; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-title); font-weight: 600; }
 .costs-meter-action {
@@ -10692,36 +10696,6 @@ html[data-layout="stack"] .project-panel {
     font-weight: 600;
     color: var(--text-primary);
 }
-/* Harness identity is one shared mark + visible-label primitive. Geometry
-   stays in harness_presentation.js; CSS owns only layout, inherited ink and
-   long-label behavior. The mark never steals width from the readable name. */
-.harness-identity {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-    max-width: 100%;
-    vertical-align: middle;
-}
-.harness-identity-mark {
-    inline-size: 1em;
-    block-size: 1em;
-    flex: 0 0 1em;
-    color: currentColor;
-    fill: currentColor;
-}
-.harness-identity-label {
-    min-width: 0;
-    overflow-wrap: anywhere;
-}
-.available-subagent-route-identity-wrap {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
-}
 .agent-family-rows { display: flex; flex-direction: column; gap: 8px; }
 .harness-maintenance-row {
     display: flex;
@@ -13330,9 +13304,11 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
    One action ends that row; rails and further actions keep their nodes below. Rooms keep their placement. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header {
     position: relative;
-    container: tgrow / inline-size;
     --telegram-header-start: 108px;
     --telegram-header-end: 100px;
+    /* The row's one action is as wide as its label, which a translation sets: host_telegram.js measures it as drawn
+       (--telegram-row-action, absent while the row holds none) and the name's track ends a gap before it. */
+    --telegram-title-end: calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2));
     --touch-target-min: 44px;
     --control-h-float: var(--touch-target-min);
     --telegram-row-top: calc(var(--inset-top) - var(--tg-content-safe-area-inset-top));
@@ -13363,21 +13339,15 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-
     clip-path: none;
     grid-area: auto;
 }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:is(:has(> .app-page-toolbar), [data-controls]) {
-    --telegram-title-end: calc(var(--telegram-header-end) + 96px);
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) {
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) {
     position: absolute; top: var(--telegram-row-top); right: var(--telegram-header-end); grid-area: auto;
 }
-/* The row keeps the name at least 4rem beside that action: 156px before it (the host's 108px, ☰ and its gap), 196px
-   after (the host's 100px and the action's 96px), less the row's 24px of padding. Narrower, the action keeps its node
-   below with the others and the name takes the row up to the host's buttons, ellipsizing there. The action stays the
-   box its finger's reach is measured from (ui.css .ui-hit-area): unpositioned, that reach spread over the header and
-   took the presses of the tabs beside it. */
-@container tgrow (max-width: calc(328px + 4rem - 0.02px)) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) { position: relative; inset: auto; }
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
-}
+/* Where the row cannot keep the name its least width beside the action as drawn, host_telegram.js says so
+   (data-telegram-row-full): the action keeps its node below with the others and the name takes the row up to the host's
+   buttons, ellipsizing there. The action stays the box its finger's reach is measured from (ui.css .ui-hit-area):
+   unpositioned, that reach spread over the header and took the presses of the tabs beside it. */
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
 /* Below the host's row a rail and the actions that left the row share lines in flow: an action that does not fit
    beside the tabs starts the next line, so no action, the last or another (Skills' Update), stands over a tab. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:has(> .app-page-toolbar):has(> .app-page-title-block .app-tab-strip) {
@@ -13390,9 +13360,6 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section
    it is the list alone: the page's name and controls are not shown over it (the row shows the place). */
 @container sectionplace (min-width: 40rem) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-title { display: none; }
-    /* Two panes hold the action in the row at any width, so their header is no size container: the lead over the
-       rail reads the place's box there (ui.css --section-rail-w), as the shell's columns do. */
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place > .app-page-header { container-type: normal; }
 }
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }

@@ -901,11 +901,14 @@ def test_answered_question_keeps_its_choice_and_words_after_reload_without_the_h
         page.close()
 
 
+# A box as painted: none for an element with no client rect or no area (one under a hidden column reads as all-zero
+# numbers, which would compare as if it stood there).
+PAINTED = "(el) => { if (!el || !el.getClientRects().length) return null; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? r : null; }"
 # What a header paints after a return: its Back's form, whether the destination's words show, the page's own name and
 # controls. `root` is the header; `name` its own title.
 RETURN_PAINT = """([root, name, control]) => {
-    const header = document.querySelector(root), back = header.querySelector('[data-shell-back]');
-    const box = (el) => { if (!el || !el.getClientRects().length) return null; const r = el.getBoundingClientRect(); return {x: r.x, w: r.width, h: r.height, right: r.right}; };
+    const header = document.querySelector(root), back = header.querySelector('[data-shell-back]'), painted = %s;
+    const box = (el) => { const r = painted(el); return r && {x: r.x, w: r.width, h: r.height, right: r.right}; };""" % PAINTED + """
     const words = back.querySelector('.shell-back-label');
     const title = header.querySelector(name), act = control ? header.querySelector(control) : null;
     const actBox = box(act);
@@ -913,6 +916,15 @@ RETURN_PAINT = """([root, name, control]) => {
         wordsW: words && getComputedStyle(words).display !== 'none' ? words.getBoundingClientRect().width : 0,
         title: box(title), titleWhole: title ? title.scrollWidth <= title.clientWidth + 0.5 : null, control: actBox,
         right: header.getBoundingClientRect().right};
+}"""
+# A Dashboard page's band row as drawn: whether the page column's lead overflows, and the painted boxes of Back and of
+# the page's own command in it (`control`: Costs' Refresh, Logs' Clear).
+PAGE_ROW = """(control) => {
+    const lead = document.querySelector('#page-dashboard > .app-page-header .section-lead-page'), painted = %s;
+    const box = (el) => { const r = painted(el); return r && {left: r.left, right: r.right, cy: r.top + r.height / 2}; };""" % PAINTED + """
+    return {layout: document.documentElement.dataset.layout, overflow: lead.scrollWidth - lead.clientWidth,
+        back: box(lead.querySelector('[data-shell-back]')), name: box(lead.querySelector('[data-dashboard-lead-name]')),
+        control: box(lead.querySelector(control))};
 }"""
 BETA = {**PROJECT, 'id': 'proj-beta', 'name': 'Beta', 'chat_id': 43}
 LONG_TOO = {**PROJECT, 'id': 'proj-long-too', 'name': 'Review the sidebar navigation and keyboard shortcuts for accessibility', 'chat_id': 45}
@@ -935,8 +947,10 @@ def _project(page, project):
 def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
     """A return from a long-named Project (owner 27.11.2026: the return names where it leads; the page's own name and
     controls win): on each side of the header's own width, for a section page (Dashboard › Logs, its filters and
-    Clear), a name-only header (Circles) and a room header (a Project opened from it), which Back form paints, whether
-    the destination's words show, and that the page's own name stays whole and its controls stay in the window."""
+    Clear; Dashboard › Costs and its Refresh), a name-only header (Circles) and a room header (a Project opened from
+    it), which Back form paints, whether the destination's words show, and that the page's own name stays whole and its
+    controls stay in the window. Costs' row is also read where its Refresh joined it (#4373 item 3, 670 to 760 px), and on
+    a phone's one column (390 px) Back, the page's name and its command (Costs' Refresh, Logs' Clear) share the first row."""
     page = _open(engine_ui, 1280, 801, seed=_two_projects)
     try:
         _band(page, 66)
@@ -958,8 +972,11 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
                               "() => document.querySelector('#page-dashboard.active [data-shell-back]')")
             logs = page.evaluate(RETURN_PAINT, ['#page-dashboard > .app-page-header', '[data-dashboard-lead-name]', '.logs-kinds button'])
             logs['filters'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-kinds').getBoundingClientRect().width")
-            logs['clear'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-clear-list').getBoundingClientRect().right")
+            logs['clear'] = page.evaluate(f"() => ({PAINTED})(document.querySelector('#page-dashboard .logs-clear-list'))?.right ?? null")
             logs['content'] = page.evaluate("() => document.getElementById('content').getBoundingClientRect().width")
+            from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'costs'}}))",
+                              "() => document.querySelector('#page-dashboard.active [data-shell-back]') && document.querySelector('#btn-refresh-costs:not([hidden])')")
+            costs = page.evaluate(RETURN_PAINT, ['#page-dashboard > .app-page-header', '[data-dashboard-lead-name]', '#btn-refresh-costs'])
             from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))",
                               "() => document.querySelector('#page-circles.active [data-shell-back]')")
             circles = page.evaluate(RETURN_PAINT, ['#page-circles > .app-page-header', '.app-page-title', '.app-page-toolbar button'])
@@ -972,7 +989,23 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             # The page's own controls stay one line each beside the return (they never wrap because of it).
             skills['wrapped'] = page.evaluate("""() => [...document.querySelectorAll('#page-skills > .app-page-header .extensions-toolbar button')]
                 .filter((b) => b.getClientRects().length && b.getBoundingClientRect().height > 31).map((b) => b.id)""")
-            seen[width] = {'logs': logs, 'circles': circles, 'room': room, 'skills': skills}
+            seen[width] = {'logs': logs, 'costs': costs, 'circles': circles, 'room': room, 'skills': skills}
+        # Costs' row where its page control joined it: Back, the page's name and Refresh on one line that never overflows;
+        # on a phone's one column the same, and Logs' Clear ends its first row the same way.
+        page.set_viewport_size({'width': 1280, 'height': 801})
+        page.evaluate("() => document.documentElement.style.removeProperty('--sidebar-width')")
+        from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'costs'}}))",
+                          "() => document.querySelector('#btn-refresh-costs:not([hidden])')")
+        rows = {}
+        for width in (390, 670, 715, 760):
+            page.set_viewport_size({'width': width, 'height': 801})
+            page.evaluate(settle)
+            rows[width] = page.evaluate(PAGE_ROW, '#btn-refresh-costs')
+        page.set_viewport_size({'width': 390, 'height': 801})
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'logs'}}))")
+        page.wait_for_function("() => document.querySelector('#page-dashboard .logs-clear-list')?.getClientRects().length")
+        page.evaluate(settle)
+        rows['logs-390'] = page.evaluate(PAGE_ROW, '.logs-clear-list')
         # Long names on both sides in a room bar at the widths around its threshold (a 1600 px window): once the panel
         # has settled, Back's centre is Back's, it never overlaps the opened room's name, it is the round arrow or a
         # capsule whose word reads, and a click on its centre returns to the first room.
@@ -991,24 +1024,38 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             seen[f'room-{panel}'] = paint
             page.mouse.click(paint['centre']['x'], paint['centre']['y'])
             page.wait_for_function("name => document.querySelector('.project-panel.open #project-panel-title')?.textContent === name", arg=PROJECT['name'])
-        print(json.dumps({'named_return_paint': seen, 'engine': engine_ui['engine']}))
+        print(json.dumps({'named_return_paint': seen, 'costs_rows': rows, 'engine': engine_ui['engine']}))
         setup_browser.capture(page, f'named-return-yields-{engine_ui["engine"]}')
         rooms = {key: seen.pop(key) for key in [k for k in seen if str(k).startswith('room-')]}
         for width, places in seen.items():
             for where, paint in places.items():
                 # Always: the page's own name whole, its controls inside the window, the return never wider than 16rem.
                 assert paint['title'] and paint['title']['w'] > 1 and paint['titleWhole'], (width, where, paint)
+                assert paint['back'] and paint['control'], (width, where, 'Back and the page\'s control are painted', paint)
                 assert paint['back']['w'] <= 256.5 and paint['control']['right'] <= paint['right'] + 0.5, (width, where, paint)
-            assert seen[width]['logs']['filters'] >= 60 and seen[width]['logs']['clear'] <= width, (width, seen[width]['logs'])
+            logs = seen[width]['logs']
+            assert logs['filters'] >= 60 and logs['clear'] is not None and logs['clear'] <= width, (width, logs)
         # The wide side names where the return leads; the narrow side keeps the circle, its words gone.
         wide, narrow = seen[1280], seen[860]
-        assert wide['logs']['words'].startswith('Notifications') and wide['circles']['words'].startswith('Notifications'), wide
+        assert all(wide[where]['words'].startswith('Notifications') for where in ('logs', 'costs', 'circles')), wide
         assert narrow['logs']['content'] <= 330, narrow['logs']  # the room's minimum column
         assert wide['logs']['back']['w'] > wide['logs']['back']['h'], wide
-        for where in ('logs', 'circles', 'room'):
+        for where in ('logs', 'costs', 'circles', 'room'):
             assert narrow[where]['words'] == '' and abs(narrow[where]['back']['w'] - narrow[where]['back']['h']) < 1, (where, narrow)
+        for width, row in rows.items():
+            assert row['back'] and row['control'], (width, 'Back and the command are painted before they are compared', row)
+            # Logs' rail runs to the page's edges past the column (its own sideways scroller): only Costs' row has no overflow.
+            logs = width == 'logs-390'
+            assert (logs or row['overflow'] <= 0.5) and row['control']['right'] <= (390 if logs else width) + 0.5, (width, row)
+            assert row['control']['left'] >= row['back']['right'] - 0.5 and abs(row['control']['cy'] - row['back']['cy']) < 1, (width, row)
+            # On a phone the page's name is on that row too, painted between Back and the command (review delta of
+            # 02.12.2026); the docked rows of 670 to 760 px leave the name to the page's own title.
+            if width in (390, 'logs-390'):
+                assert row['name'] and row['back']['right'] - 0.5 <= row['name']['left'] and row['name']['right'] <= row['control']['left'] + 0.5 \
+                    and abs(row['name']['cy'] - row['back']['cy']) < 2, (width, 'the page name stands between Back and the command', row)
         for key, room in rooms.items():
             back, title = room['back'], room['title']
+            assert back and title, (key, room)
             assert room['centre']['mine'] and back['right'] <= title['x'] + 0.5, (key, room)
             assert back['w'] >= back['h'] - 0.5, (key, room)  # never narrower than the round arrow
             assert (room['wordsW'] >= 36) if room['words'] else abs(back['w'] - back['h']) < 1, (key, room)  # a word that reads, or round
