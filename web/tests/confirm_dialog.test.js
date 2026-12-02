@@ -129,3 +129,46 @@ test('an open dialog says its filled body again in a new language, keeping the f
     take({ language: 'art-x-test', english: false, revision: 3, entries: { [template]: { text: '«{name}»' } } });
     assert.equal(body.textContent, 'New name for “Garden notes”:', 'a closed dialog listens no more');
 });
+
+// A question that belongs to a sheet opened as a native modal (the place sheet's Disconnect, owner decision 27.11.2026,
+// #4373 item 2): mounted in the page's body it would lie under that modal, inert, so it mounts in its host. The rest of
+// the host is inert while it asks; the safe answer has the first focus; focus goes back to the control read at close;
+// the question ends with its owner; its title keeps a name someone gave out of what is translated. Without a host,
+// nothing of that applies: the body, the confirming button first.
+test('a question over a sheet mounts in its host, holds the rest of the host inert until answered, and ends with its owner', async (t) => {
+    setup(t);
+    const host = document.createElement('dialog');
+    const panel = document.createElement('div');
+    const opener = document.createElement('button');
+    panel.appendChild(opener);
+    host.appendChild(panel);
+    document.body.appendChild(host);
+    opener.focus();
+    let target = opener;
+    const owner = new AbortController();
+    const answer = openConfirmDialog({ title: 'Disconnect {place}?', titleParams: { place: 'Acme' }, body: 'Its history stays.',
+        confirmLabel: 'Disconnect', cancelLabel: 'Keep it', danger: true, focusCancel: true, host, signal: owner.signal,
+        returnFocus: () => target });
+    const dialog = opened();
+    assert.equal(dialog.parentElement.parentElement, host, 'the question mounts in its host, never in the page under it');
+    assert.equal(panel.inert, true, 'what else the host holds is inert while it asks');
+    assert.equal(document.activeElement, dialog.querySelector('[data-confirm-cancel]'), 'the safe answer has the first focus');
+    const title = dialog.querySelector('h3');
+    assert.deepEqual([title.textContent, title.dataset.i18nFmt], ['Disconnect Acme?', 'Disconnect {place}?'], 'the name stays out of the overlay');
+    target = document.createElement('button');  // a repaint replaced the control that asked
+    panel.appendChild(target);
+    await press(dialog, '[data-confirm-cancel]');
+    assert.equal(await answer, false);
+    assert.deepEqual([opened(), panel.inert, document.activeElement === target], [null, false, true], 'focus goes back to the control read at close');
+    const ended = openConfirmDialog({ title: 'Disconnect?', host, signal: owner.signal });
+    assert.equal(panel.inert, true);
+    owner.abort();  // its owner closed
+    assert.equal(await ended, false, 'a question its owner left ends as a cancel');
+    assert.deepEqual([opened(), panel.inert], [null, false]);
+    const plain = openConfirmDialog({ title: 'Delete the note?', confirmLabel: 'Delete', danger: true });
+    const top = opened();
+    assert.deepEqual([top.parentElement.parentElement, panel.inert], [document.body, false], 'without a host: the body, nothing made inert');
+    assert.equal(document.activeElement, top.querySelector('[data-confirm-ok]'), 'and the confirming button first, as every other caller has it');
+    await press(top, '[data-confirm-cancel]');
+    assert.equal(await plain, false);
+});

@@ -34,8 +34,9 @@ export function openConfirmDialog({
     title,
     body,
     // With `bodyParams`, `body` is a template `fmt` fills (`Delete “{name}”?`): the translation memory is asked for the
-    // template, and the values (a name someone gave) stand in it as written.
+    // template, and the values (a name someone gave) stand in it as written. `titleParams` does the same for the title.
     bodyParams = null,
+    titleParams = null,
     details = null,
     // Caller-rendered rich content above the body: `mount(container, dialog)` fills the
     // container (the caller's own sanitizing renderer) and may return a disposer,
@@ -56,6 +57,14 @@ export function openConfirmDialog({
     confirmLabel = alert ? 'OK' : 'Continue',
     cancelLabel = 'Cancel',
     danger = false,
+    // A question over a sheet: `host` is the sheet's own modal (a native modal paints whatever is outside it under it,
+    // inert), where the question mounts; the rest of the host is inert until it is answered. `signal` ends the question
+    // with its owner, as a cancel. `returnFocus` is where focus goes back (a function is read at close, for a control a
+    // repaint may replace), by default the control that asked; `focusCancel` puts the first focus on the safe answer.
+    host = null,
+    signal = null,
+    returnFocus = undefined,
+    focusCancel = false,
 } = {}) {
     if (activeClose) activeClose(false);
     return new Promise((resolve) => {
@@ -64,7 +73,7 @@ export function openConfirmDialog({
         backdrop.innerHTML = `
             <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
                 <div class="ui-modal-head">
-                    <h3 id="confirm-dialog-title">${escapeHtml(title || 'Confirm action')}</h3>
+                    <h3 id="confirm-dialog-title">${titleParams ? '' : escapeHtml(title || 'Confirm action')}</h3>
                 </div>
                 <div class="ui-modal-body">
                     ${content?.mount ? `<div class="confirm-dialog-content-frame"><section class="confirm-dialog-content" data-confirm-content tabindex="0" aria-label="${escapeHtml(String(content.label || 'Details'))}"></section></div>` : ''}
@@ -88,7 +97,9 @@ export function openConfirmDialog({
         const fill = (element, key, params) => { filled.set(element, [key, params]); fmtInto(element, key, params); };
         const resay = () => { for (const [element, [key, params]] of filled) fmtInto(element, key, params); };
         if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
+        if (titleParams) fill(backdrop.querySelector('#confirm-dialog-title'), title, titleParams);
         let settled = false;
+        const under = host ? [...host.children].filter((node) => !node.inert) : [];
         let disposeFocus = null;
         let disposeContent = null;
         let disposeContentFade = null;
@@ -99,6 +110,8 @@ export function openConfirmDialog({
             globalThis.window?.removeEventListener?.('ouro:language-changed', resay);
             if (activeDialog === backdrop) activeDialog = null;
             if (activeClose === cancel) activeClose = null;
+            signal?.removeEventListener?.('abort', cancel);
+            under.forEach((node) => { node.inert = false; });  // first: focus returns to no inert control
             disposeFocus?.();
             disposeContentFade?.();
             try { disposeContent?.(); } catch { /* the dialog closes either way */ }
@@ -131,7 +144,8 @@ export function openConfirmDialog({
         };
         document.addEventListener('keydown', onKey);
         globalThis.window?.addEventListener?.('ouro:language-changed', resay);
-        document.body.appendChild(backdrop);
+        (host || document.body).appendChild(backdrop);
+        under.forEach((node) => { node.inert = true; });
         if (content?.mount) {
             const ok = backdrop.querySelector('[data-confirm-ok]');
             const disposer = content.mount(backdrop.querySelector('[data-confirm-content]'), {
@@ -154,10 +168,13 @@ export function openConfirmDialog({
         activeDialog = backdrop;
         activeClose = cancel;
         disposeFocus = bindDialogFocus(backdrop.querySelector('[role="dialog"]'), {
-            initialFocus: backdrop.querySelector(input ? '[data-confirm-input]' : '[data-confirm-ok]'),
+            initialFocus: backdrop.querySelector(input ? '[data-confirm-input]' : focusCancel && !alert ? '[data-confirm-cancel]' : '[data-confirm-ok]'),
             bodyRegion: !input && !details && !content?.mount ? tr('confirm.body_region', 'Confirmation text') : '',
             onEscape: cancel,
+            returnFocus,
         });
         backdrop.querySelector('[data-confirm-input]')?.select?.();
+        signal?.addEventListener?.('abort', cancel);
+        if (signal?.aborted) cancel();
     });
 }

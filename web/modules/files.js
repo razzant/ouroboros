@@ -306,7 +306,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         return wrapper;
     }
 
-    async function showModal({ title, message, input = false, initialValue = '', confirmLabel = 'OK', cancelLabel = 'Cancel', danger = false }) {
+    async function showModal({ title, message, input = false, initialValue = '', confirmLabel, cancelLabel = 'Cancel', danger = false }) {
         const result = await openConfirmDialog({
             title,
             body: message,
