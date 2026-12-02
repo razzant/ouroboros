@@ -343,6 +343,39 @@ def test_a_translated_wake_range_keeps_its_words_while_in_use_and_writes_them_on
     assert page.evaluate(WAKE_WORDS, row) == [WAKE_RU["Shortest wait, in seconds"], WAKE_RU["Longest wait, in seconds"], "с"]
 
 
+def test_leaving_an_untouched_wake_range_after_a_read_shows_the_unit_its_values_call_for(ui):
+    """A field of the wake range has the focus and nothing is typed: another device makes the pair whole minutes and the
+    page reads it meanwhile, so the range keeps seconds; Tab to its other field keeps them, Tab out of the range shows
+    minutes with the minutes names, and nothing is saved. Review of 02.12.2026: this leave was pinned in node alone."""
+    page, saves = _open(ui, tab="consciousness")
+    row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
+    shown = lambda: page.locator(row).evaluate(
+        "(el) => [...el.querySelectorAll('.settings-row-field > *')].map((n) => n.tagName === 'INPUT' ? n.value : n.textContent)")
+    names = lambda: page.locator(row).evaluate("(el) => [...el.querySelectorAll('input')].map((input) => input.getAttribute('aria-label'))")
+    focus_at = lambda: page.evaluate("""(s) => { const inputs = [...document.querySelector(s).querySelectorAll('input')];
+        return inputs.includes(document.activeElement) ? inputs.indexOf(document.activeElement) : 'outside'; }""", row)
+
+    def read(shortest):
+        ui["settings"]["OUROBOROS_BG_WAKEUP_MIN"] = shortest
+        with page.expect_response(_answers("/api/settings")) as reread:
+            page.evaluate(NOW)
+        _applied(page, reread)
+
+    page.wait_for_function("(s) => document.querySelector(s)?.querySelector('input')?.value === '5'", arg=row)
+    read(90)
+    assert shown() == ["90", "to", "7200", "s"], "another device's 90 s is no whole minute"
+    page.focus(f"{row} input >> nth=0")
+    read(120)
+    assert shown()[3] == "s", "a read keeps the unit while a field of the range has the focus"
+    page.keyboard.press("Tab")
+    assert [focus_at(), shown()[3]] == [1, "s"], "its other field is still the range"
+    page.keyboard.press("Tab")
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert focus_at() == "outside"
+    assert [shown(), names()] == [["2", "to", "120", "min"], ["Shortest wait, in minutes", "Longest wait, in minutes"]]
+    assert saves == [], "an untouched range saves nothing"
+
+
 def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(ui):
     # The Model door says the route the server publishes (an empty slot follows Main), never a guess from the slot.
     page, _ = _open(ui, tab="consciousness", consciousness={
