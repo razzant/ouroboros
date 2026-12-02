@@ -113,7 +113,9 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    touch and keyboard open, never hover alone. A host notice says what happened in one phrase of
    owner words, then the owner's next step when there is one (a control, a place in Settings, or that
    Ouroboros retries by itself once the retry is scheduled); its codes, raw errors, paths, worker slots
-   and commits are its details, behind Details for the owner and beside the phrase for the mind. A thing with an accepted name in the field keeps
+   and commits are its details, behind Details for the owner and beside the phrase for the mind
+   (together with any literal `instruction` command). Standalone System rows stay visible to all
+   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-5-planning-memory-and-skills.md`). A thing with an accepted name in the field keeps
    it (subagents, MCP servers, context window, max output tokens, worktrees, fallback models), the
    product's own things keep the product's names (rooms, places, wake-ups), and a plainer paraphrase
    replaces neither. Clarity comes from placement, never from
@@ -542,13 +544,16 @@ breaks the line; Ctrl, Cmd or Alt with Enter send like Enter. Enter sends
 nothing when it commits an input-method composition or the field is empty,
 disabled, read-only or settled, and once when held; a rejected answer keeps
 its draft. A message field grows with its text or placeholder to one cap, then
-scrolls; touch keyboards are asked for a Send label (support varies). Under a phone
-keyboard the composer caps at a quarter of the visible height, keeps a line and 60 px of
-feed; a shorter room sheds air and the capsule row, then feed. The composer never rises over the
+scrolls; touch keyboards are asked for a Send label (support varies). Under a touch
+keyboard the room gets shorter in either layout, and docked the sidebar stays beside it: the
+composer caps at a quarter of the visible height, keeps a line and 60 px of
+feed; a shorter room sheds air and the capsule row, then feed. A docked room too short for its bar
+and one line of its field stays as tall as the window and leaves the typed line to the browser. The composer never rises over the
 bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
 reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
 reply and staged files with a line and those 60 px is short for them while they stay, and keeps the
-60 px, so what floats above the composer stays clear. Reading back puts the keyboard
+60 px, so what floats above the composer stays clear. A short room whose bar and composer leave no band
+for what floats above the composer shows none of it until the band returns or the keyboard goes down. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.

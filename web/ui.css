@@ -9,7 +9,6 @@
     --menu-rgb: 17, 18, 19;
     --media-rgb: 9, 9, 10;
     --wizard-panel-rgb: 21, 22, 23;
-    --wizard-rgb: 9, 9, 10;
     --code-bg: #0b0b0c;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     --control-disabled-opacity: 0.55;
@@ -397,7 +396,6 @@
     --menu-rgb: 250, 251, 253;
     --media-rgb: 244, 245, 248;
     --wizard-panel-rgb: 255, 255, 255;
-    --wizard-rgb: 255, 255, 255;
     --code-bg: #f2f4f7;
     --bg-primary: #ffffff;
     --bg-secondary: #f5f6f8;
@@ -681,6 +679,11 @@
 .btn-float:not(:disabled):active { filter: var(--press) var(--press); }
 /* A control inside a row is the small capsule: the row height, a tighter inset, the meta text size. */
 .btn-sm { --control-h: var(--control-h-sm); --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
+/* A capsule holding one shared glyph and no words (the ×, a sheet's or a dialog's way out from its head; the reader's
+   zoom, − and +) is round: as wide as it is tall, the glyph at 16px. Its accessible name says what it does and is also
+   its tooltip. */
+.btn-glyph { --control-pad-x: 0; flex: none; width: var(--control-h); }
+.btn-glyph > svg { display: block; width: var(--space-4); height: var(--space-4); }
 /* A round button holding one glyph inside an object (a staged file's ×): the glyph lies on a 24px plate in the quiet
    tone, which reads on the object's surface in both themes (the capsule surface is that same white in the light one),
    with no shadow of its own. Hover and a press take the plate one quiet step deeper (a press also under a finger,
@@ -961,9 +964,12 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    a part no entry covers is added here with its recipe. The home test (web/tests/ui_primitives.test.js) reads this
    list both ways: what an entry names is selected in this sheet, and every class this sheet selects, and every part
    it draws by an attribute alone, is named by an entry, each part by one entry.
-   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm — a command, a capsule on the
-     rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content and
-     .btn-sm the small capsule in a row. Hover and press change its colour, never its height; focus wears the ring;
+   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm .btn-glyph — a command, a capsule
+     on the rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content,
+     .btn-sm the small capsule in a row and .btn-glyph a round one holding one shared glyph alone (page_icons.js
+     SHELL_ICONS: a sheet's or a dialog's head closes it with the ×, never the word; a Close among a dialog's own
+     actions keeps its word), named by its accessible name, which is also its tooltip. Hover and press change its
+     colour, never its height; focus wears the ring;
      disabled lies flat; one held with its reason stands in a .ui-hint-host. A page sizes it only by a --control-*
      token on a scope (the lock above) and adds no tone or outline.
    - .app-tab .app-tab-pill .active .is-active — a view of one page, in the page's own strip: the chosen tab is the
@@ -1983,7 +1989,9 @@ html[data-layout="stack"] { --search-h: 44px; }
     .ui-switch-field { min-height: var(--touch-target-min); }
 }
 .ui-status:empty { display: none; }
-@media (max-width: 640px), (pointer: coarse) {
+/* A field's words follow the pointer, never the window's width: the body size under a mouse in any window, and under
+   a finger the 16px a phone does not zoom into on focus. */
+@media (pointer: coarse) {
     .ui-control { font-size: var(--type-section); }
 }
 @media (prefers-reduced-motion: reduce) {
