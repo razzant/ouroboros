@@ -387,6 +387,10 @@ def test_setup_and_settings_draw_the_one_form_and_the_setup_card_its_chosen_rhyt
     text = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--text-primary')")
     assert setup["fields"] == settings["fields"], (setup, settings)
     assert setup_boxes == settings_boxes and setup_boxes["route"] == 640, (setup_boxes, settings_boxes)
+    # A switched-off agent's card is never dimmed: the card and its switch stand at full strength.
+    off = page.locator('#onboarding-available-subagents [data-subagent-field="enabled"]:not(:checked)').first
+    assert off.evaluate("""box => [box.closest('[data-subagent-row]'), box.closest('.available-subagent-enable')]
+        .map((el) => getComputedStyle(el).opacity)""") == ["1", "1"]
     assert setup["card"] == ["12px", "12px", "12px"], setup  # --space-3 inside and between the parts
     assert (setup["heading"][0], setup["heading"][2]) == ("14px", "600"), setup
     assert page.evaluate("color => { const probe = document.body.appendChild(document.createElement('i')); probe.style.color = color;"
