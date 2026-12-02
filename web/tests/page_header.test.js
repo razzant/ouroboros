@@ -85,9 +85,10 @@ test('Back is the shell\'s round control; its words are written only for a retur
 // The rules of a stylesheet's section, flat (a query's rules too): each selector with its `:is()` alternatives as a set
 // and its declarations by property, so neither the order of alternatives nor the spacing is read as a fact.
 function rulesOf(css) {
+    const tidy = (text) => text.trim().replace(/\s*>\s*/g, ' > ').replace(/\s+/g, ' ');  // `a>b` and `a > b` alike
     return [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => ({
-        selector: selector.trim().replace(/\s+/g, ' '),
-        is: new Set([...selector.matchAll(/:is\(((?:[^()]|\([^()]*\))*)\)/g)].flatMap(([, list]) => list.split(',').map((part) => part.trim()))),
+        selector: tidy(selector),
+        is: new Set([...selector.matchAll(/:is\(((?:[^()]|\([^()]*\))*)\)/g)].flatMap(([, list]) => list.split(',').map(tidy))),
         body: Object.fromEntries(body.split(';').map((line) => line.split(':')).filter(([name, ...value]) => name.trim() && value.length)
             .map(([name, ...value]) => [name.trim(), value.join(':').trim().replace(/\s+/g, ' ')])),
     }));
