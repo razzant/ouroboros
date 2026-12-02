@@ -832,7 +832,7 @@ def prospective_wrapup_attempt_request(
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     if use_local:
         target, candidate = llm._prepared_local_candidate(
-            messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort)
+            messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort, model_role=model_role)
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
 
     resolved = None

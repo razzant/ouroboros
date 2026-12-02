@@ -118,12 +118,8 @@
             "response_finish_reason": "stop",
             "effort": {
               "requested": "medium",
-              "sent": {
-                "extra_body.chat_template_kwargs": {
-                  "enable_thinking": true
-                }
-              },
-              "sent_state": "explicit",
+              "sent": {},
+              "sent_state": "omitted",
               "sent_source": "host_candidate",
               "reported": null,
               "report_source": null
@@ -184,14 +180,9 @@
                   }
                 }
               ],
-              "tool_choice": "auto",
-              "extra_body": {
-                "chat_template_kwargs": {
-                  "enable_thinking": true
-                }
-              }
+              "tool_choice": "auto"
             },
-            "payload_sha256": "a48f4c45e3b61597ad4d0809611fe46604756d1aab980866aae2961d3a391bff"
+            "payload_sha256": "a3db147cb36ca7f195a5167ed3b4d6dc57615f4b9537c785b271f2aa4e8b9de5"
           }
         ],
         "physical_attempts": [
@@ -199,8 +190,8 @@
             "source": "llm.local",
             "model": "local-model",
             "provider": "local",
-            "candidate_raw_sha256": "a48f4c45e3b61597ad4d0809611fe46604756d1aab980866aae2961d3a391bff",
-            "candidate_raw_size_bytes": 553,
+            "candidate_raw_sha256": "a3db147cb36ca7f195a5167ed3b4d6dc57615f4b9537c785b271f2aa4e8b9de5",
+            "candidate_raw_size_bytes": 490,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 3,
@@ -271,14 +262,9 @@
                   "content": "hello"
                 }
               ],
-              "max_tokens": 2048,
-              "extra_body": {
-                "chat_template_kwargs": {
-                  "enable_thinking": true
-                }
-              }
+              "max_tokens": 2048
             },
-            "payload_sha256": "22a717fbf7bc30eba7f421f9c96050f9a69cdae65b64315a703089d593073861"
+            "payload_sha256": "7ecca22acedaaa8ee40464b2cbb1738b638e637950bdc029942931429919f427"
           }
         ],
         "physical_attempts": [
@@ -286,8 +272,8 @@
             "source": "llm.local",
             "model": "local-model",
             "provider": "local",
-            "candidate_raw_sha256": "22a717fbf7bc30eba7f421f9c96050f9a69cdae65b64315a703089d593073861",
-            "candidate_raw_size_bytes": 202,
+            "candidate_raw_sha256": "7ecca22acedaaa8ee40464b2cbb1738b638e637950bdc029942931429919f427",
+            "candidate_raw_size_bytes": 139,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "unresolved",
             "transitions": 4
@@ -364,14 +350,9 @@
                   "content": "hello"
                 }
               ],
-              "max_tokens": 2048,
-              "extra_body": {
-                "chat_template_kwargs": {
-                  "enable_thinking": true
-                }
-              }
+              "max_tokens": 2048
             },
-            "payload_sha256": "22a717fbf7bc30eba7f421f9c96050f9a69cdae65b64315a703089d593073861"
+            "payload_sha256": "7ecca22acedaaa8ee40464b2cbb1738b638e637950bdc029942931429919f427"
           }
         ],
         "physical_attempts": [
@@ -379,8 +360,8 @@
             "source": "llm.local",
             "model": "local-model",
             "provider": "local",
-            "candidate_raw_sha256": "22a717fbf7bc30eba7f421f9c96050f9a69cdae65b64315a703089d593073861",
-            "candidate_raw_size_bytes": 202,
+            "candidate_raw_sha256": "7ecca22acedaaa8ee40464b2cbb1738b638e637950bdc029942931429919f427",
+            "candidate_raw_size_bytes": 139,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "unresolved",
             "transitions": 4
@@ -451,14 +432,9 @@
                   "content": "hello"
                 }
               ],
-              "max_tokens": 2048,
-              "extra_body": {
-                "chat_template_kwargs": {
-                  "enable_thinking": true
-                }
-              }
+              "max_tokens": 2048
             },
-            "payload_sha256": "22a717fbf7bc30eba7f421f9c96050f9a69cdae65b64315a703089d593073861"
+            "payload_sha256": "7ecca22acedaaa8ee40464b2cbb1738b638e637950bdc029942931429919f427"
           }
         ],
         "physical_attempts": [
@@ -466,8 +442,8 @@
             "source": "llm.local",
             "model": "local-model",
             "provider": "local",
-            "candidate_raw_sha256": "22a717fbf7bc30eba7f421f9c96050f9a69cdae65b64315a703089d593073861",
-            "candidate_raw_size_bytes": 202,
+            "candidate_raw_sha256": "7ecca22acedaaa8ee40464b2cbb1738b638e637950bdc029942931429919f427",
+            "candidate_raw_size_bytes": 139,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "unresolved",
             "transitions": 4
@@ -552,14 +528,9 @@
                   "content": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
                 }
               ],
-              "max_tokens": 256,
-              "extra_body": {
-                "chat_template_kwargs": {
-                  "enable_thinking": true
-                }
-              }
+              "max_tokens": 256
             },
-            "payload_sha256": "9333249835d3af28bcdd51d5077d652ce1591021936c083a02e3e4c59af7c029"
+            "payload_sha256": "b98b4ee286f35c5bf5a0b92813451be49c0cce7895d718a5c73c95c08d74a9bf"
           }
         ],
         "physical_attempts": [
@@ -567,8 +538,8 @@
             "source": "llm.local",
             "model": "local-model",
             "provider": "local",
-            "candidate_raw_sha256": "9333249835d3af28bcdd51d5077d652ce1591021936c083a02e3e4c59af7c029",
-            "candidate_raw_size_bytes": 12625,
+            "candidate_raw_sha256": "b98b4ee286f35c5bf5a0b92813451be49c0cce7895d718a5c73c95c08d74a9bf",
+            "candidate_raw_size_bytes": 12562,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "unresolved",
             "transitions": 4

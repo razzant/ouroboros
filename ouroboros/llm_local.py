@@ -55,19 +55,25 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
     return ctx_len, local_max
 
 
-def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, built_in: bool = False) -> None:
+# The model roles whose calls are Main's own work (``model_slots``: Main's slot; ``route_choice.LEAD_ROLE``: this work's
+# model). The owner's decision of 30.11, «Оставить рассуждение», is that Main on a local model reasons.
+MAIN_WORK_ROLES = frozenset({"main", "lead"})
+
+
+def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, keeps_reasoning: bool = False) -> None:
     """Add a local chat template's reasoning switch beside any effort field. ``none`` sends ``enable_thinking: false``:
     Qwen-family templates reason unless told not to, and vLLM and SGLang hear it only in ``chat_template_kwargs``
     (llama.cpp reads both; a server refusing the field loses it once, ``request_wire_contract.NESTED_TEMPLATE_FIELD``).
-    On a person's own server every other effort keeps the template's own default.
+    Any other effort keeps the template's own default.
 
-    The built-in server (``built_in``; ``local_model_server`` hands the field to its formatter) is told for every
-    effort, true for any but ``none``, as llama.cpp's own server tells a template that reads it (b12421
-    ``tools/server/server-context.cpp`` 1704-1716, ``common/chat.cpp`` 1077): its template is the GGUF's, and one whose
-    default is off (Gemma 4's ``enable_thinking | default(false)``) would otherwise never reason, an effort nobody chose
-    (council TC, 2026-12-02; the owner's 30.11 decision «Оставить рассуждение»)."""
+    ``keeps_reasoning`` is Main's own work on the built-in server (``MAIN_WORK_ROLES``; ``local_model_server`` hands
+    the field to its formatter): there every effort but ``none`` sends true, as llama.cpp's own server tells a template
+    that reads it (b12421 ``tools/server/server-context.cpp`` 1704-1716, ``common/chat.cpp`` 1077). The GGUF's template
+    may default to off, so Main would never reason: Gemma 4's (``enable_thinking | default(false)``) and the shipped
+    Qwen3.5-9B preset's (unsloth, revision 3885219b: only an explicit true opens ``<think>``). Service calls (Safety,
+    memory drafts, naming, translation) keep the template's default (council TC r2, 2026-12-02)."""
     off = str(effort or "").strip().lower() == "none"
-    if off or built_in:
+    if off or keeps_reasoning:
         payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": not off}
 
 
@@ -297,15 +303,16 @@ class _LocalLaneMixin:
         return _finalized_physical_candidate(target, payload, "chat.completions")
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                                  *, queued=False, base_url=None):
+                                  *, queued=False, base_url=None, model_role=""):
         """The measured, sealed request shared by the built-in sender and its budget lookahead.
 
         ``queued`` is the sender's own preparation: its count is a request to the built-in server that waits on
         the inference lock like a generation, so it takes the server's slot first and opens no connection before it
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
-        in line behind the work it prices. Every effort carries its template switch, off for ``none`` and on for any
-        other, counted and sent alike (``carry_template_effort``; ``local_model_server`` hands it to the formatter)."""
+        in line behind the work it prices. The template switch is counted and sent alike (``carry_template_effort``;
+        ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of Main's own work
+        (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise."""
         from ouroboros.send_clock import stamp_clock_note
 
         if base_url is None and not queued:
@@ -320,7 +327,7 @@ class _LocalLaneMixin:
                                                       processing_preference=processing_preference,
                                                       base_url=base_url)
         target["requested_reasoning_effort"] = reasoning_effort
-        carry_template_effort(payload, reasoning_effort, built_in=True)
+        carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with measurement_slot(target, wait=queued) as admitted:
             return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)
@@ -330,6 +337,7 @@ class _LocalLaneMixin:
         max_tokens: int, tool_choice: str, timeout: Optional[float] = None,
         processing_preference: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        model_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send exactly the previously prepared complete local candidate."""
         client = self._get_local_client()
@@ -339,7 +347,7 @@ class _LocalLaneMixin:
         client_base_url = getattr(client, "base_url", None)
         local_target, candidate = self._prepared_local_candidate(
             messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-            queued=True, base_url=str(client_base_url) if client_base_url else None)
+            queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role)
         # The SDK timeout is transport-only and is narrowed again after the slot wait.
         transport_timeout = float(timeout) if timeout and timeout > 0 else getattr(client, "timeout", None)
         clean_tools = candidate.get("tools")

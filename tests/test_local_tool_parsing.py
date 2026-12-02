@@ -886,8 +886,9 @@ OWN_GEMMA4 = [
 
 
 def _local_lane(tmp_path, monkeypatch, replies):
-    """``ask(messages, tools=None, effort="medium") -> (message, payload)``: the built-in lane answering with the next
-    of ``replies`` through a stand-in SDK, the payload as the lane sent it."""
+    """``ask(messages, tools=None, effort="medium", model_role="main") -> (message, payload)``: the built-in lane, as
+    Main's own work unless told otherwise, answering with the next of ``replies`` through a stand-in SDK, the payload
+    as the lane sent it."""
     from ouroboros import llm_local, local_model, usage_accounting as ua
     from ouroboros.llm import LLMClient
 
@@ -911,10 +912,10 @@ def _local_lane(tmp_path, monkeypatch, replies):
     monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
         completions=SimpleNamespace(create=create))))
 
-    def ask(messages, tools=None, effort="medium"):
+    def ask(messages, tools=None, effort="medium", model_role="main"):
         with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-gemma4")):
             message, _usage = client.chat(messages=copy.deepcopy(messages), model="local", use_local=True,
-                                          max_tokens=64, tools=tools, reasoning_effort=effort)
+                                          max_tokens=64, tools=tools, reasoning_effort=effort, model_role=model_role)
         return message, sent[-1]
 
     return ask

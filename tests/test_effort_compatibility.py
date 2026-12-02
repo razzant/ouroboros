@@ -573,10 +573,13 @@ def test_native_omission_is_recorded_without_inventing_provider_effort(tmp_path,
     assert rows[-1]["effort"] == usage["effort"]
 
 
+@pytest.mark.parametrize("model_role", ["", "safety", "main"], ids=["unnamed-call", "service-call", "main-work"])
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_local_driver_retains_known_intent_and_sends_only_its_template_switch(tmp_path, monkeypatch, asynchronous):
-    """The built-in server takes no effort field: the requested level stays the intent, and what is sent is its
-    template's switch, on for any effort but ``none`` (``llm_local.carry_template_effort``)."""
+def test_local_driver_retains_known_intent_and_sends_only_its_template_switch(tmp_path, monkeypatch, asynchronous,
+                                                                             model_role):
+    """The built-in server takes no effort field: the requested level stays the intent. Main's own work sends its
+    template's switch, on for any effort but ``none``; any other call sends nothing for a positive effort, the
+    template's own default (``llm_local.carry_template_effort``)."""
     from types import SimpleNamespace
     from ouroboros import llm_local, local_model
 
@@ -589,14 +592,15 @@ def test_local_driver_retains_known_intent_and_sends_only_its_template_switch(tm
         completions=SimpleNamespace(create=lambda **payload: sent.append(payload) or _Response()))))
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-intent")):
         kwargs = dict(messages=[{"role": "user", "content": "hi"}], model="local", use_local=True,
-                      reasoning_effort="ultra", max_tokens=32)
+                      reasoning_effort="ultra", max_tokens=32, model_role=model_role)
         _, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
     assert len(sent) == 1 and "reasoning_effort" not in sent[0] and "reasoning" not in sent[0]
-    switch = {"chat_template_kwargs": {"enable_thinking": True}}
-    assert sent[0]["extra_body"] == switch
+    switch = {"enable_thinking": True} if model_role == "main" else None
+    assert (sent[0].get("extra_body") or {}).get("chat_template_kwargs") == switch
     assert usage["effort"] == {
-        "requested": "ultra", "sent": {"extra_body.chat_template_kwargs": switch["chat_template_kwargs"]},
-        "sent_state": "explicit", "sent_source": "host_candidate", "reported": None, "report_source": None,
+        "requested": "ultra", "sent": {"extra_body.chat_template_kwargs": switch} if switch else {},
+        "sent_state": "explicit" if switch else "omitted", "sent_source": "host_candidate", "reported": None,
+        "report_source": None,
     }
     rows = ledger_rows(tmp_path)
     assert rows[-1]["state"] == "settled" and rows[-1]["effort"] == usage["effort"]
