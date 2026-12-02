@@ -595,7 +595,7 @@ def _installs_nothing() -> str:
 
 
 def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
-    if skipped := _installs_nothing():
+    if skipped := _installs_nothing() or _foreign("Dependency sync"):  # this launch's interpreter and watermark
         log.info("Dependency sync installs nothing (%s; %s).", skipped, reason)
         return True, skipped
 
@@ -675,7 +675,7 @@ def import_test() -> Dict[str, Any]:
         _SMOKED["head"] = head
     if r.returncode != 0:
         _forget_dependency_fingerprint()  # a broken environment is re-synced next time, never skipped
-    elif before and before == _bootstrap_snapshot():
+    elif before and before == _bootstrap_snapshot() and not _foreign("Bootstrap receipt"):
         from ouroboros.utils import atomic_write_json
         try:
             atomic_write_json(_bootstrap_receipt_path(), before)
@@ -737,7 +737,8 @@ def _recovery_checkout(reason: str, handoff) -> Tuple[bool, str]:
 def _forget_dependency_fingerprint() -> None:
     try:
         from ouroboros.startup_migrations import stamp
-        stamp(_go().DRIVE_ROOT, dependencies=None)
+        if not _foreign("Dependency fingerprint reset"):
+            stamp(_go().DRIVE_ROOT, dependencies=None)
     except Exception:
         log.warning("Dependency fingerprint not cleared after a failed import test", exc_info=True)
 
@@ -854,6 +855,8 @@ def _record_checkout_facts(facts: dict, *, invalidate_bootstrap: bool = True, st
     """Field-update the checkout projection (#1307): never a stale whole-state write."""
     from supervisor import state as sup_state
 
+    if _foreign("Checkout facts"):  # decided first: this launch's receipt, state and stamp stay as they are
+        return
     drive = _go().current_drive_root()
     if invalidate_bootstrap:
         # Restore and managed rollback also reach this seam, including a reset
@@ -942,13 +945,25 @@ def _bootstrap_receipt_path() -> pathlib.Path:
 
 
 def _bootstrap_receipt() -> dict:
+    """The receipt both boot shortcuts reuse; ``{}``, never opened, over another checkout's data root (#4696)."""
+    if _foreign("Bootstrap receipt reuse"):
+        return {}
     from ouroboros.utils import read_json_dict
     return read_json_dict(_bootstrap_receipt_path()) or {}
 
 
 def _forget_bootstrap_receipt() -> None:
     # Invalidation must finish before a tree mutation can reuse the same HEAD.
-    _bootstrap_receipt_path().unlink(missing_ok=True)
+    if not _foreign("Bootstrap receipt invalidation"):
+        _bootstrap_receipt_path().unlink(missing_ok=True)
+
+
+def _foreign(what: str) -> str:
+    """``launch_roots.foreign_checkout`` for git_ops' own pair: ``what`` skips another checkout's data root (#4696)."""
+    from ouroboros.launch_roots import foreign_checkout
+    if why := foreign_checkout(_go().current_repo_dir(), _go().current_drive_root()):
+        log.warning("%s skipped: %s", what, why)
+    return why
 
 
 def _bootstrap_snapshot() -> Optional[dict]:

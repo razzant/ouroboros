@@ -502,6 +502,34 @@ test('New circle: a name first; the words are the owner\'s; a refusal keeps both
     assert.ok(work.hasAttribute('open'), 'the new circle opens');
 });
 
+test('while a circle is being made New circle gives up its place; Cancel gives it back with the focus, and so does the circle made', async (t) => {
+    // Owner 27.11.2026 (#4373 item 4): during creation the form's Save and Cancel are the one place to finish or cancel.
+    let refuse = true;
+    const view = page(t, { writes: { createCircle: async (request) => {
+        if (refuse) { refuse = false; throw Object.assign(new Error('circle_name_taken: another circle has this name.'), { status: 400 }); }
+        return { id: 'work', name: request.name, text: '', textAuthor: 'owner', textAt: '', revision: 1 };
+    } } });
+    await settled();
+    const newCircle = view.controller.page.querySelector('[data-circles-act="new"]');
+    assert.equal(newCircle.hidden, false, 'at rest the band ends with New circle');
+    await view.press('[data-circles-act="new"]');
+    assert.ok(view.body.querySelector('[data-circle-new]'));
+    assert.equal(newCircle.hidden, true, 'the form is open: New circle gives up its place');
+    await view.controller.refresh();
+    assert.equal(newCircle.hidden, true, 'every paint keeps it so');
+    await view.press('[data-circles-act="cancel-new"]');
+    assert.deepEqual([newCircle.hidden, view.env.document.activeElement === newCircle], [false, true], 'Cancel gives it back, with the focus');
+    await view.press('[data-circles-act="new"]');
+    await view.type('new:name', 'Work');
+    await view.press('[data-circles-act="create"]');
+    assert.match(view.body.textContent, /another circle has this name/);
+    assert.equal(newCircle.hidden, true, 'a refusal keeps the form, and with it the one place to finish');
+    view.serve({ ...RESPONSE, circles: [...RESPONSE.circles, { circle_id: 'work', name: 'Work', text: '', text_author: 'owner', text_at: '', revision: 1 }] });
+    await view.press('[data-circles-act="create"]');
+    assert.equal(view.body.querySelector('[data-circle-new]'), null);
+    assert.equal(newCircle.hidden, false, 'the circle is made: New circle is back');
+});
+
 test('a fold a paint inserted open echoes its own toggle later; the echo does not undo the circle the page chose', async (t) => {
     const work = { circle_id: 'work', name: 'Work', text: '', text_author: 'owner', text_at: '', revision: 1 };
     const view = page(t, { writes: { createCircle: async (request) => ({ id: 'work', name: request.name, text: '', textAuthor: 'owner', textAt: '', revision: 1 }) } });
