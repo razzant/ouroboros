@@ -532,3 +532,56 @@ test('a switch, Back and a search field are drawn only as their own part (S4)', 
     assert.deepEqual(rawFormFaults({ 'skills.js': '<p>no field</p>' }, {}, owed),
         ['skills.js: SEARCH_OWED names id="skills-installed-search", which no search field here carries']);
 });
+
+// The way out of a sheet (DESIGN "Layers and dismissal"; #4373 item 7, owner decision 27.11.2026) is one control: the
+// round capsule (.btn-glyph) holding the shared × alone, named by its accessible name, which is also its tooltip, never
+// the word Close or a typed mark. The sheets on the reader's chrome mark it with its one class, written in markup or
+// built by DOM calls; a selector that only finds it (.document-reader-close) draws nothing.
+const SHEET_CLOSE = /(?<![.\w-])document-reader-close\b/g;
+
+function wayOutFaults(modules) {
+    const faults = [];
+    for (const [name, source] of Object.entries(modules)) {
+        for (const match of source.matchAll(SHEET_CLOSE)) {
+            const start = source.lastIndexOf('<button', match.index);
+            const tag = start < 0 ? null : tagFrom(source, start);
+            let whole;
+            if (tag && tag.end > match.index) {
+                const label = /\saria-label="([^"]+)"/.exec(tag.text)?.[1];
+                whole = /\bbtn-glyph\b/.test(tag.text) && Boolean(label) && label === /\stitle="([^"]+)"/.exec(tag.text)?.[1]
+                    && source.startsWith('${SHELL_ICONS.close}</button>', tag.end);
+            } else {
+                const line = source.indexOf('\n', match.index);
+                const built = source.slice(source.lastIndexOf('\n', match.index) + 1, line < 0 ? undefined : line);
+                const after = source.slice(match.index, match.index + 300);
+                // Built by DOM calls: no words given with its classes; its glyph and its name are written after it.
+                whole = /\bbtn-glyph\b/.test(built) && !/document-reader-close['"`]\s*,/.test(built)
+                    && /\.innerHTML = SHELL_ICONS\.close\b/.test(after) && /setAttribute\('aria-label', /.test(after)
+                    && /\.title = /.test(after);
+            }
+            if (!whole) faults.push(`${name}: a sheet's way out that is not the shared × alone, named and titled`);
+        }
+    }
+    return faults;
+}
+
+test("a sheet's way out is the shared × alone, named, its name also its tooltip (#4373 item 7)", () => {
+    assert.deepEqual(wayOutFaults(moduleSources), []);
+    const good = '`<button type="button" class="btn btn-default btn-glyph document-reader-close" data-x aria-label="Close" '
+        + 'title="Close">${SHELL_ICONS.close}</button>`';
+    const built = "const close = element(doc, 'button', 'btn btn-default btn-glyph document-reader-close');\n"
+        + "close.innerHTML = SHELL_ICONS.close;\nclose.setAttribute('aria-label', 'Close');\nclose.title = 'Close';\n";
+    // The forms that keep working: the shared × in markup or built by DOM calls, and selectors that only find it.
+    assert.deepEqual(wayOutFaults({ 'a.js': good, 'b.js': built, 'c.js': "dialog.querySelector('.document-reader-close').click();" }), []);
+    // Each blocked form is caught where it stands: the word, a typed mark, an unnamed or untitled glyph, a capsule that is
+    // not round, and a DOM-built word.
+    assert.deepEqual(wayOutFaults({
+        'a.js': '`<button type="button" class="btn btn-default document-reader-close" data-x>Close</button>`',
+        'b.js': '`<button type="button" class="btn btn-default btn-glyph document-reader-close" aria-label="Close" title="Close">×</button>`',
+        'c.js': '`<button type="button" class="btn btn-default btn-glyph document-reader-close" title="Close">${SHELL_ICONS.close}</button>`',
+        'd.js': '`<button type="button" class="btn btn-default btn-glyph document-reader-close" aria-label="Close">${SHELL_ICONS.close}</button>`',
+        'e.js': '`<button type="button" class="btn btn-default document-reader-close" aria-label="Close" title="Close">${SHELL_ICONS.close}</button>`',
+        'f.js': "const close = element(doc, 'button', 'btn btn-default btn-glyph document-reader-close', 'Close');\n",
+        'g.js': `${good}\n'<button class="btn btn-default document-reader-close">Close</button>'`,
+    }).map((fault) => fault.split(':')[0]), ['a.js', 'b.js', 'c.js', 'd.js', 'e.js', 'f.js', 'g.js']);
+});

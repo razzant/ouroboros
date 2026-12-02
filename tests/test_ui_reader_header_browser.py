@@ -78,7 +78,7 @@ STATE = """() => {
         caption: document.querySelector('figcaption')?.textContent,
         labelled: dialog.getAttribute('aria-labelledby') === title.id,
         buttons: [...dialog.querySelectorAll('header button')].filter(b => b.getClientRects().length).map(b => {
-            const r = box(b); return {label: b.textContent, ...r,
+            const r = box(b); return {label: b.getAttribute('aria-label') || b.textContent, ...r,
                 hit: b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))};
         }), opened: window.opened, bodyText: body.textContent};
 }"""
@@ -192,7 +192,7 @@ def test_long_reader_title_keeps_controls_and_content_reachable(component_url, t
                         focused = []
                         for _ in state["buttons"]:
                             page.keyboard.press(tab)
-                            focused.append(page.evaluate("() => document.activeElement.textContent"))
+                            focused.append(page.evaluate("() => document.activeElement.getAttribute('aria-label') || document.activeElement.textContent"))
                         assert focused == [button["label"] for button in state["buttons"]], focused
                         page.keyboard.press(tab)
                         assert page.locator(".document-reader-body").evaluate("n => n === document.activeElement")
@@ -291,12 +291,24 @@ GROUPS = """() => {
     const dialog = document.querySelector('dialog.document-reader[open]');
     const box = el => { const r = el.getBoundingClientRect();
         return {top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right)}; };
+    // A control is read by its accessible name (a glyph's is its only one) and a row by its centre line: the strip's
+    // options stand inside its track, a capsule beside it on the same line.
     const group = selector => [...dialog.querySelectorAll(`${selector} button`)].filter(b => b.getClientRects().length)
-        .map(b => { const r = box(b); return {label: b.textContent, ...r,
+        .map(b => { const r = box(b); return {label: b.getAttribute('aria-label') || b.textContent, ...r,
+            middle: Math.round((r.top + r.bottom) / 2), round: Math.abs((r.right - r.left) - (r.bottom - r.top)) <= 1,
+            glyph: Boolean(b.querySelector(':scope > svg[data-glyph="fluent"]')),
             hit: b.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2))}; });
     const head = dialog.querySelector('.document-reader-head');
+    const close = dialog.querySelector('.document-reader-close'), strip = dialog.querySelector('.document-reader-views');
+    const closeBox = box(close);
     return {width: innerWidth, head: box(head), headOverflow: head.scrollWidth - head.clientWidth,
-        close: box(dialog.querySelector('.document-reader-close')), views: group('.document-reader-views'),
+        close: {...closeBox, middle: Math.round((closeBox.top + closeBox.bottom) / 2), words: close.textContent,
+            name: close.getAttribute('aria-label'), tip: close.title, glyph: Boolean(close.querySelector(':scope > svg[data-glyph="fluent"]')),
+            round: Math.abs((closeBox.right - closeBox.left) - (closeBox.bottom - closeBox.top)) <= 1},
+        strip: strip.hidden ? null : {shared: strip.classList.contains('ui-segment-group'),
+            chosen: [...strip.querySelectorAll('.ui-segment.active')].map(b => b.dataset.readerView),
+            fill: !strip.querySelector('.ui-segment-fill')?.hidden},
+        views: group('.document-reader-views'),
         zoom: group('.document-reader-zoom'), file: group('.document-reader-file'),
         menus: dialog.querySelectorAll('[role="menu"], [aria-haspopup="menu"]').length};
 }"""
@@ -334,30 +346,41 @@ def test_phone_reader_keeps_every_action_in_sight_in_two_groups(component_url, t
                         page.screenshot(path=str(evidence / f"{key}-groups.png"))
                         views, file = state["views"], state["file"]
                         expected = (["Formatted", "Source"], [], ["Download"]) if case == "answer" else (
-                            ([], ["−", "Reset", "+"], ["Copy", "Open", "Download"]))
+                            ([], ["Zoom out", "Reset", "Zoom in"], ["Copy", "Open", "Download"]))
                         assert ([b["label"] for b in views], [b["label"] for b in state["zoom"]],
                                 [b["label"] for b in file]) == expected, state
                         assert state["menus"] == 0 and state["headOverflow"] <= 1, state
                         for button in views + state["zoom"] + file:
                             assert button["hit"] and button["left"] >= 0 and button["right"] <= width + 1, state
+                        # The way out is the shared × alone, round and named; the zoom's − and + the shared glyphs; the
+                        # view is the shared strip, its fill under the chosen Formatted (#4373 item 7).
+                        close = state["close"]
+                        assert (close["words"], close["name"], close["tip"], close["glyph"], close["round"]) == (
+                            "", "Close document", "Close document", True, True), state
+                        assert [(b["glyph"], b["round"]) for b in state["zoom"]] == (
+                            [(True, True), (False, False), (True, True)] if state["zoom"] else []), state
+                        assert state["strip"] == ({"shared": True, "chosen": ["formatted"], "fill": True}
+                                                  if case == "answer" else None), state
                         # A group is one row; the file's actions never come before the view.
                         groups = [group for group in (views, state["zoom"], file) if group]
-                        assert all(len({b["top"] for b in group}) == 1 for group in groups), state
+                        assert all(len({b["middle"] for b in group}) == 1 for group in groups), state
                         assert file[0]["top"] >= (state["zoom"] or views)[0]["top"], state
                         if width == 390:
                             # Actions are under the name's row (Close), and only as many rows as the groups need.
                             anchor = state["zoom"] or views
                             assert anchor[0]["top"] >= state["close"]["bottom"], state
                             if case == "answer":
-                                assert file[0]["top"] == views[0]["top"], state
-                                assert state["head"]["bottom"] - state["head"]["top"] <= 100, state
+                                assert file[0]["middle"] == views[0]["middle"], state
+                                # The name's row and one row of actions; under a finger that row is the view strip's
+                                # touch minimum (ui.css .ui-segment-group), and a second row would add a capsule's.
+                                assert state["head"]["bottom"] - state["head"]["top"] <= 110, state
                             else:
                                 assert file[0]["top"] >= state["zoom"][0]["bottom"], state
                         else:
                             # The desk keeps its one head row: the actions beside Close.
                             anchor = state["zoom"] or views
-                            assert abs(anchor[0]["top"] - state["close"]["top"]) <= 1, state
-                            assert file[0]["top"] == anchor[0]["top"], state
+                            assert abs(anchor[0]["middle"] - state["close"]["middle"]) <= 1, state
+                            assert file[0]["middle"] == anchor[0]["middle"], state
                         page.keyboard.press("Escape")
                         page.locator("dialog.document-reader").wait_for(state="detached")
             assert not errors, errors

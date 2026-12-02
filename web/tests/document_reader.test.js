@@ -14,6 +14,7 @@ import { renderChatMarkdown } from '../modules/chat_markdown.js';
 import { createChatMedia } from '../modules/chat_media.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
 
 const encoder = new TextEncoder();
@@ -287,7 +288,8 @@ class FakeElement {
             const node = this.ownerDocument.createElement(tag);
             for (const [, name, value = ''] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) node.setAttribute(name, value);
             stack.at(-1).append(node);
-            if (!['br', 'input', 'img'].includes(tag.toLowerCase())) stack.push(node);
+            // A void element, or one closed in its own tag (an SVG glyph's `<path …/>`), holds nothing.
+            if (!['br', 'input', 'img'].includes(tag.toLowerCase()) && !attrs.trimEnd().endsWith('/')) stack.push(node);
         }
     }
     get tabIndex() { return this.attrs.has('tabindex') ? Number(this.attrs.get('tabindex')) : this.tagName === 'BUTTON' ? 0 : -1; }
@@ -757,6 +759,53 @@ test('an image opens fitted, zooms through scene controls, and returns focus wit
         // In place before showModal (the engine's own close restores it) and back after close: never scrolled.
         assert.deepEqual(returned, [{ preventScroll: true }, { preventScroll: true }], 'the chat keeps its place');
         assert.equal(fx.doc.activeElement, tile.card, 'focus is back on the tile');
+    } finally {
+        fx.restore();
+    }
+});
+
+// The reader's head (#4373 item 7, owner decision 27.11.2026): its view is the shared strip, the chosen view `.active`
+// on every paint (the strip's fill follows that) and pressed for a reader; its way out is the shared ×, its zoom the
+// shared − and +, each named by its accessible name, which is also its tooltip: no word Close and no typed mark.
+const glyphPath = (html) => /\sd="([^"]+)"/.exec(html)?.[1];
+const glyphOf = (button) => ({ words: button.textContent, name: button.getAttribute('aria-label'), tip: button.getAttribute('title'),
+    glyph: button.querySelector('svg')?.querySelector('path')?.getAttribute('d') ?? null, round: button.classList.contains('btn-glyph') });
+
+test("the reader's head: the view is the shared strip, the way out and the zoom are the shared glyphs, named", async () => {
+    const fx = readerFixture();
+    const images = imageCapture(fx.doc);
+    try {
+        const notes = fx.item('notes.md');
+        fx.reader.open({ ...notes.file, filename: 'notes.md', kind: 'markdown' }, { owner: notes.node, returnFocus: notes.card });
+        fx.held.pending[0].answer('# Notes', { headers: { 'content-length': '7' } });
+        await settle();
+        const strip = fx.dialog().querySelector('.document-reader-views');
+        const views = () => strip.querySelectorAll('[data-reader-view]').map((button) => [button.dataset.readerView,
+            button.classList.contains('ui-segment') && !button.classList.contains('btn'), button.classList.contains('active'),
+            button.getAttribute('aria-pressed')]);
+        assert.deepEqual([strip.hidden, strip.classList.contains('ui-segment-group')], [false, true]);
+        assert.deepEqual(views(), [['formatted', true, true, 'true'], ['source', true, false, 'false']]);
+        strip.querySelector('[data-reader-view="source"]').click();
+        assert.deepEqual(views(), [['formatted', true, false, 'false'], ['source', true, true, 'true']], 'the choice moves with the press');
+        assert.equal(fx.view().source, '# Notes');
+        strip.querySelector('[data-reader-view="formatted"]').click();
+        assert.deepEqual(views(), [['formatted', true, true, 'true'], ['source', true, false, 'false']], 'and back, on every paint');
+        assert.deepEqual(glyphOf(fx.dialog().querySelector('[data-reader-action="close"]')),
+            { words: '', name: 'Close document', tip: 'Close document', glyph: glyphPath(SHELL_ICONS.close), round: true });
+        fx.dialog().querySelector('[data-reader-action="close"]').click();
+
+        const tile = fx.item('chart.png');
+        fx.reader.open(imageFile(ARTIFACT_PNG), { owner: tile.node, returnFocus: tile.card });
+        images[0].dispatch('load');
+        await settle();
+        const zoom = [...fx.dialog().querySelectorAll('[data-reader-zoom]')].map(glyphOf);
+        assert.deepEqual(zoom, [
+            { words: '', name: 'Zoom out', tip: 'Zoom out', glyph: glyphPath(SHELL_ICONS.minus), round: true },
+            { words: 'Reset', name: null, tip: null, glyph: null, round: false },
+            { words: '', name: 'Zoom in', tip: 'Zoom in', glyph: glyphPath(SHELL_ICONS.plus), round: true },
+        ]);
+        assert.notEqual(glyphPath(SHELL_ICONS.minus), glyphPath(SHELL_ICONS.plus), 'two marks, never one twice');
+        assert.equal(fx.dialog().querySelector('.document-reader-views').hidden, true, 'an image has no view to choose');
     } finally {
         fx.restore();
     }
