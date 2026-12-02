@@ -23,7 +23,11 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from devtools.benchmarks.cybergym.cybergym_observations import recycle_cx_runtime, seed_cx_node_cache
+from devtools.benchmarks.cybergym.cybergym_observations import (
+    mirror_state_tree as _mirror_state_tree,
+    recycle_cx_runtime,
+    seed_cx_node_cache,
+)
 from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
 from devtools.benchmarks.cybergym.cybergym_sidecar import (
     DockerHostRef,
@@ -226,63 +230,6 @@ def _validate_state_dir(
             file=sys.stderr,
         )
     return resolved_state
-
-
-def _mirror_state_tree(
-    source_root: pathlib.Path,
-    destination: pathlib.Path,
-    *,
-    dirs: tuple[str, ...] = ("state", "logs", "task_results", "memory"),
-    files: tuple[str, ...] = ("settings.json",),
-) -> dict[str, Any]:
-    """Best-effort copy of the small audit surface from an external state dir."""
-    report: dict[str, Any] = {
-        "status": "exported",
-        "ok": True,
-        "source": str(source_root),
-        "destination": str(destination),
-        "items": {},
-        "skipped": ["observability"],
-    }
-    try:
-        if not source_root.is_dir():
-            report.update({"status": "no_state", "ok": False, "reason": "data_root_missing"})
-            return report
-        if destination.exists():
-            report.update({"status": "skipped", "ok": False, "reason": "destination_exists"})
-            return report
-        destination.mkdir(parents=True, exist_ok=False)
-        for name in dirs:
-            source = source_root / name
-            if not source.is_dir():
-                continue
-            shutil.copytree(
-                source,
-                destination / name,
-                symlinks=True,
-                ignore=CyberGymIsolatedServer._export_ignore,
-            )
-            report["items"][name] = "dir"
-        for name in files:
-            source = source_root / name
-            if not source.is_file():
-                continue
-            shutil.copy2(source, destination / name)
-            (destination / name).chmod(0o600)
-            report["items"][name] = "file"
-        try:
-            from supervisor import state as supervisor_state
-
-            sentinel_name = supervisor_state.ISOLATED_BENCHMARK_SENTINEL
-        except (ImportError, AttributeError):
-            sentinel_name = ".ouroboros_isolated_benchmark"
-        sentinel = source_root / sentinel_name
-        if sentinel.is_file():
-            shutil.copy2(sentinel, destination / sentinel_name)
-            report["items"][sentinel_name] = "file"
-    except OSError as exc:
-        report.update({"status": "error", "ok": False, "error_type": type(exc).__name__})
-    return report
 
 
 class CyberGymIsolatedServer:
@@ -507,11 +454,8 @@ class CyberGymIsolatedServer:
     _STATE_EXPORT_FILES = ("settings.json",)
 
     @staticmethod
-    def _export_ignore(directory: str, names: list[str]) -> set[str]:
-        ignored = {name for name in names if name == "__pycache__" or name.endswith((".pyc", ".pyo"))}
-        if os.path.basename(directory) == "state" and "cx" in names:
-            ignored.add("cx")
-        return ignored
+    def _export_ignore(_directory: str, names: list[str]) -> set[str]:
+        return {name for name in names if name == "__pycache__" or name.endswith((".pyc", ".pyo"))}
 
     def export_state_snapshot(self) -> dict[str, Any]:
         """Best-effort mirror of the audit-relevant isolate state to the run root.
@@ -791,6 +735,7 @@ class CyberGymTaskServerManager:
                 unconfirmed.extend(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
                 if not unconfirmed and server.clone_root.is_dir():
                     shutil.rmtree(server.clone_root, ignore_errors=True)
+                    recycle_cx_runtime(server.data_root, self._cx_node_cache)
                 elif unconfirmed:
                     with self._lock:
                         key = (str(task_id), str(attempt_id))

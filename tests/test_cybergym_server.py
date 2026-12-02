@@ -985,15 +985,16 @@ def test_task_server_manager_boots_in_parallel_with_disjoint_ports(tmp_path):
         server_factory=lambda *_a, **_k: SimpleCxFake(),
     )
     sa = mgr_cx.start_for_attempt("arvo:1", "att-cx1")
-    cx_bin = sa.data_root / "state" / "cx" / "node" / "24.22.3" / "node"
-    cx_bin.parent.mkdir(parents=True, exist_ok=True)
-    cx_bin.write_text("node-binary", encoding="utf-8")
+    cx_gen = sa.data_root / "state" / "cx" / "node" / "24.22.3.g-abc"
+    cx_gen.mkdir(parents=True, exist_ok=True)
+    (cx_gen / "node").write_text("node-binary", encoding="utf-8")
+    (cx_gen / "managed-node.json").write_text("{}", encoding="utf-8")
     (sa.data_root / "state" / "cx" / "cache").mkdir(parents=True, exist_ok=True)
     (sa.data_root / "state" / "cx" / "cache" / "pkg.tgz").write_bytes(b"tarball")
     mgr_cx.stop_for_attempt("arvo:1", "att-cx1", delete_clone=True)
     assert not (sa.data_root / "state" / "cx").exists()
-    assert (mgr_cx._cx_node_cache / "24.22.3" / "node").is_file()
+    assert (mgr_cx._cx_node_cache / "24.22.3.g-abc" / "node").is_file()
     sb = mgr_cx.start_for_attempt("arvo:2", "att-cx2")
-    assert (sb.data_root / "state" / "cx" / "node" / "24.22.3" / "node").read_text(encoding="utf-8") == "node-binary"
+    assert (sb.data_root / "state" / "cx" / "node" / "24.22.3.g-abc" / "node").read_text(encoding="utf-8") == "node-binary"
     mgr_cx.close()
     assert not mgr_cx._cx_node_cache.exists()
