@@ -2399,6 +2399,111 @@ def test_a_notice_below_an_open_search_waits_while_a_draft_raises_the_composer(t
     assert all(part['reached'] for part in shrunk['composer']), ('the field and Send still do', facts)
 
 
+# Where ↓ rises above a phone's composer (Retry once a read of the latest failed): its box, its words, whether it is
+# shown and what a press at its centre reaches.
+DOWN = """() => { const el = document.querySelector('#page-chat .chat-scroll-bottom-btn'), r = el.getBoundingClientRect();
+    const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return { box: r.toJSON(), shown: el.classList.contains('visible'), label: el.getAttribute('aria-label'),
+        reached: Boolean(at) && el.contains(at) }; }"""
+
+
+def test_a_column_below_an_open_search_leaves_retry_above_the_composer_its_press(toast_ui, tmp_path):
+    """On a phone ↓ stands on the composer's capsule row and rises above the composer's top, and once a read of the
+    latest messages failed it is Retry. Page notices below an open search end above it as above the composer (a notice
+    leaves other available controls reachable), and a finger on Retry reads the latest messages again instead of closing
+    a notice (toast.js keeps ↓'s place)."""
+    reads = []
+
+    def offline(route):
+        reads.append(route.request.url)
+        route.fulfill(status=503, json={'error': 'offline'})
+
+    page = seed_page(toast_ui, 375, 667, touch=True)
+    page.route('**/api/chat/history?*', offline)
+    page.route('**/api/chat/search?*', lambda route: route.fulfill(json=REEDS))
+    name = f'toast-column-leaves-retry-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        page.goto(toast_ui['url'] + '/')
+        settle(page)
+        _settle_room(page)
+        _search(page, 'reeds')
+        page.wait_for_selector('#page-chat .chat-scroll-bottom-btn.visible')
+        for i in range(3):
+            _notice(page, f'{NEWS["plain"][0]} ({i + 1} of 3)', action=True)
+        page.evaluate(FRAMES)
+        facts['shown'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS), 'down': page.evaluate(DOWN),
+                          'composer_top': page.evaluate(COMPOSER_TOP), 'reads': len(reads)}
+        setup_browser.capture(page, name)
+        down = facts['shown']['down']['box']
+        with page.expect_request('**/api/chat/history?*'):
+            page.touchscreen.tap(down['x'] + down['width'] / 2, down['y'] + down['height'] / 2)
+        page.evaluate(FRAMES)
+        facts['tapped'] = {'reads': len(reads), 'notices': len(page.evaluate(PLACED)['notices'])}
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    shown, down = facts['shown'], facts['shown']['down']
+    assert down['shown'] and 'Retry' in (down['label'] or ''), ('the case: Retry shown above the composer', facts)
+    assert down['box']['top'] < shown['composer_top'] - 0.5, ('the case: it rises above the composer', facts)
+    assert not shown['waits'] and shown['stack']['top'] >= shown['sheet']['bottom'], ('the case: below the search', facts)
+    assert shown['stack']['bottom'] <= down['box']['top'] + 0.5, ('the column ends above Retry', facts)
+    assert down['reached'], ('a press on Retry reaches Retry', facts)
+    assert facts['tapped'] == {'reads': shown['reads'] + 1, 'notices': 3}, ('Retry reads again; no notice closes', facts)
+
+
+# The column, where it must end (the composer, or ↓'s place above it) and what a press just inside that end reaches at
+# the column's middle.
+TIGHT = """() => { const stack = document.getElementById('toast-stack'), s = stack.getBoundingClientRect();
+    const area = document.querySelector('#page-chat #chat-input-area').getBoundingClientRect();
+    const down = document.querySelector('#page-chat .chat-scroll-bottom-btn').getBoundingClientRect();
+    const end = Math.min(area.top, down.top), at = document.elementFromPoint(s.left + s.width / 2, end + 1);
+    const first = stack.querySelector('.toast:not(.is-hiding)');
+    return { top: s.top, bottom: s.bottom, end, first: first ? first.offsetHeight : 0, waits: stack.hasAttribute('data-held'),
+        region: stack.getAttribute('role'), clear: !at || !stack.contains(at) }; }"""
+
+
+def test_a_column_tighter_than_its_shadow_room_ends_where_the_composer_begins(toast_ui, tmp_path):
+    """A short phone screen leaves the column below an open search less room above the composer (and ↓'s place) than a
+    notice's shadow room, 62 px, though its first notice fits: the column's box still ends there (style.css: its shadow
+    padding is never more than its room), so a press just inside the composer's place never meets the column; the
+    later notices scroll in it and the last is read whole."""
+    page = _room(toast_ui, 375, 520, search=REEDS, touch=True)
+    name = f'toast-tight-column-below-search-{toast_ui["engine"]}'
+    facts = {'heights': []}
+    try:
+        _search(page, 'reeds')
+        for text in ('Saved.', 'Copied.', 'Done.'):
+            _notice(page, text)
+        page.evaluate(FRAMES)
+        tight, height = page.evaluate(TIGHT), 520
+        for _ in range(4):  # the screen that leaves the column between its first notice and its shadow room
+            room = tight['end'] - tight['top']
+            if not tight['waits'] and tight['first'] <= room < 62:
+                break
+            height += round((tight['first'] + 62) / 2 - room)
+            page.set_viewport_size({'width': 375, 'height': height})
+            page.wait_for_function('(h) => Math.round(visualViewport.height) === h', arg=height)
+            page.evaluate(FRAMES)
+            tight = page.evaluate(TIGHT)
+            facts['heights'].append([height, tight])
+        facts['tight'] = tight
+        setup_browser.capture(page, name)
+        page.evaluate(TO_LAST)
+        page.evaluate(FRAMES)
+        facts['last'] = page.evaluate(PLACED)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    tight, last = facts['tight'], facts['last']['notices'][-1]
+    assert not tight['waits'] and tight['first'] <= tight['end'] - tight['top'] < 62, ('the case: tighter than 62 px', facts)
+    assert tight['region'] == 'region', ('the case: the later notices scroll in the column', facts)
+    assert tight['bottom'] <= tight['end'] + 0.5, ('the column ends where the composer begins', facts)
+    assert tight['clear'], ('a press just inside the composer never meets the column', facts)
+    assert tight['top'] - 0.5 <= last['box']['top'] and last['box']['bottom'] <= tight['end'] + 0.5, ('the last read whole', facts)
+    assert all(part['hit'] for part in last['parts']), ('its close takes its press', facts)
+
+
 # A search with older matches still to read ends in its "Search older messages" footer.
 REEDS_PAGED = {**REEDS, 'has_more': True, 'next_cursor': 'next-page',
                'searched': {'reached_ts': '2026-11-01T09:59:00+00:00', 'beginning': False}}

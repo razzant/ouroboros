@@ -124,6 +124,11 @@ export function modalNotice(origin, page = showToast) {
 // read again where its motion ends, and a layer's inert where the page's watch above sees it.
 const sheets = new Map();  // a room's sheet -> [the box it is laid out in, the room it belongs to]
 const COMPOSERS = '#chat-input-area, .chat-input-area';
+// What floats above a composer as its own controls (style.css, composer_fold.js): ↓ to the latest (Retry once a read
+// of the latest failed), Back to reading on its baseline, a dictation's offer. ↓ comes and goes by opacity alone, its
+// place laid out drawn or not, and that place is kept for it, as composer_fold.js keeps it: the column does not jump as
+// the reader leaves the latest and returns. The other two count where they are shown when the stack is placed.
+const FLOATS = '.chat-scroll-bottom-btn, .rw-back, .voice-offer';
 const composers = new Set();  // the composers of the rooms the stack stands below now
 const MOVES = ['resize', 'transitionend', 'animationend'];  // the window resizing, any motion ending
 let sheetWatch = null, placing = false, lowered = false;
@@ -160,15 +165,15 @@ function placeStack() {
     if (lowered) {
         // A notice never stands on the sheet (owner 30.11.2026: a sheet covers what lies under it while it owns the
         // interaction), nor on its room's composer shown below it (a notice leaves other available controls reachable:
-        // the composer's capsules, field and Send; a typing room's search ends right above its composer). The column
-        // ends where the screen ends it (style.css: above the screen's bottom, a phone's keyboard) or at the top of that
-        // composer where it stands higher (--toast-lift), its later notices scrolling there; where that leaves its first
-        // notice no whole place below the sheet, the stack waits, held as under a modal, until the room returns: the
-        // keyboard goes down, the sheet shrinks, moves or closes, the composer shrinks, which resizes what is watched.
+        // the composer's capsules, field and Send, and what floats above it; a typing room's search ends right above its
+        // composer). The column ends where the screen ends it (style.css: above the screen's bottom, a phone's keyboard)
+        // or where that composer begins where it stands higher (--toast-lift), its later notices scrolling there; where
+        // that leaves its first notice no whole place below the sheet, the stack waits, held as under a modal, until the
+        // room returns: the keyboard goes down, the sheet shrinks, moves or closes, the composer shrinks, which resizes
+        // what is watched.
         const top = Math.ceil(Math.max(...below.map(([, , box]) => box.bottom)));
         const own = at.top + parseFloat(globalThis.getComputedStyle?.(stack).maxHeight);
-        const end = Math.min(own, ...areas.map((area) => area.getBoundingClientRect())
-            .filter((box) => box.height && box.bottom > top).map((box) => Math.max(box.top, top)));
+        const end = Math.min(own, ...areas.map((area) => composerStart(area, at, top)));
         stack.style.setProperty('--toast-top', `calc(${top}px + var(--space-2))`);
         if (own - end > 0) stack.style.setProperty('--toast-lift', `${own - end}px`);
         const first = [...stack.children].find((toast) => !toast.classList.contains('is-hiding'));
@@ -177,6 +182,18 @@ function placeStack() {
     watchComposers(areas);
     if (stack.scrollTop !== read) stack.scrollTop = read;
     hold(stack, pageCovered || roomless);
+}
+
+// Where a composer shown below the sheets (`top`, their bottom) begins for the column: its own top, or the top of a
+// float of its own standing above it across the column (`at`). One wholly under the sheets is covered by them already;
+// one that reaches from under them leaves the column no place below them (`top`).
+function composerStart(area, at, top) {
+    const box = area.getBoundingClientRect();
+    if (!box.height || box.bottom <= top) return Infinity;
+    const floats = [...area.querySelectorAll(FLOATS)]
+        .filter((el) => el.getClientRects().length && globalThis.getComputedStyle?.(el)?.visibility !== 'hidden')
+        .map((el) => el.getBoundingClientRect()).filter((f) => f.bottom > top && f.left < at.right && at.left < f.right);
+    return Math.max(top, Math.min(box.top, ...floats.map((f) => f.top)));
 }
 
 // The watch holds the composers the stack stands below, and only while it does: one that comes is watched (its first
