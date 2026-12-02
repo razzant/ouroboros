@@ -1455,8 +1455,8 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     (``rescued_inputs``); an arm on one says ``"input": "rescued"``. ``{"measured": False, "missing": [...]}`` names
     inputs this plan lacks; each arm is ``{"mode", "max_room", "steps", "host"}`` (plus ``"local_admission_deferred":
     True`` where a local route deferred required-handbook admission to its exact count), ``{"refused": reason}`` when no
-    start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included; a local route's
-    owner-Nano view, whose exact count production asks first and this read never does: not "does not fit"; and every
+    start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included; an ordinary
+    start's local owner-Nano view, which production counts first and this read never does: not "does not fit"; and every
     arm of a start a fresh chat's first-send preference shaped: its sizes are not this plan's, so no arm repeats it)."""
     from ouroboros import context_fit as cf
     from ouroboros.context_input_selection import start_view
@@ -1515,7 +1515,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                 rescued = True
         except cf.MinimumViewUnfit as unfit:
             unknown = ("a local route's exact count decides this view (rescued_start); this read asks no count"
-                       if plan.provider == "local" and plan.preferred_mode == "nano"  # production asks that count first
+                       if plan.provider == "local" and plan.preferred_mode == "nano" and plan.view_kind != "own_wake"
                        else "the whole input does not fit and this start captured no rescue of it")
             arms[name] = ({"unmeasured": unknown} if unfit.physical and not unfit.required_book_tokens and not rescues
                           else {"refused": str(unfit)})

@@ -827,126 +827,38 @@ def _own_wake(completed=0, binding="bound"):
     return shape
 
 
-def _pointer_source(env, task, content):
-    """What the exact input pointer's own reader returns: the source its JSON names after the pointer's head (a sent
-    request may open the task with the local notice, #4571)."""
-    from ouroboros.artifacts import read_actor_source_bytes
+@pytest.mark.parametrize("completed,binding,start", [
+    (None, None, "whole"), (0, "bound", "pointer"), (40, "bound", "projection"), (130, "missing", "pointer"),
+    (0, "unbound", "pointer")], ids=["ordinary", "wake-pointer", "wake-projection", "wake-source-gone", "wake-unstored"])
+def test_only_an_ordinary_local_nano_start_is_counted_an_own_wake_keeps_its_own_rescue(
+        routes, monkeypatch, tmp_path, completed, binding, start):
+    """Owner 02.12 (r19, Astra r17/r18 at the seam of the two rescues): an own-clock wake keeps #4662's deliveries as
+    the development branch has them. Its local Nano start asks no exact count of its minimum view, so it holds no
+    receipt and its refused whole input is rescued in #4662's order (the wake's projection where it fits, else the
+    exact input pointer with the interruption line, else their count where the source does not verify), and its round
+    never takes the send-time pointer. An ordinary start beside the same instance is counted once, goes whole and its
+    refused first send goes out on the exact input pointer."""
+    from ouroboros import context_measurement
+    from ouroboros.context_input_selection import EXACT_VIEW_KEY
 
-    head = content.index("[Exact task input source]")
-    source, _end = json.JSONDecoder().raw_decode(content[content.index("{", head):])
-    return json.loads(read_actor_source_bytes(env.drive_root, task["id"], source))
-
-
-def test_an_own_wakes_form_beside_a_source_gone_after_binding_never_goes_out(routes, monkeypatch, tmp_path):
-    """Astra r17 (2): a start its exact count admitted whole left the observation's forms to the round boundary, which
-    delivered them without asking whether their source still reads: one moved aside after binding went out as a
-    reference nothing could read, the 130 events it folds lost. The boundary verifies an own wake's source the first
-    time it captures its forms (``wake_projection_inputs``); unverified, the whole input stays and the exact pointer of
-    the original task rescues its refused send, readable on its own."""
-    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(130, "missing"))
-    projection = task["metadata"]["wake_observation"]["projection_text"]
-    assert len(projection) < len(task["text"]) and "Completed task small-129" not in projection  # it folds them
+    local, _remote, _foreign = routes
+    shape = None if completed is None else _own_wake(completed, binding)
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path, shape=shape)
+    asked, count = [], context_measurement.exact_view_fits
+    monkeypatch.setattr(context_measurement, "exact_view_fits", lambda *args, **kw: asked.append(1) or count(*args, **kw))
+    _instance(monkeypatch, _exact(_counted_just_under([], (usable + 100) / view, usable), window=80_000), window=80_000)
+    plan = _start(env, core, task, local)()
+    shown, wake = plan.projection("nano").user_content_json, (task.get("metadata") or {}).get("wake_observation") or {}
+    form = ("whole" if shown is None else "projection" if json.loads(shown) == wake.get("projection_text")
+            else "pointer" if json.loads(shown).startswith("[Exact task input source]") else "other")
+    assert form == start and len(asked) == (completed is None)
+    assert bool((plan.projection("nano").memory_facts or {}).get(EXACT_VIEW_KEY)) == (completed is None)
+    if completed is not None:  # the line from the verified source, else their count
+        note = INTERRUPTED if binding == "bound" else "named by this wake's observation: 1, each a line starting"
+        assert json.loads(shown).count(note) == 1
     message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
-    assert passes[0] == "task_input_by_source" and len(sent) == 1 and message["content"] == "Reply."
-    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
-    assert projection not in _flat(sent[0]["messages"]) and _pointer_source(env, task, pointer) == task["text"]
-
-
-def test_an_own_wakes_last_form_its_send_refused_steps_to_the_exact_input_pointer(routes, monkeypatch, tmp_path):
-    """Astra r17 (1): beside a start its exact count admitted whole, the round boundary delivers the wake's last form
-    (its projection, smaller than the whole observation by 40 finished tasks) and the send carrying it is refused too:
-    the exact input pointer accepted only the whole input, so the round ended in ``context_overflow`` with nothing sent.
-    The step from the observation's last checked form to the exact pointer of the original task is the start's own
-    order (``rescued_start``): the pointer goes out, and its reader returns the whole observation."""
-    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(40))
-    projection = task["metadata"]["wake_observation"]["projection_text"]
-    assert len(projection) < len(task["text"])  # the boundary's one form
-    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
-    assert passes[:2] == ["wake_input_by_source", "task_input_by_source"] and message["content"] == "Reply."
-    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
-    assert len(sent) == 1 and projection not in _flat(sent[0]["messages"])
-    assert _pointer_source(env, task, pointer) == task["text"]
-
-
-@pytest.mark.parametrize("completed,binding", [(0, "unbound"), (40, "bound")], ids=["no-form", "last-form"])
-def test_a_later_boundary_keeps_the_pointer_a_refused_send_chose(routes, monkeypatch, tmp_path, completed, binding):
-    """Astra r17 (3, case (b)): a refused send put the exact input pointer in place of an own wake's whole input (no form
-    of its own) or of its last form. A later round boundary on a route that holds everything took that pointer for the
-    start's own (``nano_wake_start_pointer``), or re-decided the wake's forms by its estimate, and put the whole input
-    back although the instance had counted it over: refused again, the pointer went out as a size retry with its reply
-    cut to 8 192 instead of 20 000. The boundary remembers the opening it first saw, never takes a view a send walked
-    (``SENT_POINTER_KEY``) for the start's own, and keeps the pointer the send chose; memory folded since, which drops
-    that mark from the view, changes nothing."""
-    from ouroboros.context_input_selection import SENT_POINTER_KEY, nano_wake_start_pointer
-    from ouroboros.loop_model_call import _project_start_input, _project_wake_input
-
-    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(completed, binding))
-    wake = task["metadata"]["wake_observation"]
-    call = _unsent_round(env, task, plan, monkeypatch)
-    index = next(i for i, row in enumerate(call.messages) if row["role"] == "user")
-    assert _project_wake_input(call) is (binding == "bound")  # its projection, or no form of its own
-    assert _project_start_input(call)  # the refused send's exact input pointer
-    pointer, view = call.messages[index]["content"], call.context_fit_plan.projection("nano")
-    assert view.memory_facts[SENT_POINTER_KEY] and nano_wake_start_pointer(call.messages[index], call.context_fit_plan,
-                                                                           wake) is None
-    folded = {key: value for key, value in view.memory_facts.items() if key != SENT_POINTER_KEY}
-    call.context_fit_plan = replace(call.context_fit_plan, window_tokens=1_000_000, window_record=None,
-                                    nano_projection=replace(view, memory_facts=folded))  # a wide route, memory folded
-    assert _project_wake_input(call) is False and call.messages[index]["content"] == pointer
-
-
-@pytest.mark.parametrize("binding,room", [("bound", "lines"), ("bound", "count"), ("bound", "pointer"),
-                                          ("unbound", "count")])
-def test_the_send_time_pointer_carries_the_wakes_interruption_note(routes, monkeypatch, tmp_path, binding, room):
-    """Astra r17 (4): the exact input pointer a refused send put in place of an own wake's whole input dropped what the
-    start's own pointer carries (``rescued_start``): the interrupted project work line, else their count. It chooses
-    the note by the start's rules (``noted_pointers``): the lines read from the verified source where the walk holds
-    them, else their count (all an unstored source leaves), else the pointer alone; the work is never refused for a
-    note. Its reader still returns the whole observation."""
-    from ouroboros import context_fit, context_input_selection
-
-    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(0, binding))
-    walk, count = context_input_selection.start_view, "named by this wake's observation: 1, each a line starting"
-
-    def holding(plan, content, **options):  # a walk whose window holds no larger note than ``room`` asks
-        text = json.loads(content)
-        if INTERRUPTED in text and room != "lines" or count in text and room == "pointer":
-            raise context_fit.MinimumViewUnfit("fixture", fixed_tokens=2, memory_tokens=0, reserve_tokens=0,
-                                               window_tokens=1, ratio=1.0)
-        return walk(plan, content, **options)
-
-    monkeypatch.setattr(context_input_selection, "start_view", holding)
-    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
-    assert passes[0] == "task_input_by_source" and len(sent) == 1 and message["content"] == "Reply."
-    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
-    assert pointer.count(INTERRUPTED) == (room == "lines") and (count in pointer) == (room == "count")
-    assert _pointer_source(env, task, pointer) == task["text"] and INTERRUPTED in task["text"]
-
-
-def test_an_own_wakes_refused_delivery_steps_to_the_exact_pointer_in_the_same_round(routes, monkeypatch, tmp_path):
-    """r17 (1) by another route (r18b): a density witness written after the start lets the round boundary's estimate
-    hold the whole input, which the instance refuses; the size retry delivers the wake's last form and the instance
-    refuses that as well. The recovery then ran its passes and never tried the task's exact pointer in that round:
-    nothing was sent. The exact pointer is the next step after a refused wake delivery, as at the start, its reply
-    following the view it leaves."""
-    from ouroboros import capability_evidence as ce, local_model
-    from ouroboros.context_fit import density_model
-
-    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(40))
-    chars = 4 * 70_000  # a comparable request of another text, at the estimator's own density
-    ce.record_token_density(ce.canonical_evidence_root(), density_model(plan.provider, plan.model), prompt_chars=chars,
-                            prompt_tokens=chars // 4, route_fp=plan.route_fp, basis=ce.MAIN_DENSITY_BASIS,
-                            view_kind=plan.view_kind)
-    counted, measure = [], local_model.get_manager().measure_prepared_input
-    _instance(monkeypatch, lambda payload, **kw: counted.append(_flat(payload["messages"])) or measure(payload, **kw),
-              window=80_000)
-    projection = task["metadata"]["wake_observation"]["projection_text"]
-    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
-    assert passes[:2] == ["wake_input_by_source", "task_input_by_source"] and message["content"] == "Reply."
-    assert task["text"] in counted[0] and projection in counted[1]  # the whole input, then the wake's last form
-    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
-    assert len(sent) == 1 and pointer.count(INTERRUPTED) == 1 and sent[0]["max_tokens"] > 8_192
-    assert _pointer_source(env, task, pointer) == task["text"]
+    assert len(sent) == 1 and message["content"] == "Reply."
+    assert ("task_input_by_source" in passes) == (completed is None)
 
 
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
@@ -1025,12 +937,11 @@ def test_only_an_unread_start_input_is_replaced_by_its_pointer(routes, monkeypat
     assert (task_row["content"] == json.loads(core.user_content_json)) is read
 
 
-def _admitted_band_start(routes, monkeypatch, tmp_path, shape=None):
+def _admitted_band_start(routes, monkeypatch, tmp_path):
     """A start whose minimum view its count admitted just under the usable input (``_counted_just_under``): its first
-    send, with the round's own lines, is refused, and the exact input pointer goes out. ``(env, task, plan)``;
-    ``shape``: ``_seeded``'s (an own wake: ``_own_wake``)."""
+    send, with the round's own lines, is refused, and the exact input pointer goes out. ``(env, task, plan)``."""
     local, _remote, _foreign = routes
-    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path, shape=shape)
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
     _instance(monkeypatch, _exact(_counted_just_under([], (usable + 100) / view, usable), window=80_000), window=80_000)
     plan = _start(env, core, task, local)()
     assert plan.projection("nano").user_content_json is None  # admitted whole by its count

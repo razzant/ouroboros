@@ -444,56 +444,43 @@ EXACT_VIEW_KEY = "exact_view_tokens"
 SENT_POINTER_KEY = "input_pointer_at_send"
 
 
-def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any],
-                         metadata: Any = None) -> Any:
+def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any]) -> Any:
     """Owner-Nano's exact input pointer for a send its size refused (``loop_model_call._project_start_input``), while
-    ``message`` still carries the plan's whole input, or the form of the task's own wake observation (``metadata``'s)
-    the round boundary delivered last (r17: as at the start, the pointer of the original task follows the wake's last
-    form), beside the minimum view a local exact count admitted at the start (its receipt's ``EXACT_VIEW_KEY``): that
-    count left out the round's own lines, so no view of the known window holds the whole input beside them (#1527).
-    ``(the pointer as the first user content, the plan whose view the start walks for that pointer)``: the view the
-    start-time rescue sends (``rescued_start``), the room the work leaves going back to memory (BIBLE P1: an outline
-    only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it is (the view its count
-    admitted, r12) when even that walk is refused, or fails. An own wake's pointer carries the start's note where that
-    walk holds it (r17, ``noted_pointers``): the interruption lines, else their count, else nothing. ``None`` otherwise,
-    or when the source cannot be retained (``task_input_pointer``)."""
+    ``message`` still carries the plan's whole input beside the minimum view a local exact count admitted at the start
+    (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines, so no view of the known window holds
+    the whole input beside them (#1527). ``(the pointer as the first user content, the plan whose view the start walks
+    for that pointer)``: the view the start-time rescue sends (``rescued_start``), the room the work leaves going back
+    to memory (BIBLE P1: an outline only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it
+    is (the view its count admitted, r12) when even that walk is refused, or fails. ``None`` otherwise, or when the
+    source cannot be retained (``task_input_pointer``)."""
     from dataclasses import replace
 
-    from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
     from ouroboros.context_fit import MinimumViewUnfit, _request_tokens
     from ouroboros.section_floor import projection_fields
 
     projection = plan.projection(mode) if drive_root and hasattr(plan, "projection") else None
     facts = getattr(projection, "memory_facts", None)
-    wake = metadata.get(WAKE_OBSERVATION_KEY) if isinstance(metadata, dict) else None
-    forms = _wake_forms(wake) if isinstance(wake, dict) else []
     if (not isinstance(facts, dict) or not facts.get(EXACT_VIEW_KEY) or projection.user_content_json is not None
-            or message.get("content") not in (json.loads(plan.user_content_json), *forms)):
+            or message.get("content") != json.loads(plan.user_content_json)):
         return None
-    task = {"id": task_id, "metadata": metadata if isinstance(metadata, dict) else {}}
-    pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), task, plan.user_content_json)
+    pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json)
     if pointer is None:
         return None
-    for delivered in [*noted_pointers(task, pointer), pointer]:
-        try:
-            contents, walked = start_view(plan, delivered)
-        except Exception as error:  # a walk that failed ends no round (Opus r13, N1): the pointer goes out all the same
-            if delivered != pointer:
-                continue  # a note the walk does not hold yields: its lines to their count, the count to the pointer
-            if not isinstance(error, MinimumViewUnfit):
-                log.warning("The send-time pointer's walk failed; the view its count admitted stays", exc_info=True)
-            return json.loads(pointer), plan
-        if walked == mode:
-            break
-    else:  # even the pointer alone walked to another mode: it goes out in the view its count admitted
+    try:
+        contents, walked = start_view(plan, pointer)
+    except Exception as error:  # a walk that failed ends no round (Opus r13, N1): the pointer goes out all the same
+        if not isinstance(error, MinimumViewUnfit):
+            log.warning("The send-time pointer's walk failed; the view its count admitted stays", exc_info=True)
+        return json.loads(pointer), plan
+    if walked != mode:
         return json.loads(pointer), plan
     system, facts, data = contents[walked]
-    estimated = _request_tokens(system, delivered, supplementary_messages_json=plan.core.supplementary_messages_json,
+    estimated = _request_tokens(system, pointer, supplementary_messages_json=plan.core.supplementary_messages_json,
                                 room_data=data, provider=plan.provider, base_url=plan.route_base_url)
     view = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
                    estimated_tokens=estimated, calibrated_tokens=int(estimated * projection.calibration_ratio),
-                   user_content_json=delivered, room_data=data, **projection_fields(system, {**facts, SENT_POINTER_KEY: True}))
-    return json.loads(delivered), replace(plan, **{f"{mode}_projection": view})
+                   user_content_json=pointer, room_data=data, **projection_fields(system, {**facts, SENT_POINTER_KEY: True}))
+    return json.loads(pointer), replace(plan, **{f"{mode}_projection": view})
 
 
 def start_view(plan: Any, user_content_json: str, *, core: Any = None, governance: Any = None,
@@ -624,14 +611,6 @@ def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
     return [*notes, f"{head}: {count}, each a line starting \"- Interrupted project work \" in the exact input above."]
 
 
-def noted_pointers(task: Dict[str, Any], pointer: str) -> List[str]:
-    """Owner-Nano's exact input ``pointer`` (user content JSON) with an own wake's interruption lines, then with their
-    count (``wake_interruption_notes``): the forms its rescue tries before the pointer alone, larger first, each only
-    where the window holds it (``rescued_start`` at the start, ``exact_input_delivery`` at a refused send, r17).
-    ``[]`` for any other task."""
-    return [json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False) for note in wake_interruption_notes(task)]
-
-
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
     """Require a first physical row and no earlier history in its captured logical room, not the Main fallback."""
     from ouroboros import dialogue_store
@@ -670,13 +649,14 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     the estimate found the frame alone over the window (identity or the knowledge index dense beside a cold witness),
     and, when that exact count fits, sent with the whole input (owner 15.11, 28.11: the minimum Nano view is priced by
     an exact count on this computer); its receipt keeps the count (``EXACT_VIEW_KEY``), and a send its size then
-    refuses delivers the exact input pointer before the passes (``exact_input_delivery``). An own-clock wake's bound
-    deliveries come next, in every mode: its projection, then, after that too proves physically unfit, its bare pointer
-    (``wake_projection_inputs``); owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with
-    a wake's interruption lines, else their count (``wake_interruption_notes``), where the window holds them, alone
-    where it holds nothing more. Each rescue walks the start again by design, a pass of its own
-    (``context_timing.another_pass``).
+    refuses delivers the exact input pointer before the passes (``exact_input_delivery``). An own-clock wake's start is
+    never counted (owner 02.12: a wake keeps #4662's own deliveries): its bound deliveries come first, in every mode:
+    its projection, then, after that too proves physically unfit, its bare pointer (``wake_projection_inputs``);
+    owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines,
+    else their count (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
+    Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).
     """
+    from ouroboros.consciousness_authority import is_own_clock_wake
     from ouroboros.context_fit import MinimumViewUnfit
     from ouroboros.context_timing import another_pass
 
@@ -686,7 +666,7 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
 
     if not unfit.physical or unfit.required_book_tokens:
         raise unfit
-    if local and preferred == "nano":
+    if local and preferred == "nano" and not is_own_clock_wake(task.get("metadata")):
         from ouroboros.context_fit import _request_rows
         from ouroboros.context_measurement import exact_view_fits, messages_carry_native_images
 
@@ -721,7 +701,8 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     pointer = task_input_pointer(env, task, user_content_json) if preferred == "nano" else None
     if pointer is None:
         raise unfit
-    for noted in noted_pointers(task, pointer):
+    for note in wake_interruption_notes(task):
+        noted = json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False)
         try:
             contents, mode = again(noted)
         except MinimumViewUnfit:
@@ -732,13 +713,10 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
 
 
 def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Optional[str]:
-    """Only the exact extra form that ``rescued_start`` installed on the Nano projection, not a text prefix, and never
-    the pointer a refused send put in a view it walked (``SENT_POINTER_KEY``, r17; the round boundary also asks this
-    only of the opening it first saw: ``loop_model_call._project_wake_input``)."""
-    start, view = getattr(plan, "start", ()), getattr(plan, "nano_projection", None)
-    shown = getattr(view, "user_content_json", None)
-    if (not shown or shown == getattr(plan, "user_content_json", None) or start[:1] != ("nano",)
-            or (getattr(view, "memory_facts", None) or {}).get(SENT_POINTER_KEY)):
+    """Only the exact extra form that ``rescued_start`` installed on the Nano projection, not a text prefix."""
+    start = getattr(plan, "start", ())
+    shown = getattr(getattr(plan, "nano_projection", None), "user_content_json", None)
+    if not shown or shown == getattr(plan, "user_content_json", None) or start[:1] != ("nano",):
         return None
     content = message.get("content")
     return content if isinstance(content, str) and content == json.loads(shown) and content not in _wake_forms(wake) else None

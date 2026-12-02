@@ -1198,7 +1198,7 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     Unknown capacity sends the whole input, as any call does; a real provider
     overflow may apply the delivery (the bare ``pointer_text`` when bound) before consumption,
     as the one retry the strict-shrink predicate admits only when smaller. Once a
-    response followed the input, or a refused send put its exact pointer there, it stays as sent.
+    response followed the input, the transcript is history and stays as sent.
     Only the delivered first user message changes; the task text, the owner
     corpus and the stored source keep the complete observation (``consciousness_wake``).
     """
@@ -1214,14 +1214,16 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
         return False  # consumed history, never rewritten
     captured = getattr(tool_ctx, "_wake_input_delivery", None)
     if captured is None:
-        current, own = ctx.messages[index], is_own_clock_wake(meta)
-        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if own else None
+        current = ctx.messages[index]
+        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if is_own_clock_wake(meta) else None
+        if exact_start is None and not wake.get("projection_text"):
+            return False
         full = whole_wake_input(current, ctx.context_fit_plan, wake, exact_start=exact_start)
-        # An own wake's forms go out only beside a source that still verifies, after a start sent whole too (r17), never
-        # because their text is in metadata; the exact-input source remains independent of them.
-        bound = wake if not own or wake_projection_inputs({"id": ctx.task_id, "metadata": meta}) else {}
+        # At the last Nano rescue the observation's own source may not have verified. Those forms may not
+        # return just because their text is in metadata; the exact-input source remains independent of them.
+        bound = wake if exact_start is None or wake_projection_inputs({"id": ctx.task_id, "metadata": meta}) else {}
         forms = wake_deliveries(bound, full, exact_start=exact_start)
-        captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)  # remembered at first sight (r17)
+        captured = tool_ctx._wake_input_delivery = (full, forms, exact_start)
     full, forms, exact_start = captured
     if exact_start is not None:
         # Before an answer, this work's attempts carry the opening. Unknown custody needs no paid repeat
@@ -1271,22 +1273,20 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
 
 
 def _project_start_input(ctx: _RoundModelCallContext) -> bool:
-    """Owner-Nano's exact input pointer in place of the whole input a size refusal met (or of the form an own wake's
-    observation went out in last, r17), before a response consumed it, beside the minimum view its start's local exact
-    count admitted without the round's own lines, with the view the start walks for that pointer
-    (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's source, then the passes, its
-    reply following that view (``_recover_context_overflow``)."""
+    """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
+    beside the minimum view its start's local exact count admitted without the round's own lines, with the view the
+    start walks for that pointer (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's
+    source, then the passes, its reply following that view (``_recover_context_overflow``)."""
     from ouroboros.context_input_selection import exact_input_delivery, unconsumed_input
     if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
         return False  # consumed history, never rewritten
     root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
-    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), ctx.context_fit_plan, ctx.active_context_mode,
-                                     ctx.messages[index], getattr(ctx.tools._ctx, "task_metadata", None))
+    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
+                                     ctx.active_context_mode, ctx.messages[index])
     if delivered is None:
         return False
     content, plan = delivered
     ctx.messages[index] = {"role": "user", "content": content}
-    ctx.tools._ctx._wake_input_delivery = (ctx.messages[index], [], None)  # a wake's boundary keeps it as sent (r17)
     if plan is not ctx.context_fit_plan:  # the view the start walks for the pointer: its system rows and room data
         ctx.messages[:] = plan.reproject_transcript(ctx.messages, ctx.active_context_mode)
         ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
@@ -1458,8 +1458,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
 
     ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, owner-Nano's
     exact input pointer, the view a route rebind narrowed after the refusal, or a refused raised reply lowered to the
-    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``). A
-    wake's delivery refused as well is followed by its task's exact input pointer where that applies (r18b).
+    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``).
     """
     def _skipped(reason: str) -> Tuple[Any, float, str]:
         _emit_overflow_retry_skipped(ctx, reason)
@@ -1474,15 +1473,13 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     target, slack = _refusal_target(ctx, fit, failed_capture, rebound=prepared == REBOUND_VIEW_STEP)
     fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=False) or fit) if ctx.refused_density else fit
     real = getattr(failed_capture, "predicted_free_tokens", None) is None  # the round's start: a provider's, not an estimate
-    pointer = ((INPUT_POINTER_STEP,),) * (prepared == WAKE_DELIVERY_STEP)  # the wake's last form refused too
-    for steps in ((prepared,),) * bool(prepared) + pointer + REFUSAL_PASSES + BOOK_YIELD_PASSES:
+    for steps in ((prepared,),) * bool(prepared) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
         if steps != (prepared,):
             key = (fit.measurement.round_id, "+".join(steps))  # once per round, never re-armed for a route
             if key in done or steps in BOOK_YIELD_PASSES and not book_yield_due(ctx):  # a yield: due on this view
                 continue
             done.add(key)
-            if not (_project_start_input(ctx) if steps == (INPUT_POINTER_STEP,) else _apply_refusal_pass(
-                    ctx, steps, fit, target, slack, real, earlier_change=fit.measurement.round_id in changed)):
+            if not _apply_refusal_pass(ctx, steps, fit, target, slack, real, earlier_change=fit.measurement.round_id in changed):
                 continue
             changed.add(fit.measurement.round_id)  # a fallback's re-entry of this round reads it too
         density, ctx.refused_density = ctx.refused_density, None  # the retry is measured and sent ordinarily
