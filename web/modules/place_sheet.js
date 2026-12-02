@@ -4,6 +4,7 @@
 // its conversations follow. Connect is separate in place_connect.js; the body stays here for the place-room integration.
 import { disposeNotices } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { openConfirmDialog } from './confirm_dialog.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
@@ -317,13 +318,7 @@ function moreHtml(place, ui) {
         </details>`;
 }
 
-function footHtml(place, ui) {
-    if (ui.confirmDisconnect) {
-        return `<div class="place-disconnect-confirm" role="group" aria-label="Disconnect ${escapeHtml(place.label)}">
-            <p>${fmt("Disconnect {place}? It stops hearing and acting here; the room's history stays.", { place: `<span data-i18n-authored>${escapeHtml(place.label)}</span>` })}</p>
-            <div class="place-sheet-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="disconnect-yes">Disconnect</button><button type="button" class="btn btn-default btn-sm" data-place-act="disconnect-no">Keep it</button></div>
-        </div>`;
-    }
+function footHtml() {
     return `<div class="place-sheet-actions place-sheet-foot">
             <button type="button" class="btn btn-ghost btn-sm" data-place-act="open-connector">Open connector page</button>
             <button type="button" class="btn btn-ghost btn-sm place-danger" data-place-act="disconnect">Disconnect</button>
@@ -348,7 +343,7 @@ export function placeSheetBodyHtml(place, ui = {}) {
         section('accounts', 'Your accounts here', accountsHtml(place, view), view),
         section('folder', 'Working folder', folderHtml(place, view), view),
         section('more', '', moreHtml(place, view), view),
-        view.removed ? '' : section('foot', '', footHtml(place, view), view),
+        view.removed ? '' : section('foot', '', footHtml(), view),
     ].join('');
 }
 
@@ -483,11 +478,11 @@ export function ownerBotGroupsOff(place, raw) {
 export function openPlaceSheet(place, { returnFocus = document.activeElement, onClose = null, update = updatePlace,
     disconnect = disconnectPlace, readStatus = readPlaceConnector, readModels = (init) => fetchJson('/api/model-catalog', init),
     readRooms = readPlaceRooms, readList = readPlaces, openRoomChatId = null, openRoom: namedRoom = null, circles = null,
-    connectorStatus = null } = {}) {
+    connectorStatus = null, askConfirm = openConfirmDialog } = {}) {
     let current = place;
     const scopedStatus = (raw) => (raw && typeof raw === 'object'
         && !(isOwnerBotPair(place) && place.accountId && raw.account_id !== place.accountId) ? raw : null);
-    const ui = { drafts: {}, status: {}, busy: false, adding: false, confirmDisconnect: false, moreOpen: false,
+    const ui = { drafts: {}, status: {}, busy: false, adding: false, moreOpen: false,
         serviceLabel: place.serviceLabel || place.provider, roomIndex: { rooms: null }, circles, allRooms: false,
         connectorStatus: scopedStatus(connectorStatus), readiness: ownerBotGroupsOff(place, connectorStatus) };
     // The revision each replacing draft was first typed against. A newer read meanwhile (another client's write) then
@@ -621,7 +616,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
     function failed(error, key) {
         if (error?.status === 409 && error.body?.code === 'place_revision_conflict' && Object.hasOwn(error.body, 'place')) {
             current = error.body.place ? normalizePlace(error.body.place) : null;
-            ui.removed = !current; ui.conflict = true; ui.confirmDisconnect = false; ui.status = {}; ui.readiness = null;
+            ui.removed = !current; ui.conflict = true; ui.status = {}; ui.readiness = null;
             return true;
         }
         ui.status = { [key]: { text: failureText(error), tone: 'error' } };
@@ -660,6 +655,31 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         } finally {
             ui.busy = false;
             paint();
+        }
+    }
+
+    // Disconnect asks in the shared confirmation over this sheet, in the sheet's own top layer, Keep it first. The answer
+    // is about the place it named, at the revision shown, while this sheet is open: a cancel writes nothing, and a place
+    // changed meanwhile (here, or on the server: its conflict) is asked about again as it now stands.
+    async function askDisconnect() {
+        for (let asked = current; asked && !sheet.closed; asked = current) {
+            const yes = await askConfirm({ title: 'Disconnect {place}?', titleParams: { place: titleOf(asked) },
+                body: tr('places.disconnect.body', "It stops hearing and acting here. The room's history stays."),
+                confirmLabel: tr('places.disconnect', 'Disconnect'), cancelLabel: tr('places.keep', 'Keep it'), danger: true,
+                focusCancel: true, host: dialog, signal: abort.signal, returnFocus: () => body.querySelector('[data-place-act="disconnect"]') });
+            if (!yes || sheet.closed) return;
+            if (current?.id !== asked.id || current.revision !== asked.revision) continue;
+            ui.busy = true; paint();
+            try {
+                await disconnect(asked.id, asked.revision);
+                sheet.close();
+                return;
+            } catch (error) {
+                ui.busy = false;
+                const conflict = failed(error, 'foot');
+                paint();
+                if (!conflict) { body.querySelector('[data-place-act="disconnect"]')?.focus(); return; }
+            }
         }
     }
 
@@ -733,20 +753,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
             if (!current.notes.length) editor.querySelector('[data-place-draft="note"]')?.focus({ preventScroll: true });
             return;
         }
-        if (act === 'disconnect') { ui.confirmDisconnect = true; paint(); body.querySelector('[data-place-act="disconnect-no"]')?.focus(); return; }
-        if (act === 'disconnect-no') { ui.confirmDisconnect = false; paint(); body.querySelector('[data-place-act="disconnect"]')?.focus(); return; }
-        if (act === 'disconnect-yes') {
-            ui.busy = true; paint();
-            try {
-                await disconnect(current.id, current.revision);
-                sheet.close();
-            } catch (error) {
-                ui.busy = false;
-                failed(error, 'foot');
-                paint();
-            }
-            return;
-        }
+        if (act === 'disconnect') { void askDisconnect(); return; }
         await write(act, { fact: button.dataset.fact || '', note: button.dataset.note || '',
             actor: button.dataset.actor || '', actorLabel: button.dataset.actorLabel || '' });
     });

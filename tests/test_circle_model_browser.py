@@ -6,7 +6,7 @@ contract's shapes: the head names a circle's model only when it has one, a place
 overrides, and the open circle says how many places keep their own; Edit holds the model in the place sheet's chooser
 (the local model is not offered there) and saves it with the circle under its revision; the place sheet's empty
 Model field says whose model the place uses, and clearing an override returns the place to it. Nothing is wider
-than the screen.
+than the screen. The place sheet's Disconnect asks in the shared confirmation over the sheet, usable in its top layer.
 """
 from __future__ import annotations
 
@@ -430,3 +430,77 @@ def test_a_readers_own_line_spacing_folds_three_whole_lines(spa_ui):
     page.wait_for_selector('.circle-fold[data-circle="home"][open] [data-circle-words="home"][data-fold-clipped]', timeout=10_000)
     four = page.evaluate(_LINES, "home")
     assert abs(four["height"] - 3 * four["line"]) <= 1 and four["whole"] > four["height"] + 1 and four["more"], ("a fourth folds", four)
+
+
+# The place sheet's Disconnect question in a real engine (owner decision 27.11.2026, #4373 item 2). The sheet is a native
+# modal: whatever lies outside it is painted under it and inert, so a question mounted in the page's body could be seen
+# through its veil and pressed by nothing. What the question shows, which control a press at each button's centre reaches,
+# where the focus is, whether the sheet under it is inert, and what was written.
+_OPEN_SHEET = """async (raw) => {
+    const [{ openPlaceSheet }, { normalizePlace }] = await Promise.all([import('/static/modules/place_sheet.js'), import('/static/modules/consciousness_api.js')]);
+    window.__deletes = [];
+    window.__sheet = openPlaceSheet(normalizePlace(raw), { circles: [], readRooms: async () => ({ rooms: [] }),
+        disconnect: async (id, revision) => { window.__deletes.push([id, revision]); return true; } });
+    return document.querySelectorAll('dialog[open]').length;
+}"""
+_QUESTION = """() => {
+    const sheet = document.querySelector('dialog[open].place-sheet'), question = document.querySelector('.confirm-dialog');
+    const hit = (selector) => { const el = question?.querySelector(selector); if (!el) return null; const r = el.getBoundingClientRect();
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return Boolean(at && el.contains(at)); };
+    const active = document.activeElement;
+    return { sheets: document.querySelectorAll('dialog[open]').length, question: Boolean(question), inside: Boolean(sheet?.contains(question)),
+        title: question?.querySelector('h3')?.textContent || null, name: sheet?.querySelector('[data-place-label]')?.textContent || null,
+        hit: { keep: hit('[data-confirm-cancel]'), disconnect: hit('[data-confirm-ok]') },
+        focus: active?.closest?.('.confirm-dialog') ? active.textContent.trim() : (active?.dataset?.placeAct || active?.tagName || null),
+        inert: Boolean(sheet?.querySelector('.document-reader-panel')?.inert), deletes: window.__deletes || [] };
+}"""
+
+
+@pytest.mark.parametrize("viewport", [{"width": 1280, "height": 900}, {"width": 390, "height": 844}], ids=["desk", "phone"])
+def test_disconnect_asks_over_the_place_sheet_and_back_or_escape_closes_only_the_question(spa_ui, viewport):
+    """Disconnect asks in the shared confirmation, inside the place sheet's own top layer: both its buttons take a press at
+    their centre, Keep it has the first focus, Tab stays in the question, the sheet under it is inert. One Escape, Telegram's
+    Back (the app's one Back, as host_telegram.js presses it) and Keep it each close only the question, write nothing and
+    give the focus back to Disconnect; Disconnect writes once, with the revision shown, and the sheet closes."""
+    page = _open_circles(spa_ui, [], viewport)
+    raw = _place("design", "Design room", "team", "", {"value": "", "layer": "consciousness"}, revision=5)
+    assert page.evaluate(_OPEN_SHEET, raw) == 1
+    ask = 'dialog[open].place-sheet [data-place-act="disconnect"]'
+    question = '.confirm-dialog'
+
+    def asked():
+        page.click(ask)
+        page.wait_for_selector(question, timeout=10_000)
+        state = page.evaluate(_QUESTION)
+        print(json.dumps({"disconnect_question": state, "engine": spa_ui["engine"], "viewport": viewport}))
+        assert state["question"] and state["sheets"] == 1, state
+        assert state["hit"] == {"keep": True, "disconnect": True}, ("both answers take a press over the native modal", state)
+        assert state["inside"] and state["focus"] == "Keep it" and state["inert"], state
+        assert state["title"] == f"Disconnect {state['name']}?", state
+
+    def closed_only_the_question(how):
+        page.wait_for_selector(question, state="detached", timeout=10_000)
+        state = page.evaluate(_QUESTION)
+        print(json.dumps({how: state}))
+        assert state["sheets"] == 1 and not state["question"], (how, "only the question closes", state)
+        assert state["focus"] == "disconnect" and not state["inert"] and state["deletes"] == [], (how, state)
+
+    asked()
+    # Safari's Tab reaches only fields unless "Press Tab to highlight each item" is on; Option+Tab reaches every control.
+    tab = "Alt+Tab" if spa_ui["engine"] == "webkit" else "Tab"
+    for _ in range(3):
+        page.keyboard.press(tab)
+        assert page.evaluate("() => Boolean(document.activeElement?.closest('.confirm-dialog'))"), "Tab stays in the question"
+    page.keyboard.press("Escape")
+    closed_only_the_question("escape")
+    asked()
+    page.evaluate("() => window.__ouroLayers.back('host-back')")
+    closed_only_the_question("back")
+    asked()
+    page.click(f"{question} [data-confirm-cancel]")
+    closed_only_the_question("keep")
+    asked()
+    page.click(f"{question} [data-confirm-ok]")
+    page.wait_for_function("() => !document.querySelector('dialog[open].place-sheet')", timeout=10_000)
+    done = page.evaluate("() => ({ sheets: document.querySelectorAll('dialog[open]').length, deletes: window.__deletes })")
+    assert done == {"sheets": 0, "deletes": [["design", 5]]}, done
