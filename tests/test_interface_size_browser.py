@@ -34,8 +34,10 @@ FACTS = """() => {
     const block = document.querySelector('[data-interface-size]');
     const input = block.querySelector('[data-interface-size-input]');
     // Where the note stands: inside the Size row, and how far the row's words stop short of its end (an empty end
-    // column would hold them a gap short).
+    // column would hold them a gap short); the row's lines and its insets above its name and below its last line (an
+    // empty third line would add a gap under the words).
     const row = block.querySelector('[data-setting-row="appearance:size"]'), box = row.getBoundingClientRect();
+    const style = getComputedStyle(row), name = row.querySelector('.ui-row-title').getBoundingClientRect();
     const within = (el) => { const r = el.getBoundingClientRect();
         return r.left >= box.left && r.right <= box.right + 0.5 && r.top >= box.top && r.bottom <= box.bottom + 0.5; };
     return {rowHidden: block.querySelector('[data-interface-size-row]').hidden, min: input.min, max: input.max,
@@ -44,7 +46,10 @@ FACTS = """() => {
             notes: document.querySelectorAll('[data-interface-size-note]').length,
             noteInRow: within(block.querySelector('[data-interface-size-note]')),
             sliderInRow: within(block.querySelector('[data-interface-size-input]')),
-            wordsShort: box.right - parseFloat(getComputedStyle(row).paddingRight) - row.querySelector('.ui-row-meta').getBoundingClientRect().right,
+            wordsShort: box.right - parseFloat(style.paddingRight) - row.querySelector('.ui-row-meta').getBoundingClientRect().right,
+            tracks: style.gridTemplateRows.split(' ').length,
+            insets: [name.top - box.top - parseFloat(style.borderTopWidth),
+                box.bottom - parseFloat(style.borderBottomWidth) - row.querySelector('.ui-row-meta').getBoundingClientRect().bottom],
             meta: document.querySelector('meta[name="viewport"]').getAttribute('content')};
 }"""
 
@@ -85,13 +90,15 @@ def test_a_browser_keeps_its_own_zoom_and_the_control_names_its_keys(size_ui):
         assert 'This browser sets the size of the page' in facts['note'], facts
         # The keys are named in the Size row itself, once, and its words take the whole row (#4375 item 2, owner
         # 27.11.2026), in a narrow pane and in one wide enough to hold a slider beside the words: no empty column is
-        # left where the slider would stand.
+        # left where the slider would stand, and no empty line under the words (its two lines, equal insets).
         assert facts['notes'] == 1 and facts['noteInRow'] and facts['wordsShort'] <= 1, facts
+        assert facts['tracks'] == 2 and abs(facts['insets'][0] - facts['insets'][1]) <= 1, facts
         setup_browser.capture(page, f"size-row-browser-{size_ui['engine']}")
         page.set_viewport_size({'width': 1700, 'height': 860})
         rest(page)
         wide = page.evaluate(FACTS)
         assert wide['noteInRow'] and wide['wordsShort'] <= 1, wide
+        assert wide['tracks'] == 2 and abs(wide['insets'][0] - wide['insets'][1]) <= 1, wide
     finally:
         page.close()
 

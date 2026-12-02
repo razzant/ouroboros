@@ -27,7 +27,7 @@ def test_settings_minimum_spans_the_content_tracks_without_the_result():
     assert 'grid-area: 1 / 1 / 3 / -1;' in minimum
     assert 'min-height: calc(52px - 2 * (var(--space-3) + 1px));' in minimum
     assert 'min-height: 52px;' in rule('.ui-card > .settings-row:only-child::before')
-    assert 'grid-row: 1 / 4;' in rule('.settings-row[data-wide]::before')
+    assert 'grid-row: 1 / 4;' in rule('.settings-row[data-wide]:not([data-no-actions])::before')
     assert 'grid-row: 1 / 4;' in rule('.settings-row[data-kind="choices"]::before')
     assert 'content: none;' in rule('.dashboard-settings[data-solo] > .settings-row::before')
     assert 'grid-column: 1 / -1;' in rule('.settings-row > .settings-row-result')

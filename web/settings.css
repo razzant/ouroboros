@@ -1125,11 +1125,12 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
    words 16rem whatever its own width: a wider one (Evolution's strip with its N field) wraps its own parts there. */
 .settings-row[data-wide] { grid-template-columns: minmax(min(100% - var(--space-3), 16rem), 1fr) auto; }
 /* A row with nothing to press on this surface (Interface size where the browser or the host keeps the size; the
-   controller says so, interface_size.js) gives its words the whole row: no empty end column holds them short. */
+   controller says so, interface_size.js) gives its words the whole row: no empty end column holds them short, and no
+   empty third line under them (the narrow rules below keep its minimum on its two lines). */
 .settings-row[data-no-actions] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "words" "meta"; }
 .settings-row[data-no-actions] > .ui-row-actions { display: none; }
 @container (max-width: 36rem) {
-    .settings-row[data-wide]::before { grid-row: 1 / 4; }
+    .settings-row[data-wide]:not([data-no-actions])::before { grid-row: 1 / 4; }
     .settings-row[data-wide] > :is(.ui-row-title, .ui-row-meta, .ui-row-actions) { grid-column: 1 / -1; }
     .settings-row[data-wide] > .ui-row-actions { grid-row: 3; justify-content: flex-start; }
 }
@@ -1138,7 +1139,7 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
    do go there). A row that leads with a mark says its value as a third line and keeps its sign at the end. */
 @container (max-width: 28rem) {
     .settings-row:is([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit])):not([data-lead]) > :is(.ui-row-title, .ui-row-meta) { grid-column: 1; }
-    .settings-row:not([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit]))::before { grid-row: 1 / 4; }
+    .settings-row:not([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit]), [data-no-actions])::before { grid-row: 1 / 4; }
     .settings-row:is([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit])):not([data-lead]) > .ui-row-actions { grid-column: 2; grid-row: 1 / span 2; flex-wrap: nowrap; justify-content: flex-end; }
     .settings-row[data-lead] > :is(.ui-row-title, .ui-row-meta) { grid-column: 2; }
     .settings-row[data-lead] > .ui-row-actions { display: contents; }
