@@ -1102,6 +1102,27 @@ def test_with_reasoning_on_the_thought_the_template_opens_is_read_and_each_call_
     assert first in prompts[1] and second in prompts[2]
 
 
+def test_in_the_loops_shape_the_next_prompt_continues_the_last_and_the_call_follows_as_written(tmp_path, monkeypatch):
+    """Every loop round ends in a user row (the round's facts), so the template opens no thought and renders no past
+    one: with Main reasoning, the next prompt starts with the last, then the call exactly as the model wrote it; only
+    the thought before it is evaluated again (review gtc-r1: Astra #8, Fable F5)."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    template = served_formatter_call(_vendor_render(GEMMA4_TEMPLATE))
+    call = f"<|tool_call>call:read_file{{path:{Q}a.md{Q}}}<tool_call|>"
+    ask = _local_lane(tmp_path, monkeypatch, [f"<|channel>thought\nRead a.md first.<channel|>{call}", "Done."])
+    tools = [_tool("read_file", {"path": {"type": "string"}})]
+    rows = [{"role": "user", "content": "Read a.md."}, {"role": "user", "content": "[facts of round 1]"}]
+    message, payload = ask(rows, tools, effort="medium")
+    first = template(None, **_as_the_vendor_reads(payload))
+    rows += [message, {"role": "tool", "tool_call_id": message["tool_calls"][0]["id"], "content": "alpha"},
+             {"role": "user", "content": "[facts of round 2]"}]
+    _message, payload = ask(rows, tools, effort="medium")
+    second = template(None, **_as_the_vendor_reads(payload))
+    assert first.endswith("<|turn>model\n") and second.startswith(first + call)
+    assert message["reasoning"] == "Read a.md first." and "Read a.md first." not in second
+
+
 def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, tmp_path):
     """The Settings and setup Test reads its tool-call reply through the lane's own reader, and asks it in Main's mode:
     the template switch at the owner's working effort (true at medium, false at none), so a Gemma 4 call passes as
