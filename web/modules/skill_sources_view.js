@@ -4,8 +4,8 @@
 // chose once, the health sentence in the meta line is live evidence — two axes,
 // never merged. Changing a row's trust never rewrites what is already installed.
 import { bindMenu } from './ui_interactions.js';
+import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { doorSignHtml } from './page_icons.js';
 import { skillSourcesApi } from './api_client.js';
 import { fmt } from './i18n.js';
 import { isBuiltIn } from './skill_card_renderer.js';
@@ -61,7 +61,7 @@ function sourceFactsHtml(source, { items = null, health = null, installed = null
 }
 
 /**
- * One source row: name and marks, trust value and ⋮, about and meta (DESIGN §6 row anatomy).
+ * One source row: name and marks, trust value and ⋯, about and meta (DESIGN §6 row anatomy).
  * `health` is the catalog read's state of this source; without it the row's own state is used. `items` is the list
  * that read answered for it (null before one answered), `installed` the built-in skills installed here (null unread).
  */
@@ -75,11 +75,12 @@ export function renderSourceRow(source, { items = null, health = null, installed
     ].join('');
     const state = health || source;
     const suggested = source.confirmed === false;
+    const more = escapeHtml(`More actions for ${source.name}`);
     return `<div class="skills-source-row" data-source-row="${id}">
         <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong>${marks}</div>
         <div class="skills-source-actions">
             <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(`${source.name}: ${trustValueText(source)}${suggested ? ' (suggested)' : ''}. Change`)}">${escapeHtml(trustValueText(source))}${suggested ? ' (suggested)' : ''}${doorSignHtml()}</button>
-            <div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More actions for ${escapeHtml(source.name)}" aria-haspopup="menu" aria-expanded="false" data-source-menu="${id}">⋮</button></div>
+            <div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="${more}" title="${more}" aria-haspopup="menu" aria-expanded="false" data-source-menu="${id}">${SHELL_ICONS.more}</button></div>
         </div>
         <div class="skills-source-meta">
             <div class="skills-source-about">${escapeHtml(sourceAboutText(source))}</div>
@@ -166,7 +167,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
     }
 
     // The installed list moved: only what counts it is painted again (Built in's facts, the footer's sentence), so every
-    // row stays mounted and an open row menu keeps its ⋮.
+    // row stays mounted and an open row menu keeps its ⋯.
     function repaintInstalledCounts() {
         if (destroyed) return;
         paintMadeHereCopy();

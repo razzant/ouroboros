@@ -51,6 +51,7 @@ def managed(tmp_path, monkeypatch):
     _manage(local, official)
     monkeypatch.setenv("OUROBOROS_UPDATE_CHANNEL", "development")
     monkeypatch.setattr(git_ops, "REPO_DIR", local)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
     state = {}
     import supervisor.state as supervisor_state
@@ -298,3 +299,32 @@ def test_a_commit_of_its_own_on_the_tip_stays_visible_with_nothing_incoming(mana
     monkeypatch.setattr(updates, "local_changes_since_shared_base", lambda *a: pytest.fail("recomputed a checked fact"))
     again = passive()
     assert (again["ahead"], again["behind"], again["local_changes"]) == (1, 0, "present")
+
+
+def test_another_checkout_over_the_launch_data_neither_persists_nor_reads_its_cache(managed, monkeypatch):
+    """#4696: a foreign checkout cannot check the remote or reuse the launch's last check."""
+    from supervisor import state as sup_state
+
+    o2 = _commit(managed.official, "official 2", extra="2\n")
+    assert _check()["latest_sha"] == o2
+    saved = json.dumps(managed.state["managed_update_cache"], sort_keys=True)
+    data = managed.tmp / "launch-data"
+    monkeypatch.setenv("OUROBOROS_REPO_DIR", str(managed.tmp / "launch"))
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", data)
+
+    def unreachable(*_a, **_kw):
+        pytest.fail("foreign checkout touched the remote or its launch profile's cache")
+
+    monkeypatch.setattr(git_ops, "ensure_official_update_remote", unreachable)
+    monkeypatch.setattr(git_ops, "git_fetch_bounded", unreachable)
+    monkeypatch.setattr(sup_state, "load_state_for", unreachable)
+    monkeypatch.setattr(sup_state, "update_state_for", unreachable)
+    fresh = compute_managed_update_status(fetch=True)
+    assert fresh["check_ok"] is False and fresh["safe_to_apply"] is False
+    assert any(warning.startswith("foreign_checkout:") for warning in fresh["warnings"])
+    assert not fresh["latest_sha"] and not fresh.get("checked_at")
+    passive = compute_managed_update_status(fetch=False)
+    assert passive["current_sha"] == managed.base and "official_status_requires_check" in passive["warnings"]
+    assert passive.get("from_cache") is not True and not passive.get("checked_at")
+    assert json.dumps(managed.state["managed_update_cache"], sort_keys=True) == saved

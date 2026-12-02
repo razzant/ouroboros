@@ -66,18 +66,18 @@ test('named account identity reuses the mark and escapes its visible profile', (
     assert.match(html, />Codex Live<\/span><\/span> \(work&lt;&amp;&quot;\)$/);
 });
 
-test('app and standalone onboarding sheets share the mark and long-label contract', () => {
-    const sheets = [
-        readFileSync(new URL('../style.css', import.meta.url), 'utf8'),
-        readFileSync(new URL('../onboarding.css', import.meta.url), 'utf8'),
-    ];
-    for (const css of sheets) {
-        assert.match(css, /\.harness-identity\s*\{[^}]*display:\s*inline-flex;/s);
-        assert.match(css, /\.harness-identity\s*\{[^}]*gap:\s*var\(--space-1\);/s);
-        assert.match(css, /\.harness-identity-mark\s*\{[^}]*flex:\s*0 0 1em;/s);
-        assert.match(css, /\.harness-identity-mark\s*\{[^}]*fill:\s*currentColor;/s);
-        assert.match(css, /\.harness-identity-label\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
-        assert.match(css, /\.available-subagent-route-identity-wrap\s*\{[^}]*min-width:\s*0;/s);
+test('the app and setup share the mark and long-label contract from the one sheet both load first', () => {
+    const css = readFileSync(new URL('../ui.css', import.meta.url), 'utf8');
+    assert.match(css, /\.harness-identity\s*\{[^}]*display:\s*inline-flex;/s);
+    assert.match(css, /\.harness-identity\s*\{[^}]*gap:\s*var\(--space-1\);/s);
+    assert.match(css, /\.harness-identity-mark\s*\{[^}]*flex:\s*0 0 1em;/s);
+    assert.match(css, /\.harness-identity-mark\s*\{[^}]*fill:\s*currentColor;/s);
+    assert.match(css, /\.harness-identity-label\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
+    assert.match(css, /\.available-subagent-route-identity-wrap\s*\{[^}]*min-width:\s*0;/s);
+    // No page sheet draws a copy that could drift from it (tests/test_design_system_css_static.py holds the general rule).
+    for (const page of ['../style.css', '../onboarding.css']) {
+        const sheet = readFileSync(new URL(page, import.meta.url), 'utf8');
+        assert.doesNotMatch(sheet, /^\.(?:harness-identity(?:-mark|-label)?|available-subagent-route-identity-wrap)\s*\{/m, page);
     }
 });
 

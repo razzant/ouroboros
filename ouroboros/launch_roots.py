@@ -113,6 +113,20 @@ def same_location(a: Any, b: Any) -> bool:
     return os.path.realpath(a) == os.path.realpath(b)
 
 
+def foreign_checkout(repo: Any, data: Any, environ: Any = None) -> str:
+    """Why checkout bookkeeping of ``repo`` may not be read from or written to ``data``, else ``""`` (#4696).
+
+    Only this launch's own data root is guarded: a launcher, ``enter_direct`` and a test environment export its
+    repository with it (``configured_roots``), so no other checkout speaks for it there. Any other root is the
+    caller's explicit pair: nothing here pairs a repository with a data root beside it or under one parent. Two
+    launches deliberately configured on one data root share it and all of its bookkeeping, the body-adoption handoff
+    included; this check does not separate them."""
+    launch = configured_roots(environ)
+    if not same_location(data, launch.data_dir) or same_location(repo, launch.repo_dir):
+        return ""
+    return f"this launch binds its data root to the repository {launch.repo_dir}"
+
+
 # --------------------------------------------------------------------------- the witness
 
 def witness_path(drive_root: Any) -> Path:

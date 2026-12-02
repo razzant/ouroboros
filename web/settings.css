@@ -599,251 +599,6 @@ html[data-layout="stack"] .settings-search { height: 44px; }
     align-self: start;
 }
 
-.available-subagents-editor {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    margin-top: var(--space-3);
-}
-
-.available-subagents-toolbar,
-.available-subagent-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-}
-
-/* The section's Add and the card's own actions dock right (docs/DESIGN.md §6). */
-.available-subagents-toolbar .btn-default,
-.available-subagent-actions {
-    margin-left: auto;
-}
-
-/* Reserve the intent slot even when Settings' Save bar owns the dirty word:
-   the first edit never re-wraps or collapses a toolbar line above the cards. */
-.available-subagents-intent {
-    min-width: 8rem;
-    min-height: calc(var(--type-meta) * var(--line-meta));
-}
-
-.available-subagents-count,
-.available-subagents-source,
-.available-subagents-diagnostics,
-.available-subagents-empty,
-.available-subagent-meta {
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-    line-height: var(--line-body);
-}
-
-.available-subagents-diagnostics[data-tone="error"],
-.available-subagent-meta[data-tone="error"] {
-    color: var(--status-error-fg);
-}
-
-.available-subagents-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-}
-
-/* Open card (docs/DESIGN.md §6 row anatomy): head → current exceptions →
-   labelled Source and Model, then Account / Effort / Access → Description →
-   one meta line → Processing and Details & history. The card is a size
-   container, so its own width, not the viewport, picks the field columns. */
-.available-subagent-row {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-3);
-    border: 1px solid transparent;
-    border-radius: var(--radius-inner);
-    background: var(--surface-tray);
-    container: subagentcard / inline-size;
-}
-
-.available-subagent-row [hidden] {
-    display: none;
-}
-
-/* An entry the owner tried to save with an error is emphasised, not dimmed. */
-.available-subagent-row[data-invalid] {
-    border-color: var(--status-error-border);
-    background: var(--status-error-bg);
-}
-
-/* The title side wraps inside its own basis; the Reviewer mark and the actions
-   keep the end slot. Whether the head wraps depends on the card width only, so
-   no status word or caption moves the Reviewer box (docs/DESIGN.md §6). */
-.available-subagent-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    gap: var(--space-2);
-}
-
-.available-subagent-title {
-    display: flex;
-    flex: 1 1 16rem;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-1) var(--space-2);
-    min-width: 0;
-    min-height: 34px;
-}
-
-/* Source beside a wide Model, then Account / Effort / Access; fewer columns as
-   the card narrows. Tracks yield to the card (minmax(0, …)). */
-.available-subagent-route {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--space-2);
-}
-
-.available-subagent-field-model {
-    grid-column: span 2;
-}
-
-@container subagentcard (max-width: 34rem) {
-    .available-subagent-route {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    .available-subagent-field-model {
-        grid-column: 1 / -1;
-    }
-}
-
-@container subagentcard (max-width: 22rem) {
-    .available-subagent-route {
-        grid-template-columns: minmax(0, 1fr);
-    }
-}
-
-.available-subagent-heading {
-    margin: 0;
-    color: var(--text-primary);
-    font-size: var(--type-body);
-    font-weight: 600;
-}
-
-/* The per-row owner switch leads the card head. Padding buys a comfortable
-   pointer target around the box; the matching negative margin keeps the
-   head's own rhythm (docs/DESIGN.md §6). */
-.available-subagent-enable {
-    display: inline-flex;
-    align-items: center;
-    padding: var(--space-2);
-    margin: calc(-1 * var(--space-2));
-    cursor: pointer;
-}
-
-/* One short availability word; the full sentence is the status's title. */
-.available-subagent-head .settings-inline-status {
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.available-subagent-purpose {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-}
-
-/* One line that grows with its text up to four, then scrolls: the browser
-   sizes it (`field-sizing`); a shell without that property keeps the one-line
-   field and manual resize. 22px is the control's own padding and border. */
-.available-subagent-purpose textarea {
-    width: 100%;
-    field-sizing: content;
-    line-height: var(--line-body);
-    min-height: calc(var(--type-body) * var(--line-body) + 22px);
-    max-height: calc(4 * var(--type-body) * var(--line-body) + 22px);
-    overflow-y: auto;
-    resize: vertical;
-}
-
-.available-subagent-meta {
-    overflow-wrap: anywhere;
-}
-
-/* A current exception in words (a specific refusal, a marked row switched off):
-   the status title needs a hover a phone lacks. */
-.available-subagent-status-reason {
-    color: var(--status-warn-fg);
-    font-size: var(--type-meta);
-    line-height: var(--line-body);
-    overflow-wrap: anywhere;
-}
-
-.available-subagent-reviewer {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--checkbox-gap);
-    min-height: 34px;
-    color: var(--text-primary);
-    font-size: var(--type-body);
-    cursor: pointer;
-}
-
-/* Details & history: label beside value, stacked on a narrow card. */
-.available-subagent-facts {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    margin: var(--space-1) 0 0;
-}
-
-.available-subagent-facts > div {
-    display: grid;
-    grid-template-columns: minmax(0, 8rem) minmax(0, 1fr);
-    gap: var(--space-2);
-}
-
-/* A row whose level is in the model name: the effort facet reads, it does not edit. */
-.available-subagent-readonly {
-    display: flex;
-    align-items: center;
-    color: var(--text-meta);
-}
-
-.available-subagent-facts dt {
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
-    font-weight: 600;
-}
-
-.available-subagent-facts dd {
-    margin: 0;
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
-    overflow-wrap: anywhere;
-}
-
-@container subagentcard (max-width: 28rem) {
-    .available-subagent-facts > div {
-        grid-template-columns: minmax(0, 1fr);
-        gap: 0;
-    }
-}
-
-.available-subagents-review-empty,
-.available-subagents-review-copies {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-    color: var(--status-warn-fg);
-    font-size: var(--type-meta);
-}
-
 .settings-model-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -960,10 +715,6 @@ html[data-layout="stack"] .settings-search { height: 44px; }
     :where(#page-settings, #page-skills) .secret-input-row > input,
     :where(#page-settings, #page-skills) .secret-input-row > .settings-secret-value { flex: 1 1 100%; }
 
-    :where(#page-settings) .available-subagents-toolbar .btn-default {
-        margin-left: 0;
-    }
-
 }
 /* Outside Settings these classes keep their window rule (the first-run wizard, a place's sheet, Costs, a secret
    request): there no pane measures them. */
@@ -985,10 +736,6 @@ html[data-layout="stack"] .settings-search { height: 44px; }
     }
     .secret-input-row > input:where(:not(#page-settings *, #page-skills *)),
     .secret-input-row > .settings-secret-value:where(:not(#page-settings *, #page-skills *)) { flex: 1 1 100%; }
-
-    .available-subagents-toolbar .btn-default:where(:not(#page-settings *)) {
-        margin-left: 0;
-    }
 
 }
 
@@ -1302,6 +1049,9 @@ html[data-layout="stack"] .settings-search { height: 44px; }
 .ui-card > .settings-row:only-child::before { min-height: 52px; }
 .dashboard-settings[data-solo] > .settings-row::before { content: none; }  /* this row is a flex column */
 .settings-row > .ui-row-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); text-wrap: pretty; }
+/* A row's own fact (ctx.fact: how the size works here, the language's state) stands on a line of its own under the
+   meta line at every width: it never runs on after the caption when both would fit. */
+.settings-row-fact { flex-basis: 100%; }
 /* Main, a fallback or a role whose key cannot send: its line says so in the warning colour (these rows have no tinted
    body, so the light theme's unset warning word would leave it unmarked). */
 #page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"],
@@ -1360,8 +1110,16 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
    words would keep only a narrow column (ui.css moves every row's actions only below 28rem). Beside them it leaves the
    words 16rem whatever its own width: a wider one (Evolution's strip with its N field) wraps its own parts there. */
 .settings-row[data-wide] { grid-template-columns: minmax(min(100% - var(--space-3), 16rem), 1fr) auto; }
+/* A row with nothing to press on this surface (Interface size where the browser or the host keeps the size; the
+   controller says so, interface_size.js) gives its words the whole row: no empty end column holds them short, and no
+   empty third line under them (the narrow rules below keep its minimum on its two lines). */
+.settings-row[data-no-actions] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "words" "meta"; }
+.settings-row[data-no-actions] > .ui-row-actions { display: none; }
+/* There the row's fact is its only way to change the size, said as the owner chose (27.11.2026): body type in the
+   secondary ink, a little under the caption. Beside a slider the screen's range stays the quiet status of the row's line. */
+.settings-row[data-no-actions] > .ui-row-meta > .settings-row-fact { margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--type-body); line-height: var(--line-body); }
 @container (max-width: 36rem) {
-    .settings-row[data-wide]::before { grid-row: 1 / 4; }
+    .settings-row[data-wide]:not([data-no-actions])::before { grid-row: 1 / 4; }
     .settings-row[data-wide] > :is(.ui-row-title, .ui-row-meta, .ui-row-actions) { grid-column: 1 / -1; }
     .settings-row[data-wide] > .ui-row-actions { grid-row: 3; justify-content: flex-start; }
 }
@@ -1370,7 +1128,7 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
    do go there). A row that leads with a mark says its value as a third line and keeps its sign at the end. */
 @container (max-width: 28rem) {
     .settings-row:is([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit])):not([data-lead]) > :is(.ui-row-title, .ui-row-meta) { grid-column: 1; }
-    .settings-row:not([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit]))::before { grid-row: 1 / 4; }
+    .settings-row:not([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit]), [data-no-actions])::before { grid-row: 1 / 4; }
     .settings-row:is([data-kind="door"], [data-kind="switch"], [data-kind="secret"], [data-kind="number"]:not([data-no-limit])):not([data-lead]) > .ui-row-actions { grid-column: 2; grid-row: 1 / span 2; flex-wrap: nowrap; justify-content: flex-end; }
     .settings-row[data-lead] > :is(.ui-row-title, .ui-row-meta) { grid-column: 2; }
     .settings-row[data-lead] > .ui-row-actions { display: contents; }

@@ -9,6 +9,7 @@ import {
     shelfItems, sortCatalogItems,
 } from '../modules/skill_browse.js';
 import { domDouble } from './dom_double.js';
+import { countedFilterFaults } from './helpers/shared_parts.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
 const CATALOG = fixture('skill_catalog.json');
@@ -404,8 +405,9 @@ test('a category chip says its words as its label and its count beside them (for
         await browse.show();
         const chips = pane.querySelectorAll('[data-browse-category]');
         assert.ok(chips.length > 1, 'All and the catalog\'s categories');
-        assert.deepEqual(chips.map((chip) => chip.querySelector('.filter-chip-label').textContent
-            + chip.querySelector('.skills-category-count').textContent), chips.map((chip) => chip.textContent));
+        // Each writes its words and its count in the shared parts (helpers/shared_parts.js), and every count is known.
+        assert.deepEqual(countedFilterFaults(pane), []);
+        assert.ok(chips.every((chip) => /^\d+$/.test(chip.querySelector('.filter-count')?.textContent || '')), 'each category says its count');
     } finally { browse.destroy(); restore(); }
 });
 

@@ -10,6 +10,11 @@ import { graphemes } from './utils.js';
 // `strokeIcon` stays for the hand-drawn Lucide marks elsewhere (24×24 stroke geometry).
 export const strokeIcon = (body, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 
+/** The question waiting for the owner, drawn once (Lucide's bubble with "?"): Main's question pill (main_waiting.js)
+ *  and a narrow room bar's status (room_work.js). Decorative: the word or the control's name says it. */
+export const QUESTION_ICON = strokeIcon('<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>', 14)
+    .replace('<svg ', '<svg aria-hidden="true" ');
+
 /** Filled geometry on the 20×20 Fluent canvas; `data-glyph="fluent"` lets CSS keep it filled (ui.css). */
 export const fillIcon = (body, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 20 20" fill="currentColor" data-glyph="fluent" aria-hidden="true" focusable="false">${body}</svg>`;
 

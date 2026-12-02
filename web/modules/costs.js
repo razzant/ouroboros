@@ -13,7 +13,7 @@ import { mountCostProjectDays } from './cost_project_days.js';
 import { mountCostsWidgets } from './costs_widgets.js';
 import { READ_OK, STATUS_READ_LIFETIME_MS, accountRows, facetReadState } from './claudexor_status_store.js';
 import { humanizeResetAt, quotaSummary } from './harness_accounts.js';
-import { controlIcon, doorSignHtml, fluentIcon } from './page_icons.js';
+import { controlIcon, doorSignHtml } from './page_icons.js';
 import { spendGapsWords } from './route_editor_primitives.js';
 
 // The limits card is rows of settings_rows.js (their home is this tab), drawn and written by settings_controls.js: each
@@ -302,21 +302,22 @@ const tableCardHtml = ([id, title, column, , note]) => `<section class="ui-card 
         <button type="button" class="btn btn-ghost btn-sm ui-list-more" data-costs-more hidden></button>
     </section>`;
 
-export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null }) {
+export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the known spend of the limit leads, the
-    // budget it is set against follows as the tab's action row, then where the money went.
+    // budget it is set against follows as the tab's action row, then where the money went. Refresh reads the whole page
+    // again, so the page's band holds it (setControls), as it holds Logs' Clear; a card keeps only its own door.
     const page = document.createElement('div');
     page.id = 'page-costs';
     page.className = 'dashboard-body scroll-fade-y';  // the page binds every .scroll-fade-y scroller once (app.js)
     page.innerHTML = `
+        <button type="button" class="btn btn-default costs-refresh" id="btn-refresh-costs">Refresh</button>
         <div class="costs-meters">
         <section class="ui-card costs-meter" aria-labelledby="costs-meter-total">
             <div class="costs-meter-head">
                 <h3 class="costs-meter-title" id="costs-meter-total">Total budget</h3>
-                <button type="button" class="costs-meter-action" id="btn-refresh-costs" aria-label="Refresh" title="Refresh">${fluentIcon('arrow-clockwise', 18, 'regular')}</button>
             </div>
             <div class="costs-meter-line">
-                <p class="costs-meter-figure" id="cost-known-limit"><b id="cost-spent">Loading…</b><span id="cost-of"></span></p>
+                <p class="costs-meter-figure" id="cost-known-limit"><b id="cost-spent">Reading…</b><span id="cost-of"></span></p>
                 <p class="costs-meter-left ui-status" id="cost-left"></p>
             </div>
             <div class="costs-spend-bar" id="cost-spend-bar" hidden><i></i></div>
@@ -381,6 +382,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     const expanded = new Set();
     let lastBreakdown = null;
     let allowanceExpiry = null;
+    let allowanceKnown = false;  // the 24 hours' figure on screen is an amount: a read again keeps it until its answer
     // The sheets decide whether the page is drawn: one column's list holds it undrawn, also while its arrow keys select the
     // row, until a press opens the page. Every read of the page starts here, at its ingress, and only while it is drawn.
     const pageDrawn = () => page.getClientRects().length > 0;
@@ -443,7 +445,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const left = page.querySelector('#cost-left');
         const available = view.state === 'available';
         const open = page.querySelector('#cost-open');
-        page.querySelector('#cost-spent').textContent = available ? view.spent : view.state === 'loading' ? 'Loading…' : 'Unavailable';
+        page.querySelector('#cost-spent').textContent = available ? view.spent : view.state === 'loading' ? 'Reading…' : 'Unavailable';
         page.querySelector('#cost-of').textContent = available ? view.of : '';
         left.textContent = available ? view.left : '';
         open.textContent = available ? view.open : '';
@@ -469,6 +471,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const view = allowancePresentation(snapshot);
         const meter = view.meter;
         // The meter card of the 24 hours: the figure, its bar, what is left, what it leaves out.
+        allowanceKnown = Boolean(meter.spent);
         page.querySelector('#costs-allowance-spent').textContent = meter.spent || 'Unknown';
         page.querySelector('#costs-allowance-of').textContent = meter.of;
         const bar = page.querySelector('#costs-allowance-bar');
@@ -496,6 +499,12 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     async function loadAllowance() {
         const read = startRead('allowance');
         if (!read) return;
+        // Both sums say the one waiting word while they are read, a retry included; an amount already known stays (as
+        // the total's does, `loadCosts`), and the sentence of why the figure was unknown waits for the new answer.
+        if (!allowanceKnown) {
+            page.querySelector('#costs-allowance-spent').textContent = 'Reading…';
+            page.querySelector('#costs-allowance-spend').hidden = true;
+        }
         let snapshot = null;
         try { snapshot = await readConsciousness({ signal: read.signal }); } catch {
             try { snapshot = await readConsciousnessFromState({ signal: read.signal }); } catch { snapshot = null; }
@@ -597,9 +606,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
 
     // The period card reads through the same gate; `ifIdle` leaves a read it has out alone.
     const loadPeriod = (options) => { if (pageDrawn()) { periodCard.reload(options); roomsCard.reload(options); } };
-    page.querySelector('#btn-refresh-costs').addEventListener('click', () => {
+    const refresh = page.querySelector('#btn-refresh-costs');
+    refresh.addEventListener('click', () => {
         loadCosts(); loadAllowance(); loadSubscriptions(); loadPeriod(); if (pageDrawn()) placed.refresh();
     });
+    setControls?.('costs', refresh);
     // Each door opens its Settings page, which leads back here.
     page.querySelector('.costs-subscriptions').addEventListener('click', (event) => {
         const path = event.target.closest?.('[data-costs-account]')?.dataset.costsAccount;

@@ -5075,8 +5075,9 @@ html[data-layout="stack"] #content > .page:not(#page-chat) {
     padding-bottom: var(--inset-bottom);
 }
 /* The stack layout's header is one row of at most 56px at normal scale: `☰ · title · status … chip · Panic`
-   (owner Q4=A; no ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the room
-   status's Shade (page_header.js places them). */
+   (owner Q4=A; no separate ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the
+   room status's Shade (page_header.js places them), and the status that took them ends in ⋯ instead of its caret
+   (room_work.js, owner 27.11.2026). */
 html[data-layout="stack"] .page-header,
 html[data-layout="stack"] .app-page-header {
     min-height: 56px;
@@ -6553,7 +6554,7 @@ html[data-layout="stack"] #page-dashboard .logs-kinds { margin-block: calc(-1 * 
     /* The rail runs to the page's edges and keeps the column's inset inside, so a chip it hides fades at the edge. */
     html[data-layout="stack"] #page-dashboard .logs-kinds { grid-area: 2 / 1 / auto / -1; padding: var(--space-2) var(--page-header-padding-x);
         margin: 0 calc(-1 * var(--page-header-padding-x)); max-width: none; scroll-padding-inline: var(--page-header-padding-x); }
-    html[data-layout="stack"] #page-dashboard .logs-clear-list { grid-area: 1 / 3; }
+    html[data-layout="stack"] #page-dashboard :is(.logs-clear-list, .costs-refresh) { grid-area: 1 / 3; }
     html[data-layout="stack"] #page-dashboard .logs-local-report { grid-area: 3 / 1 / auto / -1; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
@@ -6855,6 +6856,9 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    (amber only when the limit is reached, the owner's move), and one quiet line of what the number leaves out. */
 .costs-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: var(--space-4); align-items: start; }
 .costs-meter { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+/* Refresh reads the whole page again, so it ends the page column's band (dashboard.js setControls), as Logs' Clear
+   does; a card's head keeps only the door to its own figure's page. */
+.costs-refresh { flex: none; margin-inline-start: auto; }
 .costs-meter-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--control-h-sm); }
 .costs-meter-title { margin: 0; min-width: 0; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-title); font-weight: 600; }
 .costs-meter-action {
@@ -7788,9 +7792,11 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     display: inline-flex;
 }
 
-/* The card menu's ⋮ is one quiet icon control on Skills, Sources and Widgets cards: the shared small capsule without a
-   body (.btn.btn-ghost.btn-sm, the quiet hover), a circle as tall as the row's controls, its glyph at the section size. */
-.skills-card-menu-trigger { --control-pad-x: 0; --button-font-size: var(--type-section); width: var(--control-h); }
+/* The card menu's More is one quiet icon control on Skills, Sources, sign-in rows and Widgets cards: the shared small
+   capsule without a body (.btn.btn-ghost.btn-sm, the quiet hover), a circle as tall as the row's controls, holding the
+   shell's one ⋯ (SHELL_ICONS.more) as large as the move grip beside it on a widget card. */
+.skills-card-menu-trigger { --control-pad-x: 0; width: var(--control-h); }
+.skills-card-menu-trigger > svg { display: block; width: var(--space-4); height: var(--space-4); }
 
 .skills-load-error {
     color: var(--status-error-fg);
@@ -7887,7 +7893,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
        not meet, so a tap on that line stays a press on the words. */
     .toast > .toast-action { margin-top: var(--space-4); }
 }
-/* Its close is a small plain × in the top corner: the quiet icon control (as a card's ⋮) without a body even on hover,
+/* Its close is a small plain × in the top corner: the quiet icon control (as a card's ⋯) without a body even on hover,
    the meta ink, the primary ink on hover. */
 .toast > .toast-dismiss { --control-pad-x: 0; grid-column: 2; grid-row: 1 / span 2; width: var(--control-h); color: var(--text-meta); }
 .toast > .toast-dismiss:not(:disabled):hover { background: transparent; color: var(--text-primary); }
@@ -7970,14 +7976,14 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Older WebViews isolate query containers; keep an open menu above siblings. */
 .skills-card:has(.skills-card-menu-dialog[open]) { position: relative; z-index: 1; }
-/* A skill's ⋮ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
+/* A skill's ⋯ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
 .skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
 .skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
 /* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
-   says what the switch cannot, then the switch and ⋮ at its end; the name wraps rather than push them off. A narrow card
+   says what the switch cannot, then the switch and ⋯ at its end; the name wraps rather than push them off. A narrow card
    gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
-   stand on the name's first line: the switch and ⋮, a small control taller than that line, are centred on it, so a name
+   stand on the name's first line: the switch and ⋯, a small control taller than that line, are centred on it, so a name
    or marks that wrap (under a finger their lines part further) never take them down between the lines. */
 .skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
 .skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
@@ -8166,17 +8172,6 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-we
 html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
 .skills-category-strip { margin-bottom: var(--space-3); }
 .skills-category-strip[hidden] { display: none; }
-.filter-chip.skills-category {
-    --control-pad-x: var(--space-2);
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    line-height: var(--line-title);
-    white-space: nowrap;
-}
-.skills-category-count { color: var(--text-meta); font-weight: 500; }
-.filter-chip.skills-category.active .skills-category-count { color: inherit; }
-.filter-chip.skills-category:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); }
@@ -8695,7 +8690,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     font-weight: 600;
 }
 
-/* The menu and the move handle are one quiet icon control twice: the ⋮ of every card menu (its rule is the Skills
+/* The menu and the move handle are one quiet icon control twice: the ⋯ of every card menu (its rule is the Skills
    card menu's) and the move grip share the shared small capsule without a body (.btn.btn-ghost.btn-sm), its touch reach
    included (DESIGN §3, bible principle 4). */
 .widgets-card-drag { --control-pad-x: 0; width: var(--control-h); color: var(--text-meta); cursor: grab; touch-action: none; }
@@ -8714,7 +8709,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     flex-wrap: wrap-reverse;
     justify-content: flex-end;
     /* Never narrower than its widest part (the pair, or Start/Stop): a wrapping title takes the room, never the
-       pair's place, so its ink never runs under the ⋮. */
+       pair's place, so its ink never runs under the ⋯. */
     min-width: min-content;
 }
 
@@ -8765,7 +8760,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 }
 
 /* A narrow card (under 360px; widget_reorder.js marks it from the board's plan, a card being no query container of
-   its own width) keeps only ⋮ and the move grip beside its title and puts its lifecycle row under it, so the title keeps the
+   its own width) keeps only ⋯ and the move grip beside its title and puts its lifecycle row under it, so the title keeps the
    card's width and breaks between words. */
 .widgets-card[data-widget-narrow] .widgets-card-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .widgets-card[data-widget-narrow] .widgets-card-controls { display: contents; }
@@ -8774,7 +8769,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .widgets-card[data-widget-narrow] .widgets-card-run { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
 /* Start (stopped, starting) and the status alone (running) share one row height, so a card that starts moves nothing. */
 .widgets-card[data-widget-narrow] .widgets-card-run:not(:empty) { min-height: var(--control-h-sm); }
-/* Under a finger the lifecycle row parts from ⋮ and the move grip above it by the two small capsules' reaches. */
+/* Under a finger the lifecycle row parts from ⋯ and the move grip above it by the two small capsules' reaches. */
 @media (pointer: coarse) {
     .widgets-card[data-widget-narrow] .widgets-card-head { row-gap: var(--space-4); }
 }
@@ -10716,36 +10711,6 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-title);
     font-weight: 600;
     color: var(--text-primary);
-}
-/* Harness identity is one shared mark + visible-label primitive. Geometry
-   stays in harness_presentation.js; CSS owns only layout, inherited ink and
-   long-label behavior. The mark never steals width from the readable name. */
-.harness-identity {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-    max-width: 100%;
-    vertical-align: middle;
-}
-.harness-identity-mark {
-    inline-size: 1em;
-    block-size: 1em;
-    flex: 0 0 1em;
-    color: currentColor;
-    fill: currentColor;
-}
-.harness-identity-label {
-    min-width: 0;
-    overflow-wrap: anywhere;
-}
-.available-subagent-route-identity-wrap {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
 }
 .agent-family-rows { display: flex; flex-direction: column; gap: 8px; }
 .harness-maintenance-row {
@@ -13355,9 +13320,11 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
    One action ends that row; rails and further actions keep their nodes below. Rooms keep their placement. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header {
     position: relative;
-    container: tgrow / inline-size;
     --telegram-header-start: 108px;
     --telegram-header-end: 100px;
+    /* The row's one action is as wide as its label, which a translation sets: host_telegram.js measures it as drawn
+       (--telegram-row-action, absent while the row holds none) and the name's track ends a gap before it. */
+    --telegram-title-end: calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2));
     --touch-target-min: 44px;
     --control-h-float: var(--touch-target-min);
     --telegram-row-top: calc(var(--inset-top) - var(--tg-content-safe-area-inset-top));
@@ -13388,21 +13355,15 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-
     clip-path: none;
     grid-area: auto;
 }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:is(:has(> .app-page-toolbar), [data-controls]) {
-    --telegram-title-end: calc(var(--telegram-header-end) + 96px);
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) {
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) {
     position: absolute; top: var(--telegram-row-top); right: var(--telegram-header-end); grid-area: auto;
 }
-/* The row keeps the name at least 4rem beside that action: 156px before it (the host's 108px, ☰ and its gap), 196px
-   after (the host's 100px and the action's 96px), less the row's 24px of padding. Narrower, the action keeps its node
-   below with the others and the name takes the row up to the host's buttons, ellipsizing there. The action stays the
-   box its finger's reach is measured from (ui.css .ui-hit-area): unpositioned, that reach spread over the header and
-   took the presses of the tabs beside it. */
-@container tgrow (max-width: calc(328px + 4rem - 0.02px)) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) { position: relative; inset: auto; }
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
-}
+/* Where the row cannot keep the name its least width beside the action as drawn, host_telegram.js says so
+   (data-telegram-row-full): the action keeps its node below with the others and the name takes the row up to the host's
+   buttons, ellipsizing there. The action stays the box its finger's reach is measured from (ui.css .ui-hit-area):
+   unpositioned, that reach spread over the header and took the presses of the tabs beside it. */
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
 /* Below the host's row a rail and the actions that left the row share lines in flow: an action that does not fit
    beside the tabs starts the next line, so no action, the last or another (Skills' Update), stands over a tab. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:has(> .app-page-toolbar):has(> .app-page-title-block .app-tab-strip) {
@@ -13415,9 +13376,6 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section
    it is the list alone: the page's name and controls are not shown over it (the row shows the place). */
 @container sectionplace (min-width: 40rem) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-title { display: none; }
-    /* Two panes hold the action in the row at any width, so their header is no size container: the lead over the
-       rail reads the place's box there (ui.css --section-rail-w), as the shell's columns do. */
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place > .app-page-header { container-type: normal; }
 }
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }
