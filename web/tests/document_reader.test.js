@@ -19,6 +19,10 @@ import { uploadView } from './helpers/attachment_views.js';
 
 const encoder = new TextEncoder();
 const URL_SOURCE = { url: '/api/tasks/task-1/artifacts/report.md' };
+// A control holding one shared glyph: its words, accessible name, tooltip, the glyph's geometry and whether it is round.
+const glyphPath = (html) => /\sd="([^"]+)"/.exec(html)?.[1];
+const glyphOf = (button) => ({ words: button.textContent, name: button.getAttribute('aria-label'), tip: button.getAttribute('title'),
+    glyph: button.querySelector('svg')?.querySelector('path')?.getAttribute('d') ?? null, round: button.classList.contains('btn-glyph') });
 
 // A real fetch Response over a stream that records how much the reader pulled.
 function streamed(bytes, { status = 200, headers = {}, chunk = 1024, stallAfter = Infinity, failAfter = Infinity } = {}) {
@@ -636,6 +640,14 @@ test("owner uploads read beside the delivered reader, other files keep the dialo
         assert.equal(fx.reader(), null, 'a released card opens nothing');
         card(report.wrapper, 'report.pdf').click();
         assert.equal(title(), 'report.pdf');
+        // Its head is the file's name and the way out, the shared × alone and named (#4373 item 7); its actions follow.
+        assert.deepEqual(glyphOf(dialog().querySelector('[data-file-action="close"]')),
+            { words: '', name: 'Close', tip: 'Close', glyph: glyphPath(SHELL_ICONS.close), round: true });
+        assert.deepEqual(dialog().querySelector('.chat-file-dialog-actions').children.map((button) => button.dataset.fileAction),
+            ['open', 'download']);
+        const part = (node) => ['chat-file-dialog-title', 'chat-file-dialog-actions', 'chat-file-dialog-close'].find((name) => node.classList.contains(name));
+        assert.deepEqual(dialog().querySelector('.chat-file-dialog-panel').children.map(part),
+            ['chat-file-dialog-title', 'chat-file-dialog-actions', 'chat-file-dialog-close'], 'the keys reach the file\'s actions first, as in the reader');
         fx.media.release(report.dropped);
         assert.equal(title(), 'report.pdf', 'the emptied bubble that never reached the feed owns nothing');
         fx.media.release(report.wrapper);
@@ -767,10 +779,6 @@ test('an image opens fitted, zooms through scene controls, and returns focus wit
 // The reader's head (#4373 item 7, owner decision 27.11.2026): its view is the shared strip, the chosen view `.active`
 // on every paint (the strip's fill follows that) and pressed for a reader; its way out is the shared ×, its zoom the
 // shared − and +, each named by its accessible name, which is also its tooltip: no word Close and no typed mark.
-const glyphPath = (html) => /\sd="([^"]+)"/.exec(html)?.[1];
-const glyphOf = (button) => ({ words: button.textContent, name: button.getAttribute('aria-label'), tip: button.getAttribute('title'),
-    glyph: button.querySelector('svg')?.querySelector('path')?.getAttribute('d') ?? null, round: button.classList.contains('btn-glyph') });
-
 test("the reader's head: the view is the shared strip, the way out and the zoom are the shared glyphs, named", async () => {
     const fx = readerFixture();
     const images = imageCapture(fx.doc);

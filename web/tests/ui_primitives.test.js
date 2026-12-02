@@ -533,11 +533,21 @@ test('a switch, Back and a search field are drawn only as their own part (S4)', 
         ['skills.js: SEARCH_OWED names id="skills-installed-search", which no search field here carries']);
 });
 
-// The way out of a sheet (DESIGN "Layers and dismissal"; #4373 item 7, owner decision 27.11.2026) is one control: the
-// round capsule (.btn-glyph) holding the shared × alone, named by its accessible name, which is also its tooltip, never
-// the word Close or a typed mark. The sheets on the reader's chrome mark it with its one class, written in markup or
-// built by DOM calls; a selector that only finds it (.document-reader-close) draws nothing.
+// The way out of a sheet or a dialog (DESIGN "Layers and dismissal"; #4373 item 7, owner decision 27.11.2026) is one
+// control: the round capsule (.btn-glyph) holding the shared × alone, named by its accessible name, which is also its
+// tooltip, never the word Close or a typed mark. The sheets on the reader's chrome mark it with their one close class,
+// written in markup or built by DOM calls; a shared dialog's head written in markup holds it as its one button. A
+// selector that only finds it (.document-reader-close) draws nothing.
 const SHEET_CLOSE = /(?<![.\w-])document-reader-close\b/g;
+const DIALOG_HEAD = /class="ui-modal-head"/g;
+
+/** Whether the `<button …>` opening at `start` is the shared × alone, named and titled. */
+function glyphCloseTag(source, start) {
+    const tag = tagFrom(source, start);
+    const label = tag && /\saria-label="([^"]+)"/.exec(tag.text)?.[1];
+    return Boolean(tag) && /\bbtn-glyph\b/.test(tag.text) && Boolean(label) && label === /\stitle="([^"]+)"/.exec(tag.text)?.[1]
+        && source.startsWith('${SHELL_ICONS.close}</button>', tag.end);
+}
 
 function wayOutFaults(modules) {
     const faults = [];
@@ -546,11 +556,8 @@ function wayOutFaults(modules) {
             const start = source.lastIndexOf('<button', match.index);
             const tag = start < 0 ? null : tagFrom(source, start);
             let whole;
-            if (tag && tag.end > match.index) {
-                const label = /\saria-label="([^"]+)"/.exec(tag.text)?.[1];
-                whole = /\bbtn-glyph\b/.test(tag.text) && Boolean(label) && label === /\stitle="([^"]+)"/.exec(tag.text)?.[1]
-                    && source.startsWith('${SHELL_ICONS.close}</button>', tag.end);
-            } else {
+            if (tag && tag.end > match.index) whole = glyphCloseTag(source, start);
+            else {
                 const line = source.indexOf('\n', match.index);
                 const built = source.slice(source.lastIndexOf('\n', match.index) + 1, line < 0 ? undefined : line);
                 const after = source.slice(match.index, match.index + 300);
@@ -561,11 +568,18 @@ function wayOutFaults(modules) {
             }
             if (!whole) faults.push(`${name}: a sheet's way out that is not the shared × alone, named and titled`);
         }
+        for (const head of source.matchAll(DIALOG_HEAD)) {
+            const block = source.slice(head.index, source.indexOf('</div>', head.index));
+            for (const button of block.matchAll(/<button\b/g)) {
+                if (!glyphCloseTag(source, head.index + button.index))
+                    faults.push(`${name}: a dialog head's button that is not the shared × alone, named and titled`);
+            }
+        }
     }
     return faults;
 }
 
-test("a sheet's way out is the shared × alone, named, its name also its tooltip (#4373 item 7)", () => {
+test("a sheet's or a dialog's way out is the shared × alone, named, its name also its tooltip (#4373 item 7)", () => {
     assert.deepEqual(wayOutFaults(moduleSources), []);
     const good = '`<button type="button" class="btn btn-default btn-glyph document-reader-close" data-x aria-label="Close" '
         + 'title="Close">${SHELL_ICONS.close}</button>`';
@@ -584,4 +598,15 @@ test("a sheet's way out is the shared × alone, named, its name also its tooltip
         'f.js': "const close = element(doc, 'button', 'btn btn-default btn-glyph document-reader-close', 'Close');\n",
         'g.js': `${good}\n'<button class="btn btn-default document-reader-close">Close</button>'`,
     }).map((fault) => fault.split(':')[0]), ['a.js', 'b.js', 'c.js', 'd.js', 'e.js', 'f.js', 'g.js']);
+    // A shared dialog's head: its one button is the same ×; a head without a button, or the dialog's foot, is not read.
+    const head = (button) => `\`<div class="ui-modal head-x"><div class="ui-modal-head"><h3>Title</h3>${button}</div>`
+        + '<div class="ui-modal-actions"><button type="button" class="btn btn-default" data-cancel>Close</button></div>`';
+    assert.deepEqual(wayOutFaults({
+        'a.js': head('<button type="button" class="btn btn-default btn-sm btn-glyph" data-x aria-label="Close" title="Close">${SHELL_ICONS.close}</button>'),
+        'b.js': '`<div class="ui-modal-head"><h3>Working folder</h3></div>`',
+    }), []);
+    assert.deepEqual(wayOutFaults({
+        'a.js': head('<button type="button" class="btn btn-default btn-sm" data-x aria-label="Close">Close</button>'),
+        'b.js': head('<button type="button" class="btn btn-default btn-sm btn-glyph" data-x aria-label="Close">${SHELL_ICONS.close}</button>'),
+    }).map((fault) => fault.split(':')[0]), ['a.js', 'b.js']);
 });

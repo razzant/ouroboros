@@ -11367,19 +11367,31 @@ html[data-layout="stack"] .project-panel {
 .chat-file-dialog::backdrop,
 .document-reader::backdrop { background: var(--scrim, rgba(0, 0, 0, 0.45)); }
 
-.chat-file-dialog-panel { padding: 18px; }
+/* The file's name and the way out share the head, as a dialog's do (ui.css .ui-modal-head), and its own actions follow;
+   the way out comes after them for the keys, as the reader's does, so the dialog opens on the file's first action. */
+.chat-file-dialog-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "title close" "actions actions";
+    align-items: center;
+    gap: 16px var(--space-2);
+    padding: 18px;
+}
 
 .chat-file-dialog-title {
-    margin-bottom: 16px;
+    grid-area: title;
     overflow-wrap: anywhere;
     font-weight: 600;
 }
 
 .chat-file-dialog-actions {
+    grid-area: actions;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
 }
+
+.chat-file-dialog-close { grid-area: close; }
 
 /* The player's buttons are the shared small capsule (.btn.btn-default.btn-sm); its speed list is a field and keeps the
    field's hairline. */
