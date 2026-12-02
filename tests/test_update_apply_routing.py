@@ -171,7 +171,8 @@ def test_fetching_update_endpoints_leave_the_event_loop(monkeypatch):
     loop_thread = threading.get_ident()
     calls = []
 
-    def fetch_payload(*, fetch, include_tags):
+    def fetch_payload(*, fetch, include_tags, on_replacement=None):
+        assert on_replacement is None, "an ordinary Check must not ask for a replacement witness"
         calls.append((threading.get_ident(), fetch, include_tags))
         return {"available": False}
 
