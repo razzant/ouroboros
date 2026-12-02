@@ -60,15 +60,14 @@ def provider_endpoint(provider):
 def credential_source_issue(required, settings=None, endpoint=''):
     """A legacy compatible connection owns the flat key, even if a catalog requires it: the key may go only to that
     server's realtime endpoint, the socket the provider registered (``endpoint``)."""
-    from ouroboros import provider_models
-    from ouroboros.provider_models import PROVIDER_KINDS, legacy_openai_base
+    from ouroboros.provider_models import PROVIDER_KINDS, legacy_openai_base_url
 
     key = PROVIDER_KINDS['openai'].flat_key('api_key')
-    if not any(name.strip().upper() == key for name in required) or not legacy_openai_base(settings):
+    if not any(name.strip().upper() == key for name in required):
         return None
-    read = provider_models.runtime_setting if settings is None else settings.get
-    if _matches_realtime_endpoint(read('OPENAI_BASE_URL', ''), endpoint):
-        return None  # the registered socket connects to the very server that owns the key
+    base = legacy_openai_base_url(settings)
+    if not base or _matches_realtime_endpoint(base, endpoint):
+        return None  # no compatible server, or the registered socket connects to the very server that owns the key
     return {'code': 'credential_source', 'detail': (
         'The OpenAI key is assigned to a compatible server. Choose another call engine, or move the '
         'server to its own connection and set a direct OpenAI key in Accounts and keys.')}
