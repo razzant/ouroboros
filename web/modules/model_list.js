@@ -30,8 +30,6 @@ const sourceName = (entry) => (entry?.computer ? fmt('{source} on {computer}', {
 const LIST_ROWS = 60;
 // How many sources `All sources` names before `+ N`.
 const NAMED_SOURCES = 2;
-export const SEARCH_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"'
-    + ' stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>';
 
 // Words composed into lines the translation overlay leaves alone (they name models and sources): each is asked for
 // by its own code, the composed ones by their template. Words standing alone in the page are the overlay's.
@@ -43,11 +41,12 @@ export function routeFacts(said) {
         .filter(Boolean).join(' · ');
 }
 
-/** The search field both homes of the list use: a combobox over the grid `listId`. */
+/** The search field both homes of the list use, the one search capsule (ui.css .ui-search): a combobox over the grid
+ *  `listId`. */
 export function modelSearchField(doc, listId) {
     const label = doc.createElement('label');
-    label.className = 'chat-model-search';
-    label.innerHTML = SEARCH_ICON;
+    label.className = 'chat-model-search ui-search';
+    label.innerHTML = SHELL_ICONS.search;
     const input = doc.createElement('input');
     input.className = 'chat-model-query';
     for (const [key, value] of Object.entries({ type: 'text', role: 'combobox', autocomplete: 'off', autocorrect: 'off',
@@ -92,7 +91,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             + `${SHELL_ICONS.pin}</button></span>`;
         return `<div role="row" class="chat-model-row${kind ? ` chat-model-${kind}` : ''}" data-row="${esc(key)}"`
             + ` aria-selected="${selected}"${pinned ? ' data-pinned="true"' : ''}><span role="gridcell" class="chat-model-gridcell chat-model-cell">`
-            + (said ? sourceMark(said) : SEARCH_ICON)
+            + (said ? sourceMark(said) : SHELL_ICONS.search)
             + `<span class="chat-model-row-id" data-i18n-skip>${esc(name || said.id)}</span>`
             + (tag ? `<span class="chat-model-row-tag">${esc(tag)}</span>` : '')
             + `<span class="chat-model-row-facts" data-i18n-skip>${esc(facts || (said ? [said.window, said.sourceLabel, said.price || payWords(said)].filter(Boolean).join(' · ') : ''))}`
@@ -177,7 +176,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (search.only && index.sources.length > 1) {
                 picks.set('source:', { only: '' });
                 parts.push(`<div role="row" class="chat-model-row chat-model-source" data-row="source:" aria-selected="false">`
-                    + `<span role="gridcell" class="chat-model-gridcell chat-model-cell">${SEARCH_ICON}<span class="chat-model-row-id">All sources</span>`
+                    + `<span role="gridcell" class="chat-model-gridcell chat-model-cell">${SHELL_ICONS.search}<span class="chat-model-row-id">All sources</span>`
                     + `<span class="chat-model-row-facts" data-i18n-skip>${esc(sourceName(index.source(search.only)))}</span></span></div>`);
             }
             const found = searchModels(index, search.query, search.only);

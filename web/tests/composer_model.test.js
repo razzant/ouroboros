@@ -254,8 +254,8 @@ test('a press opens the Model sheet over the page, by the composer row; a second
     const sheet = r.sheet();
     assert.deepEqual([sheet.className, sheet.getAttribute('role'), sheet.getAttribute('aria-label'), sheet.parentNode === r.doc.body],
         ['ui-popup model-sheet', 'dialog', 'Model for new work here', true], 'not in the composer\'s flow');
-    assert.deepEqual(sheet.children.map((node) => node.className), ['chat-model-search', 'model-sheet-list', 'model-tier'],
-        'the field, the list, and the tier strip at its foot');
+    assert.deepEqual(sheet.children.map((node) => node.className), ['chat-model-search ui-search', 'model-sheet-list', 'model-tier'],
+        'the field (the one search capsule), the list, and the tier strip at its foot');
     assert.equal(r.input().getAttribute('aria-controls'), r.list().id);
     assert.match(r.el.innerHTML, /^<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog">/,
         'the head says it opens a dialog');

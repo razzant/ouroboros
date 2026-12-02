@@ -113,7 +113,10 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     const page = new Stub('div');
     page.innerHTML = filesPageTemplate();
     const toolbar = page.querySelector('.files-toolbar');
-    assert.deepEqual(toolbar.children.map((node) => node.id || node.className), ['files-search', 'ui-switch-field']);
+    // The filter is the one search capsule (ui.css .ui-search): the shared magnifier, then the field itself.
+    assert.deepEqual(toolbar.children.map((node) => node.id || node.className), ['ui-search', 'ui-switch-field']);
+    assert.ok(toolbar.children[0].contains(page.querySelector('#files-search')));
+    assert.match(filesPageTemplate(), /<label class="ui-search"><svg [^>]*data-glyph="fluent"[\s\S]*?<\/svg><input id="files-search"/);
     const hidden = page.querySelector('#files-hidden');
     assert.equal(hidden.getAttribute('role'), 'switch');
     assert.ok(hidden.hasAttribute('checked'), 'on by default: the hidden entries are listed, after the folder\'s own');
@@ -130,7 +133,7 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.match(rule('.files-entry[data-hidden-entry]'), /(?:^|;)color:var\(--text-meta\)(?:;|$)/);
     // A row too narrow for the filter's words beside the switch puts the switch on the next line: the filter is never cut.
     assert.match(rule('.files-toolbar'), /(?:^|;)flex-wrap:wrap(?:;|$)/);
-    assert.match(rule('.files-toolbar>input'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
+    assert.match(rule('.files-toolbar>.ui-search'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
     const centre = rule('.files-preview-content:has(>.files-choose)');
     assert.match(centre, /(?:^|;)display:grid(?:;|$)/);
     assert.match(centre, /(?:^|;)place-items:center(?:;|$)/);

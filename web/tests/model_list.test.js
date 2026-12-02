@@ -80,6 +80,9 @@ test('the field is a combobox over the grid; the grid names itself and every cel
     const { doc } = domDouble({ parseHtml: true });
     const { label, input } = modelSearchField(doc, 'models-list');
     assert.ok(label.classList.contains('chat-model-search') && label.contains(input));
+    // The one search capsule (ui.css .ui-search) with the shared magnifier before the field (owner decision 27.11.2026).
+    assert.ok(label.classList.contains('ui-search'));
+    assert.deepEqual([label.children.length, label.children[0].getAttribute('data-glyph'), label.children[1] === input], [2, 'fluent', true]);
     assert.ok(input.classList.contains('chat-model-query'));
     assert.deepEqual(['role', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-autocomplete', 'aria-label', 'autocomplete', 'spellcheck']
         .map((name) => input.getAttribute(name)), ['combobox', 'grid', 'models-list', 'true', 'list', 'Search models', 'off', 'false']);

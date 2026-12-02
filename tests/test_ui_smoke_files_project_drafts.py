@@ -711,12 +711,15 @@ def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(
 
 # The filter's row: whether Hidden files wrapped under the filter, the field's height against the touch minimum, the
 # switch's reach (its input) against the filter's box, a point just inside the filter's bottom edge above the switch,
-# the words' centre and the switch's state.
+# the words' centre, the switch's state, and whether the filter's example fits its field whole (measured in its font).
 TOOLBAR_REACH = """() => {
     const filter = document.querySelector('#files-search'), input = document.querySelector('#files-hidden');
     const field = input.closest('.ui-switch-field'), words = field.lastElementChild.getBoundingClientRect();
     const [f, l, r] = [filter, field, input].map((node) => node.getBoundingClientRect());
+    const pen = document.createElement('canvas').getContext('2d');
+    pen.font = getComputedStyle(filter).font;
     return {coarse: matchMedia('(pointer: coarse)').matches, wrapped: l.top >= f.bottom, field: l.height,
+            whole: pen.measureText(filter.placeholder).width <= filter.clientWidth,
             minimum: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
             reachTop: r.top, filterBottom: f.bottom, filterEdge: [r.left + r.width / 2, f.bottom - 2],
             words: [words.left + words.width / 2, words.top + words.height / 2], on: input.checked,
@@ -728,7 +731,10 @@ def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filte
     """Hidden files (owner decision 27.11.2026, #4372 item 2) under a finger: where the filter's row wraps (a tablet's
     list column beside the preview), the switch's row is the touch minimum tall and its reach stays inside it, so a tap
     just inside the filter's bottom edge is the filter's and a tap on the words turns the switch (DESIGN "Touch and
-    containment": a row that wraps gives its controls the minimum as their own height). A mouse keeps one row."""
+    containment": a row that wraps gives its controls the minimum as their own height). Since the filter wears the one
+    search capsule (owner decision 27.11.2026, #4374 item 6), the list column (360 px at most) cannot hold its words and
+    the switch in one row under a mouse either: the switch takes the next line, as tall as its own words, and the filter's
+    words stay whole."""
     ui, engine = files_ui, files_ui["engine"]
     tablet = ui["new_page"](viewport={"width": 1180, "height": 820}, has_touch=True)
     _files_gateway(tablet)
@@ -759,7 +765,9 @@ def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filte
     desk.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
     desk.evaluate(FRAMES)
     seen = desk.evaluate(TOOLBAR_REACH)
-    assert not seen["coarse"] and not seen["wrapped"], ("a mouse keeps the filter and the switch in one row", seen)
+    assert not seen["coarse"] and seen["wrapped"] and seen["field"] < seen["minimum"], \
+        ("under a mouse the switch takes the next line at its own height rather than cutting the filter's words", seen)
+    assert seen["whole"], ("the filter's words stay whole", seen)
 
 
 # The list's own sentence: its words, its ink beside the theme's meta ink, and its contrast on what is painted under it
