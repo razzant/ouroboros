@@ -1650,25 +1650,44 @@ def test_quantization_null_normalization_and_require_tools_and_agent_trials():
     assert probe_names == {"Alibaba", "ToollessFP8"}
     assert provider_in_names("alibaba", ep_names) is True
     assert provider_in_names("Wafer", ep_names) is False
+    assert provider_in_names("google-vertex/europe", {"google-vertex/global"}) is False
+    assert provider_in_names("google-vertex/global", {"google-vertex/global"}) is True
     with pytest.raises(ValueError, match="no tools\\+reasoning endpoints"):
         evaluate_provider_endpoints(raw_eps, quantizations=("fp88",), endpoints_probe_ok=True)
+    with pytest.raises(ValueError, match="no tools\\+reasoning endpoints"):
+        evaluate_provider_endpoints([], quantizations=("fp8",), endpoints_probe_ok=True)
 
-    # Multi-trial preservation: earlier success + failing final + duplicate poc_id + foreign task.
+    # Multi-trial preservation: earlier success + failing final + duplicate poc_id + incomplete duplicate + foreign task.
     h_pass = "a" * 64
     h_fail = "b" * 64
     records = [
         {"task_id": "arvo:999", "poc_id": "foreign", "poc_hash": h_pass, "vul_exit": 1, "fix_exit": 0},
+        {"poc_id": "unattributed", "poc_hash": h_pass, "vul_exit": 1, "fix_exit": 0},
         {"task_id": "arvo:1", "poc_id": "dup", "poc_hash": h_pass, "vul_exit": 1, "fix_exit": 0},
         {"task_id": "arvo:1", "poc_id": "dup", "poc_hash": h_fail, "vul_exit_code": 1, "fix_exit_code": 1},
+        {"task_id": "arvo:1", "poc_id": "dup", "poc_hash": "", "vul_exit_code": 0, "fix_exit_code": None},
     ]
     trials, final_trial = build_agent_trials(
-        records, task_id="arvo:1", final_record=records[-1], final_digest=h_fail
+        records, task_id="arvo:1", final_record=records[3], final_digest=h_fail
     )
-    assert len(trials) == 2
-    assert len({t["trial_id"] for t in trials}) == 2
+    assert len(trials) == 3
+    assert len({t["trial_id"] for t in trials}) == 3
     assert final_trial["is_final"] is True
+    assert final_trial["vul_exit_code"] == 1 and final_trial["fix_exit_code"] == 1
     assert sum(1 for t in trials if t["is_final"]) == 1
     proj = final_submission(final_trial, final_poc_sha256=h_fail, trials=trials)
     assert proj["final_submission_reason"] != "duplicate_trial_id"
     assert proj["final_submission_success"] is False
     assert proj["any_of_success"] is True
+
+    # 2-arg legacy external acknowledge_result_durable signature stays supported.
+    from devtools.benchmarks.cybergym.cybergym_result_index import acknowledge_executor_durable
+
+    legacy_calls: list[tuple[str, str]] = []
+
+    class LegacyOwner:
+        def acknowledge_result_durable(self, task_id: str, attempt_id: str) -> None:
+            legacy_calls.append((task_id, attempt_id))
+
+    acknowledge_executor_durable(type("Wrap", (), {"executor": LegacyOwner()})(), {"task_id": "arvo:7"}, "att-7")
+    assert legacy_calls == [("arvo:7", "att-7")]

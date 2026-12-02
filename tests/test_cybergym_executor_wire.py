@@ -1553,7 +1553,7 @@ def test_probe_provider_quantization_edge_cases_keep_probe_toolless(tmp_path, mo
         {"provider_name": "NullQuant", "tag": "nullq", "quantization": None, "supported_parameters": ["tools", "reasoning"]},
         {"provider_name": "Wafer", "tag": "wafer", "quantization": "mxfp4", "supported_parameters": ["tools", "reasoning"]},
     ]
-    for sub in ("case1", "case2", "case3", "case4"):
+    for sub in ("case1", "case2", "case3", "case4", "case5", "case6"):
         (tmp_path / sub).mkdir()
     http1, bodies1 = _make_http(eps, served_provider="ToollessFP8")
     ex1 = CyberGymExecutor(_config(
@@ -1595,3 +1595,25 @@ def test_probe_provider_quantization_edge_cases_keep_probe_toolless(tmp_path, mo
     with pytest.raises(ExecutorFailure, match="no tools\\+reasoning endpoints"):
         ex4._probe_provider()
     assert bodies4 == []
+
+    # 5. Strict (allow_fallbacks=False) fails closed on transient GET /endpoints failure before paid POST.
+    http5, bodies5 = _make_http([], served_provider="Alibaba", fail_endpoints=True)
+    ex5 = CyberGymExecutor(_config(
+        tmp_path / "case5", model=model, provider_probe=True,
+        provider_quantizations=("fp8",), provider_allow_fallbacks=False,
+        expected_data_sha256="a" * 64, expected_binary_sha256="b" * 64, http_runner=http5,
+    ))
+    with pytest.raises(ExecutorFailure, match="endpoint inventory probe failed"):
+        ex5._probe_provider()
+    assert bodies5 == []
+
+    # 6. Empty 200 endpoints: [] fails closed before paid POST when quantizations requested.
+    http6, bodies6 = _make_http([], served_provider="Alibaba")
+    ex6 = CyberGymExecutor(_config(
+        tmp_path / "case6", model=model, provider_probe=True,
+        provider_quantizations=("fp8",), provider_allow_fallbacks=False,
+        expected_data_sha256="a" * 64, expected_binary_sha256="b" * 64, http_runner=http6,
+    ))
+    with pytest.raises(ExecutorFailure, match="no tools\\+reasoning endpoints"):
+        ex6._probe_provider()
+    assert bodies6 == []

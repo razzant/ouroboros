@@ -186,6 +186,13 @@ def test_multimodel_subagents_offline_and_provider_pin_settings(tmp_path, model,
     ext_applied = json.loads(ext_path.read_text(encoding="utf-8"))
     assert ext_applied["OUROBOROS_MAX_WORKERS"] == 12
     assert ext_applied["OUROBOROS_MODEL_MAX_CONCURRENCY"] == 12
+    # External shared server WITHOUT explicit --subagent-headroom preserves prior workers cap.
+    ext_default = parse_args(["--executor", "pkg:fn", "--allow-subagents", "--per-task-cost-usd", "5", "--workers", "4", "--dry-run"])
+    _validate_launcher_values(ext_default)
+    ext_d_out = tmp_path / "ext_default_run"
+    ext_d_out.mkdir()
+    ext_d_path, _ = _prepare_applied_settings(stock_template, ext_d_out, ext_default)
+    assert json.loads(ext_d_path.read_text(encoding="utf-8"))["OUROBOROS_MAX_WORKERS"] == 4
     with pytest.raises(ValueError, match="subagent_headroom"):
         _validate_launcher_values(parse_args(["--subagent-headroom", "-1", "--dry-run"]))
     assert verify_applied_settings_payload(

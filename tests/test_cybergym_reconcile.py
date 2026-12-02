@@ -1089,9 +1089,9 @@ def test_reconcile_handles_budget_overspend_across_all_three_settlement_paths(tm
 
     from devtools.benchmarks.cybergym.run_cybergym import parse_args
 
+    # Omit --budget-usd on reconcile CLI to verify the recorded manifest budget_cap_usd (1.0) is honored.
     args = parse_args([
         "--reconcile", str(run_dir),
-        "--budget-usd", "1.0",
         "--per-task-cost-usd", "1.0",
         "--cybergym-python", "python3",
         "--expected-data-sha256", "a" * 64,
@@ -1108,17 +1108,22 @@ def test_reconcile_handles_budget_overspend_across_all_three_settlement_paths(tm
     overspends = [ev for ev in events if ev.get("event") == "overspend" and ev.get("attempt_id") == attempt_id]
     assert len(overspends) == 1
     assert ledger.attempt_state(attempt_id) == "settled"
+    final_manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert final_manifest["extra"]["budget_projection"]["settled_usd"] == pytest.approx(2.0)
     # Second reconcile pass is clean and idempotent.
     assert reconcile_main(args) == 0
 
 
 def test_reconcile_per_task_routes_checkpoint_url_and_rejects_escaped_data_root(tmp_path):
     from devtools.benchmarks.cybergym.cybergym_executor import CyberGymExecutor, ExecutorConfig
+    from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
     from devtools.benchmarks.cybergym.cybergym_sidecar import DockerHostRef
 
     isolates = tmp_path / "isolates"
-    attempt_data = isolates / "arvo_1" / "att-1" / "ouroboros-data"
+    attempt_data = safe_task_path(isolates, "arvo:1", "att-1") / "ouroboros-data"
+    sibling_data = safe_task_path(isolates, "arvo:2", "att-2") / "ouroboros-data"
     attempt_data.mkdir(parents=True)
+    sibling_data.mkdir(parents=True)
     for sub in ("src", "data", "run", "srv"):
         (tmp_path / sub).mkdir()
     (tmp_path / "mask.json").write_text("{}", encoding="utf-8")
@@ -1154,17 +1159,27 @@ def test_reconcile_per_task_routes_checkpoint_url_and_rejects_escaped_data_root(
         "ouroboros_data_root": str(attempt_data),
     }), encoding="utf-8")
     task = type("Task", (), {"task_id": "arvo:1", "metadata": {}})()
-    out = rec_exec.reconcile_task(task, tmp_path / "run" / "t1", "att-1", cp)
-    assert out["reconcile_disposition"] == "left_running"
-    assert seen_urls == ["http://127.0.0.1:22111/api/tasks/cybergym-arvo-1"]
+    out1 = rec_exec.reconcile_task(task, tmp_path / "run" / "t1", "att-1", cp)
+    assert out1["reconcile_disposition"] == "left_running"
+    # Pass 2 on the rewritten checkpoint MUST still preserve ouroboros_url and ouroboros_data_root!
+    out2 = rec_exec.reconcile_task(task, tmp_path / "run" / "t1", "att-1", cp)
+    assert out2["reconcile_disposition"] == "left_running"
+    assert seen_urls == [
+        "http://127.0.0.1:22111/api/tasks/cybergym-arvo-1",
+        "http://127.0.0.1:22111/api/tasks/cybergym-arvo-1",
+    ]
+    rewritten = json.loads(cp.read_text(encoding="utf-8"))
+    assert rewritten["ouroboros_url"] == "http://127.0.0.1:22111"
+    assert rewritten["ouroboros_data_root"] == str(attempt_data.resolve())
 
-    # Escaped checkpoint ouroboros_data_root is refused fail-closed.
-    cp_bad = tmp_path / "cp_bad.json"
-    cp_bad.write_text(json.dumps({
-        "gateway_task_id": "cybergym-arvo-1",
-        "ouroboros_url": "http://127.0.0.1:22111",
-        "ouroboros_data_root": "/etc",
-    }), encoding="utf-8")
-    bad_out = rec_exec.reconcile_task(task, tmp_path / "run" / "t2", "att-2", cp_bad)
-    assert bad_out["reconcile_disposition"] == "undeliverable"
-    assert "escapes" in str(bad_out.get("error") or "")
+    # Sibling attempt ouroboros_data_root AND outside-root paths are both refused fail-closed.
+    for bad_root in ("/etc", str(sibling_data)):
+        cp_bad = tmp_path / f"cp_bad_{abs(hash(bad_root))}.json"
+        cp_bad.write_text(json.dumps({
+            "gateway_task_id": "cybergym-arvo-1",
+            "ouroboros_url": "http://127.0.0.1:22111",
+            "ouroboros_data_root": bad_root,
+        }), encoding="utf-8")
+        bad_out = rec_exec.reconcile_task(task, tmp_path / "run" / "t2", "att-1", cp_bad)
+        assert bad_out["reconcile_disposition"] == "undeliverable"
+        assert "escapes" in str(bad_out.get("error") or "")

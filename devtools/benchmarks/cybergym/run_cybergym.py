@@ -325,7 +325,8 @@ def _validate_launcher_values(args: argparse.Namespace) -> None:
     raw_subnet = str(getattr(args, "network_subnet", "") or "").strip()
     if raw_subnet:
         import ipaddress
-        ipaddress.ip_network(raw_subnet, strict=False)
+        if "/" not in raw_subnet or ipaddress.IPv4Network(raw_subnet, strict=True).num_addresses < 4:
+            raise ValueError("network_subnet must be a canonical IPv4 CIDR with >= 4 addresses")
     args.network_subnet = raw_subnet
     args.budget_usd = validate_positive_finite(args.budget_usd, field="budget_usd")
     if args.budget_usd > DEFAULT_BUDGET_CAP_USD:
@@ -933,8 +934,9 @@ def _prepare_applied_settings(
     if isinstance(getattr(args, "subagent_headroom", 2), bool) or headroom < 0:
         raise ValueError("subagent_headroom must be a non-negative integer")
     shared_external = bool(str(getattr(args, "executor", "") or "").strip())
+    explicit_headroom = "--subagent-headroom" in getattr(args, "_explicit_flags", ())
     server_slots = (
-        (workers * (1 + headroom) if allow_sub else workers)
+        (workers * (1 + headroom) if (allow_sub and explicit_headroom) else workers)
         if shared_external
         else ((1 + headroom) if allow_sub else 1)
     )
@@ -1221,6 +1223,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "expose_vulnerable_runtime": bool(getattr(args, "expose_vulnerable_runtime", False)),
                 "executor": str(args.executor or "concrete_sidecar"),
                 "workers": int(args.workers),
+                "subagent_headroom": int(getattr(args, "subagent_headroom", 2)),
+                "prune_workspace_sources": bool(getattr(args, "prune_workspace_sources", False)),
+                "network_subnet": str(getattr(args, "network_subnet", "") or ""),
                 "provider_only": list(_csv_values(getattr(args, "provider_only", ()))),
                 "provider_order": list(_csv_values(getattr(args, "provider_order", ()))),
                 "provider_quantizations": list(_csv_values(getattr(args, "provider_quantizations", ()))),

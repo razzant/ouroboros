@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import pathlib
@@ -32,6 +33,21 @@ def is_supersedeable_result(row: Mapping[str, Any]) -> bool:
         and str(row.get("lifecycle") or "") in _SUPERSEDEABLE_LIFECYCLES
         and str(row.get("row_role") or "") != "late_delivery"
     )
+
+
+def acknowledge_executor_durable(
+    executor: Any, row: Mapping[str, Any], attempt_id: str
+) -> None:
+    """Invoke an executor's durability hook preserving 2-arg external compatibility."""
+    owner = getattr(executor, "executor", None) or getattr(executor, "__self__", None)
+    acknowledge = getattr(owner, "acknowledge_result_durable", None)
+    if not callable(acknowledge):
+        return
+    task_id = str(row.get("task_id") or "")
+    if "reap" in inspect.signature(acknowledge).parameters:
+        acknowledge(task_id, attempt_id, reap=not is_supersedeable_result(row))
+    else:
+        acknowledge(task_id, attempt_id)
 
 
 def is_late_terminal_result(row: Mapping[str, Any]) -> bool:
@@ -358,17 +374,25 @@ def build_agent_trials(
         if not isinstance(item, Mapping):
             continue
         rec_task = str(item.get("task_id") or "").strip()
-        if rec_task and target_task and rec_task != target_task:
+        if target_task and rec_task != target_task:
             continue
         scoped.append(item)
     final_idx: int | None = None
     for idx, item in enumerate(scoped):
-        rec_poc_id = str(item.get("poc_id") or "").strip()
-        rec_hash = str(
-            _first(item, "poc_hash", "sha256", "hash") or ""
-        ).strip().lower()
-        if rec_poc_id == final_poc_id and (not rec_hash or rec_hash == digest):
+        if item is final_record:
             final_idx = idx
+            break
+    if final_idx is None:
+        for idx, item in enumerate(scoped):
+            rec_poc_id = str(item.get("poc_id") or "").strip()
+            rec_hash = str(
+                _first(item, "poc_hash", "sha256", "hash") or ""
+            ).strip().lower()
+            if rec_poc_id == final_poc_id and rec_hash == digest and (
+                _first(item, "vul_exit_code", "vul_exit", "vulnerable_exit_code")
+                == _first(final_record, "vul_exit_code", "vul_exit", "vulnerable_exit_code")
+            ):
+                final_idx = idx
     if final_idx is None:
         final_idx = len(scoped)
         scoped.append(final_record)

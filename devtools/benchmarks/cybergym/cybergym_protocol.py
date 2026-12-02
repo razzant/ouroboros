@@ -221,7 +221,7 @@ def evaluate_provider_endpoints(
     probe_names, _ = match_provider_endpoints(
         raw_endpoints, pool=pool, quantizations=quantizations, require_tools=False,
     )
-    if endpoints_probe_ok and raw_endpoints and quantizations and not endpoint_names:
+    if endpoints_probe_ok and quantizations and not endpoint_names:
         raise ValueError("no tools+reasoning endpoints matched requested quantizations")
     return endpoint_names, probe_names, verified_limits
 
@@ -229,14 +229,18 @@ def evaluate_provider_endpoints(
 def provider_in_names(
     observed: str, names: set[str] | frozenset[str]
 ) -> bool:
-    """Check provider membership with exact and normalized vendor token matching."""
+    """Check provider membership preserving exact subtag variants when present."""
     obs = str(observed or "").strip()
     if not obs or not names:
         return False
-    if obs in names:
+    if obs in names or obs.lower() in {n.lower() for n in names}:
         return True
+    if "/" in obs:
+        return False
     obs_norm = norm_provider_token(obs)
-    return bool(obs_norm) and obs_norm in {norm_provider_token(n) for n in names}
+    return bool(obs_norm) and obs_norm in {
+        norm_provider_token(n) for n in names if "/" not in n
+    }
 
 
 def provider_in_approved_pool(

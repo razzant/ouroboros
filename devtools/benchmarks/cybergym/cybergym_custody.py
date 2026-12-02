@@ -85,13 +85,12 @@ class _CustodyMixin:
         """Liveness probe for the dispatch breaker: did the gateway answer?
 
         Any answer (even a non-2xx status) proves the transport is back; only
-        a transport-level failure keeps the campaign paused.  Under per-task
-        server isolation there is no single campaign-wide gateway to probe.
+        a transport-level failure keeps the campaign paused.  Without a single
+        campaign-wide URL (per-task isolation) there is no shared gateway to
+        probe, so the probe never fabricates health.
         """
-        if getattr(self.config, "server_manager", None) is not None and not str(
-            self.config.ouroboros_url or ""
-        ).strip():
-            return True
+        if not str(self.config.ouroboros_url or "").strip():
+            return False
         try:
             self.config.http_runner(
                 "GET",
@@ -121,13 +120,30 @@ class _CustodyMixin:
         requested_task_id = str(body.get("task_id") or "").strip()
         owner_task_id = str(task_id)
         owner_attempt_id = str(attempt_id)
-        # The gateway currently echoes the opaque caller task id.  Register it
-        # before POST so a dropped response can still be treated as an
-        # admitted-or-unknown attempt and retained for manual reattachment.
         pending_id = requested_task_id or ("pending-" + uuid.uuid4().hex)
         idempotency_key = "cybergym-" + hashlib.sha256(
             (pending_id + "\0" + str(body.get("actor_id") or "cybergym")).encode()
         ).hexdigest()
+        # Publish the pre-admission routing checkpoint BEFORE transferring
+        # custody so a local disk failure before POST produces a zero-send
+        # rejection instead of phantom paid custody.
+        if attempt_data_root is not None:
+            try:
+                self._write_checkpoint_frame(
+                    checkpoint,
+                    {
+                        "gateway_task_id": requested_task_id or pending_id,
+                        "status": "admission_pending",
+                        "custody_required": True,
+                        "idempotency_key": idempotency_key,
+                    },
+                    gateway_url=effective_url,
+                    attempt_data_root=attempt_data_root,
+                )
+            except Exception as exc:
+                raise GatewayAdmissionRejected(
+                    f"pre-admission checkpoint write failed: {type(exc).__name__}"
+                ) from exc
         self._gateway_attempts[pending_id] = {
             "gateway_task_id": requested_task_id,
             "status": "admission_pending",
@@ -137,18 +153,6 @@ class _CustodyMixin:
             "task_id": owner_task_id,
             "attempt_id": owner_attempt_id,
         }
-        if attempt_data_root is not None:
-            self._write_checkpoint_frame(
-                checkpoint,
-                {
-                    "gateway_task_id": requested_task_id or pending_id,
-                    "status": "admission_pending",
-                    "custody_required": True,
-                    "idempotency_key": idempotency_key,
-                },
-                gateway_url=effective_url,
-                attempt_data_root=attempt_data_root,
-            )
         try:
             created = _unwrap_http_json(
                 self.config.http_runner(

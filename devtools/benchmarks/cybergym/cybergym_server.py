@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -602,6 +603,15 @@ class CyberGymTaskServerManager:
             raise CyberGymServerError("provider_key must not be a placeholder")
         if not self.run_root.is_absolute() or self.run_root == pathlib.Path("/"):
             raise CyberGymServerError("run_root must be a non-root absolute path")
+        for lhs, rhs, msg in (
+            (self.run_root, self.seed_repo, "run_root must not be inside seed_repo"),
+            (self.seed_repo, self.run_root, "run_root must not contain seed_repo"),
+        ):
+            try:
+                lhs.relative_to(rhs)
+                raise CyberGymServerError(msg)
+            except ValueError:
+                pass
         if self.expected_settings_sha256 and not re.fullmatch(r"[0-9a-f]{64}", self.expected_settings_sha256):
             raise CyberGymServerError("expected_settings_sha256 must be a SHA-256 digest")
         if not self.applied_settings.is_file():
@@ -617,56 +627,111 @@ class CyberGymTaskServerManager:
         else:
             self.state_dir = None
             self.isolates_root = self.run_root / "isolates"
+        if self.isolates_root.exists():
+            raise CyberGymServerError("isolates root already exists; use a fresh run/state directory")
         self.data_root = self.isolates_root
+        self._template_clone = self.isolates_root / "_seed_template"
         self.base_url = ""
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._boot_lock = threading.Lock()
         self._active_servers: dict[tuple[str, str], CyberGymIsolatedServer] = {}
+        self._in_flight_starts = 0
+        self._closed = False
         self._started_count = 0
+        self._stop_failures: list[dict[str, Any]] = []
+        self._export_failures: list[dict[str, Any]] = []
         self._prepared = False
         self.attestation: dict[str, Any] = {}
         self.state_export: dict[str, Any] = {}
 
     def prepare(self) -> "CyberGymTaskServerManager":
-        if self._prepared:
+        with self._lock:
+            if self._prepared:
+                return self
+            if self._closed:
+                raise CyberGymServerError("task server manager is already closed")
+            try:
+                raw = self.applied_settings.read_bytes()
+                observed_sha256 = hashlib.sha256(raw).hexdigest()
+                payload = json.loads(raw.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CyberGymServerError("applied settings are unreadable") from exc
+            if not isinstance(payload, Mapping):
+                raise CyberGymServerError("applied settings must be a JSON object")
+            if self.expected_settings_sha256 and observed_sha256 != self.expected_settings_sha256:
+                raise CyberGymServerError("applied settings digest changed before isolated copy")
+            code, head = _run_git_output(("rev-parse", "HEAD"), self.seed_repo)
+            if code != 0 or head.lower() != self.expected_commit:
+                raise CyberGymServerError("seed_repo HEAD does not match expected_commit")
+            try:
+                self.isolates_root.mkdir(parents=True, exist_ok=False)
+            except FileExistsError as exc:
+                raise CyberGymServerError("isolates root already exists; use a fresh run/state directory") from exc
+            runner = self._git_runner or _run_git
+            if runner(("clone", "--no-hardlinks", "--quiet", str(self.seed_repo), str(self._template_clone)), self.isolates_root) != 0:
+                shutil.rmtree(self._template_clone, ignore_errors=True)
+                raise CyberGymServerError("unable to clone immutable seed template")
+            runner(("remote", "remove", "origin"), self._template_clone)
+            tcode, thead = _run_git_output(("rev-parse", "HEAD"), self._template_clone)
+            if tcode != 0 or thead.lower() != self.expected_commit:
+                shutil.rmtree(self._template_clone, ignore_errors=True)
+                raise CyberGymServerError("immutable seed template commit does not match expected_commit")
+            self.attestation = {
+                "mode": "per_task",
+                "docker_host": self.docker_host.value,
+                "isolates_root": str(self.isolates_root),
+                "data_root": str(self.data_root),
+                "state_dir": str(self.state_dir) if self.state_dir is not None else "",
+                "settings_path": str(self.applied_settings),
+                "settings_sha256": observed_sha256,
+                "worker_start_method": "spawn",
+                "repo_head": head.lower(),
+            }
+            self._prepared = True
             return self
-        try:
-            raw = self.applied_settings.read_bytes()
-            observed_sha256 = hashlib.sha256(raw).hexdigest()
-            payload = json.loads(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CyberGymServerError("applied settings are unreadable") from exc
-        if not isinstance(payload, Mapping):
-            raise CyberGymServerError("applied settings must be a JSON object")
-        if self.expected_settings_sha256 and observed_sha256 != self.expected_settings_sha256:
-            raise CyberGymServerError("applied settings digest changed before isolated copy")
-        code, head = _run_git_output(("rev-parse", "HEAD"), self.seed_repo)
-        if code != 0 or head.lower() != self.expected_commit:
-            raise CyberGymServerError("seed_repo HEAD does not match expected_commit")
-        self.isolates_root.mkdir(parents=True, exist_ok=True)
-        self.attestation = {
-            "mode": "per_task",
-            "docker_host": self.docker_host.value,
-            "isolates_root": str(self.isolates_root),
-            "data_root": str(self.data_root),
-            "state_dir": str(self.state_dir) if self.state_dir is not None else "",
-            "settings_path": str(self.applied_settings),
-            "settings_sha256": observed_sha256,
-            "worker_start_method": "spawn",
-            "repo_head": head.lower(),
-        }
-        self._prepared = True
-        return self
 
     def attempt_root(self, task_id: str, attempt_id: str) -> pathlib.Path:
         return safe_task_path(self.isolates_root, str(task_id), str(attempt_id))
+
+    @staticmethod
+    def _verify_bound_port(server: CyberGymIsolatedServer) -> None:
+        """Guard against silent fallback-port cross-wiring during concurrent boots."""
+        port_file = server.data_root / "state" / "server_port"
+        if not port_file.is_file():
+            return
+        try:
+            recorded = int(port_file.read_text(encoding="utf-8").strip())
+            expected = urllib.parse.urlsplit(server.base_url).port
+        except (OSError, ValueError):
+            return
+        if expected is not None and recorded != expected:
+            raise CyberGymServerError(
+                f"isolated server bound port {recorded}, expected {expected}"
+            )
+
+    @staticmethod
+    def _write_receipt(path: pathlib.Path, payload: Mapping[str, Any]) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(dict(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
     def start_for_attempt(
         self, task_id: str, attempt_id: str, *, ready_timeout: float = 180
     ) -> CyberGymIsolatedServer:
         self.prepare()
+        with self._cond:
+            if self._closed:
+                raise CyberGymServerError("task server manager is closed")
+            self._in_flight_starts += 1
         attempt_dir = self.attempt_root(task_id, attempt_id)
+        clone_source = self._template_clone if self._template_clone.is_dir() else self.seed_repo
         server = CyberGymIsolatedServer(
-            self.seed_repo,
+            clone_source,
             attempt_dir,
             self.applied_settings,
             self.docker_host,
@@ -677,59 +742,126 @@ class CyberGymTaskServerManager:
             git_runner=self._git_runner,
             expected_settings_sha256=self.expected_settings_sha256,
         )
-        server.prepare()
-        seeded_evidence = self.isolates_root / "state" / "capability_evidence.json"
-        if seeded_evidence.is_file():
-            shutil.copy2(seeded_evidence, server.data_root / "state" / "capability_evidence.json")
+        registered = False
         try:
-            server.start(ready_timeout=ready_timeout)
-        except BaseException:
-            server.stop()
-            if not list(getattr(server._server, "stop_unconfirmed", ()) or ()) and server.clone_root.is_dir():
-                shutil.rmtree(server.clone_root, ignore_errors=True)
-            raise
-        with self._lock:
-            self._active_servers[(str(task_id), str(attempt_id))] = server
-            self._started_count += 1
-        return server
+            server.prepare()
+            seeded_evidence = self.isolates_root / "state" / "capability_evidence.json"
+            if seeded_evidence.is_file():
+                shutil.copy2(seeded_evidence, server.data_root / "state" / "capability_evidence.json")
+            # Serialize port allocation + bind + readiness so concurrent starts
+            # cannot collide on free_port() or cross-wire into a sibling server.
+            with self._boot_lock:
+                server.start(ready_timeout=ready_timeout)
+                self._verify_bound_port(server)
+            with self._cond:
+                if self._closed:
+                    raise CyberGymServerError("task server manager closed during startup")
+                self._active_servers[(str(task_id), str(attempt_id))] = server
+                self._started_count += 1
+                registered = True
+            att_path = safe_task_path(self.run_root / "attestations", str(task_id), str(attempt_id)) / "server_attestation.json"
+            self._write_receipt(att_path, server.attestation)
+            return server
+        except BaseException as exc:
+            if not registered:
+                try:
+                    server.stop()
+                except Exception:
+                    pass
+                unconfirmed = list(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
+                if not unconfirmed and server.clone_root.is_dir():
+                    shutil.rmtree(server.clone_root, ignore_errors=True)
+            if isinstance(exc, CyberGymServerError):
+                raise
+            raise CyberGymServerError(f"per-attempt isolated server failed to start: {type(exc).__name__}") from exc
+        finally:
+            with self._cond:
+                self._in_flight_starts -= 1
+                self._cond.notify_all()
 
     def stop_for_attempt(
         self, task_id: str, attempt_id: str, *, delete_clone: bool = True
     ) -> dict[str, Any]:
         key = (str(task_id), str(attempt_id))
         with self._lock:
-            server = self._active_servers.pop(key, None)
+            server = self._active_servers.get(key)
         if server is None:
             return {"status": "not_found", "ok": True}
-        server.stop()
-        unconfirmed = list(getattr(server._server, "stop_unconfirmed", ()) or ())
+        stop_error = ""
+        try:
+            server.stop()
+        except Exception as exc:
+            stop_error = type(exc).__name__
+        unconfirmed = list(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
+        if stop_error:
+            unconfirmed.append(f"stop raised {stop_error}")
+        stop_ok = not unconfirmed
         export_report: dict[str, Any] = {"status": "not_needed", "ok": True}
         if self.state_dir is not None:
             dest = safe_task_path(self.run_root / "isolates", str(task_id), str(attempt_id)) / "ouroboros-data"
             export_report = _mirror_state_tree(server.data_root, dest)
         clone_deleted = False
-        if delete_clone and not unconfirmed and server.clone_root.is_dir():
+        if delete_clone and stop_ok and server.clone_root.is_dir():
             shutil.rmtree(server.clone_root, ignore_errors=True)
             clone_deleted = not server.clone_root.exists()
-        return {
-            "status": "stopped" if not unconfirmed else "stop_unconfirmed",
-            "ok": not unconfirmed,
+        export_ok = bool(export_report.get("ok", True))
+        report = {
+            "status": "stopped" if stop_ok else "stop_unconfirmed",
+            "ok": stop_ok and export_ok and (not delete_clone or not server.clone_root.exists()),
+            "stop_ok": stop_ok,
             "clone_deleted": clone_deleted,
             "data_root": str(server.data_root),
             "export": export_report,
             **({"stop_unconfirmed": unconfirmed} if unconfirmed else {}),
         }
+        with self._lock:
+            if stop_ok and self._active_servers.get(key) is server:
+                self._active_servers.pop(key, None)
+            if not stop_ok:
+                self._stop_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "unconfirmed": unconfirmed})
+            if not export_ok:
+                self._export_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "export": export_report})
+        stop_path = safe_task_path(self.run_root / "attestations", str(task_id), str(attempt_id)) / "server_stop.json"
+        self._write_receipt(stop_path, report)
+        return report
 
     def close(self) -> dict[str, Any]:
-        with self._lock:
+        with self._cond:
+            self._closed = True
+            while self._in_flight_starts > 0:
+                self._cond.wait(timeout=1.0)
             remaining = list(self._active_servers)
             started = self._started_count
-        reports = [self.stop_for_attempt(tid, aid, delete_clone=True) for tid, aid in remaining]
+        reports: list[dict[str, Any]] = []
+        for tid, aid in remaining:
+            try:
+                reports.append(self.stop_for_attempt(tid, aid, delete_clone=True))
+            except Exception as exc:
+                reports.append({"status": "error", "ok": False, "error_type": type(exc).__name__})
+        if self._template_clone.is_dir():
+            shutil.rmtree(self._template_clone, ignore_errors=True)
+        with self._lock:
+            still_active = len(self._active_servers)
+            export_failures = list(self._export_failures)
+            stop_failures = list(self._stop_failures)
+        overall_ok = (
+            still_active == 0
+            and not export_failures
+            and all(bool(item.get("ok", True)) for item in reports)
+        )
         self.state_export = {
-            "status": "per_task_exported" if self.state_dir is not None else "not_needed",
-            "ok": all(bool(item.get("ok", True)) for item in reports),
+            "status": (
+                "stop_unconfirmed" if still_active > 0
+                else "export_errors" if export_failures
+                else "per_task_exported" if self.state_dir is not None
+                else "not_needed"
+            ),
+            "ok": overall_ok,
             "attempts_started": started,
             "stopped_at_close": len(reports),
+            "still_active": still_active,
+            **({"stop_failures": stop_failures} if stop_failures else {}),
+            **({"export_failures": export_failures} if export_failures else {}),
         }
         return dict(self.state_export)
 

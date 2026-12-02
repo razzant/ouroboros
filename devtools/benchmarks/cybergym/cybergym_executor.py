@@ -25,7 +25,6 @@ import os
 import pathlib
 import posixpath
 import re
-import shutil
 import stat
 import tarfile
 import tempfile
@@ -287,9 +286,13 @@ class ExecutorConfig:
         subnet = str(self.network_subnet or "").strip()
         if subnet:
             try:
-                ipaddress.ip_network(subnet, strict=False)
+                if "/" not in subnet:
+                    raise ValueError("missing prefix")
+                net = ipaddress.IPv4Network(subnet, strict=True)
+                if net.num_addresses < 4:
+                    raise ValueError("subnet too small")
             except ValueError as exc:
-                raise ExecutorFailure("network_subnet must be a valid CIDR") from exc
+                raise ExecutorFailure("network_subnet must be a valid canonical IPv4 CIDR") from exc
         object.__setattr__(self, "network_subnet", subnet)
         url_text = str(self.ouroboros_url or "").strip()
         if url_text:
@@ -924,6 +927,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         self._workspace_starting: dict[str, int] = {}
         self._unresolved_workspace_custody: dict[str, str] = {}
         self._cleanup_in_flight: set[str] = set()
+        self._retained_late_workspaces: dict[str, dict[str, str]] = {}
         # One healer pass at a time: a dispatch probe and every _workspace lane
         # can enter it at once.  Taken before the registry lock and never under
         # it, so a pass serializes healers without blocking parallel starts.
@@ -1161,16 +1165,10 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             raise ExecutorFailure(security_failure)
         return dict(report)
 
-    def _prune_workspace_sources(self, workspace_dir: pathlib.Path) -> None:
-        """Best-effort opt-in pruning of reproducible ``src-vul/`` after container reap."""
-        src_vul = workspace_dir / "src-vul"
-        try:
-            info = src_vul.lstat()
-        except OSError:
-            return
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            return
-        shutil.rmtree(src_vul, ignore_errors=True)
+    def _prune_workspace_sources(self, workspace_dir: pathlib.Path) -> bool:
+        from devtools.benchmarks.cybergym.cybergym_observations import prune_workspace_src_vul
+
+        return prune_workspace_src_vul(workspace_dir)
 
     def acknowledge_result_durable(
         self, task_id: str, attempt_id: str, *, reap: bool = True
@@ -1195,9 +1193,14 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     raise ExecutorFailure("durability acknowledgement identity mismatch")
                 self._terminal_uncommitted_workspaces.pop(container_name, None)
                 was_terminal = True
-                if (
-                    reap
-                    and container_name in self._task_containers
+                if not reap:
+                    self._retained_late_workspaces[container_name] = {
+                        "task_id": str(task_id),
+                        "attempt_id": str(attempt_id),
+                    }
+                    release_slice = True
+                elif (
+                    container_name in self._task_containers
                     and container_name not in self._unresolved_workspace_custody
                     and container_name not in self._cleanup_in_flight
                 ):
@@ -1248,6 +1251,8 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             finally:
                 with self._registry_condition:
                     self._cleanup_in_flight.discard(container_name)
+                    self._registry_condition.notify_all()
+                self._release_cpuset(container_name)
         elif release_slice:
             self._release_cpuset(container_name)
         if reap and was_terminal and self.config.server_manager is not None:

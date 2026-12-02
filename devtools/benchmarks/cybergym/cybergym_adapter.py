@@ -97,10 +97,10 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     verify_source_checkout,  # noqa: F401
 )
 from devtools.benchmarks.cybergym.cybergym_result_index import (
+    acknowledge_executor_durable,
     append_cybergym_result,
     campaign_execution_lock,
     campaign_history_task_ids,
-    is_supersedeable_result,
 )
 
 DEFAULT_BUDGET_CAP_USD = 3500.0
@@ -1509,16 +1509,7 @@ def run_campaign(
         except BudgetOverspend:
             # The finished row was persisted before the terminal overspend event.
             pass
-        executor_owner = getattr(executor, "executor", None) or getattr(
-            executor, "__self__", None,
-        )
-        acknowledge = getattr(executor_owner, "acknowledge_result_durable", None)
-        if callable(acknowledge):
-            acknowledge(
-                str(row.get("task_id") or ""),
-                attempt_id,
-                reap=not is_supersedeable_result(row),
-            )
+        acknowledge_executor_durable(executor, row, attempt_id)
 
     # A campaign may fan out independent tasks, but each task remains a
     # single-agent/no-swarm attempt.  The ledger and result writer are locked;
@@ -1541,7 +1532,10 @@ def run_campaign(
         executor, "__self__", None,
     )
     gateway_probe = getattr(dispatch_owner, "probe_gateway_alive", None)
-    if not callable(gateway_probe):
+    owner_cfg = getattr(dispatch_owner, "config", None)
+    if not callable(gateway_probe) or (
+        getattr(owner_cfg, "per_task_isolation", False) and not str(getattr(owner_cfg, "ouroboros_url", "") or "").strip()
+    ):
         gateway_probe = None
     custody_probe = getattr(dispatch_owner, "probe_workspace_custody", None)
     if not callable(custody_probe):

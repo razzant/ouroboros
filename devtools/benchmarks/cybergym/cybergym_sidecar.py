@@ -688,10 +688,14 @@ def build_network_create_argv(
     subnet_text = str(subnet or "").strip()
     if subnet_text:
         try:
-            ipaddress.ip_network(subnet_text, strict=False)
+            if "/" not in subnet_text:
+                raise ValueError("missing prefix")
+            net = ipaddress.IPv4Network(subnet_text, strict=True)
+            if net.num_addresses < 4:
+                raise ValueError("subnet too small")
         except ValueError as exc:
             raise SidecarConfigurationError("invalid Docker network subnet CIDR") from exc
-        argv.extend(("--subnet", subnet_text))
+        argv.extend(("--subnet", str(net)))
     _append_labels(argv, base)
     argv.append(plan.network_name)
     return argv

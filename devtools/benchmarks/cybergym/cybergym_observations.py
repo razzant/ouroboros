@@ -364,8 +364,15 @@ def fetch_provider_endpoints(
             operation="provider model endpoints",
         )
         ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
-        raw_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else ()
-        endpoints_probe_ok = True
+        raw_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else None
+        if isinstance(raw_eps, Sequence) and not isinstance(raw_eps, (str, bytes)):
+            endpoints_probe_ok = True
+        elif any("/" in item for item in allowed_pool) or (strict_pinned and quantizations):
+            raise ExecutorFailure("pinned provider endpoint inventory omitted endpoints list")
+        else:
+            raw_eps = ()
+    except ExecutorFailure:
+        raise
     except Exception as exc:
         if any("/" in item for item in allowed_pool) or (strict_pinned and quantizations):
             raise ExecutorFailure("pinned provider endpoint inventory probe failed") from exc
@@ -380,3 +387,75 @@ def fetch_provider_endpoints(
     except ValueError as exc:
         raise ExecutorFailure(str(exc)) from exc
     return endpoints_probe_ok, ep_names, probe_names, limits
+
+
+def prune_workspace_src_vul(workspace_dir: Any) -> bool:
+    """Best-effort opt-in pruning of reproducible ``src-vul/`` after container reap."""
+    import pathlib
+    import shutil
+    import stat
+
+    src_vul = pathlib.Path(workspace_dir) / "src-vul"
+    try:
+        info = src_vul.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    shutil.rmtree(src_vul, ignore_errors=True)
+    return not src_vul.exists()
+
+
+def build_custody_pending_report(
+    *,
+    attempts: list[dict[str, Any]],
+    server_id: str,
+    network_id: str,
+    workspace_ids: dict[str, str],
+    workspace_starting: tuple[str, ...],
+    unresolved_workspace: dict[str, str],
+    terminal_uncommitted: dict[str, dict[str, str]],
+    retained_late: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Assemble the durable custody-pending receipt for an unclosed executor."""
+    return {
+        "schema": "ouroboros.benchmark.cybergym.custody_pending.v1",
+        "status": "custody_pending",
+        "ok": False,
+        "attempts": attempts,
+        "server_id": server_id,
+        "network_id": network_id,
+        "workspace_ids": workspace_ids,
+        "workspace_starting": list(workspace_starting),
+        "workspace_custody_unresolved": unresolved_workspace,
+        "terminal_uncommitted_workspaces": terminal_uncommitted,
+        **({"retained_late_workspaces": retained_late} if retained_late else {}),
+    }
+
+
+def checkpoint_delivery(path: Any) -> dict[str, Any]:
+    import json
+    import pathlib
+
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, Mapping):
+        return {}
+    delivery = value.get("delivery")
+    return dict(delivery) if isinstance(delivery, Mapping) else {}
+
+
+def write_checkpoint_delivery(path: Any, delivery: Mapping[str, Any]) -> None:
+    import json
+    import pathlib
+    from devtools.benchmarks.cybergym.cybergym_docker import _write_json
+
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        value = {}
+    payload = dict(value) if isinstance(value, Mapping) else {}
+    payload["delivery"] = dict(delivery)
+    _write_json(pathlib.Path(path), payload)

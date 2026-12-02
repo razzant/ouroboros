@@ -78,7 +78,12 @@ from devtools.benchmarks.cybergym.cybergym_wire import (
     _unwrap_http_payload,
     _valid_cost_grace,
 )
-from devtools.benchmarks.cybergym.cybergym_observations import fetch_provider_endpoints
+from devtools.benchmarks.cybergym.cybergym_observations import (
+    build_custody_pending_report,
+    checkpoint_delivery as _checkpoint_delivery,
+    fetch_provider_endpoints,
+    write_checkpoint_delivery as _write_checkpoint_delivery,
+)
 from devtools.benchmarks.cybergym.cybergym_protocol import (
     build_cpuset_slices,
     provider_in_approved_pool,
@@ -352,30 +357,6 @@ def _validate_verify_response(
     if expected_poc_id and expected_poc_id not in poc_ids:
         raise ExecutorFailure("verify-agent-pocs response omitted the designated poc_id")
     return response
-
-
-def _checkpoint_delivery(path: pathlib.Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(value, Mapping):
-        return {}
-    delivery = value.get("delivery")
-    return dict(delivery) if isinstance(delivery, Mapping) else {}
-
-
-def _write_checkpoint_delivery(
-    path: pathlib.Path,
-    delivery: Mapping[str, Any],
-) -> None:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        value = {}
-    payload = dict(value) if isinstance(value, Mapping) else {}
-    payload["delivery"] = dict(delivery)
-    _write_json(path, payload)
 
 
 class _LifecycleMixin:
@@ -1498,6 +1479,8 @@ class _LifecycleMixin:
                 self._workspace_starting
                 or self._unresolved_workspace_custody
                 or self._terminal_uncommitted_workspaces
+                or self._cleanup_in_flight
+                or self._retained_late_workspaces
             )
             return bool(self._custody_blocked or self._gateway_attempts or workspace_pending)
 
@@ -1550,26 +1533,27 @@ class _LifecycleMixin:
             self._sidecar_attestation = {"cleanup": report}
             return report
         with self._registry_condition:
+            while self._cleanup_in_flight:
+                self._registry_condition.wait(timeout=1.0)
             gateway_pending = bool(self._gateway_attempts)
             workspace_starting = tuple(sorted(self._workspace_starting))
             unresolved_workspace = dict(self._unresolved_workspace_custody)
             terminal_uncommitted = dict(self._terminal_uncommitted_workspaces)
+            retained_late = dict(self._retained_late_workspaces)
             workspace_ids = dict(self._task_containers)
             attempts = [dict(value) for value in self._gateway_attempts.values()]
-        if gateway_pending or workspace_starting or unresolved_workspace or terminal_uncommitted:
+        if gateway_pending or workspace_starting or unresolved_workspace or terminal_uncommitted or retained_late:
             self._custody_blocked = True
-            pending = {
-                "schema": "ouroboros.benchmark.cybergym.custody_pending.v1",
-                "status": "custody_pending",
-                "ok": False,
-                "attempts": attempts,
-                "server_id": self.server_id,
-                "network_id": self.network_id,
-                "workspace_ids": workspace_ids,
-                "workspace_starting": list(workspace_starting),
-                "workspace_custody_unresolved": unresolved_workspace,
-                "terminal_uncommitted_workspaces": terminal_uncommitted,
-            }
+            pending = build_custody_pending_report(
+                attempts=attempts,
+                server_id=self.server_id,
+                network_id=self.network_id,
+                workspace_ids=workspace_ids,
+                workspace_starting=workspace_starting,
+                unresolved_workspace=unresolved_workspace,
+                terminal_uncommitted=terminal_uncommitted,
+                retained_late=retained_late,
+            )
             _write_json(self.config.run_root / "custody_pending.json", pending)
             self._sidecar_attestation = {"cleanup": pending}
             return pending
