@@ -1774,8 +1774,9 @@ Settings draws a list as heads (§7 “Settings”).
   it stays editable with its own status, and the switch never merges into the availability
   axis beside it.
 - Which entries hold a role (Settings › Agents › Reviewers) is its own view, there even when
-  none does: they stand without a switch, one that is off says `Off`, under how many take part
-  now and one action. It opens one choice over every entry, those on top, each part in list
+  none does: they stand without a switch, one that is off says `Off`, under how many marked
+  agents are enabled for review and one action. It opens one choice over every entry, those on
+  top, each part in list
   order: a head is its check's label and opens nothing, a press moves no row, and one taken out
   stays on top for the visit. Its bar (count, Cancel, Save) floats over the rows; Save writes
   the changed marks alone, once, into the list as it stands; a failure or a declined question

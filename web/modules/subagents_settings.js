@@ -340,9 +340,9 @@ function reviewPoolSummary(state, settings = false) {
     note = [note, migration.current, credentialsNote(payload)].filter(Boolean).join(' ');
     return {
         count: `Reviewers: ${pool}`,
-        // Said when it matters: Delegation off leaves review on for the marked rows.
-        stays: !marked || state.setting?.enabled ? '' : settings ? 'Subagents are off; agents marked Reviewer still review.'
-            : 'Delegation is off; rows marked Reviewer still review.',
+        // Said when it matters: turning off Delegation preserves the reviewer selections.
+        stays: !marked || state.setting?.enabled ? '' : settings ? 'Subagents are off; reviewer marks are kept.'
+            : 'Delegation is off; reviewer marks are kept.',
         // Settings asks in a dialog when the server refuses (writeEntry); setup ticks the box before its Finish.
         empty, confirm: Boolean(items.length && !pool) && !settings, note, history: migration.history,
         copies: reviewCopiesText(groups, pool),
