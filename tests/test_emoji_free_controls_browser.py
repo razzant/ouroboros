@@ -110,6 +110,7 @@ def test_skill_review_first_line_and_lazy_critic_quotes(direct_server_with_data,
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_real_media_buttons_vectors_labels_and_state(direct_server_with_data, request, engine):
+    from playwright.sync_api import expect
     from tests.test_chat_attachments_browser import _VP8_CLIP, _wav
 
     server = direct_server_with_data
@@ -143,6 +144,18 @@ def test_real_media_buttons_vectors_labels_and_state(direct_server_with_data, re
             assert media.evaluate("el => el.muted")
             _vector(mute, "Unmute")
             assert initial != mute.inner_html()
+            paused_at = media.evaluate("el => el.currentTime")
+            play.click()
+            page.wait_for_function("([el, t]) => el.muted && !el.paused && el.currentTime > t",
+                                   arg=[media.element_handle(), paused_at])
+            pause = player.get_by_role("button", name="Pause", exact=True)
+            expect(pause).to_be_in_viewport(ratio=1)
+            expect(player.get_by_role("button", name="Unmute", exact=True)).to_be_in_viewport(ratio=1)
+            frame = page.screenshot()
+            assert media.evaluate("el => el.muted && !el.paused && !el.ended")
+            (evidence / "video-playing-muted.png").write_bytes(frame)
+            pause.click()
+            assert media.evaluate("el => el.paused")
             mute.click()
             assert not media.evaluate("el => el.muted")
             _vector(mute, "Mute")

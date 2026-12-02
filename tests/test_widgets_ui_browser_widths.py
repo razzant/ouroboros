@@ -129,7 +129,7 @@ def _write_board_widget_extension(data_dir: pathlib.Path) -> str:
 def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data, browser_name):
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import Error as PlaywrightError
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     url = direct_server_with_data["url"]
     data_dir = direct_server_with_data["data_dir"]
@@ -214,10 +214,6 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
         for frame_key in framed:
             page.locator(f'[data-widget-key="{frame_key}"] iframe').wait_for(state="attached", timeout=30_000)
         page.locator(f"{card('issues')} table tbody tr").nth(29).wait_for(state="attached", timeout=15_000)
-
-    def choose(page, tab: str, item: str) -> None:
-        page.locator(f"{card(tab)} [data-widget-menu-trigger]").click()
-        page.locator(f'body > .skills-card-menu-dialog:not([data-leaving])[open] [data-widget-size="{item}"]').click()
 
     def same(a: float, b: float) -> bool:
         return abs(a - b) <= 1.5
@@ -333,7 +329,17 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
                 assert status(page) == "Width: 1 column"
 
                 # Reset size returns the gauge to its author's one column.
-                choose(page, "gauge", "reset")
+                page.locator(f"{card('gauge')} [data-widget-menu-trigger]").click()
+                full_width = menu.get_by_role("menuitemradio", name="Full width", exact=True, checked=True)
+                full_width.scroll_into_view_if_needed()
+                expect(full_width).to_be_in_viewport(ratio=1)
+                expect(full_width.locator(".widgets-menu-check")).to_be_visible()
+                one_column = menu.get_by_role("menuitemradio", name="1 column", exact=True, checked=False)
+                expect(one_column).to_be_visible()
+                expect(one_column.locator(".widgets-menu-check")).to_be_hidden()
+                page.screenshot(path=str(evidence_dir / f"widget-board-menu-full-width-{browser_name}.png"),
+                                animations="disabled")
+                menu.locator('[data-widget-size="reset"]').click()
                 wait_saved(page, "gauge", None)
                 wait_width(page, "gauge", column)
                 assert frames_kept(page)

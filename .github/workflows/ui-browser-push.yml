@@ -1,147 +1,81 @@
-# Manual browser proof; retain the filename for existing dispatch clients.
-# The default `full` calls the same complete lane as ci.yml's manual/tag runs.
-# Only this entry offers a PARTIAL DIAGNOSTIC, in a separate job: it cannot
-# substitute for the complete lane required by a release. No push/PR/schedule.
-name: UI browser (manual)
-run-name: ${{ inputs.diagnostic && inputs.diagnostic != 'full' && format('PARTIAL DIAGNOSTIC UI - {0}', inputs.diagnostic) || 'UI browser full lane' }}
+# Temporary replacement at this registered path on the dedicated QA ref only.
+# Do not merge this file. All ordinary modes live on their original refs.
+name: PARTIAL ICONS diagnostic (#3372)
+run-name: PARTIAL ICONS diagnostic (#3372)
 
-on:
+"on":
   workflow_dispatch:
     inputs:
-      diagnostic:
-        description: Full lane or a partial UI-only diagnostic (never full-suite proof)
-        type: choice
-        default: full
-        options:
-          - full
-          - viewport
-          - inflight
+      confirm_partial_icons:
+        description: Type PARTIAL ICONS 3372
+        required: true
+        type: string
 
 permissions:
   contents: read
 
-# No concurrency group: one requested qualification must not cancel or replace
-# another. Full manual runs exercise the complete lane regardless of path changes.
-
 jobs:
-  # The complete lane's one weight table, frozen once before its first leg, as ci.yml's `shard-plan` does.
-  shard-plan:
-    name: shard-plan
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.diagnostic == 'full' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/shard-plan
-
-  # Exactly one of the next two jobs runs: the complete lane for `full`, otherwise one scenario.
-  ui-smoke:
-    name: ui-smoke
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.diagnostic == 'full' }}
-    needs: shard-plan
-    uses: ./.github/workflows/ui-browser.yml
-    # A called workflow cannot raise its caller's token: the lane reads this run's
-    # shard plan (actions) and the accepted-failure issues (issues), as from ci.yml.
-    permissions:
-      contents: read
-      actions: read
-      issues: read
-
-  # Never full-lane proof: one scenario, with no lane guard, no shard, no manifest,
-  # no reconciliation and no browser-tools smoke. Its name says so wherever it shows.
-  ui-diagnostic:
-    name: ${{ inputs.diagnostic && inputs.diagnostic != 'full' && format('PARTIAL DIAGNOSTIC UI - {0}', inputs.diagnostic) || 'ui-diagnostic' }}
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic != 'full' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 115
+  partial-icons:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qa/icons-3372-partial' && github.run_attempt == '1' && inputs.confirm_partial_icons == 'PARTIAL ICONS 3372' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 175
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind both subjects and initialize their named scenes
+        id: plan
+        run: |
+          python3 -I -B devtools/qa_icons_3372_native.py prepare "$RUNNER_TEMP/icon-3372"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/icon-browsers" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_NODEJS_PATH=$GITHUB_WORKSPACE/node-standalone/bin/node" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-python-env
         with:
-          interpreter: shipped  # the SQLite and journal mode fresh installs run, as the full lane
+          interpreter: shipped
           install-project: 'false'
-        id: setup_python
-      # Bounded downloads with one retry, the reviewed Node first, as the full lane installs them (#2895).
-      - name: Install UI smoke Chromium and WebKit
-        id: install_browsers
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+      - name: Prepare the locked UI dependencies and both browser engines
+        id: browsers
         timeout-minutes: 70
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
         run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Run PARTIAL DIAGNOSTIC host UI scenario
-        id: ui_diagnostic
-        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
-        env:
-          DIAGNOSTIC: ${{ inputs.diagnostic }}
-          OUROBOROS_RUN_UI_SMOKE: "1"
-          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
-        shell: bash
-        run: |
-          case "$DIAGNOSTIC" in
-            viewport) target=tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport ;;
-            inflight) target=tests/test_ui_smoke_inflight_indicator.py::test_ui_smoke_chat_inflight_indicator_lifecycle ;;
-            *) echo "Unknown UI diagnostic selection" >&2; exit 2 ;;
-          esac
-          python -I -S scripts/safe_test.py --evidence-dir "${{ runner.temp }}/ci-raw/ui/host" \
-            -- python -m pytest "$target" -m ui_browser -q --tb=short \
-            --junitxml="${{ runner.temp }}/ci-private/ui/host.xml" \
-            --ci-evidence-dir="${{ runner.temp }}/ci-evidence/ui/host"
-      - name: Upload UI test evidence
-        id: ui_evidence
-        if: ${{ !cancelled() }}
-        continue-on-error: true
+      - name: Capture the twelve addressed scenes against both revisions
+        timeout-minutes: 12
+        run: python -I -B devtools/qa_icons_3372.py --out "$RUNNER_TEMP/icon-3372/public/addressed"
+
+      # Reuse this one checkout and the ignored dependency-only environment.
+      # The native server fixture needs a complete, non-sparse Git index.
+      - name: Select the exact product commit
+        id: product
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.plan.outputs.product }}
+          clean: false
+          persist-credentials: false
+      - name: Capture native product scenarios with the product oracles
+        if: ${{ !cancelled() && steps.product.outcome == 'success' }}
+        run: python -I -B "$RUNNER_TEMP/icon-3372/control/qa_icons_3372_native.py" run "$RUNNER_TEMP/icon-3372" after
+      - name: Select the exact base commit
+        id: base
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: c1c44657e82dd5b8414ceee40e2e93059f0087a5
+          clean: false
+          persist-credentials: false
+      - name: Capture native base scenarios with the base oracles
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        run: python -I -B "$RUNNER_TEMP/icon-3372/control/qa_icons_3372_native.py" run "$RUNNER_TEMP/icon-3372" before
+
+      - name: Select named PNGs and record missing scenes
+        if: ${{ always() && steps.plan.outcome == 'success' }}
+        run: python3 -I -B "$RUNNER_TEMP/icon-3372/control/qa_icons_3372_native.py" export "$RUNNER_TEMP/icon-3372"
+      - name: Keep the synthetic comparison
+        if: ${{ always() && steps.plan.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ui-ci-${{ inputs.diagnostic }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-evidence/ui/
-          retention-days: 30
-          if-no-files-found: warn
-      # The run's declared diagnostics, apart from its projection, as the full lane publishes them.
-      - name: Select UI diagnostics for publication
-        id: ui_diagnostics_export
-        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
-        continue-on-error: true
-        run: python -m ouroboros.test_evidence export-diagnostics "${{ runner.temp }}/ci-raw/ui" "${{ runner.temp }}/ci-diagnostics/ui"
-      - name: Upload UI diagnostics
-        id: ui_diagnostics
-        if: ${{ !cancelled() && steps.ui_diagnostics_export.outcome != 'skipped' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ui-diagnostics-${{ inputs.diagnostic }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-diagnostics/ui/
-          retention-days: 30
-          if-no-files-found: ignore
-      - name: Summarize host UI test results
-        id: ui_summary
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        env:
-          PRODUCER_OUTCOME: ${{ steps.ui_diagnostic.outcome }}
-          ARTIFACT_OUTCOME: ${{ steps.ui_evidence.outcome }}
-          ARTIFACT_URL: ${{ steps.ui_evidence.outputs.artifact-url }}
-          DIAGNOSTIC: ${{ inputs.diagnostic }}
-        run: >-
-          python -m tests.ci_evidence summarize
-          --evidence-dir "${{ runner.temp }}/ci-evidence/ui/host"
-          --producer-outcome "$PRODUCER_OUTCOME" --scope "$DIAGNOSTIC"
-          --artifact-outcome "$ARTIFACT_OUTCOME" --artifact-url "$ARTIFACT_URL"
-          --summary "$GITHUB_STEP_SUMMARY"
-      - name: Disclose incomplete UI diagnostics
-        continue-on-error: true
-        if: >-
-          ${{ !cancelled() &&
-          (steps.ui_summary.outcome != 'success' ||
-           steps.ui_evidence.outcome != 'success' || steps.ui_evidence.outputs.artifact-url == '' ||
-           steps.ui_diagnostics_export.outcome == 'failure' || steps.ui_diagnostics.outcome == 'failure') }}
-        run: |
-          echo "::warning::UI diagnostics are incomplete; see the original test and reporting steps."
-          echo "UI diagnostics_incomplete. The original test outcomes are unchanged." >> "$GITHUB_STEP_SUMMARY"
+          name: partial-icons-3372-${{ github.run_id }}
+          path: ${{ runner.temp }}/icon-3372/public/
+          if-no-files-found: error
+          retention-days: 7

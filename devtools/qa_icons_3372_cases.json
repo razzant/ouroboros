@@ -1,0 +1,228 @@
+[
+  {
+    "id": "media-controls",
+    "stem": "tests/test_emoji_free_controls_browser.py::test_real_media_buttons_vectors_labels_and_state",
+    "producer": "pytest-node",
+    "cases": [
+      {
+        "param": "chromium",
+        "engine": "chromium",
+        "png": [
+          "video-playing-muted.png",
+          "fullscreen.png",
+          "media-controls.png"
+        ]
+      },
+      {
+        "param": "webkit",
+        "engine": "webkit",
+        "png": [
+          "video-playing-muted.png",
+          "fullscreen.png",
+          "media-controls.png"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "media-repeat",
+    "stem": "tests/test_chat_media_recovery_browser.py::test_failed_video_reloads_only_on_deliberate_play",
+    "producer": "repeat",
+    "cases": [
+      {
+        "param": "repeat-chromium",
+        "engine": "chromium",
+        "png": [
+          "media-chromium-repeat.png"
+        ]
+      },
+      {
+        "param": "repeat-webkit",
+        "engine": "webkit",
+        "png": [
+          "media-webkit-repeat.png"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "reviews-reader",
+    "stem": "tests/test_reviews_a_browser.py::test_reviews_a_real_webkit_card_reader_and_history",
+    "producer": "ui",
+    "cases": [
+      {
+        "param": null,
+        "engine": "webkit",
+        "png": [
+          "closed-dark-1100.png",
+          "open-dark-1100.png",
+          "card-dark-1100.png",
+          "reader-dark-1100.png",
+          "closed-dark-390.png",
+          "open-dark-390.png",
+          "card-dark-390.png",
+          "reader-dark-390.png",
+          "closed-light-1100.png",
+          "open-light-1100.png",
+          "card-light-1100.png",
+          "reader-light-1100.png",
+          "closed-light-390.png",
+          "open-light-390.png",
+          "card-light-390.png",
+          "reader-light-390.png"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "reviews-facts",
+    "stem": "tests/test_review_pool_card_browser.py::test_review_pool_card_and_reviewer_caption_at_phone_and_desktop_widths",
+    "producer": "ui",
+    "cases": [
+      {
+        "param": null,
+        "engine": "chromium",
+        "png": [
+          "review-pool-card-phone.png",
+          "review-pool-card-desktop.png"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "accounts-more",
+    "stem": "tests/test_account_resources_browser.py::test_twenty_accounts_layout_and_scoped_refresh",
+    "producer": "ui",
+    "cases": [
+      {
+        "param": "light-360",
+        "engine": "chromium",
+        "png": [
+          "resources-360-light-collapsed.png",
+          "resources-360-light-expanded.png"
+        ]
+      },
+      {
+        "param": "light-390",
+        "engine": "chromium",
+        "png": [
+          "resources-390-light-collapsed.png",
+          "resources-390-light-expanded.png"
+        ]
+      },
+      {
+        "param": "light-1440",
+        "engine": "chromium",
+        "png": [
+          "resources-1440-light-collapsed.png",
+          "resources-1440-light-expanded.png"
+        ]
+      },
+      {
+        "param": "dark-360",
+        "engine": "chromium",
+        "png": [
+          "resources-360-dark-collapsed.png",
+          "resources-360-dark-expanded.png"
+        ]
+      },
+      {
+        "param": "dark-390",
+        "engine": "chromium",
+        "png": [
+          "resources-390-dark-collapsed.png",
+          "resources-390-dark-expanded.png"
+        ]
+      },
+      {
+        "param": "dark-1440",
+        "engine": "chromium",
+        "png": [
+          "resources-1440-dark-collapsed.png",
+          "resources-1440-dark-expanded.png"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "accounts-details",
+    "stem": "tests/test_harness_maintenance_browser.py::test_missing_executable_is_one_explained_section_fact_until_a_real_fresh_read",
+    "producer": "ui",
+    "cases": [
+      {
+        "param": "1440-light",
+        "engine": "chromium",
+        "png": [
+          "maintenance-missing-executable-1440-light.png",
+          "maintenance-missing-executable-details-1440-light.png"
+        ]
+      },
+      {
+        "param": "1440-dark",
+        "engine": "chromium",
+        "png": [
+          "maintenance-missing-executable-1440-dark.png",
+          "maintenance-missing-executable-details-1440-dark.png"
+        ]
+      },
+      {
+        "param": "390-light",
+        "engine": "chromium",
+        "png": [
+          "maintenance-missing-executable-390-light.png",
+          "maintenance-missing-executable-details-390-light.png"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "circles",
+    "stem": "tests/test_circle_model_browser.py::test_a_circles_model_and_what_a_place_inherits_on_a_phone",
+    "producer": "ui",
+    "cases": [
+      {
+        "param": "chromium",
+        "engine": "chromium",
+        "png": [
+          "chromium-1-circles.png",
+          "chromium-3-place-more-open.png",
+          "chromium-3-place-inherits.png"
+        ]
+      },
+      {
+        "param": "webkit",
+        "engine": "webkit",
+        "png": [
+          "webkit-1-circles.png",
+          "webkit-3-place-more-open.png",
+          "webkit-3-place-inherits.png"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "widgets",
+    "stem": "tests/test_widgets_ui_browser_widths.py::test_ui_smoke_widget_board_masonry_and_owner_widths",
+    "producer": "ui",
+    "cases": [
+      {
+        "param": "chromium",
+        "engine": "chromium",
+        "png": [
+          "widget-board-menu-chromium.png",
+          "widget-board-menu-full-width-chromium.png",
+          "widget-board-stack-menu-chromium.png"
+        ]
+      },
+      {
+        "param": "webkit",
+        "engine": "webkit",
+        "png": [
+          "widget-board-menu-webkit.png",
+          "widget-board-menu-full-width-webkit.png",
+          "widget-board-stack-menu-webkit.png"
+        ]
+      }
+    ]
+  }
+]

@@ -89,7 +89,7 @@ _TO_END = "() => { const body = document.querySelector('dialog[open] [data-place
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_circles_model_and_what_a_place_inherits_on_a_phone(direct_server_with_data, engine, tmp_path):  # noqa: F811
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     shots = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path)))
     shots.mkdir(parents=True, exist_ok=True)
@@ -180,6 +180,9 @@ def test_a_circles_model_and_what_a_place_inherits_on_a_phone(direct_server_with
             page.click('[data-place-open="alpha"]')
             page.wait_for_selector("dialog[open] .place-more", timeout=10_000)
             page.click("dialog[open] .place-more > summary")
+            more = page.locator("dialog[open] .place-more[open] > summary").filter(has_text="More")
+            expect(more).to_be_in_viewport(ratio=1)
+            page.screenshot(path=str(shots / f"{engine}-3-place-more-open.png"), animations="disabled")
             model = page.locator('dialog[open] [data-place-draft="model"]')
             assert model.input_value() == "" and model.get_attribute("placeholder") == "Uses Team's model: gpt-6"
             assert page.locator("#place-model-help").inner_text() == "The model it thinks with when it wakes here; empty uses Team's model, gpt-6."
