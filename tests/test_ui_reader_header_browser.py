@@ -18,6 +18,9 @@ from threading import Thread
 import pytest
 from PIL import Image, ImageChops
 
+from tests import test_subscription_setup_browser as setup_browser
+
+subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 ROOT = Path(__file__).resolve().parents[1]
 CAPTION = ("A detailed image caption with context and explanation. " * 35).replace(". ", ".\n", 2)
@@ -308,7 +311,13 @@ GROUPS = """() => {
             round: Math.abs((closeBox.right - closeBox.left) - (closeBox.bottom - closeBox.top)) <= 1},
         strip: strip.hidden ? null : {shared: strip.classList.contains('ui-segment-group'),
             chosen: [...strip.querySelectorAll('.ui-segment.active')].map(b => b.dataset.readerView),
-            fill: !strip.querySelector('.ui-segment-fill')?.hidden},
+            // Nobody bound this strip (segment_fill.js binds at boot): no travelling fill, and its chosen option wears
+            // the chosen tone itself (ui.css), the other none.
+            bound: strip.hasAttribute('data-segment-fill') || Boolean(strip.querySelector('.ui-segment-fill')),
+            filled: (() => { const probe = document.createElement('i');
+                probe.style.background = 'var(--tone-crimson-soft)'; strip.append(probe);
+                const tone = getComputedStyle(probe).backgroundColor; probe.remove();
+                return [...strip.querySelectorAll('.ui-segment')].map(b => getComputedStyle(b).backgroundColor === tone); })()},
         views: group('.document-reader-views'),
         zoom: group('.document-reader-zoom'), file: group('.document-reader-file'),
         menus: dialog.querySelectorAll('[role="menu"], [aria-haspopup="menu"]').length};
@@ -354,14 +363,15 @@ def test_phone_reader_keeps_every_action_in_sight_in_two_groups(component_url, t
                         for button in views + state["zoom"] + file:
                             assert button["hit"] and button["left"] >= 0 and button["right"] <= width + 1, state
                         # The way out is the shared × alone, round and named; the zoom's − and + the shared glyphs; the
-                        # view is the shared strip, its fill under the chosen Formatted (#4373 item 7).
+                        # view is the shared strip, the chosen Formatted filled by itself on a strip nobody bound (#4373
+                        # item 7; the travelling fill of a booted page: test_a_booted_readers_fill_lies_under_its_view).
                         close = state["close"]
                         assert (close["words"], close["name"], close["tip"], close["glyph"], close["round"]) == (
                             "", "Close document", "Close document", True, True), state
                         assert [(b["glyph"], b["round"]) for b in state["zoom"]] == (
                             [(True, True), (False, False), (True, True)] if state["zoom"] else []), state
-                        assert state["strip"] == ({"shared": True, "chosen": ["formatted"], "fill": True}
-                                                  if case == "answer" else None), state
+                        assert state["strip"] == ({"shared": True, "chosen": ["formatted"], "bound": False,
+                                                   "filled": [True, False]} if case == "answer" else None), state
                         # A group is one row; the file's actions never come before the view.
                         groups = [group for group in (views, state["zoom"], file) if group]
                         assert all(len({b["middle"] for b in group}) == 1 for group in groups), state
@@ -388,6 +398,54 @@ def test_phone_reader_keeps_every_action_in_sight_in_two_groups(component_url, t
         finally:
             (evidence / f"{engine}-groups.json").write_text(json.dumps(records, indent=2) + "\n")
             browser.close()
+
+
+# The real page boots the strip's fill (app.js binds segment_fill.js to every strip it will hold): a reader opened
+# there has its travelling fill, which lies under the chosen view and follows a press to the other one.
+BOOTED_READER = """async () => {
+    const {createDocumentReader} = await import('/static/modules/document_reader.js');
+    window.bootedReader = createDocumentReader({actions: {open() {}, download() {}}});
+    return window.bootedReader.open({kind: 'markdown', reader: {base64: btoa('# Notes\\n\\nA short document.')},
+        filename: 'notes.md', meta: 'MD', canOpen: true});
+}"""
+FILL = """() => {
+    const strip = document.querySelector('dialog.document-reader[open] .document-reader-views');
+    const fill = strip.querySelector(':scope > .ui-segment-fill'), chosen = strip.querySelector('.ui-segment.active');
+    const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; };
+    return {bound: strip.dataset.segmentFill || null, chosen: chosen?.dataset.readerView || null,
+        fill: fill && !fill.hidden && fill.getClientRects().length ? box(fill) : null, option: chosen ? box(chosen) : null};
+}"""
+FILL_AT_REST = """() => { const fill = document.querySelector('dialog.document-reader[open] .document-reader-views > .ui-segment-fill');
+    return !fill || fill.getAnimations().every((animation) => animation.playState !== 'running'); }"""
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def booted_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    ui = request.getfixturevalue("subscription_ui")
+    ui["engine"] = request.param
+    return ui
+
+
+def test_a_booted_readers_fill_lies_under_its_view(booted_ui):
+    """In the booted page the reader's view strip (#4373 item 7) is bound like every strip: a visible fill with the
+    chosen option's box, under Formatted, then under Source after its press, then back."""
+    page = booted_ui["new_page"](viewport={"width": 900, "height": 700})
+    states = []
+    try:
+        page.goto(booted_ui["url"] + "/")
+        page.wait_for_selector("#chat-input", state="attached")
+        assert page.evaluate(BOOTED_READER)
+        page.wait_for_selector("dialog.document-reader .document-reader-views:not([hidden])")
+        for view in ("formatted", "source", "formatted"):
+            page.locator(f'dialog.document-reader [data-reader-view="{view}"]').click()
+            page.wait_for_function(FILL_AT_REST)
+            state = page.evaluate(FILL)
+            states.append(state)
+            assert state["chosen"] == view and state["bound"] and state["fill"] and state["option"], states
+            assert all(abs(a - b) <= 1 for a, b in zip(state["fill"], state["option"])), states
+    finally:
+        page.close()
 
 
 # A picture that fills the stage under a picture's head: opened once to learn the stage's shape, then again with a
