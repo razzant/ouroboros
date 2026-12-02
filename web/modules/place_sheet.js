@@ -501,6 +501,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
     let disposeModels = () => {}, modelsRead = false;
     let history = null, selected = null, editorScroll = 0, roomController = null, roomGeneration = 0, listGeneration = 0;
     const abort = new AbortController();
+    let asking = null;  // the Disconnect question open now: the sheet's close ends it, and so does its place's removal
     // A single place's answer (after a write) names only its provider; the service label the opener projected stays.
     const named = (subject) => ({ ...subject, serviceLabel: ui.serviceLabel || subject.serviceLabel });
     const titleOf = (subject) => placeTitle(named(subject), {
@@ -508,7 +509,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
     const dialog = sheetShell(`<span class="place-glyph" aria-hidden="true">${skillIconHtml(place.icon, 22)}</span><span data-place-label data-i18n-authored>${escapeHtml(titleOf(place))}</span>`,
         placeSheetMetaText(named(place), titleOf(place)));
     const sheet = showSheet(dialog, { returnFocus, layers, onBack: () => { if (!history) return false; backToPlace(); return true; },
-        onClose: () => { abort.abort(); document.removeEventListener('settings-model-catalog:updated', onCatalog); disposeModels(); roomGeneration += 1; listGeneration += 1; roomController?.abort(); history?.close(); window.removeEventListener(PLACES_CHANGED_EVENT, onExternal); onClose?.(); } });
+        onClose: () => { abort.abort(); asking?.abort(); document.removeEventListener('settings-model-catalog:updated', onCatalog); disposeModels(); roomGeneration += 1; listGeneration += 1; roomController?.abort(); history?.close(); window.removeEventListener(PLACES_CHANGED_EVENT, onExternal); onClose?.(); } });
     const { body } = sheet;
     function onCatalog(event) {
         const data = event.detail;
@@ -670,14 +671,18 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
     // Disconnect asks in the shared confirmation over this sheet, in the sheet's own top layer, Keep it first. The answer
     // is about the place it named, at the revision shown, while this sheet is open: a cancel writes nothing, and a place
     // changed meanwhile (here, or on the server: its conflict) is asked about again as it now stands. That question says
-    // why it asks again in its own words: what changed is under it, in the inert sheet.
+    // why it asks again in its own words: what changed is under it, in the inert sheet. A place removed meanwhile ends the
+    // question as a cancel, its focus on the sheet's Close, since Disconnect left with the place.
     async function askDisconnect() {
         for (let asked = current, again = false; asked && !sheet.closed; asked = current, again = true) {
             const does = tr('places.disconnect.body', "It stops hearing and acting here. The room's history stays.");
+            asking = new AbortController();
             const yes = await askConfirm({ title: 'Disconnect {place}?', titleParams: { place: titleOf(asked) },
                 body: again ? `${tr('places.disconnect.again', 'This place changed elsewhere while you were deciding; nothing was disconnected.')}\n${does}` : does,
                 confirmLabel: tr('places.disconnect', 'Disconnect'), cancelLabel: tr('places.keep', 'Keep it'), danger: true,
-                focusCancel: true, host: dialog, layers, signal: abort.signal, returnFocus: () => body.querySelector('[data-place-act="disconnect"]') });
+                focusCancel: true, host: dialog, layers, signal: asking.signal,
+                returnFocus: () => body.querySelector('[data-place-act="disconnect"]') || dialog.querySelector('[data-place-close]') });
+            asking = null;
             if (!yes || sheet.closed) return;
             if (current?.id !== asked.id || current.revision !== asked.revision) continue;
             ui.busy = true; paint();
@@ -698,7 +703,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         const changed = event?.detail?.place;
         if (ui.busy || sheet.closed) return;
         if (changed?.id === place.id) { current = { ...changed, serviceLabel: current?.serviceLabel || changed.serviceLabel }; ui.removed = false; ui.readiness = null; paint(); }
-        if (event?.detail?.removed && event.detail.placeId === place.id) { current = null; ui.removed = true; ui.conflict = true; paint(); }
+        if (event?.detail?.removed && event.detail.placeId === place.id) { current = null; ui.removed = true; ui.conflict = true; paint(); asking?.abort(); }
         // A circle renamed, reworded or deleted elsewhere: this place's context is read again.
         if (event?.detail?.circle || event?.detail?.circleId) void loadList();
     }

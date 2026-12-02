@@ -667,3 +667,21 @@ def test_disconnect_refused_as_changed_asks_again_saying_why(spa_ui):
     page.wait_for_selector(".confirm-dialog", state="detached", timeout=10_000)
     assert page.evaluate("() => window.__deletes") == [["design", 4]]
     assert "Changed elsewhere; your text is kept." in page.inner_text("dialog[open].place-sheet [data-place-body]")
+
+
+def test_a_place_removed_while_disconnect_asks_ends_the_question_on_the_sheets_close(spa_ui):
+    """A place removed while Disconnect asks (another client's Disconnect, or this window's earlier one answered at last;
+    owner decision 27.11.2026, #4373 item 2; review A5, N4) ends the question as a cancel: the sheet stays to say the place
+    is disconnected, nothing is written, and the focus is on the sheet's Close, since Disconnect left with the place."""
+    page = _open_circles(spa_ui, [], {"width": 390, "height": 844})
+    raw = _place("design", "Design room", "team", "", {"value": "", "layer": "consciousness"}, revision=5)
+    assert page.evaluate(_OPEN_SHEET, raw) == 1
+    page.click('dialog[open].place-sheet [data-place-act="disconnect"]')
+    page.wait_for_selector(".confirm-dialog", timeout=10_000)
+    # The notice of its removal is handled as it arrives: the question has ended by the time it has been dispatched.
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:places-changed', {detail: {removed: true, placeId: 'design'}}))")
+    gone = page.evaluate("""() => ({ question: Boolean(document.querySelector('.confirm-dialog')),
+        sheets: document.querySelectorAll('dialog[open]').length, deletes: window.__deletes,
+        said: document.querySelector('dialog[open].place-sheet [data-place-body]').innerText.includes('This place is disconnected.'),
+        focus: document.activeElement?.hasAttribute('data-place-close') ? 'close' : document.activeElement?.tagName || null })""")
+    assert gone == {"question": False, "sheets": 1, "deletes": [], "said": True, "focus": "close"}, gone

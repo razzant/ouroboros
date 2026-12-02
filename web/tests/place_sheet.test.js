@@ -649,6 +649,37 @@ test('a question asked again says in its own words that the place changed and no
     assert.deepEqual([dialog.querySelector('[role="dialog"]'), sheet.closed, requests.length], [null, false, 1]);
 });
 
+// A place removed while Disconnect asks (another client's Disconnect, or this window's earlier one answered at last) ends the
+// question as a cancel: its Keep it and Disconnect could do nothing more, and the focus goes to the sheet's Close, since
+// Disconnect left with the place (review A5, N4). An answer that arrives anyway writes nothing.
+test('a place removed while Disconnect asks ends the question as a cancel, the focus on the sheet\'s Close', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(init); return { ok: true, json: async () => ({ ok: true }) }; });
+    const removed = () => window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: { removed: true, placeId: slack.id } }));
+    const sheet = openPlaceSheet(slack);
+    t.after(() => sheet.close());
+    const dialog = document.body.querySelector('dialog');
+    const body = dialog.querySelector('[data-place-body]');
+    await click(body, '[data-place-act="disconnect"]');
+    assert.ok(dialog.querySelector('[role="dialog"]'));
+    removed();
+    await settled();
+    assert.equal(dialog.querySelector('[role="dialog"]'), null, 'the question ends with its place');
+    assert.match(body.textContent, /This place is disconnected\./);
+    assert.deepEqual([sheet.closed, requests], [false, []], 'the sheet stays to say so; nothing is written');
+    assert.equal(document.activeElement, dialog.querySelector('[data-place-close]'), 'the focus is on the sheet\'s Close');
+    sheet.close();
+    let answer = null;
+    const held = openPlaceSheet(slack, { askConfirm: () => new Promise((resolve) => { answer = resolve; }) });
+    t.after(() => held.close());
+    await click(document.body.querySelector('dialog').querySelector('[data-place-body]'), '[data-place-act="disconnect"]');
+    removed();
+    answer(true);
+    for (let round = 0; round < 4; round += 1) await settled();
+    assert.deepEqual(requests, [], 'a yes about a place gone writes nothing');
+});
+
 // The real shared confirmation (confirm_dialog.js) on this bookkeeping DOM: where it mounts, what it holds inert, where focus
 // goes. Real stacking under a native modal is the browser test's (tests/test_circle_model_browser.py).
 test('the question is the shared confirmation inside the sheet: the sheet inert meanwhile, Keep it back to Disconnect, a closed sheet ends it', async (t) => {
