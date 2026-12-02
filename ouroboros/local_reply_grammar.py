@@ -29,7 +29,10 @@ History keeps the calls function-shaped (``tool_calls``; reasoning in the portab
 the template renders them again (``local_model_server.served_formatter_call``). Words before the calls go where the
 format's template has a place for them: Qwen's renders an assistant's content before its calls, so they stay
 ``content``; Gemma 4's renders content after the tool responses, closing the turn, so they live in the display
-projection (``DISPLAY_KEY``) alone.
+projection (``DISPLAY_KEY``) alone. The thought does not go back either: Gemma 4's and Qwen 3.5's templates render a
+past thought only after the last user turn, and every loop round ends in a user row (the round's facts), so carrying
+it would change no prompt there; the vendor's request model drops the field besides. Its tokens are evaluated again
+on the next round, a short tail after the cached prefix.
 """
 
 from __future__ import annotations

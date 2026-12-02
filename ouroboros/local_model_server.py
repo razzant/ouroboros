@@ -113,7 +113,10 @@ def served_formatter_call(render):
     ``call:read_file{path:<|"|>/x<|"|>}`` (council TC, 2026-12-02). llama.cpp's own server hands a template that reads
     arguments the object (b12421 ``common/chat.cpp`` ``func_args_not_string``). The object prints as its JSON text
     (``ReplayedArguments``), so a template that interpolates the arguments renders what it rendered before; one that
-    takes only the text (functionary v3.2's) gets it once its object render fails."""
+    takes only the text (functionary v3.2's) gets it once its object render fails. Limit, the template's own: Gemma
+    4's writes call-argument keys bare at every depth (``format_argument(…, escape_keys=False)``), so a key the model
+    had to quote (one holding ``:``, ``,``, ``{`` or ``}``) comes back unquoted on the next turn; llama.cpp's own server
+    renders that history the same way, and the call itself ran with the key as written."""
     def call(self, *, messages, **kwargs):
         objects = object_tool_arguments(messages)
         if objects == messages:
