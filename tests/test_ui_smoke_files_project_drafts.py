@@ -1163,6 +1163,10 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
         first.wait_for_timeout(25)
     first.fill("#files-search", ".ass")  # typed before the folder's first answer
     answer()  # the first answer, asked with no filter and cut at the cap: not painted, the folder read again with `.ass`
+    for _ in range(200):  # the page sends that read once it has read the first answer: wait until it is asked
+        if len(asked) > 1:
+            break
+        first.wait_for_timeout(25)
     assert first.evaluate(LIST_STATE)["names"] == [] and asked == [(".", ""), (".", ".ass")], asked
     answer()
     assert first.evaluate(LIST_STATE)["names"] == [".assets"], asked
