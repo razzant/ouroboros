@@ -245,7 +245,8 @@ def _layout_carriers(candidate, row, notice=None, spans=None):
     """Only route-owned coordinates: a source repeated later in chat is not a witness. Each carrier is
     ``(path, text, start, end, rest)``: ``text[start:end]``, then ``rest`` (``(path, text, start, end)``) when C's
     head and rest were sent apart. ``spans``: each block's ``[start, end]`` in a leading system message its sender
-    sent as one string (``wire_layout["system_spans"]``)."""
+    sent as one string (``wire_layout["system_spans"]``), the only place a block of that string is looked for, the
+    first block too: an earlier view's first block can hash the whole string."""
     from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK
 
     index = row['block']
@@ -259,10 +260,12 @@ def _layout_carriers(candidate, row, notice=None, spans=None):
         role = ('system', 'developer') if key == 'input' else ('system',)
         if messages[0].get('role') in role:
             content = messages[0].get('content')
-            for path, text in _text_block(content, index, f'$.{key}[0].content'):
-                yield path, text, 0, len(text), None
-            if isinstance(content, str) and (span := _span(spans, index, content)) is not None:
-                yield (f'$.{key}[0].content', content, *span, None)
+            if isinstance(content, str) and spans is not None:
+                if (span := _span(spans, index, content)) is not None:
+                    yield (f'$.{key}[0].content', content, *span, None)
+            else:
+                for path, text in _text_block(content, index, f'$.{key}[0].content'):
+                    yield path, text, 0, len(text), None
             yield from _local_carriers(messages, key, row, notice, spans)
         if not index or index >= len(messages):
             continue

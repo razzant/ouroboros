@@ -416,14 +416,14 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
     assert isinstance(folded[0]['content'], str) and len(routed['wire_layout']['system_spans']) == len(blocks)
 
 
-def _boundary_view(stable, head):
-    """One start's system rows and witnesses: the governance block ``A``, a stable block ``stable``, and C whose head
-    is ``head`` and whose rest is the room (``capture_system_projection``)."""
-    core = ContextCore(base_prompt='A', bible_md='', body_map='', development_md='', semi_stable_text='',
+def _boundary_view(stable, head, common='A'):
+    """One start's system rows and witnesses: the governance block ``common``, a stable block ``stable``, and C whose
+    head is ``head`` and whose rest is the room (``capture_system_projection``)."""
+    core = ContextCore(base_prompt=common, bible_md='', body_map='', development_md='', semi_stable_text='',
                        dynamic_text='', user_content_json='"task"',
                        semi_stable_sections=(HostSection('identity', stable),),
                        dynamic_head_sections=(HostSection('knowledge_index', head),))
-    blocks, facts = capture_system_projection(core, ('A',), '', 'R', 'max', {}, (), True, shown=None, facts={})
+    blocks, facts = capture_system_projection(core, (common,), '', 'R', 'max', {}, (), True, shown=None, facts={})
     rows = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
             {'role': 'user', 'content': 'task'}]
     return rows, projection_fields(blocks, facts)['assembly_witnesses']
@@ -489,6 +489,33 @@ def test_a_malformed_block_range_locates_nothing_and_keeps_the_rest_of_the_map(b
     found = _layout_of(sent, witnesses, layout)
     assert [block['status'] for block in found] == ['position_unverified', 'located', 'located'], found
     assert all(row['prepared_text']['start_char'] >= 0 for row in found if row['status'] == 'located')
+
+
+def test_the_first_block_of_the_joined_string_is_located_only_at_its_own_range():
+    """The first block of the one string the person's own server is sent lies at its recorded range, as every other
+    block does, never at the whole string: a view from before whose first block hashes that whole string locates it
+    nowhere and leaves B and C their ranges, and a lone block's malformed range locates it nowhere; the whole string
+    as a carrier located both (Astra, sys-r2). The current view locates every block, a lone block at its range."""
+    from ouroboros.context_assembly_trace import source_rows
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    def joined(rows):
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        return project_route_system(routed, rows), routed['wire_layout']
+
+    rows, current = _boundary_view('B', 'H')
+    sent, layout = joined(rows)
+    assert sent[0]['content'] == 'A\n\nB\n\nH' and layout['system_spans'] == [[0, 1], [3, 4], [6, 7]]
+    _earlier_rows, earlier = _boundary_view('B', 'H', common=sent[0]['content'])
+    found = {name: [block['status'] for block in _layout_of(sent, witnesses, layout)]
+             for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert found == {'current': ['located'] * 3, 'earlier': ['position_unverified', 'located', 'located']}, found
+    lone, layout = joined([{'role': 'system', 'content': [{'type': 'text', 'text': 'A'}]},
+                           {'role': 'user', 'content': 'task'}])
+    witness = [source_rows('A', 0, [{'family': 'governance', 'form': 'rendered', 'start': 0, 'chars': 1}])]
+    found = [_layout_of(lone, witness, {**layout, 'system_spans': spans})[0] for spans in ([[0, 1]], [[-1, 1]])]
+    assert layout == {'system_spans': [[0, 1]]} and [row['status'] for row in found] == [
+        'located', 'position_unverified'], found
 
 
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
