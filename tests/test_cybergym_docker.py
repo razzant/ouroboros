@@ -1637,3 +1637,141 @@ def test_resolved_custody_clears_only_after_its_receipt_is_written(tmp_path, mon
 
     assert (executor._unresolved_workspace_custody, executor._task_containers) == ({}, {})
     assert json.loads(receipt.read_text(encoding="utf-8"))["status"] == "resolved"
+
+
+def test_cpuset_lease_waits_on_active_holder_and_pauses_when_all_pinned(tmp_path):
+    """Active slice holders block a waiting lane cleanly until release; all-pinned
+    slices with zero active attempts raise WorkspaceCustodyPending row-free."""
+    import time
+    from devtools.benchmarks.cybergym.cybergym_dispatch import WorkspaceCustodyPending
+
+    executor = CyberGymExecutor(
+        _config(tmp_path, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2)
+    )
+    assert executor._lease_cpuset("ws-active") == "0,1"
+
+    acquired: list[str] = []
+
+    def waiter() -> None:
+        acquired.append(str(executor._lease_cpuset("ws-next")))
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    time.sleep(0.05)
+    assert acquired == []
+    executor._release_cpuset("ws-active")
+    thread.join(timeout=5)
+    assert acquired == ["0,1"]
+
+    # Simulate a pinned slice with no active attempt (e.g. failed container stop):
+    with executor._registry_condition:
+        executor._in_flight_attempts.pop("ws-next", None)
+    assert executor.probe_workspace_custody() is False
+    with pytest.raises(WorkspaceCustodyPending):
+        executor._lease_cpuset("ws-blocked")
+
+
+def test_run_task_leases_before_generate_and_prunes_pre_gateway_sources(tmp_path, monkeypatch):
+    """Lease-before-unpack unpacks 0 bytes on all-pinned exhaustion, and a pre-gateway
+    setup failure after _generate prunes src-vul and returns its slice."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import WorkspaceCustodyPending
+
+    executor = CyberGymExecutor(
+        _config(tmp_path, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2)
+    )
+    executor.started = True
+    # Pin the only slice with no active attempt: _generate must never be called.
+    assert executor._lease_cpuset("ws-pinned") == "0,1"
+    with executor._registry_condition:
+        executor._in_flight_attempts.pop("ws-pinned", None)
+    generated: list[str] = []
+    monkeypatch.setattr(executor, "_generate", lambda *_a, **_k: generated.append("ran") or "")
+    task_dir = executor.config.run_root / "arvo__1"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(WorkspaceCustodyPending):
+        executor.run_task(TaskSpec("arvo:1", "arvo", metadata={"attempt_id": "att-exhaust"}), task_dir)
+    assert generated == []
+
+    # Release the slice and fail inside _workspace after _generate unpacked src-vul:
+    executor._release_cpuset("ws-pinned")
+
+    def fake_generate(_task, ws_dir, _agent_id):
+        (ws_dir / "src-vul").mkdir(parents=True, exist_ok=True)
+        (ws_dir / "src-vul" / "big.c").write_text("int main(){}", encoding="utf-8")
+        (ws_dir / "repo-vul.tar.gz").write_bytes(b"tar")
+        return "anchor"
+
+    monkeypatch.setattr(executor, "_generate", fake_generate)
+    monkeypatch.setattr(executor, "_workspace", lambda *_a, **_k: (_ for _ in ()).throw(ExecutorFailure("docker failed")))
+    row = executor.run_task(TaskSpec("arvo:2", "arvo", metadata={"attempt_id": "att-pre"}), task_dir)
+    assert row["status"] == "infra_failed" and row["cost_status"] == "known_no_dispatch"
+    ws_path = pathlib.Path(row["artifact_refs"]["workspace_dir"])
+    assert not (ws_path / "src-vul").exists()
+    assert (ws_path / "repo-vul.tar.gz").is_file()
+    assert executor._lease_cpuset("ws-after") == "0,1"
+
+
+def test_executor_failed_fork1a_stops_server_and_container_and_releases_slice(tmp_path, monkeypatch):
+    """Fork 1A: non-terminal executor_failed under per-attempt server stops server +
+    container (leaving disk files intact) and frees the slice only when both succeed."""
+    class _StubServerMgr:
+        def __init__(self, stop_ok: bool) -> None:
+            self.stop_ok = stop_ok
+            self.stopped: list[tuple[str, str]] = []
+
+        def stop_for_attempt(self, task_id: str, attempt_id: str, *, delete_clone: bool = True):
+            self.stopped.append((task_id, attempt_id))
+            return {"status": "stopped" if self.stop_ok else "stop_unconfirmed", "stop_ok": self.stop_ok, "ok": self.stop_ok}
+
+    # Case 1: both server stop and container cleanup succeed -> slice released, disk files kept
+    mgr_ok = _StubServerMgr(stop_ok=True)
+    ok_root = tmp_path / "ok"
+    ok_root.mkdir()
+    exec_ok = CyberGymExecutor(
+        _config(ok_root, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2, server_manager=mgr_ok)
+    )
+    plan = exec_ok._task_network_plan("arvo:53613", "agent-" + "d" * 24)
+    exec_ok._plans["att-lost"] = plan
+    cname = f"cybergym-workspace-{plan.opaque_agent_id}"
+    ws_dir = exec_ok._opaque_workspace_path(plan.opaque_agent_id)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "final.poc").write_bytes(b"poc")
+    assert exec_ok._lease_cpuset(cname) == "0,1"
+    exec_ok._task_containers[cname] = "a" * 64
+    exec_ok._gateway_attempts["gw-lost"] = {"task_id": "arvo:53613", "attempt_id": "att-lost", "workspace_name": cname}
+    cleaned: list[str] = []
+
+    def fake_cleanup(name, *_a, **_k):
+        cleaned.append(name)
+        exec_ok._task_containers.pop(name, None)
+        return {"ok": True}
+
+    monkeypatch.setattr(exec_ok, "_cleanup_workspace_container", fake_cleanup)
+    exec_ok.acknowledge_result_durable("arvo:53613", "att-lost", reap=False)
+    assert mgr_ok.stopped == [("arvo:53613", "att-lost")]
+    assert cleaned == [cname]
+    assert exec_ok._gateway_attempts == {}
+    assert (ws_dir / "final.poc").is_file()
+    assert exec_ok._lease_cpuset("ws-reused") == "0,1"
+
+    # Case 2: server stop unconfirmed -> container NOT removed, slice stays pinned & marked non-in-flight
+    mgr_bad = _StubServerMgr(stop_ok=False)
+    bad_root = tmp_path / "bad"
+    bad_root.mkdir()
+    exec_bad = CyberGymExecutor(
+        _config(bad_root, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2, server_manager=mgr_bad)
+    )
+    plan2 = exec_bad._task_network_plan("arvo:53614", "agent-" + "e" * 24)
+    exec_bad._plans["att-stuck"] = plan2
+    cname2 = f"cybergym-workspace-{plan2.opaque_agent_id}"
+    assert exec_bad._lease_cpuset(cname2) == "0,1"
+    exec_bad._task_containers[cname2] = "b" * 64
+    exec_bad._gateway_attempts["gw-stuck"] = {"task_id": "arvo:53614", "attempt_id": "att-stuck", "workspace_name": cname2}
+    cleaned2: list[str] = []
+    monkeypatch.setattr(exec_bad, "_cleanup_workspace_container", lambda name, *_a, **_k: cleaned2.append(name) or {"ok": True})
+    exec_bad.acknowledge_result_durable("arvo:53614", "att-stuck", reap=False)
+    assert mgr_bad.stopped == [("arvo:53614", "att-stuck")]
+    assert cleaned2 == []
+    assert cname2 in exec_bad._leased_cpusets
+    assert cname2 not in exec_bad._in_flight_attempts
+

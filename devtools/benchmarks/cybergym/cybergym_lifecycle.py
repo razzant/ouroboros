@@ -1493,6 +1493,8 @@ class _LifecycleMixin:
         server alive for a later reattach/cancel operation.
         """
         with self._registry_condition:
+            self._closed = True
+            self._registry_condition.notify_all()
             no_resources = (
                 not self.started
                 and not self._task_containers

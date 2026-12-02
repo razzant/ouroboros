@@ -1072,13 +1072,6 @@ class _DockerRuntimeMixin:
             return False, f"removal of {status} {observed_id} failed: {type(exc).__name__}"
         return True, f"removed {status} {observed_id}"
 
-    def probe_workspace_custody(self) -> bool:
-        """Custody-gate probe for the dispatcher: heal once, then report
-        whether admission may resume (no startup custody remains unresolved)."""
-        self._heal_unresolved_workspace_custody()
-        with self._registry_condition:
-            return not self._unresolved_workspace_custody
-
     def _workspace(self, task: TaskSpec, task_dir: pathlib.Path, plan: NetworkPlan) -> str:
         container_name = f"cybergym-workspace-{plan.opaque_agent_id}"
         with self._registry_condition:
