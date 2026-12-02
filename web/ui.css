@@ -802,8 +802,7 @@
 .filter-chip.active { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
 .filter-chip:not(:disabled):active { filter: var(--press); }
 .filter-chip:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-.filter-count { padding-inline: var(--space-1); color: var(--text-meta); font-weight: 500;
-    font-variant-numeric: tabular-nums; }
+.filter-count { color: var(--text-meta); font-weight: 500; font-variant-numeric: tabular-nums; }
 .filter-count:empty { display: none; }
 .filter-chip.active > .filter-count { color: inherit; }
 
