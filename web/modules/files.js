@@ -385,6 +385,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         items.forEach((item, idx) => {
             const btn = document.createElement('button');
             btn.className = 'files-crumb ui-hit-area';
+            btn.dir = 'auto';  // a name runs as its letters do, whichever way the interface reads
             btn.textContent = item.name;
             btn.addEventListener('click', () => {
                 loadDirectory(item.path).catch(showError);

@@ -1904,7 +1904,7 @@ html[data-layout="docked"] .app-page-lead .app-tab-strip > button { pointer-even
    the strip less one fade, so the one you are in rests clear of it (a longer name ellipsizes; its words stay its
    accessible name); its actions (Paste, + File, + Folder, Refresh) end the bar. The band under a phone's row holds the
    same strip beside the filter with every name whole, so a swipe reads any folder: one wider than the strip rests with
-   its first letters clear of the start fade and its end fading (scroll_fade.js). */
+   its own first letters clear, each name running as its letters do, and its end fading (scroll_fade.js). */
 :is(html[data-layout="docked"] .app-page-lead, .files-browser-header) > .files-breadcrumb {
     flex-wrap: nowrap;
     overflow-x: auto;

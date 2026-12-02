@@ -132,6 +132,29 @@ test('sideways, a row wider than the clear part rests with its start clear of th
     assert.equal(scroller.scrollLeft, -84, 'right to left its start is its right edge, clear of the right fade');
 });
 
+// A folder's name runs as its letters do (dir="auto", C-6 review, Astra A-R2-2): a Latin name in a right-to-left strip,
+// or a right-to-left name in a left-to-right one, wider than the clear part rests with its own first letters clear, by
+// the strip's own scroll.
+test('sideways, a wide row whose text runs against the strip rests with its own start clear, either way', () => {
+    const { scroller } = fixture();
+    Object.assign(scroller, { scrollLeft: 0, clientWidth: 120 });
+    const tokens = { '--scroll-fade-inline-edge': '16px', '--scroll-fade-limit': '0.333333' };
+    const strip = { overflowX: 'auto' }, own = { direction: 'rtl' };
+    scroller.ownerDocument.defaultView.getComputedStyle = (node) => ({
+        ...(node === scroller ? strip : own), getPropertyValue: name => tokens[name] || '' });
+    scroller.getBoundingClientRect = () => ({ left: 0, right: 120 });
+    const rect = { left: 100, right: 350 };  // two folders before it, then 250px of name
+    const folder = { getBoundingClientRect: () => rect };
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, 246, 'a right-to-left name in a left-to-right strip: its right edge clear of the end fade');
+    Object.assign(strip, { direction: 'rtl' });
+    Object.assign(own, { direction: 'ltr' });
+    Object.assign(rect, { left: -230, right: 20 });
+    scroller.scrollLeft = 0;
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, -246, 'a Latin name in a right-to-left strip: its left edge clear of the end fade');
+});
+
 for (const axis of ['x', 'y']) {
     test(`${axis} fade follows both edges, content resize and disposal`, () => {
         const f = fixture();

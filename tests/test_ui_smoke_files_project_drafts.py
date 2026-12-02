@@ -1015,6 +1015,27 @@ def test_the_band_location_rests_on_the_current_folder_when_the_direction_turns(
     _capture(page, f"files-{engine}-band-location-rtl")
 
 
+def test_a_folder_name_wider_than_the_band_rests_by_its_own_reading_direction(files_ui):
+    """A folder's name runs as its letters do (C-6 review, Astra A-R2-2): a Latin name in a right-to-left interface, or a
+    right-to-left name in a left-to-right one, wider than the band's strip rests with its own first letter clear, as a
+    name running the interface's way does (test_the_band_location_keeps_every_folder_name_whole)."""
+    ui, engine = files_ui, files_ui["engine"]
+    for direction, name in (("rtl", "quarterly-planning-notes-for-the-whole-team"),
+                            ("ltr", "תוכניות-רבעוניות-לכל-הצוות-של-המחלקה-הגדולה")):
+        page, fixture = _files_at(ui, 390, 844, True)
+        page.evaluate("(dir) => { document.documentElement.dir = dir;"
+                      " window.dispatchEvent(new CustomEvent('ouro:language-changed')); }", direction)
+        _show_location(page, fixture, ["Workspace", "notes", name])
+        rest = page.evaluate(CURRENT_FOLDER)
+        # Resting at the end of its travel, a strip can leave the last fraction of a pixel of its content past its edge
+        # (Chromium rounds a right-to-left scroll range down): the first letter is read within a pixel of the clear part.
+        (left, right), first = rest["part"], rest["letters"][:2]
+        assert rest["name"] == name and rest["travel"] > 0 and left - 1 <= first[0] and first[1] <= right + 1, (
+            "its first letter clear at rest", direction, rest)
+        _capture(page, f"files-{engine}-band-location-own-direction-{direction}")
+        page.close()
+
+
 # The filter's example against the room its input lays it in: the words measured in the input's own font, and the
 # placeholder's box (an engine may keep its clear's room inside an empty search field: Chromium's box, and that of the
 # WebKit these tests run, is 14 px narrower than the field at a desk's type size).

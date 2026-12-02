@@ -36,7 +36,7 @@ export function measureEdges(scroller, style, horizontal) {
         : scrollEdges(scroller.clientHeight, scroller.scrollHeight, scroller.scrollTop, style?.overflowY);
 }
 
-function revealDelta(scroller, style, bounds, rect, horizontal) {
+function revealDelta(scroller, style, bounds, rect, horizontal, ownRtl) {
     const { start, end, rtl } = measureEdges(scroller, style, horizontal);
     const [near, far] = rtl ? [end, start] : [start, end];
     const [nearEdge, farEdge] = horizontal ? ['left', 'right'] : ['top', 'bottom'];
@@ -55,20 +55,27 @@ function revealDelta(scroller, style, bounds, rect, horizontal) {
     const nearFade = Math.max(0, inset + depth - border), farFade = Math.max(0, depth - (maskBox - border - length));
     const first = bounds[nearEdge] + border + nearPadding, last = bounds[nearEdge] + border + length - farPadding;
     const min = first + (near ? nearFade : 0), max = last - (far ? farFade : 0);
-    // Sideways, a row wider than the clear part (a long folder name) rests with its start clear of the start fade it
-    // has once moved there, its end fading; the strip's own scroll reads the rest.
+    // Sideways, a row wider than the clear part (a long folder name) rests with the start of its own text clear of the
+    // fade on that side, its end fading; the strip's own scroll reads the rest. Its text can run against the strip (a
+    // Latin name in a right-to-left interface): the row's own direction says which edge starts it.
     if (horizontal && rect.right - rect.left > max - min) {
-        return rtl ? rect.right - (last - farFade) : rect.left - (first + nearFade);
+        return ownRtl ? rect.right - (last - farFade) : rect.left - (first + nearFade);
     }
     return rect[nearEdge] < min ? rect[nearEdge] - min : Math.max(0, rect[farEdge] - max);
 }
 
 /** Reveal in this scroller alone, including a row in the scrollport but under its actual mask. */
 export function revealPastFade(scroller, row, { axis = 'y' } = {}) {
-    const style = scroller.ownerDocument?.defaultView?.getComputedStyle?.(scroller);
+    const view = scroller.ownerDocument?.defaultView;
+    const style = view?.getComputedStyle?.(scroller);
     const bounds = scroller.getBoundingClientRect();
     const rect = row.getBoundingClientRect();
-    const dx = axis === 'x' || axis === 'both' ? revealDelta(scroller, style, bounds, rect, true) : 0;
+    let dx = 0;
+    if (axis === 'x' || axis === 'both') {
+        // A row runs the strip's way unless it states its own (a name with dir="auto" runs as its letters do).
+        const own = view?.getComputedStyle?.(row) ?? style;
+        dx = revealDelta(scroller, style, bounds, rect, true, own?.direction === 'rtl');
+    }
     const dy = axis === 'x' ? 0 : revealDelta(scroller, style, bounds, rect, false);
     if (dx) scroller.scrollLeft += dx;
     if (dy) scroller.scrollTop += dy;
