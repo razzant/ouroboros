@@ -11486,7 +11486,7 @@ html[data-layout="stack"] .project-panel {
 .chat-file-more { color: var(--text-meta); }
 
 /* The file dialog and the document reader (below) are one modal surface; the
-   buttons of both are `.btn.btn-default`. */
+   commands of both are `.btn.btn-default`. */
 .chat-file-dialog,
 .document-reader {
     padding: 0;
@@ -11503,19 +11503,31 @@ html[data-layout="stack"] .project-panel {
 .chat-file-dialog::backdrop,
 .document-reader::backdrop { background: var(--scrim, rgba(0, 0, 0, 0.45)); }
 
-.chat-file-dialog-panel { padding: 18px; }
+/* The file's name and the way out share the head, as a dialog's do (ui.css .ui-modal-head), and its own actions follow;
+   the way out comes after them for the keys, as the reader's does, so the dialog opens on the file's first action. */
+.chat-file-dialog-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "title close" "actions actions";
+    align-items: center;
+    gap: var(--space-4) var(--space-2);
+    padding: 18px;
+}
 
 .chat-file-dialog-title {
-    margin-bottom: 16px;
+    grid-area: title;
     overflow-wrap: anywhere;
     font-weight: 600;
 }
 
 .chat-file-dialog-actions {
+    grid-area: actions;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
 }
+
+.chat-file-dialog-close { grid-area: close; }
 
 /* The player's buttons are the shared small capsule (.btn.btn-default.btn-sm); its speed list is a field and keeps the
    field's hairline. */
@@ -11530,7 +11542,8 @@ html[data-layout="stack"] .project-panel {
 
 /* Delivered-document reader (document_reader.js, DESIGN "Document reading"):
    a modal reading surface over the conversation, a full sheet on a phone. Its
-   chrome is the file dialog's above; its buttons are `.btn.btn-default`. */
+   chrome is the file dialog's above; its commands are `.btn.btn-default`, its
+   way out and zoom marks round glyph capsules (`.btn-glyph`). */
 .chat-file-more.is-read {
     color: var(--accent-light);
     font-size: var(--type-meta);
@@ -11571,7 +11584,17 @@ html[data-layout="stack"] .project-panel {
    title bar band (launcher_window_chrome.py) leaves a press on them to selection. */
 .document-reader-identity { grid-area: identity; min-width: 0; cursor: text; }
 .document-reader-actions { grid-area: actions; }
-.document-reader-close { grid-area: close; }
+/* The way out stands on the line of the controls beside it: under a finger the view strip is the touch minimum tall
+   (ui.css .ui-segment-group), so where the actions keep their place beside it the round × takes that line's middle. */
+.document-reader-close {
+    grid-area: close;
+    margin-block-start: calc((var(--reader-line, var(--control-h)) - var(--control-h)) / 2);
+}
+@media (pointer: coarse) and (min-width: 621px) {
+    .document-reader-head.has-lead:has(.document-reader-views:not([hidden])) {
+        --reader-line: var(--touch-target-min);
+    }
+}
 
 .document-reader-title {
     margin: 0;
@@ -11627,22 +11650,15 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
 }
 
-/* Two groups, the view and the file's own actions (Copy, Open, Download); a row too short for both breaks between
-   them, never inside one while it fits. */
+/* Two groups, the view (the shared strip, ui.css .ui-segment-group) and the file's own actions (Copy, Open, Download);
+   a row too short for both breaks between them, never inside one while it fits. */
 .document-reader-actions,
-.document-reader-views,
 .document-reader-zoom,
 .document-reader-file {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-}
-
-/* The chosen view: the primary ink on a faint crimson wash (no edge: the lock keeps every control's border clear). */
-.document-reader-views .btn[aria-pressed="true"] {
-    color: var(--text-primary);
-    background: var(--accent-12);
 }
 
 /* Opened by a pointer, the focused reading region shows its ring from the first
@@ -11767,16 +11783,24 @@ html[data-layout="stack"] .project-panel {
     inset: 0 0 auto;
     border-bottom: 0;
 }
-/* Its controls stand on the room's colour, which fades into the picture on the shared edge curve. */
+/* Its words and controls stand on the room's colour, whole under the head whatever its height (one row of controls or
+   three), and the colour fades into the picture below it over the one edge: the curve over its length beside a solid
+   part that overlaps it by a pixel, so no seam shows. */
 .document-reader.is-image-scene .document-reader-head::before {
     content: "";
     position: absolute;
-    inset: 0;
+    inset: 0 0 calc(-1 * var(--edge-length));
     z-index: -1;
     pointer-events: none;
     background: var(--bg-primary);
-    -webkit-mask-image: linear-gradient(var(--edge-curve));
-    mask-image: linear-gradient(var(--edge-curve));
+    -webkit-mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    -webkit-mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    -webkit-mask-position: bottom, top;
+    mask-position: bottom, top;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
 }
 
 .document-reader.is-image-scene .document-reader-body.is-image {
@@ -11811,10 +11835,6 @@ html[data-layout="stack"] .project-panel {
 }
 
 .document-reader-image-stage.is-image-panned .document-reader-image { cursor: grabbing; }
-
-.document-reader-zoom .btn {
-    min-width: var(--control-h);
-}
 
 /* [hidden] also removes the scene controls from the dialog focus cycle. */
 .document-reader.is-image-scene.is-scene-chrome-hidden .document-reader-head { display: none; }
