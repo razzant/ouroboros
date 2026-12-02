@@ -233,3 +233,16 @@ test('a question in its host takes the host\'s cancel and Escape while it asks, 
     assert.deepEqual(['cancel', 'keydown', 'focusin'].map((type) => host.events.get(type)?.length || 0), [0, 0, 0],
         'released when the question ends: the host\'s own ways out again');
 });
+
+// The question is described by its words (review A8): a screen reader says what answering does as the question opens, as
+// the chosen mockup announces it. Every caller gains it; the words are unchanged.
+test('the question is described by its words', async (t) => {
+    setup(t);
+    const answer = openConfirmDialog({ title: 'Delete the note?', body: 'This cannot be undone.', confirmLabel: 'Delete', danger: true });
+    const dialog = opened();
+    const words = dialog.querySelector('[data-confirm-body]');
+    assert.deepEqual([dialog.getAttribute('aria-describedby'), words.id, words.textContent],
+        ['confirm-dialog-body', 'confirm-dialog-body', 'This cannot be undone.']);
+    await press(dialog, '[data-confirm-cancel]');
+    assert.equal(await answer, false);
+});

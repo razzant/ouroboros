@@ -76,13 +76,13 @@ export function openConfirmDialog({
         const backdrop = document.createElement('div');
         backdrop.className = 'ui-modal-backdrop confirm-dialog-backdrop';
         backdrop.innerHTML = `
-            <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : !details && !input ? ' is-simple' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
+            <div class="ui-modal confirm-dialog${content?.mount ? ' has-content' : !details && !input ? ' is-simple' : ''}" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-body">
                 <div class="ui-modal-head">
                     <h3 id="confirm-dialog-title">${titleParams ? '' : escapeHtml(title || 'Confirm action')}</h3>
                 </div>
                 <div class="ui-modal-body">
                     ${content?.mount ? `<div class="confirm-dialog-content-frame"><section class="confirm-dialog-content" data-confirm-content tabindex="0" aria-label="${escapeHtml(String(content.label || 'Details'))}"></section></div>` : ''}
-                    <p data-confirm-body>${bodyParams ? '' : escapeHtml(body || 'Continue?')}</p>
+                    <p id="confirm-dialog-body" data-confirm-body>${bodyParams ? '' : escapeHtml(body || 'Continue?')}</p>
                     ${renderConfirmDialogDetails(details)}
                     ${!input ? '' : Array.isArray(choices)
                         ? `<select class="ui-control files-modal-input confirm-dialog-input" data-confirm-input aria-labelledby="confirm-dialog-title">${choices.map((choice) => `<option value="${escapeHtml(String(choice?.value ?? ''))}">${escapeHtml(String(choice?.label ?? choice?.value ?? ''))}</option>`).join('')}</select>`
