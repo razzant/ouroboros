@@ -680,6 +680,22 @@ test('a place removed while Disconnect asks ends the question as a cancel, the f
     assert.deepEqual(requests, [], 'a yes about a place gone writes nothing');
 });
 
+// An answer that arrives after the sheet has closed (its question held open by its caller, the signal ignored) writes
+// nothing, whatever it says (review A6): the check after the answer, not only the question's own end with its sheet.
+test('a yes that arrives after the sheet has closed writes nothing', async (t) => {
+    const { document, routes } = sheetDom(t);
+    const requests = [];
+    routes.set('/api/places/slack-acme', (_url, init) => { requests.push(init); return { ok: true, json: async () => ({ ok: true }) }; });
+    let answer = null;
+    const sheet = openPlaceSheet(slack, { askConfirm: () => new Promise((resolve) => { answer = resolve; }) });
+    await click(document.body.querySelector('dialog').querySelector('[data-place-body]'), '[data-place-act="disconnect"]');
+    assert.equal(typeof answer, 'function', 'the question is asked, and held');
+    sheet.close();
+    answer(true);
+    for (let round = 0; round < 4; round += 1) await settled();
+    assert.deepEqual(requests, [], 'a yes for a sheet that is gone writes nothing');
+});
+
 // The real shared confirmation (confirm_dialog.js) on this bookkeeping DOM: where it mounts, what it holds inert, where focus
 // goes. Real stacking under a native modal is the browser test's (tests/test_circle_model_browser.py).
 test('the question is the shared confirmation inside the sheet: the sheet inert meanwhile, Keep it back to Disconnect, a closed sheet ends it', async (t) => {
